@@ -47,6 +47,7 @@ declare_icons!(
         FolderOpen,
         Globe,
         LayoutDashboard,
+        PanelLeft,
         PanelLeftClose,
         PanelLeftOpen,
         PanelRightClose,
@@ -57,7 +58,16 @@ declare_icons!(
         Square,
     ],
     extra: [
-        Brain, Cable, CircleSlash, Puzzle, RotateCw, ScanSearch, Terminal, UserRound, Wrench, X,
+        Brain,
+        Cable,
+        CircleSlash,
+        PanelLeftDashed,
+        Puzzle,
+        RotateCw,
+        ScanSearch,
+        Terminal,
+        UserRound,
+        Wrench,
     ]
 );
 

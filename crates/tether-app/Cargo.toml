@@ -27,4 +27,5 @@ raw-window-handle = "0.6"
 
 [dev-dependencies]
 async-trait = "0.1"
+gpui-pre = { version = "=0.3.12", features = ["test-support"] }
 tempfile = "3"

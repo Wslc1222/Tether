@@ -1,4 +1,4 @@
-//! 大脑网页分栏的 macOS 原生视图。所有 AppKit / WebKit 操作都在主线程进行。
+//! 大脑网页的 macOS 原生视图。所有 AppKit / WebKit 操作都在主线程进行。
 
 use std::{cell::RefCell, io, process::Command};
 
@@ -462,17 +462,37 @@ mod tests {
     }
 
     #[test]
-    fn converts_canvas_bounds_for_flipped_and_unflipped_parents() {
-        let viewport = NSRect::new(NSPoint::new(7., 11.), NSSize::new(1120., 720.));
-        let bounds = Bounds::new(point(px(680.), px(49.)), size(px(440.), px(640.)));
-        assert_eq!(
-            appkit_frame(bounds, viewport, true),
-            NSRect::new(NSPoint::new(687., 60.), NSSize::new(440., 640.))
-        );
-        assert_eq!(
-            appkit_frame(bounds, viewport, false),
-            NSRect::new(NSPoint::new(687., 42.), NSSize::new(440., 640.))
-        );
+    fn maps_the_full_main_area_after_sidebar_toggles_and_window_resizes() {
+        for (window_size, bounds, expected_size, expected_x) in [
+            (
+                NSSize::new(1120., 720.),
+                Bounds::new(point(px(280.), px(42.)), size(px(840.), px(678.))),
+                NSSize::new(840., 678.),
+                287.,
+            ),
+            (
+                NSSize::new(1120., 720.),
+                Bounds::new(point(px(56.), px(42.)), size(px(1064.), px(678.))),
+                NSSize::new(1064., 678.),
+                63.,
+            ),
+            (
+                NSSize::new(820., 540.),
+                Bounds::new(point(px(56.), px(42.)), size(px(764.), px(498.))),
+                NSSize::new(764., 498.),
+                63.,
+            ),
+        ] {
+            let viewport = NSRect::new(NSPoint::new(7., 11.), window_size);
+            assert_eq!(
+                appkit_frame(bounds, viewport, true),
+                NSRect::new(NSPoint::new(expected_x, 53.), expected_size)
+            );
+            assert_eq!(
+                appkit_frame(bounds, viewport, false),
+                NSRect::new(NSPoint::new(expected_x, 11.), expected_size)
+            );
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ use tether_brains::BrainDescriptor;
 
 use crate::{icons::AppIcon, webview::WebView};
 
-use super::{RightPanel, TetherWindow};
+use super::TetherWindow;
 
 const SELECTION_KEY: &str = "SelectedBrainWeb";
 
@@ -81,20 +81,7 @@ impl BrainWebState {
 }
 
 impl TetherWindow {
-    pub(super) fn brain_web_toggle(&self, cx: &Context<Self>) -> Button {
-        let open = self.right_panel == Some(RightPanel::BrainWeb);
-        Button::new("toggle-brain-web")
-            .outline()
-            .small()
-            .icon(Icon::new(AppIcon::Globe))
-            .label(if open { "收起网页" } else { "大脑网页" })
-            .toggled(open)
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.toggle_right_panel(RightPanel::BrainWeb, cx);
-            }))
-    }
-
-    pub(super) fn brain_web_panel(&mut self, window: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn brain_web_view(&mut self, window: &Window, cx: &Context<Self>) -> Div {
         let manager = self.bridge.manager();
         let brains: Vec<_> = manager
             .into_iter()
@@ -117,9 +104,9 @@ impl TetherWindow {
                 .and_then(|page| page.presentation_enabled())
                 .unwrap_or(true);
             let (icon, label) = if enabled {
-                (AppIcon::PanelLeftOpen, "显示原侧栏")
+                (AppIcon::PanelLeft, "显示网页原侧栏")
             } else {
-                (AppIcon::PanelLeftClose, "开启精简模式")
+                (AppIcon::PanelLeftDashed, "开启网页精简模式")
             };
             web_button("web-presentation", icon, label)
                 .toggled(enabled)
@@ -158,26 +145,38 @@ impl TetherWindow {
                 })
         });
 
+        let (sessions_icon, sessions_label) = if self.web_sessions_collapsed {
+            (AppIcon::PanelLeftOpen, "展开会话栏")
+        } else {
+            (AppIcon::PanelLeftClose, "收起会话栏")
+        };
         let toolbar = h_flex()
-            .flex_wrap()
-            .justify_between()
+            .h(px(42.))
+            .min_w_0()
             .flex_shrink_0()
-            .gap_1()
+            .gap_2()
             .px_2()
-            .py_2()
             .border_b_1()
             .border_color(cx.theme().sidebar_border)
             .child(
+                web_button("toggle-web-sessions", sessions_icon, sessions_label)
+                    .toggled(self.web_sessions_collapsed)
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_web_sessions(cx))),
+            )
+            .child(
                 h_flex()
+                    .id("web-brains")
+                    .flex_1()
+                    .min_w_0()
                     .gap_1()
-                    .flex_wrap()
-                    .max_w_full()
+                    .overflow_x_scroll()
                     .children(brains.into_iter().map(|brain| {
                         let id = brain.id;
                         let active = selected.is_some_and(|selected| selected.id == id);
                         Button::new(id)
                             .ghost()
                             .small()
+                            .flex_shrink_0()
                             .label(brain.display_name)
                             .toggled(active)
                             .on_click(cx.listener(move |view, _, _, cx| {
@@ -196,53 +195,49 @@ impl TetherWindow {
                             }))
                     })),
             )
+            .children(self.feedback.as_ref().map(|text| {
+                Label::new(text.clone())
+                    .min_w_0()
+                    .max_w(px(180.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+            }))
             .child(
                 h_flex()
                     .gap_1()
-                    .ml_auto()
                     .flex_shrink_0()
-                    .children(navigation)
                     .children(presentation)
+                    .children(navigation)
                     .child(
-                        web_button(
-                            "web-open-browser",
-                            AppIcon::ExternalLink,
-                            "在默认浏览器中打开",
-                        )
-                        .disabled(browser_page.is_none())
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            let Some(url) =
-                                browser_page.as_ref().and_then(|page| page.browser_url())
-                            else {
-                                view.feedback = Some("当前网页没有可在浏览器打开的地址".into());
-                                cx.notify();
-                                return;
-                            };
-                            let open =
-                                cx.background_spawn(async move { WebView::open_in_browser(&url) });
-                            cx.spawn(async move |view, cx| {
-                                if let Err(error) = open.await {
-                                    let _ = view.update(cx, |view, cx| {
-                                        view.feedback =
-                                            Some(format!("打开浏览器失败（{error}）").into());
-                                        cx.notify();
-                                    });
-                                }
-                            })
-                            .detach();
-                        })),
-                    )
-                    .child(
-                        web_button("web-close", AppIcon::X, "收起网页").on_click(cx.listener(
-                            |view, _, _, cx| {
-                                view.toggle_right_panel(RightPanel::BrainWeb, cx);
-                            },
-                        )),
+                        web_button("web-open-browser", AppIcon::ExternalLink, "在浏览器中打开")
+                            .disabled(browser_page.is_none())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                let Some(url) =
+                                    browser_page.as_ref().and_then(|page| page.browser_url())
+                                else {
+                                    view.feedback = Some("当前网页没有可在浏览器打开的地址".into());
+                                    cx.notify();
+                                    return;
+                                };
+                                let open =
+                                    cx.background_spawn(
+                                        async move { WebView::open_in_browser(&url) },
+                                    );
+                                cx.spawn(async move |view, cx| {
+                                    if let Err(error) = open.await {
+                                        let _ = view.update(cx, |view, cx| {
+                                            view.feedback =
+                                                Some(format!("打开浏览器失败（{error}）").into());
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
+                            })),
                     ),
             );
 
-        // 给左侧的图标条、会话列表和主会话区预留至少 560 个逻辑像素。
-        let width = px(440.).min((window.viewport_size().width - px(560.)).max(px(0.)));
         let content = if let Some(page) = page {
             canvas(|_, _, _| (), move |bounds, (), _, _| page.show(bounds))
                 .flex_1()
@@ -250,15 +245,17 @@ impl TetherWindow {
                 .w_full()
                 .into_any_element()
         } else {
-            let message = if self.startup_error.is_some() || self.bridge.error.is_some() {
-                "大脑网页不可用"
-            } else if manager.is_none() {
-                "正在加载大脑入口…"
-            } else if selected.is_none() {
-                "暂无可用的大脑网页"
-            } else {
-                "无法打开大脑网页"
-            };
+            self.brain_web.hide();
+            let message =
+                if let Some(error) = self.startup_error.as_ref().or(self.bridge.error.as_ref()) {
+                    error.clone()
+                } else if manager.is_none() {
+                    "正在加载大脑入口…".into()
+                } else if selected.is_none() {
+                    "暂无可用的大脑网页".into()
+                } else {
+                    "无法打开大脑网页".into()
+                };
             Label::new(message)
                 .px_3()
                 .py_3()
@@ -268,13 +265,11 @@ impl TetherWindow {
         };
 
         v_flex()
-            .w(width)
-            .flex_shrink_0()
+            .flex_1()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .bg(cx.theme().sidebar)
-            .border_l_1()
-            .border_color(cx.theme().sidebar_border)
             .child(toolbar)
             .child(content)
     }
@@ -284,6 +279,7 @@ fn web_button(id: &'static str, icon: AppIcon, label: &'static str) -> Button {
     Button::new(id)
         .ghost()
         .small()
+        .flex_shrink_0()
         .icon(Icon::new(icon))
         .tooltip(label)
         .tooltip_placement(Placement::Left)

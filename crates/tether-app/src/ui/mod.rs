@@ -6,6 +6,9 @@ mod plugin;
 mod session;
 mod settings;
 
+#[cfg(test)]
+mod tests;
+
 use std::{
     collections::{HashMap, HashSet},
     env, io, iter,
@@ -16,12 +19,13 @@ use std::{
 use gpui_kit::{
     base::{
         async_util::{unbounded, Receiver},
-        h_flex, v_flex, StyledExt,
+        h_flex, v_flex, Placement, StyledExt,
     },
     component::{
         button::{Button, ButtonVariants},
         input::{InputEvent, InputState, TextareaState},
         label::Label,
+        tooltip::Tooltip,
         ActiveTheme, Icon, Selectable, Sizable,
     },
     prelude::FluentBuilder as _,
@@ -37,24 +41,21 @@ use self::{bridge::BridgeState, new_session::SessionForm, plugin::PluginsState};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
     Command,
+    BrainWeb,
     Bridge,
     Plugins,
     Settings,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RightPanel {
-    Plugins,
-    #[cfg(target_os = "macos")]
-    BrainWeb,
-}
-
 impl View {
-    fn initial(value: Option<&str>) -> Self {
+    fn initial(value: Option<&str>, open_brain_web: bool) -> Self {
         match value {
+            Some("command") => Self::Command,
+            Some("brain_web" | "brain-web" | "web") => Self::BrainWeb,
             Some("bridge") => Self::Bridge,
             Some("plugins") => Self::Plugins,
             Some("settings") => Self::Settings,
+            _ if open_brain_web => Self::BrainWeb,
             _ => Self::Command,
         }
     }
@@ -62,6 +63,7 @@ impl View {
     fn title(self) -> &'static str {
         match self {
             Self::Command => "指挥台",
+            Self::BrainWeb => "大脑网页",
             Self::Bridge => "大脑桥接",
             Self::Plugins => "插件",
             Self::Settings => "设置",
@@ -81,7 +83,8 @@ pub(crate) struct TetherWindow {
     drafts: HashMap<String, Entity<TextareaState>>,
     expanded_events: HashSet<String>,
     timeline_scroll: ScrollHandle,
-    right_panel: Option<RightPanel>,
+    plugin_panel_open: bool,
+    web_sessions_collapsed: bool,
     #[cfg(target_os = "macos")]
     brain_web: brain_web::BrainWebState,
     plugins: PluginsState,
@@ -90,22 +93,15 @@ pub(crate) struct TetherWindow {
 
 impl TetherWindow {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let workspace_path = cx.new(|cx| InputState::new(window, cx).placeholder("输入目录路径"));
-        cx.subscribe_in(
-            &workspace_path,
+        let view = Self::loading(
             window,
-            |view, _, event, window, cx| match event {
-                InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter {
-                    secondary: false,
-                    shift: false,
-                } if view.view == View::Settings => {
-                    view.add_typed_workspace(window, cx);
-                }
-                _ => {}
-            },
-        )
-        .detach();
+            cx,
+            View::initial(
+                env::var("TETHER_INITIAL_VIEW").ok().as_deref(),
+                env::var("TETHER_OPEN_BRAIN_WEB").as_deref() == Ok("1"),
+            ),
+            plugin::initial_panel_open(env::var("TETHER_OPEN_PLUGINS").ok().as_deref()),
+        );
 
         let load = cx.background_spawn(async {
             let store = match env::var_os("TETHER_DB_PATH").filter(|path| !path.is_empty()) {
@@ -145,15 +141,31 @@ impl TetherWindow {
             });
         })
         .detach();
+        view
+    }
 
-        let right_panel = plugin::initial_panel_open(env::var("TETHER_OPEN_PLUGINS").ok().as_deref())
-            .then_some(RightPanel::Plugins);
-        #[cfg(target_os = "macos")]
-        let right_panel = if env::var("TETHER_OPEN_BRAIN_WEB").as_deref() == Ok("1") {
-            Some(RightPanel::BrainWeb)
-        } else {
-            right_panel
-        };
+    fn loading(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        view: View,
+        plugin_panel_open: bool,
+    ) -> Self {
+        let workspace_path = cx.new(|cx| InputState::new(window, cx).placeholder("输入目录路径"));
+        cx.subscribe_in(
+            &workspace_path,
+            window,
+            |view, _, event, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } if view.view == View::Settings => {
+                    view.add_typed_workspace(window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
 
         Self {
             runtime: None,
@@ -161,13 +173,14 @@ impl TetherWindow {
             startup_error: None,
             state: ConsoleState::default(),
             bridge: BridgeState::default(),
-            view: View::initial(env::var("TETHER_INITIAL_VIEW").ok().as_deref()),
+            view,
             session_form: None,
             workspace_path,
             drafts: HashMap::new(),
             expanded_events: HashSet::new(),
             timeline_scroll: ScrollHandle::new(),
-            right_panel,
+            plugin_panel_open,
+            web_sessions_collapsed: false,
             #[cfg(target_os = "macos")]
             brain_web: brain_web::BrainWebState::new(),
             plugins: PluginsState::default(),
@@ -260,6 +273,16 @@ impl TetherWindow {
         self.view == View::Command && self.session_form.is_none()
     }
 
+    fn session_list_visible(&self) -> bool {
+        self.view != View::BrainWeb || !self.web_sessions_collapsed
+    }
+
+    #[cfg(target_os = "macos")]
+    fn toggle_web_sessions(&mut self, cx: &mut Context<Self>) {
+        self.web_sessions_collapsed = !self.web_sessions_collapsed;
+        cx.notify();
+    }
+
     fn show_view(&mut self, view: View, cx: &mut Context<Self>) {
         self.view = view;
         self.session_form = None;
@@ -272,23 +295,16 @@ impl TetherWindow {
         cx.notify();
     }
 
-    fn toggle_right_panel(&mut self, panel: RightPanel, cx: &mut Context<Self>) {
-        self.right_panel = (self.right_panel != Some(panel)).then_some(panel);
-        #[cfg(target_os = "macos")]
-        if self.right_panel != Some(RightPanel::BrainWeb) {
-            self.brain_web.hide();
-        }
-        cx.notify();
-    }
-
     fn rail(&self, plugin_rail: Option<Stateful<Div>>, cx: &Context<Self>) -> Div {
         let entries = [
             (View::Command, AppIcon::LayoutDashboard),
+            (View::BrainWeb, AppIcon::Globe),
             (View::Bridge, AppIcon::Cable),
             (View::Plugins, AppIcon::Puzzle),
             (View::Settings, AppIcon::Settings),
         ];
         let theme = cx.theme();
+        let compact_tooltips = !self.session_list_visible();
         v_flex()
             .w(px(56.))
             .flex_shrink_0()
@@ -299,19 +315,38 @@ impl TetherWindow {
             .border_r_1()
             .border_color(theme.sidebar_border)
             .children(entries.map(|(view, icon)| {
-                Button::new(view.title())
+                let title = view.title();
+                let button = Button::new(title)
                     .ghost()
                     .size(px(36.))
                     .icon(Icon::new(icon))
                     .selected(self.view == view)
-                    .tooltip(view.title())
-                    .accessibility_label(view.title())
+                    .accessibility_label(title)
+                    .when(!compact_tooltips, |button| {
+                        button.tooltip(title).tooltip_placement(Placement::Right)
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.show_view(view, cx);
                         if view == View::Bridge {
                             this.load_bridge_forms(window, cx);
                         }
-                    }))
+                    }));
+                div()
+                    .id(title)
+                    .when(compact_tooltips, |this| {
+                        // WKWebView 位于 GPUI 上方，提示需要完整留在图标条内。
+                        this.tooltip(move |window, cx| {
+                            let origin = point(px(3.), window.mouse_position().y + px(12.));
+                            let tooltip = Tooltip::new(title)
+                                .m_0()
+                                .w(px(50.))
+                                .px_0p5()
+                                .text_size(px(11.))
+                                .build(window, cx);
+                            cx.new(|_| RailTooltip { origin, tooltip }).into()
+                        })
+                    })
+                    .child(button)
             }))
             .children(plugin_rail)
     }
@@ -325,7 +360,7 @@ impl TetherWindow {
         } else {
             self.view.title().into()
         };
-        let plugin_open = self.right_panel == Some(RightPanel::Plugins);
+        let plugin_open = self.plugin_panel_open;
         let (plugin_label, plugin_icon) = if plugin_open {
             ("收起插件", AppIcon::PanelRightClose)
         } else {
@@ -353,11 +388,10 @@ impl TetherWindow {
                     .label(plugin_label)
                     .toggled(plugin_open)
                     .on_click(cx.listener(|view, _, _, cx| {
-                        view.toggle_right_panel(RightPanel::Plugins, cx);
+                        view.plugin_panel_open = !view.plugin_panel_open;
+                        cx.notify();
                     })),
             );
-        #[cfg(target_os = "macos")]
-        let actions = actions.child(self.brain_web_toggle(cx));
         h_flex()
             .flex_wrap()
             .justify_between()
@@ -387,18 +421,38 @@ impl TetherWindow {
     }
 }
 
+struct RailTooltip {
+    origin: Point<Pixels>,
+    tooltip: AnyView,
+}
+
+impl Render for RailTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        anchored().position(self.origin).child(self.tooltip.clone())
+    }
+}
+
 impl Render for TetherWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = match self.right_panel {
-            Some(RightPanel::Plugins) => Some(self.plugin_panel(window, cx)),
-            #[cfg(target_os = "macos")]
-            Some(RightPanel::BrainWeb) => Some(self.brain_web_panel(window, cx)),
-            None => None,
-        };
+        let showing_web = self.view == View::BrainWeb;
+        #[cfg(target_os = "macos")]
+        if !showing_web {
+            self.brain_web.hide();
+        }
+        let panel = (self.plugin_panel_open && !showing_web).then(|| self.plugin_panel(window, cx));
         let plugin_rail = self.plugin_rail(window, cx);
-        let plugin_status = self.plugin_status(window, cx);
+        let plugin_status = (!showing_web)
+            .then(|| self.plugin_status(window, cx))
+            .flatten();
         let body = match self.view {
             View::Command => self.conversation(cx).into_any_element(),
+            #[cfg(target_os = "macos")]
+            View::BrainWeb => self.brain_web_view(window, cx).into_any_element(),
+            #[cfg(not(target_os = "macos"))]
+            View::BrainWeb => Label::new("大脑网页仅在 macOS 上可用")
+                .px_6()
+                .py_4()
+                .into_any_element(),
             View::Bridge => self.bridge(cx).into_any_element(),
             View::Plugins => self.plugin_management(cx).into_any_element(),
             View::Settings => {
@@ -409,16 +463,6 @@ impl Render for TetherWindow {
             }
         };
         let theme = cx.theme();
-        let running = self.state.running_count();
-        let status = if self.startup_error.is_some() {
-            "运行时不可用".into()
-        } else if self.runtime.is_none() {
-            "正在读取本地数据…".into()
-        } else if running > 0 {
-            format!("{running} 个会话运行中")
-        } else {
-            "本地运行时就绪".into()
-        };
 
         v_flex()
             .size_full()
@@ -431,41 +475,56 @@ impl Render for TetherWindow {
                     .flex_1()
                     .min_h_0()
                     .child(self.rail(plugin_rail, cx))
-                    .child(self.session_list(cx))
+                    .when(self.session_list_visible(), |this| {
+                        this.child(self.session_list(cx))
+                    })
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(self.header(cx))
+                            .min_h_0()
+                            .when(!showing_web, |this| this.child(self.header(cx)))
                             .child(body),
                     )
                     .children(panel),
             )
-            .child(
-                h_flex()
-                    .h_7()
-                    .flex_shrink_0()
-                    .gap_3()
-                    .px_4()
-                    .bg(theme.sidebar)
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap_3()
-                            .child(Label::new(status).text_color(theme.muted_foreground))
-                            .children(self.bridge_indicator(cx)),
-                    )
-                    .children(
-                        self.startup_error
-                            .as_ref()
-                            .or(self.feedback.as_ref())
-                            .map(|text| Label::new(text.clone()).min_w_0().flex_1().truncate()),
-                    )
-                    .children(plugin_status),
-            )
+            .when(!showing_web, |this| {
+                let running = self.state.running_count();
+                let status = if self.startup_error.is_some() {
+                    "运行时不可用".into()
+                } else if self.runtime.is_none() {
+                    "正在读取本地数据…".into()
+                } else if running > 0 {
+                    format!("{running} 个会话运行中")
+                } else {
+                    "本地运行时就绪".into()
+                };
+                this.child(
+                    h_flex()
+                        .h_7()
+                        .flex_shrink_0()
+                        .gap_3()
+                        .px_4()
+                        .bg(theme.sidebar)
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_3()
+                                .child(Label::new(status).text_color(theme.muted_foreground))
+                                .children(self.bridge_indicator(cx)),
+                        )
+                        .children(
+                            self.startup_error
+                                .as_ref()
+                                .or(self.feedback.as_ref())
+                                .map(|text| Label::new(text.clone()).min_w_0().flex_1().truncate()),
+                        )
+                        .children(plugin_status),
+                )
+            })
     }
 }
 
@@ -545,24 +604,4 @@ fn pill_with_colors(label: impl Into<SharedString>, background: Hsla, foreground
 
 fn status_dot(color: Hsla) -> Div {
     div().size(px(7.)).flex_shrink_0().rounded_full().bg(color)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::View;
-
-    #[test]
-    fn initial_view_uses_command_by_default_and_recognizes_navigation_pages() {
-        for (value, expected) in [
-            (None, View::Command),
-            (Some(""), View::Command),
-            (Some("unknown"), View::Command),
-            (Some("command"), View::Command),
-            (Some("bridge"), View::Bridge),
-            (Some("plugins"), View::Plugins),
-            (Some("settings"), View::Settings),
-        ] {
-            assert_eq!(View::initial(value), expected);
-        }
-    }
 }
