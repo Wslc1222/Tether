@@ -1,3 +1,5 @@
+pub use crate::process::CancellationToken;
+use crate::{AccessMode, SessionEventKind};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use thiserror::Error;
@@ -8,8 +10,10 @@ pub enum RunnerError {
     BinaryNotFound(String),
     #[error("启动会话失败: {0}")]
     SpawnFailed(String),
-    #[error("会话不存在: {0}")]
-    SessionNotFound(String),
+    #[error("CLI 输入输出失败: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("CLI JSON 协议解析失败: {0}")]
+    Json(#[from] serde_json::Error),
     #[error("执行出错: {0}")]
     Runtime(String),
 }
@@ -31,23 +35,40 @@ pub struct RunnerRequest {
     pub session_id: String,
     pub external_session_id: Option<String>,
     pub workspace_path: PathBuf,
+    pub access_mode: AccessMode,
     pub prompt: String,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunnerStartResult {
-    pub request_id: String,
-    pub external_session_id: Option<String>,
+/// Runner 在一轮对话中的增量输出。
+#[derive(Debug)]
+pub enum RunnerEvent {
+    ExternalSessionId(String),
+    /// 支持思考摘要、回复正文与工具调用。
+    Progress(SessionEventKind),
+}
+
+#[derive(Debug)]
+pub enum RunnerOutcome {
+    Completed {
+        summary: String,
+        changed_files: Vec<String>,
+    },
+    Cancelled,
 }
 
 /// 可插拔本地 CLI 执行器统一契约（M1 阶段实现 `agy` 与 `codex`）。
 pub trait AgentRunner: Send + Sync {
     fn id(&self) -> &'static str;
     fn detect(&self) -> RunnerInfo;
-    fn start(&self, req: RunnerRequest) -> Result<RunnerStartResult, RunnerError>;
-    fn cancel(&self, request_id: &str) -> Result<(), RunnerError>;
+    /// 在后台线程执行一轮对话。收到取消信号或 emit 返回错误时应尽快退出。
+    fn run(
+        &self,
+        request: RunnerRequest,
+        cancellation: &CancellationToken,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<RunnerOutcome, RunnerError>;
     /// 生成“一键在系统终端接管”命令，不强迫用户在 App 内完成所有重度终端操作。
     fn terminal_handoff_command(&self, external_session_id: &str) -> Option<String>;
 }

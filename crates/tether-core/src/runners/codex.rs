@@ -1,0 +1,554 @@
+use super::{find_binary, shell_quote};
+use crate::{
+    process::CliProcess, AccessMode, AgentRunner, CancellationToken, RunnerError, RunnerEvent,
+    RunnerInfo, RunnerOutcome, RunnerRequest, SessionEventKind,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeSet, HashSet},
+    env, fs,
+    io::{self, BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+pub struct CodexRunner;
+
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+impl AgentRunner for CodexRunner {
+    fn id(&self) -> &'static str {
+        "codex"
+    }
+
+    fn detect(&self) -> RunnerInfo {
+        let binary_path = binary_path();
+        let detected_models = env::var_os("CODEX_HOME")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| env::home_dir().map(|home| home.join(".codex")))
+            .map(|path| detect_models(&path))
+            .unwrap_or_default();
+        RunnerInfo {
+            id: self.id().into(),
+            display_name: "Codex".into(),
+            available: binary_path.is_some(),
+            binary_path,
+            detected_models,
+        }
+    }
+
+    fn run(
+        &self,
+        request: RunnerRequest,
+        cancellation: &CancellationToken,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<RunnerOutcome, RunnerError> {
+        let binary = binary_path().ok_or_else(|| RunnerError::BinaryNotFound(self.id().into()))?;
+        let mut command = Command::new(binary);
+        command
+            .current_dir(&request.workspace_path)
+            .args(["app-server", "--listen", "stdio://"])
+            .stdin(Stdio::piped());
+        let Some(mut process) = CliProcess::spawn(command, cancellation, SHUTDOWN_GRACE)? else {
+            return Ok(RunnerOutcome::Cancelled);
+        };
+        let stdout = process.stdout.take().expect("已配置 stdout 管道");
+        let (send, output) = mpsc::sync_channel(32);
+        thread::Builder::new().spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        })?;
+        let result = run_rpc(
+            &request,
+            process.stdin.as_mut().expect("已配置 stdin 管道"),
+            output,
+            cancellation,
+            emit,
+        );
+        // turn/completed 之后关闭 stdin，让 app-server 完成会话收尾。
+        process.wait_for_exit(SHUTDOWN_GRACE)?;
+        if cancellation.is_cancelled() {
+            return Ok(RunnerOutcome::Cancelled);
+        }
+        result
+    }
+
+    fn terminal_handoff_command(&self, external_session_id: &str) -> Option<String> {
+        Some(format!(
+            "codex resume -- {}",
+            shell_quote(external_session_id)
+        ))
+    }
+}
+
+fn binary_path() -> Option<PathBuf> {
+    find_binary("codex", Some(PathBuf::from("/opt/homebrew/bin/codex")))
+}
+
+fn detect_models(directory: &Path) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Cache {
+        models: Vec<Model>,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        slug: String,
+    }
+    #[derive(Deserialize)]
+    struct Config {
+        model: Option<String>,
+    }
+
+    if let Some(cache) = fs::read(directory.join("models_cache.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
+    {
+        let models: Vec<_> = cache
+            .models
+            .into_iter()
+            .map(|model| model.slug)
+            .filter(|slug| !slug.is_empty())
+            .collect();
+        if !models.is_empty() {
+            return models;
+        }
+    }
+    fs::read_to_string(directory.join("config.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<Config>(&text).ok())
+        .and_then(|config| config.model)
+        .filter(|model| !model.is_empty())
+        .into_iter()
+        .collect()
+}
+
+fn run_rpc(
+    request: &RunnerRequest,
+    mut input: impl Write,
+    output: mpsc::Receiver<io::Result<String>>,
+    cancellation: &CancellationToken,
+    emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+) -> Result<RunnerOutcome, RunnerError> {
+    let cwd = request
+        .workspace_path
+        .to_str()
+        .ok_or_else(|| RunnerError::Runtime("Codex 工作区路径必须是 UTF-8".into()))?;
+    send_rpc(
+        &mut input,
+        json!({
+            "id": "initialize",
+            "method": "initialize",
+            "params": {"clientInfo": {"name": "tether", "title": "Tether", "version": env!("CARGO_PKG_VERSION")}}
+        }),
+    )?;
+    let mut turn: Option<CodexTurn> = None;
+    let mut cancel_deadline = None;
+    let mut interrupt_sent = false;
+    loop {
+        if cancellation.is_cancelled() {
+            let Some(turn) = &turn else {
+                return Ok(RunnerOutcome::Cancelled);
+            };
+            let deadline = cancel_deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_GRACE);
+            if Instant::now() >= *deadline {
+                return Ok(RunnerOutcome::Cancelled);
+            }
+            if let (false, Some(turn_id)) = (interrupt_sent, &turn.turn_id) {
+                send_rpc(
+                    &mut input,
+                    json!({
+                        "id": "interrupt",
+                        "method": "turn/interrupt",
+                        "params": {"threadId": turn.thread_id, "turnId": turn_id}
+                    }),
+                )?;
+                interrupt_sent = true;
+            }
+        }
+        let line = match output.recv_timeout(Duration::from_millis(25)) {
+            Ok(line) => line?,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let message: RpcMessage = serde_json::from_str(&line)?;
+        match (message.method.as_deref(), message.id) {
+            (Some(method), Some(id)) => {
+                let response = match method {
+                    "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                        json!({"id": id, "result": {"decision": "decline"}})
+                    }
+                    "item/permissions/requestApproval" => {
+                        json!({"id": id, "result": {"permissions": {}, "scope": "turn"}})
+                    }
+                    "mcpServer/elicitation/request" => {
+                        json!({"id": id, "result": {"action": "decline", "content": null, "_meta": null}})
+                    }
+                    "item/tool/requestUserInput" => json!({"id": id, "result": {"answers": {}}}),
+                    _ => {
+                        json!({"id": id, "error": {"code": -32601, "message": "Unsupported request"}})
+                    }
+                };
+                send_rpc(&mut input, response)?;
+            }
+            (Some(method), None) => {
+                if let Some(turn) = &mut turn {
+                    if let Some(outcome) = turn.on_notification(method, message.params, emit)? {
+                        return Ok(outcome);
+                    }
+                }
+            }
+            (None, Some(id)) => {
+                if let Some(error) = message.error {
+                    return Err(RunnerError::Runtime(format!(
+                        "Codex {id}: {}",
+                        error.message
+                    )));
+                }
+                match id.as_str() {
+                    Some("initialize") => {
+                        send_rpc(&mut input, json!({"method": "initialized"}))?;
+                        send_rpc(&mut input, thread_request(request, cwd))?;
+                    }
+                    Some("thread") => {
+                        let response: ThreadResponse = serde_json::from_value(message.result)?;
+                        let thread_id = response.thread.id;
+                        emit(RunnerEvent::ExternalSessionId(thread_id.clone()))?;
+                        if cancellation.is_cancelled() {
+                            return Ok(RunnerOutcome::Cancelled);
+                        }
+                        send_rpc(&mut input, turn_request(request, cwd, &thread_id))?;
+                        turn = Some(CodexTurn {
+                            thread_id,
+                            ..Default::default()
+                        });
+                    }
+                    Some("turn") => {
+                        if let Some(turn) = &mut turn {
+                            let response: TurnResponse = serde_json::from_value(message.result)?;
+                            turn.turn_id = Some(response.turn.id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    if cancellation.is_cancelled() {
+        Ok(RunnerOutcome::Cancelled)
+    } else {
+        let error = turn.and_then(|turn| turn.error);
+        Err(RunnerError::Runtime(error.unwrap_or_else(|| {
+            "Codex app-server 在收到 turn/completed 前结束输出".into()
+        })))
+    }
+}
+
+fn send_rpc(input: &mut impl Write, message: Value) -> Result<(), RunnerError> {
+    let mut line = serde_json::to_vec(&message)?;
+    line.push(b'\n');
+    input.write_all(&line)?;
+    input.flush()?;
+    Ok(())
+}
+
+fn thread_request(request: &RunnerRequest, cwd: &str) -> Value {
+    let sandbox = match request.access_mode {
+        AccessMode::ReadOnly => "read-only",
+        AccessMode::AutoExecute => "workspace-write",
+    };
+    let mut params = json!({
+        "cwd": cwd,
+        "model": request.model,
+        "approvalPolicy": "never",
+        "sandbox": sandbox,
+    });
+    let method = if let Some(id) = &request.external_session_id {
+        params["threadId"] = json!(id);
+        params["excludeTurns"] = json!(true);
+        "thread/resume"
+    } else {
+        params["ephemeral"] = json!(false);
+        "thread/start"
+    };
+    json!({"id": "thread", "method": method, "params": params})
+}
+
+fn turn_request(request: &RunnerRequest, cwd: &str, thread_id: &str) -> Value {
+    let sandbox = match request.access_mode {
+        AccessMode::ReadOnly => json!({"type": "readOnly", "networkAccess": false}),
+        AccessMode::AutoExecute => json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": false,
+            "excludeSlashTmp": false
+        }),
+    };
+    json!({"id": "turn", "method": "turn/start", "params": {
+        "threadId": thread_id,
+        "input": [{"type": "text", "text": request.prompt, "text_elements": []}],
+        "cwd": cwd,
+        "approvalPolicy": "never",
+        "sandboxPolicy": sandbox,
+        "effort": request.thinking_level,
+    }})
+}
+
+#[derive(Deserialize)]
+struct RpcMessage {
+    id: Option<Value>,
+    method: Option<String>,
+    error: Option<RpcError>,
+    #[serde(default)]
+    result: Value,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Deserialize)]
+struct RpcError {
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct ThreadResponse {
+    thread: ResourceId,
+}
+
+#[derive(Deserialize)]
+struct TurnResponse {
+    turn: ResourceId,
+}
+
+#[derive(Deserialize)]
+struct ResourceId {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Delta {
+    item_id: String,
+    delta: String,
+}
+
+#[derive(Deserialize)]
+struct ItemUpdate {
+    item: Item,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum Item {
+    AgentMessage {
+        id: String,
+        text: String,
+    },
+    Reasoning {
+        id: String,
+        summary: Vec<String>,
+    },
+    CommandExecution {
+        command: String,
+        status: String,
+        exit_code: Option<i64>,
+    },
+    FileChange {
+        changes: Vec<FileChange>,
+        status: String,
+    },
+    McpToolCall {
+        server: String,
+        tool: String,
+        status: String,
+    },
+    DynamicToolCall {
+        tool: String,
+        status: String,
+    },
+    CollabAgentToolCall {
+        tool: String,
+        status: String,
+    },
+    WebSearch {
+        query: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+struct FileChange {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct TurnCompleted {
+    turn: TurnResult,
+}
+
+#[derive(Deserialize)]
+struct TurnResult {
+    status: String,
+    error: Option<RpcError>,
+}
+
+#[derive(Default)]
+struct CodexTurn {
+    thread_id: String,
+    turn_id: Option<String>,
+    streamed_messages: HashSet<String>,
+    streamed_summaries: HashSet<String>,
+    changed_files: BTreeSet<String>,
+    error: Option<String>,
+}
+
+impl CodexTurn {
+    fn on_notification(
+        &mut self,
+        method: &str,
+        params: Value,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<Option<RunnerOutcome>, RunnerError> {
+        if params["threadId"].as_str() != Some(&self.thread_id) {
+            return Ok(None);
+        }
+        let turn_id = params["turnId"]
+            .as_str()
+            .or_else(|| params["turn"]["id"].as_str());
+        if let (Some(expected), Some(id)) = (&self.turn_id, turn_id) {
+            if expected != id {
+                return Ok(None);
+            }
+        }
+        let kind = match method {
+            "turn/started" => {
+                self.turn_id = turn_id.map(str::to_owned);
+                None
+            }
+            "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" => {
+                let Delta { item_id, delta } = serde_json::from_value(params)?;
+                if delta.is_empty() {
+                    return Ok(None);
+                }
+                if method == "item/agentMessage/delta" {
+                    self.streamed_messages.insert(item_id);
+                    Some(SessionEventKind::AssistantDelta { text: delta })
+                } else {
+                    self.streamed_summaries.insert(item_id);
+                    Some(SessionEventKind::ThoughtDelta { text: delta })
+                }
+            }
+            "item/started" | "item/completed" => {
+                let ItemUpdate { item } = serde_json::from_value(params)?;
+                self.on_item(item, method == "item/completed")
+            }
+            "error" => {
+                if params["willRetry"].as_bool() == Some(false) {
+                    self.error = params["error"]["message"].as_str().map(str::to_owned);
+                }
+                None
+            }
+            "turn/completed" => {
+                let TurnCompleted { turn } = serde_json::from_value(params)?;
+                return match turn.status.as_str() {
+                    "completed" => Ok(Some(RunnerOutcome::Completed {
+                        summary: "Codex 已完成".into(),
+                        changed_files: std::mem::take(&mut self.changed_files)
+                            .into_iter()
+                            .collect(),
+                    })),
+                    "interrupted" => Ok(Some(RunnerOutcome::Cancelled)),
+                    _ => Err(RunnerError::Runtime(
+                        turn.error
+                            .map(|error| error.message)
+                            .or_else(|| self.error.take())
+                            .unwrap_or_else(|| format!("Codex 返回状态 {}", turn.status)),
+                    )),
+                };
+            }
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            emit(RunnerEvent::Progress(kind))?;
+        }
+        Ok(None)
+    }
+
+    fn on_item(&mut self, item: Item, completed: bool) -> Option<SessionEventKind> {
+        let (tool_name, summary, ok) = match item {
+            Item::AgentMessage { id, text }
+                if completed && !text.is_empty() && !self.streamed_messages.remove(&id) =>
+            {
+                return Some(SessionEventKind::AssistantDelta { text });
+            }
+            Item::Reasoning { id, summary }
+                if completed && !summary.is_empty() && !self.streamed_summaries.remove(&id) =>
+            {
+                return Some(SessionEventKind::ThoughtDelta {
+                    text: summary.join("\n"),
+                });
+            }
+            Item::CommandExecution {
+                command,
+                status,
+                exit_code,
+            } => (
+                "commandExecution".into(),
+                command,
+                completed.then(|| status == "completed" && exit_code.unwrap_or_default() == 0),
+            ),
+            Item::FileChange { changes, status } => {
+                let paths: Vec<_> = changes.into_iter().map(|change| change.path).collect();
+                let ok = completed.then(|| status == "completed");
+                if ok == Some(true) {
+                    self.changed_files.extend(paths.iter().cloned());
+                }
+                ("fileChange".into(), paths.join("\n"), ok)
+            }
+            Item::McpToolCall {
+                server,
+                tool,
+                status,
+            } => (
+                format!("{server}/{tool}"),
+                String::new(),
+                completed.then(|| status == "completed"),
+            ),
+            Item::DynamicToolCall { tool, status } | Item::CollabAgentToolCall { tool, status } => {
+                (
+                    tool,
+                    String::new(),
+                    completed.then(|| status == "completed"),
+                )
+            }
+            Item::WebSearch { query } => ("webSearch".into(), query, completed.then_some(true)),
+            _ => return None,
+        };
+        Some(SessionEventKind::ToolCall {
+            tool_name,
+            summary,
+            ok,
+        })
+    }
+}

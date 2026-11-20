@@ -1,0 +1,36 @@
+use crate::{RunnerInfo, Session, SessionEvent};
+use std::sync::{mpsc, Mutex};
+
+#[derive(Debug, Clone)]
+pub enum RuntimeEvent {
+    SessionUpserted(Session),
+    SessionEventAppended(SessionEvent),
+    WorkspaceChanged,
+    RunnerListUpdated(Vec<RunnerInfo>),
+    RequestPersistenceFailed {
+        session_id: String,
+        request_id: String,
+        message: String,
+    },
+}
+
+/// 每个订阅者独立接收订阅之后发布的事件。历史事件可从 SQLite 读取。
+#[derive(Default)]
+pub struct EventBus {
+    subscribers: Mutex<Vec<mpsc::Sender<RuntimeEvent>>>,
+}
+
+impl EventBus {
+    pub fn subscribe(&self) -> mpsc::Receiver<RuntimeEvent> {
+        let (sender, receiver) = mpsc::channel();
+        self.subscribers.lock().unwrap().push(sender);
+        receiver
+    }
+
+    pub(crate) fn publish(&self, event: RuntimeEvent) {
+        self.subscribers
+            .lock()
+            .unwrap()
+            .retain(|sender| sender.send(event.clone()).is_ok());
+    }
+}

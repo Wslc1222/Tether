@@ -1,0 +1,332 @@
+use super::{find_binary, shell_quote};
+use crate::{
+    process::CliProcess, AccessMode, AgentRunner, CancellationToken, RunnerError, RunnerEvent,
+    RunnerInfo, RunnerOutcome, RunnerRequest, SessionEventKind,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    collections::HashSet,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+pub struct AgyRunner;
+
+impl AgentRunner for AgyRunner {
+    fn id(&self) -> &'static str {
+        "agy"
+    }
+
+    fn detect(&self) -> RunnerInfo {
+        let binary_path = binary_path();
+        let detected_models = binary_path
+            .as_deref()
+            .and_then(|path| probe_models(path, Duration::from_secs(2)))
+            .unwrap_or_default();
+        RunnerInfo {
+            id: self.id().into(),
+            display_name: "Antigravity".into(),
+            available: binary_path.is_some(),
+            binary_path,
+            detected_models,
+        }
+    }
+
+    fn run(
+        &self,
+        request: RunnerRequest,
+        cancellation: &CancellationToken,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<RunnerOutcome, RunnerError> {
+        let binary = binary_path().ok_or_else(|| RunnerError::BinaryNotFound(self.id().into()))?;
+        let Some(mut process) = CliProcess::spawn(
+            prompt_command(&binary, &request),
+            cancellation,
+            Duration::ZERO,
+        )?
+        else {
+            return Ok(RunnerOutcome::Cancelled);
+        };
+        let output = BufReader::new(process.stdout.as_mut().expect("已配置 stdout 管道"));
+        let result = read_stream(output, cancellation, emit);
+        let status = process.wait_for_exit(Duration::from_secs(1))?;
+        if cancellation.is_cancelled() {
+            return Ok(RunnerOutcome::Cancelled);
+        }
+        if let (Ok(RunnerOutcome::Completed { .. }), Some(status)) = (&result, status) {
+            if !status.success() {
+                return Err(RunnerError::Runtime(format!("agy 退出异常（{status}）")));
+            }
+        }
+        result
+    }
+
+    fn terminal_handoff_command(&self, external_session_id: &str) -> Option<String> {
+        Some(format!(
+            "agy --conversation {}",
+            shell_quote(external_session_id)
+        ))
+    }
+}
+
+fn binary_path() -> Option<PathBuf> {
+    find_binary(
+        "agy",
+        std::env::home_dir().map(|home| home.join(".local/bin/agy")),
+    )
+}
+
+fn prompt_command(binary: &Path, request: &RunnerRequest) -> Command {
+    let mode = match request.access_mode {
+        AccessMode::ReadOnly => "plan",
+        AccessMode::AutoExecute => "auto",
+    };
+    let mut command = Command::new(binary);
+    command
+        .current_dir(&request.workspace_path)
+        .stdin(Stdio::null())
+        .args([
+            "-p",
+            &request.prompt,
+            "--output-format",
+            "stream-json",
+            "--mode",
+            mode,
+            "--sandbox",
+        ]);
+    if let Some(id) = &request.external_session_id {
+        command.args(["--conversation", id]);
+    }
+    if let Some(model) = &request.model {
+        command.args(["--model", model]);
+    }
+    if let Some(effort) = &request.thinking_level {
+        command.args(["--effort", effort]);
+    }
+    command
+}
+
+fn probe_models(binary: &Path, timeout: Duration) -> Option<Vec<String>> {
+    let start = Instant::now();
+    let mut command = Command::new(binary);
+    command
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .stdin(Stdio::null())
+        .args(["--output-format", "json", "models"]);
+    let cancellation = CancellationToken::default();
+    let mut process = CliProcess::spawn(command, &cancellation, Duration::ZERO).ok()??;
+    let mut stdout = process.stdout.take()?;
+    let (send, receive) = mpsc::channel();
+    thread::Builder::new()
+        .spawn(move || {
+            let mut output = Vec::new();
+            let result = stdout.read_to_end(&mut output).map(|_| output);
+            let _ = send.send(result);
+        })
+        .ok()?;
+    let output = receive
+        .recv_timeout(timeout.saturating_sub(start.elapsed()))
+        .ok()?
+        .ok()?;
+    let status = process
+        .wait_for_exit(timeout.saturating_sub(start.elapsed()))
+        .ok()??;
+    if !status.success() {
+        return None;
+    }
+    let result: Value = serde_json::from_slice(&output).ok()?;
+    Some(
+        result
+            .pointer("/command/data/models")?
+            .as_array()?
+            .iter()
+            .filter_map(|model| model["id"].as_str().filter(|id| !id.is_empty()))
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum StreamEvent {
+    Init {
+        #[serde(alias = "session_id")]
+        conversation_id: Option<String>,
+        init: Option<Conversation>,
+    },
+    StepUpdate {
+        step_update: Step,
+    },
+    Result {
+        result: PrintResult,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+struct Conversation {
+    #[serde(alias = "session_id")]
+    conversation_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Step {
+    #[serde(alias = "session_id")]
+    conversation_id: Option<String>,
+    step_index: u64,
+    step_type: String,
+    state: String,
+    text_delta: Option<String>,
+    thinking_summary: Option<String>,
+    tool_name: Option<String>,
+    tool_info: Option<ToolInfo>,
+}
+
+#[derive(Deserialize)]
+struct ToolInfo {
+    name: Option<String>,
+    parameters: Option<Value>,
+    error: Option<ToolError>,
+}
+
+#[derive(Deserialize)]
+struct ToolError {
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PrintResult {
+    #[serde(alias = "session_id")]
+    conversation_id: Option<String>,
+    status: String,
+    response: Option<String>,
+    error: Option<String>,
+    finished_reason: Option<String>,
+}
+
+fn read_stream(
+    output: impl BufRead,
+    cancellation: &CancellationToken,
+    emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+) -> Result<RunnerOutcome, RunnerError> {
+    let mut conversation_id = None;
+    let mut has_assistant_delta = false;
+    let mut tools = HashSet::new();
+    for line in output.split(b'\n') {
+        if cancellation.is_cancelled() {
+            return Ok(RunnerOutcome::Cancelled);
+        }
+        let Ok(event) = serde_json::from_slice::<StreamEvent>(&line?) else {
+            continue;
+        };
+        let id = match &event {
+            StreamEvent::Init {
+                conversation_id,
+                init,
+            } => conversation_id
+                .as_deref()
+                .or_else(|| init.as_ref()?.conversation_id.as_deref()),
+            StreamEvent::StepUpdate { step_update } => step_update.conversation_id.as_deref(),
+            StreamEvent::Result { result } => result.conversation_id.as_deref(),
+            StreamEvent::Unknown => None,
+        };
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            if conversation_id.as_deref() != Some(id) {
+                conversation_id = Some(id.to_owned());
+                emit(RunnerEvent::ExternalSessionId(id.into()))?;
+            }
+        }
+        match event {
+            StreamEvent::StepUpdate { step_update: step } => {
+                if let Some(text) = step.thinking_summary.filter(|text| !text.is_empty()) {
+                    emit(RunnerEvent::Progress(SessionEventKind::ThoughtDelta {
+                        text,
+                    }))?;
+                }
+                let text = step.text_delta.filter(|text| !text.is_empty());
+                let progress = match step.step_type.as_str() {
+                    "agent_response" => text.map(|text| {
+                        has_assistant_delta = true;
+                        SessionEventKind::AssistantDelta { text }
+                    }),
+                    "thinking" | "reasoning" | "thought" => {
+                        text.map(|text| SessionEventKind::ThoughtDelta { text })
+                    }
+                    "tool" => {
+                        let info = step.tool_info.as_ref();
+                        let Some(tool_name) = step
+                            .tool_name
+                            .or_else(|| info.and_then(|info| info.name.clone()))
+                        else {
+                            continue;
+                        };
+                        let error = info.and_then(|info| info.error.as_ref());
+                        let ok = match step.state.as_str() {
+                            "DONE" => Some(error.is_none()),
+                            "ACTIVE" if tools.insert(step.step_index) => None,
+                            _ => continue,
+                        };
+                        let summary = error
+                            .and_then(|error| error.message.clone())
+                            .or_else(|| {
+                                let parameters = info?.parameters.as_ref()?;
+                                ["CommandLine", "TargetFile", "AbsolutePath"]
+                                    .iter()
+                                    .find_map(|key| parameters[*key].as_str().map(str::to_owned))
+                            })
+                            .unwrap_or_default();
+                        Some(SessionEventKind::ToolCall {
+                            tool_name,
+                            summary,
+                            ok,
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(kind) = progress {
+                    emit(RunnerEvent::Progress(kind))?;
+                }
+            }
+            StreamEvent::Result { result } => {
+                if !has_assistant_delta {
+                    if let Some(text) = result.response.filter(|text| !text.is_empty()) {
+                        emit(RunnerEvent::Progress(SessionEventKind::AssistantDelta {
+                            text,
+                        }))?;
+                    }
+                }
+                return match (result.status.as_str(), result.finished_reason.as_deref()) {
+                    ("CANCELED" | "INTERRUPTED", _) | (_, Some("interrupted")) => {
+                        Ok(RunnerOutcome::Cancelled)
+                    }
+                    ("SUCCESS", None) => Ok(RunnerOutcome::Completed {
+                        summary: "Antigravity 已完成".into(),
+                        changed_files: Vec::new(),
+                    }),
+                    _ => Err(RunnerError::Runtime(
+                        result
+                            .error
+                            .or(result.finished_reason)
+                            .unwrap_or_else(|| format!("agy 返回状态 {}", result.status)),
+                    )),
+                };
+            }
+            StreamEvent::Init { .. } | StreamEvent::Unknown => {}
+        }
+    }
+    if cancellation.is_cancelled() {
+        Ok(RunnerOutcome::Cancelled)
+    } else {
+        Err(RunnerError::Runtime("agy 在收到 result 前结束输出".into()))
+    }
+}

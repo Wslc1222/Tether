@@ -1,0 +1,359 @@
+use super::*;
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(5);
+
+enum Finish {
+    Success,
+    Fail,
+    Panic,
+}
+
+struct Call {
+    request: RunnerRequest,
+    finish: mpsc::Sender<Finish>,
+}
+
+struct MockRunner(mpsc::Sender<Call>);
+
+impl AgentRunner for MockRunner {
+    fn id(&self) -> &'static str {
+        "mock"
+    }
+
+    fn detect(&self) -> RunnerInfo {
+        RunnerInfo {
+            id: self.id().into(),
+            display_name: "Mock".into(),
+            binary_path: None,
+            available: true,
+            detected_models: vec!["test-model".into()],
+        }
+    }
+
+    fn run(
+        &self,
+        request: RunnerRequest,
+        cancellation: &CancellationToken,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<RunnerOutcome, RunnerError> {
+        emit(RunnerEvent::ExternalSessionId(format!(
+            "native-{}",
+            request.session_id
+        )))?;
+        emit(RunnerEvent::Progress(SessionEventKind::ThoughtDelta {
+            text: "检查工作区".into(),
+        }))?;
+        emit(RunnerEvent::Progress(SessionEventKind::AssistantDelta {
+            text: "已读取".into(),
+        }))?;
+        let (finish, ready) = mpsc::channel();
+        self.0.send(Call { request, finish }).unwrap();
+        while !cancellation.is_cancelled() {
+            match ready.recv_timeout(Duration::from_millis(10)) {
+                Ok(Finish::Success) => {
+                    return Ok(RunnerOutcome::Completed {
+                        summary: "完成".into(),
+                        changed_files: vec!["README.md".into()],
+                    })
+                }
+                Ok(Finish::Fail) => return Err(RunnerError::Runtime("测试失败".into())),
+                Ok(Finish::Panic) => panic!("测试 Runner 异常退出"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(RunnerOutcome::Cancelled)
+    }
+
+    fn terminal_handoff_command(&self, external_session_id: &str) -> Option<String> {
+        Some(format!("mock resume {}", shell_quote(external_session_id)))
+    }
+}
+
+fn runtime() -> (TetherRuntime, mpsc::Receiver<Call>) {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let (started, calls) = mpsc::channel();
+    runtime.register_runner(Arc::new(MockRunner(started)));
+    (runtime, calls)
+}
+
+fn next_event(
+    events: &mpsc::Receiver<RuntimeEvent>,
+    matches: impl Fn(&RuntimeEvent) -> bool,
+) -> RuntimeEvent {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let event = events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("未收到预期的运行时事件");
+        if matches(&event) {
+            return event;
+        }
+    }
+}
+
+fn wait_status(events: &mpsc::Receiver<RuntimeEvent>, id: &str, status: SessionStatus) {
+    next_event(events, |event| {
+        matches!(event,
+            RuntimeEvent::SessionUpserted(session) if session.id == id && session.status == status
+        )
+    });
+}
+
+fn create_session(runtime: &TetherRuntime, workspace_id: &str, origin: SessionOrigin) -> Session {
+    runtime
+        .create_session(
+            workspace_id,
+            "mock",
+            origin,
+            "测试会话",
+            Some("test-model".into()),
+            Some("high".into()),
+        )
+        .unwrap()
+}
+
+#[test]
+fn parallel_sessions_stream_to_every_subscriber_and_resume_with_native_id() {
+    let (runtime, calls) = runtime();
+    let left = runtime.subscribe();
+    let right = runtime.subscribe();
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("repo with quote's");
+    fs::create_dir(&project).unwrap();
+    let workspace = runtime
+        .add_workspace(&project, AccessMode::ReadOnly)
+        .unwrap();
+    assert_eq!(runtime.detect_runners()[0].detected_models, ["test-model"]);
+    next_event(
+        &left,
+        |event| matches!(event, RuntimeEvent::RunnerListUpdated(info) if info[0].id == "mock"),
+    );
+    let first = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let second = create_session(
+        &runtime,
+        &workspace.id,
+        SessionOrigin::Brain {
+            brain_id: "brain".into(),
+        },
+    );
+    assert!(runtime.terminal_handoff_command(&first.id).is_none());
+    let first_request = runtime
+        .send_prompt(&first.id, "本地", "读取 README")
+        .unwrap();
+    let first_call = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(first_call.request.request_id, first_request);
+    assert_eq!(first_call.request.workspace_path, workspace.path);
+    assert_eq!(first_call.request.access_mode, AccessMode::ReadOnly);
+    assert_eq!(first_call.request.model.as_deref(), Some("test-model"));
+    assert_eq!(first_call.request.thinking_level.as_deref(), Some("high"));
+    assert!(first_call.request.external_session_id.is_none());
+    assert!(matches!(
+        runtime.send_prompt(&first.id, "本地", "重复请求"),
+        Err(RuntimeError::SessionBusy(id)) if id == first.id
+    ));
+
+    let second_request = runtime
+        .send_prompt(&second.id, "brain", "查看测试")
+        .unwrap();
+    let second_call = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(second_call.request.request_id, second_request);
+    assert_eq!(
+        runtime.get_session(&second.id).unwrap().unwrap().status,
+        SessionStatus::Running
+    );
+    let stored = runtime.list_session_events(&first.id).unwrap();
+    assert_eq!(stored.len(), 3);
+    assert!(matches!(&stored[0].kind,
+        SessionEventKind::Prompt { sender, text } if sender == "本地" && text == "读取 README"
+    ));
+    for subscriber in [&left, &right] {
+        next_event(subscriber, |event| {
+            matches!(event,
+                RuntimeEvent::SessionEventAppended(event) if event.id == stored[0].id
+            )
+        });
+        wait_status(subscriber, &first.id, SessionStatus::Running);
+        next_event(subscriber, |event| {
+            matches!(event,
+                RuntimeEvent::SessionEventAppended(event) if event.id == stored[2].id
+            )
+        });
+    }
+    let active = runtime.get_session(&first.id).unwrap().unwrap();
+    let native_id = format!("native-{}", first.id);
+    assert_eq!(
+        active.external_session_id.as_deref(),
+        Some(native_id.as_str())
+    );
+    assert_eq!(
+        runtime.terminal_handoff_command(&first.id).unwrap(),
+        format!(
+            "cd {} && mock resume '{native_id}'",
+            shell_quote(workspace.path.to_str().unwrap())
+        )
+    );
+
+    first_call.finish.send(Finish::Success).unwrap();
+    wait_status(&left, &first.id, SessionStatus::Completed);
+    assert_eq!(
+        runtime.get_session(&second.id).unwrap().unwrap().status,
+        SessionStatus::Running
+    );
+    second_call.finish.send(Finish::Success).unwrap();
+    wait_status(&left, &second.id, SessionStatus::Completed);
+    wait_status(&right, &first.id, SessionStatus::Completed);
+    runtime
+        .set_workspace_access_mode(&workspace.id, AccessMode::AutoExecute)
+        .unwrap();
+
+    let follow_up = runtime
+        .send_prompt(&first.id, "本地", "再核对一次")
+        .unwrap();
+    let call = calls.recv_timeout(WAIT).unwrap();
+    assert_ne!(follow_up, first_request);
+    assert_eq!(
+        call.request.external_session_id.as_deref(),
+        Some(native_id.as_str())
+    );
+    assert_eq!(call.request.access_mode, AccessMode::AutoExecute);
+    call.finish.send(Finish::Success).unwrap();
+    wait_status(&left, &first.id, SessionStatus::Completed);
+    let stored = runtime.list_session_events(&first.id).unwrap();
+    assert_eq!(stored.len(), 8);
+    assert!(
+        matches!(&stored[7].kind, SessionEventKind::Completed { changed_files, .. } if changed_files == &["README.md"])
+    );
+    assert_eq!(stored[7].request_id.as_deref(), Some(follow_up.as_str()));
+}
+
+#[test]
+fn cancels_by_request_and_session_and_releases_busy_workspace() {
+    let (runtime, calls) = runtime();
+    let events = runtime.subscribe();
+    let directory = tempfile::tempdir().unwrap();
+    let work = runtime
+        .add_workspace(directory.path(), AccessMode::AutoExecute)
+        .unwrap();
+    let first = create_session(&runtime, &work.id, SessionOrigin::Local);
+    let second = create_session(&runtime, &work.id, SessionOrigin::Local);
+
+    let request_id = runtime.send_prompt(&first.id, "本地", "第一轮").unwrap();
+    let _first_call = calls.recv_timeout(WAIT).unwrap();
+    runtime
+        .send_prompt(&second.id, "本地", "第二个会话")
+        .unwrap();
+    let _second_call = calls.recv_timeout(WAIT).unwrap();
+    assert!(matches!(
+        runtime.remove_workspace(&work.id),
+        Err(RuntimeError::WorkspaceBusy(_))
+    ));
+    assert!(matches!(
+        runtime.set_workspace_access_mode(&work.id, AccessMode::ReadOnly),
+        Err(RuntimeError::WorkspaceBusy(_))
+    ));
+    assert!(runtime.cancel_request(&request_id));
+    wait_status(&events, &first.id, SessionStatus::Cancelled);
+    assert!(!runtime.cancel_request(&request_id));
+    assert_eq!(
+        runtime.get_session(&second.id).unwrap().unwrap().status,
+        SessionStatus::Running
+    );
+    assert!(runtime.cancel_session(&second.id));
+    wait_status(&events, &second.id, SessionStatus::Cancelled);
+    assert!(!runtime.cancel_session(&second.id));
+    assert!(matches!(
+        runtime
+            .list_session_events(&first.id)
+            .unwrap()
+            .last()
+            .unwrap()
+            .kind,
+        SessionEventKind::Cancelled
+    ));
+    runtime
+        .set_workspace_access_mode(&work.id, AccessMode::ReadOnly)
+        .unwrap();
+    runtime.remove_workspace(&work.id).unwrap();
+    assert!(runtime.list_workspaces().unwrap().is_empty());
+    assert!(runtime.list_sessions().unwrap().is_empty());
+}
+
+#[test]
+fn failed_and_panicking_runners_release_the_session_for_retry() {
+    let (runtime, calls) = runtime();
+    let events = runtime.subscribe();
+    let directory = tempfile::tempdir().unwrap();
+    let work = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &work.id, SessionOrigin::Local);
+    for (finish, message) in [
+        (Finish::Fail, "测试失败"),
+        (Finish::Panic, "Runner 异常退出"),
+    ] {
+        let request = runtime
+            .send_prompt(&session.id, "本地", "尝试执行")
+            .unwrap();
+        calls
+            .recv_timeout(WAIT)
+            .unwrap()
+            .finish
+            .send(finish)
+            .unwrap();
+        wait_status(&events, &session.id, SessionStatus::Failed);
+        let timeline = runtime.list_session_events(&session.id).unwrap();
+        let last = timeline.last().unwrap();
+        assert_eq!(last.request_id.as_deref(), Some(request.as_str()));
+        assert!(
+            matches!(&last.kind, SessionEventKind::Failed { message: error } if error.contains(message))
+        );
+    }
+    runtime.send_prompt(&session.id, "本地", "重试").unwrap();
+    let call = calls.recv_timeout(WAIT).unwrap();
+    assert!(call.request.external_session_id.is_some());
+    call.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &session.id, SessionStatus::Completed);
+}
+
+#[test]
+fn validates_workspace_paths_and_requires_registered_runners() {
+    let (runtime, _) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let file = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+    assert!(matches!(
+        runtime.add_workspace(file.path(), AccessMode::ReadOnly),
+        Err(RuntimeError::NotDirectory(_))
+    ));
+    assert!(matches!(
+        runtime.add_workspace(directory.path().join("missing"), AccessMode::ReadOnly),
+        Err(RuntimeError::WorkspacePath { .. })
+    ));
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    assert!(matches!(
+        runtime.add_workspace(directory.path().join("."), AccessMode::ReadOnly),
+        Err(RuntimeError::WorkspaceAlreadyAdded(_))
+    ));
+    assert!(matches!(
+        runtime.create_session(
+            &workspace.id,
+            "unknown",
+            SessionOrigin::Local,
+            "测试",
+            None,
+            None
+        ),
+        Err(RuntimeError::RunnerNotRegistered(_))
+    ));
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    drop(file);
+    drop(directory);
+    assert!(matches!(
+        runtime.send_prompt(&session.id, "本地", "开始"),
+        Err(RuntimeError::WorkspacePath { .. })
+    ));
+    assert!(runtime.list_session_events(&session.id).unwrap().is_empty());
+}

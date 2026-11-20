@@ -1,0 +1,250 @@
+use super::{super::request, *};
+
+fn output_from(lines: &str) -> mpsc::Receiver<io::Result<String>> {
+    let (send, output) = mpsc::channel();
+    for line in lines.lines() {
+        send.send(Ok(line.into())).unwrap();
+    }
+    output
+}
+
+#[test]
+fn streams_app_server_events_and_sends_read_only_turn_parameters() {
+    // Codex 0.171.0 app-server 的 JSONL 消息结构。省略本测试无需读取的字段。
+    let output = r#"
+{"id":"initialize","result":{"userAgent":"codex/0.171.0"}}
+{"method":"thread/started","params":{"thread":{"id":"codex-thread"}}}
+{"id":"thread","result":{"thread":{"id":"codex-thread"}}}
+{"id":"turn","result":{"turn":{"id":"current","status":"inProgress"}}}
+{"method":"turn/started","params":{"threadId":"codex-thread","turn":{"id":"current","status":"inProgress"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"unrelated","itemId":"stale","delta":"跳过旧事件"}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"codex-thread","turnId":"current","itemId":"r","delta":"先检查文件","summaryIndex":0}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"current","item":{"id":"r","type":"reasoning","summary":["先检查文件"],"content":[]}}}
+{"method":"item/started","params":{"threadId":"codex-thread","turnId":"current","item":{"id":"c","type":"commandExecution","command":"pwd","status":"inProgress","exitCode":null}}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"current","item":{"id":"c","type":"commandExecution","command":"pwd","status":"completed","exitCode":0}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"current","itemId":"a","delta":"已经"}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"current","item":{"id":"a","type":"agentMessage","text":"已经"}}}
+{"method":"item/completed","params":{"threadId":"codex-thread","turnId":"current","item":{"id":"b","type":"agentMessage","text":"核对完成"}}}
+{"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"current","status":"completed","error":null}}}
+"#;
+    let request = request();
+    let mut messages = Vec::new();
+    let mut events = Vec::new();
+    let result = run_rpc(
+        &request,
+        &mut messages,
+        output_from(output),
+        &CancellationToken::default(),
+        &mut |event| {
+            events.push(event);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(result, RunnerOutcome::Completed { changed_files, .. } if changed_files.is_empty())
+    );
+    assert!(matches!(&events[..], [
+        RunnerEvent::ExternalSessionId(id),
+        RunnerEvent::Progress(SessionEventKind::ThoughtDelta { text: thought }),
+        RunnerEvent::Progress(SessionEventKind::ToolCall { ok: None, .. }),
+        RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name, summary, ok: Some(true) }),
+        RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: first }),
+        RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: last }),
+    ] if id == "codex-thread" && thought == "先检查文件" && tool_name == "commandExecution"
+        && summary == "pwd" && first == "已经" && last == "核对完成"));
+
+    let rpc: Vec<Value> = messages
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert_eq!(rpc[0]["method"], "initialize");
+    assert_eq!(rpc[1], json!({"method": "initialized"}));
+    assert_eq!(rpc[2]["method"], "thread/start");
+    let cwd = request.workspace_path.to_str().unwrap();
+    assert_eq!(
+        rpc[2]["params"],
+        json!({
+            "cwd": cwd, "sandbox": "read-only", "model": "test-model", "approvalPolicy": "never", "ephemeral": false
+        })
+    );
+    assert_eq!(rpc[3]["method"], "turn/start");
+    assert_eq!(
+        rpc[3]["params"],
+        json!({
+            "threadId": "codex-thread", "cwd": cwd, "approvalPolicy": "never", "effort": "high",
+            "input": [{"type": "text", "text": request.prompt, "text_elements": []}],
+            "sandboxPolicy": {"type": "readOnly", "networkAccess": false}
+        })
+    );
+}
+
+#[test]
+fn resumes_existing_thread_without_history_payload_and_reports_file_changes() {
+    let mut request = request();
+    request.external_session_id = Some("existing".into());
+    request.access_mode = AccessMode::AutoExecute;
+    let output = r#"
+{"id":"initialize","result":{}}
+{"id":"thread","result":{"thread":{"id":"existing","turns":[]}}}
+{"id":"turn","result":{"turn":{"id":"t","status":"inProgress"}}}
+{"id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"existing","turnId":"t","itemId":"p"}}
+{"method":"item/completed","params":{"threadId":"existing","turnId":"t","item":{"id":"p","type":"fileChange","status":"completed","changes":[{"path":"src/main.rs","diff":"+fn example() {}"}]}}}
+{"method":"item/completed","params":{"threadId":"existing","turnId":"t","item":{"id":"p2","type":"fileChange","status":"declined","changes":[{"path":"other.rs"}]}}}
+{"method":"turn/completed","params":{"threadId":"existing","turn":{"id":"t","status":"completed","error":null}}}
+"#;
+    let mut messages = Vec::new();
+    let outcome = run_rpc(
+        &request,
+        &mut messages,
+        output_from(output),
+        &CancellationToken::default(),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, RunnerOutcome::Completed { changed_files, .. }
+        if changed_files == ["src/main.rs"])
+    );
+    let rpc: Vec<Value> = messages
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert_eq!(rpc[2]["method"], "thread/resume");
+    assert_eq!(rpc[2]["params"]["threadId"], "existing");
+    assert_eq!(rpc[2]["params"]["excludeTurns"], true);
+    assert_eq!(rpc[2]["params"]["sandbox"], "workspace-write");
+    assert_eq!(rpc[3]["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+    assert_eq!(rpc[4], json!({"id": 7, "result": {"decision": "decline"}}));
+    assert_eq!(
+        CodexRunner.terminal_handoff_command("thread'1").unwrap(),
+        "codex resume -- 'thread'\\''1'"
+    );
+}
+
+#[test]
+fn handles_failed_or_interrupted_turns_and_rpc_errors() {
+    let request = request();
+    let token = CancellationToken::default();
+    let prefix = r#"{"id":"initialize","result":{}}
+{"id":"thread","result":{"thread":{"id":"thread"}}}
+{"id":"turn","result":{"turn":{"id":"t","status":"inProgress"}}}
+"#;
+    let fail = format!(
+        "{prefix}{}",
+        r#"{"method":"error","params":{"threadId":"thread","turnId":"t","error":{"message":"模型不可用"},"willRetry":false}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"failed","error":null}}}
+"#
+    );
+    assert!(matches!(
+        run_rpc(&request, Vec::new(), output_from(&fail), &token, &mut |_| Ok(())),
+        Err(RunnerError::Runtime(message)) if message == "模型不可用"
+    ));
+    let interrupted = format!(
+        "{prefix}{}",
+        r#"{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"interrupted","error":null}}}"#
+    );
+    assert!(matches!(
+        run_rpc(
+            &request,
+            Vec::new(),
+            output_from(&interrupted),
+            &token,
+            &mut |_| Ok(())
+        )
+        .unwrap(),
+        RunnerOutcome::Cancelled
+    ));
+    let rpc_error = r#"{"id":"initialize","error":{"code":-32603,"message":"bad config"}}"#;
+    assert!(matches!(
+        run_rpc(&request, Vec::new(), output_from(rpc_error), &token, &mut |_| Ok(())),
+        Err(RunnerError::Runtime(message)) if message.contains("bad config")
+    ));
+    assert!(run_rpc(
+        &request,
+        Vec::new(),
+        output_from(prefix),
+        &token,
+        &mut |_| Ok(())
+    )
+    .is_err());
+}
+
+#[test]
+fn interrupts_active_turn_while_server_is_silent() {
+    struct RpcInput(mpsc::Sender<Value>);
+    impl Write for RpcInput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.send(serde_json::from_slice(bytes).unwrap()).unwrap();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let token = CancellationToken::default();
+    let worker_token = token.clone();
+    let (incoming, output) = mpsc::channel();
+    let (input, outgoing) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        run_rpc(
+            &request(),
+            RpcInput(input),
+            output,
+            &worker_token,
+            &mut |_| Ok(()),
+        )
+    });
+    let next_request = || outgoing.recv_timeout(Duration::from_secs(3)).unwrap();
+    let respond = |message: Value| incoming.send(Ok(message.to_string())).unwrap();
+    assert_eq!(next_request()["method"], "initialize");
+    respond(json!({"id": "initialize", "result": {}}));
+    assert_eq!(next_request()["method"], "initialized");
+    assert_eq!(next_request()["method"], "thread/start");
+    respond(json!({"id": "thread", "result": {"thread": {"id": "native-id"}}}));
+    assert_eq!(next_request()["method"], "turn/start");
+    respond(json!({"id": "turn", "result": {"turn": {"id": "active-turn"}}}));
+    token.cancel();
+    assert_eq!(
+        next_request(),
+        json!({
+            "id": "interrupt", "method": "turn/interrupt",
+            "params": {"threadId": "native-id", "turnId": "active-turn"},
+        })
+    );
+    respond(json!({
+        "method": "turn/completed",
+        "params": {"threadId": "native-id", "turn": {"id": "active-turn", "status": "interrupted"}}
+    }));
+    assert!(matches!(
+        worker.join().unwrap().unwrap(),
+        RunnerOutcome::Cancelled
+    ));
+}
+
+#[test]
+fn detects_cached_model_slugs_and_falls_back_to_root_model_setting() {
+    let directory = tempfile::tempdir().unwrap();
+    assert!(detect_models(directory.path()).is_empty());
+    let config = directory.path().join("config.toml");
+    let cache = directory.path().join("models_cache.json");
+    fs::write(
+        &config,
+        "model = 'config-model' # local default\n[profiles.other]\nmodel = 'ignored'",
+    )
+    .unwrap();
+    assert_eq!(detect_models(directory.path()), ["config-model"]);
+    fs::write(
+        &cache,
+        r#"{"models":[{"slug":"cached-one","display_name":"Test"},{"slug":"cached-two"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        detect_models(directory.path()),
+        ["cached-one", "cached-two"]
+    );
+    fs::write(&cache, "invalid JSON").unwrap();
+    assert_eq!(detect_models(directory.path()), ["config-model"]);
+}

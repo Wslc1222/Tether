@@ -1,0 +1,73 @@
+pub mod agy;
+pub mod codex;
+
+pub use agy::AgyRunner;
+pub use codex::CodexRunner;
+
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
+
+fn find_binary(name: &str, fallback: Option<PathBuf>) -> Option<PathBuf> {
+    let path = env::var_os("PATH").unwrap_or_default();
+    env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .chain(fallback)
+        .find(|path| is_executable(path))
+        .and_then(|path| std::path::absolute(path).ok())
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    metadata.is_file()
+}
+
+pub(crate) fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+fn request() -> crate::RunnerRequest {
+    crate::RunnerRequest {
+        request_id: "tether-request".into(),
+        session_id: "tether-session".into(),
+        external_session_id: None,
+        workspace_path: "/work/测试目录".into(),
+        access_mode: crate::AccessMode::ReadOnly,
+        prompt: "核对 README\n列出测试".into(),
+        model: Some("test-model".into()),
+        thinking_level: Some("high".into()),
+    }
+}
+
+#[cfg(all(test, unix))]
+fn executable(directory: &Path, name: &str, script: &str) -> PathBuf {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let path = directory.join(name);
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn binary_detection_accepts_only_executable_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let name = "m1-test-absent-cli";
+    let path = directory.path().join(name);
+    std::fs::write(&path, "not executable").unwrap();
+    assert!(find_binary(name, Some(path)).is_none());
+    assert!(find_binary(name, Some(directory.path().to_owned())).is_none());
+    let path = executable(directory.path(), name, "#!/bin/sh\nexit 0\n");
+    assert_eq!(find_binary(name, Some(path.clone())), Some(path));
+}
