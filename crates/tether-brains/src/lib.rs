@@ -23,6 +23,7 @@ use tether_core::SessionEvent;
 use thiserror::Error;
 use tokio::sync::watch;
 
+/// 错误会显示在界面上，消息不得包含凭据。
 #[derive(Debug, Error)]
 pub enum BrainError {
     #[error("大脑配置无效: {0}")]
@@ -51,6 +52,7 @@ pub struct BrainStatus {
     pub brain_id: String,
     pub display_name: String,
     pub state: BrainConnectionState,
+    /// 面向用户的连接详情，不得包含凭据。
     pub detail: Option<String>,
 }
 

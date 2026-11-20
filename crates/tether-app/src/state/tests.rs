@@ -12,7 +12,7 @@ use super::*;
 
 const WAIT: Duration = Duration::from_secs(3);
 
-struct TestRunner(mpsc::Sender<mpsc::Sender<()>>);
+struct TestRunner(mpsc::Sender<(RunnerRequest, mpsc::Sender<()>)>);
 
 impl AgentRunner for TestRunner {
     fn id(&self) -> &'static str {
@@ -35,11 +35,17 @@ impl AgentRunner for TestRunner {
         cancellation: &CancellationToken,
         emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
     ) -> Result<RunnerOutcome, RunnerError> {
+        if request.external_session_id.is_none() {
+            emit(RunnerEvent::ExternalSessionId(format!(
+                "native-{}",
+                request.session_id
+            )))?;
+        }
         emit(RunnerEvent::Progress(SessionEventKind::AssistantDelta {
-            text: request.prompt,
+            text: request.prompt.clone(),
         }))?;
         let (release, done) = mpsc::channel();
-        self.0.send(release).unwrap();
+        self.0.send((request, release)).unwrap();
         done.recv_timeout(WAIT).unwrap();
         if cancellation.is_cancelled() {
             Ok(RunnerOutcome::Cancelled)
@@ -187,12 +193,12 @@ fn selected_session_receives_prompts_and_other_sessions_keep_streaming() {
 
     assert!(!state.submit_prompt(&runtime, " \n ").unwrap());
     assert!(state.submit_prompt(&runtime, "核对第一条").unwrap());
-    let release_first = running.recv_timeout(WAIT).unwrap();
+    let (_, release_first) = running.recv_timeout(WAIT).unwrap();
     assert!(!state.submit_prompt(&runtime, "重复提交").unwrap());
 
     state.select(&runtime, &second.id).unwrap();
     assert!(state.submit_prompt(&runtime, "核对第二条").unwrap());
-    let release_second = running.recv_timeout(WAIT).unwrap();
+    let (_, release_second) = running.recv_timeout(WAIT).unwrap();
     for event in feed.try_iter() {
         state.apply_event(&runtime, event, true).unwrap();
     }
@@ -265,7 +271,7 @@ fn history_snapshot_and_queued_events_do_not_duplicate_output() {
         .apply_event(&runtime, feed.recv_timeout(WAIT).unwrap(), true)
         .unwrap();
     runtime.send_prompt(&session.id, "你", "一段回复").unwrap();
-    let release = running.recv_timeout(WAIT).unwrap();
+    let (_, release) = running.recv_timeout(WAIT).unwrap();
 
     state.select(&runtime, &session.id).unwrap();
     for event in feed.try_iter() {
@@ -277,4 +283,108 @@ fn history_snapshot_and_queued_events_do_not_duplicate_output() {
     );
     assert!(!state.active().unwrap().session.unread);
     release.send(()).unwrap();
+}
+
+#[test]
+fn external_brain_sessions_appear_live_and_resume_in_the_console() {
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let (started, running) = mpsc::channel();
+    runtime.register_runner(Arc::new(TestRunner(started)));
+    let workspace = runtime
+        .add_workspace(std::env::temp_dir(), AccessMode::ReadOnly)
+        .unwrap();
+    let local = runtime
+        .create_session(
+            &workspace.id,
+            "test",
+            SessionOrigin::Local,
+            "本地会话",
+            None,
+            None,
+        )
+        .unwrap();
+    let feed = runtime.subscribe();
+    let mut state = ConsoleState::load(&runtime).unwrap();
+
+    // 模拟外部大脑在 MCP 入口对共享运行时发出的创建会话和提交指令操作。
+    let brain = runtime.clone();
+    let origin = SessionOrigin::Brain {
+        brain_id: "remote-test".into(),
+    };
+    let remote = brain
+        .create_session(
+            &workspace.id,
+            "test",
+            origin.clone(),
+            "远程会话",
+            None,
+            None,
+        )
+        .unwrap();
+    let first_id = brain
+        .send_prompt(&remote.id, "remote-test", "远程发起")
+        .unwrap();
+    let (first, finish_first) = running.recv_timeout(WAIT).unwrap();
+    assert_eq!(first.request_id, first_id);
+    for event in feed.try_iter() {
+        state.apply_event(&runtime, event, true).unwrap();
+    }
+    assert_eq!(state.sessions.len(), 2);
+    assert_eq!(state.active().unwrap().session.id, local.id);
+    let remote_row = state
+        .sessions
+        .iter()
+        .find(|row| row.session.id == remote.id)
+        .unwrap();
+    assert_eq!(remote_row.session.origin, origin);
+    assert_eq!(remote_row.session.status, SessionStatus::Running);
+    assert!(remote_row.session.unread);
+
+    state.select(&runtime, &remote.id).unwrap();
+    let active = state.active().unwrap();
+    assert!(!active.session.unread);
+    assert!(matches!(&active.events()[0].kind,
+        SessionEventKind::Prompt { sender, text } if sender == "remote-test" && text == "远程发起"));
+    assert!(matches!(&active.events()[1].kind,
+        SessionEventKind::AssistantDelta { text } if text == "远程发起"));
+    assert!(!state.submit_prompt(&runtime, "重复提交").unwrap());
+    finish_first.send(()).unwrap();
+    while state.active().unwrap().session.status == SessionStatus::Running {
+        state
+            .apply_event(&runtime, feed.recv_timeout(WAIT).unwrap(), true)
+            .unwrap();
+    }
+    assert_eq!(
+        state.active().unwrap().session.status,
+        SessionStatus::Completed
+    );
+
+    assert!(state.submit_prompt(&runtime, "本地接管续聊").unwrap());
+    let (second, finish_second) = running.recv_timeout(WAIT).unwrap();
+    assert_ne!(second.request_id, first_id);
+    assert_eq!(second.session_id, remote.id);
+    assert_eq!(
+        second.external_session_id,
+        Some(format!("native-{}", remote.id))
+    );
+    finish_second.send(()).unwrap();
+    while state.active().unwrap().session.status == SessionStatus::Running {
+        state
+            .apply_event(&runtime, feed.recv_timeout(WAIT).unwrap(), true)
+            .unwrap();
+    }
+    let active = state.active().unwrap();
+    assert_eq!(active.session.status, SessionStatus::Completed);
+    assert_eq!(active.session.origin, origin);
+    assert_eq!(state.sessions.len(), 2);
+    assert!(active.events().iter().any(|event| {
+        event.request_id.as_deref() == Some(&second.request_id)
+            && matches!(&event.kind, SessionEventKind::Prompt { sender, text }
+                if sender == "你" && text == "本地接管续聊")
+    }));
+    assert!(active.events().iter().any(|event| {
+        event.request_id.as_deref() == Some(&second.request_id)
+            && matches!(&event.kind, SessionEventKind::AssistantDelta { text }
+                if text == "本地接管续聊")
+    }));
 }

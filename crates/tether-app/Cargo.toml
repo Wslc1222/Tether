@@ -7,5 +7,11 @@ authors.workspace = true
 
 [dependencies]
 gpui-kit = "=0.10.0"
+tether-brains = { path = "../tether-brains" }
 tether-core = { path = "../tether-core" }
 tether-plugins = { path = "../tether-plugins" }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+tempfile = "3"

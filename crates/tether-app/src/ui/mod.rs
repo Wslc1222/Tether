@@ -1,3 +1,4 @@
+mod bridge;
 mod new_session;
 mod plugin;
 mod session;
@@ -5,7 +6,9 @@ mod settings;
 
 use std::{
     collections::{HashMap, HashSet},
-    env, iter, thread,
+    env, iter,
+    sync::Arc,
+    thread,
 };
 
 use gpui_kit::{
@@ -23,9 +26,9 @@ use tether_core::{RuntimeError, RuntimeEvent, SqliteStore, TetherRuntime};
 
 use crate::{icons::AppIcon, state::ConsoleState};
 
-use self::new_session::SessionForm;
+use self::{bridge::BridgeState, new_session::SessionForm};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
     Command,
     Bridge,
@@ -34,6 +37,15 @@ enum View {
 }
 
 impl View {
+    fn initial(value: Option<&str>) -> Self {
+        match value {
+            Some("bridge") => Self::Bridge,
+            Some("plugins") => Self::Plugins,
+            Some("settings") => Self::Settings,
+            _ => Self::Command,
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Command => "指挥台",
@@ -45,10 +57,11 @@ impl View {
 }
 
 pub(crate) struct TetherWindow {
-    runtime: Option<TetherRuntime>,
+    runtime: Option<Arc<TetherRuntime>>,
     _runtime_events: Option<Task<()>>,
     startup_error: Option<SharedString>,
     state: ConsoleState,
+    bridge: BridgeState,
     view: View,
     session_form: Option<SessionForm>,
     workspace_path: Entity<InputState>,
@@ -84,18 +97,22 @@ impl TetherWindow {
                 Some(path) => SqliteStore::open(path),
                 None => SqliteStore::open_default(),
             }?;
-            let runtime = TetherRuntime::new(store)?;
+            let runtime = Arc::new(TetherRuntime::new(store)?);
             runtime.register_default_runners();
             let state = ConsoleState::load(&runtime)?;
-            Ok::<_, RuntimeError>((runtime, state))
+            let bridge = BridgeState::open(runtime.clone());
+            Ok::<_, RuntimeError>((runtime, state, bridge))
         });
         cx.spawn_in(window, async move |view, cx| {
             let loaded = load.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 match loaded {
-                    Ok((runtime, state)) => {
+                    Ok((runtime, state, bridge)) => {
                         view.state = state;
                         view.subscribe_runtime(runtime, window, cx);
+                        if view.runtime.is_some() {
+                            view.attach_bridge(bridge, window, cx);
+                        }
                         if let Some(id) = view.state.active().map(|row| row.session.id.clone()) {
                             view.draft(&id, window, cx);
                             view.timeline_scroll.scroll_to_bottom();
@@ -116,7 +133,8 @@ impl TetherWindow {
             _runtime_events: None,
             startup_error: None,
             state: ConsoleState::default(),
-            view: View::Command,
+            bridge: BridgeState::default(),
+            view: View::initial(env::var("TETHER_INITIAL_VIEW").ok().as_deref()),
             session_form: None,
             workspace_path,
             drafts: HashMap::new(),
@@ -130,7 +148,7 @@ impl TetherWindow {
 
     fn subscribe_runtime(
         &mut self,
-        runtime: TetherRuntime,
+        runtime: Arc<TetherRuntime>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -248,7 +266,12 @@ impl TetherWindow {
                     .selected(self.view == view)
                     .tooltip(view.title())
                     .accessibility_label(view.title())
-                    .on_click(cx.listener(move |this, _, _, cx| this.show_view(view, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_view(view, cx);
+                        if view == View::Bridge {
+                            this.load_bridge_forms(window, cx);
+                        }
+                    }))
             }))
     }
 
@@ -317,9 +340,7 @@ impl Render for TetherWindow {
         let theme = cx.theme();
         let body = match self.view {
             View::Command => self.conversation(cx).into_any_element(),
-            View::Bridge => details()
-                .child(Label::new("尚无大脑连接").text_color(theme.muted_foreground))
-                .into_any_element(),
+            View::Bridge => self.bridge(cx).into_any_element(),
             View::Plugins => details()
                 .child(details_row(
                     "plugin-preview",
@@ -382,9 +403,11 @@ impl Render for TetherWindow {
                     .border_color(theme.border)
                     .text_xs()
                     .child(
-                        Label::new(status)
+                        h_flex()
                             .flex_shrink_0()
-                            .text_color(theme.muted_foreground),
+                            .gap_3()
+                            .child(Label::new(status).text_color(theme.muted_foreground))
+                            .children(self.bridge_indicator(cx)),
                     )
                     .children(
                         self.startup_error
@@ -454,4 +477,24 @@ fn pill_with_colors(label: impl Into<SharedString>, background: Hsla, foreground
 
 fn status_dot(color: Hsla) -> Div {
     div().size(px(7.)).flex_shrink_0().rounded_full().bg(color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::View;
+
+    #[test]
+    fn initial_view_uses_command_by_default_and_recognizes_navigation_pages() {
+        for (value, expected) in [
+            (None, View::Command),
+            (Some(""), View::Command),
+            (Some("unknown"), View::Command),
+            (Some("command"), View::Command),
+            (Some("bridge"), View::Bridge),
+            (Some("plugins"), View::Plugins),
+            (Some("settings"), View::Settings),
+        ] {
+            assert_eq!(View::initial(value), expected);
+        }
+    }
 }
