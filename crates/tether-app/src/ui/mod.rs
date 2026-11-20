@@ -6,13 +6,16 @@ mod settings;
 
 use std::{
     collections::{HashMap, HashSet},
-    env, iter,
-    sync::Arc,
+    env, io, iter,
+    sync::{mpsc, Arc},
     thread,
 };
 
 use gpui_kit::{
-    base::{async_util::unbounded, h_flex, v_flex, StyledExt},
+    base::{
+        async_util::{unbounded, Receiver},
+        h_flex, v_flex, StyledExt,
+    },
     component::{
         button::{Button, ButtonVariants},
         input::{InputEvent, InputState, TextareaState},
@@ -23,10 +26,11 @@ use gpui_kit::{
     *,
 };
 use tether_core::{RuntimeError, RuntimeEvent, SqliteStore, TetherRuntime};
+use tether_plugins::PluginHost;
 
-use crate::{icons::AppIcon, state::ConsoleState};
+use crate::{icons::AppIcon, plugin_worker::PluginWorker, state::ConsoleState};
 
-use self::{bridge::BridgeState, new_session::SessionForm};
+use self::{bridge::BridgeState, new_session::SessionForm, plugin::PluginsState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
@@ -69,7 +73,7 @@ pub(crate) struct TetherWindow {
     expanded_events: HashSet<String>,
     timeline_scroll: ScrollHandle,
     plugin_open: bool,
-    plugin_inputs: HashMap<SharedString, Entity<InputState>>,
+    plugins: PluginsState,
     feedback: Option<SharedString>,
 }
 
@@ -99,17 +103,20 @@ impl TetherWindow {
             }?;
             let runtime = Arc::new(TetherRuntime::new(store)?);
             runtime.register_default_runners();
+            let subscription = runtime.subscribe();
             let state = ConsoleState::load(&runtime)?;
             let bridge = BridgeState::open(runtime.clone());
-            Ok::<_, RuntimeError>((runtime, state, bridge))
+            let plugins = PluginWorker::start(runtime.clone(), PluginHost::discover);
+            Ok::<_, RuntimeError>((runtime, subscription, state, bridge, plugins))
         });
         cx.spawn_in(window, async move |view, cx| {
             let loaded = load.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 match loaded {
-                    Ok((runtime, state, bridge)) => {
+                    Ok((runtime, subscription, state, bridge, plugins)) => {
                         view.state = state;
-                        view.subscribe_runtime(runtime, window, cx);
+                        view.attach_plugins(plugins, window, cx);
+                        view.subscribe_runtime(runtime, subscription, window, cx);
                         if view.runtime.is_some() {
                             view.attach_bridge(bridge, window, cx);
                         }
@@ -140,8 +147,10 @@ impl TetherWindow {
             drafts: HashMap::new(),
             expanded_events: HashSet::new(),
             timeline_scroll: ScrollHandle::new(),
-            plugin_open: false,
-            plugin_inputs: HashMap::new(),
+            plugin_open: plugin::initial_panel_open(
+                env::var("TETHER_OPEN_PLUGINS").ok().as_deref(),
+            ),
+            plugins: PluginsState::default(),
             feedback: None,
         }
     }
@@ -149,24 +158,26 @@ impl TetherWindow {
     fn subscribe_runtime(
         &mut self,
         runtime: Arc<TetherRuntime>,
+        subscription: mpsc::Receiver<RuntimeEvent>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let subscription = runtime.subscribe();
-        let (send, receive) = unbounded();
-        if let Err(error) = thread::Builder::new()
-            .name("tether-ui-events".into())
-            .spawn(move || {
-                for event in subscription {
-                    if send.send_blocking(event).is_err() {
-                        break;
-                    }
-                }
-            })
-        {
-            self.startup_error = Some(format!("订阅运行时事件失败：{error}").into());
-            return;
-        }
+        let plugins = self
+            .plugins
+            .worker
+            .as_ref()
+            .map(PluginWorker::relay_runtime_events);
+        let receive = match bridge_runtime_events(subscription, move |event| {
+            if let Some(relay) = &plugins {
+                relay(event);
+            }
+        }) {
+            Ok(receive) => receive,
+            Err(error) => {
+                self.startup_error = Some(format!("订阅运行时事件失败：{error}").into());
+                return;
+            }
+        };
         self.runtime = Some(runtime);
         self._runtime_events = Some(cx.spawn_in(window, async move |view, cx| {
             while let Ok(first) = receive.recv().await {
@@ -241,7 +252,7 @@ impl TetherWindow {
         cx.notify();
     }
 
-    fn rail(&self, cx: &Context<Self>) -> Div {
+    fn rail(&self, plugin_rail: Option<Stateful<Div>>, cx: &Context<Self>) -> Div {
         let entries = [
             (View::Command, AppIcon::LayoutDashboard),
             (View::Bridge, AppIcon::Cable),
@@ -273,6 +284,7 @@ impl TetherWindow {
                         }
                     }))
             }))
+            .children(plugin_rail)
     }
 
     fn header(&self, cx: &Context<Self>) -> Div {
@@ -303,11 +315,22 @@ impl TetherWindow {
                     .min_w_0()
                     .gap_2()
                     .child(Label::new(title).text_size(px(20.)).font_semibold())
-                    .children(session.map(|row| self.session_metadata(&row.session, cx))),
+                    .children(session.map(|row| self.session_metadata(&row.session, cx)))
+                    .when(self.view == View::Plugins, |this| {
+                        this.child(
+                            Label::new(
+                                "插件在独立进程中运行，通过声明式 UI 展示，热重载无需重新编译。",
+                            )
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground),
+                        )
+                    }),
             )
             .child(
                 h_flex()
                     .gap_2()
+                    .flex_wrap()
+                    .children((self.view == View::Plugins).then(|| self.plugin_toolbar(cx)))
                     .when(session.is_some(), |this| {
                         this.child(
                             Button::new("terminal")
@@ -337,28 +360,20 @@ impl TetherWindow {
 impl Render for TetherWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = self.plugin_panel(window, cx);
-        let theme = cx.theme();
+        let plugin_rail = self.plugin_rail(window, cx);
+        let plugin_status = self.plugin_status(window, cx);
         let body = match self.view {
             View::Command => self.conversation(cx).into_any_element(),
             View::Bridge => self.bridge(cx).into_any_element(),
-            View::Plugins => details()
-                .child(details_row(
-                    "plugin-preview",
-                    plugin::DEMO_PLUGIN_NAME,
-                    None,
-                    Button::new("show-preview")
-                        .outline()
-                        .small()
-                        .label("查看面板")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.plugin_open = true;
-                            cx.notify();
-                        })),
-                    cx,
-                ))
-                .into_any_element(),
-            View::Settings => self.settings(cx).into_any_element(),
+            View::Plugins => self.plugin_management(cx).into_any_element(),
+            View::Settings => {
+                let plugin_settings = self.plugin_settings(window, cx);
+                self.settings(cx)
+                    .children(plugin_settings)
+                    .into_any_element()
+            }
         };
+        let theme = cx.theme();
         let running = self.state.running_count();
         let status = if self.startup_error.is_some() {
             "运行时不可用".into()
@@ -380,7 +395,7 @@ impl Render for TetherWindow {
                     .items_stretch()
                     .flex_1()
                     .min_h_0()
-                    .child(self.rail(cx))
+                    .child(self.rail(plugin_rail, cx))
                     .child(self.session_list(cx))
                     .child(
                         v_flex()
@@ -395,7 +410,6 @@ impl Render for TetherWindow {
                 h_flex()
                     .h_7()
                     .flex_shrink_0()
-                    .justify_between()
                     .gap_3()
                     .px_4()
                     .bg(theme.sidebar)
@@ -413,10 +427,29 @@ impl Render for TetherWindow {
                         self.startup_error
                             .as_ref()
                             .or(self.feedback.as_ref())
-                            .map(|text| Label::new(text.clone()).min_w_0().truncate()),
-                    ),
+                            .map(|text| Label::new(text.clone()).min_w_0().flex_1().truncate()),
+                    )
+                    .children(plugin_status),
             )
     }
+}
+
+pub(crate) fn bridge_runtime_events(
+    subscription: mpsc::Receiver<RuntimeEvent>,
+    relay: impl Fn(&RuntimeEvent) + Send + 'static,
+) -> io::Result<Receiver<RuntimeEvent>> {
+    let (send, receive) = unbounded();
+    thread::Builder::new()
+        .name("tether-ui-events".into())
+        .spawn(move || {
+            for event in subscription {
+                relay(&event);
+                if send.send_blocking(event).is_err() {
+                    break;
+                }
+            }
+        })?;
+    Ok(receive)
 }
 
 fn details() -> Stateful<Div> {

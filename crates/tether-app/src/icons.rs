@@ -50,7 +50,9 @@ declare_icons!(
         Settings,
         Square,
     ],
-    extra: [Brain, Cable, CircleSlash, Puzzle, Terminal, UserRound, Wrench]
+    extra: [
+        Brain, Cable, CircleSlash, Puzzle, RotateCw, ScanSearch, Terminal, UserRound, Wrench,
+    ]
 );
 
 pub(crate) struct AppAssets;
