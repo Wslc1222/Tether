@@ -91,3 +91,16 @@
   2. 会话列表：按项目分组，清晰显示 `[来源 · 引擎]` 徽标与状态灯
   3. 主会话区：结构化消息流 + 折叠工具步骤 + 底部输入框 + 「终端打开」按钮
   4. 右侧插件槽：按需展开，承载声明式插件视图
+
+## 4. 开源参考实现与选型基线（少蹚水、优先复用）
+
+| 对应模块 / 阶段 | 参考项目 / 依赖 | 借鉴或直接复用点 |
+| :--- | :--- | :--- |
+| **`tether-app`（M0/M1 基础 UI）** | [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)（原 `gpui-component`） | **直接作为依赖**：单依赖内置锁定兼容版 GPUI，提供三栏/Dock、侧边栏、Input、Markdown、Table、Tabs、Theme 等 75+ 组件，避免手配 Zed 上游 GPUI 版本冲突。 |
+| **`tether-app`（M1 AI 对话区）** | [labcoder/gpui-ai](https://github.com/labcoder/gpui-ai) | 参考或复用流式正文、思考链折叠（Thinking trace）、工具调用卡片（ToolCall）、输入框与 Diff 展示组件。 |
+| **`tether-app` + `tether-plugins`（M1/M3）** | [bytesbay/pi-gpui](https://github.com/bytesbay/pi-gpui) | 最接近 Tether 形态的 macOS 原生 GPUI 多会话客户端：参考按项目/会话分组侧栏、流式会话区、变更面板与任意语言外部插件通信机制。 |
+| **`tether-core` + `tether-app`（M1 多 Agent 交互）** | [zeronsh/zeron](https://github.com/zeronsh/zeron)、[iAmCorey/Wake](https://github.com/iAmCorey/Wake)、[penso/arbor](https://github.com/penso/arbor) | 参考多 Agent 控制面状态机、多工作区状态呼吸灯与 macOS「一键在系统终端恢复/接管」交互（仍严格遵守铁律：不篡改 CLI 原生历史库）。 |
+| **`tether-core::runner`（M1 `agy` 执行器）** | [tphakala/agy-mcp](https://github.com/tphakala/agy-mcp) | 避坑 `agy -p` 的 `stdin` 管道挂起（必须 `Stdio::null()`），参考 `--output-format stream-json` 事件流解码（`init` / `step_update` / 结果与 `session_id` 提取）及进程组清理；模型探测可直接调用 `agy models`。 |
+| **`tether-core::runner`（M1 `codex` 执行器）** | [openai/codex](https://github.com/openai/codex)（`codex-rs/app-server`） | 参考官方 Rust `app-server` JSON-RPC 协议；通过本机 `codex app-server generate-json-schema` 导出精确协议定义。 |
+| **`tether-brains`（M2/M3 远程 MCP）** | [modelcontextprotocol/rust-sdk](https://github.com/modelcontextprotocol/rust-sdk) (`rmcp`) | **直接作为依赖**：基于 `axum` + `StreamableHttpService` 搭建 `/mcp`（参考 `counter_streamhttp.rs` 与 `simple_auth_streamhttp.rs`），供 Dot 与 Grok Bot 复用。 |
+| **`tether-brains` + `tether-plugins`（M2/M3 协同）** | [sailry/sailry-harness](https://github.com/sailry/sailry-harness) | 参考原生桌面、远程无头宿主、MCP 与插件槽协同的架构组织。 |

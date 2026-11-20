@@ -3,8 +3,10 @@ name = "tether-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
 
 [dependencies]
+gpui-kit = "=0.10.0"
 tether-brains = { path = "../tether-brains" }
 tether-core = { path = "../tether-core" }
 tether-plugins = { path = "../tether-plugins" }

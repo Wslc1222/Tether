@@ -1,10 +1,49 @@
-//! Tether macOS 原生 GPUI 桌面应用入口（M0 占位）。
-//!
-//! 下一步（安装 Rust 工具链后）：
-//! 1. 引入 `gpui` / `gpui-component` (`gpui-kit`) 渲染极简三栏指挥台；
-//! 2. 接入 `tether-core` 自动探测本机 `agy` / `codex` 并启动统一会话总线；
-//! 3. 挂载 `tether-brains`（OpenAI Dot / Grok Bot）与 `tether-plugins` 热重载槽位。
+//! Tether macOS 原生桌面应用入口。
+
+mod icons;
+mod state;
+mod ui;
+
+use gpui_kit::{component::Theme, *};
+use icons::AppAssets;
+use ui::TetherWindow;
+
+actions!(tether, [Quit]);
 
 fn main() {
-    println!("Tether M0 workspace 已就绪，准备接入 Rust + GPUI。");
+    application()
+        .with_assets(AppAssets)
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(|cx| {
+            init(cx);
+            component::set_locale("zh-CN");
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.set_menus([Menu::new("Tether").items([MenuItem::action("退出 Tether", Quit)])]);
+
+            let bounds = Bounds::centered(None, size(px(1120.), px(720.)), cx);
+            open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(820.), px(540.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Tether".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    Theme::sync_system_appearance(Some(window), cx);
+                    window
+                        .observe_window_appearance(|window, cx| {
+                            Theme::sync_system_appearance(Some(window), cx);
+                        })
+                        .detach();
+                    cx.new(|cx| TetherWindow::new(window, cx))
+                },
+            )
+            .expect("无法打开 Tether 窗口");
+            cx.activate(true);
+        });
 }

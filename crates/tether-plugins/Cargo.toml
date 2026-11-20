@@ -9,4 +9,3 @@ serde.workspace = true
 serde_json.workspace = true
 tether-core = { path = "../tether-core" }
 thiserror.workspace = true
-toml.workspace = true
