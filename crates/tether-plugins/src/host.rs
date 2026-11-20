@@ -81,15 +81,16 @@ pub struct PluginHost {
 }
 
 impl PluginHost {
-    /// 用户配置优先于工作目录。`TETHER_PLUGINS_DIR` 可覆盖这两个扫描目录。
+    /// 依次扫描用户配置、工作目录和应用包。`TETHER_PLUGINS_DIR` 可指定唯一目录。
     pub fn discover(runtime: Arc<TetherRuntime>) -> io::Result<Self> {
         if let Some(root) = env::var_os("TETHER_PLUGINS_DIR").filter(|root| !root.is_empty()) {
             return Ok(Self::discover_in(runtime, [PathBuf::from(root)]));
         }
-        let roots = env::home_dir()
-            .map(|home| home.join(".config/tether/plugins"))
-            .into_iter()
-            .chain([env::current_dir()?.join("plugins")]);
+        let roots = manifest::default_roots(
+            env::home_dir().as_deref(),
+            &env::current_dir()?,
+            env::current_exe().ok().as_deref(),
+        );
         Ok(Self::discover_in(runtime, roots))
     }
 

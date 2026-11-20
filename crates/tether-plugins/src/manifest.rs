@@ -77,6 +77,20 @@ pub(crate) fn read_manifest(path: &Path) -> Result<(PluginManifest, Vec<String>)
     Ok((manifest, args))
 }
 
+pub(crate) fn default_roots(home: Option<&Path>, cwd: &Path, exe: Option<&Path>) -> Vec<PathBuf> {
+    let bundle_plugins = exe
+        .and_then(Path::parent)
+        .filter(|dir| dir.ends_with("Contents/MacOS"))
+        .and_then(Path::parent)
+        .map(|contents| contents.join("Resources/plugins"))
+        .filter(|root| root.is_dir());
+    home.into_iter()
+        .map(|home| home.join(".config/tether/plugins"))
+        .chain([cwd.join("plugins")])
+        .chain(bundle_plugins)
+        .collect()
+}
+
 pub(crate) fn scan(
     roots: impl IntoIterator<Item = impl AsRef<Path>>,
 ) -> (
@@ -182,6 +196,41 @@ slots = ["status_bar", "right_panel"]
             fs::write(&path, MANIFEST.replace(old, new)).unwrap();
             assert!(read_manifest(&path).is_err(), "应拦截 {new:?}");
         }
+    }
+
+    #[test]
+    fn scans_bundle_plugins_after_user_and_working_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        let exe = dir.path().join("Tether.app/Contents/MacOS/tether-app");
+        let bundled = dir.path().join("Tether.app/Contents/Resources/plugins");
+        let user_plugins = home.join(".config/tether/plugins");
+        let work_plugins = cwd.join("plugins");
+
+        assert_eq!(
+            default_roots(Some(&home), &cwd, Some(&exe)),
+            [user_plugins.as_path(), work_plugins.as_path()]
+        );
+
+        let bundled_manifest = bundled.join("demo/plugin.toml");
+        fs::create_dir_all(bundled_manifest.parent().unwrap()).unwrap();
+        fs::write(&bundled_manifest, MANIFEST).unwrap();
+        let roots = default_roots(Some(&home), &cwd, Some(&exe));
+        assert_eq!(
+            roots,
+            [
+                user_plugins.as_path(),
+                work_plugins.as_path(),
+                bundled.as_path()
+            ]
+        );
+        assert_eq!(scan(&roots).0["demo"].0, bundled_manifest);
+
+        let user_manifest = user_plugins.join("demo/plugin.toml");
+        fs::create_dir_all(user_manifest.parent().unwrap()).unwrap();
+        fs::write(&user_manifest, MANIFEST).unwrap();
+        assert_eq!(scan(&roots).0["demo"].0, user_manifest);
     }
 
     #[test]
