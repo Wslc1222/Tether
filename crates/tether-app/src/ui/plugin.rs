@@ -172,6 +172,10 @@ impl TetherWindow {
                     .aria_label(placeholder.clone())
                     .into_any_element()
             }
+            UiNode::Tabs { .. }
+            | UiNode::Table { .. }
+            | UiNode::LogList { .. }
+            | UiNode::Select { .. } => div().id(path).into_any_element(),
         }
     }
 

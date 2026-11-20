@@ -4,12 +4,15 @@
 //! `tether-core` 统一会话总线之间的双向映射，不直接依赖 UI。
 
 pub mod dot;
+pub mod grok;
 pub mod keychain;
 pub mod manager;
 pub mod mcp;
 pub mod proxy;
+mod tunnel;
 
 pub use dot::DotBrainAdapter;
+pub use grok::GrokBrainAdapter;
 pub use keychain::{MacOsKeychainStore, MemorySecretStore, SecretStore};
 pub use manager::{
     BrainConfig, BrainConfigField, BrainConfigFieldKind, BrainConfigSnapshot, BrainConfigValue,
@@ -21,7 +24,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tether_core::SessionEvent;
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 
 /// 错误会显示在界面上，消息不得包含凭据。
 #[derive(Debug, Error)]
@@ -72,4 +76,42 @@ pub trait BrainAdapter: Send + Sync {
 
     /// 将关联会话的终态事件通知给云端大脑。
     fn push_event(&self, event: &SessionEvent) -> Result<(), BrainError>;
+}
+
+struct BrainConnection {
+    stop: CancellationToken,
+    task: JoinHandle<Result<(), BrainError>>,
+}
+
+impl BrainConnection {
+    async fn disconnect(connection: &mut Option<Self>) -> Result<(), BrainError> {
+        let Some(active) = connection.as_mut() else {
+            return Ok(());
+        };
+        active.stop.cancel();
+        let result = (&mut active.task).await;
+        *connection = None;
+        result.map_err(|_| BrainError::ConnectionFailed("大脑连接监督任务异常退出".into()))?
+    }
+}
+
+impl Drop for BrainConnection {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+fn set_status(
+    status: &watch::Sender<BrainStatus>,
+    state: BrainConnectionState,
+    detail: Option<String>,
+) {
+    status.send_if_modified(|current| {
+        if current.state == state && current.detail == detail {
+            return false;
+        }
+        current.state = state;
+        current.detail = detail;
+        true
+    });
 }

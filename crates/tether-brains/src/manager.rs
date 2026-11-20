@@ -1,5 +1,6 @@
 use crate::{
-    BrainAdapter, BrainError, BrainStatus, DotBrainAdapter, MacOsKeychainStore, SecretStore,
+    BrainAdapter, BrainError, BrainStatus, DotBrainAdapter, GrokBrainAdapter, MacOsKeychainStore,
+    SecretStore,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -102,11 +103,14 @@ struct ManagedBrain {
 
 impl BrainManager {
     pub fn open_default(runtime: Arc<TetherRuntime>) -> Result<Self, BrainError> {
-        let dot: Arc<dyn BrainAdapter> = Arc::new(DotBrainAdapter::new(runtime));
+        let adapters: [Arc<dyn BrainAdapter>; 2] = [
+            Arc::new(DotBrainAdapter::new(runtime.clone())),
+            Arc::new(GrokBrainAdapter::new(runtime)),
+        ];
         Self::open(
             Self::default_config_path()?,
             Arc::new(MacOsKeychainStore),
-            [dot],
+            adapters,
         )
     }
 
@@ -333,6 +337,56 @@ mod tests {
     use super::*;
     use crate::MemorySecretStore;
     use tether_core::SqliteStore;
+
+    #[test]
+    fn open_default_exposes_dot_and_grok() {
+        const ISOLATED: &str = "TETHER_TEST_DEFAULT_BRAINS_ISOLATED";
+        if env::var_os(ISOLATED).is_none() {
+            let directory = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "manager::tests::open_default_exposes_dot_and_grok",
+                ])
+                .env(ISOLATED, "1")
+                .env(
+                    "TETHER_BRAINS_CONFIG_PATH",
+                    directory.path().join("brains.json"),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+        let manager = BrainManager::open_default(runtime).unwrap();
+        let descriptors = manager.descriptors();
+        assert_eq!(
+            descriptors
+                .iter()
+                .map(|brain| (brain.id, brain.display_name))
+                .collect::<Vec<_>>(),
+            [("dot", "OpenAI Dot"), ("grok", "Grok Bot")]
+        );
+        let fields = descriptors[1].fields;
+        assert_eq!(
+            fields.iter().map(|field| field.id).collect::<Vec<_>>(),
+            [
+                "public_base_url",
+                "local_port",
+                "bearer_token",
+                "tunnel_command"
+            ]
+        );
+        assert_eq!(fields[1].default, Some(BrainConfigValue::Port(0)));
+        assert!(fields[2].secret && fields[2].required);
+    }
 
     #[test]
     fn config_round_trips_public_values_and_routes_credentials_to_the_store() {

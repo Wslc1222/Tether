@@ -1,8 +1,9 @@
 use crate::{
     mcp::{McpNotifications, McpServer, McpServerOptions},
-    proxy::tunnel_proxy_environment,
+    set_status,
+    tunnel::{self, TunnelProcess},
     BrainAdapter, BrainConfig, BrainConfigField, BrainConfigFieldKind, BrainConfigValue,
-    BrainConnectionState, BrainDescriptor, BrainError, BrainStatus,
+    BrainConnection, BrainConnectionState, BrainDescriptor, BrainError, BrainStatus,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -21,7 +22,6 @@ use tether_core::{SessionEvent, TetherRuntime};
 use tokio::{
     process::Command,
     sync::{watch, Mutex},
-    task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -78,7 +78,7 @@ pub struct DotBrainAdapter {
     binary: PathBuf,
     status: watch::Sender<BrainStatus>,
     notifications: McpNotifications,
-    connection: Mutex<Option<DotConnection>>,
+    connection: Mutex<Option<BrainConnection>>,
 }
 
 impl DotBrainAdapter {
@@ -111,17 +111,6 @@ impl DotBrainAdapter {
     }
 }
 
-struct DotConnection {
-    stop: CancellationToken,
-    task: JoinHandle<Result<(), BrainError>>,
-}
-
-impl Drop for DotConnection {
-    fn drop(&mut self) {
-        self.stop.cancel();
-    }
-}
-
 #[async_trait]
 impl BrainAdapter for DotBrainAdapter {
     fn descriptor(&self) -> &'static BrainDescriptor {
@@ -140,7 +129,7 @@ impl BrainAdapter for DotBrainAdapter {
         {
             return Ok(());
         }
-        let result: Result<DotConnection, BrainError> = async {
+        let result: Result<BrainConnection, BrainError> = async {
             let tunnel_id = config
                 .secret("tunnel_id")
                 .filter(|id| {
@@ -208,7 +197,7 @@ impl BrainAdapter for DotBrainAdapter {
             let stop = CancellationToken::new();
             let task =
                 tokio::spawn(tunnel.supervise(mcp, stop.clone(), self.status.clone(), observed));
-            Ok(DotConnection { stop, task })
+            Ok(BrainConnection { stop, task })
         }
         .await;
         match result {
@@ -229,16 +218,7 @@ impl BrainAdapter for DotBrainAdapter {
 
     async fn disconnect(&self) -> Result<(), BrainError> {
         let mut connection = self.connection.lock().await;
-        let result = if let Some(active) = connection.as_mut() {
-            active.stop.cancel();
-            match (&mut active.task).await {
-                Ok(result) => result,
-                Err(_) => Err(BrainError::ConnectionFailed("隧道监督任务异常退出".into())),
-            }
-        } else {
-            Ok(())
-        };
-        *connection = None;
+        let result = BrainConnection::disconnect(&mut connection).await;
         set_status(&self.status, BrainConnectionState::Disconnected, None);
         result
     }
@@ -311,12 +291,11 @@ impl Tunnel {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Some(tunnel_io(error).to_string()),
         }
-        let proxy = tokio::select! {
+        let mut command = tokio::select! {
             biased;
             _ = stop.cancelled() => return None,
-            proxy = tunnel_proxy_environment() => proxy,
+            command = tunnel::command(&self.binary) => command,
         };
-        let mut command = Command::new(&self.binary);
         command
             .arg("run")
             .arg("--config")
@@ -329,18 +308,7 @@ impl Tunnel {
             .args(["--health.listen-addr", "127.0.0.1:0"])
             .arg("--health.url-file")
             .arg(&self.health_path)
-            .env_clear()
-            .envs(env::vars_os().filter(|(key, _)| {
-                key.to_str().is_some_and(|key| {
-                    matches!(key, "PATH" | "HOME" | "TMPDIR" | "LANG") || key.starts_with("LC_")
-                })
-            }))
-            .envs(proxy)
-            .env("CONTROL_PLANE_API_KEY", &self.runtime_key)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .env("CONTROL_PLANE_API_KEY", &self.runtime_key);
         if let Some(authorization) = &self.authorization {
             command
                 .args([
@@ -353,14 +321,12 @@ impl Tunnel {
                 ])
                 .env("TETHER_MCP_AUTHORIZATION", authorization);
         }
-        #[cfg(unix)]
-        command.process_group(0);
         observed.store(false, Ordering::Relaxed);
-        let mut child = match command.spawn() {
+        let mut child = match TunnelProcess::spawn(command) {
             Ok(child) => child,
             Err(error) => return Some(format!("无法启动 tunnel-client（{error}）")),
         };
-        let pid = child.id().expect("新启动的隧道进程尚未回收");
+        let pid = child.pid();
         let mut interval = tokio::time::interval(PROBE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let failure = loop {
@@ -393,14 +359,7 @@ impl Tunnel {
                 }
             }
         };
-        #[cfg(unix)]
-        // 独立进程组也覆盖守护进程提前退出时遗留的子进程。
-        unsafe {
-            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-        }
-        if child.id().is_some() {
-            let _ = child.kill().await;
-        }
+        let _ = child.cleanup().await;
         failure
     }
 }
@@ -475,21 +434,6 @@ async fn probe_health(binary: &Path, health_path: &Path, pid: u32) -> Option<Hea
         .ok()?
         .ok()?;
     serde_json::from_slice(&output.stdout).ok()
-}
-
-fn set_status(
-    status: &watch::Sender<BrainStatus>,
-    state: BrainConnectionState,
-    detail: Option<String>,
-) {
-    status.send_if_modified(|current| {
-        if current.state == state && current.detail == detail {
-            return false;
-        }
-        current.state = state;
-        current.detail = detail;
-        true
-    });
 }
 
 fn tunnel_io(error: io::Error) -> BrainError {

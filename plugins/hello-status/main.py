@@ -10,7 +10,7 @@ def emit(payload: dict) -> None:
     sys.stdout.flush()
 
 
-def render_panel(event_count: int) -> None:
+def render(event_count: int) -> None:
     emit(
         {
             "type": "render",
@@ -32,23 +32,30 @@ def render_panel(event_count: int) -> None:
             },
         }
     )
+    emit(
+        {
+            "type": "render",
+            "slot": "status_bar",
+            "root": {"kind": "badge", "label": f"{event_count} 条会话事件"},
+        }
+    )
 
 
 def main() -> None:
     event_count = 0
-    render_panel(event_count)
-
     for raw in sys.stdin:
         raw = raw.strip()
         if not raw:
             continue
         msg = json.loads(raw)
         msg_type = msg.get("type")
-        if msg_type == "session_event":
+        if msg_type == "init":
+            render(event_count)
+        elif msg_type == "session_event":
             event_count += 1
-            render_panel(event_count)
+            render(event_count)
         elif msg_type == "action" and msg.get("action_id") == "refresh":
-            render_panel(event_count)
+            render(event_count)
         elif msg_type == "shutdown":
             break
 

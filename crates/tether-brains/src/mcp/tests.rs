@@ -1,5 +1,8 @@
 use super::*;
-use crate::{MemorySecretStore, SecretStore};
+use crate::{
+    BrainAdapter, BrainConfigValue, BrainConnectionState, BrainManager, GrokBrainAdapter,
+    MemorySecretStore, SecretStore,
+};
 use reqwest::{Client, RequestBuilder};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -492,4 +495,116 @@ async fn requires_bearer_and_only_observes_accepted_requests() {
     );
     assert!(seen.load(Ordering::Relaxed) >= 3);
     server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn grok_requires_bearer_and_creates_a_shared_session_over_loopback() {
+    const TOKEN: &str = "synthetic-grok-bearer";
+    let directory = tempfile::tempdir().unwrap();
+    let config_path = directory.path().join("brains.json");
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let (started, mut calls) = async_mpsc::unbounded_channel();
+    runtime.register_runner(Arc::new(MockRunner {
+        id: "synthetic",
+        started,
+    }));
+    let events = runtime.subscribe();
+    let adapter: Arc<dyn BrainAdapter> = Arc::new(GrokBrainAdapter::new(runtime.clone()));
+    let secrets = Arc::new(MemorySecretStore::default());
+    let manager = BrainManager::open(&config_path, secrets.clone(), [adapter]).unwrap();
+    let mut status = manager.subscribe_status("grok").unwrap();
+
+    assert!(
+        matches!(manager.connect("grok").await, Err(BrainError::InvalidConfig(message)) if message.contains("Bearer Token"))
+    );
+    assert_eq!(status.borrow().state, BrainConnectionState::Disconnected);
+    manager
+        .set_config_value(
+            "grok",
+            "bearer_token",
+            Some(BrainConfigValue::Text(TOKEN.into())),
+        )
+        .unwrap();
+    manager
+        .set_config_value(
+            "grok",
+            "public_base_url",
+            Some(BrainConfigValue::Text(
+                "https://grok.example.test/proxy/".into(),
+            )),
+        )
+        .unwrap();
+    assert!(!std::fs::read_to_string(config_path)
+        .unwrap()
+        .contains(TOKEN));
+    assert_eq!(
+        secrets.get("grok.bearer_token").unwrap().as_deref(),
+        Some(TOKEN)
+    );
+
+    manager.connect("grok").await.unwrap();
+    let ready = status.borrow().clone();
+    assert_eq!(ready.state, BrainConnectionState::LocalReady);
+    let detail = ready.detail.unwrap();
+    assert!(!detail.contains(TOKEN));
+    let (local, public) = detail
+        .strip_prefix("本地 MCP 已监听 ")
+        .unwrap()
+        .split_once(" · 公网 MCP ")
+        .unwrap();
+    assert!(local.starts_with("http://127.0.0.1:") && local.ends_with("/mcp"));
+    assert_eq!(public, "https://grok.example.test/proxy/mcp");
+
+    for bearer in [None, Some("wrong-grok-bearer")] {
+        let response = TestClient::new(local.into(), bearer)
+            .initialization()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+    }
+    assert_eq!(status.borrow().state, BrainConnectionState::LocalReady);
+    let mut client = TestClient::new(local.into(), Some(TOKEN));
+    client.initialize().await;
+    let accepted = client.call("start_session", json!({"workspace_id": workspace.id, "runner_id": "synthetic", "prompt": "Grok 合成指令"})).await;
+    let session_id = accepted["session_id"].as_str().unwrap();
+    let origin = SessionOrigin::Brain {
+        brain_id: "grok".into(),
+    };
+    assert_eq!(accepted["status"], "running");
+    assert!(events.try_iter().any(|event| matches!(event, RuntimeEvent::SessionUpserted(session)
+        if session.id == session_id && session.origin == origin && session.status == SessionStatus::Running)));
+    assert_eq!(
+        runtime.get_session(session_id).unwrap().unwrap().origin,
+        origin
+    );
+
+    let call = tokio::time::timeout(WAIT, calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.request.prompt, "Grok 合成指令");
+    call.finish.send(true).unwrap();
+    let connected = tokio::time::timeout(
+        WAIT,
+        status.wait_for(|status| status.state == BrainConnectionState::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone();
+    assert_eq!(connected.detail.as_deref(), Some(detail.as_str()));
+
+    manager.disconnect("grok").await.unwrap();
+    assert_eq!(status.borrow().state, BrainConnectionState::Disconnected);
+    assert!(client
+        .initialization()
+        .send()
+        .await
+        .unwrap_err()
+        .is_connect());
 }
