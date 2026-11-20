@@ -235,6 +235,18 @@ impl TetherRuntime {
             .list_session_events(session_id)?)
     }
 
+    /// 读取同一时刻的会话状态和时间线，用于按请求汇总进度。
+    pub fn session_timeline(
+        &self,
+        session_id: &str,
+    ) -> Result<(Session, Vec<SessionEvent>), RuntimeError> {
+        let state = self.inner.state.lock().unwrap();
+        Ok((
+            state.session(session_id)?,
+            state.store.list_session_events(session_id)?,
+        ))
+    }
+
     /// 将提示词和运行状态一起提交，再放行后台 Runner。
     pub fn send_prompt(
         &self,

@@ -3,14 +3,34 @@
 //! 约束：大脑适配器只负责外部传输通道（隧道、鉴权、MCP/HTTP 协议）与
 //! `tether-core` 统一会话总线之间的双向映射，不直接依赖 UI。
 
+pub mod dot;
+pub mod keychain;
+pub mod manager;
+pub mod mcp;
+pub mod proxy;
+
+pub use dot::DotBrainAdapter;
+pub use keychain::{MacOsKeychainStore, MemorySecretStore, SecretStore};
+pub use manager::{
+    BrainConfig, BrainConfigField, BrainConfigFieldKind, BrainConfigSnapshot, BrainConfigValue,
+    BrainDescriptor, BrainManager,
+};
+
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tether_core::SessionEvent;
 use thiserror::Error;
+use tokio::sync::watch;
 
 #[derive(Debug, Error)]
 pub enum BrainError {
-    #[error("大脑配置不完整: {0}")]
+    #[error("大脑配置无效: {0}")]
     InvalidConfig(String),
+    #[error("无法读写大脑配置: {0}")]
+    ConfigStorage(String),
+    #[error("凭据存储失败: {0}")]
+    SecretStorage(String),
     #[error("隧道或连接失败: {0}")]
     ConnectionFailed(String),
     #[error("推送事件失败: {0}")]
@@ -26,7 +46,7 @@ pub enum BrainConnectionState {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrainStatus {
     pub brain_id: String,
     pub display_name: String,
@@ -35,30 +55,19 @@ pub struct BrainStatus {
 }
 
 /// 统一大脑适配器契约：未来从 Dot 切换到 Grok Bot（或同时启用）均实现此 Trait。
+#[async_trait]
 pub trait BrainAdapter: Send + Sync {
-    fn id(&self) -> &'static str;
-    fn display_name(&self) -> &'static str;
-    fn status(&self) -> BrainStatus;
-    fn connect(&self) -> Result<(), BrainError>;
-    fn disconnect(&self) -> Result<(), BrainError>;
-    /// 将本机会话事件反向通知给云端大脑（如 MCP Events / Webhook）。
+    fn descriptor(&self) -> &'static BrainDescriptor;
+    fn subscribe_status(&self) -> watch::Receiver<BrainStatus>;
+
+    fn status(&self) -> BrainStatus {
+        self.subscribe_status().borrow().clone()
+    }
+
+    /// 在 Tokio 运行时上启停服务。配置中的密钥由管理器从 SecretStore 读取。
+    async fn connect(self: Arc<Self>, config: BrainConfig) -> Result<(), BrainError>;
+    async fn disconnect(&self) -> Result<(), BrainError>;
+
+    /// 将关联会话的终态事件通知给云端大脑。
     fn push_event(&self, event: &SessionEvent) -> Result<(), BrainError>;
-}
-
-/// OpenAI Dot 适配器配置（M2 实现：复用官方 `tunnel-client` + 系统代理继承 + Keychain 密钥）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DotBrainConfig {
-    pub tunnel_id: String,
-    pub local_port: u16,
-    /// 实际运行密钥由 macOS Keychain 托管，不写入配置文件。
-    pub keychain_account: String,
-}
-
-/// Grok Bot 适配器配置（M3 实现：Cloudflare Tunnel / Tailscale Funnel + Streamable HTTP MCP）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GrokBrainConfig {
-    pub public_base_url: String,
-    pub local_port: u16,
-    /// Bearer Token 由 macOS Keychain 托管，不写入配置文件。
-    pub keychain_account: String,
 }
