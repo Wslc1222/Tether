@@ -122,53 +122,43 @@ impl TetherWindow {
         .detach();
     }
 
-    pub(super) fn plugin_panel(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        if !self.plugin_open {
-            return None;
-        }
+    pub(super) fn plugin_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let content = self.plugin_contents(PluginSlot::RightPanel, window, cx);
         let empty = content.is_empty();
         let theme = cx.theme();
-        Some(
-            v_flex()
-                .w(px(252.))
-                .flex_shrink_0()
-                .bg(theme.sidebar)
-                .border_l_1()
-                .border_color(theme.sidebar_border)
-                .child(Label::new("插件面板").px_4().py_3().font_semibold())
-                .child(
-                    v_flex()
-                        .id("plugin-content")
-                        .flex_1()
-                        .min_h_0()
-                        .px_4()
-                        .pb_4()
-                        .gap_3()
-                        .overflow_y_scroll()
-                        .children(content)
-                        .when(empty, |this| {
-                            this.child(
-                                Label::new(
-                                    if self.startup_error.is_some() || self.plugins.error.is_some()
-                                    {
-                                        "插件宿主不可用"
-                                    } else if self.plugins.scan != 0 {
-                                        "暂无运行中的插件面板"
-                                    } else {
-                                        "正在发现插件…"
-                                    },
-                                )
-                                .text_sm()
-                                .text_color(theme.muted_foreground),
+        v_flex()
+            .w(px(252.))
+            .flex_shrink_0()
+            .bg(theme.sidebar)
+            .border_l_1()
+            .border_color(theme.sidebar_border)
+            .child(Label::new("插件面板").px_4().py_3().font_semibold())
+            .child(
+                v_flex()
+                    .id("plugin-content")
+                    .flex_1()
+                    .min_h_0()
+                    .px_4()
+                    .pb_4()
+                    .gap_3()
+                    .overflow_y_scroll()
+                    .children(content)
+                    .when(empty, |this| {
+                        this.child(
+                            Label::new(
+                                if self.startup_error.is_some() || self.plugins.error.is_some() {
+                                    "插件宿主不可用"
+                                } else if self.plugins.scan != 0 {
+                                    "暂无运行中的插件面板"
+                                } else {
+                                    "正在发现插件…"
+                                },
                             )
-                        }),
-                ),
-        )
+                            .text_sm()
+                            .text_color(theme.muted_foreground),
+                        )
+                    }),
+            )
     }
 
     pub(super) fn plugin_rail(

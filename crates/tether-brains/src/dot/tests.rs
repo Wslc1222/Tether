@@ -6,6 +6,40 @@ use tether_core::SqliteStore;
 const WAIT: Duration = Duration::from_secs(10);
 const TOKEN: &str = "synthetic-dot-bearer";
 
+#[test]
+fn dot_web_defaults_to_home_with_a_presentation() {
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let adapter = DotBrainAdapter::new(runtime);
+    let descriptor = adapter.descriptor();
+    let home = "https://chatgpt.com/dots/home";
+    assert_eq!(descriptor.web_url, Some(home));
+    assert_eq!(
+        descriptor
+            .fields
+            .iter()
+            .find(|field| field.id == "web_url")
+            .and_then(|field| field.default.as_ref()),
+        Some(&BrainConfigValue::Text(home.into()))
+    );
+    assert_eq!(
+        descriptor.web_presentation,
+        Some(BrainWebPresentation {
+            target: "aside.app-shell-left-panel",
+            content: "main.thread-pane",
+            required: &[
+                "main.thread-pane [contenteditable=true]",
+                "#app-shell-sidebar > div > nav",
+                "#app-shell-sidebar > div > .sidebar-navigation",
+            ],
+            flush_overlay: Some(concat!(
+                "aside.app-shell-left-panel ~ div[aria-hidden=true]",
+                "[class*='PageSurface-'][class*='FullHeightPageSurface-']",
+            )),
+            collapse_variable: Some("--app-shell-navigation-rail-width"),
+        })
+    );
+}
+
 const TUNNEL_FIXTURE: &str = r#"#!/bin/sh
 root=$(/usr/bin/dirname "$0")
 action=$1
@@ -56,9 +90,9 @@ health)
     test "$1" = --port && test "$2" = 8123 && test "$3" = --pid && kill -0 "$4" || exit 21
     test "$5" = --require-control-plane-poll && test "$6" = --json || exit 22
     if [ -f "$root/poll" ]; then
-        printf '{"healthz":{"ok":true},"readyz":{"ok":true},"control_plane_poll":{"ok":true,"value":%s}}\n' "$(/bin/date +%s)"
+        printf '{"result":"ok","control_plane_poll":{"ok":true}}\n'
     else
-        printf '{"healthz":{"ok":true},"readyz":{"ok":true},"control_plane_poll":{"ok":false}}\n'
+        printf '{"result":"fail","healthz":{"ok":true},"readyz":{"ok":true},"control_plane_poll":{"ok":false}}\n'
         exit 2
     fi
     ;;
@@ -67,7 +101,7 @@ esac
 "#;
 
 #[tokio::test]
-async fn connects_after_poll_and_mcp_traffic_retries_and_cleans_process_groups() {
+async fn connects_at_first_successful_poll_without_mcp_traffic_and_retries() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let binary = root.join("tunnel-client");
@@ -97,8 +131,6 @@ async fn connects_after_poll_and_mcp_traffic_retries_and_cleans_process_groups()
     manager.connect("dot").await.unwrap();
     assert_eq!(status.borrow().state, BrainConnectionState::LocalReady);
     let first = attempt(root, 1).await;
-    let mut client = TestClient::new(first.endpoint.clone(), Some(TOKEN));
-    client.initialize().await;
     wait_status(&mut status, |status| {
         status.state == BrainConnectionState::LocalReady
             && status.detail.as_deref() == Some("等待 OpenAI 控制面成功轮询")
@@ -107,6 +139,7 @@ async fn connects_after_poll_and_mcp_traffic_retries_and_cleans_process_groups()
     fs::write(root.join("poll"), "").unwrap();
     wait_status(&mut status, |status| {
         status.state == BrainConnectionState::Connected
+            && status.detail.as_deref() == Some("已连接控制面 · 隧道面板 http://127.0.0.1:8123/ui")
     })
     .await;
 
@@ -125,18 +158,16 @@ async fn connects_after_poll_and_mcp_traffic_retries_and_cleans_process_groups()
     assert_eq!(second.endpoint, first.endpoint);
     wait_gone(&first).await;
     wait_status(&mut status, |status| {
-        status.state == BrainConnectionState::LocalReady
-            && status.detail.as_deref() == Some("等待隧道访问本地 MCP")
+        status.state == BrainConnectionState::Connected
     })
     .await;
+    let mut client = TestClient::new(second.endpoint.clone(), Some(TOKEN));
+    client.initialize().await;
     assert_eq!(
         client.call("list_workspaces", serde_json::json!({})).await["workspaces"],
         serde_json::json!([])
     );
-    wait_status(&mut status, |status| {
-        status.state == BrainConnectionState::Connected
-    })
-    .await;
+    assert_eq!(status.borrow().state, BrainConnectionState::Connected);
 
     let exit = Instant::now();
     fs::write(root.join("exit-2"), "").unwrap();

@@ -34,15 +34,21 @@ macro_rules! declare_icons {
 
 declare_icons!(
     default: [
+        ArrowLeft,
+        ArrowRight,
         ArrowUp,
         Bot,
         Check,
         ChevronDown,
         ChevronRight,
         CircleAlert,
+        ExternalLink,
         FolderClosed,
         FolderOpen,
+        Globe,
         LayoutDashboard,
+        PanelLeftClose,
+        PanelLeftOpen,
         PanelRightClose,
         PanelRightOpen,
         Plus,
@@ -51,7 +57,7 @@ declare_icons!(
         Square,
     ],
     extra: [
-        Brain, Cable, CircleSlash, Puzzle, RotateCw, ScanSearch, Terminal, UserRound, Wrench,
+        Brain, Cable, CircleSlash, Puzzle, RotateCw, ScanSearch, Terminal, UserRound, Wrench, X,
     ]
 );
 

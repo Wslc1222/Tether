@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod brain_web;
 mod bridge;
 mod new_session;
 mod plugin;
@@ -40,6 +42,13 @@ enum View {
     Settings,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RightPanel {
+    Plugins,
+    #[cfg(target_os = "macos")]
+    BrainWeb,
+}
+
 impl View {
     fn initial(value: Option<&str>) -> Self {
         match value {
@@ -72,7 +81,9 @@ pub(crate) struct TetherWindow {
     drafts: HashMap<String, Entity<TextareaState>>,
     expanded_events: HashSet<String>,
     timeline_scroll: ScrollHandle,
-    plugin_open: bool,
+    right_panel: Option<RightPanel>,
+    #[cfg(target_os = "macos")]
+    brain_web: brain_web::BrainWebState,
     plugins: PluginsState,
     feedback: Option<SharedString>,
 }
@@ -135,6 +146,15 @@ impl TetherWindow {
         })
         .detach();
 
+        let right_panel = plugin::initial_panel_open(env::var("TETHER_OPEN_PLUGINS").ok().as_deref())
+            .then_some(RightPanel::Plugins);
+        #[cfg(target_os = "macos")]
+        let right_panel = if env::var("TETHER_OPEN_BRAIN_WEB").as_deref() == Ok("1") {
+            Some(RightPanel::BrainWeb)
+        } else {
+            right_panel
+        };
+
         Self {
             runtime: None,
             _runtime_events: None,
@@ -147,9 +167,9 @@ impl TetherWindow {
             drafts: HashMap::new(),
             expanded_events: HashSet::new(),
             timeline_scroll: ScrollHandle::new(),
-            plugin_open: plugin::initial_panel_open(
-                env::var("TETHER_OPEN_PLUGINS").ok().as_deref(),
-            ),
+            right_panel,
+            #[cfg(target_os = "macos")]
+            brain_web: brain_web::BrainWebState::new(),
             plugins: PluginsState::default(),
             feedback: None,
         }
@@ -252,6 +272,15 @@ impl TetherWindow {
         cx.notify();
     }
 
+    fn toggle_right_panel(&mut self, panel: RightPanel, cx: &mut Context<Self>) {
+        self.right_panel = (self.right_panel != Some(panel)).then_some(panel);
+        #[cfg(target_os = "macos")]
+        if self.right_panel != Some(RightPanel::BrainWeb) {
+            self.brain_web.hide();
+        }
+        cx.notify();
+    }
+
     fn rail(&self, plugin_rail: Option<Stateful<Div>>, cx: &Context<Self>) -> Div {
         let entries = [
             (View::Command, AppIcon::LayoutDashboard),
@@ -296,11 +325,39 @@ impl TetherWindow {
         } else {
             self.view.title().into()
         };
-        let (plugin_label, plugin_icon) = if self.plugin_open {
+        let plugin_open = self.right_panel == Some(RightPanel::Plugins);
+        let (plugin_label, plugin_icon) = if plugin_open {
             ("收起插件", AppIcon::PanelRightClose)
         } else {
             ("展开插件", AppIcon::PanelRightOpen)
         };
+        let actions = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .children((self.view == View::Plugins).then(|| self.plugin_toolbar(cx)))
+            .when(session.is_some(), |this| {
+                this.child(
+                    Button::new("terminal")
+                        .outline()
+                        .small()
+                        .icon(Icon::new(AppIcon::Terminal))
+                        .label("终端打开")
+                        .on_click(cx.listener(|view, _, _, cx| view.open_terminal(cx))),
+                )
+            })
+            .child(
+                Button::new("toggle-plugin")
+                    .outline()
+                    .small()
+                    .icon(Icon::new(plugin_icon))
+                    .label(plugin_label)
+                    .toggled(plugin_open)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.toggle_right_panel(RightPanel::Plugins, cx);
+                    })),
+            );
+        #[cfg(target_os = "macos")]
+        let actions = actions.child(self.brain_web_toggle(cx));
         h_flex()
             .flex_wrap()
             .justify_between()
@@ -326,40 +383,18 @@ impl TetherWindow {
                         )
                     }),
             )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .children((self.view == View::Plugins).then(|| self.plugin_toolbar(cx)))
-                    .when(session.is_some(), |this| {
-                        this.child(
-                            Button::new("terminal")
-                                .outline()
-                                .small()
-                                .icon(Icon::new(AppIcon::Terminal))
-                                .label("终端打开")
-                                .on_click(cx.listener(|view, _, _, cx| view.open_terminal(cx))),
-                        )
-                    })
-                    .child(
-                        Button::new("toggle-plugin")
-                            .outline()
-                            .small()
-                            .icon(Icon::new(plugin_icon))
-                            .label(plugin_label)
-                            .toggled(self.plugin_open)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.plugin_open = !view.plugin_open;
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .child(actions)
     }
 }
 
 impl Render for TetherWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = self.plugin_panel(window, cx);
+        let panel = match self.right_panel {
+            Some(RightPanel::Plugins) => Some(self.plugin_panel(window, cx)),
+            #[cfg(target_os = "macos")]
+            Some(RightPanel::BrainWeb) => Some(self.brain_web_panel(window, cx)),
+            None => None,
+        };
         let plugin_rail = self.plugin_rail(window, cx);
         let plugin_status = self.plugin_status(window, cx);
         let body = match self.view {

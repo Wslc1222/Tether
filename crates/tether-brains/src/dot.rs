@@ -1,9 +1,11 @@
 use crate::{
+    manager::WEB_URL_FIELD,
     mcp::{McpNotifications, McpServer, McpServerOptions},
     set_status,
     tunnel::{self, TunnelProcess},
     BrainAdapter, BrainConfig, BrainConfigField, BrainConfigFieldKind, BrainConfigValue,
     BrainConnection, BrainConnectionState, BrainDescriptor, BrainError, BrainStatus,
+    BrainWebPresentation,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -12,11 +14,8 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, LazyLock},
+    time::Duration,
 };
 use tether_core::{SessionEvent, TetherRuntime};
 use tokio::{
@@ -28,10 +27,31 @@ use tokio_util::sync::CancellationToken;
 #[cfg(all(test, unix))]
 mod tests;
 
-const DOT: BrainDescriptor = BrainDescriptor {
+const DOT_WEB_URL: &str = "https://chatgpt.com/dots/home";
+
+static DOT: LazyLock<BrainDescriptor> = LazyLock::new(|| BrainDescriptor {
     id: "dot",
     display_name: "OpenAI Dot",
-    fields: &[
+    web_url: Some(DOT_WEB_URL),
+    web_presentation: Some(BrainWebPresentation {
+        target: "aside.app-shell-left-panel",
+        content: "main.thread-pane",
+        required: &[
+            "main.thread-pane [contenteditable=true]",
+            "#app-shell-sidebar > div > nav",
+            "#app-shell-sidebar > div > .sidebar-navigation",
+        ],
+        flush_overlay: Some(concat!(
+            "aside.app-shell-left-panel ~ div[aria-hidden=true]",
+            "[class*='PageSurface-'][class*='FullHeightPageSurface-']",
+        )),
+        collapse_variable: Some("--app-shell-navigation-rail-width"),
+    }),
+    fields: DOT_FIELDS.as_slice(),
+});
+
+static DOT_FIELDS: LazyLock<[BrainConfigField; 5]> = LazyLock::new(|| {
+    [
         BrainConfigField {
             id: "tunnel_id",
             label: "隧道 ID",
@@ -64,14 +84,16 @@ const DOT: BrainDescriptor = BrainDescriptor {
             required: false,
             default: None,
         },
-    ],
-};
+        BrainConfigField {
+            default: Some(BrainConfigValue::Text(DOT_WEB_URL.into())),
+            ..WEB_URL_FIELD
+        },
+    ]
+});
 
 const MAX_RETRIES: u32 = 5;
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 const PROBE_INTERVAL: Duration = Duration::from_secs(2);
-// 官方默认长轮询等待 30 秒，允许两个等待周期和短暂的网络波动。
-const MAX_POLL_AGE_SECS: f64 = 90.0;
 
 pub struct DotBrainAdapter {
     runtime: Arc<TetherRuntime>,
@@ -159,13 +181,10 @@ impl BrainAdapter for DotBrainAdapter {
                 .await
                 .map_err(tunnel_io)?;
 
-            let observed = Arc::new(AtomicBool::new(false));
-            let observe = observed.clone();
             let adapter = Arc::downgrade(&self);
             let mut options = McpServerOptions::new(DOT.id, config.port("local_port").unwrap_or(0));
             options.bearer_token = config.secret("bearer_token").map(str::to_owned);
             options.notifications = self.notifications.clone();
-            options.on_request = Some(Arc::new(move || observe.store(true, Ordering::Relaxed)));
             options.on_event = Some(Arc::new(move |event| {
                 if let Some(adapter) = adapter.upgrade() {
                     adapter.push_event(event)?;
@@ -195,8 +214,7 @@ impl BrainAdapter for DotBrainAdapter {
                     .map(|token| format!("Bearer {token}")),
             };
             let stop = CancellationToken::new();
-            let task =
-                tokio::spawn(tunnel.supervise(mcp, stop.clone(), self.status.clone(), observed));
+            let task = tokio::spawn(tunnel.supervise(mcp, stop.clone(), self.status.clone()));
             Ok(BrainConnection { stop, task })
         }
         .await;
@@ -246,10 +264,9 @@ impl Tunnel {
         mcp: McpServer,
         stop: CancellationToken,
         status: watch::Sender<BrainStatus>,
-        observed: Arc<AtomicBool>,
     ) -> Result<(), BrainError> {
         for attempt in 0..=MAX_RETRIES {
-            let failure = match self.run_once(&stop, &status, &observed).await {
+            let failure = match self.run_once(&stop, &status).await {
                 Some(failure) => failure,
                 None => break,
             };
@@ -284,7 +301,6 @@ impl Tunnel {
         &self,
         stop: &CancellationToken,
         status: &watch::Sender<BrainStatus>,
-        observed: &AtomicBool,
     ) -> Option<String> {
         match tokio::fs::remove_file(&self.health_path).await {
             Ok(()) => {}
@@ -321,7 +337,6 @@ impl Tunnel {
                 ])
                 .env("TETHER_MCP_AUTHORIZATION", authorization);
         }
-        observed.store(false, Ordering::Relaxed);
         let mut child = match TunnelProcess::spawn(command) {
             Ok(child) => child,
             Err(error) => return Some(format!("无法启动 tunnel-client（{error}）")),
@@ -344,18 +359,19 @@ impl Tunnel {
                         health = probe_health(&self.binary, &self.health_path, pid) => health,
                     };
                     let (state, detail) = match health {
-                        Some(health) if health.healthz.ok && health.readyz.ok => {
-                            if !health.has_recent_poll() {
-                                (BrainConnectionState::LocalReady, "等待 OpenAI 控制面成功轮询")
-                            } else if !observed.load(Ordering::Relaxed) {
-                                (BrainConnectionState::LocalReady, "等待隧道访问本地 MCP")
-                            } else {
-                                (BrainConnectionState::Connected, "隧道健康，已收到成功轮询与 MCP 请求")
-                            }
-                        }
-                        _ => (BrainConnectionState::LocalReady, "等待 tunnel-client 就绪"),
+                        Some((health, address)) if health.result == "ok"
+                            && health.control_plane_poll.is_some_and(|poll| poll.ok) => (
+                            BrainConnectionState::Connected,
+                            format!("已连接控制面 · 隧道面板 http://{address}/ui"),
+                        ),
+                        Some((health, _)) if health.healthz.is_some_and(|check| check.ok)
+                            && health.readyz.is_some_and(|check| check.ok) => (
+                            BrainConnectionState::LocalReady,
+                            "等待 OpenAI 控制面成功轮询".into(),
+                        ),
+                        _ => (BrainConnectionState::LocalReady, "等待 tunnel-client 就绪".into()),
                     };
-                    set_status(status, state, Some(detail.into()));
+                    set_status(status, state, Some(detail));
                 }
             }
         };
@@ -366,38 +382,22 @@ impl Tunnel {
 
 #[derive(Deserialize)]
 struct HealthStatus {
-    healthz: Check,
-    readyz: Check,
-    control_plane_poll: Option<PollCheck>,
+    result: String,
+    healthz: Option<Check>,
+    readyz: Option<Check>,
+    control_plane_poll: Option<Check>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 struct Check {
     ok: bool,
 }
 
-#[derive(Deserialize)]
-struct PollCheck {
-    ok: bool,
-    value: Option<f64>,
-}
-
-impl HealthStatus {
-    fn has_recent_poll(&self) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64();
-        self.control_plane_poll.as_ref().is_some_and(|poll| {
-            poll.ok
-                && poll
-                    .value
-                    .is_some_and(|stamp| (0.0..=MAX_POLL_AGE_SECS).contains(&(now - stamp)))
-        })
-    }
-}
-
-async fn probe_health(binary: &Path, health_path: &Path, pid: u32) -> Option<HealthStatus> {
+async fn probe_health(
+    binary: &Path,
+    health_path: &Path,
+    pid: u32,
+) -> Option<(HealthStatus, SocketAddrV4)> {
     let url = tokio::fs::read_to_string(health_path).await.ok()?;
     let address: SocketAddrV4 = url
         .trim()
@@ -433,7 +433,7 @@ async fn probe_health(binary: &Path, health_path: &Path, pid: u32) -> Option<Hea
         .await
         .ok()?
         .ok()?;
-    serde_json::from_slice(&output.stdout).ok()
+    Some((serde_json::from_slice(&output.stdout).ok()?, address))
 }
 
 fn tunnel_io(error: io::Error) -> BrainError {

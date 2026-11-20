@@ -1,4 +1,5 @@
 use crate::{
+    manager::WEB_URL_FIELD,
     mcp::{McpNotifications, McpServer, McpServerOptions},
     set_status,
     tunnel::{self, TunnelProcess},
@@ -18,6 +19,8 @@ mod tests;
 const GROK: BrainDescriptor = BrainDescriptor {
     id: "grok",
     display_name: "Grok Bot",
+    web_url: Some("https://grok.com"),
+    web_presentation: None,
     fields: &[
         BrainConfigField {
             id: "public_base_url",
@@ -51,6 +54,7 @@ const GROK: BrainDescriptor = BrainDescriptor {
             required: false,
             default: None,
         },
+        WEB_URL_FIELD,
     ],
 };
 

@@ -5,6 +5,8 @@ mod plugin_worker;
 mod state;
 mod terminal;
 mod ui;
+#[cfg(target_os = "macos")]
+mod webview;
 
 use gpui_kit::{component::Theme, *};
 use icons::AppAssets;

@@ -11,12 +11,14 @@ use std::{
 };
 use tether_core::TetherRuntime;
 use tokio::sync::watch;
+use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrainConfigFieldKind {
     Text,
     Port,
+    WebUrl,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,18 +41,47 @@ pub struct BrainConfigField {
 
 impl BrainConfigField {
     fn accepts(&self, value: &BrainConfigValue) -> bool {
-        matches!(
-            (self.kind, value),
+        match (self.kind, value) {
             (BrainConfigFieldKind::Text, BrainConfigValue::Text(_))
-                | (BrainConfigFieldKind::Port, BrainConfigValue::Port(_))
-        )
+            | (BrainConfigFieldKind::Port, BrainConfigValue::Port(_)) => true,
+            (BrainConfigFieldKind::WebUrl, BrainConfigValue::Text(value)) => {
+                Url::parse(value.trim()).is_ok_and(|url| {
+                    matches!(url.scheme(), "http" | "https")
+                        && url.has_host()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                })
+            }
+            _ => false,
+        }
     }
+}
+
+pub(crate) const WEB_URL_FIELD: BrainConfigField = BrainConfigField {
+    id: "web_url",
+    label: "大脑网页入口 URL（选填）",
+    kind: BrainConfigFieldKind::WebUrl,
+    secret: false,
+    required: false,
+    default: None,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrainWebPresentation {
+    pub target: &'static str,
+    pub content: &'static str,
+    pub required: &'static [&'static str],
+    pub flush_overlay: Option<&'static str>,
+    pub collapse_variable: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct BrainDescriptor {
     pub id: &'static str,
     pub display_name: &'static str,
+    pub web_url: Option<&'static str>,
+    pub web_presentation: Option<BrainWebPresentation>,
     pub fields: &'static [BrainConfigField],
 }
 
@@ -180,6 +211,19 @@ impl BrainManager {
             .collect()
     }
 
+    /// 解析网页入口，无需访问钥匙串或连接适配器。
+    pub fn web_url(&self, id: &str) -> Option<String> {
+        let default = self.adapters.get(id)?.adapter.descriptor().web_url?;
+        let settings = self.settings.lock().unwrap();
+        match settings
+            .get(id)
+            .and_then(|values| values.get(WEB_URL_FIELD.id))
+        {
+            Some(BrainConfigValue::Text(url)) => Some(url.trim().to_owned()),
+            _ => Some(default.to_owned()),
+        }
+    }
+
     pub fn statuses(&self) -> Vec<BrainStatus> {
         self.adapters
             .values()
@@ -235,10 +279,12 @@ impl BrainManager {
             };
         }
         if value.as_ref().is_some_and(|value| !field.accepts(value)) {
-            return Err(BrainError::InvalidConfig(format!(
-                "{}类型不正确",
-                field.label
-            )));
+            let message = if field.kind == BrainConfigFieldKind::WebUrl {
+                "大脑网页入口须为不含账号或密码的 HTTP 或 HTTPS 地址".into()
+            } else {
+                format!("{}类型不正确", field.label)
+            };
+            return Err(BrainError::InvalidConfig(message));
         }
         let mut settings = self.settings.lock().unwrap();
         let mut next = settings.clone();
@@ -381,11 +427,63 @@ mod tests {
                 "public_base_url",
                 "local_port",
                 "bearer_token",
-                "tunnel_command"
+                "tunnel_command",
+                "web_url",
             ]
         );
         assert_eq!(fields[1].default, Some(BrainConfigValue::Port(0)));
         assert!(fields[2].secret && fields[2].required);
+        assert_eq!(
+            manager.web_url("dot").as_deref(),
+            Some("https://chatgpt.com/dots/home")
+        );
+        assert_eq!(manager.web_url("grok").as_deref(), Some("https://grok.com"));
+        assert_eq!(descriptors[1].web_presentation, None);
+    }
+
+    #[test]
+    fn web_url_uses_a_valid_persisted_override_and_restores_the_default_on_clear() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("brains.json");
+        let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+        let adapter: Arc<dyn BrainAdapter> = Arc::new(DotBrainAdapter::new(runtime));
+        let descriptor = adapter.descriptor();
+        let open = || {
+            BrainManager::open(
+                &path,
+                Arc::new(MemorySecretStore::default()),
+                [adapter.clone()],
+            )
+            .unwrap()
+        };
+        let manager = open();
+        assert_eq!(manager.web_url("unknown"), None);
+        assert_eq!(
+            manager.web_url(descriptor.id).as_deref(),
+            descriptor.web_url
+        );
+        let custom = "https://example.com/assistant?view=work";
+        manager
+            .set_config_value(
+                descriptor.id,
+                "web_url",
+                Some(BrainConfigValue::Text(custom.into())),
+            )
+            .unwrap();
+        let manager = open();
+        assert_eq!(manager.web_url(descriptor.id).as_deref(), Some(custom));
+        assert!(manager
+            .set_config_value(
+                descriptor.id,
+                "web_url",
+                Some(BrainConfigValue::Text("file:///tmp/preview".into()))
+            )
+            .is_err());
+        assert_eq!(manager.web_url(descriptor.id).as_deref(), Some(custom));
+        manager
+            .set_config_value(descriptor.id, "web_url", None)
+            .unwrap();
+        assert_eq!(open().web_url(descriptor.id).as_deref(), descriptor.web_url);
     }
 
     #[test]

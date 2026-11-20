@@ -39,7 +39,7 @@ pub(super) struct BridgeStartup {
 pub(super) struct BridgeState {
     worker: Option<BrainWorker>,
     cards: Vec<BrainCard>,
-    error: Option<SharedString>,
+    pub(super) error: Option<SharedString>,
 }
 
 struct BrainCard {
@@ -69,6 +69,11 @@ impl BridgeState {
         let manager = BrainManager::open_default(runtime)
             .map_err(|error| SharedString::from(format!("打开大脑配置失败：{error}")))?;
         BrainWorker::start(manager).map_err(|error| format!("启动大脑桥接后台失败：{error}").into())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn manager(&self) -> Option<&BrainManager> {
+        self.worker.as_ref().map(|worker| worker.manager.as_ref())
     }
 
     fn card_mut(&mut self, id: &str) -> &mut BrainCard {

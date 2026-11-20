@@ -15,6 +15,8 @@ use super::{
 static TEST_BRAIN: BrainDescriptor = BrainDescriptor {
     id: "test-bridge",
     display_name: "测试大脑",
+    web_url: None,
+    web_presentation: None,
     fields: &[
         BrainConfigField {
             id: "address",

@@ -48,9 +48,7 @@ impl FieldChange {
                 return Err(format!("请填写{}", field.label));
             }
             None
-        } else if field.secret || field.kind == BrainConfigFieldKind::Text {
-            Some(BrainConfigValue::Text(input.into()))
-        } else {
+        } else if !field.secret && field.kind == BrainConfigFieldKind::Port {
             let invalid_port = || format!("{}须为 0–65535 的整数", field.label);
             if !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(invalid_port());
@@ -58,6 +56,8 @@ impl FieldChange {
             Some(BrainConfigValue::Port(
                 trimmed.parse().map_err(|_| invalid_port())?,
             ))
+        } else {
+            Some(BrainConfigValue::Text(input.into()))
         };
         if matches!(saved, SavedFieldValue::Public(current)
             if current.as_ref() == value.as_ref().or(field.default.as_ref()))
