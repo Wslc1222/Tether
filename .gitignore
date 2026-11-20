@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target
+Cargo.lock
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Local runtime data & secrets (never commit keys or local sessions)
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+/.tether-local/
+
+# IDE
+.vscode/
+.idea/
+*.swp

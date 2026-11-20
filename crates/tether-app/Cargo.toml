@@ -1,0 +1,10 @@
+[package]
+name = "tether-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tether-brains = { path = "../tether-brains" }
+tether-core = { path = "../tether-core" }
+tether-plugins = { path = "../tether-plugins" }
