@@ -1,272 +1,254 @@
-use std::{
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::collections::HashSet;
 
-use tether_brains::{BrainConnectionState, BrainStatus};
 use tether_core::{
-    AccessMode, Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus, Workspace,
+    RunnerInfo, RuntimeError, RuntimeEvent, Session, SessionEvent, SessionEventKind, SessionOrigin,
+    SessionStatus, TetherRuntime, Workspace,
 };
-use tether_plugins::{PluginSlot, UiNode};
 
-pub(crate) const DEMO_PLUGIN_NAME: &str = "示例状态面板";
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+struct Timeline {
+    events: Vec<SessionEvent>,
+    seen: HashSet<String>,
+}
+
+impl Timeline {
+    fn append(&mut self, event: SessionEvent) -> bool {
+        // 首次查看时，数据库快照可能已经包含了队列中尚未处理的事件。
+        if !self.seen.insert(event.id.clone()) {
+            return false;
+        }
+        if let Some(last) = self
+            .events
+            .last_mut()
+            .filter(|last| event.request_id.is_some() && last.request_id == event.request_id)
+        {
+            match (&mut last.kind, &event.kind) {
+                (
+                    SessionEventKind::AssistantDelta { text },
+                    SessionEventKind::AssistantDelta { text: delta },
+                )
+                | (
+                    SessionEventKind::ThoughtDelta { text },
+                    SessionEventKind::ThoughtDelta { text: delta },
+                ) => {
+                    text.push_str(delta);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        self.events.push(event);
+        true
+    }
+}
 
 pub(crate) struct SessionTimeline {
     pub(crate) session: Session,
-    pub(crate) events: Vec<SessionEvent>,
-}
-
-pub(crate) struct DemoState {
-    pub(crate) workspaces: Vec<Workspace>,
-    pub(crate) brains: Vec<BrainStatus>,
-    pub(crate) sessions: Vec<SessionTimeline>,
-    pub(crate) selected_session: usize,
-}
-
-impl DemoState {
-    pub(crate) fn new() -> Self {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("tether-app 应位于工作区的 crates 目录下");
-        let demo_prompt = |sender: &str, text: &str| SessionEventKind::Prompt {
-            sender: sender.into(),
-            text: text.into(),
-        };
-        let sessions = [
-            (
-                "window",
-                "原生窗口骨架",
-                "tether",
-                "codex",
-                SessionOrigin::Local,
-                SessionStatus::Completed,
-                vec![
-                    demo_prompt("你", "梳理 Tether 的应用入口，确认接入原生窗口需要改动哪些模块。"),
-                    SessionEventKind::ThoughtDelta {
-                        text: "先看工作区清单和应用入口，再确认会话类型与插件协议能否直接用于窗口。".into(),
-                    },
-                    SessionEventKind::ToolCall {
-                        tool_name: "读取文件".into(),
-                        summary: "查看 Cargo.toml 和 crates/tether-app/src/main.rs，确认了应用入口和依赖关系。".into(),
-                        ok: Some(true),
-                    },
-                    SessionEventKind::AssistantDelta {
-                        text: "窗口可以由 tether-app 独立启动。左侧会话和主区时间线共用核心会话类型，右侧面板可以直接渲染 UiNode。".into(),
-                    },
-                ],
-            ),
-            (
-                "timeline",
-                "检查会话时间线",
-                "tether",
-                "agy",
-                SessionOrigin::Brain {
-                    brain_id: "dot".into(),
-                },
-                SessionStatus::Running,
-                vec![
-                    demo_prompt("Dot", "检查从不同入口发起的会话是否使用同一套事件类型。"),
-                    SessionEventKind::ToolCall {
-                        tool_name: "检查事件定义".into(),
-                        summary: "正在读取会话事件枚举。".into(),
-                        ok: None,
-                    },
-                ],
-            ),
-            (
-                "plugin",
-                "检查插件清单",
-                "plugins",
-                "codex",
-                SessionOrigin::Brain {
-                    brain_id: "grok".into(),
-                },
-                SessionStatus::Completed,
-                vec![
-                    demo_prompt("Grok", "确认示例插件声明了哪些挂载槽位。"),
-                    SessionEventKind::AssistantDelta {
-                        text: "示例插件声明了右侧面板和状态栏槽位。".into(),
-                    },
-                ],
-            ),
-            (
-                "plugin-notes",
-                "整理插件接入笔记",
-                "plugins",
-                "agy",
-                SessionOrigin::Local,
-                SessionStatus::Idle,
-                vec![],
-            ),
-        ]
-        .into_iter()
-        .map(|(id, title, workspace_id, runner_id, origin, status, events)| {
-            let created_at_ms = 1_795_132_800_000;
-            let mut timeline = SessionTimeline {
-                session: Session {
-                    id: id.into(),
-                    title: title.into(),
-                    workspace_id: workspace_id.into(),
-                    runner_id: runner_id.into(),
-                    origin,
-                    status,
-                    external_session_id: None,
-                    model: None,
-                    thinking_level: None,
-                    unread: false,
-                    created_at_ms,
-                    updated_at_ms: created_at_ms,
-                },
-                events: Vec::with_capacity(events.len()),
-            };
-            for kind in events {
-                timeline.push(kind, timeline.session.updated_at_ms + 1000);
-            }
-            timeline
-        })
-        .collect();
-
-        Self {
-            workspaces: vec![
-                Workspace {
-                    id: "tether".into(),
-                    name: "Tether".into(),
-                    path: root.into(),
-                    access_mode: AccessMode::AutoExecute,
-                    default_runner: Some("codex".into()),
-                },
-                Workspace {
-                    id: "plugins".into(),
-                    name: "插件示例".into(),
-                    path: root.join("plugins/hello-status"),
-                    access_mode: AccessMode::ReadOnly,
-                    default_runner: Some("agy".into()),
-                },
-            ],
-            brains: vec![
-                BrainStatus {
-                    brain_id: "dot".into(),
-                    display_name: "Dot".into(),
-                    state: BrainConnectionState::LocalReady,
-                    detail: Some("示例 · 本地 MCP 端点就绪".into()),
-                },
-                BrainStatus {
-                    brain_id: "grok".into(),
-                    display_name: "Grok".into(),
-                    state: BrainConnectionState::Disconnected,
-                    detail: None,
-                },
-            ],
-            sessions,
-            selected_session: 0,
-        }
-    }
-
-    pub(crate) fn active(&self) -> &SessionTimeline {
-        &self.sessions[self.selected_session]
-    }
-
-    pub(crate) fn origin_label<'a>(&'a self, origin: &'a SessionOrigin) -> &'a str {
-        match origin {
-            SessionOrigin::Local => "本地",
-            SessionOrigin::Brain { brain_id } => self
-                .brains
-                .iter()
-                .find(|brain| brain.brain_id == *brain_id)
-                .map_or(brain_id.as_str(), |brain| brain.display_name.as_str()),
-        }
-    }
-
-    pub(crate) fn append_prompt(&mut self, text: &str) -> bool {
-        if text.trim().is_empty() {
-            return false;
-        }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        let timeline = &mut self.sessions[self.selected_session];
-        timeline.push(
-            SessionEventKind::Prompt {
-                sender: "你".into(),
-                text: text.into(),
-            },
-            now.max(timeline.session.updated_at_ms),
-        );
-        true
-    }
-
-    pub(crate) fn plugin_preview(&self, slot: PluginSlot) -> Option<UiNode> {
-        (slot == PluginSlot::RightPanel).then(|| {
-            let count = self
-                .sessions
-                .iter()
-                .map(|session| session.events.len())
-                .sum::<usize>();
-            UiNode::Card {
-                title: Some("会话状态".into()),
-                children: vec![
-                    UiNode::Row {
-                        children: vec![
-                            UiNode::Text {
-                                value: "会话事件".into(),
-                                muted: false,
-                            },
-                            UiNode::Badge {
-                                label: format!("{count} 条"),
-                                tone: Some("info".into()),
-                            },
-                        ],
-                    },
-                    UiNode::Button {
-                        label: "刷新状态".into(),
-                        action_id: "refresh".into(),
-                    },
-                ],
-            }
-        })
-    }
+    pub(crate) stopping: bool,
+    pub(crate) save_error: Option<String>,
+    timeline: Option<Timeline>,
 }
 
 impl SessionTimeline {
-    fn push(&mut self, kind: SessionEventKind, timestamp_ms: i64) {
-        self.events.push(SessionEvent {
-            id: format!("{}:{}", self.session.id, self.events.len() + 1),
-            session_id: self.session.id.clone(),
-            request_id: None,
-            timestamp_ms,
-            kind,
-        });
-        self.session.updated_at_ms = timestamp_ms;
+    fn new(session: Session) -> Self {
+        Self {
+            session,
+            stopping: false,
+            save_error: None,
+            timeline: None,
+        }
+    }
+
+    pub(crate) fn events(&self) -> &[SessionEvent] {
+        self.timeline
+            .as_ref()
+            .map_or(&[], |timeline| &timeline.events)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Default)]
+pub(crate) struct ConsoleState {
+    pub(crate) workspaces: Vec<Workspace>,
+    pub(crate) sessions: Vec<SessionTimeline>,
+    pub(crate) runners: Vec<RunnerInfo>,
+    pub(crate) detecting: bool,
+    selected_session: Option<String>,
+}
 
-    #[test]
-    fn appends_only_to_the_selected_session_and_ignores_blank_prompts() {
-        let mut state = DemoState::new();
-        let first_count = state.active().events.len();
-        state.selected_session = 1;
-        let selected_count = state.active().events.len();
+impl ConsoleState {
+    pub(crate) fn load(runtime: &TetherRuntime) -> Result<Self, RuntimeError> {
+        let mut state = Self {
+            workspaces: runtime.list_workspaces()?,
+            sessions: runtime
+                .list_sessions()?
+                .into_iter()
+                .map(SessionTimeline::new)
+                .collect(),
+            ..Self::default()
+        };
+        if let Some(first_id) = state.sessions.first().map(|row| row.session.id.clone()) {
+            state.select(runtime, &first_id)?;
+        }
+        Ok(state)
+    }
 
-        assert!(!state.append_prompt(" \n "));
-        assert!(state.append_prompt("继续检查"));
-        assert!(state.append_prompt("汇总结果"));
+    pub(crate) fn active(&self) -> Option<&SessionTimeline> {
+        let id = self.selected_session.as_deref()?;
+        self.sessions.iter().find(|row| row.session.id == id)
+    }
 
-        let selected = state.active();
-        assert_eq!(state.sessions[0].events.len(), first_count);
-        assert_eq!(selected.events.len(), selected_count + 2);
-        let appended = &selected.events[selected_count..];
-        assert_ne!(appended[0].id, appended[1].id);
-        assert!(appended
+    pub(crate) fn active_mut(&mut self) -> Option<&mut SessionTimeline> {
+        let id = self.selected_session.as_deref()?;
+        self.sessions.iter_mut().find(|row| row.session.id == id)
+    }
+
+    pub(crate) fn running_count(&self) -> usize {
+        self.sessions
             .iter()
-            .all(|event| event.session_id == selected.session.id));
-        assert!(
-            matches!(&appended[1].kind, SessionEventKind::Prompt { text, .. } if text == "汇总结果")
-        );
+            .filter(|row| row.session.status == SessionStatus::Running)
+            .count()
+    }
+
+    pub(crate) fn select(&mut self, runtime: &TetherRuntime, id: &str) -> Result<(), RuntimeError> {
+        let row = self
+            .sessions
+            .iter_mut()
+            .find(|row| row.session.id == id)
+            .ok_or_else(|| RuntimeError::SessionNotFound(id.into()))?;
+        if row.timeline.is_none() {
+            let mut timeline = Timeline::default();
+            for event in runtime.list_session_events(id)? {
+                timeline.append(event);
+            }
+            row.timeline = Some(timeline);
+        }
+        row.session.unread = false;
+        self.selected_session = Some(id.into());
+        Ok(())
+    }
+
+    pub(crate) fn upsert_session(&mut self, mut session: Session) {
+        if let Some(row) = self
+            .sessions
+            .iter_mut()
+            .find(|row| row.session.id == session.id)
+        {
+            // 未读取决于窗口当前显示的会话，运行时快照只更新会话数据。
+            session.unread = row.session.unread;
+            session.updated_at_ms = session.updated_at_ms.max(row.session.updated_at_ms);
+            if session.status != SessionStatus::Running {
+                row.stopping = false;
+            }
+            row.session = session;
+        } else {
+            self.sessions.insert(0, SessionTimeline::new(session));
+        }
+    }
+
+    pub(crate) fn submit_prompt(
+        &mut self,
+        runtime: &TetherRuntime,
+        text: &str,
+    ) -> Result<bool, RuntimeError> {
+        let Some(row) = self.active_mut() else {
+            return Ok(false);
+        };
+        if row.session.status == SessionStatus::Running || text.trim().is_empty() {
+            return Ok(false);
+        }
+        runtime.send_prompt(&row.session.id, "你", text)?;
+        row.session.status = SessionStatus::Running;
+        row.save_error = None;
+        Ok(true)
+    }
+
+    /// 应用运行时事件。返回值表示当前可见的时间线是否有新内容。
+    pub(crate) fn apply_event(
+        &mut self,
+        runtime: &TetherRuntime,
+        event: RuntimeEvent,
+        conversation_visible: bool,
+    ) -> Result<bool, RuntimeError> {
+        match event {
+            RuntimeEvent::RunnerListUpdated(runners) => {
+                self.runners = runners;
+                self.detecting = false;
+            }
+            RuntimeEvent::WorkspaceChanged => {
+                self.workspaces = runtime.list_workspaces()?;
+                self.sessions.retain(|row| {
+                    self.workspaces
+                        .iter()
+                        .any(|workspace| workspace.id == row.session.workspace_id)
+                });
+                if self.active().is_none() {
+                    self.selected_session = None;
+                }
+            }
+            RuntimeEvent::SessionUpserted(session) => {
+                if self
+                    .workspaces
+                    .iter()
+                    .any(|workspace| workspace.id == session.workspace_id)
+                {
+                    self.upsert_session(session);
+                }
+            }
+            RuntimeEvent::SessionEventAppended(event) => {
+                let visible = conversation_visible
+                    && self.selected_session.as_deref() == Some(&event.session_id);
+                if let Some(row) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|row| row.session.id == event.session_id)
+                {
+                    let timestamp = event.timestamp_ms;
+                    let is_prompt = matches!(&event.kind, SessionEventKind::Prompt { .. });
+                    if row
+                        .timeline
+                        .as_mut()
+                        .is_some_and(|timeline| !timeline.append(event))
+                    {
+                        return Ok(false);
+                    }
+                    row.session.updated_at_ms = row.session.updated_at_ms.max(timestamp);
+                    row.session.unread = !visible;
+                    if is_prompt {
+                        row.save_error = None;
+                    }
+                    return Ok(visible);
+                }
+            }
+            RuntimeEvent::RequestPersistenceFailed {
+                session_id,
+                message,
+                ..
+            } => {
+                let visible =
+                    conversation_visible && self.selected_session.as_deref() == Some(&session_id);
+                if let Some(row) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|row| row.session.id == session_id)
+                {
+                    row.session.status = SessionStatus::Failed;
+                    row.session.unread = !visible;
+                    row.stopping = false;
+                    row.save_error = Some(message);
+                    return Ok(visible);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub(crate) fn origin_label(origin: &SessionOrigin) -> &str {
+    match origin {
+        SessionOrigin::Local => "本地",
+        SessionOrigin::Brain { brain_id } => brain_id,
     }
 }

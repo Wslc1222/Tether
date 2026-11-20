@@ -10,9 +10,11 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tether_plugins::{PluginSlot, UiNode};
+use tether_plugins::UiNode;
 
-use super::{pill, TetherWindow, DEMO_PLUGIN_NAME};
+use super::{pill, TetherWindow};
+
+pub(super) const DEMO_PLUGIN_NAME: &str = "示例状态面板";
 
 impl TetherWindow {
     pub(super) fn plugin_panel(
@@ -23,7 +25,28 @@ impl TetherWindow {
         if !self.plugin_open {
             return None;
         }
-        let root = self.state.plugin_preview(PluginSlot::RightPanel)?;
+        let running = self.state.running_count();
+        let root = UiNode::Card {
+            title: Some("会话状态".into()),
+            children: vec![
+                UiNode::Row {
+                    children: vec![
+                        UiNode::Text {
+                            value: format!("{} 个会话", self.state.sessions.len()),
+                            muted: false,
+                        },
+                        UiNode::Badge {
+                            label: format!("{running} 个运行中"),
+                            tone: (running > 0).then(|| "info".into()),
+                        },
+                    ],
+                },
+                UiNode::Button {
+                    label: "刷新状态".into(),
+                    action_id: "refresh".into(),
+                },
+            ],
+        };
         let tree = self.render_plugin_node(&root, "right-panel".into(), window, cx);
         Some(
             v_flex()

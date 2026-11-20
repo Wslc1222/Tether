@@ -1,26 +1,29 @@
+mod new_session;
 mod plugin;
 mod session;
+mod settings;
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    env, iter, thread,
+};
 
 use gpui_kit::{
-    base::{h_flex, v_flex, StyledExt},
+    base::{async_util::unbounded, h_flex, v_flex, StyledExt},
     component::{
         button::{Button, ButtonVariants},
-        input::{InputEvent, InputState},
+        input::{InputEvent, InputState, TextareaState},
         label::Label,
         ActiveTheme, Icon, Selectable, Sizable,
     },
     prelude::FluentBuilder as _,
     *,
 };
-use tether_brains::BrainConnectionState;
-use tether_core::AccessMode;
+use tether_core::{RuntimeError, RuntimeEvent, SqliteStore, TetherRuntime};
 
-use crate::{
-    icons::AppIcon,
-    state::{DemoState, DEMO_PLUGIN_NAME},
-};
+use crate::{icons::AppIcon, state::ConsoleState};
+
+use self::new_session::SessionForm;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -42,9 +45,14 @@ impl View {
 }
 
 pub(crate) struct TetherWindow {
-    state: DemoState,
+    runtime: Option<TetherRuntime>,
+    _runtime_events: Option<Task<()>>,
+    startup_error: Option<SharedString>,
+    state: ConsoleState,
     view: View,
-    drafts: Vec<Entity<InputState>>,
+    session_form: Option<SessionForm>,
+    workspace_path: Entity<InputState>,
+    drafts: HashMap<String, Entity<TextareaState>>,
     expanded_events: HashSet<String>,
     timeline_scroll: ScrollHandle,
     plugin_open: bool,
@@ -54,39 +62,165 @@ pub(crate) struct TetherWindow {
 
 impl TetherWindow {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let state = DemoState::new();
-        let drafts = (0..state.sessions.len())
-            .map(|index| {
-                let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入指令"));
-                cx.subscribe_in(&input, window, move |view, _, event, window, cx| {
-                    if view.view != View::Command || view.state.selected_session != index {
-                        return;
-                    }
-                    match event {
-                        InputEvent::Change => cx.notify(),
-                        InputEvent::PressEnter {
-                            secondary: false,
-                            shift: false,
-                        } => {
-                            view.submit_prompt(window, cx);
+        let workspace_path = cx.new(|cx| InputState::new(window, cx).placeholder("输入目录路径"));
+        cx.subscribe_in(
+            &workspace_path,
+            window,
+            |view, _, event, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } if view.view == View::Settings => {
+                    view.add_typed_workspace(window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        let load = cx.background_spawn(async {
+            let store = match env::var_os("TETHER_DB_PATH").filter(|path| !path.is_empty()) {
+                Some(path) => SqliteStore::open(path),
+                None => SqliteStore::open_default(),
+            }?;
+            let runtime = TetherRuntime::new(store)?;
+            runtime.register_default_runners();
+            let state = ConsoleState::load(&runtime)?;
+            Ok::<_, RuntimeError>((runtime, state))
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let loaded = load.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                match loaded {
+                    Ok((runtime, state)) => {
+                        view.state = state;
+                        view.subscribe_runtime(runtime, window, cx);
+                        if let Some(id) = view.state.active().map(|row| row.session.id.clone()) {
+                            view.draft(&id, window, cx);
+                            view.timeline_scroll.scroll_to_bottom();
                         }
-                        _ => {}
+                        view.detect_runners(cx);
                     }
-                })
-                .detach();
-                input
-            })
-            .collect();
+                    Err(error) => {
+                        view.startup_error = Some(format!("打开本地数据失败：{error}").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
         Self {
-            state,
+            runtime: None,
+            _runtime_events: None,
+            startup_error: None,
+            state: ConsoleState::default(),
             view: View::Command,
-            drafts,
+            session_form: None,
+            workspace_path,
+            drafts: HashMap::new(),
             expanded_events: HashSet::new(),
             timeline_scroll: ScrollHandle::new(),
             plugin_open: false,
             plugin_inputs: HashMap::new(),
             feedback: None,
         }
+    }
+
+    fn subscribe_runtime(
+        &mut self,
+        runtime: TetherRuntime,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let subscription = runtime.subscribe();
+        let (send, receive) = unbounded();
+        if let Err(error) = thread::Builder::new()
+            .name("tether-ui-events".into())
+            .spawn(move || {
+                for event in subscription {
+                    if send.send_blocking(event).is_err() {
+                        break;
+                    }
+                }
+            })
+        {
+            self.startup_error = Some(format!("订阅运行时事件失败：{error}").into());
+            return;
+        }
+        self.runtime = Some(runtime);
+        self._runtime_events = Some(cx.spawn_in(window, async move |view, cx| {
+            while let Ok(first) = receive.recv().await {
+                let events = iter::once(first).chain(iter::from_fn(|| receive.try_recv().ok()));
+                if view
+                    .update_in(cx, |view, _, cx| view.sync_events(events, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn sync_events(&mut self, events: impl Iterator<Item = RuntimeEvent>, cx: &mut Context<Self>) {
+        let runtime = self.runtime.as_ref().expect("已订阅运行时");
+        let conversation_visible = self.conversation_visible();
+        let follow =
+            self.timeline_scroll.max_offset().y + self.timeline_scroll.offset().y <= px(24.);
+        let mut timeline_changed = false;
+        let mut workspaces_changed = false;
+        for event in events {
+            workspaces_changed |= matches!(&event, RuntimeEvent::WorkspaceChanged);
+            match self.state.apply_event(runtime, event, conversation_visible) {
+                Ok(changed) => timeline_changed |= changed,
+                Err(error) => self.feedback = Some(format!("更新工作区失败：{error}").into()),
+            }
+        }
+        if workspaces_changed {
+            self.drafts
+                .retain(|id, _| self.state.sessions.iter().any(|row| row.session.id == *id));
+            if self.session_form.as_ref().is_some_and(|form| {
+                !self
+                    .state
+                    .workspaces
+                    .iter()
+                    .any(|workspace| workspace.id == form.workspace_id)
+            }) {
+                self.session_form = None;
+            }
+        }
+        if timeline_changed && follow {
+            self.timeline_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn detect_runners(&mut self, cx: &mut Context<Self>) {
+        if let Some(runtime) = self.runtime.clone().filter(|_| !self.state.detecting) {
+            self.state.detecting = true;
+            cx.background_spawn(async move {
+                runtime.detect_runners();
+            })
+            .detach();
+            cx.notify();
+        }
+    }
+
+    fn conversation_visible(&self) -> bool {
+        self.view == View::Command && self.session_form.is_none()
+    }
+
+    fn show_view(&mut self, view: View, cx: &mut Context<Self>) {
+        self.view = view;
+        self.session_form = None;
+        if view == View::Command {
+            if let Some(row) = self.state.active_mut() {
+                row.session.unread = false;
+            }
+        }
+        self.feedback = None;
+        cx.notify();
     }
 
     fn rail(&self, cx: &Context<Self>) -> Div {
@@ -114,19 +248,16 @@ impl TetherWindow {
                     .selected(self.view == view)
                     .tooltip(view.title())
                     .accessibility_label(view.title())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.view = view;
-                        this.feedback = None;
-                        cx.notify();
-                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_view(view, cx)))
             }))
     }
 
     fn header(&self, cx: &Context<Self>) -> Div {
-        let session = &self.state.active().session;
-        let in_session = self.view == View::Command;
-        let title = if in_session {
-            session.title.clone()
+        let session = self.state.active().filter(|_| self.conversation_visible());
+        let title = if let Some(row) = session {
+            row.session.title.clone()
+        } else if self.session_form.is_some() {
+            "新建会话".into()
         } else {
             self.view.title().into()
         };
@@ -149,24 +280,19 @@ impl TetherWindow {
                     .min_w_0()
                     .gap_2()
                     .child(Label::new(title).text_size(px(20.)).font_semibold())
-                    .when(in_session, |this| {
-                        this.child(self.session_metadata(session, cx))
-                    }),
+                    .children(session.map(|row| self.session_metadata(&row.session, cx))),
             )
             .child(
                 h_flex()
                     .gap_2()
-                    .when(in_session, |this| {
+                    .when(session.is_some(), |this| {
                         this.child(
                             Button::new("terminal")
                                 .outline()
                                 .small()
                                 .icon(Icon::new(AppIcon::Terminal))
                                 .label("终端打开")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.feedback = Some("终端接管尚未接入".into());
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(|view, _, _, cx| view.open_terminal(cx))),
                         )
                     })
                     .child(
@@ -189,62 +315,38 @@ impl Render for TetherWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = self.plugin_panel(window, cx);
         let theme = cx.theme();
-        let details = || {
-            v_flex()
-                .id("details")
-                .flex_1()
-                .min_h_0()
-                .px_6()
-                .py_3()
-                .overflow_y_scroll()
-        };
         let body = match self.view {
             View::Command => self.conversation(cx).into_any_element(),
             View::Bridge => details()
-                .children(self.state.brains.iter().map(|brain| {
-                    let (label, color) = match brain.state {
-                        BrainConnectionState::Disconnected => ("未连接", theme.muted_foreground),
-                        BrainConnectionState::LocalReady => ("本地就绪", theme.info),
-                        BrainConnectionState::Connected => ("已连接", theme.success),
-                        BrainConnectionState::Error => ("连接异常", theme.danger),
-                    };
-                    details_row(
-                        SharedString::from(brain.brain_id.clone()),
-                        brain.display_name.clone(),
-                        brain.detail.clone(),
-                        h_flex()
-                            .gap_2()
-                            .child(status_dot(color))
-                            .child(Label::new(label)),
-                        cx,
-                    )
-                }))
+                .child(Label::new("尚无大脑连接").text_color(theme.muted_foreground))
                 .into_any_element(),
             View::Plugins => details()
                 .child(details_row(
                     "plugin-preview",
-                    DEMO_PLUGIN_NAME,
+                    plugin::DEMO_PLUGIN_NAME,
                     None,
-                    pill("右侧面板", cx),
+                    Button::new("show-preview")
+                        .outline()
+                        .small()
+                        .label("查看面板")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.plugin_open = true;
+                            cx.notify();
+                        })),
                     cx,
                 ))
                 .into_any_element(),
-            View::Settings => details()
-                .child(Label::new("工作区权限").pt_2().font_semibold())
-                .children(self.state.workspaces.iter().map(|workspace| {
-                    let access = match workspace.access_mode {
-                        AccessMode::ReadOnly => "只读",
-                        AccessMode::AutoExecute => "自动执行",
-                    };
-                    details_row(
-                        SharedString::from(workspace.id.clone()),
-                        workspace.name.clone(),
-                        Some(workspace.path.display().to_string()),
-                        pill(access, cx),
-                        cx,
-                    )
-                }))
-                .into_any_element(),
+            View::Settings => self.settings(cx).into_any_element(),
+        };
+        let running = self.state.running_count();
+        let status = if self.startup_error.is_some() {
+            "运行时不可用".into()
+        } else if self.runtime.is_none() {
+            "正在读取本地数据…".into()
+        } else if running > 0 {
+            format!("{running} 个会话运行中")
+        } else {
+            "本地运行时就绪".into()
         };
 
         v_flex()
@@ -279,29 +381,50 @@ impl Render for TetherWindow {
                     .border_t_1()
                     .border_color(theme.border)
                     .text_xs()
-                    .child(Label::new("内存演示").text_color(theme.muted_foreground))
-                    .children(self.feedback.clone().map(Label::new)),
+                    .child(
+                        Label::new(status)
+                            .flex_shrink_0()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .children(
+                        self.startup_error
+                            .as_ref()
+                            .or(self.feedback.as_ref())
+                            .map(|text| Label::new(text.clone()).min_w_0().truncate()),
+                    ),
             )
     }
+}
+
+fn details() -> Stateful<Div> {
+    v_flex()
+        .id("details")
+        .flex_1()
+        .min_h_0()
+        .px_6()
+        .py_4()
+        .overflow_y_scroll()
 }
 
 fn details_row(
     id: impl Into<ElementId>,
     name: impl Into<SharedString>,
     detail: Option<String>,
-    badge: impl IntoElement,
+    trailing: impl IntoElement,
     cx: &App,
 ) -> Stateful<Div> {
     h_flex()
         .id(id)
         .justify_between()
-        .gap_4()
+        .flex_wrap()
+        .gap_3()
         .py_3()
         .border_b_1()
         .border_color(cx.theme().border)
         .child(
             v_flex()
-                .min_w_0()
+                .flex_1()
+                .min_w(px(120.))
                 .gap_1()
                 .child(Label::new(name).font_semibold())
                 .children(detail.map(|text| {
@@ -310,7 +433,7 @@ fn details_row(
                         .text_color(cx.theme().muted_foreground)
                 })),
         )
-        .child(div().flex_shrink_0().text_sm().child(badge))
+        .child(div().flex_shrink_0().text_sm().child(trailing))
 }
 
 fn pill(label: impl Into<SharedString>, cx: &App) -> Div {
@@ -320,12 +443,13 @@ fn pill(label: impl Into<SharedString>, cx: &App) -> Div {
 
 fn pill_with_colors(label: impl Into<SharedString>, background: Hsla, foreground: Hsla) -> Div {
     div()
+        .min_w_0()
         .px_1p5()
         .py_0p5()
         .rounded_sm()
         .bg(background)
         .text_xs()
-        .child(Label::new(label).text_color(foreground))
+        .child(Label::new(label).truncate().text_color(foreground))
 }
 
 fn status_dot(color: Hsla) -> Div {

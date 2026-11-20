@@ -1,0 +1,280 @@
+use std::{
+    sync::{mpsc, Arc},
+    time::Duration,
+};
+
+use tether_core::{
+    AccessMode, AgentRunner, CancellationToken, RunnerError, RunnerEvent, RunnerOutcome,
+    RunnerRequest, SqliteStore,
+};
+
+use super::*;
+
+const WAIT: Duration = Duration::from_secs(3);
+
+struct TestRunner(mpsc::Sender<mpsc::Sender<()>>);
+
+impl AgentRunner for TestRunner {
+    fn id(&self) -> &'static str {
+        "test"
+    }
+
+    fn detect(&self) -> RunnerInfo {
+        RunnerInfo {
+            id: self.id().into(),
+            display_name: "测试执行器".into(),
+            binary_path: None,
+            available: true,
+            detected_models: vec!["test-model".into()],
+        }
+    }
+
+    fn run(
+        &self,
+        request: RunnerRequest,
+        cancellation: &CancellationToken,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<RunnerOutcome, RunnerError> {
+        emit(RunnerEvent::Progress(SessionEventKind::AssistantDelta {
+            text: request.prompt,
+        }))?;
+        let (release, done) = mpsc::channel();
+        self.0.send(release).unwrap();
+        done.recv_timeout(WAIT).unwrap();
+        if cancellation.is_cancelled() {
+            Ok(RunnerOutcome::Cancelled)
+        } else {
+            Ok(RunnerOutcome::Completed {
+                summary: "完成".into(),
+                changed_files: vec!["src/main.rs".into()],
+            })
+        }
+    }
+
+    fn terminal_handoff_command(&self, _: &str) -> Option<String> {
+        None
+    }
+}
+
+#[test]
+fn merges_adjacent_deltas_of_the_same_kind_and_request() {
+    let thought = |text: &str| SessionEventKind::ThoughtDelta { text: text.into() };
+    let reply = |text: &str| SessionEventKind::AssistantDelta { text: text.into() };
+    let mut timeline = Timeline::default();
+    for (number, request, kind) in [
+        (0, "first", thought("先")),
+        (1, "first", thought("检查")),
+        (2, "first", reply("检查")),
+        (3, "first", reply("完成")),
+        (
+            4,
+            "first",
+            SessionEventKind::ToolCall {
+                tool_name: "核对文件".into(),
+                summary: "读取 README.md".into(),
+                ok: Some(true),
+            },
+        ),
+        (5, "first", reply("补充")),
+        (6, "second", reply("新一轮")),
+        (7, "second", thought("核对")),
+        (8, "third", thought("重新核对")),
+    ] {
+        assert!(timeline.append(SessionEvent {
+            id: number.to_string(),
+            session_id: "session".into(),
+            request_id: Some(request.into()),
+            timestamp_ms: number,
+            kind,
+        }));
+    }
+
+    let rows = timeline.events;
+    assert_eq!(
+        rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        ["0", "2", "4", "5", "6", "7", "8"]
+    );
+    assert!(matches!(&rows[0].kind, SessionEventKind::ThoughtDelta { text } if text == "先检查"));
+    assert!(
+        matches!(&rows[1].kind, SessionEventKind::AssistantDelta { text } if text == "检查完成")
+    );
+    assert!(matches!(&rows[2].kind, SessionEventKind::ToolCall { .. }));
+}
+
+#[test]
+fn empty_console_follows_runtime_workspace_and_runner_changes() {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let (started, _) = mpsc::channel();
+    runtime.register_runner(Arc::new(TestRunner(started)));
+    let feed = runtime.subscribe();
+    let mut state = ConsoleState::load(&runtime).unwrap();
+    assert!(state.active().is_none());
+    assert!(state.workspaces.is_empty());
+    assert!(!state.submit_prompt(&runtime, "没有会话").unwrap());
+
+    let workspace = runtime
+        .add_workspace(std::env::temp_dir(), AccessMode::ReadOnly)
+        .unwrap();
+    state.detecting = true;
+    runtime.detect_runners();
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            "test",
+            SessionOrigin::Local,
+            "会话",
+            None,
+            None,
+        )
+        .unwrap();
+    for event in feed.try_iter() {
+        state.apply_event(&runtime, event, true).unwrap();
+    }
+    assert_eq!(state.workspaces[0].access_mode, AccessMode::ReadOnly);
+    assert_eq!(state.runners[0].detected_models, ["test-model"]);
+    assert!(!state.detecting);
+    state.select(&runtime, &session.id).unwrap();
+    assert!(state.active().unwrap().events().is_empty());
+
+    runtime
+        .set_workspace_access_mode(&workspace.id, AccessMode::AutoExecute)
+        .unwrap();
+    state
+        .apply_event(&runtime, feed.recv_timeout(WAIT).unwrap(), true)
+        .unwrap();
+    assert_eq!(state.workspaces[0].access_mode, AccessMode::AutoExecute);
+
+    runtime.remove_workspace(&workspace.id).unwrap();
+    state
+        .apply_event(&runtime, feed.recv_timeout(WAIT).unwrap(), true)
+        .unwrap();
+    assert!(state.workspaces.is_empty());
+    assert!(state.sessions.is_empty());
+    assert!(state.active().is_none());
+}
+
+#[test]
+fn selected_session_receives_prompts_and_other_sessions_keep_streaming() {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let (started, running) = mpsc::channel();
+    runtime.register_runner(Arc::new(TestRunner(started)));
+    let workspace = runtime
+        .add_workspace(std::env::temp_dir(), AccessMode::ReadOnly)
+        .unwrap();
+    let first = runtime
+        .create_session(
+            &workspace.id,
+            "test",
+            SessionOrigin::Local,
+            "第一条",
+            None,
+            None,
+        )
+        .unwrap();
+    let second = runtime
+        .create_session(
+            &workspace.id,
+            "test",
+            SessionOrigin::Local,
+            "第二条",
+            None,
+            None,
+        )
+        .unwrap();
+    let feed = runtime.subscribe();
+    let mut state = ConsoleState::load(&runtime).unwrap();
+    state.select(&runtime, &first.id).unwrap();
+
+    assert!(!state.submit_prompt(&runtime, " \n ").unwrap());
+    assert!(state.submit_prompt(&runtime, "核对第一条").unwrap());
+    let release_first = running.recv_timeout(WAIT).unwrap();
+    assert!(!state.submit_prompt(&runtime, "重复提交").unwrap());
+
+    state.select(&runtime, &second.id).unwrap();
+    assert!(state.submit_prompt(&runtime, "核对第二条").unwrap());
+    let release_second = running.recv_timeout(WAIT).unwrap();
+    for event in feed.try_iter() {
+        state.apply_event(&runtime, event, true).unwrap();
+    }
+    let first_row = state
+        .sessions
+        .iter()
+        .find(|row| row.session.id == first.id)
+        .unwrap();
+    assert_eq!(first_row.session.status, SessionStatus::Running);
+    assert!(first_row.session.unread);
+    let selected = state.active().unwrap();
+    assert_eq!(selected.session.status, SessionStatus::Running);
+    assert!(!selected.session.unread);
+    assert_eq!(selected.events().len(), 2);
+    assert!(
+        matches!(&selected.events()[0].kind, SessionEventKind::Prompt { text, .. } if text == "核对第二条")
+    );
+
+    assert!(runtime.cancel_session(&first.id));
+    release_first.send(()).unwrap();
+    release_second.send(()).unwrap();
+    while state
+        .sessions
+        .iter()
+        .any(|row| row.session.status == SessionStatus::Running)
+    {
+        state
+            .apply_event(&runtime, feed.recv_timeout(WAIT).unwrap(), true)
+            .unwrap();
+    }
+    assert!(matches!(
+        &state.active().unwrap().events()[2].kind,
+        SessionEventKind::Completed { changed_files, .. } if changed_files == &["src/main.rs"]
+    ));
+    state.select(&runtime, &first.id).unwrap();
+    let selected = state.active().unwrap();
+    assert_eq!(selected.session.status, SessionStatus::Cancelled);
+    assert!(!selected.session.unread);
+    assert_eq!(selected.events().len(), 3);
+    assert!(
+        matches!(&selected.events()[0].kind, SessionEventKind::Prompt { text, .. } if text == "核对第一条")
+    );
+    assert!(matches!(
+        &selected.events()[2].kind,
+        SessionEventKind::Cancelled
+    ));
+}
+
+#[test]
+fn history_snapshot_and_queued_events_do_not_duplicate_output() {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let (started, running) = mpsc::channel();
+    runtime.register_runner(Arc::new(TestRunner(started)));
+    let workspace = runtime
+        .add_workspace(std::env::temp_dir(), AccessMode::ReadOnly)
+        .unwrap();
+    let feed = runtime.subscribe();
+    let mut state = ConsoleState::load(&runtime).unwrap();
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            "test",
+            SessionOrigin::Local,
+            "会话",
+            None,
+            None,
+        )
+        .unwrap();
+    state
+        .apply_event(&runtime, feed.recv_timeout(WAIT).unwrap(), true)
+        .unwrap();
+    runtime.send_prompt(&session.id, "你", "一段回复").unwrap();
+    let release = running.recv_timeout(WAIT).unwrap();
+
+    state.select(&runtime, &session.id).unwrap();
+    for event in feed.try_iter() {
+        assert!(!state.apply_event(&runtime, event, true).unwrap());
+    }
+    assert_eq!(state.active().unwrap().events().len(), 2);
+    assert!(
+        matches!(&state.active().unwrap().events()[1].kind, SessionEventKind::AssistantDelta { text } if text == "一段回复")
+    );
+    assert!(!state.active().unwrap().session.unread);
+    release.send(()).unwrap();
+}

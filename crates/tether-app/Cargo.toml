@@ -7,6 +7,5 @@ authors.workspace = true
 
 [dependencies]
 gpui-kit = "=0.10.0"
-tether-brains = { path = "../tether-brains" }
 tether-core = { path = "../tether-core" }
 tether-plugins = { path = "../tether-plugins" }

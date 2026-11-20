@@ -41,10 +41,14 @@ declare_icons!(
         ChevronRight,
         CircleAlert,
         FolderClosed,
+        FolderOpen,
         LayoutDashboard,
         PanelRightClose,
         PanelRightOpen,
+        Plus,
+        RefreshCw,
         Settings,
+        Square,
     ],
     extra: [Brain, Cable, CircleSlash, Puzzle, Terminal, UserRound, Wrench]
 );

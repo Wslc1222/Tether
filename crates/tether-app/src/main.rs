@@ -2,6 +2,7 @@
 
 mod icons;
 mod state;
+mod terminal;
 mod ui;
 
 use gpui_kit::{component::Theme, *};
