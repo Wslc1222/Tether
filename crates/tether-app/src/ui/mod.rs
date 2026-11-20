@@ -326,9 +326,10 @@ impl TetherWindow {
                         button.tooltip(title).tooltip_placement(Placement::Right)
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.show_view(view, cx);
                         if view == View::Bridge {
-                            this.load_bridge_forms(window, cx);
+                            this.show_bridge(window, cx);
+                        } else {
+                            this.show_view(view, cx);
                         }
                     }));
                 div()

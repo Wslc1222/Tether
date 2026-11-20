@@ -56,6 +56,16 @@ struct FormField {
     input: Entity<InputState>,
 }
 
+pub(super) fn connection_appearance(state: BrainConnectionState, cx: &App) -> (&'static str, Hsla) {
+    let theme = cx.theme();
+    match state {
+        BrainConnectionState::Disconnected => ("未连接", theme.muted_foreground),
+        BrainConnectionState::LocalReady => ("本地就绪", theme.info),
+        BrainConnectionState::Connected => ("已连接", theme.success),
+        BrainConnectionState::Error => ("连接异常", theme.danger),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Load,
@@ -71,9 +81,18 @@ impl BridgeState {
         BrainWorker::start(manager).map_err(|error| format!("启动大脑桥接后台失败：{error}").into())
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn manager(&self) -> Option<&BrainManager> {
         self.worker.as_ref().map(|worker| worker.manager.as_ref())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn web_brains(
+        &self,
+    ) -> impl Iterator<Item = (&'static BrainDescriptor, BrainConnectionState)> + '_ {
+        self.cards
+            .iter()
+            .filter(|card| card.descriptor.web_url.is_some())
+            .map(|card| (card.descriptor, card.status.state))
     }
 
     fn card_mut(&mut self, id: &str) -> &mut BrainCard {
@@ -85,6 +104,11 @@ impl BridgeState {
 }
 
 impl TetherWindow {
+    pub(super) fn show_bridge(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.show_view(View::Bridge, cx);
+        self.load_bridge_forms(window, cx);
+    }
+
     pub(super) fn attach_bridge(
         &mut self,
         startup: Result<BridgeStartup, SharedString>,
@@ -133,21 +157,25 @@ impl TetherWindow {
                                 let card = view.bridge.card_mut(&status.brain_id);
                                 card.status = status;
                             }
-                            BridgeUpdate::Finished(status, result) => {
+                            BridgeUpdate::Finished(status, action, result) => {
                                 let card = view.bridge.card_mut(&status.brain_id);
-                                let operation = card.operation.take();
+                                if card.operation == Some(Operation::Connection(action)) {
+                                    card.operation = None;
+                                    card.problem = None;
+                                }
                                 card.status = status;
                                 if let Err(error) = result {
+                                    if action != ConnectionAction::Disconnect
+                                        && card.status.state == BrainConnectionState::Disconnected
+                                    {
+                                        card.status.state = BrainConnectionState::Error;
+                                    }
                                     let message = error.to_string();
                                     if card.status.detail.as_deref() != Some(&message) {
                                         card.problem = Some(message.into());
                                     }
                                     view.feedback = Some(
-                                        if operation
-                                            == Some(Operation::Connection(
-                                                ConnectionAction::Disconnect,
-                                            ))
-                                        {
+                                        if action == ConnectionAction::Disconnect {
                                             "断开大脑失败".into()
                                         } else {
                                             "连接大脑失败".into()
@@ -398,17 +426,17 @@ impl TetherWindow {
     fn bridge_card(&self, card: &BrainCard, cx: &Context<Self>) -> Stateful<Div> {
         let theme = cx.theme();
         let id = card.descriptor.id;
-        let (label, color) = match card.status.state {
-            BrainConnectionState::Disconnected => ("未连接", theme.muted_foreground),
-            BrainConnectionState::LocalReady => ("本地就绪", theme.info),
-            BrainConnectionState::Connected => ("已连接", theme.success),
-            BrainConnectionState::Error => ("连接异常", theme.danger),
-        };
+        let (label, color) = connection_appearance(card.status.state, cx);
         let active = matches!(
             card.status.state,
             BrainConnectionState::Connected | BrainConnectionState::LocalReady
         );
-        let (action, button) = if active {
+        let can_disconnect = active
+            || self
+                .bridge
+                .manager()
+                .is_some_and(|manager| manager.auto_connect(id));
+        let (action, button) = if can_disconnect {
             (
                 ConnectionAction::Disconnect,
                 Button::new("connection").outline(),
@@ -459,10 +487,10 @@ impl TetherWindow {
                                 Some(Operation::Connection(ConnectionAction::Disconnect)) => {
                                     "正在断开…"
                                 }
-                                _ if active => "断开",
+                                _ if can_disconnect => "断开",
                                 _ => "连接",
                             })
-                            .disabled(busy || (!active && card.fields.is_none()))
+                            .disabled(busy || (!can_disconnect && card.fields.is_none()))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.set_bridge_connection(id, action, cx)
                             })),

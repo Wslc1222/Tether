@@ -14,7 +14,7 @@ use tether_brains::BrainDescriptor;
 
 use crate::{icons::AppIcon, webview::WebView};
 
-use super::TetherWindow;
+use super::{bridge::connection_appearance, status_dot, TetherWindow};
 
 const SELECTION_KEY: &str = "SelectedBrainWeb";
 
@@ -83,16 +83,12 @@ impl BrainWebState {
 impl TetherWindow {
     pub(super) fn brain_web_view(&mut self, window: &Window, cx: &Context<Self>) -> Div {
         let manager = self.bridge.manager();
-        let brains: Vec<_> = manager
-            .into_iter()
-            .flat_map(|manager| manager.descriptors())
-            .filter(|brain| brain.web_url.is_some())
-            .collect();
+        let brains: Vec<_> = self.bridge.web_brains().collect();
         let selected = brains
             .iter()
-            .copied()
+            .map(|&(brain, _)| brain)
             .find(|brain| self.brain_web.selected.as_deref() == Some(brain.id))
-            .or_else(|| brains.first().copied());
+            .or_else(|| brains.first().map(|&(brain, _)| brain));
         let page = selected.and_then(|brain| {
             let url = manager?.web_url(brain.id)?;
             self.brain_web.page(brain, url, window)
@@ -170,14 +166,18 @@ impl TetherWindow {
                     .min_w_0()
                     .gap_1()
                     .overflow_x_scroll()
-                    .children(brains.into_iter().map(|brain| {
+                    .children(brains.into_iter().map(|(brain, state)| {
                         let id = brain.id;
                         let active = selected.is_some_and(|selected| selected.id == id);
+                        let (status, color) = connection_appearance(state, cx);
                         Button::new(id)
                             .ghost()
                             .small()
                             .flex_shrink_0()
                             .label(brain.display_name)
+                            .child(status_dot(color))
+                            .tooltip(status)
+                            .tooltip_placement(Placement::Right)
                             .toggled(active)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 if !active {
@@ -235,6 +235,10 @@ impl TetherWindow {
                                 })
                                 .detach();
                             })),
+                    )
+                    .child(
+                        web_button("web-bridge", AppIcon::Cable, "大脑桥接")
+                            .on_click(cx.listener(|view, _, window, cx| view.show_bridge(window, cx))),
                     ),
             );
 

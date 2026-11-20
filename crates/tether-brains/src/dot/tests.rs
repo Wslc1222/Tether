@@ -24,6 +24,8 @@ fn dot_web_defaults_to_home_with_a_presentation() {
     assert_eq!(
         descriptor.web_presentation,
         Some(BrainWebPresentation {
+            route_prefix: Some("/dots/"),
+            excluded_routes: &["/login", "/settings", "/dots/login", "/dots/settings"],
             target: "aside.app-shell-left-panel",
             content: "main.thread-pane",
             required: &[

@@ -200,29 +200,53 @@ fn bridge_form_keeps_blank_secrets_and_only_clears_them_explicitly() {
 }
 
 #[tokio::test]
-async fn bridge_worker_forwards_status_changes_and_disconnects_on_shutdown() {
+async fn bridge_worker_restarts_saved_connections_and_persists_explicit_disconnect() {
     let directory = tempfile::tempdir().unwrap();
-    let adapter = Arc::new(TestBrain::new());
-    let manager = BrainManager::open(
-        directory.path().join("brains.json"),
-        Arc::new(MemorySecretStore::default()),
-        [adapter.clone() as Arc<dyn BrainAdapter>],
+    let path = directory.path().join("brains.json");
+    let id = TEST_BRAIN.id;
+    let settings = |auto_connect| {
+        serde_json::json!({ id: {"auto_connect": auto_connect, "address": "localhost"} })
+    };
+    std::fs::write(
+        &path,
+        serde_json::json!({ id: {"address": "localhost"} }).to_string(),
     )
     .unwrap();
+    let adapter = Arc::new(TestBrain::new());
+    let secrets = Arc::new(MemorySecretStore::default());
+    secrets
+        .set(&format!("{id}.credential"), "测试密钥")
+        .unwrap();
+    let open = || {
+        BrainManager::open(
+            &path,
+            secrets.clone(),
+            [adapter.clone() as Arc<dyn BrainAdapter>],
+        )
+        .unwrap()
+    };
+    let read_settings = || {
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap()
+    };
+    let manager = open();
+    assert!(!manager.auto_connect(id));
     let BridgeStartup {
         worker,
         updates,
         stopped,
     } = BrainWorker::start(manager).unwrap();
-    assert!(worker.request(TEST_BRAIN.id, ConnectionAction::Connect));
+    assert!(worker.request(id, ConnectionAction::Connect));
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if let BridgeUpdate::Finished(status, result) = updates.recv().await.unwrap() {
+            if let BridgeUpdate::Finished(status, ConnectionAction::Connect, result) =
+                updates.recv().await.unwrap()
+            {
                 result.unwrap();
                 assert_eq!(status.state, BrainConnectionState::LocalReady);
                 break;
             }
         }
+        assert_eq!(read_settings(), settings(true));
 
         adapter.0.send_modify(|status| {
             status.state = BrainConnectionState::Connected;
@@ -240,6 +264,38 @@ async fn bridge_worker_forwards_status_changes_and_disconnects_on_shutdown() {
         drop(worker);
         stopped.await.unwrap();
         assert_eq!(adapter.status().state, BrainConnectionState::Disconnected);
+        assert_eq!(read_settings(), settings(true));
+
+        let manager = open();
+        assert!(manager.auto_connect(id));
+        let BridgeStartup {
+            worker,
+            updates,
+            stopped,
+        } = BrainWorker::start(manager).unwrap();
+        loop {
+            if let BridgeUpdate::Finished(status, ConnectionAction::Reconnect, result) =
+                updates.recv().await.unwrap()
+            {
+                result.unwrap();
+                assert_eq!(status.state, BrainConnectionState::LocalReady);
+                break;
+            }
+        }
+        assert!(worker.request(id, ConnectionAction::Disconnect));
+        loop {
+            if let BridgeUpdate::Finished(status, ConnectionAction::Disconnect, result) =
+                updates.recv().await.unwrap()
+            {
+                result.unwrap();
+                assert_eq!(status.state, BrainConnectionState::Disconnected);
+                break;
+            }
+        }
+        assert_eq!(read_settings(), settings(false));
+        assert!(!open().auto_connect(id));
+        drop(worker);
+        stopped.await.unwrap();
     })
     .await
     .unwrap();

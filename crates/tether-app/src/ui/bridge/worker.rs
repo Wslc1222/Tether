@@ -12,12 +12,13 @@ use super::BridgeStartup;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConnectionAction {
     Connect,
+    Reconnect,
     Disconnect,
 }
 
 pub(super) enum BridgeUpdate {
     Status(BrainStatus),
-    Finished(BrainStatus, Result<(), BrainError>),
+    Finished(BrainStatus, ConnectionAction, Result<(), BrainError>),
 }
 
 pub(super) struct BrainWorker {
@@ -30,6 +31,14 @@ impl BrainWorker {
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let manager = Arc::new(manager);
         let (requests, receive) = unbounded::<(&'static str, ConnectionAction)>();
+        let descriptors = manager.descriptors();
+        for descriptor in &descriptors {
+            if manager.auto_connect(descriptor.id) {
+                requests
+                    .try_send((descriptor.id, ConnectionAction::Reconnect))
+                    .expect("大脑桥接接收端仍然打开");
+            }
+        }
         let (send, updates) = unbounded();
         let (finished, stopped) = oneshot::channel();
         let background = manager.clone();
@@ -37,8 +46,7 @@ impl BrainWorker {
             .name("tether-brains".into())
             .spawn(move || {
                 runtime.block_on(async move {
-                    let descriptors = background.descriptors();
-                    for descriptor in &descriptors {
+                    for descriptor in descriptors {
                         let mut status = background
                             .subscribe_status(descriptor.id)
                             .expect("已注册的大脑可以订阅状态");
@@ -67,13 +75,17 @@ impl BrainWorker {
                                 let send = send.clone();
                                 transitions.spawn(async move {
                                     let result = match action {
-                                        ConnectionAction::Connect => manager.connect(id).await,
+                                        ConnectionAction::Connect | ConnectionAction::Reconnect => {
+                                            manager.connect(id).await
+                                        }
                                         ConnectionAction::Disconnect => manager.disconnect(id).await,
                                     };
                                     let status = manager.subscribe_status(id)
                                         .expect("已注册的大脑可以订阅状态");
                                     let snapshot = status.borrow().clone();
-                                    let _ = send.try_send(BridgeUpdate::Finished(snapshot, result));
+                                    let _ = send.try_send(BridgeUpdate::Finished(
+                                        snapshot, action, result,
+                                    ));
                                 });
                             }
                             Some(_) = transitions.join_next() => {}
@@ -82,13 +94,7 @@ impl BrainWorker {
 
                     // 停止接收新连接，等待已开始的操作收尾后再并行断开。
                     while transitions.join_next().await.is_some() {}
-                    for descriptor in descriptors {
-                        let manager = background.clone();
-                        transitions.spawn(async move {
-                            let _ = manager.disconnect(descriptor.id).await;
-                        });
-                    }
-                    while transitions.join_next().await.is_some() {}
+                    background.disconnect_all_for_shutdown().await;
                 });
                 let _ = finished.send(());
             })?;

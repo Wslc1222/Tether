@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tether_core::TetherRuntime;
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinSet};
 use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -69,6 +69,9 @@ pub(crate) const WEB_URL_FIELD: BrainConfigField = BrainConfigField {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrainWebPresentation {
+    /// 与入口同源的路由命名空间，以斜杠结尾。
+    pub route_prefix: Option<&'static str>,
+    pub excluded_routes: &'static [&'static str],
     pub target: &'static str,
     pub content: &'static str,
     pub required: &'static [&'static str],
@@ -86,7 +89,15 @@ pub struct BrainDescriptor {
 }
 
 type ConfigValues = BTreeMap<String, BrainConfigValue>;
-type PersistedSettings = BTreeMap<String, ConfigValues>;
+type PersistedSettings = BTreeMap<String, PersistedBrainSettings>;
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct PersistedBrainSettings {
+    #[serde(default)]
+    auto_connect: bool,
+    #[serde(flatten)]
+    values: ConfigValues,
+}
 
 #[derive(Debug, Serialize)]
 pub struct BrainConfigSnapshot {
@@ -182,11 +193,11 @@ impl BrainManager {
             Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(config_io(error)),
         };
-        settings.retain(|id, values| {
+        settings.retain(|id, settings| {
             let Some(brain) = adapters.get(id.as_str()) else {
                 return false;
             };
-            values.retain(|key, value| {
+            settings.values.retain(|key, value| {
                 brain
                     .adapter
                     .descriptor()
@@ -194,7 +205,7 @@ impl BrainManager {
                     .iter()
                     .any(|field| field.id == key && !field.secret && field.accepts(value))
             });
-            !values.is_empty()
+            true
         });
         Ok(Self {
             config_path,
@@ -217,7 +228,7 @@ impl BrainManager {
         let settings = self.settings.lock().unwrap();
         match settings
             .get(id)
-            .and_then(|values| values.get(WEB_URL_FIELD.id))
+            .and_then(|settings| settings.values.get(WEB_URL_FIELD.id))
         {
             Some(BrainConfigValue::Text(url)) => Some(url.trim().to_owned()),
             _ => Some(default.to_owned()),
@@ -229,6 +240,14 @@ impl BrainManager {
             .values()
             .map(|brain| brain.adapter.status())
             .collect()
+    }
+
+    pub fn auto_connect(&self, id: &str) -> bool {
+        self.settings
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|settings| settings.auto_connect)
     }
 
     /// 可立即借用当前状态，也可等待该适配器的下一次状态更新。
@@ -286,17 +305,30 @@ impl BrainManager {
             };
             return Err(BrainError::InvalidConfig(message));
         }
+        self.update_settings(|settings| {
+            if let Some(value) = value {
+                settings
+                    .entry(id.into())
+                    .or_default()
+                    .values
+                    .insert(field_id.into(), value);
+                true
+            } else {
+                settings
+                    .get_mut(id)
+                    .is_some_and(|settings| settings.values.remove(field_id).is_some())
+            }
+        })
+    }
+
+    fn update_settings(
+        &self,
+        update: impl FnOnce(&mut PersistedSettings) -> bool,
+    ) -> Result<(), BrainError> {
         let mut settings = self.settings.lock().unwrap();
         let mut next = settings.clone();
-        if let Some(value) = value {
-            next.entry(id.into())
-                .or_default()
-                .insert(field_id.into(), value);
-        } else if let Some(values) = next.get_mut(id) {
-            values.remove(field_id);
-            if values.is_empty() {
-                next.remove(id);
-            }
+        if !update(&mut next) {
+            return Ok(());
         }
         let parent = self
             .config_path
@@ -342,13 +374,45 @@ impl BrainManager {
         })
         .await
         .map_err(|_| BrainError::SecretStorage("凭据读取任务异常退出".into()))??;
-        adapter.connect(config).await
+        adapter.clone().connect(config).await?;
+        if let Err(error) = self.set_auto_connect(id, true) {
+            let _ = adapter.disconnect().await;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub async fn disconnect(&self, id: &str) -> Result<(), BrainError> {
         let brain = self.brain(id)?;
         let _transition = brain.transition.lock().await;
-        brain.adapter.disconnect().await
+        let saved = self.set_auto_connect(id, false);
+        let disconnected = brain.adapter.disconnect().await;
+        saved.and(disconnected)
+    }
+
+    /// 由应用在启停请求收尾后调用，保留每个大脑的自动重连设置。
+    pub async fn disconnect_all_for_shutdown(&self) {
+        let mut disconnects = JoinSet::new();
+        for brain in self.adapters.values() {
+            let adapter = brain.adapter.clone();
+            disconnects.spawn(async move {
+                let _ = adapter.disconnect().await;
+            });
+        }
+        while disconnects.join_next().await.is_some() {}
+    }
+
+    fn set_auto_connect(&self, id: &str, enabled: bool) -> Result<(), BrainError> {
+        self.update_settings(|settings| {
+            if settings
+                .get(id)
+                .is_some_and(|settings| settings.auto_connect == enabled)
+            {
+                return false;
+            }
+            settings.entry(id.into()).or_default().auto_connect = enabled;
+            true
+        })
     }
 
     fn brain(&self, id: &str) -> Result<&ManagedBrain, BrainError> {
@@ -366,7 +430,7 @@ impl BrainManager {
             .filter(|field| !field.secret)
             .filter_map(|field| {
                 saved
-                    .and_then(|values| values.get(field.id))
+                    .and_then(|settings| settings.values.get(field.id))
                     .or(field.default.as_ref())
                     .map(|value| (field.id.into(), value.clone()))
             })
@@ -383,6 +447,24 @@ mod tests {
     use super::*;
     use crate::MemorySecretStore;
     use tether_core::SqliteStore;
+
+    #[test]
+    fn brain_web_presentation_serializes_in_camel_case() {
+        let json = serde_json::to_value(BrainWebPresentation {
+            route_prefix: None,
+            excluded_routes: &[],
+            target: "aside",
+            content: "main",
+            required: &[],
+            flush_overlay: Some(".overlay"),
+            collapse_variable: Some("--rail-width"),
+        })
+        .unwrap();
+        assert_eq!(json["flushOverlay"], ".overlay");
+        assert_eq!(json["collapseVariable"], "--rail-width");
+        assert!(json.get("flush_overlay").is_none());
+        assert!(json.get("collapse_variable").is_none());
+    }
 
     #[test]
     fn open_default_exposes_dot_and_grok() {
@@ -526,7 +608,10 @@ mod tests {
             .unwrap();
         let document: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(document, serde_json::json!({"dot": {"local_port": 12345}}));
+        assert_eq!(
+            document,
+            serde_json::json!({"dot": {"auto_connect": false, "local_port": 12345}})
+        );
 
         let manager = BrainManager::open(&path, secrets.clone(), [adapter]).unwrap();
         let snapshot = manager.config("dot").unwrap();

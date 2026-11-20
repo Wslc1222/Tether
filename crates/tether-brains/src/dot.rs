@@ -34,6 +34,8 @@ static DOT: LazyLock<BrainDescriptor> = LazyLock::new(|| BrainDescriptor {
     display_name: "OpenAI Dot",
     web_url: Some(DOT_WEB_URL),
     web_presentation: Some(BrainWebPresentation {
+        route_prefix: Some("/dots/"),
+        excluded_routes: &["/login", "/settings", "/dots/login", "/dots/settings"],
         target: "aside.app-shell-left-panel",
         content: "main.thread-pane",
         required: &[
