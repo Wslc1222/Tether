@@ -4,8 +4,8 @@ use gpui_kit::{
     base::{
         h_flex,
         text::{
-            markdown_ast, MarkdownExtensions, MarkdownNode, MarkdownParseContext, TextView,
-            TextViewStyle,
+            markdown_ast, InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode,
+            MarkdownParseContext, MarkdownPlugin, TextView, TextViewStyle,
         },
         v_flex, StyledExt,
     },
@@ -17,6 +17,68 @@ use url::{ParseError, Url};
 use crate::icons::AppIcon;
 
 use super::{icon_button, palette::Palette, toast::ToastKind, TetherWindow};
+
+mod highlight;
+
+use highlight::highlight_code;
+
+struct Strong;
+
+impl Strong {
+    fn style(palette: Palette, inherited: Hsla) -> TextStyleRefinement {
+        TextStyleRefinement {
+            color: Some(if inherited == palette.md_link {
+                inherited
+            } else {
+                palette.md_strong
+            }),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        }
+    }
+}
+
+impl MarkdownPlugin for Strong {
+    fn name(&self) -> &str {
+        "strong"
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Strong(strong) = node else {
+            return None;
+        };
+        // 自定义内联元素是原子对象。复合标记继续交给原生渲染，以保留链接、代码胶囊和图片。
+        let [markdown_ast::Node::Text(text)] = strong.children.as_slice() else {
+            return None;
+        };
+        Some(
+            MarkdownNode::new(self.name(), ())
+                .text(
+                    text.value
+                        .split_ascii_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                )
+                .markdown(cx.node_source(node)?),
+        )
+    }
+
+    fn render_inline(
+        &self,
+        node: &MarkdownNode,
+        context: &InlineRenderContext,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<InlineElement> {
+        let mut text = div();
+        text.style().text = Self::style(Palette::current(cx), context.text_style().color);
+        Some(InlineElement::new(text.child(node.as_text().to_owned())))
+    }
+}
 
 #[derive(Clone)]
 struct CodeBlock {
@@ -59,7 +121,8 @@ impl TetherWindow {
             .bg(palette.canvas_bg);
         table.overflow.x = Some(Overflow::Scroll);
         let style = TextViewStyle::from_theme(&gpui_kit::base::Theme::global(cx))
-            .with_link(palette.accent)
+            .with_foreground(palette.text_body)
+            .with_link(palette.md_link)
             .with_paragraph_gap(rems(0.45))
             .with_heading(move |level| {
                 let (size, height, gap) = match level {
@@ -73,14 +136,14 @@ impl TetherWindow {
                     .text_size(px(size))
                     .line_height(px(height))
                     .pb(px(gap))
-                    .text_color(palette.text_primary)
+                    .text_color(palette.md_heading)
             })
             .with_inline_code_style(
                 StyleRefinement::default()
                     .font_family(mono)
                     .text_size(px(12.))
-                    .text_color(palette.text_primary)
-                    .bg(palette.inset_bg)
+                    .text_color(palette.md_code)
+                    .bg(palette.md_code_bg)
                     .px(px(6.))
                     .py(px(2.))
                     .rounded(px(5.)),
@@ -89,8 +152,8 @@ impl TetherWindow {
             .with_table_head(
                 StyleRefinement::default()
                     .bg(palette.soft_bg)
-                    .text_color(palette.text_secondary)
-                    .font_medium(),
+                    .text_color(palette.md_table_head)
+                    .font_semibold(),
             )
             .with_table_cell(
                 StyleRefinement::default()
@@ -101,12 +164,14 @@ impl TetherWindow {
             );
         let extensions = MarkdownExtensions::default()
             .raw_html(false)
+            .plugin(Strong)
             .block_parser(parse_code_block)
             .block_renderer("code-card", move |node, _, cx| {
                 let block = node.data::<CodeBlock>().expect("代码块来自 Markdown 解析");
                 let code = block.code.clone();
                 let view = view.clone();
                 let palette = Palette::current(cx);
+                let highlights = highlight_code(&block.language, &code, &palette);
                 v_flex()
                     .w_full()
                     .min_w_0()
@@ -152,9 +217,9 @@ impl TetherWindow {
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_size(px(13.))
                             .line_height(px(19.))
-                            .text_color(palette.text_primary)
+                            .text_color(palette.text_body)
                             .whitespace_nowrap()
-                            .child(block.code.clone()),
+                            .child(StyledText::new(block.code.clone()).with_highlights(highlights)),
                     )
             });
 
@@ -163,11 +228,7 @@ impl TetherWindow {
             .min_w_0()
             .text_size(px(14.))
             .line_height(px(21.))
-            .text_color(
-                palette
-                    .text_primary
-                    .blend(palette.text_secondary.opacity(0.14)),
-            )
+            .text_color(palette.text_body)
             .child(
                 TextView::markdown("markdown", text.to_owned())
                     .style(style)
@@ -222,10 +283,11 @@ mod tests {
 
     use gpui_kit::{
         base::text::{MarkdownExtensions, TextView},
-        div, px, size, Context, ParentElement, Render, TestAppContext, Window,
+        component::{Theme, ThemeMode},
+        div, px, size, Context, FontWeight, ParentElement, Render, TestAppContext, Window,
     };
 
-    use super::{link_target, parse_code_block, CodeBlock};
+    use super::{link_target, parse_code_block, CodeBlock, Palette, Strong};
 
     struct MarkdownSample(Arc<Mutex<Vec<(String, String)>>>);
 
@@ -234,9 +296,10 @@ mod tests {
             let blocks = self.0.clone();
             TextView::markdown(
                 "sample",
-                "# 一级\n\n## 二级\n\n### 三级\n\n#### 四级\n\n**粗体** 和 *斜体*。\n\n| 模块 | 职责 |\n| --- | --- |\n| `core` | [架构][doc] |\n\n> ~~~bash extra\n> printf '你好'\n> ~~~\n\n- 无序\n\n1. 有序\n\n[doc]: https://example.com\n\n````rust\nlet fence = \"```\";",
+                "# 一级\n\n## 二级\n\n### 三级\n\n#### 四级\n\n**Rust + GPUI** 和 *斜体*。\n\n| 模块 | 职责 |\n| --- | --- |\n| `core` | [架构][doc] |\n\n> ~~~bash extra\n> printf '你好'\n> ~~~\n\n- 无序\n\n1. 有序\n\n[doc]: https://example.com\n\n````rust\nlet fence = \"```\";",
             )
             .markdown_extensions(MarkdownExtensions::default()
+                .plugin(Strong)
                 .block_parser(parse_code_block)
                 .block_renderer("code-card", move |node, _, _| {
                     let block = node.data::<CodeBlock>().unwrap();
@@ -249,6 +312,20 @@ mod tests {
                 div()
             })
         }
+    }
+
+    #[gpui_kit::test]
+    fn strong_uses_semantic_color_and_semibold_in_both_appearances(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                Theme::change(mode, None, cx);
+                let palette = Palette::current(cx);
+                let style = Strong::style(palette, palette.text_body);
+                assert_eq!(style.color, Some(palette.md_strong));
+                assert_eq!(style.font_weight, Some(FontWeight::SEMIBOLD));
+            }
+        });
     }
 
     #[gpui_kit::test]

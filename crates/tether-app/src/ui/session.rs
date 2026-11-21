@@ -487,6 +487,7 @@ impl TetherWindow {
                 .py(px(12.))
                 .text_size(px(14.))
                 .line_height(px(19.))
+                .text_color(palette.text_body)
                 .child(text.clone())
                 .into_any_element(),
             SessionEventKind::AssistantDelta { text } => self
@@ -499,11 +500,12 @@ impl TetherWindow {
                     Disclosure {
                         icon: AppIcon::Sparkles,
                         title: summary_line(text).unwrap_or("思考摘要"),
+                        tool_name: None,
                         detail: text,
                         status: if position.live {
-                            "归纳中"
+                            ("归纳中", palette.text_secondary)
                         } else {
-                            "已归纳"
+                            ("已归纳", palette.text_secondary)
                         },
                         border: position.followed_by_disclosure,
                     },
@@ -520,13 +522,16 @@ impl TetherWindow {
                     &event.id,
                     Disclosure {
                         icon: AppIcon::Wrench,
-                        title: summary_line(summary).unwrap_or(tool_name),
+                        title: summary_line(summary)
+                            .filter(|line| line != tool_name)
+                            .unwrap_or_default(),
+                        tool_name: Some(tool_name),
                         detail: summary,
                         status: match ok {
-                            Some(true) => "已完成",
-                            Some(false) => "失败",
-                            None if position.live => "执行中",
-                            None => "已结束",
+                            Some(true) => ("已完成", palette.status_ok),
+                            Some(false) => ("失败", cx.theme().danger),
+                            None if position.live => ("执行中", palette.accent),
+                            None => ("已结束", palette.text_secondary),
                         },
                         border: position.followed_by_disclosure,
                     },
@@ -607,11 +612,11 @@ impl TetherWindow {
             cx,
         );
         let title: SharedString = disclosure.title.to_owned().into();
-        let status = disclosure.status;
-        let status_color = if status == "失败" {
-            cx.theme().danger
-        } else {
-            palette.text_secondary
+        let (status, status_color) = disclosure.status;
+        let label = match disclosure.tool_name {
+            Some(name) if !title.is_empty() => format!("{name}，{title}，{status}"),
+            Some(name) => format!("{name}，{status}"),
+            None => format!("{title}，{status}"),
         };
         let button = Button::new("disclosure")
             .w_full()
@@ -620,7 +625,7 @@ impl TetherWindow {
             .rounded(px(4.))
             .toggled(expanded)
             .disabled(!has_detail)
-            .accessibility_label(format!("{title}，{status}"))
+            .accessibility_label(label)
             .child(
                 h_flex()
                     .w_full()
@@ -642,11 +647,29 @@ impl TetherWindow {
                             .text_color(palette.text_secondary),
                     )
                     .child(
-                        Label::new(title)
+                        h_flex()
                             .min_w_0()
                             .flex_1()
-                            .truncate()
-                            .text_size(px(12.5)),
+                            .gap(px(7.))
+                            .text_size(px(12.5))
+                            .children(disclosure.tool_name.map(|name| {
+                                Label::new(name.to_owned())
+                                    .min_w_0()
+                                    .when(!title.is_empty(), |el| el.max_w(relative(0.5)))
+                                    .truncate()
+                                    .text_color(palette.tool_verb)
+                            }))
+                            .when(!title.is_empty(), |el| {
+                                el.child(
+                                    Label::new(title)
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .when(disclosure.tool_name.is_some(), |el| {
+                                            el.text_color(palette.text_secondary)
+                                        }),
+                                )
+                            }),
                     )
                     .child(
                         Label::new(status)
@@ -713,8 +736,9 @@ struct EventPosition {
 struct Disclosure<'a> {
     icon: AppIcon,
     title: &'a str,
+    tool_name: Option<&'a str>,
     detail: &'a str,
-    status: &'static str,
+    status: (&'static str, Hsla),
     border: bool,
 }
 

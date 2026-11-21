@@ -16,6 +16,19 @@ pub(super) struct Palette {
     pub(super) control_border: Hsla,
     pub(super) text_primary: Hsla,
     pub(super) text_secondary: Hsla,
+    pub(super) text_body: Hsla,
+    pub(super) md_heading: Hsla,
+    pub(super) md_table_head: Hsla,
+    pub(super) md_strong: Hsla,
+    pub(super) md_code: Hsla,
+    pub(super) md_code_bg: Hsla,
+    pub(super) md_link: Hsla,
+    pub(super) tool_verb: Hsla,
+    pub(super) syntax_keyword: Hsla,
+    pub(super) syntax_string: Hsla,
+    pub(super) syntax_function: Hsla,
+    pub(super) syntax_constant: Hsla,
+    pub(super) syntax_comment: Hsla,
     pub(super) accent: Hsla,
     pub(super) accent_foreground: Hsla,
     pub(super) status_ok: Hsla,
@@ -41,6 +54,19 @@ impl Palette {
             control_border: color(0xD4DAE5, 0x3A3E49),
             text_primary: color(0x212631, 0xECEEF3),
             text_secondary: color(0x5D687A, 0x9EA6B5),
+            text_body: color(0x212631, 0xE4E7EE),
+            md_heading: color(0x8A6218, 0xE8D4A2),
+            md_table_head: color(0x7A5614, 0xD8C596),
+            md_strong: color(0xB8434A, 0xE9A08E),
+            md_code: color(0x1B7A54, 0x7AD1A8),
+            md_code_bg: color(0xEFF5F2, 0x212529),
+            md_link: color(0x3B5BDB, 0x8FA8FF),
+            tool_verb: color(0x2563A8, 0x7DB7F0),
+            syntax_keyword: color(0x4A5DB5, 0xA8B4FF),
+            syntax_string: color(0x1B7A54, 0x7AD1A8),
+            syntax_function: color(0x2563A8, 0x7DB7F0),
+            syntax_constant: color(0x9A5B13, 0xE5B583),
+            syntax_comment: color(0x6E7787, 0x7B8498),
             accent: color(0x4A5DB5, 0xA3AFF2),
             accent_foreground: color(0xFFFFFF, 0x16171B),
             status_ok: color(0x24734C, 0x7AC8A0),
@@ -139,12 +165,16 @@ mod tests {
     fn penpot_colors_and_component_tokens_follow_both_appearances(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            for (mode, expected) in [
+            for (mode, expected, semantic) in [
                 (
                     ThemeMode::Light,
                     [
                         0xEDF0F3, 0xF4F5F7, 0xFFFFFF, 0xFFFFFF, 0xE3E6EC, 0x212631, 0x5D687A,
                         0x4A5DB5, 0x24734C,
+                    ],
+                    [
+                        0x212631, 0x8A6218, 0x7A5614, 0xB8434A, 0x1B7A54, 0xEFF5F2, 0x3B5BDB,
+                        0x2563A8, 0x4A5DB5, 0x1B7A54, 0x2563A8, 0x9A5B13, 0x6E7787,
                     ],
                 ),
                 (
@@ -152,6 +182,10 @@ mod tests {
                     [
                         0x1C1D22, 0x202126, 0x16171B, 0x21232A, 0x2D3038, 0xECEEF3, 0x9EA6B5,
                         0xA3AFF2, 0x7AC8A0,
+                    ],
+                    [
+                        0xE4E7EE, 0xE8D4A2, 0xD8C596, 0xE9A08E, 0x7AD1A8, 0x212529, 0x8FA8FF,
+                        0x7DB7F0, 0xA8B4FF, 0x7AD1A8, 0x7DB7F0, 0xE5B583, 0x7B8498,
                     ],
                 ),
             ] {
@@ -170,6 +204,24 @@ mod tests {
                         palette.status_ok,
                     ],
                     expected.map(|hex| rgb(hex).into())
+                );
+                assert_eq!(
+                    [
+                        palette.text_body,
+                        palette.md_heading,
+                        palette.md_table_head,
+                        palette.md_strong,
+                        palette.md_code,
+                        palette.md_code_bg,
+                        palette.md_link,
+                        palette.tool_verb,
+                        palette.syntax_keyword,
+                        palette.syntax_string,
+                        palette.syntax_function,
+                        palette.syntax_constant,
+                        palette.syntax_comment,
+                    ],
+                    semantic.map(|hex| rgb(hex).into()),
                 );
                 palette.apply(cx);
                 let theme = cx.theme();
