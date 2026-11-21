@@ -39,7 +39,6 @@ static DOT: LazyLock<BrainDescriptor> = LazyLock::new(|| BrainDescriptor {
         target: "aside.app-shell-left-panel",
         content: "main.thread-pane",
         required: &[
-            "main.thread-pane [contenteditable=true]",
             "#app-shell-sidebar > div > nav",
             "#app-shell-sidebar > div > .sidebar-navigation",
         ],

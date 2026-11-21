@@ -1,6 +1,6 @@
 //! 大脑网页的 macOS 原生视图。所有 AppKit / WebKit 操作都在主线程进行。
 
-use std::{cell::RefCell, io, process::Command};
+use std::{cell::RefCell, io, path::PathBuf, process::Command};
 
 use gpui_kit::{px, Bounds, Pixels, Window};
 use objc2::{
@@ -12,9 +12,10 @@ use objc2_foundation::{
     NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURLRequest, NSURL,
 };
 use objc2_web_kit::{
-    WKContentWorld, WKNavigation, WKNavigationAction, WKNavigationDelegate, WKUIDelegate,
-    WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
-    WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
+    WKContentWorld, WKNavigation, WKNavigationAction, WKNavigationDelegate, WKScriptMessage,
+    WKScriptMessageHandler, WKUIDelegate, WKUserContentController, WKUserScript,
+    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+    WKWindowFeatures,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tether_brains::BrainWebPresentation;
@@ -26,19 +27,25 @@ struct PagePresentation {
 }
 
 impl PagePresentation {
-    fn source(&self) -> Retained<NSString> {
+    fn source(&self, diagnostics: bool) -> Retained<NSString> {
         NSString::from_str(&build_presentation_script(
             &self.expected_url,
             &self.rule,
             self.enabled,
+            diagnostics,
         ))
     }
+}
+
+struct WebViewDelegateState {
+    presentation: RefCell<Option<PagePresentation>>,
+    diagnostic_path: Option<PathBuf>,
 }
 
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = RefCell<Option<PagePresentation>>]
+    #[ivars = WebViewDelegateState]
     struct TetherWebViewDelegate;
 
     unsafe impl NSObjectProtocol for TetherWebViewDelegate {}
@@ -63,21 +70,52 @@ define_class!(
         fn did_finish_navigation(&self, view: &WKWebView, _navigation: Option<&WKNavigation>) {
             // 补注入尚未初始化的文档，并同步加载期间或缓存恢复后的开关状态。
             self.sync_presentation(view);
+            if self.ivars().diagnostic_path.is_some() {
+                let state = self.ivars().presentation.borrow();
+                let source = NSString::from_str(&build_diagnostic_script(state.as_ref()));
+                self.evaluate_script(view, &source);
+            }
+        }
+    }
+
+    unsafe impl WKScriptMessageHandler for TetherWebViewDelegate {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn receive_diagnostic(
+            &self,
+            _controller: &WKUserContentController,
+            message: &WKScriptMessage,
+        ) {
+            let Some(path) = &self.ivars().diagnostic_path else {
+                return;
+            };
+            // SAFETY: 该处理器仅在隔离内容世界注册，消息由 WebKit 在主线程交付。
+            let Ok(json) = (unsafe { message.body() }).downcast::<NSString>() else {
+                return;
+            };
+            if let Err(error) = std::fs::write(path, json.to_string()) {
+                eprintln!("写入网页结构诊断失败 ({})：{error}", path.display());
+            }
         }
     }
 );
 
 impl TetherWebViewDelegate {
     fn sync_presentation(&self, view: &WKWebView) {
-        let state = self.ivars().borrow();
+        let state = self.ivars().presentation.borrow();
         let Some(presentation) = state.as_ref() else {
             return;
         };
-        let source = presentation.source();
-        // SAFETY: 主线程在与用户脚本相同的内容世界和主框架内执行。
+        self.evaluate_script(
+            view,
+            &presentation.source(self.ivars().diagnostic_path.is_some()),
+        );
+    }
+
+    fn evaluate_script(&self, view: &WKWebView, source: &NSString) {
+        // SAFETY: 主线程在与用户脚本相同的隔离内容世界和主框架内执行。
         unsafe {
             view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
-                &source,
+                source,
                 None,
                 &WKContentWorld::defaultClientWorld(self.mtm()),
                 None,
@@ -115,10 +153,25 @@ impl WebView {
                 NSRect::ZERO,
                 &config,
             );
+            let diagnostic_path = std::env::var_os("TETHER_WEB_DIAG_OUT")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from);
             let delegate: Retained<TetherWebViewDelegate> = msg_send![
-                super(TetherWebViewDelegate::alloc(mtm).set_ivars(RefCell::new(None))),
+                super(
+                    TetherWebViewDelegate::alloc(mtm).set_ivars(WebViewDelegateState {
+                        presentation: RefCell::new(None),
+                        diagnostic_path,
+                    })
+                ),
                 init
             ];
+            if delegate.ivars().diagnostic_path.is_some() {
+                content_controller.addScriptMessageHandler_contentWorld_name(
+                    ProtocolObject::from_ref(&*delegate),
+                    &WKContentWorld::defaultClientWorld(mtm),
+                    &NSString::from_str("tetherDiag"),
+                );
+            }
             view.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             view.setAllowsBackForwardNavigationGestures(true);
@@ -194,7 +247,7 @@ impl WebView {
             rule,
             enabled: self.presentation_enabled().unwrap_or(true),
         });
-        let previous = self.delegate.ivars().replace(presentation);
+        let previous = self.delegate.ivars().presentation.replace(presentation);
         self.register_presentation_script();
         // SAFETY: WebView 及请求均在主线程使用，URL 由 NSURL 构造。
         let started = unsafe {
@@ -203,7 +256,7 @@ impl WebView {
                 .is_some()
         };
         if !started {
-            self.delegate.ivars().replace(previous);
+            self.delegate.ivars().presentation.replace(previous);
             self.register_presentation_script();
         }
         started
@@ -212,6 +265,7 @@ impl WebView {
     pub(crate) fn presentation_enabled(&self) -> Option<bool> {
         self.delegate
             .ivars()
+            .presentation
             .borrow()
             .as_ref()
             .map(|presentation| presentation.enabled)
@@ -219,7 +273,7 @@ impl WebView {
 
     pub(crate) fn toggle_presentation(&self) {
         {
-            let mut state = self.delegate.ivars().borrow_mut();
+            let mut state = self.delegate.ivars().presentation.borrow_mut();
             let Some(presentation) = state.as_mut() else {
                 return;
             };
@@ -230,7 +284,7 @@ impl WebView {
     }
 
     fn register_presentation_script(&self) {
-        let state = self.delegate.ivars().borrow();
+        let state = self.delegate.ivars().presentation.borrow();
         // SAFETY: WebKit 配置和脚本均在 WebView 所属的主线程上操作。
         unsafe {
             self.content_controller.removeAllUserScripts();
@@ -239,7 +293,7 @@ impl WebView {
                 let script =
                     WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
                         WKUserScript::alloc(mtm),
-                        &presentation.source(),
+                        &presentation.source(self.delegate.ivars().diagnostic_path.is_some()),
                         WKUserScriptInjectionTime::AtDocumentStart,
                         true,
                         &WKContentWorld::defaultClientWorld(mtm),
@@ -292,10 +346,11 @@ fn build_presentation_script(
     expected_url: &str,
     rule: &BrainWebPresentation,
     enabled: bool,
+    diagnostics: bool,
 ) -> String {
     let expected_url = serde_json::to_string(expected_url).unwrap();
     let rule = serde_json::to_string(rule).unwrap();
-    let script = r#"
+    let setup = r#"
 ((expectedUrl, {routePrefix, excludedRoutes, target, content, required, flushOverlay, collapseVariable}, enabled) => {
     const existing = window.__tetherPagePresentation;
     if (existing) {
@@ -355,7 +410,7 @@ fn build_presentation_script(
         const panel = unique(target);
         const main = unique(content);
         if (!panel || !main || !required.every(unique) || panel.contains(main) ||
-            document.querySelector(dialog) || !styleParent) {
+            panel.closest(dialog) || panel.querySelector(dialog) || !styleParent) {
             restore();
             return;
         }
@@ -385,7 +440,13 @@ fn build_presentation_script(
         });
     }
 
-    window.__tetherPagePresentation = {
+    window.__tetherPagePresentation = {"#;
+    let diagnostic_property = if diagnostics {
+        "\n        get enabled() { return enabled; },"
+    } else {
+        ""
+    };
+    let finish = r#"
         setEnabled(v, entry = expectedUrl) {
             enabled = v === true && entry === expectedUrl;
             schedule();
@@ -403,7 +464,101 @@ fn build_presentation_script(
     window.setInterval(schedule, 1000);
     schedule();
 })"#;
-    format!("{script}({expected_url}, {rule}, {enabled});")
+    format!("{setup}{diagnostic_property}{finish}({expected_url}, {rule}, {enabled});")
+}
+
+fn build_diagnostic_script(presentation: Option<&PagePresentation>) -> String {
+    let (entry_url, rule, enabled) = presentation.map_or((None, None, false), |presentation| {
+        (
+            Some(presentation.expected_url.as_str()),
+            Some(&presentation.rule),
+            presentation.enabled,
+        )
+    });
+    let entry_url = serde_json::to_string(&entry_url).unwrap();
+    let rule = serde_json::to_string(&rule).unwrap();
+    let script = r#"
+((entryUrl, rule, enabled) => {
+    // data: URL 的 pathname 可能包含整份页面。
+    if (location.protocol !== "http:" && location.protocol !== "https:") return;
+    const expected = entryUrl ? new URL(entryUrl) : null;
+    const normalizePath = (path) => path.replace(/\/+$/, "") || "/";
+    const entryPath = expected ? normalizePath(expected.pathname) : null;
+    const dialog = '[role="dialog"], [role="alertdialog"]';
+    const snapshots = [];
+
+    function describe(element, {left, top, width, height}) {
+        const parent = element.parentElement;
+        return {
+            tag: element.localName,
+            id: element.id,
+            className: element.getAttribute("class"),
+            role: element.getAttribute("role"),
+            ariaLabel: element.getAttribute("aria-label"),
+            left, top, width, height,
+            parentTag: parent?.localName ?? null,
+            parentId: parent?.id ?? null,
+            parentClass: parent?.getAttribute("class") ?? null
+        };
+    }
+
+    function sample() {
+        const {origin, pathname} = location;
+        const path = normalizePath(pathname);
+        const panels = rule ? document.querySelectorAll(rule.target) : [];
+        const panel = panels.length === 1 ? panels[0] : null;
+        const count = (selector) => selector ? document.querySelectorAll(selector).length : 0;
+        const leftShellCandidates = [];
+        for (const element of document.querySelectorAll("body *")) {
+            const rect = element.getBoundingClientRect();
+            if (rect.left < 360 && rect.width >= 36 && rect.width <= 420 && rect.height >= 300) {
+                leftShellCandidates.push(describe(element, rect));
+                if (leftShellCandidates.length === 20) break;
+            }
+        }
+
+        const main = new Map();
+        for (const element of document.querySelectorAll("main, [contenteditable='true']")) {
+            let container = element.localName === "main" ? element : element.parentElement;
+            while (container && container !== document.body) {
+                const rect = container.getBoundingClientRect();
+                if (rect.width >= 300 && rect.height >= 300) {
+                    main.set(container, describe(container, rect));
+                    break;
+                }
+                if (element.localName === "main") break;
+                container = container.parentElement;
+            }
+        }
+
+        snapshots.push({
+            origin, pathname,
+            enabled: window.__tetherPagePresentation?.enabled ?? enabled,
+            routeMatched: origin === expected?.origin && (path === entryPath ||
+                Boolean(rule?.routePrefix && entryPath.startsWith(rule.routePrefix) && path.startsWith(rule.routePrefix))),
+            excludedMatched: rule?.excludedRoutes.some((route) => path === route || path.startsWith(route + "/")) ?? false,
+            counts: {
+                target: panels.length,
+                content: count(rule?.content),
+                required: rule?.required.map((selector) => ({selector, count: count(selector)})) ?? [],
+                flushOverlay: count(rule?.flushOverlay),
+                panelDialog: panel ? Number(Boolean(panel.closest(dialog))) + panel.querySelectorAll(dialog).length : 0,
+                docDialog: count(dialog)
+            },
+            applied: {
+                hidden: panel?.hasAttribute("data-tether-page-hidden") ?? false,
+                display: panel ? getComputedStyle(panel).display : null
+            },
+            leftShellCandidates,
+            mainCandidates: Array.from(main.values())
+        });
+        window.webkit.messageHandlers.tetherDiag.postMessage(JSON.stringify(snapshots));
+    }
+
+    setTimeout(sample, 3000);
+    setTimeout(sample, 6000);
+})"#;
+    format!("{script}({entry_url}, {rule}, {enabled});")
 }
 
 fn appkit_frame(bounds: Bounds<Pixels>, viewport: NSRect, is_flipped: bool) -> NSRect {
@@ -444,7 +599,8 @@ mod tests {
     #[test]
     fn presentation_script_injects_url_and_selectors_as_json() {
         let url = "http://127.0.0.1:8123/preview?value=\"a\\b\"\n#tools";
-        let script = build_presentation_script(url, &PREVIEW_RULE, false);
+        let script = build_presentation_script(url, &PREVIEW_RULE, false, false);
+        assert!(!script.contains("get enabled()"));
         let (_, arguments) = script.rsplit_once("\n})(").unwrap();
         let arguments = arguments.strip_suffix(");").unwrap();
         let config: serde_json::Value = serde_json::from_str(&format!("[{arguments}]")).unwrap();
@@ -478,8 +634,8 @@ mod tests {
             collapse_variable: Some("--app-shell-navigation-rail-width"),
         };
         let url = "https://example.com/dots/home/";
-        let start = build_presentation_script(url, &rule, true);
-        let disable = build_presentation_script(url, &rule, false);
+        let start = build_presentation_script(url, &rule, true, false);
+        let disable = build_presentation_script(url, &rule, false, false);
         let source = NSString::from_str(&format!(
             r#"
             const origin = "https://example.com";
@@ -509,13 +665,17 @@ mod tests {
                 }};
             }}
             const parent = element();
-            const panel = Object.assign(element(), {{parentElement: parent}});
+            const panel = Object.assign(element(), {{
+                parentElement: parent,
+                closest: (selector) => dialog === selector && dialogLocation === "ancestor" ? {{}} : null,
+                querySelector: (selector) => dialog === selector && dialogLocation === "child" ? {{}} : null
+            }});
             const overlay = Object.assign(element(), {{
                 parentElement: parent, children: [], getAttribute: () => "true"
             }});
             const matches = new Map([["aside", [panel]], ["main", [element()]],
                 ["nav", [element()]], [".overlay", [overlay]]]);
-            let dialog = null, stylesheet;
+            let dialog = null, dialogLocation, stylesheet;
             const document = {{
                 head: null,
                 documentElement: {{append(style) {{ style.isConnected = true; stylesheet = style; }}}},
@@ -550,40 +710,168 @@ mod tests {
             const duplicate = update("/dots/home");
             matches.get("nav").pop();
             dialog = '[role="dialog"], [role="alertdialog"]';
-            const modal = update("/dots/home");
+            dialogLocation = "portal";
+            const portal = update("/dots/home");
+            dialogLocation = "ancestor";
+            const ancestorDialog = update("/dots/home");
+            dialogLocation = "child";
+            const childDialog = update("/dots/home");
             dialog = null;
             const recovered = update("/dots/home");
             {disable}
             const disabled = flush();
-            JSON.stringify({{initial, routes, crossOrigin, duplicate, modal, recovered, disabled,
+            JSON.stringify({{initial, routes, crossOrigin, duplicate, portal, ancestorDialog,
+                childDialog, recovered, disabled,
                 attributes: options.attributeFilter, css: stylesheet.textContent,
                 restored: parent.markers.size === 0 && overlay.markers.size === 0}});
             "#
         ));
 
-        // SAFETY: 使用 JavaScriptCore 的独立上下文执行脚本，不访问 AppKit 或 WebKit 视图。
-        let json = unsafe {
-            let context: Retained<NSObject> = msg_send![objc2::class!(JSContext), new];
-            let value: Retained<NSObject> = msg_send![&context, evaluateScript: &*source];
-            let exception: Option<Retained<NSObject>> = msg_send![&context, exception];
-            assert!(exception.is_none(), "{exception:?}");
-            let json: Retained<NSString> = msg_send![&value, toString];
-            serde_json::from_str::<serde_json::Value>(&json.to_string()).unwrap()
-        };
+        let json = evaluate_test_script(&source);
         assert_eq!(json["initial"], serde_json::json!([true, true, true]));
         assert_eq!(
             json["routes"],
             serde_json::json!([true, true, false, false, false])
         );
-        for check in ["crossOrigin", "duplicate", "modal", "disabled"] {
+        for check in [
+            "crossOrigin",
+            "duplicate",
+            "ancestorDialog",
+            "childDialog",
+            "disabled",
+        ] {
             assert_eq!(json[check], false, "{check}");
         }
+        assert_eq!(json["portal"], true);
         assert_eq!(json["recovered"], true);
         assert_eq!(json["restored"], true);
-        assert_eq!(json["attributes"], serde_json::json!(["role", "aria-hidden"]));
+        assert_eq!(
+            json["attributes"],
+            serde_json::json!(["role", "aria-hidden"])
+        );
         let css = json["css"].as_str().unwrap();
         assert!(css.contains("--app-shell-navigation-rail-width: 0px !important;"));
         assert!(!css.contains(r"\-\-"));
+    }
+
+    #[test]
+    fn diagnostic_script_reports_two_structural_snapshots() {
+        let diagnostics = build_diagnostic_script(Some(&PagePresentation {
+            expected_url: "https://example.com/preview/home".into(),
+            rule: BrainWebPresentation {
+                route_prefix: Some("/preview/"),
+                excluded_routes: &["/preview/settings"],
+                target: "aside",
+                content: "main",
+                required: &["nav", "footer"],
+                flush_overlay: Some(".overlay"),
+                ..PREVIEW_RULE
+            },
+            enabled: true,
+        }));
+        let source = NSString::from_str(&format!(
+            r##"
+            const location = {{protocol: "https:", origin: "https://example.com",
+                pathname: "/preview/home/", search: "?secret", hash: "#fragment"}};
+            class URL {{
+                constructor() {{
+                    this.origin = location.origin;
+                    this.pathname = "/preview/home";
+                }}
+            }}
+            function box(localName, id, left, width, height, parentElement = null) {{
+                return {{localName, id, parentElement,
+                    getAttribute: (name) => ({{class: id + "-class", role: "region", "aria-label": "导航"}})[name],
+                    getBoundingClientRect: () => ({{left, top: 0, width, height}})
+                }};
+            }}
+            const body = box("body", "root", 0, 1000, 600);
+            const panel = Object.assign(box("aside", "rail", 0, 64, 600, body), {{
+                hasAttribute: () => state.enabled,
+                closest: () => null,
+                querySelectorAll: () => []
+            }});
+            const main = box("main", "thread", 64, 900, 600, body);
+            const thread = box("div", "composer-container", 500, 400, 400, main);
+            const wrapper = box("div", "composer-wrapper", 500, 400, 40, thread);
+            const editor = box("div", "composer", 500, 400, 40, wrapper);
+            const rails = Array.from({{length: 21}}, (_, i) => box("div", String(i), 0, 36, 300, body));
+            const matches = new Map([["aside", [panel]], ["main", [main]], ["nav", [panel]],
+                ["body *", [panel, main, thread, wrapper, editor, ...rails]],
+                ["main, [contenteditable='true']", [main, editor]],
+                ['[role="dialog"], [role="alertdialog"]', [{{}}]]]);
+            const document = {{body, querySelectorAll: (selector) => matches.get(selector) ?? []}};
+            const state = {{enabled: true}};
+            const getComputedStyle = () => ({{display: state.enabled ? "none" : "block"}});
+            const reports = [], timers = [];
+            const window = {{__tetherPagePresentation: state,
+                webkit: {{messageHandlers: {{tetherDiag: {{postMessage: (report) => reports.push(JSON.parse(report))}}}}}}}};
+            function setTimeout(callback, delay) {{ timers.push({{delay, callback}}); }}
+            {diagnostics}
+            timers[0].callback();
+            state.enabled = false;
+            location.pathname = "/preview/settings/account";
+            timers[1].callback();
+            location.protocol = "data:";
+            {diagnostics}
+            JSON.stringify({{delays: timers.map((timer) => timer.delay), reports}});
+            "##
+        ));
+        let json = evaluate_test_script(&source);
+        assert_eq!(json["delays"], serde_json::json!([3000, 6000]));
+        let reports = json["reports"].as_array().unwrap();
+        assert_eq!(reports[0].as_array().unwrap().len(), 1);
+        assert_eq!(reports[1].as_array().unwrap().len(), 2);
+        let first = &reports[0][0];
+        assert_eq!(first, &reports[1][0]);
+        assert_eq!(first["origin"], "https://example.com");
+        assert_eq!(first["pathname"], "/preview/home/");
+        assert_eq!(
+            first["counts"],
+            serde_json::json!({
+                "target": 1, "content": 1, "required": [
+                    {"selector": "nav", "count": 1}, {"selector": "footer", "count": 0}
+                ], "flushOverlay": 0, "panelDialog": 0, "docDialog": 1
+            })
+        );
+        assert_eq!(first["enabled"], true);
+        assert_eq!(first["routeMatched"], true);
+        assert_eq!(first["excludedMatched"], false);
+        assert_eq!(
+            first["applied"],
+            serde_json::json!({"hidden": true, "display": "none"})
+        );
+        assert_eq!(first["leftShellCandidates"].as_array().unwrap().len(), 20);
+        assert_eq!(
+            first["leftShellCandidates"][0],
+            serde_json::json!({
+                "tag": "aside", "id": "rail", "className": "rail-class", "role": "region",
+                "ariaLabel": "导航", "left": 0, "top": 0, "width": 64, "height": 600,
+                "parentTag": "body", "parentId": "root", "parentClass": "root-class"
+            })
+        );
+        assert_eq!(first["mainCandidates"].as_array().unwrap().len(), 2);
+        assert_eq!(first["mainCandidates"][0]["id"], "thread");
+        assert_eq!(first["mainCandidates"][1]["id"], "composer-container");
+        let second = &reports[1][1];
+        assert_eq!(second["enabled"], false);
+        assert_eq!(second["excludedMatched"], true);
+        assert_eq!(
+            second["applied"],
+            serde_json::json!({"hidden": false, "display": "block"})
+        );
+    }
+
+    fn evaluate_test_script(source: &NSString) -> serde_json::Value {
+        // SAFETY: 使用 JavaScriptCore 的独立上下文执行脚本，不访问 AppKit 或 WebKit 视图。
+        unsafe {
+            let context: Retained<NSObject> = msg_send![objc2::class!(JSContext), new];
+            let value: Retained<NSObject> = msg_send![&context, evaluateScript: source];
+            let exception: Option<Retained<NSObject>> = msg_send![&context, exception];
+            assert!(exception.is_none(), "{exception:?}");
+            let json: Retained<NSString> = msg_send![&value, toString];
+            serde_json::from_str(&json.to_string()).unwrap()
+        }
     }
 
     #[test]

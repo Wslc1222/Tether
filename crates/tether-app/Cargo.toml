@@ -20,6 +20,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKContentWorld",
     "WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate",
+    "WKScriptMessage", "WKScriptMessageHandler",
     "WKUIDelegate", "WKUserContentController", "WKUserScript", "WKWebView",
     "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWindowFeatures",
 ] }

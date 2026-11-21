@@ -29,7 +29,6 @@ fn dot_web_defaults_to_home_with_a_presentation() {
             target: "aside.app-shell-left-panel",
             content: "main.thread-pane",
             required: &[
-                "main.thread-pane [contenteditable=true]",
                 "#app-shell-sidebar > div > nav",
                 "#app-shell-sidebar > div > .sidebar-navigation",
             ],
