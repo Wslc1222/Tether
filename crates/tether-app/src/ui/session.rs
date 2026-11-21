@@ -1,10 +1,19 @@
+use std::{path::Path, time::Duration};
+
 use gpui_kit::{
-    base::{h_flex, v_flex, StyledExt},
+    assets::IconNamed,
+    base::{
+        animation::cubic_bezier,
+        h_flex,
+        motion::{transition, MotionReveal, Transition},
+        v_flex, StyledExt,
+    },
     component::{
-        button::{Button, ButtonVariants},
+        button::Button,
         input::{InputEvent, Textarea, TextareaState},
         label::Label,
-        ActiveTheme, Disableable, Icon, Selectable, Sizable,
+        tooltip::Tooltip,
+        ActiveTheme, Disableable, Icon,
     },
     prelude::FluentBuilder as _,
     *,
@@ -13,38 +22,82 @@ use tether_core::{Session, SessionEvent, SessionEventKind, SessionStatus};
 
 use crate::{icons::AppIcon, state::origin_label, terminal};
 
-use super::{pill, pill_with_colors, status_dot, TetherWindow, View};
+use super::{
+    icon_button,
+    motion::{quiet_button, running_dot},
+    palette::Palette,
+    pill, status_dot,
+    toast::ToastKind,
+    TetherWindow, View, CHROME_TOP, READING_WIDTH, SIDEBAR_WIDTH,
+};
 
 impl TetherWindow {
-    pub(super) fn session_list(&self, cx: &Context<Self>) -> Div {
-        let theme = cx.theme();
+    pub(super) fn session_list(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let palette = Palette::current(cx);
         let selected_id = self
             .state
             .active()
-            .filter(|_| self.conversation_visible())
+            .filter(|_| self.conversation_visible() || self.view == View::BrainWeb)
             .map(|row| row.session.id.as_str());
+        let groups = self
+            .state
+            .workspaces
+            .iter()
+            .map(|workspace| {
+                v_flex()
+                    .id(SharedString::from(workspace.id.clone()))
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .h(px(32.))
+                            .px_2()
+                            .gap(px(8.))
+                            .text_color(palette.text_secondary)
+                            .child(Icon::new(AppIcon::FolderClosed).size(px(15.)))
+                            .child(
+                                Label::new(workspace.name.clone())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_medium(),
+                            ),
+                    )
+                    .children(
+                        self.state
+                            .sessions
+                            .iter()
+                            .filter(|row| row.session.workspace_id == workspace.id)
+                            .map(|row| {
+                                Self::session_row(
+                                    &row.session,
+                                    selected_id == Some(row.session.id.as_str()),
+                                    window,
+                                    cx,
+                                )
+                            }),
+                    )
+            })
+            .collect::<Vec<_>>();
         v_flex()
-            .w(px(224.))
+            .w(px(SIDEBAR_WIDTH))
             .flex_shrink_0()
-            .bg(theme.sidebar)
+            .pt(px(CHROME_TOP + 12.))
+            .bg(palette.sidebar_bg)
             .border_r_1()
-            .border_color(theme.sidebar_border)
+            .border_color(palette.hairline)
             .child(
                 h_flex()
+                    .h(px(36.))
                     .justify_between()
                     .px_4()
-                    .pt_3()
-                    .pb_3()
-                    .child(Label::new("会话").font_semibold())
+                    .pr(px(11.))
+                    .child(Label::new("会话").text_size(px(14.)).font_semibold())
                     .child(
-                        Button::new("new-session")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(AppIcon::Plus))
-                            .label("新建")
-                            .accessibility_label("新建会话")
+                        icon_button("new-session", AppIcon::Plus, "新建会话")
+                            .text_color(palette.text_secondary)
                             .disabled(self.state.workspaces.is_empty() || self.runtime.is_none())
-                            .on_click(cx.listener(|view, _, _, cx| view.begin_session(None, cx))),
+                            .on_click(cx.listener(|view, _, _, cx| view.begin_session(cx))),
                     ),
             )
             .child(
@@ -52,148 +105,101 @@ impl TetherWindow {
                     .id("sessions")
                     .flex_1()
                     .min_h_0()
+                    .pt(px(14.))
                     .gap_4()
                     .px_2()
                     .pb_3()
                     .overflow_y_scroll()
-                    .children(self.state.workspaces.iter().map(|workspace| {
-                        let workspace_id = workspace.id.clone();
-                        v_flex()
-                            .id(SharedString::from(workspace.id.clone()))
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .px_2()
-                                    .gap_2()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(Icon::new(AppIcon::FolderClosed).size(px(14.)))
-                                    .child(
-                                        Label::new(workspace.name.clone())
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(theme.muted_foreground),
-                                    )
-                                    .child(
-                                        Button::new("add-session")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(AppIcon::Plus))
-                                            .tooltip("在此工作区新建会话")
-                                            .accessibility_label(format!(
-                                                "在 {} 新建会话",
-                                                workspace.name
-                                            ))
-                                            .disabled(self.runtime.is_none())
-                                            .on_click(cx.listener(move |view, _, _, cx| {
-                                                view.begin_session(Some(workspace_id.as_str()), cx);
-                                            })),
-                                    ),
-                            )
-                            .children(
-                                self.state
-                                    .sessions
-                                    .iter()
-                                    .filter(|row| row.session.workspace_id == workspace.id)
-                                    .map(|row| {
-                                        Self::session_row(
-                                            &row.session,
-                                            selected_id == Some(row.session.id.as_str()),
-                                            cx,
-                                        )
-                                    }),
-                            )
-                    })),
+                    .children(groups),
             )
     }
 
-    fn session_row(session: &Session, selected: bool, cx: &Context<Self>) -> Button {
-        let theme = cx.theme();
-        let (status, color) = session_status(session.status, cx);
+    fn session_row(
+        session: &Session,
+        selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = Palette::current(cx);
+        let status = match session.status {
+            SessionStatus::Idle => "空闲",
+            SessionStatus::Running => "运行中",
+            SessionStatus::Completed => "已完成",
+            SessionStatus::Failed => "失败",
+            SessionStatus::Cancelled => "已取消",
+        };
         let source = origin_label(&session.origin);
         let unread = if session.unread { "，未读" } else { "" };
-        let source_label = format!("{source} · {}", session.runner_id);
-        let source_pill = if selected {
-            pill_with_colors(
-                source_label,
-                theme.background.opacity(0.5),
-                theme.muted_foreground.blend(theme.foreground.opacity(0.2)),
-            )
+        let id: SharedString = session.id.clone().into();
+        let dot = if session.status == SessionStatus::Running {
+            Some(running_dot(palette.status_ok, cx))
+        } else if session.unread {
+            Some(status_dot(palette.accent).into_any_element())
         } else {
-            pill(source_label, cx)
+            None
         };
-        let id = session.id.clone();
-        Button::new(SharedString::from(id.clone()))
-            .ghost()
+        let button = Button::new(id.clone())
             .w_full()
-            .h(px(56.))
-            .px_2()
-            .selected(selected)
+            .h(px(50.))
+            .px(px(10.))
             .tooltip(format!("{} · {status}{unread}", session.title))
             .accessibility_label(format!(
                 "{}，{source}，{}，{status}{unread}",
                 session.title, session.runner_id
             ))
+            .toggled(selected)
             .child(
-                v_flex()
+                h_flex()
                     .w_full()
                     .min_w_0()
-                    .gap_1()
+                    .justify_between()
+                    .gap_2()
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .gap_2()
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(3.))
                             .child(
                                 Label::new(session.title.clone())
-                                    .min_w_0()
                                     .truncate()
-                                    .text_sm()
+                                    .text_size(px(13.))
                                     .font_medium(),
                             )
-                            .child(status_dot(color)),
+                            .child(
+                                Label::new(format!("{source} · {}", session.runner_id))
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_secondary),
+                            ),
                     )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .gap_2()
-                            .min_w_0()
-                            .child(source_pill)
-                            .when(session.unread, |this| {
-                                this.child(
-                                    Label::new("未读")
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(theme.info),
-                                )
-                            }),
-                    ),
+                    .children(dot),
             )
-            .on_click(cx.listener(move |view, _, window, cx| view.select_session(&id, window, cx)))
+            .on_click(cx.listener({
+                let id = id.clone();
+                move |view, _, window, cx| view.select_session(id.as_str(), window, cx)
+            }));
+        quiet_button(
+            button,
+            SharedString::from(format!("session-hover/{id}")),
+            (
+                if selected {
+                    palette.selection()
+                } else {
+                    transparent_black()
+                },
+                palette.text_primary,
+            ),
+            window,
+            cx,
+        )
     }
 
     pub(super) fn session_metadata(&self, session: &Session, cx: &App) -> Div {
         let source = origin_label(&session.origin);
-        let (status, color) = session_status(session.status, cx);
-        let theme = cx.theme();
-        h_flex()
-            .flex_wrap()
-            .gap_2()
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .child(pill(format!("{source} · {}", session.runner_id), cx))
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .child(status_dot(color))
-                    .child(Label::new(status).text_color(theme.muted_foreground)),
-            )
-            .children(session.model.as_ref().map(|model| {
-                Label::new(model.clone())
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme.muted_foreground)
-            }))
+        let model = session.model.as_deref().unwrap_or(&session.runner_id);
+        pill(format!("{source} · {model}"), cx)
+            .min_w(px(108.))
+            .max_w(px(220.))
     }
 
     pub(super) fn draft(
@@ -209,8 +215,11 @@ impl TetherWindow {
                     TextareaState::new(window, cx)
                         .auto_grow(1, 5)
                         .submit_on_enter(true)
-                        .placeholder("输入指令")
+                        .placeholder("输入消息…")
                 });
+                let focus = input.read(cx).focus_handle(cx);
+                cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
+                cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
                 let id = id.to_owned();
                 cx.subscribe_in(&input, window, move |view, _, event, window, cx| {
                     if !view.conversation_visible()
@@ -223,9 +232,7 @@ impl TetherWindow {
                         InputEvent::PressEnter {
                             secondary: false,
                             shift: false,
-                        } => {
-                            view.submit_prompt(window, cx);
-                        }
+                        } => view.submit_prompt(window, cx),
                         _ => {}
                     }
                 })
@@ -244,8 +251,7 @@ impl TetherWindow {
             .active()
             .is_none_or(|row| row.session.id != id || row.session.unread);
         if let Err(error) = self.state.select(runtime, id) {
-            self.feedback = Some(format!("打开会话失败：{error}").into());
-            cx.notify();
+            self.toast(ToastKind::Warning, format!("打开会话失败：{error}"), cx);
             return;
         }
         self.show_view(View::Command, cx);
@@ -256,16 +262,72 @@ impl TetherWindow {
         }
     }
 
-    pub(super) fn conversation(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn conversation(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if let Some(form) = &self.session_form {
             return self.new_session_form(form, cx);
         }
         let Some(row) = self.state.active().filter(|_| self.runtime.is_some()) else {
             return self.empty_console(cx);
         };
+        let palette = Palette::current(cx);
         let input = &self.drafts[&row.session.id];
-        let events = row.events();
+        let input_state = input.read(cx);
+        let focused = input_state.focus_handle(cx).is_focused(window);
         let running = row.session.status == SessionStatus::Running;
+        let can_send = !input_state.value().trim().is_empty();
+        let workspace = self
+            .state
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == row.session.workspace_id)
+            .map(|workspace| workspace.path.as_path());
+        let events = row.events();
+        let mut has_reply = false;
+        let latest_request = events.last().and_then(|event| event.request_id.as_deref());
+        let items = events.iter().enumerate().map(|(index, event)| {
+            if index == 0 || events[index - 1].request_id != event.request_id {
+                has_reply = false;
+            }
+            if matches!(event.kind, SessionEventKind::Prompt { .. }) {
+                has_reply = false;
+            }
+            if matches!(&event.kind, SessionEventKind::AssistantDelta { text } if !text.trim().is_empty()) {
+                has_reply = true;
+            }
+            let position = EventPosition {
+                first: index == 0,
+                followed_by_disclosure: events.get(index + 1).is_some_and(|event| {
+                    matches!(event.kind, SessionEventKind::ThoughtDelta { .. } | SessionEventKind::ToolCall { .. })
+                }),
+                live: running
+                    && event.request_id.as_deref() == latest_request
+                    && (!matches!(event.kind, SessionEventKind::ThoughtDelta { .. })
+                        || index + 1 == events.len()),
+                has_reply,
+            };
+            self.event(event, position, workspace, window, cx)
+        }).collect::<Vec<_>>();
+        let send = if running {
+            icon_button("stop-prompt", AppIcon::Square, "停止")
+                .disabled(row.stopping)
+                .on_click(cx.listener(|view, _, _, cx| view.cancel_session(cx)))
+        } else {
+            icon_button("send-prompt", AppIcon::ArrowUp, "发送")
+                .disabled(!can_send)
+                .on_click(cx.listener(|view, _, window, cx| view.submit_prompt(window, cx)))
+        };
+        let send = quiet_button(
+            send,
+            "composer-action-hover",
+            if !running && can_send {
+                (palette.accent, palette.accent_foreground)
+            } else {
+                (palette.inset_bg, palette.text_secondary)
+            },
+            window,
+            cx,
+        );
+        let toast = self.toast_element(false, window, cx);
         v_flex()
             .flex_1()
             .min_h_0()
@@ -275,69 +337,68 @@ impl TetherWindow {
                     .flex_1()
                     .min_h_0()
                     .px_6()
-                    .py_6()
+                    .pt_5()
+                    .pb_4()
                     .overflow_y_scroll()
                     .track_scroll(&self.timeline_scroll)
                     .child(
                         v_flex()
                             .w_full()
-                            .max_w(px(704.))
+                            .max_w(px(READING_WIDTH))
                             .mx_auto()
-                            .gap_5()
-                            .when(events.is_empty(), |this| {
-                                this.child(
-                                    Label::new("发送一条指令开始对话")
-                                        .text_color(cx.theme().muted_foreground),
-                                )
-                            })
-                            .children(events.iter().map(|event| self.event(event, cx)))
+                            .children(items)
                             .children(row.save_error.as_ref().map(|error| {
-                                message(AppIcon::CircleAlert, "保存请求结果失败", error, cx)
+                                Label::new(format!("保存结果失败：{error}"))
+                                    .mt_3()
+                                    .text_sm()
+                                    .text_color(cx.theme().danger)
                             })),
                     ),
             )
             .child(
                 div()
                     .px_6()
-                    .py_4()
+                    .pb(px(28.))
                     .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
                     .child(
-                        h_flex()
-                            .w_full()
-                            .max_w(px(704.))
-                            .mx_auto()
-                            .items_end()
-                            .gap_2()
-                            .child(
-                                Textarea::new(input)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .aria_label("输入指令"),
-                            )
-                            .child(if running {
-                                Button::new("stop-prompt")
-                                    .outline()
-                                    .icon(Icon::new(AppIcon::Square))
-                                    .label(if row.stopping {
-                                        "正在停止…"
-                                    } else {
-                                        "停止"
-                                    })
-                                    .disabled(row.stopping)
-                                    .on_click(cx.listener(|view, _, _, cx| view.cancel_session(cx)))
-                            } else {
-                                Button::new("send-prompt")
-                                    .primary()
-                                    .icon(Icon::new(AppIcon::ArrowUp))
-                                    .label("发送")
-                                    .disabled(input.read(cx).value().trim().is_empty())
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.submit_prompt(window, cx);
-                                    }))
-                            }),
-                    ),
+                        div().relative().child(
+                            h_flex()
+                                .w_full()
+                                .max_w(px(READING_WIDTH))
+                                .min_h(px(48.))
+                                .mx_auto()
+                                .items_end()
+                                .gap_1()
+                                .pr(px(10.))
+                                .py(px(5.))
+                                .rounded(px(13.))
+                                .border_1()
+                                .border_color(if focused {
+                                    palette.accent
+                                } else {
+                                    palette.control_border
+                                })
+                                .bg(palette.surface_bg)
+                                .when(!cx.theme().is_dark(), |el| el.shadow_sm())
+                                .child(
+                                    Textarea::new(input)
+                                        .appearance(false)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .aria_label("输入消息"),
+                                )
+                                .child(send.mb_1()),
+                        ),
+                    )
+                    .relative()
+                    .children(toast.map(|toast| {
+                        div()
+                            .absolute()
+                            .right(px(21.))
+                            .bottom_full()
+                            .mb_6()
+                            .child(toast)
+                    })),
             )
     }
 
@@ -356,12 +417,11 @@ impl TetherWindow {
                     state.focus(window, cx);
                 });
                 self.timeline_scroll.scroll_to_bottom();
-                self.feedback = None;
+                cx.notify();
             }
-            Ok(false) => return,
-            Err(error) => self.feedback = Some(format!("发送失败：{error}").into()),
+            Ok(false) => {}
+            Err(error) => self.toast(ToastKind::Warning, format!("发送失败：{error}"), cx),
         }
-        cx.notify();
     }
 
     fn cancel_session(&mut self, cx: &mut Context<Self>) {
@@ -371,11 +431,10 @@ impl TetherWindow {
         if !row.stopping && row.session.status == SessionStatus::Running {
             if runtime.cancel_session(&row.session.id) {
                 row.stopping = true;
-                self.feedback = None;
+                cx.notify();
             } else {
-                self.feedback = Some("当前会话的请求已结束".into());
+                self.toast(ToastKind::Warning, "当前请求已结束", cx);
             }
-            cx.notify();
         }
     }
 
@@ -384,88 +443,146 @@ impl TetherWindow {
             return;
         };
         let Some(command) = runtime.terminal_handoff_command(&row.session.id) else {
-            self.feedback = Some(
-                if row.session.external_session_id.is_some() {
-                    "当前会话无法在系统终端接管"
-                } else if row.session.status == SessionStatus::Running {
-                    "当前会话正在启动，尚未产生原生终端会话 ID"
-                } else {
-                    "当前会话尚未产生原生终端会话 ID，请先发送一条指令"
-                }
-                .into(),
-            );
-            cx.notify();
+            let message = if row.session.external_session_id.is_some() {
+                "当前会话无法在系统终端接管"
+            } else if row.session.status == SessionStatus::Running {
+                "会话正在启动，请稍后打开终端"
+            } else {
+                "先发送一条消息以启动终端会话"
+            };
+            self.toast(ToastKind::Warning, message, cx);
             return;
         };
-
-        self.feedback = Some("正在打开系统终端…".into());
         let open = cx.background_spawn(async move { terminal::open(&command) });
         cx.spawn(async move |view, cx| {
             let result = open.await;
-            let _ = view.update(cx, |view, cx| {
-                view.feedback = Some(match result {
-                    Ok(()) => "已在系统终端打开会话".into(),
-                    Err(error) => format!("打开系统终端失败：{error}").into(),
-                });
-                cx.notify();
+            let _ = view.update(cx, |view, cx| match result {
+                Ok(()) => view.toast(ToastKind::Success, "已在系统终端打开会话", cx),
+                Err(error) => {
+                    view.toast(ToastKind::Warning, format!("打开系统终端失败：{error}"), cx)
+                }
             });
         })
         .detach();
-        cx.notify();
     }
 
-    fn event(&self, event: &SessionEvent, cx: &Context<Self>) -> Stateful<Div> {
+    fn event(
+        &self,
+        event: &SessionEvent,
+        position: EventPosition,
+        workspace: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = Palette::current(cx);
         let content = match &event.kind {
-            SessionEventKind::Prompt { sender, text } => {
-                message(AppIcon::UserRound, format!("{sender} · 指令"), text, cx)
-            }
-            SessionEventKind::AssistantDelta { text } => message(AppIcon::Bot, "助手", text, cx),
-            SessionEventKind::ThoughtDelta { text } => {
-                self.disclosure(&event.id, AppIcon::Brain, "思考摘要", text, None, cx)
-            }
+            SessionEventKind::Prompt { text, .. } => div()
+                .when(!position.first, |el| el.mt_4())
+                .mb(px(6.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(palette.hairline)
+                .bg(palette.soft_bg)
+                .px(px(13.))
+                .py(px(12.))
+                .text_size(px(14.))
+                .line_height(px(19.))
+                .child(text.clone())
+                .into_any_element(),
+            SessionEventKind::AssistantDelta { text } => self
+                .markdown(text, workspace, cx)
+                .when(!position.first, |el| el.mt(px(12.)))
+                .into_any_element(),
+            SessionEventKind::ThoughtDelta { text } => self
+                .disclosure(
+                    &event.id,
+                    Disclosure {
+                        icon: AppIcon::Sparkles,
+                        title: summary_line(text).unwrap_or("思考摘要"),
+                        detail: text,
+                        status: if position.live {
+                            "归纳中"
+                        } else {
+                            "已归纳"
+                        },
+                        border: position.followed_by_disclosure,
+                    },
+                    window,
+                    cx,
+                )
+                .into_any_element(),
             SessionEventKind::ToolCall {
                 tool_name,
                 summary,
                 ok,
-            } => {
-                let status = match ok {
-                    Some(true) => "成功",
-                    Some(false) => "失败",
-                    None => "进行中",
-                };
-                self.disclosure(
+            } => self
+                .disclosure(
                     &event.id,
-                    AppIcon::Wrench,
-                    format!("工具调用 · {tool_name}"),
-                    summary,
-                    Some(status),
+                    Disclosure {
+                        icon: AppIcon::Wrench,
+                        title: summary_line(summary).unwrap_or(tool_name),
+                        detail: summary,
+                        status: match ok {
+                            Some(true) => "已完成",
+                            Some(false) => "失败",
+                            None if position.live => "执行中",
+                            None => "已结束",
+                        },
+                        border: position.followed_by_disclosure,
+                    },
+                    window,
                     cx,
                 )
-            }
+                .into_any_element(),
             SessionEventKind::Completed {
                 summary,
                 changed_files,
             } => v_flex()
-                .gap_3()
-                .child(message(AppIcon::Check, "已完成", summary, cx))
-                .when(!changed_files.is_empty(), |this| {
-                    this.child(
-                        v_flex()
-                            .ml(px(40.))
-                            .gap_1()
-                            .child(Label::new("变更文件").text_sm().font_medium())
-                            .children(changed_files.iter().enumerate().map(|(index, file)| {
-                                Label::new(file.clone())
-                                    .id(("changed-file", index))
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                            })),
-                    )
-                }),
-            SessionEventKind::Failed { message: text } => {
-                message(AppIcon::CircleAlert, "失败", text, cx)
-            }
-            SessionEventKind::Cancelled => message(AppIcon::CircleSlash, "已取消", "", cx),
+                .when(!position.has_reply && !summary.trim().is_empty(), |el| {
+                    el.mt_3().child(self.markdown(summary, workspace, cx))
+                })
+                .when(!changed_files.is_empty(), |el| {
+                    el.child(h_flex().mt(px(14.)).gap(px(8.)).flex_wrap().children(
+                        changed_files.iter().enumerate().map(|(index, path)| {
+                            let full = SharedString::from(path.clone());
+                            let name = Path::new(path)
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or(path);
+                            h_flex()
+                                .id(("changed-file", index))
+                                .gap_1p5()
+                                .max_w_full()
+                                .rounded(px(7.))
+                                .px(px(9.))
+                                .h(px(25.))
+                                .bg(palette.soft_bg)
+                                .text_color(palette.text_secondary)
+                                .child(Icon::new(AppIcon::FileText).size(px(12.)))
+                                .child(
+                                    Label::new(name.to_owned())
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .font_family(cx.theme().mono_font_family.clone()),
+                                )
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(full.clone()).build(window, cx)
+                                })
+                        }),
+                    ))
+                })
+                .into_any_element(),
+            SessionEventKind::Failed { message } => Label::new(format!("执行失败：{message}"))
+                .mt_3()
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .into_any_element(),
+            SessionEventKind::Cancelled => Label::new("已停止")
+                .mt_3()
+                .text_sm()
+                .text_color(palette.text_secondary)
+                .into_any_element(),
         };
         div()
             .id(SharedString::from(event.id.clone()))
@@ -475,97 +592,134 @@ impl TetherWindow {
     fn disclosure(
         &self,
         id: &str,
-        icon: AppIcon,
-        title: impl Into<SharedString>,
-        detail: &str,
-        status: Option<&'static str>,
-        cx: &Context<Self>,
+        disclosure: Disclosure<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Div {
+        let palette = Palette::current(cx);
         let expanded = self.expanded_events.contains(id);
-        let id = id.to_owned();
-        let title = title.into();
-        let chevron = if expanded {
-            AppIcon::ChevronDown
+        let has_detail = !disclosure.detail.trim().is_empty();
+        let progress = transition(
+            SharedString::from(format!("disclosure/{id}")),
+            if expanded { 1_f32 } else { 0. },
+            Transition::new(Duration::from_millis(160)).ease(cubic_bezier(0.2, 0.8, 0.2, 1.)),
+            window,
+            cx,
+        );
+        let title: SharedString = disclosure.title.to_owned().into();
+        let status = disclosure.status;
+        let status_color = if status == "失败" {
+            cx.theme().danger
         } else {
-            AppIcon::ChevronRight
+            palette.text_secondary
         };
-        v_flex()
-            .ml(px(40.))
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().border)
+        let button = Button::new("disclosure")
+            .w_full()
+            .h(px(27.))
+            .px(px(3.))
+            .rounded(px(4.))
+            .toggled(expanded)
+            .disabled(!has_detail)
+            .accessibility_label(format!("{title}，{status}"))
             .child(
-                Button::new("disclosure")
-                    .ghost()
+                h_flex()
                     .w_full()
-                    .h_8()
-                    .px_2()
-                    .toggled(expanded)
-                    .accessibility_label(title.clone())
+                    .gap(px(7.))
                     .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .child(Icon::new(chevron).size(px(14.)))
-                            .child(Icon::new(icon).size(px(14.)))
-                            .child(Label::new(title).min_w_0().flex_1().truncate())
-                            .children(status.map(|status| {
-                                Label::new(status)
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                            })),
+                        svg()
+                            .path(AppIcon::ChevronRight.path())
+                            .size(px(12.))
+                            .flex_shrink_0()
+                            .text_color(palette.text_secondary)
+                            .opacity(if has_detail { 1. } else { 0. })
+                            .with_transformation(Transformation::rotate(radians(
+                                std::f32::consts::FRAC_PI_2 * progress,
+                            ))),
                     )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if !view.expanded_events.remove(&id) {
-                            view.expanded_events.insert(id.clone());
-                        }
-                        cx.notify();
-                    })),
+                    .child(
+                        Icon::new(disclosure.icon)
+                            .size(px(13.))
+                            .text_color(palette.text_secondary),
+                    )
+                    .child(
+                        Label::new(title)
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(12.5)),
+                    )
+                    .child(
+                        Label::new(status)
+                            .text_size(px(11.))
+                            .flex_shrink_0()
+                            .text_color(status_color),
+                    ),
             )
-            .when(expanded, |this| {
-                this.child(
-                    Label::new(detail.to_owned())
-                        .px_3()
-                        .pb_3()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground),
-                )
+            .on_click(cx.listener({
+                let id = id.to_owned();
+                move |view, _, _, cx| {
+                    if !view.expanded_events.remove(&id) {
+                        view.expanded_events.insert(id.clone());
+                    }
+                    cx.notify();
+                }
+            }));
+        let button = quiet_button(
+            button,
+            SharedString::from(format!("disclosure-hover/{id}")),
+            (
+                transparent_black(),
+                palette
+                    .text_primary
+                    .blend(palette.text_secondary.opacity(0.20)),
+            ),
+            window,
+            cx,
+        );
+        v_flex()
+            .child(button)
+            .when(expanded || progress > 0., |el| {
+                el.child(MotionReveal::new(
+                    "details-reveal",
+                    progress,
+                    div()
+                        .w_full()
+                        .pl(px(34.))
+                        .pr_2()
+                        .pt_1()
+                        .pb_2()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(palette.text_secondary)
+                        .opacity(progress)
+                        .child(disclosure.detail.to_owned())
+                        .into_any_element(),
+                ))
+            })
+            .when(disclosure.border, |el| {
+                el.border_b_1().border_color(palette.hairline)
             })
     }
 }
 
-fn session_status(status: SessionStatus, cx: &App) -> (&'static str, Hsla) {
-    let theme = cx.theme();
-    match status {
-        SessionStatus::Idle => ("空闲", theme.muted_foreground),
-        SessionStatus::Running => ("运行中", theme.info),
-        SessionStatus::Completed => ("已完成", theme.success),
-        SessionStatus::Failed => ("失败", theme.danger),
-        SessionStatus::Cancelled => ("已取消", theme.warning),
-    }
+struct EventPosition {
+    first: bool,
+    followed_by_disclosure: bool,
+    live: bool,
+    has_reply: bool,
 }
 
-fn message(icon: AppIcon, title: impl Into<SharedString>, text: &str, cx: &App) -> Div {
-    h_flex()
-        .items_start()
-        .gap_3()
-        .child(
-            h_flex()
-                .size(px(28.))
-                .flex_shrink_0()
-                .justify_center()
-                .rounded_md()
-                .bg(cx.theme().muted)
-                .child(Icon::new(icon).size(px(15.))),
-        )
-        .child(
-            v_flex()
-                .gap_1()
-                .flex_1()
-                .min_w_0()
-                .child(Label::new(title).text_sm().font_semibold())
-                .when(!text.is_empty(), |this| {
-                    this.child(Label::new(text.to_owned()).line_height(relative(1.6)))
-                }),
-        )
+struct Disclosure<'a> {
+    icon: AppIcon,
+    title: &'a str,
+    detail: &'a str,
+    status: &'static str,
+    border: bool,
+}
+
+fn summary_line(text: &str) -> Option<&str> {
+    text.lines()
+        .map(|line| line.trim().trim_matches(['#', '*', '_', '`', ' ']))
+        .find(|line| !line.is_empty())
 }

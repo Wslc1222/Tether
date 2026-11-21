@@ -1,0 +1,209 @@
+use gpui_kit::{
+    base::apply_system_reduce_motion,
+    component::{ActiveTheme, Theme},
+    px, rgb, App, Hsla, Window,
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct Palette {
+    pub(super) rail_bg: Hsla,
+    pub(super) sidebar_bg: Hsla,
+    pub(super) canvas_bg: Hsla,
+    pub(super) surface_bg: Hsla,
+    pub(super) soft_bg: Hsla,
+    pub(super) inset_bg: Hsla,
+    pub(super) hairline: Hsla,
+    pub(super) control_border: Hsla,
+    pub(super) text_primary: Hsla,
+    pub(super) text_secondary: Hsla,
+    pub(super) accent: Hsla,
+    pub(super) accent_foreground: Hsla,
+    pub(super) status_ok: Hsla,
+}
+
+pub(crate) fn sync(window: &mut Window, cx: &mut App) {
+    Theme::sync_system_appearance(Some(window), cx);
+    apply_system_reduce_motion(cx);
+    Palette::current(cx).apply(cx);
+}
+
+impl Palette {
+    fn new(dark: bool) -> Self {
+        let color = |light, night| Hsla::from(rgb(if dark { night } else { light }));
+        Self {
+            rail_bg: color(0xEDF0F3, 0x1C1D22),
+            sidebar_bg: color(0xF4F5F7, 0x202126),
+            canvas_bg: color(0xFFFFFF, 0x16171B),
+            surface_bg: color(0xFFFFFF, 0x21232A),
+            soft_bg: color(0xF4F5F7, 0x21232A),
+            inset_bg: color(0xEDF0F3, 0x292C34),
+            hairline: color(0xE3E6EC, 0x2D3038),
+            control_border: color(0xD4DAE5, 0x3A3E49),
+            text_primary: color(0x212631, 0xECEEF3),
+            text_secondary: color(0x5D687A, 0x9EA6B5),
+            accent: color(0x4A5DB5, 0xA3AFF2),
+            accent_foreground: color(0xFFFFFF, 0x16171B),
+            status_ok: color(0x24734C, 0x7AC8A0),
+        }
+    }
+
+    pub(super) fn current(cx: &App) -> Self {
+        Self::new(cx.theme().is_dark())
+    }
+
+    pub(super) fn selection(self) -> Hsla {
+        self.accent.opacity(0.12)
+    }
+
+    pub(super) fn hover(self) -> Hsla {
+        self.text_secondary.opacity(0.10)
+    }
+
+    fn apply(self, cx: &mut App) {
+        Theme::update(cx, |theme| {
+            theme.radius = px(8.);
+            theme.background = self.canvas_bg;
+            theme.foreground = self.text_primary;
+            theme.title_bar = self.canvas_bg;
+            theme.title_bar_border = self.hairline;
+            theme.sidebar = self.sidebar_bg;
+            theme.sidebar_foreground = self.text_primary;
+            theme.sidebar_border = self.hairline;
+            theme.sidebar_accent = self.selection();
+            theme.sidebar_accent_foreground = self.accent;
+            theme.sidebar_primary = self.accent;
+            theme.sidebar_primary_foreground = self.accent_foreground;
+            theme.popover = self.surface_bg;
+            theme.popover_foreground = self.text_primary;
+            theme.border = self.hairline;
+            theme.input = self.control_border;
+            theme.ring = self.accent;
+            theme.caret = self.accent;
+            theme.muted = self.soft_bg;
+            theme.muted_foreground = self.text_secondary;
+            theme.accent = self.inset_bg;
+            theme.accent_foreground = self.text_primary;
+            theme.selection = self.accent.opacity(0.24);
+            theme.primary = self.accent;
+            theme.primary_foreground = self.accent_foreground;
+            theme.primary_hover = self.accent.blend(self.text_primary.opacity(0.10));
+            theme.primary_active = self.accent.blend(self.text_primary.opacity(0.18));
+            theme.secondary = self.inset_bg;
+            theme.secondary_foreground = self.text_primary;
+            theme.secondary_hover = self.inset_bg.blend(self.hover());
+            theme.secondary_active = self.inset_bg.blend(self.selection());
+            theme.button = self.surface_bg;
+            theme.button_foreground = self.text_primary;
+            theme.button_hover = self.surface_bg.blend(self.hover());
+            theme.button_active = self.surface_bg.blend(self.selection());
+            theme.button_primary = theme.primary;
+            theme.button_primary_foreground = theme.primary_foreground;
+            theme.button_primary_hover = theme.primary_hover;
+            theme.button_primary_active = theme.primary_active;
+            theme.button_secondary = theme.secondary;
+            theme.button_secondary_foreground = theme.secondary_foreground;
+            theme.button_secondary_hover = theme.secondary_hover;
+            theme.button_secondary_active = theme.secondary_active;
+            theme.link = self.accent;
+            theme.link_hover = theme.primary_hover;
+            theme.link_active = theme.primary_active;
+            theme.success = self.status_ok;
+            theme.success_foreground = self.accent_foreground;
+            theme.info = self.accent;
+            theme.colors.list = self.surface_bg;
+            theme.list_even = self.surface_bg;
+            theme.list_head = self.soft_bg;
+            theme.list_hover = self.hover();
+            theme.list_active = self.selection();
+            theme.list_active_border = self.accent;
+            theme.list_highlight_foreground = self.accent;
+            theme.table = self.canvas_bg;
+            theme.table_even = self.canvas_bg;
+            theme.table_head = self.soft_bg;
+            theme.table_head_foreground = self.text_secondary;
+            theme.table_row_border = self.hairline;
+            theme.table_hover = self.hover();
+            theme.scrollbar_thumb = self.text_secondary.opacity(0.27);
+            theme.scrollbar_thumb_hover = self.text_secondary.opacity(0.5);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{base, component::ThemeMode, Rgba, TestAppContext};
+
+    use super::*;
+
+    #[gpui_kit::test]
+    fn penpot_colors_and_component_tokens_follow_both_appearances(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for (mode, expected) in [
+                (
+                    ThemeMode::Light,
+                    [
+                        0xEDF0F3, 0xF4F5F7, 0xFFFFFF, 0xFFFFFF, 0xE3E6EC, 0x212631, 0x5D687A,
+                        0x4A5DB5, 0x24734C,
+                    ],
+                ),
+                (
+                    ThemeMode::Dark,
+                    [
+                        0x1C1D22, 0x202126, 0x16171B, 0x21232A, 0x2D3038, 0xECEEF3, 0x9EA6B5,
+                        0xA3AFF2, 0x7AC8A0,
+                    ],
+                ),
+            ] {
+                Theme::change(mode, None, cx);
+                let palette = Palette::current(cx);
+                assert_eq!(
+                    [
+                        palette.rail_bg,
+                        palette.sidebar_bg,
+                        palette.canvas_bg,
+                        palette.surface_bg,
+                        palette.hairline,
+                        palette.text_primary,
+                        palette.text_secondary,
+                        palette.accent,
+                        palette.status_ok,
+                    ],
+                    expected.map(|hex| rgb(hex).into())
+                );
+                palette.apply(cx);
+                let theme = cx.theme();
+                assert_eq!(theme.ring, palette.accent);
+                assert_eq!(theme.button_primary, palette.accent);
+                assert_eq!(theme.tokens.button_primary, palette.accent.into());
+                assert_eq!(theme.table_head, palette.soft_bg);
+                let base = base::Theme::global(cx);
+                assert_eq!(base.tokens.colors.selection, theme.selection);
+                assert_eq!(base.tokens.colors.foreground, palette.text_primary);
+
+                let luminance = |color: Hsla| {
+                    let Rgba { r, g, b, .. } = color.into();
+                    let linear = |value: f32| {
+                        if value <= 0.04045 {
+                            value / 12.92
+                        } else {
+                            ((value + 0.055) / 1.055).powf(2.4)
+                        }
+                    };
+                    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+                };
+                for (text, background) in [
+                    (palette.text_primary, palette.canvas_bg),
+                    (palette.text_secondary, palette.surface_bg),
+                    (palette.text_secondary, palette.sidebar_bg),
+                    (palette.accent, palette.canvas_bg),
+                    (palette.accent_foreground, palette.accent),
+                ] {
+                    let (text, background) = (luminance(text), luminance(background));
+                    let contrast = (text.max(background) + 0.05) / (text.min(background) + 0.05);
+                    assert!(contrast >= 4.5, "{mode:?}: {contrast}");
+                }
+            }
+        });
+    }
+}

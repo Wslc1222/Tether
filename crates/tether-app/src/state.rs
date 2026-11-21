@@ -37,6 +37,21 @@ impl Timeline {
                     text.push_str(delta);
                     return true;
                 }
+                (
+                    SessionEventKind::ToolCall {
+                        tool_name,
+                        summary,
+                        ok: pending @ None,
+                    },
+                    SessionEventKind::ToolCall {
+                        tool_name: name,
+                        summary: result,
+                        ok: Some(ok),
+                    },
+                ) if tool_name == name && summary == result => {
+                    *pending = Some(*ok);
+                    return true;
+                }
                 _ => {}
             }
         }
@@ -103,13 +118,6 @@ impl ConsoleState {
     pub(crate) fn active_mut(&mut self) -> Option<&mut SessionTimeline> {
         let id = self.selected_session.as_deref()?;
         self.sessions.iter_mut().find(|row| row.session.id == id)
-    }
-
-    pub(crate) fn running_count(&self) -> usize {
-        self.sessions
-            .iter()
-            .filter(|row| row.session.status == SessionStatus::Running)
-            .count()
     }
 
     pub(crate) fn select(&mut self, runtime: &TetherRuntime, id: &str) -> Result<(), RuntimeError> {
@@ -246,9 +254,17 @@ impl ConsoleState {
     }
 }
 
-pub(crate) fn origin_label(origin: &SessionOrigin) -> &str {
+pub(crate) fn origin_label(origin: &SessionOrigin) -> String {
     match origin {
-        SessionOrigin::Local => "本地",
-        SessionOrigin::Brain { brain_id } => brain_id,
+        SessionOrigin::Local => "本地".into(),
+        SessionOrigin::Brain { brain_id } => {
+            let mut chars = brain_id.chars();
+            chars
+                .next()
+                .into_iter()
+                .flat_map(char::to_uppercase)
+                .chain(chars)
+                .collect()
+        }
     }
 }

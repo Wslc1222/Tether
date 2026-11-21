@@ -2,11 +2,7 @@ use std::{collections::HashMap, env, rc::Rc};
 
 use gpui_kit::{
     base::{h_flex, v_flex, Placement},
-    component::{
-        button::{Button, ButtonVariants},
-        label::Label,
-        ActiveTheme, Disableable, Icon, Sizable,
-    },
+    component::{button::Button, label::Label, Disableable},
     *,
 };
 use objc2_foundation::{NSString, NSUserDefaults};
@@ -14,7 +10,10 @@ use tether_brains::BrainDescriptor;
 
 use crate::{icons::AppIcon, webview::WebView};
 
-use super::{bridge::connection_appearance, status_dot, TetherWindow};
+use super::{
+    bridge::connection_appearance, icon_button, motion::quiet_button, palette::Palette, status_dot,
+    toast::ToastKind, TetherWindow,
+};
 
 const SELECTION_KEY: &str = "SelectedBrainWeb";
 
@@ -81,7 +80,8 @@ impl BrainWebState {
 }
 
 impl TetherWindow {
-    pub(super) fn brain_web_view(&mut self, window: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn brain_web_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let palette = Palette::current(cx);
         let manager = self.bridge.manager();
         let brains: Vec<_> = self.bridge.web_brains().collect();
         let selected = brains
@@ -146,14 +146,60 @@ impl TetherWindow {
         } else {
             (AppIcon::PanelLeftClose, "收起会话栏")
         };
+        let choices = brains
+            .into_iter()
+            .map(|(brain, state)| {
+                let id = brain.id;
+                let active = selected.is_some_and(|selected| selected.id == id);
+                let (status, color) = connection_appearance(state, cx);
+                let button = Button::new(id)
+                    .h(px(26.))
+                    .px(px(10.))
+                    .text_size(px(12.5))
+                    .flex_shrink_0()
+                    .label(brain.display_name)
+                    .child(status_dot(color))
+                    .accessibility_label(format!("{}，{status}", brain.display_name))
+                    .tooltip(status)
+                    .tooltip_placement(Placement::Left)
+                    .toggled(active)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if !active {
+                            view.brain_web.hide();
+                            view.brain_web.selected = Some(id.into());
+                            // SAFETY: NSString 是 NSUserDefaults 支持的属性列表值。
+                            unsafe {
+                                NSUserDefaults::standardUserDefaults().setObject_forKey(
+                                    Some(&NSString::from_str(id)),
+                                    &NSString::from_str(SELECTION_KEY),
+                                );
+                            }
+                            cx.notify();
+                        }
+                    }));
+                quiet_button(
+                    button,
+                    SharedString::from(format!("web-choice/{id}")),
+                    if active {
+                        (palette.soft_bg, palette.text_primary)
+                    } else {
+                        (transparent_black(), palette.text_secondary)
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .collect::<Vec<_>>();
         let toolbar = h_flex()
-            .h(px(42.))
+            .h(px(40.))
             .min_w_0()
             .flex_shrink_0()
-            .gap_2()
+            .gap(px(12.))
             .px_2()
+            .pl(px(if self.web_sessions_collapsed { 24. } else { 8. }))
             .border_b_1()
-            .border_color(cx.theme().sidebar_border)
+            .border_color(palette.hairline)
+            .text_color(palette.text_secondary)
             .child(
                 web_button("toggle-web-sessions", sessions_icon, sessions_label)
                     .toggled(self.web_sessions_collapsed)
@@ -166,43 +212,10 @@ impl TetherWindow {
                     .min_w_0()
                     .gap_1()
                     .overflow_x_scroll()
-                    .children(brains.into_iter().map(|(brain, state)| {
-                        let id = brain.id;
-                        let active = selected.is_some_and(|selected| selected.id == id);
-                        let (status, color) = connection_appearance(state, cx);
-                        Button::new(id)
-                            .ghost()
-                            .small()
-                            .flex_shrink_0()
-                            .label(brain.display_name)
-                            .child(status_dot(color))
-                            .tooltip(status)
-                            .tooltip_placement(Placement::Right)
-                            .toggled(active)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if !active {
-                                    view.brain_web.hide();
-                                    view.brain_web.selected = Some(id.into());
-                                    // SAFETY: NSString 是 NSUserDefaults 支持的属性列表值。
-                                    unsafe {
-                                        NSUserDefaults::standardUserDefaults().setObject_forKey(
-                                            Some(&NSString::from_str(id)),
-                                            &NSString::from_str(SELECTION_KEY),
-                                        );
-                                    }
-                                    cx.notify();
-                                }
-                            }))
-                    })),
+                    .children(choices),
             )
-            .children(self.feedback.as_ref().map(|text| {
-                Label::new(text.clone())
-                    .min_w_0()
-                    .max_w(px(180.))
-                    .truncate()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-            }))
+            // 原生网页位于 GPUI 之上，工具条保留可点击的瞬态反馈。
+            .children(self.toast_element(true, window, cx))
             .child(
                 h_flex()
                     .gap_1()
@@ -216,8 +229,7 @@ impl TetherWindow {
                                 let Some(url) =
                                     browser_page.as_ref().and_then(|page| page.browser_url())
                                 else {
-                                    view.feedback = Some("当前网页没有可在浏览器打开的地址".into());
-                                    cx.notify();
+                                    view.toast(ToastKind::Warning, "当前网页没有可打开的地址", cx);
                                     return;
                                 };
                                 let open =
@@ -227,9 +239,11 @@ impl TetherWindow {
                                 cx.spawn(async move |view, cx| {
                                     if let Err(error) = open.await {
                                         let _ = view.update(cx, |view, cx| {
-                                            view.feedback =
-                                                Some(format!("打开浏览器失败（{error}）").into());
-                                            cx.notify();
+                                            view.toast(
+                                                ToastKind::Warning,
+                                                format!("打开浏览器失败：{error}"),
+                                                cx,
+                                            );
                                         });
                                     }
                                 })
@@ -237,8 +251,9 @@ impl TetherWindow {
                             })),
                     )
                     .child(
-                        web_button("web-bridge", AppIcon::Cable, "大脑桥接")
-                            .on_click(cx.listener(|view, _, window, cx| view.show_bridge(window, cx))),
+                        web_button("web-bridge", AppIcon::Cable, "大脑桥接").on_click(
+                            cx.listener(|view, _, window, cx| view.show_bridge(window, cx)),
+                        ),
                     ),
             );
 
@@ -264,7 +279,7 @@ impl TetherWindow {
                 .px_3()
                 .py_3()
                 .text_sm()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(palette.text_secondary)
                 .into_any_element()
         };
 
@@ -273,19 +288,14 @@ impl TetherWindow {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(cx.theme().sidebar)
+            .bg(palette.canvas_bg)
             .child(toolbar)
             .child(content)
     }
 }
 
 fn web_button(id: &'static str, icon: AppIcon, label: &'static str) -> Button {
-    Button::new(id)
-        .ghost()
-        .small()
-        .flex_shrink_0()
-        .icon(Icon::new(icon))
-        .tooltip(label)
+    icon_button(id, icon, label)
+        .size(px(25.))
         .tooltip_placement(Placement::Left)
-        .accessibility_label(label)
 }

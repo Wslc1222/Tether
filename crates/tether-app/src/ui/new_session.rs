@@ -13,7 +13,7 @@ use tether_core::{RunnerInfo, SessionOrigin};
 
 use crate::icons::AppIcon;
 
-use super::{details, TetherWindow, View};
+use super::{details, toast::ToastKind, TetherWindow, View};
 
 pub(super) struct SessionForm {
     pub(super) workspace_id: String,
@@ -31,13 +31,11 @@ impl SessionForm {
 }
 
 impl TetherWindow {
-    pub(super) fn begin_session(&mut self, workspace_id: Option<&str>, cx: &mut Context<Self>) {
-        let workspace_id = workspace_id
-            .or_else(|| {
-                self.state
-                    .active()
-                    .map(|row| row.session.workspace_id.as_str())
-            })
+    pub(super) fn begin_session(&mut self, cx: &mut Context<Self>) {
+        let workspace_id = self
+            .state
+            .active()
+            .map(|row| row.session.workspace_id.as_str())
             .or_else(|| {
                 self.state
                     .workspaces
@@ -51,7 +49,6 @@ impl TetherWindow {
                 model: None,
             });
             self.view = View::Command;
-            self.feedback = None;
             cx.notify();
         }
     }
@@ -82,11 +79,6 @@ impl TetherWindow {
                             .text_color(theme.muted_foreground),
                     )
                     .child(Label::new("添加工作区以开始").text_lg().font_semibold())
-                    .child(
-                        Label::new("新工作区默认为只读")
-                            .text_sm()
-                            .text_color(theme.muted_foreground),
-                    )
                     .child(
                         h_flex()
                             .justify_center()
@@ -126,9 +118,7 @@ impl TetherWindow {
                                     .primary()
                                     .icon(Icon::new(AppIcon::Plus))
                                     .label("新建会话")
-                                    .on_click(
-                                        cx.listener(|view, _, _, cx| view.begin_session(None, cx)),
-                                    ),
+                                    .on_click(cx.listener(|view, _, _, cx| view.begin_session(cx))),
                             )
                             .child(
                                 Button::new("empty-manage-workspaces")
@@ -314,8 +304,7 @@ impl TetherWindow {
                 self.select_session(&id, window, cx);
             }
             Err(error) => {
-                self.feedback = Some(format!("创建会话失败：{error}").into());
-                cx.notify();
+                self.toast(ToastKind::Warning, format!("创建会话失败：{error}"), cx);
             }
         }
     }

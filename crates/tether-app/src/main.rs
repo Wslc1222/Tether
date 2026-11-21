@@ -8,7 +8,7 @@ mod ui;
 #[cfg(target_os = "macos")]
 mod webview;
 
-use gpui_kit::{component::Theme, *};
+use gpui_kit::*;
 use icons::AppAssets;
 #[cfg(target_os = "macos")]
 use std::{
@@ -16,7 +16,7 @@ use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
-use ui::TetherWindow;
+use ui::{palette, TetherWindow};
 
 actions!(tether, [Quit]);
 
@@ -44,18 +44,16 @@ fn main() {
                     window_min_size: Some(size(px(820.), px(540.))),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Tether".into()),
-                        ..Default::default()
+                        appears_transparent: cfg!(target_os = "macos"),
+                        traffic_light_position: cfg!(target_os = "macos")
+                            .then(|| point(px(12.), px(14.))),
                     }),
                     ..Default::default()
                 },
                 cx,
                 |window, cx| {
-                    Theme::sync_system_appearance(Some(window), cx);
-                    window
-                        .observe_window_appearance(|window, cx| {
-                            Theme::sync_system_appearance(Some(window), cx);
-                        })
-                        .detach();
+                    palette::sync(window, cx);
+                    window.observe_window_appearance(palette::sync).detach();
                     cx.new(|cx| TetherWindow::new(window, cx))
                 },
             )

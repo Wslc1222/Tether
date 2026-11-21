@@ -19,6 +19,14 @@ impl SavedFieldValue {
         }
     }
 
+    pub(super) fn placeholder(&self) -> &'static str {
+        if matches!(self, Self::Secret { configured: true }) {
+            "••••••••••••"
+        } else {
+            ""
+        }
+    }
+
     pub(super) fn input_text(&self) -> String {
         match self {
             Self::Public(Some(BrainConfigValue::Text(value))) => value.clone(),

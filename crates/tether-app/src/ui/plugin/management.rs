@@ -14,7 +14,9 @@ use tether_plugins::{PluginDiscoveryIssue, PluginSlot, PluginState};
 use crate::{icons::AppIcon, plugin_worker::PluginOperation};
 
 use super::{render_logs, PluginCard, TetherWindow};
-use crate::ui::{details, pill, status_dot};
+use crate::ui::{
+    details, palette::Palette, pill, settings_card, status_dot, toast::ToastKind, READING_WIDTH,
+};
 
 impl PluginOperation {
     pub(super) fn label(&self) -> &'static str {
@@ -29,13 +31,28 @@ impl PluginOperation {
 }
 
 impl TetherWindow {
-    pub(in crate::ui) fn plugin_toolbar(&self, cx: &Context<Self>) -> Div {
+    fn plugin_toolbar(&self, cx: &Context<Self>) -> Div {
         let pending = self.plugins.pending.as_ref();
         let reload = PluginOperation::ReloadAll;
         let scan = PluginOperation::Rediscover;
         h_flex()
             .flex_wrap()
             .gap_2()
+            .child(
+                Button::new("preview-plugin-panel")
+                    .outline()
+                    .small()
+                    .label(if self.plugin_panel_open {
+                        "关闭右侧面板"
+                    } else {
+                        "预览右侧面板"
+                    })
+                    .toggled(self.plugin_panel_open)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.plugin_panel_open = !view.plugin_panel_open;
+                        cx.notify();
+                    })),
+            )
             .child(
                 Button::new("reload-all-plugins")
                     .outline()
@@ -61,7 +78,6 @@ impl TetherWindow {
                     } else {
                         scan.label()
                     })
-                    .tooltip("重新扫描目录并启动发现的插件")
                     .disabled(
                         self.plugins.worker.is_none()
                             || pending.is_some()
@@ -73,7 +89,12 @@ impl TetherWindow {
             )
     }
 
-    pub(in crate::ui) fn plugin_management(&self, cx: &Context<Self>) -> Stateful<Div> {
+    pub(in crate::ui) fn plugin_management(
+        &self,
+        status: Option<Stateful<Div>>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = Palette::current(cx);
         let theme = cx.theme();
         let notice =
             if let Some(error) = self.startup_error.as_ref().or(self.plugins.error.as_ref()) {
@@ -81,19 +102,25 @@ impl TetherWindow {
             } else if self.plugins.scan == 0 {
                 Some(("正在发现插件…".into(), theme.muted_foreground))
             } else if self.plugins.cards.is_empty() {
-                Some((
-                    "尚未发现插件。在插件目录添加 plugin.toml 后可重新发现。".into(),
-                    theme.muted_foreground,
-                ))
+                Some(("尚未发现插件".into(), theme.muted_foreground))
             } else {
                 None
             };
-        details().py_6().child(
+        details().child(
             v_flex()
                 .w_full()
-                .max_w(px(680.))
+                .max_w(px(READING_WIDTH))
                 .mx_auto()
                 .gap_4()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(Label::new("插件").text_size(px(18.)).font_semibold())
+                        .child(self.plugin_toolbar(cx)),
+                )
+                .children(status.map(|status| settings_card(palette).p_3().child(status)))
                 .children(
                     notice.map(|(message, color)| Label::new(message).text_sm().text_color(color)),
                 )
@@ -172,13 +199,9 @@ impl TetherWindow {
         } else {
             AppIcon::ChevronRight
         };
-        v_flex()
+        settings_card(Palette::current(cx))
             .id(SharedString::from(id.clone()))
             .gap_3()
-            .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
             .child(
                 h_flex()
                     .flex_wrap()
@@ -204,12 +227,9 @@ impl TetherWindow {
                                     ),
                             )
                             .child(
-                                Label::new(format!(
-                                    "{} · v{} · 重启 {} 次",
-                                    id, manifest.version, snapshot.restart_count
-                                ))
-                                .text_xs()
-                                .text_color(theme.muted_foreground),
+                                Label::new(format!("v{}", manifest.version))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground),
                             ),
                     )
                     .child(
@@ -260,7 +280,7 @@ impl TetherWindow {
                         let label = match slot {
                             PluginSlot::LeftRail => "左侧栏",
                             PluginSlot::RightPanel => "右侧面板",
-                            PluginSlot::StatusBar => "状态栏",
+                            PluginSlot::StatusBar => "插件状态",
                             PluginSlot::SettingsSection => "设置",
                         };
                         pill(label, cx).id(("slot", index))
@@ -334,29 +354,32 @@ impl TetherWindow {
             .as_ref()
             .and_then(|worker| worker.manage(operation.clone()))
         else {
-            self.feedback = Some("插件后台不可用".into());
-            cx.notify();
+            self.toast(ToastKind::Warning, "插件后台不可用", cx);
             return;
         };
         self.plugins.pending = Some(operation.clone());
-        self.feedback = None;
         cx.spawn(async move |view, cx| {
             let result = result.await;
             let _ = view.update(cx, |view, cx| {
                 view.plugins.pending = None;
-                view.feedback = Some(match result {
-                    Ok(Ok(())) => match operation {
-                        PluginOperation::Start(_) => "已启动插件",
-                        PluginOperation::Stop(_) => "已停止插件",
-                        PluginOperation::Reload(_) => "已热重载插件",
-                        PluginOperation::ReloadAll => "已热重载全部插件",
-                        PluginOperation::Rediscover => "已重新扫描插件目录",
+                match result {
+                    Ok(Ok(())) => {
+                        let label = match operation {
+                            PluginOperation::Start(_) => "已启动插件",
+                            PluginOperation::Stop(_) => "已停止插件",
+                            PluginOperation::Reload(_) => "已热重载插件",
+                            PluginOperation::ReloadAll => "已热重载全部插件",
+                            PluginOperation::Rediscover => "已重新发现插件",
+                        };
+                        view.toast(ToastKind::Success, label, cx);
                     }
-                    .into(),
-                    Ok(Err(error)) => format!("{}失败：{error}", operation.label()).into(),
-                    Err(_) => format!("{}未完成，插件后台任务已中断", operation.label()).into(),
-                });
-                cx.notify();
+                    Ok(Err(error)) => view.toast(
+                        ToastKind::Warning,
+                        format!("{}失败：{error}", operation.label()),
+                        cx,
+                    ),
+                    Err(_) => view.toast(ToastKind::Warning, "插件后台已停止", cx),
+                }
             });
         })
         .detach();

@@ -34,7 +34,10 @@ use crate::{
     plugin_worker::{PluginCatalog, PluginOperation, PluginStartup, PluginWorker},
 };
 
-use super::{pill, TetherWindow};
+use super::{
+    icon_button, palette::Palette, pill, settings_card, toast::ToastKind, TetherWindow,
+    PLUGIN_PANEL_WIDTH,
+};
 
 #[derive(Default)]
 pub(super) struct PluginsState {
@@ -126,13 +129,28 @@ impl TetherWindow {
         let content = self.plugin_contents(PluginSlot::RightPanel, window, cx);
         let empty = content.is_empty();
         let theme = cx.theme();
+        let palette = Palette::current(cx);
         v_flex()
-            .w(px(252.))
+            .w(px(PLUGIN_PANEL_WIDTH))
             .flex_shrink_0()
-            .bg(theme.sidebar)
+            .bg(palette.sidebar_bg)
             .border_l_1()
-            .border_color(theme.sidebar_border)
-            .child(Label::new("插件面板").px_4().py_3().font_semibold())
+            .border_color(palette.hairline)
+            .child(
+                h_flex()
+                    .h(px(52.))
+                    .px_4()
+                    .justify_between()
+                    .child(Label::new("插件面板").text_sm().font_semibold())
+                    .child(
+                        icon_button("close-plugin-panel", AppIcon::Close, "关闭插件面板")
+                            .text_color(palette.text_secondary)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.plugin_panel_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(
                 v_flex()
                     .id("plugin-content")
@@ -191,11 +209,9 @@ impl TetherWindow {
         (!content.is_empty()).then(|| {
             h_flex()
                 .id("plugin-status")
-                .ml_auto()
-                .h_full()
-                .max_w(relative(0.4))
+                .w_full()
                 .gap_2()
-                .overflow_x_scroll()
+                .flex_wrap()
                 .children(content)
         })
     }
@@ -207,9 +223,8 @@ impl TetherWindow {
     ) -> Option<Div> {
         let content = self.plugin_contents(PluginSlot::SettingsSection, window, cx);
         (!content.is_empty()).then(|| {
-            v_flex()
-                .gap_3()
-                .child(Label::new("插件设置").font_semibold())
+            settings_card(Palette::current(cx))
+                .child(Label::new("插件设置").text_size(px(18.)).font_semibold())
                 .children(content)
         })
     }
@@ -294,22 +309,20 @@ impl TetherWindow {
         let Some(result) = self.plugins.worker.as_ref().and_then(|worker| {
             worker.dispatch_action(plugin.to_owned(), action.to_owned(), payload)
         }) else {
-            self.feedback = Some("插件后台不可用".into());
-            cx.notify();
+            self.toast(ToastKind::Warning, "插件后台不可用", cx);
             return;
         };
         cx.spawn(async move |view, cx| {
             let result = result.await;
-            let _ = view.update(cx, |view, cx| {
-                view.feedback = Some(match result {
-                    Ok(Ok(())) => {
-                        on_sent(view);
-                        "已发送插件操作".into()
-                    }
-                    Ok(Err(error)) => format!("发送插件操作失败：{error}").into(),
-                    Err(_) => "插件后台已停止".into(),
-                });
-                cx.notify();
+            let _ = view.update(cx, |view, cx| match result {
+                Ok(Ok(())) => {
+                    on_sent(view);
+                    view.toast(ToastKind::Success, "已发送插件操作", cx);
+                }
+                Ok(Err(error)) => {
+                    view.toast(ToastKind::Warning, format!("发送插件操作失败：{error}"), cx)
+                }
+                Err(_) => view.toast(ToastKind::Warning, "插件后台已停止", cx),
             });
         })
         .detach();

@@ -1,10 +1,14 @@
 #[cfg(target_os = "macos")]
 mod brain_web;
 mod bridge;
+mod markdown;
+mod motion;
 mod new_session;
+pub(crate) mod palette;
 mod plugin;
 mod session;
 mod settings;
+mod toast;
 
 #[cfg(test)]
 mod tests;
@@ -14,6 +18,7 @@ use std::{
     env, io, iter,
     sync::{mpsc, Arc},
     thread,
+    time::Duration,
 };
 
 use gpui_kit::{
@@ -26,7 +31,7 @@ use gpui_kit::{
         input::{InputEvent, InputState, TextareaState},
         label::Label,
         tooltip::Tooltip,
-        ActiveTheme, Icon, Selectable, Sizable,
+        Icon,
     },
     prelude::FluentBuilder as _,
     *,
@@ -36,7 +41,20 @@ use tether_plugins::PluginHost;
 
 use crate::{icons::AppIcon, plugin_worker::PluginWorker, state::ConsoleState};
 
-use self::{bridge::BridgeState, new_session::SessionForm, plugin::PluginsState};
+use self::{
+    bridge::BridgeState,
+    motion::quiet_button,
+    new_session::SessionForm,
+    palette::Palette,
+    plugin::PluginsState,
+    toast::{Toast, ToastKind},
+};
+
+const READING_WIDTH: f32 = 720.;
+const CHROME_TOP: f32 = 40.;
+const RAIL_WIDTH: f32 = 52.;
+const SIDEBAR_WIDTH: f32 = 236.;
+const PLUGIN_PANEL_WIDTH: f32 = 252.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
@@ -88,7 +106,8 @@ pub(crate) struct TetherWindow {
     #[cfg(target_os = "macos")]
     brain_web: brain_web::BrainWebState,
     plugins: PluginsState,
-    feedback: Option<SharedString>,
+    toast: Option<Toast>,
+    toast_timer: Option<Task<()>>,
 }
 
 impl TetherWindow {
@@ -102,6 +121,13 @@ impl TetherWindow {
             ),
             plugin::initial_panel_open(env::var("TETHER_OPEN_PLUGINS").ok().as_deref()),
         );
+
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                gpui_kit::base::apply_system_reduce_motion(cx);
+            }
+        })
+        .detach();
 
         let load = cx.background_spawn(async {
             let store = match env::var_os("TETHER_DB_PATH").filter(|path| !path.is_empty()) {
@@ -184,7 +210,8 @@ impl TetherWindow {
             #[cfg(target_os = "macos")]
             brain_web: brain_web::BrainWebState::new(),
             plugins: PluginsState::default(),
-            feedback: None,
+            toast: None,
+            toast_timer: None,
         }
     }
 
@@ -226,7 +253,7 @@ impl TetherWindow {
     }
 
     fn sync_events(&mut self, events: impl Iterator<Item = RuntimeEvent>, cx: &mut Context<Self>) {
-        let runtime = self.runtime.as_ref().expect("已订阅运行时");
+        let runtime = self.runtime.clone().expect("已订阅运行时");
         let conversation_visible = self.conversation_visible();
         let follow =
             self.timeline_scroll.max_offset().y + self.timeline_scroll.offset().y <= px(24.);
@@ -234,9 +261,45 @@ impl TetherWindow {
         let mut workspaces_changed = false;
         for event in events {
             workspaces_changed |= matches!(&event, RuntimeEvent::WorkspaceChanged);
-            match self.state.apply_event(runtime, event, conversation_visible) {
+            let visible_failure = match &event {
+                RuntimeEvent::SessionEventAppended(event)
+                    if conversation_visible
+                        && self
+                            .state
+                            .active()
+                            .is_some_and(|row| row.session.id == event.session_id) =>
+                {
+                    if let tether_core::SessionEventKind::Failed { message } = &event.kind {
+                        Some(format!("执行失败：{message}"))
+                    } else {
+                        None
+                    }
+                }
+                RuntimeEvent::RequestPersistenceFailed {
+                    session_id,
+                    message,
+                    ..
+                } if conversation_visible
+                    && self
+                        .state
+                        .active()
+                        .is_some_and(|row| &row.session.id == session_id) =>
+                {
+                    Some(format!("保存结果失败：{message}"))
+                }
+                _ => None,
+            };
+            match self
+                .state
+                .apply_event(&runtime, event, conversation_visible)
+            {
                 Ok(changed) => timeline_changed |= changed,
-                Err(error) => self.feedback = Some(format!("更新工作区失败：{error}").into()),
+                Err(error) => {
+                    self.toast(ToastKind::Warning, format!("更新工作区失败：{error}"), cx)
+                }
+            }
+            if let Some(message) = visible_failure {
+                self.toast(ToastKind::Warning, message, cx);
             }
         }
         if workspaces_changed {
@@ -291,36 +354,30 @@ impl TetherWindow {
                 row.session.unread = false;
             }
         }
-        self.feedback = None;
         cx.notify();
     }
 
-    fn rail(&self, plugin_rail: Option<Stateful<Div>>, cx: &Context<Self>) -> Div {
-        let entries = [
-            (View::Command, AppIcon::LayoutDashboard),
-            (View::BrainWeb, AppIcon::Globe),
-            (View::Bridge, AppIcon::Cable),
-            (View::Plugins, AppIcon::Puzzle),
-            (View::Settings, AppIcon::Settings),
-        ];
-        let theme = cx.theme();
+    fn rail(
+        &self,
+        plugin_rail: Option<Stateful<Div>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let palette = Palette::current(cx);
         let compact_tooltips = !self.session_list_visible();
-        v_flex()
-            .w(px(56.))
-            .flex_shrink_0()
-            .items_center()
-            .gap_2()
-            .py_3()
-            .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(theme.sidebar_border)
-            .children(entries.map(|(view, icon)| {
-                let title = view.title();
-                let button = Button::new(title)
-                    .ghost()
-                    .size(px(36.))
-                    .icon(Icon::new(icon))
-                    .selected(self.view == view)
+        let mut entry = |view: View, icon: AppIcon, pinned: bool| {
+            let title = view.title();
+            let active = self.view == view;
+            let colors = if active {
+                (palette.selection(), palette.accent)
+            } else {
+                (gpui_kit::transparent_black(), palette.text_secondary)
+            };
+            let button = quiet_button(
+                Button::new(title)
+                    .size(px(32.))
+                    .p_0()
+                    .child(Icon::new(icon).size(px(16.)))
                     .accessibility_label(title)
                     .when(!compact_tooltips, |button| {
                         button.tooltip(title).tooltip_placement(Placement::Right)
@@ -331,28 +388,69 @@ impl TetherWindow {
                         } else {
                             this.show_view(view, cx);
                         }
-                    }));
-                div()
-                    .id(title)
-                    .when(compact_tooltips, |this| {
-                        // WKWebView 位于 GPUI 上方，提示需要完整留在图标条内。
-                        this.tooltip(move |window, cx| {
-                            let origin = point(px(3.), window.mouse_position().y + px(12.));
-                            let tooltip = Tooltip::new(title)
-                                .m_0()
-                                .w(px(50.))
-                                .px_0p5()
-                                .text_size(px(11.))
-                                .build(window, cx);
-                            cx.new(|_| RailTooltip { origin, tooltip }).into()
-                        })
+                    })),
+                ("rail", view as usize),
+                colors,
+                window,
+                cx,
+            );
+            div()
+                .id(title)
+                .when(compact_tooltips, |this| {
+                    this.tooltip(move |window, cx| {
+                        // 原生网页覆盖主区，收起会话栏时提示留在图标条内。
+                        let y = window.mouse_position().y + px(if pinned { -38. } else { 14. });
+                        let origin = point(px(2.), y);
+                        let tooltip = Tooltip::new(title)
+                            .m_0()
+                            .w(px(50.))
+                            .px_0p5()
+                            .text_size(px(10.))
+                            .build(window, cx);
+                        cx.new(|_| RailTooltip { origin, tooltip }).into()
                     })
-                    .child(button)
-            }))
-            .children(plugin_rail)
+                })
+                .child(button)
+        };
+        let top = [
+            (View::Command, AppIcon::SquareTerminal),
+            (View::BrainWeb, AppIcon::Globe),
+            (View::Bridge, AppIcon::Link),
+            (View::Plugins, AppIcon::FolderClosed),
+        ]
+        .map(|(view, icon)| entry(view, icon, false));
+        let settings = entry(View::Settings, AppIcon::Settings, true);
+        v_flex()
+            .w(px(RAIL_WIDTH))
+            .flex_shrink_0()
+            .bg(palette.rail_bg)
+            .child(
+                div()
+                    .h(px(CHROME_TOP))
+                    .w_full()
+                    .bg(palette.sidebar_bg)
+                    .border_b_1()
+                    .border_color(palette.hairline),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_center()
+                    .pt(px(22.))
+                    .pb(px(24.))
+                    .gap(px(11.))
+                    .border_r_1()
+                    .border_color(palette.hairline)
+                    .children(top)
+                    .child(v_flex().flex_1().min_h_0().w_full().children(plugin_rail))
+                    .child(settings),
+            )
     }
 
     fn header(&self, cx: &Context<Self>) -> Div {
+        let palette = Palette::current(cx);
         let session = self.state.active().filter(|_| self.conversation_visible());
         let title = if let Some(row) = session {
             row.session.title.clone()
@@ -361,64 +459,32 @@ impl TetherWindow {
         } else {
             self.view.title().into()
         };
-        let plugin_open = self.plugin_panel_open;
-        let (plugin_label, plugin_icon) = if plugin_open {
-            ("收起插件", AppIcon::PanelRightClose)
-        } else {
-            ("展开插件", AppIcon::PanelRightOpen)
-        };
-        let actions = h_flex()
-            .gap_2()
-            .flex_wrap()
-            .children((self.view == View::Plugins).then(|| self.plugin_toolbar(cx)))
-            .when(session.is_some(), |this| {
-                this.child(
-                    Button::new("terminal")
-                        .outline()
-                        .small()
-                        .icon(Icon::new(AppIcon::Terminal))
-                        .label("终端打开")
-                        .on_click(cx.listener(|view, _, _, cx| view.open_terminal(cx))),
-                )
-            })
-            .child(
-                Button::new("toggle-plugin")
-                    .outline()
-                    .small()
-                    .icon(Icon::new(plugin_icon))
-                    .label(plugin_label)
-                    .toggled(plugin_open)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.plugin_panel_open = !view.plugin_panel_open;
-                        cx.notify();
-                    })),
-            );
         h_flex()
-            .flex_wrap()
-            .justify_between()
-            .gap_3()
-            .px_6()
-            .py_4()
+            .h(px(52.))
+            .gap(px(14.))
+            .px_5()
             .flex_shrink_0()
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(palette.hairline)
             .child(
-                v_flex()
+                h_flex()
+                    .flex_1()
                     .min_w_0()
-                    .gap_2()
-                    .child(Label::new(title).text_size(px(20.)).font_semibold())
-                    .children(session.map(|row| self.session_metadata(&row.session, cx)))
-                    .when(self.view == View::Plugins, |this| {
-                        this.child(
-                            Label::new(
-                                "插件在独立进程中运行，通过声明式 UI 展示，热重载无需重新编译。",
-                            )
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground),
-                        )
-                    }),
+                    .gap(px(14.))
+                    .child(
+                        Label::new(title)
+                            .text_size(px(14.))
+                            .font_semibold()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .children(session.map(|row| self.session_metadata(&row.session, cx))),
             )
-            .child(actions)
+            .children(session.map(|_| {
+                icon_button("terminal", AppIcon::SquareTerminal, "在系统终端打开")
+                    .text_color(palette.text_secondary)
+                    .on_click(cx.listener(|view, _, _, cx| view.open_terminal(cx)))
+            }))
     }
 }
 
@@ -442,11 +508,18 @@ impl Render for TetherWindow {
         }
         let panel = (self.plugin_panel_open && !showing_web).then(|| self.plugin_panel(window, cx));
         let plugin_rail = self.plugin_rail(window, cx);
-        let plugin_status = (!showing_web)
-            .then(|| self.plugin_status(window, cx))
+        let rail = self.rail(plugin_rail, window, cx);
+        let sessions = self
+            .session_list_visible()
+            .then(|| self.session_list(window, cx));
+        let palette = Palette::current(cx);
+        let has_composer =
+            self.conversation_visible() && self.state.active().is_some() && self.runtime.is_some();
+        let toast = (!has_composer && !showing_web)
+            .then(|| self.toast_element(false, window, cx))
             .flatten();
         let body = match self.view {
-            View::Command => self.conversation(cx).into_any_element(),
+            View::Command => self.conversation(window, cx).into_any_element(),
             #[cfg(target_os = "macos")]
             View::BrainWeb => self.brain_web_view(window, cx).into_any_element(),
             #[cfg(not(target_os = "macos"))]
@@ -454,78 +527,49 @@ impl Render for TetherWindow {
                 .px_6()
                 .py_4()
                 .into_any_element(),
-            View::Bridge => self.bridge(cx).into_any_element(),
-            View::Plugins => self.plugin_management(cx).into_any_element(),
+            View::Bridge => self.bridge(window, cx).into_any_element(),
+            View::Plugins => {
+                let status = self.plugin_status(window, cx);
+                self.plugin_management(status, cx).into_any_element()
+            }
             View::Settings => {
                 let plugin_settings = self.plugin_settings(window, cx);
-                self.settings(cx)
-                    .children(plugin_settings)
+                self.settings(plugin_settings, window, cx)
                     .into_any_element()
             }
         };
-        let theme = cx.theme();
 
-        v_flex()
+        h_flex()
+            .items_stretch()
             .size_full()
             .overflow_hidden()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(palette.canvas_bg)
+            .text_color(palette.text_primary)
+            .text_size(px(14.))
+            .child(rail)
+            .children(sessions)
             .child(
-                h_flex()
-                    .items_stretch()
+                v_flex()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
-                    .child(self.rail(plugin_rail, cx))
-                    .when(self.session_list_visible(), |this| {
-                        this.child(self.session_list(cx))
+                    .relative()
+                    .when(self.view == View::Command, |this| {
+                        this.child(self.header(cx))
                     })
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .when(!showing_web, |this| this.child(self.header(cx)))
-                            .child(body),
+                        v_flex().flex_1().min_h_0().child(body).with_animation(
+                            ("view", self.view as usize),
+                            Animation::new(Duration::from_millis(120))
+                                .with_easing(gpui_kit::base::animation::ease_out_cubic),
+                            |body, progress| body.opacity(0.94 + 0.06 * progress),
+                        ),
                     )
-                    .children(panel),
+                    .children(
+                        toast.map(|toast| div().absolute().right(px(21.)).bottom_6().child(toast)),
+                    ),
             )
-            .when(!showing_web, |this| {
-                let running = self.state.running_count();
-                let status = if self.startup_error.is_some() {
-                    "运行时不可用".into()
-                } else if self.runtime.is_none() {
-                    "正在读取本地数据…".into()
-                } else if running > 0 {
-                    format!("{running} 个会话运行中")
-                } else {
-                    "本地运行时就绪".into()
-                };
-                this.child(
-                    h_flex()
-                        .h_7()
-                        .flex_shrink_0()
-                        .gap_3()
-                        .px_4()
-                        .bg(theme.sidebar)
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .text_xs()
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .gap_3()
-                                .child(Label::new(status).text_color(theme.muted_foreground))
-                                .children(self.bridge_indicator(cx)),
-                        )
-                        .children(
-                            self.startup_error
-                                .as_ref()
-                                .or(self.feedback.as_ref())
-                                .map(|text| Label::new(text.clone()).min_w_0().flex_1().truncate()),
-                        )
-                        .children(plugin_status),
-                )
-            })
+            .children(panel)
     }
 }
 
@@ -553,56 +597,63 @@ fn details() -> Stateful<Div> {
         .flex_1()
         .min_h_0()
         .px_6()
-        .py_4()
+        .pt(px(72.))
+        .pb_7()
         .overflow_y_scroll()
 }
 
-fn details_row(
-    id: impl Into<ElementId>,
-    name: impl Into<SharedString>,
-    detail: Option<String>,
-    trailing: impl IntoElement,
-    cx: &App,
-) -> Stateful<Div> {
-    h_flex()
-        .id(id)
-        .justify_between()
-        .flex_wrap()
-        .gap_3()
-        .py_3()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w(px(120.))
-                .gap_1()
-                .child(Label::new(name).font_semibold())
-                .children(detail.map(|text| {
-                    Label::new(text)
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                })),
-        )
-        .child(div().flex_shrink_0().text_sm().child(trailing))
+fn settings_card(palette: Palette) -> Div {
+    v_flex()
+        .min_w_0()
+        .gap_4()
+        .p(px(21.))
+        .rounded(px(13.))
+        .border_1()
+        .border_color(palette.hairline)
+        .bg(palette.surface_bg)
+}
+
+fn settings_columns(window: &Window, plugin_panel_open: bool) -> Div {
+    let panel = if plugin_panel_open {
+        PLUGIN_PANEL_WIDTH
+    } else {
+        0.
+    };
+    let available = window.viewport_size().width - px(RAIL_WIDTH + SIDEBAR_WIDTH + panel + 48.);
+    if available >= px(628.) {
+        h_flex().items_start().gap_6()
+    } else {
+        v_flex().gap_4()
+    }
+}
+
+fn icon_button(id: impl Into<ElementId>, icon: AppIcon, label: &'static str) -> Button {
+    Button::new(id)
+        .ghost()
+        .size(px(28.))
+        .p_0()
+        .child(Icon::new(icon).size(px(15.)))
+        .tooltip(label)
+        .accessibility_label(label)
 }
 
 fn pill(label: impl Into<SharedString>, cx: &App) -> Div {
-    let theme = cx.theme();
-    pill_with_colors(label, theme.muted, theme.muted_foreground)
-}
-
-fn pill_with_colors(label: impl Into<SharedString>, background: Hsla, foreground: Hsla) -> Div {
-    div()
+    let palette = Palette::current(cx);
+    h_flex()
         .min_w_0()
-        .px_1p5()
-        .py_0p5()
-        .rounded_sm()
-        .bg(background)
-        .text_xs()
-        .child(Label::new(label).truncate().text_color(foreground))
+        .h(px(22.))
+        .px_2()
+        .rounded(px(6.))
+        .bg(palette.soft_bg)
+        .text_size(px(11.))
+        .line_height(px(18.))
+        .child(
+            Label::new(label)
+                .truncate()
+                .text_color(palette.text_secondary),
+        )
 }
 
 fn status_dot(color: Hsla) -> Div {
-    div().size(px(7.)).flex_shrink_0().rounded_full().bg(color)
+    div().size(px(6.)).flex_shrink_0().rounded_full().bg(color)
 }

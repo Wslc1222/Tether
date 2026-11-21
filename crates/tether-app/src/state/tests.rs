@@ -108,6 +108,40 @@ fn merges_adjacent_deltas_of_the_same_kind_and_request() {
 }
 
 #[test]
+fn matching_tool_completion_updates_the_original_row() {
+    let mut timeline = Timeline::default();
+    let tool = |id: &str, request: &str, ok| SessionEvent {
+        id: id.into(),
+        session_id: "session".into(),
+        request_id: Some(request.into()),
+        timestamp_ms: 0,
+        kind: SessionEventKind::ToolCall {
+            tool_name: "读取文件".into(),
+            summary: "README.md".into(),
+            ok,
+        },
+    };
+    let completed = tool("done", "first", Some(true));
+    assert!(timeline.append(tool("start", "first", None)));
+    assert!(timeline.append(completed.clone()));
+    assert!(!timeline.append(completed));
+    assert!(timeline.append(tool("next", "second", None)));
+
+    let [finished, running] = timeline.events.as_slice() else {
+        panic!("完成通知应更新原工具行，同名的新请求应有独立行");
+    };
+    assert_eq!(finished.id, "start");
+    assert!(matches!(
+        finished.kind,
+        SessionEventKind::ToolCall { ok: Some(true), .. }
+    ));
+    assert!(matches!(
+        running.kind,
+        SessionEventKind::ToolCall { ok: None, .. }
+    ));
+}
+
+#[test]
 fn empty_console_follows_runtime_workspace_and_runner_changes() {
     let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
     let (started, _) = mpsc::channel();

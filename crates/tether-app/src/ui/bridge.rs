@@ -10,9 +10,10 @@ use gpui_kit::{
     base::{async_util::Receiver, h_flex, v_flex, StyledExt},
     component::{
         button::{Button, ButtonVariants},
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
         label::Label,
-        ActiveTheme, Disableable, Sizable,
+        menu::{DropdownMenu, PopupMenuItem},
+        ActiveTheme, Disableable, Icon, Sizable,
     },
     prelude::FluentBuilder as _,
     *,
@@ -27,7 +28,12 @@ use self::{
     form::{FieldChange, SavedFieldValue},
     worker::{BrainWorker, BridgeUpdate, ConnectionAction},
 };
-use super::{details, pill, status_dot, TetherWindow, View};
+use crate::icons::AppIcon;
+
+use super::{
+    details, icon_button, palette::Palette, settings_card, settings_columns, status_dot,
+    toast::ToastKind, TetherWindow, View, READING_WIDTH,
+};
 
 pub(super) struct BridgeStartup {
     worker: BrainWorker,
@@ -39,6 +45,8 @@ pub(super) struct BridgeStartup {
 pub(super) struct BridgeState {
     worker: Option<BrainWorker>,
     cards: Vec<BrainCard>,
+    selected: Option<&'static str>,
+    advanced: bool,
     pub(super) error: Option<SharedString>,
 }
 
@@ -59,9 +67,9 @@ struct FormField {
 pub(super) fn connection_appearance(state: BrainConnectionState, cx: &App) -> (&'static str, Hsla) {
     let theme = cx.theme();
     match state {
-        BrainConnectionState::Disconnected => ("未连接", theme.muted_foreground),
+        BrainConnectionState::Disconnected => ("未连接", theme.muted_foreground.opacity(0.65)),
         BrainConnectionState::LocalReady => ("本地就绪", theme.info),
-        BrainConnectionState::Connected => ("已连接", theme.success),
+        BrainConnectionState::Connected => ("已连接", Palette::current(cx).status_ok),
         BrainConnectionState::Error => ("连接异常", theme.danger),
     }
 }
@@ -71,7 +79,7 @@ enum Operation {
     Load,
     Connection(ConnectionAction),
     Save,
-    Clear(&'static str),
+    Clear,
 }
 
 impl BridgeState {
@@ -174,13 +182,21 @@ impl TetherWindow {
                                     if card.status.detail.as_deref() != Some(&message) {
                                         card.problem = Some(message.into());
                                     }
-                                    view.feedback = Some(
-                                        if action == ConnectionAction::Disconnect {
-                                            "断开大脑失败".into()
-                                        } else {
-                                            "连接大脑失败".into()
-                                        },
-                                    );
+                                    let label = if action == ConnectionAction::Disconnect {
+                                        "断开大脑失败"
+                                    } else {
+                                        "连接大脑失败"
+                                    };
+                                    view.toast(ToastKind::Warning, label, cx);
+                                } else if action != ConnectionAction::Reconnect {
+                                    let label = if action == ConnectionAction::Disconnect {
+                                        "已断开大脑桥接"
+                                    } else if card.status.state == BrainConnectionState::Connected {
+                                        "大脑桥接已连接"
+                                    } else {
+                                        "大脑桥接已启动"
+                                    };
+                                    view.toast(ToastKind::Success, label, cx);
                                 }
                             }
                         }
@@ -242,8 +258,15 @@ impl TetherWindow {
                                     let input = cx.new(|cx| {
                                         InputState::new(window, cx)
                                             .masked(descriptor.secret)
+                                            .placeholder(saved.placeholder())
                                             .default_value(saved.input_text())
                                     });
+                                    cx.subscribe(&input, |_, _, event, cx| {
+                                        if matches!(event, InputEvent::Change) {
+                                            cx.notify();
+                                        }
+                                    })
+                                    .detach();
                                     FormField {
                                         descriptor,
                                         saved,
@@ -274,7 +297,6 @@ impl TetherWindow {
         }
         card.problem = None;
         card.operation = Some(Operation::Connection(action));
-        self.feedback = None;
         if !self
             .bridge
             .worker
@@ -285,6 +307,7 @@ impl TetherWindow {
             let card = self.bridge.card_mut(id);
             card.operation = None;
             card.problem = Some("大脑桥接后台已停止".into());
+            self.toast(ToastKind::Warning, "大脑桥接后台已停止", cx);
         }
         cx.notify();
     }
@@ -293,6 +316,7 @@ impl TetherWindow {
         &mut self,
         id: &'static str,
         clear: Option<&'static BrainConfigField>,
+        connect: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -313,8 +337,7 @@ impl TetherWindow {
                     Ok(change) => changes.extend(change),
                     Err(error) => {
                         card.problem = Some(error.into());
-                        self.feedback = Some("请检查大脑配置".into());
-                        cx.notify();
+                        self.toast(ToastKind::Warning, "请检查大脑配置", cx);
                         return;
                     }
                 }
@@ -322,13 +345,17 @@ impl TetherWindow {
         }
         card.problem = None;
         if changes.is_empty() {
-            self.feedback = Some("配置无更改".into());
-            cx.notify();
+            if connect {
+                self.set_bridge_connection(id, ConnectionAction::Connect, cx);
+            }
             return;
         }
 
-        card.operation = Some(clear.map_or(Operation::Save, |field| Operation::Clear(field.id)));
-        self.feedback = None;
+        card.operation = Some(if clear.is_some() {
+            Operation::Clear
+        } else {
+            Operation::Save
+        });
         let manager = self
             .bridge
             .worker
@@ -357,164 +384,198 @@ impl TetherWindow {
                         .expect("已保存的配置字段应在表单中");
                     field.input.update(cx, |input, cx| {
                         input.set_value(saved.input_text(), window, cx);
+                        input.set_placeholder(saved.placeholder(), window, cx);
                     });
                     field.saved = saved;
                 }
                 card.operation = None;
-                view.feedback = Some(match result {
-                    Ok(()) if clear.is_some() => "已清除密钥".into(),
-                    Ok(()) => "已保存大脑配置".into(),
+                match result {
+                    Ok(()) if connect => {
+                        view.set_bridge_connection(id, ConnectionAction::Connect, cx)
+                    }
+                    Ok(()) if clear.is_some() => view.toast(ToastKind::Success, "已清除密钥", cx),
+                    Ok(()) => view.toast(ToastKind::Success, "已保存大脑配置", cx),
                     Err(error) => {
                         card.problem = Some(error.to_string().into());
-                        if clear.is_some() {
-                            "清除密钥失败".into()
+                        let label = if clear.is_some() {
+                            "清除密钥失败"
                         } else {
-                            "保存配置失败".into()
-                        }
+                            "保存配置失败"
+                        };
+                        view.toast(ToastKind::Warning, label, cx);
                     }
-                });
-                cx.notify();
+                }
             });
         })
         .detach();
         cx.notify();
     }
 
-    pub(super) fn bridge(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let theme = cx.theme();
+    pub(super) fn bridge(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let palette = Palette::current(cx);
+        let selected = self
+            .bridge
+            .cards
+            .iter()
+            .find(|card| self.bridge.selected == Some(card.descriptor.id))
+            .or_else(|| self.bridge.cards.first());
         let notice = if let Some(error) = self.startup_error.as_ref().or(self.bridge.error.as_ref())
         {
-            Some((error.clone(), theme.danger))
+            Some((error.clone(), cx.theme().danger))
         } else if self.bridge.worker.is_none() {
-            Some(("正在启动大脑桥接…".into(), theme.muted_foreground))
-        } else if self.bridge.cards.is_empty() {
-            Some(("尚未注册大脑".into(), theme.muted_foreground))
+            Some(("正在启动大脑桥接…".into(), palette.text_secondary))
+        } else if selected.is_none() {
+            Some(("尚未注册大脑".into(), palette.text_secondary))
         } else {
             None
         };
-        details().py_6().child(
-            v_flex()
+        let form = settings_card(palette)
+            .flex_1()
+            .child(Label::new("大脑桥接").text_size(px(18.)).font_semibold())
+            .children(
+                notice.map(|(message, color)| Label::new(message).text_sm().text_color(color)),
+            )
+            .children(selected.map(|card| self.bridge_card(card, cx)));
+        let workspace = self.bridge_workspace_card(window, cx);
+        details().child(
+            settings_columns(window, self.plugin_panel_open)
                 .w_full()
-                .max_w(px(680.))
+                .max_w(px(READING_WIDTH))
                 .mx_auto()
-                .gap_4()
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .justify_between()
-                        .gap_2()
-                        .text_xs()
-                        .child(
-                            Label::new("通过 MCP 接入远程大脑，会话可在左侧打开并续聊。")
-                                .text_sm()
-                                .text_color(theme.muted_foreground),
-                        )
-                        .children(self.bridge_indicator(cx)),
-                )
-                .children(
-                    notice.map(|(message, color)| Label::new(message).text_sm().text_color(color)),
-                )
-                .children(
-                    self.bridge
-                        .cards
-                        .iter()
-                        .map(|card| self.bridge_card(card, cx)),
-                ),
+                .child(form)
+                .child(workspace),
         )
     }
 
     fn bridge_card(&self, card: &BrainCard, cx: &Context<Self>) -> Stateful<Div> {
-        let theme = cx.theme();
+        let palette = Palette::current(cx);
         let id = card.descriptor.id;
-        let (label, color) = connection_appearance(card.status.state, cx);
-        let active = matches!(
+        let (status, color) = connection_appearance(card.status.state, cx);
+        let can_disconnect = matches!(
             card.status.state,
             BrainConnectionState::Connected | BrainConnectionState::LocalReady
-        );
-        let can_disconnect = active
-            || self
-                .bridge
-                .manager()
-                .is_some_and(|manager| manager.auto_connect(id));
-        let (action, button) = if can_disconnect {
-            (
-                ConnectionAction::Disconnect,
-                Button::new("connection").outline(),
-            )
-        } else {
-            (
-                ConnectionAction::Connect,
-                Button::new("connection").primary(),
-            )
-        };
+        ) || self
+            .bridge
+            .manager()
+            .is_some_and(|manager| manager.auto_connect(id));
         let busy = card.operation.is_some();
+        let display_name = card.descriptor.display_name;
+        let brains: Vec<_> = self
+            .bridge
+            .cards
+            .iter()
+            .map(|card| card.descriptor)
+            .collect();
+        let view = cx.weak_entity();
+        let fields = card.fields.as_deref().unwrap_or_default();
+        let has_optional = fields.iter().any(|field| !field.descriptor.required);
+        let visible = fields
+            .iter()
+            .filter(|field| field.descriptor.required || self.bridge.advanced);
+        let saved_secrets: Vec<_> = visible
+            .clone()
+            .filter(|field| matches!(field.saved, SavedFieldValue::Secret { configured: true }))
+            .map(|field| field.descriptor)
+            .collect();
+        let badge_field = saved_secrets.last().map(|field| field.id);
+        let changed = fields.iter().any(|field| {
+            let input = field.input.read(cx).value();
+            input.as_str() != field.saved.input_text()
+        });
         v_flex()
             .id(id)
-            .gap_3()
-            .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
+            .gap(px(12.))
             .child(
-                h_flex()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap_2()
+                v_flex()
+                    .mt_2()
+                    .gap(px(6.))
                     .child(
                         h_flex()
-                            .flex_wrap()
+                            .justify_between()
                             .gap_2()
                             .child(
-                                Label::new(card.descriptor.display_name)
-                                    .text_base()
-                                    .font_semibold(),
+                                Label::new("大脑")
+                                    .text_sm()
+                                    .text_color(palette.text_secondary),
                             )
-                            .child(
-                                h_flex().gap_1p5().child(status_dot(color)).child(
-                                    Label::new(label)
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground),
-                                ),
+                            .when(
+                                card.status.state != BrainConnectionState::Disconnected,
+                                |el| {
+                                    el.child(
+                                        h_flex().gap_1p5().child(status_dot(color)).child(
+                                            Label::new(status)
+                                                .text_xs()
+                                                .text_color(palette.text_secondary),
+                                        ),
+                                    )
+                                },
                             ),
                     )
                     .child(
-                        button
-                            .small()
-                            .label(match card.operation {
-                                Some(Operation::Connection(ConnectionAction::Connect)) => {
-                                    "正在连接…"
-                                }
-                                Some(Operation::Connection(ConnectionAction::Disconnect)) => {
-                                    "正在断开…"
-                                }
-                                _ if can_disconnect => "断开",
-                                _ => "连接",
-                            })
-                            .disabled(busy || (!can_disconnect && card.fields.is_none()))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.set_bridge_connection(id, action, cx)
-                            })),
+                        Button::new("brain-picker")
+                            .outline()
+                            .w_full()
+                            .h(px(36.))
+                            .bg(palette.canvas_bg)
+                            .accessibility_label(format!("大脑，{display_name}"))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(Label::new(display_name).text_sm().min_w_0().truncate())
+                                    .child(
+                                        Icon::new(AppIcon::ChevronDown)
+                                            .size(px(14.))
+                                            .text_color(palette.text_secondary),
+                                    ),
+                            )
+                            .dropdown_menu(move |menu, _, _| {
+                                brains.iter().fold(menu.min_w(px(180.)), |menu, brain| {
+                                    let view = view.clone();
+                                    let target = brain.id;
+                                    menu.item(
+                                        PopupMenuItem::new(brain.display_name)
+                                            .when(id == target, |item| {
+                                                item.icon(Icon::new(AppIcon::Check))
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                let _ = view.update(cx, |view, cx| {
+                                                    view.bridge.selected = Some(target);
+                                                    view.bridge.advanced = false;
+                                                    view.load_bridge_forms(window, cx);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                })
+                            }),
                     ),
             )
+            .children(visible.map(|field| {
+                let badge =
+                    (badge_field == Some(field.descriptor.id)).then_some(saved_secrets.as_slice());
+                self.bridge_field(card, field, badge, cx)
+            }))
+            .when(card.operation == Some(Operation::Load), |el| {
+                el.child(
+                    Label::new("正在读取配置…")
+                        .text_sm()
+                        .text_color(palette.text_secondary),
+                )
+            })
             .children(card.status.detail.as_ref().map(|detail| {
                 Label::new(detail.clone())
                     .text_sm()
-                    .text_color(theme.muted_foreground)
+                    .text_color(palette.text_secondary)
             }))
             .children(card.problem.as_ref().map(|problem| {
                 Label::new(problem.clone())
                     .text_sm()
-                    .text_color(theme.danger)
+                    .text_color(cx.theme().danger)
             }))
-            .when(card.operation == Some(Operation::Load), |this| {
-                this.child(
-                    Label::new("正在读取配置…")
-                        .text_sm()
-                        .text_color(theme.muted_foreground),
-                )
-            })
-            .when(card.fields.is_none() && !busy, |this| {
-                this.child(
+            .when(card.fields.is_none() && !busy, |el| {
+                el.child(
                     Button::new("retry-config")
                         .outline()
                         .small()
@@ -524,67 +585,63 @@ impl TetherWindow {
                         })),
                 )
             })
-            .children(
-                card.fields
-                    .as_ref()
-                    .filter(|fields| !fields.is_empty())
-                    .map(|fields| {
-                        v_flex()
-                            .gap_3()
-                            .pt_3()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .children(
-                                fields
-                                    .iter()
-                                    .map(|field| self.bridge_field(card, field, cx)),
-                            )
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .pt_1()
-                                    .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(Label::new(if active {
-                                                "配置将在下次连接时生效"
-                                            } else {
-                                                "连接使用已保存的配置"
-                                            }))
-                                            .when(
-                                                fields.iter().any(|field| {
-                                                    matches!(
-                                                        field.saved,
-                                                        SavedFieldValue::Secret {
-                                                            configured: true
-                                                        }
-                                                    )
-                                                }),
-                                                |this| {
-                                                    this.child(Label::new("密钥留空将保留现有值"))
-                                                },
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new("save-config")
-                                            .outline()
-                                            .small()
-                                            .label(if card.operation == Some(Operation::Save) {
-                                                "正在保存…"
-                                            } else {
-                                                "保存配置"
-                                            })
-                                            .disabled(busy)
-                                            .on_click(cx.listener(move |view, _, window, cx| {
-                                                view.write_bridge_config(id, None, window, cx)
-                                            })),
-                                    ),
-                            )
-                    }),
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .pt_5()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().when(has_optional, |el| {
+                        el.child(
+                            icon_button("bridge-advanced", AppIcon::Ellipsis, "更多配置")
+                                .toggled(self.bridge.advanced)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.bridge.advanced = !view.bridge.advanced;
+                                    cx.notify();
+                                })),
+                        )
+                    }))
+                    .when(changed && card.operation != Some(Operation::Save), |el| {
+                        el.child(
+                            Button::new("save-config")
+                                .ghost()
+                                .h(px(34.))
+                                .label("保存")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.write_bridge_config(id, None, false, window, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("connection")
+                            .when(can_disconnect, |button| button.outline())
+                            .when(!can_disconnect, |button| button.primary())
+                            .min_w(px(88.))
+                            .h(px(34.))
+                            .label(match card.operation {
+                                Some(Operation::Save) => "正在保存…",
+                                Some(Operation::Connection(
+                                    ConnectionAction::Connect | ConnectionAction::Reconnect,
+                                )) => "正在连接…",
+                                Some(Operation::Connection(ConnectionAction::Disconnect)) => {
+                                    "正在断开…"
+                                }
+                                _ if can_disconnect => "断开",
+                                _ => "连接",
+                            })
+                            .disabled(busy || (!can_disconnect && card.fields.is_none()))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if can_disconnect {
+                                    view.set_bridge_connection(
+                                        id,
+                                        ConnectionAction::Disconnect,
+                                        cx,
+                                    );
+                                } else {
+                                    view.write_bridge_config(id, None, true, window, cx);
+                                }
+                            })),
+                    ),
             )
     }
 
@@ -592,106 +649,68 @@ impl TetherWindow {
         &self,
         card: &BrainCard,
         field: &FormField,
+        saved_secrets: Option<&[&'static BrainConfigField]>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let palette = Palette::current(cx);
         let id = card.descriptor.id;
         let descriptor = field.descriptor;
-        let label = if descriptor.required {
-            format!("{}（必填）", descriptor.label).into()
-        } else {
-            SharedString::from(descriptor.label)
-        };
-        let secret = match field.saved {
-            SavedFieldValue::Secret { configured } => Some(configured),
-            SavedFieldValue::Public(_) => None,
-        };
         let busy = card.operation.is_some();
-        h_flex()
+        let view = cx.weak_entity();
+        v_flex()
             .id(descriptor.id)
-            .flex_wrap()
-            .gap_2()
-            .child(
-                v_flex()
-                    .w(px(190.))
-                    .max_w_full()
-                    .flex_shrink_0()
-                    .items_start()
-                    .gap_0p5()
-                    .child(Label::new(label.clone()).text_sm())
-                    .children(secret.map(|configured| {
-                        pill(
-                            if configured {
-                                "已托管于钥匙串"
-                            } else {
-                                "未配置"
-                            },
-                            cx,
-                        )
-                    })),
-            )
+            .gap(px(6.))
             .child(
                 h_flex()
-                    .flex_1()
-                    .min_w(px(164.))
+                    .w_full()
                     .gap_2()
+                    .justify_between()
                     .child(
-                        Input::new(&field.input)
-                            .small()
-                            .flex_1()
+                        Label::new(descriptor.label)
                             .min_w_0()
-                            .disabled(busy)
-                            .aria_label(label),
+                            .text_sm()
+                            .text_color(palette.text_secondary),
                     )
-                    .children(secret.map(|configured| {
-                        Button::new("clear-secret")
+                    .children(saved_secrets.map(|secrets| {
+                        let secrets = secrets.to_vec();
+                        Button::new("saved-secret")
                             .ghost()
-                            .small()
-                            .flex_shrink_0()
-                            .label(if card.operation == Some(Operation::Clear(descriptor.id)) {
-                                "正在清除…"
-                            } else {
-                                "清除密钥"
+                            .xsmall()
+                            .h(px(20.))
+                            .icon(Icon::new(AppIcon::LockKeyhole))
+                            .label("钥匙串已保存")
+                            .text_size(px(11.))
+                            .text_color(palette.text_secondary)
+                            .bg(palette.inset_bg)
+                            .disabled(busy)
+                            .dropdown_menu(move |menu, _, _| {
+                                secrets.iter().fold(menu, |menu, &secret| {
+                                    let view = view.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(format!("清除{}", secret.label))
+                                            .on_click(move |_, window, cx| {
+                                                let _ = view.update(cx, |view, cx| {
+                                                    view.write_bridge_config(
+                                                        id,
+                                                        Some(secret),
+                                                        false,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                })
                             })
-                            .accessibility_label(format!("清除{}", descriptor.label))
-                            .disabled(!configured || busy)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.write_bridge_config(id, Some(descriptor), window, cx)
-                            }))
                     })),
             )
-    }
-
-    pub(super) fn bridge_indicator(&self, cx: &App) -> Option<Div> {
-        let theme = cx.theme();
-        let cards = &self.bridge.cards;
-        if cards.is_empty() && self.bridge.error.is_none() {
-            return None;
-        }
-        let (mut connected, mut ready, mut errors) = (0, 0, 0);
-        for card in cards {
-            match card.status.state {
-                BrainConnectionState::Connected => connected += 1,
-                BrainConnectionState::LocalReady => ready += 1,
-                BrainConnectionState::Error => errors += 1,
-                BrainConnectionState::Disconnected => {}
-            }
-        }
-        let (label, color) = match (connected, ready) {
-            (0, 0) if self.bridge.error.is_some() => ("桥接不可用".into(), theme.danger),
-            (0, 0) if errors > 0 => ("桥接连接异常".into(), theme.danger),
-            (0, 0) => ("桥接未连接".into(), theme.muted_foreground),
-            (0, ready) => (format!("桥接 · {ready} 个本地就绪"), theme.info),
-            (connected, 0) => (format!("桥接 · {connected} 个已连接"), theme.success),
-            (connected, ready) => (
-                format!("桥接 · {connected} 个已连接，{ready} 个本地就绪"),
-                theme.success,
-            ),
-        };
-        Some(
-            h_flex()
-                .gap_1p5()
-                .child(status_dot(color))
-                .child(Label::new(label).text_color(theme.muted_foreground)),
-        )
+            .child(
+                Styled::h(Input::new(&field.input), px(36.))
+                    .w_full()
+                    .min_w_0()
+                    .bg(palette.canvas_bg)
+                    .disabled(busy)
+                    .aria_label(descriptor.label),
+            )
     }
 }
