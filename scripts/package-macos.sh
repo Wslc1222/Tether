@@ -165,7 +165,32 @@ cat > "$contents/Info.plist" <<'PLIST'
 PLIST
 
 plutil -lint "$contents/Info.plist"
-codesign --force --deep --sign - "$staged_app"
+sign_identity=${TETHER_CODESIGN_IDENTITY:-}
+if [[ -z "$sign_identity" ]]; then
+    identities=$(security find-identity -v -p codesigning 2>/dev/null || true)
+    sign_identity=$(awk '
+        $1 ~ /^[0-9]+\)$/ && length($2) == 40 && $2 ~ /^[[:xdigit:]]+$/ {
+            if (first == "") first = $2
+            if ($0 ~ /"Developer ID Application:/ && developer == "") developer = $2
+            if ($0 ~ /"Apple Development:/ && development == "") development = $2
+        }
+        END {
+            if (developer != "") print developer
+            else if (development != "") print development
+            else print first
+        }
+    ' <<< "$identities")
+fi
+
+case "$sign_identity" in
+    '')
+        sign_identity=-
+        printf '未找到有效签名证书，回退为 ad-hoc 签名。\n'
+        ;;
+    -) printf '使用显式指定的 ad-hoc 签名。\n' ;;
+    *) printf '使用证书签名。\n' ;;
+esac
+codesign --force --deep --sign "$sign_identity" "$staged_app"
 codesign --verify --deep --strict "$staged_app"
 rm -rf "$app"
 mv "$staged_app" "$app"
