@@ -110,9 +110,10 @@ impl TetherWindow {
                     ("已展开", AppIcon::ChevronDown, AppIcon::FolderOpen)
                 };
                 let title = Button::new("workspace-toggle")
+                    .debug_selector(|| format!("workspace-header:{id}"))
                     .ghost()
                     .w_full()
-                    .h(px(32.))
+                    .h(px(26.))
                     .px_2()
                     .text_color(palette.text_secondary)
                     .accessibility_label(match activity {
@@ -125,13 +126,14 @@ impl TetherWindow {
                             .min_w_0()
                             .gap(px(6.))
                             .child(Icon::new(chevron).size(px(12.)).flex_shrink_0())
-                            .child(Icon::new(folder).size(px(15.)).flex_shrink_0())
+                            .child(Icon::new(folder).size(px(14.)).flex_shrink_0())
                             .child(
                                 Label::new(workspace.name.clone())
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(13.))
+                                    .line_height(px(16.))
                                     .font_medium(),
                             )
                             .children(activity.map(|(_, color)| status_dot(color))),
@@ -145,7 +147,7 @@ impl TetherWindow {
                     }));
                 let group = v_flex()
                     .id(SharedString::from(id.clone()))
-                    .gap(px(4.))
+                    .gap(px(2.))
                     .child(title);
                 if collapsed {
                     return group;
@@ -226,8 +228,8 @@ impl TetherWindow {
                     .id("sessions")
                     .flex_1()
                     .min_h_0()
-                    .pt(px(14.))
-                    .gap_4()
+                    .pt(px(8.))
+                    .gap(px(12.))
                     .px_2()
                     .pb_3()
                     .overflow_y_scroll()
@@ -301,6 +303,7 @@ impl TetherWindow {
             .toggled(selected)
             .child(
                 v_flex()
+                    .debug_selector(|| format!("session-content:{id}"))
                     .w_full()
                     .min_w_0()
                     .gap(px(3.))
@@ -309,12 +312,15 @@ impl TetherWindow {
                             .min_w_0()
                             .truncate()
                             .text_size(px(13.))
+                            .line_height(px(17.))
                             .font_medium(),
                     )
                     .child(
                         h_flex()
                             .debug_selector(|| format!("session-icons:{id}"))
                             .self_start()
+                            .h(px(14.))
+                            .items_center()
                             .gap(px(6.))
                             .children(
                                 session
@@ -390,7 +396,7 @@ impl TetherWindow {
         h_flex()
             .id(row_id.clone())
             .debug_selector(|| row_id.to_string())
-            .h(px(50.))
+            .h(px(46.))
             .rounded(px(8.))
             .bg(background)
             .on_hover(move |next, _, cx| {

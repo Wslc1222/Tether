@@ -111,6 +111,88 @@ fn session_badges_show_brain_activity_and_only_display_the_explicit_model(cx: &m
 }
 
 #[gpui_kit::test]
+fn sidebar_workspace_spacing_and_session_content_are_consistent(cx: &mut TestAppContext) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    for (workspace_id, workspace_name, session_id) in [
+        ("first", "工作区 A", "selected"),
+        ("second", "工作区 B", "unselected"),
+    ] {
+        store
+            .create_workspace(&Workspace {
+                id: workspace_id.into(),
+                name: workspace_name.into(),
+                path: std::env::temp_dir().join(workspace_id),
+                access_mode: AccessMode::ReadOnly,
+                default_runner: None,
+            })
+            .unwrap();
+        store
+            .create_session(&Session {
+                id: session_id.into(),
+                title: "侧栏会话标题".into(),
+                workspace_id: workspace_id.into(),
+                runner_id: "test-runner".into(),
+                has_brain_prompt: false,
+                origin: SessionOrigin::Local,
+                status: SessionStatus::Completed,
+                external_session_id: None,
+                model: None,
+                thinking_level: None,
+                unread: false,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            })
+            .unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state.select(&runtime, "selected").unwrap();
+        view.runtime = Some(runtime);
+        view.draft("selected", window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+
+    for (header_selector, row_selector, content_selector, icons_selector) in [
+        (
+            "workspace-header:first",
+            "session-row:selected",
+            "session-content:selected",
+            "session-icons:selected",
+        ),
+        (
+            "workspace-header:second",
+            "session-row:unselected",
+            "session-content:unselected",
+            "session-icons:unselected",
+        ),
+    ] {
+        let header = visual.debug_bounds(header_selector).unwrap();
+        let row = visual.debug_bounds(row_selector).unwrap();
+        let content = visual.debug_bounds(content_selector).unwrap();
+        let icons = visual.debug_bounds(icons_selector).unwrap();
+        assert_eq!(header.size.height, px(26.), "{header_selector}");
+        assert_eq!(row.size.height, px(46.), "{row_selector}");
+        assert_eq!(row.top() - header.bottom(), px(2.), "{row_selector}");
+        assert_eq!(content.size.height, px(34.), "{content_selector}");
+        assert_eq!(content.top() - row.top(), px(6.), "{content_selector}");
+        assert_eq!(
+            row.bottom() - content.bottom(),
+            px(6.),
+            "{content_selector}"
+        );
+        assert_eq!(icons.size.height, px(14.), "{icons_selector}");
+    }
+    let first_row = visual.debug_bounds("session-row:selected").unwrap();
+    let second_header = visual.debug_bounds("workspace-header:second").unwrap();
+    assert_eq!(second_header.top() - first_row.bottom(), px(12.));
+}
+
+#[gpui_kit::test]
 fn sidebar_session_actions_copy_ids_and_restore_composer(cx: &mut TestAppContext) {
     let store = SqliteStore::open_in_memory().unwrap();
     store
