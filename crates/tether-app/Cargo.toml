@@ -21,7 +21,7 @@ uuid = { version = "1", features = ["v4"] }
 block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "block2", "NSApplication", "NSBitmapImageRep", "NSImageRep", "NSOpenPanel",
+    "block2", "NSApplication", "NSBitmapImageRep", "NSEvent", "NSImageRep", "NSOpenPanel",
     "NSPanel", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSSavePanel",
     "NSView", "NSWindow",
 ] }
@@ -47,6 +47,14 @@ raw-window-handle = "0.6"
 async-trait = "0.1"
 gpui-component = { version = "=0.10.0", features = ["test-support"] }
 tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "NSGraphicsContext", "NSTextInputContext", "NSTextView",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "NSDate", "NSProcessInfo", "NSRunLoop",
+] }
 
 [[test]]
 name = "webview_focus"

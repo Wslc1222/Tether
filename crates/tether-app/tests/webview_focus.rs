@@ -7,7 +7,28 @@ mod webview;
 fn main() {
     #[cfg(target_os = "macos")]
     {
-        objc2::rc::autoreleasepool(|_| webview::tests::hiding_webview_restores_gpui_first_responder());
-        println!("test hiding_webview_restores_gpui_first_responder ... ok");
+        use webview::tests::{
+            hiding_webview_restores_gpui_first_responder,
+            webview_arrows_move_caret_without_inserting_text,
+            webview_focus_bypasses_gpui_key_equivalents,
+        };
+
+        for (name, test) in [
+            (
+                "hiding_webview_restores_gpui_first_responder",
+                hiding_webview_restores_gpui_first_responder as fn(),
+            ),
+            (
+                "webview_focus_bypasses_gpui_key_equivalents",
+                webview_focus_bypasses_gpui_key_equivalents,
+            ),
+            (
+                "webview_arrows_move_caret_without_inserting_text",
+                webview_arrows_move_caret_without_inserting_text,
+            ),
+        ] {
+            objc2::rc::autoreleasepool(|_| test());
+            println!("test {name} ... ok");
+        }
     }
 }

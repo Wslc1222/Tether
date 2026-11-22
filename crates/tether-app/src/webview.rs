@@ -6,16 +6,19 @@ use std::{
     io,
     path::PathBuf,
     process::Command,
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
 use block2::{DynBlock, RcBlock};
 use gpui_kit::{base::async_util::Sender, px, Bounds, Pixels, Window};
 use objc2::{
-    define_class, msg_send, rc::Retained, runtime::ProtocolObject, sel, DefinedClass,
-    MainThreadMarker, MainThreadOnly,
+    define_class, ffi, msg_send,
+    rc::Retained,
+    runtime::{AnyClass, Bool, Imp, ProtocolObject, Sel},
+    sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly,
 };
-use objc2_app_kit::{NSModalResponseOK, NSOpenPanel, NSView, NSWindow};
+use objc2_app_kit::{NSEvent, NSModalResponseOK, NSOpenPanel, NSView, NSWindow};
 use objc2_foundation::{
     NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURLRequest, NSURL,
 };
@@ -337,6 +340,7 @@ impl WebView {
         notifications: Option<WebNotifications>,
     ) -> Option<Self> {
         let content = gpui_view.window()?.contentView()?;
+        install_webview_key_equivalent_guard(&gpui_view);
         let mtm = gpui_view.mtm();
 
         // SAFETY: 在主线程初始化 WebKit，配置和委托都是有效的 ObjC 对象。
@@ -595,6 +599,59 @@ impl WebView {
             Err(io::Error::other(format!("open 退出状态 {status}")))
         }
     }
+}
+
+fn install_webview_key_equivalent_guard(gpui_view: &NSView) {
+    static ORIGINAL_IMPS: LazyLock<Mutex<HashMap<usize, Imp>>> = LazyLock::new(Mutex::default);
+
+    let class = gpui_view.class();
+    if std::ptr::eq(class, NSView::class()) {
+        return;
+    }
+    let class_key = class as *const AnyClass as usize;
+    let mut originals = ORIGINAL_IMPS.lock().unwrap();
+    if originals.contains_key(&class_key) {
+        return;
+    }
+
+    let selector = sel!(performKeyEquivalent:);
+    let methods = class.instance_methods();
+    let Some(method) = methods.iter().find(|method| method.name() == selector) else {
+        return;
+    };
+    let original = method.implementation();
+    // SAFETY: performKeyEquivalent: 的 ObjC 签名是 BOOL (NSView *, SEL, NSEvent *)。
+    let forward = unsafe {
+        std::mem::transmute::<Imp, unsafe extern "C-unwind" fn(&NSView, Sel, &NSEvent) -> Bool>(
+            original,
+        )
+    };
+    // 每个类的 block 捕获自己的原始 IMP，转发 super 调用时也保留正确的实现。
+    let guard = RcBlock::new(move |this: &NSView, event: &NSEvent| {
+        let mut ancestor = this
+            .window()
+            .and_then(|window| window.firstResponder())
+            .and_then(|responder| responder.downcast::<NSView>().ok())
+            .filter(|responder| !std::ptr::eq(&**responder, this));
+        while let Some(view) = ancestor {
+            if view.isKindOfClass(WKWebView::class()) && !view.isHiddenOrHasHiddenAncestor() {
+                // GPUI 会把 Function 键提前送入 inputContext，干扰 WebKit 的原生编辑。
+                return Bool::NO;
+            }
+            // SAFETY: AppKit 在主线程调用 performKeyEquivalent:。
+            ancestor = unsafe { view.superview() };
+        }
+        // SAFETY: 接收者、selector 和事件与原 AppKit 调用一致。
+        unsafe { forward(this, selector, event) }
+    });
+
+    // SAFETY: runtime 会持有 block。只替换具体类自己声明的同签名方法。
+    unsafe {
+        method.set_implementation(ffi::imp_implementationWithBlock(
+            RcBlock::as_ptr(&guard).cast(),
+        ))
+    };
+    originals.insert(class_key, original);
 }
 
 pub(crate) fn ensure_gpui_first_responder(window: &Window) {
@@ -865,14 +922,255 @@ fn appkit_frame(bounds: Bounds<Pixels>, viewport: NSRect, is_flipped: bool) -> N
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{
+        NSApplication, NSBackingStoreType, NSEventModifierFlags, NSEventType, NSTextView,
+        NSWindowStyleMask,
+    };
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSError, NSProcessInfo, NSRunLoop};
+    use std::rc::Rc;
 
     #[link(name = "JavaScriptCore", kind = "framework")]
     unsafe extern "C" {}
 
+    const ARROW_KEYS: [(&str, u16); 2] = [("\u{F702}", 123), ("\u{F703}", 124)];
+
+    define_class!(
+        #[unsafe(super(NSTextView, objc2_app_kit::NSText, NSView))]
+        #[name = "TetherMockGpuiView"]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = Cell<usize>]
+        struct MockGpuiView;
+
+        impl MockGpuiView {
+            #[unsafe(method(performKeyEquivalent:))]
+            fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+                self.ivars().set(self.ivars().get() + 1);
+                self.inputContext().unwrap().handleEvent(event)
+            }
+        }
+    );
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = Cell<Option<Result<(), String>>>]
+        struct TetherTestEditorNavigation;
+
+        unsafe impl NSObjectProtocol for TetherTestEditorNavigation {}
+
+        unsafe impl WKNavigationDelegate for TetherTestEditorNavigation {
+            #[unsafe(method(webView:didFinishNavigation:))]
+            fn did_finish(&self, _view: &WKWebView, _navigation: Option<&WKNavigation>) {
+                self.ivars().set(Some(Ok(())));
+            }
+
+            #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+            fn did_fail(
+                &self,
+                _view: &WKWebView,
+                _navigation: Option<&WKNavigation>,
+                error: &NSError,
+            ) {
+                self.ivars().set(Some(Err(error.to_string())));
+            }
+
+            #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+            fn web_content_process_did_terminate(&self, _view: &WKWebView) {
+                self.ivars().set(Some(Err("WebKit 网页内容进程已退出".into())));
+            }
+        }
+    );
+
+    fn native_test_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
+        NSApplication::sharedApplication(mtm);
+        let frame = NSRect::new(NSPoint::ZERO, NSSize::new(320., 200.));
+        // SAFETY: 窗口在主线程创建，由 Retained 管理生命周期。
+        unsafe {
+            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                frame,
+                NSWindowStyleMask::Titled,
+                NSBackingStoreType::Buffered,
+                false,
+            );
+            window.setReleasedWhenClosed(false);
+            window
+        }
+    }
+
+    fn mock_gpui_webview() -> (Retained<NSWindow>, Retained<MockGpuiView>, WebView) {
+        let mtm = MainThreadMarker::new().expect("AppKit 测试必须在主线程运行");
+        let window = native_test_window(mtm);
+        let content = window.contentView().unwrap();
+        let frame = content.bounds();
+        // SAFETY: 视图和非持久化数据存储在主线程创建。
+        let (gpui_view, data_store) = unsafe {
+            let view: Retained<MockGpuiView> = msg_send![
+                super(MockGpuiView::alloc(mtm).set_ivars(Cell::new(0))),
+                initWithFrame: frame
+            ];
+            (view, WKWebsiteDataStore::nonPersistentDataStore(mtm))
+        };
+        content.addSubview(&gpui_view);
+        let web = WebView::from_native_view(
+            gpui_view.clone().into_super().into_super().into_super(),
+            &data_store,
+            None,
+        )
+        .unwrap();
+        web.show(Bounds::new(
+            gpui_kit::point(px(0.), px(0.)),
+            gpui_kit::size(px(frame.size.width as f32), px(frame.size.height as f32)),
+        ));
+        (window, gpui_view, web)
+    }
+
+    fn arrow_event(window: &NSWindow, characters: &str, key_code: u16) -> Retained<NSEvent> {
+        let characters = NSString::from_str(characters);
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::ZERO,
+            NSEventModifierFlags::Function,
+            NSProcessInfo::processInfo().systemUptime(),
+            window.windowNumber(),
+            None,
+            &characters,
+            &characters,
+            false,
+            key_code,
+        )
+        .unwrap()
+    }
+
+    fn wait_on_main_run_loop<T>(description: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let run_loop = NSRunLoop::currentRunLoop();
+        loop {
+            if let Some(value) = ready() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "等待{description}超时");
+            // SAFETY: NSDefaultRunLoopMode 是 AppKit 主线程事件循环使用的系统常量。
+            run_loop.runMode_beforeDate(
+                unsafe { NSDefaultRunLoopMode },
+                &NSDate::dateWithTimeIntervalSinceNow(0.01),
+            );
+        }
+    }
+
+    fn evaluate_editor_script(view: &WKWebView, script: &str) -> String {
+        let result = Rc::new(Cell::new(None));
+        let done = Rc::clone(&result);
+        let completion = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
+            // SAFETY: WebKit 在完成回调期间借出结果和错误对象。
+            let value =
+                unsafe { value.as_ref() }.and_then(|value| value.downcast_ref::<NSString>());
+            let error = unsafe { error.as_ref() };
+            done.set(Some(match (value, error) {
+                (_, Some(error)) => Err(error.to_string()),
+                (Some(value), None) => Ok(value.to_string()),
+                (None, None) => Err("预期 JavaScript 返回字符串".to_string()),
+            }));
+        });
+        // SAFETY: 在 WebView 所属的主线程执行本地测试页面脚本。
+        unsafe {
+            view.evaluateJavaScript_completionHandler(
+                &NSString::from_str(script),
+                Some(&completion),
+            );
+        }
+        wait_on_main_run_loop(" JavaScript 完成", || result.take())
+            .unwrap_or_else(|error| panic!("执行 {script:?} 失败：{error}"))
+    }
+
+    #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
+    pub(crate) fn webview_focus_bypasses_gpui_key_equivalents() {
+        let (window, gpui_view, web) = mock_gpui_webview();
+        assert!(window.makeFirstResponder(Some(&web.view)));
+        assert!(window
+            .firstResponder()
+            .unwrap()
+            .downcast::<NSView>()
+            .unwrap()
+            .isDescendantOf(&web.view));
+        for (characters, key_code) in ARROW_KEYS {
+            window.performKeyEquivalent(&arrow_event(&window, characters, key_code));
+            assert_eq!(
+                gpui_view.ivars().get(),
+                0,
+                "网页聚焦时 GPUI 收到了 {key_code}"
+            );
+        }
+
+        web.hide();
+        assert_eq!(window.firstResponder().as_deref(), Some(&**web.gpui_view));
+        for (characters, key_code) in ARROW_KEYS {
+            let count = gpui_view.ivars().get();
+            window.performKeyEquivalent(&arrow_event(&window, characters, key_code));
+            assert_eq!(gpui_view.ivars().get(), count + 1);
+        }
+    }
+
+    #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
+    pub(crate) fn webview_arrows_move_caret_without_inserting_text() {
+        let (window, gpui_view, web) = mock_gpui_webview();
+        window.makeKeyAndOrderFront(None);
+        // SAFETY: 在主线程安装导航委托并加载本地测试页面。
+        let navigation = unsafe {
+            let navigation: Retained<TetherTestEditorNavigation> = msg_send![
+                super(TetherTestEditorNavigation::alloc(web.view.mtm()).set_ivars(Cell::new(None))),
+                init
+            ];
+            web.view
+                .setNavigationDelegate(Some(ProtocolObject::from_ref(&*navigation)));
+            web.view
+                .loadHTMLString_baseURL(
+                    &NSString::from_str(r#"<div id="ed" contenteditable="true">abc</div>"#),
+                    None,
+                )
+                .expect("启动本地网页加载");
+            navigation
+        };
+        wait_on_main_run_loop("网页加载完成", || navigation.ivars().take())
+            .unwrap_or_else(|error| panic!("加载本地测试页面失败：{error}"));
+        assert!(window.makeFirstResponder(Some(&web.view)));
+        assert_eq!(
+            evaluate_editor_script(
+                &web.view,
+                "const ed = document.getElementById('ed'); ed.focus(); \
+                 getSelection().collapse(ed.firstChild, 2); document.activeElement.id"
+            ),
+            "ed"
+        );
+        assert!(window
+            .firstResponder()
+            .unwrap()
+            .downcast::<NSView>()
+            .unwrap()
+            .isDescendantOf(&web.view));
+
+        for ((characters, key_code), expected_offset) in ARROW_KEYS.into_iter().zip([1, 2]) {
+            window.sendEvent(&arrow_event(&window, characters, key_code));
+            wait_on_main_run_loop("方向键移动光标", || {
+                let state = evaluate_editor_script(
+                    &web.view,
+                    "JSON.stringify([ed.textContent, getSelection().focusOffset, \
+                     getSelection().isCollapsed && getSelection().focusNode === ed.firstChild])",
+                );
+                let (text, offset, caret_in_editor): (String, u32, bool) =
+                    serde_json::from_str(&state).unwrap();
+                assert_eq!(text, "abc");
+                assert!(caret_in_editor);
+                (offset == expected_offset).then_some(())
+            });
+            assert_eq!(gpui_view.ivars().get(), 0);
+        }
+        window.close();
+    }
+
     #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
     pub(crate) fn hiding_webview_restores_gpui_first_responder() {
-        use objc2_app_kit::{NSApplication, NSBackingStoreType, NSWindowStyleMask};
-
         define_class!(
             #[unsafe(super(NSView))]
             #[thread_kind = MainThreadOnly]
@@ -887,29 +1185,20 @@ pub(crate) mod tests {
         );
 
         let mtm = MainThreadMarker::new().expect("AppKit 测试必须在主线程运行");
-        let _app = NSApplication::sharedApplication(mtm);
-        let frame = NSRect::new(NSPoint::ZERO, NSSize::new(320., 200.));
-        // SAFETY: 窗口和视图在主线程创建，由 Retained 管理生命周期。
-        let (window, gpui_view) = unsafe {
-            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                frame,
-                NSWindowStyleMask::Titled,
-                NSBackingStoreType::Buffered,
-                false,
-            );
-            window.setReleasedWhenClosed(false);
-            let gpui_view: Retained<TetherTestGpuiView> = msg_send![
+        let window = native_test_window(mtm);
+        let frame = window.contentView().unwrap().bounds();
+        // SAFETY: 视图在主线程创建。
+        let gpui_view: Retained<TetherTestGpuiView> = unsafe {
+            msg_send![
                 super(TetherTestGpuiView::alloc(mtm).set_ivars(())),
                 initWithFrame: frame
-            ];
-            window.contentView().unwrap().addSubview(&gpui_view);
-            (window, gpui_view.into_super())
+            ]
         };
+        window.contentView().unwrap().addSubview(&gpui_view);
 
         // SAFETY: WebKit 数据存储在主线程创建。
         let data_store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
-        let web = WebView::from_native_view(gpui_view, &data_store, None).unwrap();
+        let web = WebView::from_native_view(gpui_view.into_super(), &data_store, None).unwrap();
         web.view.setFrame(frame);
         web.view.setHidden(false);
         assert!(window.makeFirstResponder(Some(&web.view)));
