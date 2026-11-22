@@ -392,15 +392,25 @@ impl TetherWindow {
         cx.notify();
     }
 
-    fn show_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_view(&mut self, view: View, _window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         if view == View::BrainWeb && self.view != View::BrainWeb {
-            window.blur(cx);
+            _window.blur(cx);
         }
         self.view = view;
+        #[cfg(target_os = "macos")]
+        if view != View::BrainWeb {
+            self.brain_web.hide(_window, view);
+        }
+        cx.notify();
+    }
+
+    fn show_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_view(view, window, cx);
         if view == View::Command {
             if let Some(row) = self.state.active_mut() {
                 row.session.unread = false;
+                self.focus_composer(window, cx);
             } else {
                 self.begin_session(window, cx);
             }
@@ -408,7 +418,6 @@ impl TetherWindow {
         if view == View::Settings {
             self.ensure_bridge_loaded(window, cx);
         }
-        cx.notify();
     }
 
     fn rail(
@@ -555,10 +564,6 @@ impl Render for RailTooltip {
 impl Render for TetherWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let showing_web = self.view == View::BrainWeb;
-        #[cfg(target_os = "macos")]
-        if !showing_web {
-            self.brain_web.hide();
-        }
         let panel = (self.plugin_panel_open && !showing_web).then(|| self.plugin_panel(window, cx));
         let plugin_rail = self.plugin_rail(window, cx);
         let rail = self.rail(plugin_rail, window, cx);

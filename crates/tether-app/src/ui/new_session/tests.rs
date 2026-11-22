@@ -11,7 +11,8 @@ use tether_core::{
 
 use gpui_kit::{
     component::{Theme, ThemeMode},
-    px, size, AppContext, Focusable, MouseButton, TestAppContext, VisualTestContext,
+    point, px, size, AppContext, EntityInputHandler, Focusable, MouseButton, TestAppContext,
+    VisualTestContext,
 };
 
 use super::{thinking_label, DraftOptions, RunnerInfo, TetherWindow, View};
@@ -223,6 +224,80 @@ fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut Test
             assert_eq!(draft.options.model, None);
             assert_eq!(draft.options.thinking_level, None);
             assert!(!view.draft_runner(draft).unwrap().supports_images);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_composer_accepts_ime_after_model_menu_closes(cx: &mut TestAppContext) {
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let (sent, _) = mpsc::channel();
+    let runner = TestRunner(sent).detect();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state.runners = vec![runner];
+        view.runtime = Some(runtime);
+        view.begin_session(window, cx);
+        view
+    });
+
+    for keys in [Some("down down enter"), Some("escape"), None] {
+        // 菜单打开前没有可恢复的焦点时，也必须主动聚焦当前草稿。
+        handle
+            .update(cx, |_, window, cx| window.blur(cx))
+            .unwrap();
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        let model = visual.debug_bounds("模型").unwrap();
+        visual.simulate_click(model.center(), Default::default());
+        visual.update(|window, cx| {
+            let root = window.root::<TetherWindow>().unwrap().unwrap();
+            let view = root.read(cx);
+            let input = &view.drafts[view.composer_id().unwrap()];
+            assert!(window.focused(cx).is_some());
+            assert!(!input.read(cx).focus_handle(cx).is_focused(window));
+        });
+        if let Some(keys) = keys {
+            visual.simulate_keystrokes(keys);
+        } else {
+            visual.simulate_click(point(px(400.), px(130.)), Default::default());
+        }
+
+        handle
+            .update(cx, |view, window, cx| {
+                let draft = view.session_draft.as_ref().unwrap();
+                assert_eq!(draft.options.model.as_deref(), Some("test-model"));
+                view.drafts[&draft.id].update(cx, |input, cx| {
+                    assert!(input.focus_handle(cx).is_focused(window));
+                    input.replace_and_mark_text_in_range(None, "nihao", Some(5..5), window, cx);
+                    assert_eq!(input.marked_text_range(window, cx), Some(0..5));
+                    input.replace_text_in_range(None, "你好", window, cx);
+                    assert_eq!(input.value(), "你好");
+                    assert_eq!(input.marked_text_range(window, cx), None);
+                    input.set_value("", window, cx);
+                });
+            })
+            .unwrap();
+    }
+
+    handle
+        .update(cx, |_, window, cx| window.blur(cx))
+        .unwrap();
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let card = visual.debug_bounds("composer").unwrap();
+    visual.simulate_click(
+        point(card.left() + px(5.), card.top() + px(5.)),
+        Default::default(),
+    );
+    handle
+        .update(cx, |view, window, cx| {
+            let input = &view.drafts[view.composer_id().unwrap()];
+            assert!(input.read(cx).focus_handle(cx).is_focused(window));
         })
         .unwrap();
 }

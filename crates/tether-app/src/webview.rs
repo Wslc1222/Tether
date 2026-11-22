@@ -13,7 +13,7 @@ use objc2::{
     define_class, msg_send, rc::Retained, runtime::ProtocolObject, sel, DefinedClass,
     MainThreadMarker, MainThreadOnly,
 };
-use objc2_app_kit::{NSModalResponseOK, NSOpenPanel, NSView};
+use objc2_app_kit::{NSModalResponseOK, NSOpenPanel, NSView, NSWindow};
 use objc2_foundation::{
     NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURLRequest, NSURL,
 };
@@ -173,20 +173,22 @@ pub(crate) struct WebView {
 impl WebView {
     pub(crate) fn new(window: &Window) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
-        let handle = HasWindowHandle::window_handle(window).ok()?;
-        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-            return None;
-        };
-        // SAFETY: GPUI 的 AppKit 句柄在 window 存活期间指向当前窗口的 NSView。
-        let gpui_view = unsafe { Retained::retain(handle.ns_view.cast::<NSView>().as_ptr()) }?;
+        let view = gpui_native_view(window)?;
+        // SAFETY: WebKit 数据存储在主线程获取。
+        let data_store = unsafe { WKWebsiteDataStore::defaultDataStore(mtm) };
+        Self::from_native_view(view, &data_store)
+    }
+
+    fn from_native_view(gpui_view: Retained<NSView>, data_store: &WKWebsiteDataStore) -> Option<Self> {
         let content = gpui_view.window()?.contentView()?;
+        let mtm = gpui_view.mtm();
 
         // SAFETY: 在主线程初始化 WebKit，配置和委托都是有效的 ObjC 对象。
         let (view, content_controller, delegate) = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
             let content_controller = WKUserContentController::new(mtm);
             config.setUserContentController(&content_controller);
-            config.setWebsiteDataStore(&WKWebsiteDataStore::defaultDataStore(mtm));
+            config.setWebsiteDataStore(data_store);
             let view = WKWebView::initWithFrame_configuration(
                 WKWebView::alloc(mtm),
                 NSRect::ZERO,
@@ -233,7 +235,7 @@ impl WebView {
 
     pub(crate) fn show(&self, bounds: Bounds<Pixels>) {
         if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
-            self.hide();
+            self.hide_without_restoring_focus();
             return;
         }
         // SAFETY: 视图只在主线程挂载及布局。
@@ -252,18 +254,27 @@ impl WebView {
     }
 
     pub(crate) fn hide(&self) {
-        if self.view.isHidden() {
-            return;
-        }
-        self.view.setHidden(true);
-        if let Some(window) = self.view.window() {
-            if window
-                .firstResponder()
-                .and_then(|responder| responder.downcast::<NSView>().ok())
-                .is_some_and(|view| view.isDescendantOf(&self.view))
+        let window = self.view.window();
+        if let Some(window) = &window {
+            // 隐藏网页时，AppKit 会立即清除网页子视图的 firstResponder。
+            if window.attachedSheet().is_none()
+                && window
+                    .firstResponder()
+                    .and_then(|responder| responder.downcast::<NSView>().ok())
+                    .is_some_and(|view| view.isDescendantOf(&self.view))
             {
                 window.makeFirstResponder(Some(&self.gpui_view));
             }
+        }
+        self.hide_without_restoring_focus();
+        if let Some(window) = &window {
+            ensure_first_responder(window, &self.gpui_view);
+        }
+    }
+
+    pub(crate) fn hide_without_restoring_focus(&self) {
+        if !self.view.isHidden() {
+            self.view.setHidden(true);
         }
     }
 
@@ -372,6 +383,29 @@ impl WebView {
         } else {
             Err(io::Error::other(format!("open 退出状态 {status}")))
         }
+    }
+}
+
+pub(crate) fn ensure_gpui_first_responder(window: &Window) {
+    if let Some(view) = gpui_native_view(window) {
+        if let Some(window) = view.window() {
+            ensure_first_responder(&window, &view);
+        }
+    }
+}
+
+fn gpui_native_view(window: &Window) -> Option<Retained<NSView>> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return None;
+    };
+    // SAFETY: GPUI 的 AppKit 句柄在 window 存活期间指向当前窗口的 NSView。
+    unsafe { Retained::retain(handle.ns_view.cast::<NSView>().as_ptr()) }
+}
+
+fn ensure_first_responder(window: &NSWindow, view: &NSView) {
+    if window.attachedSheet().is_none() && window.firstResponder().as_deref() != Some(view) {
+        window.makeFirstResponder(Some(view));
     }
 }
 
@@ -618,12 +652,70 @@ fn appkit_frame(bounds: Bounds<Pixels>, viewport: NSRect, is_flipped: bool) -> N
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use gpui_kit::{point, size};
 
     #[link(name = "JavaScriptCore", kind = "framework")]
     unsafe extern "C" {}
+
+    #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
+    pub(crate) fn hiding_webview_restores_gpui_first_responder() {
+        use objc2_app_kit::{NSApplication, NSBackingStoreType, NSWindowStyleMask};
+
+        define_class!(
+            #[unsafe(super(NSView))]
+            #[thread_kind = MainThreadOnly]
+            struct TetherTestGpuiView;
+
+            impl TetherTestGpuiView {
+                #[unsafe(method(acceptsFirstResponder))]
+                fn accepts_first_responder(&self) -> bool {
+                    true
+                }
+            }
+        );
+
+        let mtm = MainThreadMarker::new().expect("AppKit 测试必须在主线程运行");
+        let _app = NSApplication::sharedApplication(mtm);
+        let frame = NSRect::new(NSPoint::ZERO, NSSize::new(320., 200.));
+        // SAFETY: 窗口和视图在主线程创建，由 Retained 管理生命周期。
+        let (window, gpui_view) = unsafe {
+            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                frame,
+                NSWindowStyleMask::Titled,
+                NSBackingStoreType::Buffered,
+                false,
+            );
+            window.setReleasedWhenClosed(false);
+            let gpui_view: Retained<TetherTestGpuiView> = msg_send![
+                super(TetherTestGpuiView::alloc(mtm).set_ivars(())),
+                initWithFrame: frame
+            ];
+            window.contentView().unwrap().addSubview(&gpui_view);
+            (window, gpui_view.into_super())
+        };
+
+        // SAFETY: WebKit 数据存储在主线程创建。
+        let data_store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
+        let web = WebView::from_native_view(gpui_view, &data_store).unwrap();
+        web.view.setFrame(frame);
+        web.view.setHidden(false);
+        assert!(window.makeFirstResponder(Some(&web.view)));
+        let responder = window
+            .firstResponder()
+            .unwrap()
+            .downcast::<NSView>()
+            .unwrap();
+        assert!(responder.isDescendantOf(&web.view));
+        web.hide();
+        assert!(web.view.isHidden());
+        assert_eq!(window.firstResponder().as_deref(), Some(&**web.gpui_view));
+
+        assert!(window.makeFirstResponder(Some(&window)));
+        web.hide();
+        assert_eq!(window.firstResponder().as_deref(), Some(&**web.gpui_view));
+    }
 
     const PREVIEW_RULE: BrainWebPresentation = BrainWebPresentation {
         route_prefix: None,
@@ -915,6 +1007,8 @@ mod tests {
 
     #[test]
     fn maps_the_full_main_area_after_sidebar_toggles_and_window_resizes() {
+        use gpui_kit::{point, size};
+
         for (window_size, bounds, expected_size, expected_x) in [
             (
                 NSSize::new(1120., 720.),
@@ -949,6 +1043,8 @@ mod tests {
 
     #[test]
     fn preserves_zero_width_and_height() {
+        use gpui_kit::{point, size};
+
         let viewport = NSRect::new(NSPoint::ZERO, NSSize::new(820., 540.));
         for (width, height) in [(0., 0.), (0., 120.), (260., 0.)] {
             let bounds = Bounds::new(point(px(560.), px(50.)), size(px(width), px(height)));

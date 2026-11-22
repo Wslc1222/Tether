@@ -8,7 +8,10 @@ use gpui_kit::{
 use objc2_foundation::{NSString, NSUserDefaults};
 use tether_brains::BrainDescriptor;
 
-use crate::{icons::AppIcon, webview::WebView};
+use crate::{
+    icons::AppIcon,
+    webview::{ensure_gpui_first_responder, WebView},
+};
 
 use super::{
     bridge::connection_appearance, icon_button, motion::quiet_button, palette::Palette, status_dot,
@@ -39,9 +42,16 @@ impl BrainWebState {
         }
     }
 
-    pub(super) fn hide(&self) {
+    pub(super) fn hide(&self, window: &Window, view: View) {
         for page in self.pages.values() {
-            page.view.hide();
+            if view == View::BrainWeb {
+                page.view.hide_without_restoring_focus();
+            } else {
+                page.view.hide();
+            }
+        }
+        if view != View::BrainWeb {
+            ensure_gpui_first_responder(window);
         }
     }
 
@@ -163,9 +173,9 @@ impl TetherWindow {
                     .tooltip(status)
                     .tooltip_placement(Placement::Left)
                     .toggled(active)
-                    .on_click(cx.listener(move |view, _, _, cx| {
+                    .on_click(cx.listener(move |view, _, window, cx| {
                         if !active {
-                            view.brain_web.hide();
+                            view.brain_web.hide(window, view.view);
                             view.brain_web.selected = Some(id.into());
                             // SAFETY: NSString 是 NSUserDefaults 支持的属性列表值。
                             unsafe {
@@ -266,7 +276,7 @@ impl TetherWindow {
                 .w_full()
                 .into_any_element()
         } else {
-            self.brain_web.hide();
+            self.brain_web.hide(window, self.view);
             let message =
                 if let Some(error) = self.startup_error.as_ref().or(self.bridge.error.as_ref()) {
                     error.clone()

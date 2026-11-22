@@ -88,12 +88,9 @@ impl TetherWindow {
                 options,
             });
         }
-        let id = self.session_draft.as_ref().unwrap().id.clone();
         self.state.clear_selection();
-        self.view = View::Command;
-        self.draft(&id, window, cx)
-            .update(cx, |input, cx| input.focus(window, cx));
-        cx.notify();
+        self.set_view(View::Command, window, cx);
+        self.focus_composer(window, cx);
     }
 
     pub(super) fn draft_workspace(&self) -> Option<&Workspace> {
@@ -537,6 +534,17 @@ fn composer_choice(
     let id = id.to_owned();
     let view = cx.weak_entity();
     let update = Rc::new(update);
+    let restore_focus = {
+        let view = view.clone();
+        let id = id.clone();
+        move |window: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |view, cx| {
+                if view.composer_id() == Some(id.as_str()) {
+                    view.focus_composer(window, cx);
+                }
+            });
+        }
+    };
     control
         .child(
             trigger.dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
@@ -551,16 +559,23 @@ fn composer_choice(
                         menu.item(
                             PopupMenuItem::new(label.clone())
                                 .when(checked, |item| item.icon(Icon::new(AppIcon::Check)))
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                     let _ = view.update(cx, |view, cx| {
                                         if view.composer_id() == Some(id.as_str()) {
                                             update(view, value.clone(), cx);
+                                            view.focus_composer(window, cx);
                                         }
                                     });
                                 }),
                         )
                     },
                 )
+            })
+            .on_open_change(move |open, window, cx| {
+                if !open {
+                    // 等待菜单的 DismissEvent 和本次点击的焦点处理结束。
+                    window.defer(cx, restore_focus.clone());
+                }
             }),
         )
         .into_any_element()

@@ -372,11 +372,19 @@ impl TetherWindow {
             self.collapsed_workspaces.remove(&row.session.workspace_id);
         }
         self.show_view(View::Command, window, cx);
-        self.draft(id, window, cx)
-            .update(cx, |input, cx| input.focus(window, cx));
         if scroll {
             self.timeline_scroll.scroll_to_bottom();
         }
+    }
+
+    pub(super) fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.composer_id().map(str::to_owned) else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        crate::webview::ensure_gpui_first_responder(window);
+        self.draft(&id, window, cx)
+            .update(cx, |input, cx| input.focus(window, cx));
     }
 
     pub(super) fn conversation(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -595,7 +603,7 @@ impl TetherWindow {
                                 .max_w(px(READING_WIDTH))
                                 .min_h(px(48.))
                                 .mx_auto()
-                                .py(px(5.))
+                                .pb(px(5.))
                                 .rounded(px(13.))
                                 .border_1()
                                 .border_color(if focused {
@@ -633,13 +641,23 @@ impl TetherWindow {
                                 })
                                 .children(thumbnails)
                                 .child(
-                                    div().px(px(10.)).child(
-                                        Textarea::new(input)
-                                            .appearance(false)
-                                            .w_full()
-                                            .min_w_0()
-                                            .aria_label("输入消息"),
-                                    ),
+                                    div()
+                                        .px(px(10.))
+                                        .pt(px(9.))
+                                        .pb(px(4.))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|view, _, window, cx| {
+                                                view.focus_composer(window, cx);
+                                            }),
+                                        )
+                                        .child(
+                                            Textarea::new(input)
+                                                .appearance(false)
+                                                .w_full()
+                                                .min_w_0()
+                                                .aria_label("输入消息"),
+                                        ),
                                 )
                                 .child(
                                     h_flex()
