@@ -1,7 +1,8 @@
 use super::{find_binary, shell_quote};
 use crate::{
-    process::CliProcess, AccessMode, AgentRunner, CancellationToken, RunnerError, RunnerEvent,
-    RunnerInfo, RunnerOutcome, RunnerRequest, SessionEventKind,
+    process::CliProcess, proxy::child_proxy_environment, AccessMode, AgentRunner,
+    CancellationToken, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest,
+    SessionEventKind,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -23,6 +24,8 @@ mod tests;
 #[derive(Default)]
 pub struct AgyRunner;
 
+const MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl AgentRunner for AgyRunner {
     fn id(&self) -> &'static str {
         "agy"
@@ -36,7 +39,7 @@ impl AgentRunner for AgyRunner {
         let binary_path = binary_path();
         let detected_models = binary_path
             .as_deref()
-            .and_then(|path| probe_models(path, Duration::from_secs(2)))
+            .and_then(|path| probe_models(path, MODEL_PROBE_TIMEOUT))
             .unwrap_or_default();
         RunnerInfo {
             id: self.id().into(),
@@ -106,6 +109,7 @@ fn prompt_command(binary: &Path, request: &RunnerRequest) -> Command {
     let mut command = Command::new(binary);
     command
         .current_dir(&request.workspace_path)
+        .envs(child_proxy_environment())
         .stdin(Stdio::null())
         .args([
             "-p",
@@ -129,12 +133,13 @@ fn prompt_command(binary: &Path, request: &RunnerRequest) -> Command {
 }
 
 fn probe_models(binary: &Path, timeout: Duration) -> Option<Vec<String>> {
-    let start = Instant::now();
     let mut command = Command::new(binary);
     command
+        .envs(child_proxy_environment())
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(Stdio::null())
         .args(["--output-format", "json", "models"]);
+    let start = Instant::now();
     let cancellation = CancellationToken::default();
     let mut process = CliProcess::spawn(command, &cancellation, Duration::ZERO).ok()??;
     let mut stdout = process.stdout.take()?;
@@ -156,16 +161,35 @@ fn probe_models(binary: &Path, timeout: Duration) -> Option<Vec<String>> {
     if !status.success() {
         return None;
     }
-    let result: Value = serde_json::from_slice(&output).ok()?;
-    Some(
-        result
-            .pointer("/command/data/models")?
-            .as_array()?
-            .iter()
-            .filter_map(|model| model["id"].as_str().filter(|id| !id.is_empty()))
-            .map(str::to_owned)
-            .collect(),
-    )
+    parse_model_output(&output)
+}
+
+fn parse_model_output(output: &[u8]) -> Option<Vec<String>> {
+    std::iter::once(output)
+        .chain(output.split(|byte| *byte == b'\n'))
+        .filter_map(|candidate| serde_json::from_slice::<Value>(candidate).ok())
+        .find_map(|result| {
+            if let Some(models) = result.pointer("/command/data/models") {
+                return Some(
+                    models
+                        .as_array()?
+                        .iter()
+                        .filter_map(|model| model["id"].as_str().filter(|id| !id.is_empty()))
+                        .map(str::to_owned)
+                        .collect(),
+                );
+            }
+            Some(
+                result["response"]
+                    .as_str()?
+                    .lines()
+                    .filter_map(|line| line.split('\t').next())
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        })
 }
 
 #[derive(Deserialize)]

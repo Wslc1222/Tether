@@ -126,6 +126,42 @@ fn consumes_final_only_text_and_handles_failure_cancellation_and_missing_result(
     assert!(read_stream(&b"{\"event\":\"init\"}"[..], &token, &mut |_| Ok(())).is_err());
 }
 
+#[test]
+fn parses_model_ids_from_json_and_tab_separated_response() {
+    let structured = br#"{
+        "command": {"data": {"models": [{"id": "flash"}, {"id": ""}, {"label": "Unknown"}, {"id": "pro"}]}},
+        "response": "fallback\tFallback"
+    }"#;
+    assert_eq!(parse_model_output(structured).unwrap(), ["flash", "pro"]);
+
+    let prefixed = br#"Loading model catalog...
+{"status":"loading"}
+{"response":"flash\tGemini Flash\n\npro\tGemini Pro"}
+"#;
+    assert_eq!(parse_model_output(prefixed).unwrap(), ["flash", "pro"]);
+    assert!(parse_model_output(b"Loading model catalog...").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn model_probe_allows_a_response_after_two_seconds() {
+    use super::super::executable;
+
+    let directory = tempfile::tempdir().unwrap();
+    let binary = executable(
+        directory.path(),
+        "slow-models-agy",
+        r#"#!/bin/sh
+sleep 3
+printf '%s\n' '{"command":{"data":{"models":[{"id":"slow-model"}]}}}'
+"#,
+    );
+    assert_eq!(
+        probe_models(&binary, MODEL_PROBE_TIMEOUT).unwrap(),
+        ["slow-model"]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn uses_null_stdin_for_print_and_bounds_model_detection() {
@@ -137,6 +173,13 @@ fn uses_null_stdin_for_print_and_bounds_model_detection() {
         "agy-fixture",
         r#"#!/bin/sh
 if IFS= read -r input; then exit 9; fi
+[ "$NO_PROXY" = "$no_proxy" ] || exit 6
+for host in 127.0.0.1 localhost ::1; do
+    case ",$NO_PROXY," in
+        *,"$host",*) ;;
+        *) exit 6 ;;
+    esac
+done
 case "$1" in
     --output-format)
         [ "$2" = json ] && [ "$3" = models ] && [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = true ] || exit 8

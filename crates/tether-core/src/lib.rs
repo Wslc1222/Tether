@@ -5,6 +5,7 @@
 pub mod bus;
 pub mod event;
 mod process;
+pub mod proxy;
 pub mod runner;
 pub mod runners;
 pub mod runtime;

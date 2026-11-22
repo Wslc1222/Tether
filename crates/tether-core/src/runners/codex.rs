@@ -1,7 +1,8 @@
 use super::{find_binary, shell_quote};
 use crate::{
-    process::CliProcess, AccessMode, AgentRunner, CancellationToken, RunnerError, RunnerEvent,
-    RunnerInfo, RunnerOutcome, RunnerRequest, SessionEventKind,
+    process::CliProcess, proxy::child_proxy_environment, AccessMode, AgentRunner,
+    CancellationToken, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest,
+    SessionEventKind,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -62,6 +63,7 @@ impl AgentRunner for CodexRunner {
         command
             .current_dir(&request.workspace_path)
             .args(["app-server", "--listen", "stdio://"])
+            .envs(child_proxy_environment())
             .stdin(Stdio::piped());
         let Some(mut process) = CliProcess::spawn(command, cancellation, SHUTDOWN_GRACE)? else {
             return Ok(RunnerOutcome::Cancelled);

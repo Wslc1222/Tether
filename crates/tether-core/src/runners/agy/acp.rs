@@ -1,6 +1,6 @@
 use crate::{
-    process::CliProcess, AccessMode, CancellationToken, RunnerError, RunnerEvent, RunnerOutcome,
-    RunnerRequest, SessionEventKind,
+    process::CliProcess, proxy::child_proxy_environment, AccessMode, CancellationToken,
+    RunnerError, RunnerEvent, RunnerOutcome, RunnerRequest, SessionEventKind,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -30,6 +30,7 @@ pub(super) fn run(
     command
         .current_dir(&request.workspace_path)
         .args(["acp", "--stdio", "--sandbox"])
+        .envs(child_proxy_environment())
         .stdin(Stdio::piped());
     let Some(mut process) = CliProcess::spawn(command, cancellation, CANCEL_GRACE)? else {
         return Ok(RunnerOutcome::Cancelled);
