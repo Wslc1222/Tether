@@ -13,9 +13,10 @@ use gpui_kit::{
         v_flex, StyledExt,
     },
     component::{
-        button::{Button, ButtonVariants},
+        button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{Enter, InputEvent, Textarea, TextareaState},
         label::Label,
+        menu::{DropdownMenu, PopupMenuItem},
         tooltip::Tooltip,
         ActiveTheme, Disableable, Icon, Sizable,
     },
@@ -36,7 +37,7 @@ use crate::{
 
 use super::{
     icon_button,
-    motion::{quiet_button, running_dot},
+    motion::{quiet_button, running_dot, HOVER},
     new_session::missing_composer_requirement,
     palette::Palette,
     status_dot,
@@ -261,6 +262,25 @@ impl TetherWindow {
             self.session_badge_label(session)
         );
         let id: SharedString = session.id.clone().into();
+        let row_id = SharedString::from(format!("session-row:{id}"));
+        let (hovered, menu_open, background) =
+            window.with_element_namespace(row_id.clone(), |window| {
+                let hovered = window.use_keyed_state("hovered", cx, |_, _| false);
+                let menu_open = window.use_keyed_state("menu-open", cx, |_, _| false);
+                let base = if selected {
+                    palette.selection()
+                } else {
+                    transparent_black()
+                };
+                let target = if *hovered.read(cx) || *menu_open.read(cx) {
+                    base.blend(palette.hover())
+                } else {
+                    base
+                };
+                let background =
+                    transition("background", target, Transition::new(HOVER), window, cx);
+                (hovered, menu_open, background)
+            });
         let dot = if session.status == SessionStatus::Running {
             Some(running_dot(palette.status_ok, cx))
         } else if session.unread {
@@ -268,63 +288,128 @@ impl TetherWindow {
         } else {
             None
         };
-        let button = Button::new(id.clone())
-            .w_full()
-            .h(px(50.))
+        let select = Button::new("select-session")
+            .custom(ButtonCustomVariant::new(cx).foreground(palette.text_primary))
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .px(px(10.))
             .tooltip(label.clone())
             .accessibility_label(label)
             .toggled(selected)
             .child(
-                h_flex()
+                v_flex()
                     .w_full()
                     .min_w_0()
-                    .justify_between()
-                    .gap_2()
+                    .gap(px(3.))
                     .child(
-                        v_flex()
+                        Label::new(session.title.clone())
                             .min_w_0()
-                            .flex_1()
-                            .gap(px(3.))
-                            .child(
-                                Label::new(session.title.clone())
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .font_medium(),
-                            )
-                            .child(
-                                h_flex()
-                                    .debug_selector(|| format!("session-icons:{id}"))
-                                    .self_start()
-                                    .gap(px(6.))
-                                    .children(
-                                        session
-                                            .has_brain_prompt
-                                            .then(|| Self::brain_badge_icon(px(13.5), cx)),
-                                    )
-                                    .child(self.runner_icon(&session.runner_id, px(13.5), cx)),
-                            ),
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_medium(),
                     )
-                    .children(dot),
+                    .child(
+                        h_flex()
+                            .debug_selector(|| format!("session-icons:{id}"))
+                            .self_start()
+                            .gap(px(6.))
+                            .children(
+                                session
+                                    .has_brain_prompt
+                                    .then(|| Self::brain_badge_icon(px(13.5), cx)),
+                            )
+                            .child(self.runner_icon(&session.runner_id, px(13.5), cx)),
+                    ),
             )
             .on_click(cx.listener({
                 let id = id.clone();
                 move |view, _, window, cx| view.select_session(id.as_str(), window, cx)
             }));
-        quiet_button(
-            button,
-            SharedString::from(format!("session-hover/{id}")),
-            (
-                if selected {
-                    palette.selection()
-                } else {
-                    transparent_black()
-                },
-                palette.text_primary,
-            ),
-            window,
-            cx,
-        )
+        let actions = (*hovered.read(cx) || *menu_open.read(cx)).then(|| {
+            let external_id = session
+                .external_session_id
+                .clone()
+                .filter(|id| !id.is_empty());
+            let view = cx.weak_entity();
+            let copy_item = {
+                let view = view.clone();
+                move |label: &'static str, icon, id: &str| {
+                    let id = id.to_owned();
+                    let view = view.clone();
+                    PopupMenuItem::new(label)
+                        .icon(Icon::new(icon))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                            let _ = view.update(cx, |view, cx| {
+                                view.toast(ToastKind::Success, format!("已{label}"), cx);
+                            });
+                        })
+                }
+            };
+            icon_button("session-actions", AppIcon::EllipsisVertical, "更多操作")
+                .size(px(24.))
+                .text_color(palette.text_secondary)
+                .debug_selector(|| format!("session-actions:{id}"))
+                .dropdown_menu_with_anchor(Anchor::BottomRight, {
+                    let id = id.clone();
+                    move |menu, _, _| {
+                        menu.item(copy_item("复制会话 ID", AppIcon::Copy, id.as_str()))
+                            .when_some(external_id.as_deref(), |menu, external_id| {
+                                menu.item(copy_item(
+                                    "复制 CLI 原生 ID",
+                                    AppIcon::SquareTerminal,
+                                    external_id,
+                                ))
+                            })
+                    }
+                })
+                .on_open_change(move |open, window, cx| {
+                    menu_open.update(cx, |current, cx| {
+                        *current = *open;
+                        cx.notify();
+                    });
+                    if !open {
+                        // 菜单项也通过关闭事件恢复焦点，等 GPUI 处理完本次点击。
+                        let view = view.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                if view
+                                    .composer_id()
+                                    .is_some_and(|id| view.drafts.contains_key(id))
+                                {
+                                    view.focus_composer(window, cx);
+                                }
+                            });
+                        });
+                    }
+                })
+        });
+        h_flex()
+            .id(row_id.clone())
+            .debug_selector(|| row_id.to_string())
+            .h(px(50.))
+            .rounded(px(8.))
+            .bg(background)
+            .on_hover(move |next, _, cx| {
+                hovered.update(cx, |current, cx| {
+                    if *current != *next {
+                        *current = *next;
+                        cx.notify();
+                    }
+                });
+            })
+            .child(select)
+            .when(dot.is_some() || actions.is_some(), |row| {
+                row.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap(px(6.))
+                        .pr(px(10.))
+                        .children(dot)
+                        .children(actions),
+                )
+            })
     }
 
     pub(super) fn runner_icon(&self, runner_id: &str, size: Pixels, cx: &App) -> AnyElement {

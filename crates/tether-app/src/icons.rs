@@ -64,6 +64,7 @@ declare_icons!(
         Brain,
         Cable,
         Ellipsis,
+        EllipsisVertical,
         FileText,
         FolderPlus,
         Image,

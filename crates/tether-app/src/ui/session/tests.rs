@@ -1,6 +1,9 @@
 use std::sync::{mpsc, Arc};
 
-use gpui_kit::{px, size, TestAppContext, VisualTestContext};
+use gpui_kit::{
+    base::test_support::snapshots, point, px, size, EntityInputHandler, Focusable, TestAppContext,
+    VisualTestContext, Window,
+};
 use tether_core::{
     is_local_prompt_sender, AccessMode, AgentRunner, RuntimeEvent, Session, SessionOrigin,
     SessionStatus, SqliteStore, TetherRuntime, Workspace,
@@ -103,6 +106,153 @@ fn session_badges_show_brain_activity_and_only_display_the_explicit_model(cx: &m
     let (sidebar_width, metadata_width) = widths(&mut visual);
     assert_eq!(sidebar_width, px(33.));
     assert!(metadata_width > px(49.) && metadata_width <= px(220.));
+}
+
+#[gpui_kit::test]
+fn sidebar_session_actions_copy_ids_and_restore_composer(cx: &mut TestAppContext) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace(&Workspace {
+            id: "work".into(),
+            name: "项目".into(),
+            path: std::env::temp_dir(),
+            access_mode: AccessMode::ReadOnly,
+            default_runner: None,
+        })
+        .unwrap();
+    for (id, external_id, unread) in [
+        ("current", None, false),
+        ("other", Some("cli:原生/42"), true),
+    ] {
+        store
+            .create_session(&Session {
+                id: id.into(),
+                title: "侧栏会话标题".repeat(6),
+                workspace_id: "work".into(),
+                runner_id: "test-runner".into(),
+                has_brain_prompt: false,
+                origin: SessionOrigin::Local,
+                status: SessionStatus::Completed,
+                external_session_id: external_id.map(str::to_owned),
+                model: None,
+                thinking_level: None,
+                unread,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            })
+            .unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state.select(&runtime, "current").unwrap();
+        view.runtime = Some(runtime);
+        view.focus_composer(window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let redraw = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let find = |window: &Window, label: &str| {
+        snapshots(window)
+            .into_iter()
+            .find(|element| element.label() == Some(label) && element.visible())
+    };
+    redraw(&mut visual);
+    let other = visual.debug_bounds("session-row:other").unwrap();
+    let current = visual.debug_bounds("session-row:current").unwrap();
+    let actions = "session-actions:other";
+    assert!(visual.debug_bounds(actions).is_none());
+    let other_label = format!("{} · test-runner · 已完成，未读", "侧栏会话标题".repeat(6));
+    let title_width = |visual: &mut VisualTestContext| {
+        visual.update(|window, _| find(window, &other_label).unwrap().bounds().size.width)
+    };
+    let full_width = title_width(&mut visual);
+
+    for (label, expected, toast) in [
+        ("复制会话 ID", "other", "已复制会话 ID，关闭提示"),
+        (
+            "复制 CLI 原生 ID",
+            "cli:原生/42",
+            "已复制 CLI 原生 ID，关闭提示",
+        ),
+    ] {
+        visual.simulate_mouse_move(other.center(), None, Default::default());
+        let trigger = visual.debug_bounds(actions).unwrap();
+        assert!(full_width - title_width(&mut visual) >= trigger.size.width);
+        visual.simulate_click(trigger.center(), Default::default());
+        let item = visual.update(|window, _| {
+            assert!(find(window, "复制会话 ID").is_some());
+            assert!(find(window, "复制 CLI 原生 ID").is_some());
+            find(window, label).unwrap().bounds().center()
+        });
+        assert!(!other.contains(&item));
+        visual.simulate_mouse_move(item, None, Default::default());
+        assert_eq!(visual.debug_bounds(actions), Some(trigger));
+        visual.simulate_click(item, Default::default());
+        assert!(visual.debug_bounds(actions).is_none());
+        assert_eq!(title_width(&mut visual), full_width);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                assert_eq!(view.state.active().unwrap().session.id, "current");
+                assert!(view
+                    .state
+                    .sessions
+                    .iter()
+                    .any(|row| { row.session.id == "other" && row.session.unread }));
+                assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), expected);
+                assert!(find(window, toast).is_some());
+                assert!(view.drafts["current"]
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window));
+            })
+            .unwrap();
+    }
+
+    for (external_id, escape) in [(None, true), (Some(String::new()), false)] {
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.state.active_mut().unwrap().session.external_session_id = external_id;
+                window.blur(cx);
+                cx.notify();
+            })
+            .unwrap();
+        redraw(&mut visual);
+        visual.simulate_mouse_move(current.center(), None, Default::default());
+        let trigger = visual.debug_bounds("session-actions:current").unwrap();
+        visual.simulate_click(trigger.center(), Default::default());
+        visual.update(|window, _| {
+            assert!(find(window, "复制会话 ID").is_some());
+            assert!(find(window, "复制 CLI 原生 ID").is_none());
+        });
+        if escape {
+            visual.simulate_keystrokes("escape");
+        } else {
+            visual.simulate_click(point(px(400.), px(130.)), Default::default());
+        }
+        assert!(visual.update(|window, _| find(window, "复制会话 ID").is_none()));
+        visual.simulate_input("x");
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.drafts["current"].update(cx, |input, cx| {
+                    assert!(input.focus_handle(cx).is_focused(window));
+                    assert_eq!(input.value(), "x");
+                    input.set_value("", window, cx);
+                    input.replace_and_mark_text_in_range(None, "nihao", Some(5..5), window, cx);
+                    assert_eq!(input.marked_text_range(window, cx), Some(0..5));
+                    input.replace_text_in_range(None, "你好", window, cx);
+                    assert_eq!(input.value(), "你好");
+                    assert!(input.marked_text_range(window, cx).is_none());
+                    input.set_value("", window, cx);
+                });
+            })
+            .unwrap();
+        visual.simulate_mouse_move(point(px(400.), px(130.)), None, Default::default());
+    }
 }
 
 #[test]

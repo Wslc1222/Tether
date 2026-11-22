@@ -11,7 +11,7 @@ use gpui_kit::{
 
 use super::palette::Palette;
 
-const HOVER: Duration = Duration::from_millis(120);
+pub(super) const HOVER: Duration = Duration::from_millis(120);
 
 /// 由原生按钮处理键盘焦点、触发和无障碍语义。
 pub(super) fn quiet_button(
