@@ -340,6 +340,7 @@ impl AgentRunner for SyntheticRunner {
             available: true,
             detected_models: vec![],
             thinking_levels: Vec::new(),
+            model_thinking_levels: Default::default(),
             supports_images: false,
         }
     }

@@ -5,9 +5,16 @@ pub use agy::AgyRunner;
 pub use codex::CodexRunner;
 
 use std::{
+    collections::BTreeMap,
     env,
     path::{Path, PathBuf},
 };
+
+struct ModelOptions {
+    detected_models: Vec<String>,
+    thinking_levels: Vec<String>,
+    model_thinking_levels: BTreeMap<String, Vec<String>>,
+}
 
 fn find_binary(name: &str, fallback: Option<PathBuf>) -> Option<PathBuf> {
     let path = env::var_os("PATH").unwrap_or_default();

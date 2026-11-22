@@ -1,11 +1,16 @@
 use super::{super::request, *};
 
 #[test]
-fn reports_supported_thinking_levels() {
-    assert_eq!(
-        AgyRunner.detect().thinking_levels,
-        ["low", "medium", "high", "xhigh", "max"]
-    );
+fn falls_back_to_default_efforts_only_when_no_models_were_detected() {
+    let options = model_options(&[]);
+    assert!(options.detected_models.is_empty());
+    assert!(options.model_thinking_levels.is_empty());
+    assert_eq!(options.thinking_levels, EFFORTS);
+
+    let options = model_options(&["fixed-max".into(), "fixed-max".into()]);
+    assert_eq!(options.detected_models, ["fixed-max"]);
+    assert!(options.model_thinking_levels["fixed-max"].is_empty());
+    assert!(options.thinking_levels.is_empty());
 }
 
 #[test]
@@ -57,6 +62,20 @@ fn supplies_prompt_mode_model_effort_and_native_resume_arguments() {
         AgyRunner.terminal_handoff_command("id's").unwrap(),
         "agy --conversation 'id'\\''s'"
     );
+}
+
+#[test]
+fn omits_effort_for_model_ids_with_an_embedded_effort() {
+    let mut request = request();
+    request.thinking_level = Some("low".into());
+    for effort in EFFORTS {
+        let model = format!("gemini-3.8-flash-{effort}");
+        request.model = Some(model.clone());
+        let command = prompt_command(Path::new("/bin/agy"), &request);
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(&args[args.len() - 2..], ["--model", model.as_str()]);
+        assert!(!command.get_args().any(|arg| arg == "--effort"));
+    }
 }
 
 #[test]
@@ -140,6 +159,58 @@ fn parses_model_ids_from_json_and_tab_separated_response() {
 "#;
     assert_eq!(parse_model_output(prefixed).unwrap(), ["flash", "pro"]);
     assert!(parse_model_output(b"Loading model catalog...").is_none());
+}
+
+#[test]
+fn groups_twenty_three_flat_model_entries_into_nine_choices() {
+    // 用已知模型和展平结构构造目录，覆盖交错排列和不同的档位集合。
+    let output = br#"{"command":{"data":{"models":[
+        {"id":"gemini-4-neon-high"},
+        {"id":"gemini-4-argon-medium"},
+        {"id":"gemini-4-neon-xhigh"},
+        {"id":"gemini-4-neon-medium"},
+        {"id":"gemini-4-neon-low"},
+        {"id":"gemini-4-argon-high"},
+        {"id":"gemini-4-argon-low"},
+        {"id":"gemini-4-argon-xhigh"},
+        {"id":"gemini-4-hydrogen-high"},
+        {"id":"gemini-4-hydrogen-low"},
+        {"id":"gemini-4-hydrogen-medium"},
+        {"id":"gemini-pro-orchestrator-neon"},
+        {"id":"gemini-pro-orchestrator-g1-pro"},
+        {"id":"gemini-3.8-flash-high"},
+        {"id":"gemini-3.8-flash-low"},
+        {"id":"gemini-3.8-flash-medium"},
+        {"id":"claude-opus-5-5-low"},
+        {"id":"claude-opus-5-5-medium"},
+        {"id":"claude-opus-5-5-high"},
+        {"id":"claude-sonnet-5-5-high"},
+        {"id":"claude-sonnet-5-5-medium"},
+        {"id":"claude-sonnet-5-5-low"},
+        {"id":"gpt-oss-120b-medium"}
+    ]}}}"#;
+    let models = parse_model_output(output).unwrap();
+    assert_eq!(models.len(), 23);
+    let options = model_options(&models);
+    let standard = ["low", "medium", "high"].as_slice();
+    let extended = ["low", "medium", "high", "xhigh"].as_slice();
+    let expected = [
+        ("gemini-4-neon", extended),
+        ("gemini-4-argon", extended),
+        ("gemini-4-hydrogen", standard),
+        ("gemini-pro-orchestrator-neon", &[]),
+        ("gemini-pro-orchestrator-g1-pro", &[]),
+        ("gemini-3.8-flash", standard),
+        ("claude-opus-5-5", standard),
+        ("claude-sonnet-5-5", standard),
+        ("gpt-oss-120b-medium", &[]),
+    ];
+    assert_eq!(options.detected_models, expected.map(|(model, _)| model));
+    assert_eq!(options.model_thinking_levels.len(), 9);
+    for (model, levels) in expected {
+        assert_eq!(options.model_thinking_levels[model], levels, "{model}");
+    }
+    assert_eq!(options.thinking_levels, extended);
 }
 
 #[cfg(unix)]

@@ -1,3 +1,4 @@
+use super::split_model_effort;
 use crate::{
     process::CliProcess, proxy::child_proxy_environment, AccessMode, CancellationToken,
     RunnerError, RunnerEvent, RunnerOutcome, RunnerRequest, SessionEventKind,
@@ -68,6 +69,7 @@ enum Request {
     Model,
     ThoughtLevel,
     Prompt,
+    LegacyModel,
 }
 
 #[derive(Deserialize)]
@@ -98,6 +100,7 @@ fn run_rpc(
         .workspace_path
         .to_str()
         .ok_or_else(|| RunnerError::Runtime("Antigravity 工作区路径必须是 UTF-8".into()))?;
+    let model = request.model.as_deref();
     let mut pending = Request::Initialize;
     send_request(
         &mut input,
@@ -196,6 +199,19 @@ fn run_rpc(
                         ]
                         .iter()
                         .any(|phrase| reason.contains(phrase));
+                    if pending == Request::Model
+                        && (unsupported || error.code == -32602 || reason.contains("invalid"))
+                    {
+                        let sid = session_id.as_deref().expect("已建立 ACP 会话");
+                        pending = Request::LegacyModel;
+                        send_request(
+                            &mut input,
+                            pending,
+                            "session/set_model",
+                            json!({"sessionId": sid, "modelId": model}),
+                        )?;
+                        continue;
+                    }
                     if pending != Request::ThoughtLevel || !unsupported {
                         return Err(RunnerError::Runtime(format!(
                             "Antigravity ACP: {}",
@@ -236,20 +252,25 @@ fn run_rpc(
                             json!({"sessionId": sid, "modeId": mode}),
                         )?;
                     }
-                    Request::Mode | Request::Model | Request::ThoughtLevel => {
+                    Request::Mode
+                    | Request::Model
+                    | Request::LegacyModel
+                    | Request::ThoughtLevel => {
                         let sid = session_id.as_deref().expect("已建立 ACP 会话");
-                        if let (Request::Mode, Some(model)) = (pending, &request.model) {
+                        let has_embedded_effort = pending == Request::LegacyModel
+                            && model.and_then(split_model_effort).is_some();
+                        if let (Request::Mode, Some(model)) = (pending, model) {
                             pending = Request::Model;
                             send_request(
                                 &mut input,
                                 pending,
-                                "session/set_model",
-                                json!({"sessionId": sid, "modelId": model}),
+                                "session/set_config_option",
+                                json!({"sessionId": sid, "configId": "model", "value": model}),
                             )?;
                         } else if let Some(level) = request
                             .thinking_level
                             .as_ref()
-                            .filter(|_| pending != Request::ThoughtLevel)
+                            .filter(|_| pending != Request::ThoughtLevel && !has_embedded_effort)
                         {
                             pending = Request::ThoughtLevel;
                             send_request(

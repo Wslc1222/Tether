@@ -1,4 +1,4 @@
-use super::{find_binary, shell_quote};
+use super::{find_binary, shell_quote, ModelOptions};
 use crate::{
     process::CliProcess, proxy::child_proxy_environment, AccessMode, AgentRunner,
     CancellationToken, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest,
@@ -7,7 +7,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashSet},
     env, fs,
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -40,7 +40,11 @@ impl AgentRunner for CodexRunner {
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
             .or_else(|| env::home_dir().map(|home| home.join(".codex")));
-        let (detected_models, thinking_levels) = detect_options(directory.as_deref());
+        let ModelOptions {
+            detected_models,
+            thinking_levels,
+            model_thinking_levels,
+        } = detect_options(directory.as_deref());
         RunnerInfo {
             id: self.id().into(),
             display_name: "Codex".into(),
@@ -48,6 +52,7 @@ impl AgentRunner for CodexRunner {
             binary_path,
             detected_models,
             thinking_levels,
+            model_thinking_levels,
             supports_images: self.supports_images(),
         }
     }
@@ -104,7 +109,7 @@ fn binary_path() -> Option<PathBuf> {
     find_binary("codex", Some(PathBuf::from("/opt/homebrew/bin/codex")))
 }
 
-fn detect_options(directory: Option<&Path>) -> (Vec<String>, Vec<String>) {
+fn detect_options(directory: Option<&Path>) -> ModelOptions {
     #[derive(Deserialize)]
     struct Cache {
         models: Vec<Model>,
@@ -123,37 +128,48 @@ fn detect_options(directory: Option<&Path>) -> (Vec<String>, Vec<String>) {
         model: Option<String>,
     }
 
-    let mut models = Vec::new();
+    let mut detected_models = Vec::new();
     let mut thinking_levels = Vec::new();
-    let mut seen = HashSet::new();
+    let mut model_thinking_levels = BTreeMap::<_, Vec<_>>::new();
     if let Some(cache) = directory
         .and_then(|dir| fs::read(dir.join("models_cache.json")).ok())
         .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
     {
         for model in cache.models {
-            if !model.slug.is_empty() {
-                models.push(model.slug);
+            if model.slug.is_empty() {
+                continue;
             }
+            let entry = model_thinking_levels.entry(model.slug);
+            if let Entry::Vacant(entry) = &entry {
+                detected_models.push(entry.key().clone());
+            }
+            let levels = entry.or_default();
             for level in model.supported_reasoning_levels.into_iter().flatten() {
-                if !level.effort.trim().is_empty() && seen.insert(level.effort.clone()) {
-                    thinking_levels.push(level.effort);
+                if level.effort.trim().is_empty() || levels.contains(&level.effort) {
+                    continue;
                 }
+                if !thinking_levels.contains(&level.effort) {
+                    thinking_levels.push(level.effort.clone());
+                }
+                levels.push(level.effort);
             }
         }
     }
-    if models.is_empty() {
-        models.extend(
+    if detected_models.is_empty() {
+        detected_models.extend(
             directory
                 .and_then(|dir| fs::read_to_string(dir.join("config.toml")).ok())
                 .and_then(|text| toml::from_str::<Config>(&text).ok())
                 .and_then(|config| config.model)
                 .filter(|model| !model.is_empty()),
         );
-    }
-    if thinking_levels.is_empty() {
         thinking_levels = ["low", "medium", "high", "xhigh"].map(String::from).into();
     }
-    (models, thinking_levels)
+    ModelOptions {
+        detected_models,
+        thinking_levels,
+        model_thinking_levels,
+    }
 }
 
 fn run_rpc(

@@ -1,6 +1,7 @@
 pub use crate::process::CancellationToken;
 use crate::{AccessMode, ImageAttachment, SessionEventKind};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -28,8 +29,18 @@ pub struct RunnerInfo {
     pub detected_models: Vec<String>,
     #[serde(default)]
     pub thinking_levels: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_thinking_levels: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub supports_images: bool,
+}
+
+impl RunnerInfo {
+    pub fn thinking_levels_for(&self, model: Option<&str>) -> &[String] {
+        model
+            .and_then(|id| self.model_thinking_levels.get(id))
+            .unwrap_or(&self.thinking_levels)
+    }
 }
 
 /// 发起或续接一次本地 CLI 执行的统一请求。
@@ -80,4 +91,37 @@ pub trait AgentRunner: Send + Sync {
     ) -> Result<RunnerOutcome, RunnerError>;
     /// 生成“一键在系统终端接管”命令，不强迫用户在 App 内完成所有重度终端操作。
     fn terminal_handoff_command(&self, external_session_id: &str) -> Option<String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_levels_for_uses_model_options_and_falls_back_for_default_or_unknown_models() {
+        let mut runner: RunnerInfo = serde_json::from_value(serde_json::json!({
+            "id": "runner",
+            "display_name": "Runner",
+            "available": true,
+            "detected_models": ["configurable", "fixed"],
+            "thinking_levels": ["low", "high"]
+        }))
+        .unwrap();
+        assert!(runner.model_thinking_levels.is_empty());
+        assert!(serde_json::to_value(&runner)
+            .unwrap()
+            .get("model_thinking_levels")
+            .is_none());
+
+        runner.model_thinking_levels = BTreeMap::from([
+            ("configurable".into(), vec!["high".into()]),
+            ("fixed".into(), Vec::new()),
+        ]);
+        let runner: RunnerInfo =
+            serde_json::from_value(serde_json::to_value(runner).unwrap()).unwrap();
+        assert_eq!(runner.thinking_levels_for(Some("configurable")), ["high"]);
+        assert!(runner.thinking_levels_for(Some("fixed")).is_empty());
+        assert_eq!(runner.thinking_levels_for(Some("legacy")), ["low", "high"]);
+        assert_eq!(runner.thinking_levels_for(None), ["low", "high"]);
+    }
 }

@@ -58,7 +58,7 @@ fn new_session_sends_native_image_and_streams_text_thoughts_and_tool_results() {
 {"jsonrpc":"2.0","id":2,"result":{"sessionId":"native-acp"}}
 {"jsonrpc":"2.0","id":3,"result":{}}
 {"jsonrpc":"2.0","id":4,"result":{}}
-{"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"thought_level is not supported"}}
+{"jsonrpc":"2.0","id":5,"result":{}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"查看截图"}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"已看到"}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp","update":{"sessionUpdate":"tool_call","toolCallId":"tool-1","kind":"edit","title":"更新 README","locations":[{"path":"/work/README.md"}]}}}
@@ -99,8 +99,8 @@ fn new_session_sends_native_image_and_streams_text_thoughts_and_tool_results() {
             json!({"jsonrpc":"2.0", "id":3, "method":"session/set_mode", "params":{
                 "sessionId":"native-acp", "modeId":"auto"
             }}),
-            json!({"jsonrpc":"2.0", "id":4, "method":"session/set_model", "params":{
-                "sessionId":"native-acp", "modelId":"test-model"
+            json!({"jsonrpc":"2.0", "id":4, "method":"session/set_config_option", "params":{
+                "sessionId":"native-acp", "configId":"model", "value":"test-model"
             }}),
             json!({"jsonrpc":"2.0", "id":5, "method":"session/set_config_option", "params":{
                 "sessionId":"native-acp", "configId":"thought_level", "value":"high"
@@ -116,6 +116,75 @@ fn new_session_sends_native_image_and_streams_text_thoughts_and_tool_results() {
             }}}),
         ]
     );
+}
+
+#[test]
+fn falls_back_to_legacy_model_and_preserves_effort_only_for_base_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut request = image_request(directory.path());
+    request.external_session_id = Some("existing".into());
+    request.thinking_level = Some("low".into());
+    let prefix = r#"
+{"id":1,"result":{}}
+{"id":2,"result":{}}
+{"id":3,"result":{}}
+"#;
+    for (model, error, thought_response) in [
+        (
+            "gemini-3.8-flash-high",
+            r#"{"id":4,"error":{"code":-32603,"message":"Invalid model"}}"#,
+            None,
+        ),
+        (
+            "gemini-3.8-flash",
+            r#"{"id":4,"error":{"code":-32601,"message":"Method not found"}}"#,
+            Some(r#"{"id":5,"error":{"code":-32602,"message":"thought_level is not supported"}}"#),
+        ),
+    ] {
+        request.model = Some(model.into());
+        let script = format!(
+            "{prefix}{error}\n{}\n{}\n{}",
+            r#"{"id":7,"result":{}}"#,
+            thought_response.unwrap_or_default(),
+            r#"{"id":6,"result":{"stopReason":"end_turn"}}"#,
+        );
+        let (result, messages, _) = scripted_rpc(&request, &script);
+        assert!(matches!(result.unwrap(), RunnerOutcome::Completed { .. }));
+        assert_eq!(messages[1]["method"], "session/resume");
+        assert_eq!(
+            messages[3],
+            json!({
+                "jsonrpc":"2.0", "id":4, "method":"session/set_config_option",
+                "params":{"sessionId":"existing", "configId":"model", "value":model}
+            })
+        );
+        assert_eq!(
+            messages[4],
+            json!({
+                "jsonrpc":"2.0", "id":7, "method":"session/set_model",
+                "params":{"sessionId":"existing", "modelId":model}
+            })
+        );
+        if thought_response.is_some() {
+            assert_eq!(
+                messages[5],
+                json!({
+                    "jsonrpc":"2.0", "id":5, "method":"session/set_config_option",
+                    "params":{"sessionId":"existing", "configId":"thought_level", "value":"low"}
+                })
+            );
+        }
+        assert_eq!(messages.last().unwrap()["method"], "session/prompt");
+        assert_eq!(messages.len(), 6 + usize::from(thought_response.is_some()));
+    }
+
+    let script = format!(
+        "{prefix}{}",
+        r#"{"id":4,"error":{"code":-32603,"message":"连接中断"}}"#
+    );
+    let (result, messages, _) = scripted_rpc(&request, &script);
+    assert!(matches!(result, Err(RunnerError::Runtime(message)) if message.contains("连接中断")));
+    assert_eq!(messages.len(), 4);
 }
 
 #[test]

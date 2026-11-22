@@ -27,16 +27,18 @@ pub(super) struct DraftOptions {
 
 impl DraftOptions {
     pub(super) fn for_runner(&self, runner: &RunnerInfo) -> Self {
+        let model = self
+            .model
+            .clone()
+            .filter(|model| runner.detected_models.contains(model));
+        let thinking_level = self
+            .thinking_level
+            .clone()
+            .filter(|level| runner.thinking_levels_for(model.as_deref()).contains(level));
         Self {
             runner_id: Some(runner.id.clone()),
-            model: self
-                .model
-                .clone()
-                .filter(|model| runner.detected_models.contains(model)),
-            thinking_level: self
-                .thinking_level
-                .clone()
-                .filter(|level| runner.thinking_levels.contains(level)),
+            model,
+            thinking_level,
         }
     }
 }
@@ -396,10 +398,12 @@ impl TetherWindow {
             cx,
         );
         let thinking_control = runner
-            .filter(|runner| !runner.thinking_levels.is_empty())
-            .map(|runner| {
+            .map(|runner| runner.thinking_levels_for(model))
+            .filter(|levels| !levels.is_empty())
+            .map(|thinking_levels| {
+                let level = level.filter(|level| thinking_levels.iter().any(|item| item == level));
                 let mut levels = vec![(None, thinking_label(None).into())];
-                levels.extend(runner.thinking_levels.iter().map(|level| {
+                levels.extend(thinking_levels.iter().map(|level| {
                     (
                         Some(level.clone()),
                         SharedString::from(thinking_label(Some(level)).to_owned()),
@@ -432,13 +436,28 @@ impl TetherWindow {
         value: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(row) = self.state.active() {
+        let Some(id) = self.composer_id() else { return };
+        let session = self.state.active().map(|row| &row.session);
+        let (model, level) = if let Some(session) = session {
+            (&session.model, &session.thinking_level)
+        } else if let Some(draft) = &self.session_draft {
+            (&draft.options.model, &draft.options.thinking_level)
+        } else {
+            return;
+        };
+        let (model, level) = match option {
+            SessionOption::Model => {
+                let level = level.clone().filter(|level| {
+                    self.composer_runner(id).is_none_or(|runner| {
+                        runner.thinking_levels_for(value.as_deref()).contains(level)
+                    })
+                });
+                (value, level)
+            }
+            SessionOption::ThinkingLevel => (model.clone(), value),
+        };
+        if let Some(session) = session {
             let Some(runtime) = &self.runtime else { return };
-            let session = &row.session;
-            let (model, level) = match option {
-                SessionOption::Model => (value, session.thinking_level.clone()),
-                SessionOption::ThinkingLevel => (session.model.clone(), value),
-            };
             match runtime.update_session_options(&session.id, model, level) {
                 Ok(session) => self.state.upsert_session(session),
                 Err(error) => {
@@ -446,10 +465,8 @@ impl TetherWindow {
                 }
             }
         } else if let Some(draft) = &mut self.session_draft {
-            match option {
-                SessionOption::Model => draft.options.model = value,
-                SessionOption::ThinkingLevel => draft.options.thinking_level = value,
-            }
+            draft.options.model = model;
+            draft.options.thinking_level = level;
         }
         cx.notify();
     }

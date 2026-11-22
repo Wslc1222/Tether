@@ -379,6 +379,7 @@ impl AgentRunner for MockRunner {
             available: true,
             detected_models: vec!["mock-model".into()],
             thinking_levels: Vec::new(),
+            model_thinking_levels: Default::default(),
             supports_images: false,
         }
     }

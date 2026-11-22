@@ -261,14 +261,15 @@ fn interrupts_active_turn_while_server_is_silent() {
 }
 
 #[test]
-fn detects_cached_models_and_reasoning_levels_with_independent_fallbacks() {
+fn detects_cached_models_and_their_reasoning_levels() {
     let directory = tempfile::tempdir().unwrap();
     let path = Some(directory.path());
     let fallback = ["low", "medium", "high", "xhigh"];
-    assert_eq!(detect_options(None).1, fallback);
-    let (models, levels) = detect_options(path);
-    assert!(models.is_empty());
-    assert_eq!(levels, fallback);
+    assert_eq!(detect_options(None).thinking_levels, fallback);
+    let options = detect_options(path);
+    assert!(options.detected_models.is_empty());
+    assert!(options.model_thinking_levels.is_empty());
+    assert_eq!(options.thinking_levels, fallback);
     let config = directory.path().join("config.toml");
     let cache = directory.path().join("models_cache.json");
     fs::write(
@@ -276,24 +277,37 @@ fn detects_cached_models_and_reasoning_levels_with_independent_fallbacks() {
         "model = 'config-model' # local default\n[profiles.other]\nmodel = 'ignored'",
     )
     .unwrap();
-    assert_eq!(detect_options(path).0, ["config-model"]);
+    assert_eq!(detect_options(path).detected_models, ["config-model"]);
     fs::write(
         &cache,
         r#"{"models":[{"slug":"cached-one","display_name":"Test"},{"slug":"cached-two","supported_reasoning_levels":null}]}"#,
     )
     .unwrap();
-    let (models, levels) = detect_options(path);
-    assert_eq!(models, ["cached-one", "cached-two"]);
-    assert_eq!(levels, fallback);
+    let options = detect_options(path);
+    assert_eq!(options.detected_models, ["cached-one", "cached-two"]);
+    assert!(options.model_thinking_levels["cached-one"].is_empty());
+    assert!(options.model_thinking_levels["cached-two"].is_empty());
+    assert!(options.thinking_levels.is_empty());
     fs::write(&cache, r#"{"models":[
-        {"slug":"cached-one","supported_reasoning_levels":[{"effort":"high"},{"effort":"low"}]},
-        {"slug":"cached-two","supported_reasoning_levels":[{"effort":"low"},{"effort":"ultra"},{"effort":""}]}
+        {"slug":"cached-one","supported_reasoning_levels":[{"effort":"high"},{"effort":"low"},{"effort":"high"}]},
+        {"slug":"cached-two","supported_reasoning_levels":[{"effort":"low"},{"effort":"ultra"},{"effort":""}]},
+        {"slug":"fixed","supported_reasoning_levels":[]}
     ]}"#).unwrap();
-    let (models, levels) = detect_options(path);
-    assert_eq!(models, ["cached-one", "cached-two"]);
-    assert_eq!(levels, ["high", "low", "ultra"]);
+    let options = detect_options(path);
+    assert_eq!(
+        options.detected_models,
+        ["cached-one", "cached-two", "fixed"]
+    );
+    assert_eq!(options.model_thinking_levels["cached-one"], ["high", "low"]);
+    assert_eq!(
+        options.model_thinking_levels["cached-two"],
+        ["low", "ultra"]
+    );
+    assert!(options.model_thinking_levels["fixed"].is_empty());
+    assert_eq!(options.thinking_levels, ["high", "low", "ultra"]);
     fs::write(&cache, "invalid JSON").unwrap();
-    let (models, levels) = detect_options(path);
-    assert_eq!(models, ["config-model"]);
-    assert_eq!(levels, fallback);
+    let options = detect_options(path);
+    assert_eq!(options.detected_models, ["config-model"]);
+    assert!(options.model_thinking_levels.is_empty());
+    assert_eq!(options.thinking_levels, fallback);
 }

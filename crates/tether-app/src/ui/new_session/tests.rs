@@ -32,6 +32,7 @@ impl AgentRunner for TestRunner {
             available: true,
             detected_models: vec!["test-model".into()],
             thinking_levels: vec!["high".into()],
+            model_thinking_levels: Default::default(),
             supports_images: self.supports_images(),
         }
     }
@@ -226,6 +227,89 @@ fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut Test
         .unwrap();
 }
 
+#[gpui_kit::test]
+fn composer_switches_models_clears_incompatible_effort_and_hides_fixed_options(
+    cx: &mut TestAppContext,
+) {
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let (sent, _) = mpsc::channel();
+    let runner = Arc::new(TestRunner(sent));
+    let mut info = runner.detect();
+    info.detected_models = vec!["test-model".into(), "low-only".into(), "fixed".into()];
+    info.thinking_levels = vec!["high".into(), "low".into()];
+    info.model_thinking_levels = [
+        ("test-model".into(), vec!["high".into(), "low".into()]),
+        ("low-only".into(), vec!["low".into()]),
+        ("fixed".into(), vec![]),
+    ]
+    .into();
+    runtime.register_runner(runner);
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state.runners = vec![info];
+        view.runtime = Some(runtime.clone());
+        view.begin_session(window, cx);
+        let draft = view.session_draft.as_mut().unwrap();
+        draft.options.model = Some("test-model".into());
+        draft.options.thinking_level = Some("high".into());
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let model = visual.debug_bounds("模型").unwrap();
+    visual.simulate_mouse_down(model.center(), MouseButton::Left, Default::default());
+    visual.simulate_keystrokes("down down down enter");
+    handle
+        .update(cx, |view, _, _| {
+            let options = &view.session_draft.as_ref().unwrap().options;
+            assert_eq!(options.model.as_deref(), Some("low-only"));
+            assert_eq!(options.thinking_level, None);
+        })
+        .unwrap();
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let thinking = visual.debug_bounds("思考程度").unwrap();
+    visual.simulate_mouse_down(thinking.center(), MouseButton::Left, Default::default());
+    visual.simulate_keystrokes("down down enter");
+    handle
+        .update(cx, |view, _, _| {
+            let options = &view.session_draft.as_ref().unwrap().options;
+            assert_eq!(options.thinking_level.as_deref(), Some("low"));
+        })
+        .unwrap();
+
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            "test-runner",
+            tether_core::SessionOrigin::Local,
+            "空闲会话",
+            Some("test-model".into()),
+            Some("high".into()),
+        )
+        .unwrap();
+    let id = session.id.clone();
+    handle
+        .update(cx, |view, window, cx| {
+            view.state.upsert_session(session);
+            view.select_session(&id, window, cx);
+        })
+        .unwrap();
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    assert!(visual.debug_bounds("思考程度").is_some());
+    let model = visual.debug_bounds("模型").unwrap();
+    visual.simulate_mouse_down(model.center(), MouseButton::Left, Default::default());
+    visual.simulate_keystrokes("down down down down enter");
+    assert!(visual.debug_bounds("思考程度").is_none());
+    let persisted = runtime.get_session(&id).unwrap().unwrap();
+    assert_eq!(persisted.model.as_deref(), Some("fixed"));
+    assert_eq!(persisted.thinking_level, None);
+}
+
 #[test]
 fn switching_draft_runner_keeps_only_compatible_options() {
     let options = DraftOptions {
@@ -240,6 +324,7 @@ fn switching_draft_runner_keeps_only_compatible_options() {
         available: true,
         detected_models: vec!["other-model".into()],
         thinking_levels: vec!["high".into()],
+        model_thinking_levels: Default::default(),
         supports_images: false,
     };
     let switched = options.for_runner(&runner);
@@ -248,7 +333,9 @@ fn switching_draft_runner_keeps_only_compatible_options() {
     assert_eq!(switched.thinking_level.as_deref(), Some("high"));
 
     runner.detected_models = vec!["model".into()];
-    runner.thinking_levels = vec!["max".into()];
+    runner
+        .model_thinking_levels
+        .insert("model".into(), vec!["max".into()]);
     let switched = options.for_runner(&runner);
     assert_eq!(switched.model.as_deref(), Some("model"));
     assert_eq!(switched.thinking_level, None);

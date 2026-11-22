@@ -1,4 +1,4 @@
-use super::{find_binary, shell_quote};
+use super::{find_binary, shell_quote, ModelOptions};
 use crate::{
     process::CliProcess, proxy::child_proxy_environment, AccessMode, AgentRunner,
     CancellationToken, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest,
@@ -7,7 +7,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{btree_map::Entry, BTreeMap, HashSet},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -25,6 +25,7 @@ mod tests;
 pub struct AgyRunner;
 
 const MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 impl AgentRunner for AgyRunner {
     fn id(&self) -> &'static str {
@@ -37,19 +38,23 @@ impl AgentRunner for AgyRunner {
 
     fn detect(&self) -> RunnerInfo {
         let binary_path = binary_path();
-        let detected_models = binary_path
+        let ids = binary_path
             .as_deref()
             .and_then(|path| probe_models(path, MODEL_PROBE_TIMEOUT))
             .unwrap_or_default();
+        let ModelOptions {
+            detected_models,
+            thinking_levels,
+            model_thinking_levels,
+        } = model_options(&ids);
         RunnerInfo {
             id: self.id().into(),
             display_name: "Antigravity".into(),
             available: binary_path.is_some(),
             binary_path,
             detected_models,
-            thinking_levels: ["low", "medium", "high", "xhigh", "max"]
-                .map(String::from)
-                .into(),
+            thinking_levels,
+            model_thinking_levels,
             supports_images: self.supports_images(),
         }
     }
@@ -126,10 +131,63 @@ fn prompt_command(binary: &Path, request: &RunnerRequest) -> Command {
     if let Some(model) = &request.model {
         command.args(["--model", model]);
     }
-    if let Some(effort) = &request.thinking_level {
+    if let Some(effort) = request.thinking_level.as_ref().filter(|_| {
+        request
+            .model
+            .as_deref()
+            .and_then(split_model_effort)
+            .is_none()
+    }) {
         command.args(["--effort", effort]);
     }
     command
+}
+
+fn split_model_effort(model: &str) -> Option<(&str, &str)> {
+    model
+        .rsplit_once('-')
+        .filter(|(base, effort)| !base.is_empty() && EFFORTS.contains(effort))
+}
+
+fn model_options(ids: &[String]) -> ModelOptions {
+    let mut variants = BTreeMap::<_, HashSet<_>>::new();
+    for (base, effort) in ids.iter().filter_map(|id| split_model_effort(id)) {
+        variants.entry(base).or_default().insert(effort);
+    }
+    variants.retain(|_, efforts| efforts.len() >= 2);
+
+    let mut detected_models = Vec::new();
+    let mut model_thinking_levels = BTreeMap::new();
+    for id in ids {
+        let model = split_model_effort(id)
+            .map(|(base, _)| base)
+            .filter(|base| variants.contains_key(base))
+            .unwrap_or(id);
+        if let Entry::Vacant(entry) = model_thinking_levels.entry(model.to_owned()) {
+            detected_models.push(model.to_owned());
+            entry.insert(
+                EFFORTS
+                    .into_iter()
+                    .filter(|effort| {
+                        variants
+                            .get(model)
+                            .is_some_and(|levels| levels.contains(effort))
+                    })
+                    .map(str::to_owned)
+                    .collect(),
+            );
+        }
+    }
+    let thinking_levels = EFFORTS
+        .into_iter()
+        .filter(|effort| ids.is_empty() || variants.values().any(|levels| levels.contains(effort)))
+        .map(str::to_owned)
+        .collect();
+    ModelOptions {
+        detected_models,
+        thinking_levels,
+        model_thinking_levels,
+    }
 }
 
 fn probe_models(binary: &Path, timeout: Duration) -> Option<Vec<String>> {

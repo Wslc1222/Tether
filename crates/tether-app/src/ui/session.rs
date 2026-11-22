@@ -688,7 +688,7 @@ impl TetherWindow {
             )
     }
 
-    fn composer_runner(&self, id: &str) -> Option<&RunnerInfo> {
+    pub(super) fn composer_runner(&self, id: &str) -> Option<&RunnerInfo> {
         if let Some(draft) = self.session_draft.as_ref().filter(|draft| draft.id == id) {
             return self.draft_runner(draft);
         }
