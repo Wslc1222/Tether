@@ -5,7 +5,7 @@ use crate::{
     tunnel::{self, TunnelProcess},
     BrainAdapter, BrainConfig, BrainConfigField, BrainConfigFieldKind, BrainConfigValue,
     BrainConnection, BrainConnectionState, BrainDescriptor, BrainError, BrainStatus,
-    BrainWebPresentation,
+    BrainWebNotification, BrainWebPresentation,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -47,6 +47,17 @@ static DOT: LazyLock<BrainDescriptor> = LazyLock::new(|| BrainDescriptor {
             "[class*='PageSurface-'][class*='FullHeightPageSurface-']",
         )),
         collapse_variable: Some("--app-shell-navigation-rail-width"),
+    }),
+    web_notification: Some(BrainWebNotification {
+        busy_selectors: &[
+            "button[data-testid='stop-button']",
+            "button[aria-label*='Stop' i]",
+            "button[aria-label*='停止']",
+        ],
+        latest_message_selectors: &[
+            "[data-message-author-role='assistant']",
+            "article[data-testid^='conversation-turn-']",
+        ],
     }),
     fields: DOT_FIELDS.as_slice(),
 });

@@ -1,7 +1,10 @@
 use std::{collections::HashMap, env, rc::Rc};
 
 use gpui_kit::{
-    base::{h_flex, v_flex, Placement},
+    base::{
+        async_util::{unbounded, Sender},
+        h_flex, v_flex, Placement,
+    },
     component::{button::Button, label::Label, Disableable},
     *,
 };
@@ -10,7 +13,8 @@ use tether_brains::BrainDescriptor;
 
 use crate::{
     icons::AppIcon,
-    webview::{ensure_gpui_first_responder, WebView},
+    notifications::{format_brain_web_notification, should_notify_brain_web},
+    webview::{ensure_gpui_first_responder, WebNotificationEvent, WebView},
 };
 
 use super::{
@@ -24,6 +28,7 @@ pub(super) struct BrainWebState {
     selected: Option<String>,
     preview_url: Option<String>,
     pages: HashMap<&'static str, BrainPage>,
+    notifications: Option<Sender<WebNotificationEvent>>,
 }
 
 struct BrainPage {
@@ -39,6 +44,7 @@ impl BrainWebState {
                 .map(|id| id.to_string()),
             preview_url: env::var("TETHER_BRAIN_WEB_URL").ok(),
             pages: HashMap::new(),
+            notifications: None,
         }
     }
 
@@ -63,18 +69,18 @@ impl BrainWebState {
     ) -> Option<Rc<WebView>> {
         let rule = brain.web_presentation;
         if let Some(page) = self.pages.get_mut(brain.id) {
-            if page.entry_url != entry_url && page.view.navigate(&entry_url, rule) {
+            if page.entry_url != entry_url && page.view.navigate(&entry_url, rule, &entry_url) {
                 page.entry_url = entry_url;
             }
             return Some(page.view.clone());
         }
 
-        let view = Rc::new(WebView::new(window)?);
+        let view = Rc::new(WebView::new(window, brain, self.notifications.clone())?);
         if !self
             .preview_url
             .take()
-            .is_some_and(|url| view.navigate(url.trim(), rule))
-            && !view.navigate(&entry_url, rule)
+            .is_some_and(|url| view.navigate(url.trim(), rule, &entry_url))
+            && !view.navigate(&entry_url, rule, &entry_url)
         {
             return None;
         }
@@ -90,15 +96,79 @@ impl BrainWebState {
 }
 
 impl TetherWindow {
+    pub(super) fn subscribe_web_notifications(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (send, receive) = unbounded::<WebNotificationEvent>();
+        self.brain_web.notifications = Some(send);
+        cx.spawn_in(window, async move |view, cx| {
+            while let Ok(event) = receive.recv().await {
+                if view
+                    .update_in(cx, |view, window, _| {
+                        if should_notify_brain_web(
+                            view.notifications.enabled(),
+                            window.is_window_active(),
+                            view.view == View::BrainWeb,
+                            view.selected_web_brain().map(|brain| brain.id),
+                            &event.brain_id,
+                        ) {
+                            if let Some(name) = view.bridge.display_name(&event.brain_id) {
+                                view.notifications.send(format_brain_web_notification(
+                                    &event.brain_id,
+                                    name,
+                                    event.title.as_deref(),
+                                    event.body.as_deref(),
+                                ));
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn selected_web_brain(&self) -> Option<&'static BrainDescriptor> {
+        let mut brains = self.bridge.web_brains().map(|(brain, _)| brain);
+        let first = brains.next()?;
+        if self.brain_web.selected.as_deref() == Some(first.id) {
+            Some(first)
+        } else {
+            brains
+                .find(|brain| self.brain_web.selected.as_deref() == Some(brain.id))
+                .or(Some(first))
+        }
+    }
+
+    pub(super) fn select_brain_web(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.bridge.web_brains().any(|(brain, _)| brain.id == id) {
+            return;
+        }
+        if self.selected_web_brain().is_none_or(|brain| brain.id != id) {
+            self.brain_web.hide(window, self.view);
+        }
+        self.brain_web.selected = Some(id.into());
+        // SAFETY: NSString 是 NSUserDefaults 支持的属性列表值。
+        unsafe {
+            NSUserDefaults::standardUserDefaults().setObject_forKey(
+                Some(&NSString::from_str(id)),
+                &NSString::from_str(SELECTION_KEY),
+            );
+        }
+        self.show_view(View::BrainWeb, window, cx);
+    }
+
     pub(super) fn brain_web_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let manager = self.bridge.manager();
         let brains: Vec<_> = self.bridge.web_brains().collect();
-        let selected = brains
-            .iter()
-            .map(|&(brain, _)| brain)
-            .find(|brain| self.brain_web.selected.as_deref() == Some(brain.id))
-            .or_else(|| brains.first().map(|&(brain, _)| brain));
+        let selected = self.selected_web_brain();
         let page = selected.and_then(|brain| {
             let url = manager?.web_url(brain.id)?;
             self.brain_web.page(brain, url, window)
@@ -175,16 +245,7 @@ impl TetherWindow {
                     .toggled(active)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if !active {
-                            view.brain_web.hide(window, view.view);
-                            view.brain_web.selected = Some(id.into());
-                            // SAFETY: NSString 是 NSUserDefaults 支持的属性列表值。
-                            unsafe {
-                                NSUserDefaults::standardUserDefaults().setObject_forKey(
-                                    Some(&NSString::from_str(id)),
-                                    &NSString::from_str(SELECTION_KEY),
-                                );
-                            }
-                            cx.notify();
+                            view.select_brain_web(id, window, cx);
                         }
                     }));
                 quiet_button(

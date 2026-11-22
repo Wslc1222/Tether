@@ -39,7 +39,14 @@ use gpui_kit::{
 use tether_core::{ImageAttachment, RuntimeError, RuntimeEvent, SqliteStore, TetherRuntime};
 use tether_plugins::PluginHost;
 
-use crate::{icons::AppIcon, plugin_worker::PluginWorker, state::ConsoleState};
+use crate::{
+    icons::AppIcon,
+    notifications::{
+        format_session_notification, should_notify_session, NotificationAction, NotificationManager,
+    },
+    plugin_worker::PluginWorker,
+    state::ConsoleState,
+};
 
 use self::{
     bridge::BridgeState,
@@ -105,6 +112,7 @@ pub(crate) struct TetherWindow {
     timeline_scroll: ScrollHandle,
     plugin_panel_open: bool,
     web_sessions_collapsed: bool,
+    notifications: NotificationManager,
     #[cfg(target_os = "macos")]
     brain_web: brain_web::BrainWebState,
     plugins: PluginsState,
@@ -113,8 +121,13 @@ pub(crate) struct TetherWindow {
 }
 
 impl TetherWindow {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let view = Self::loading(
+    pub(crate) fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        notifications: NotificationManager,
+        notification_actions: Receiver<NotificationAction>,
+    ) -> Self {
+        let mut view = Self::loading(
             window,
             cx,
             View::initial(
@@ -123,6 +136,10 @@ impl TetherWindow {
             ),
             plugin::initial_panel_open(env::var("TETHER_OPEN_PLUGINS").ok().as_deref()),
         );
+        view.notifications = notifications;
+        view.notifications.request_authorization_if_enabled();
+        #[cfg(target_os = "macos")]
+        view.subscribe_web_notifications(window, cx);
 
         cx.observe_window_activation(window, |_, window, cx| {
             if window.is_window_active() {
@@ -168,6 +185,31 @@ impl TetherWindow {
                 }
                 cx.notify();
             });
+            // 冷启动时先恢复会话和大脑标签，再消费已排队的点击。
+            while let Ok(action) = notification_actions.recv().await {
+                if view
+                    .update_in(cx, |view, window, cx| {
+                        cx.activate(true);
+                        window.activate_window();
+                        match action {
+                            NotificationAction::OpenSession(id) => {
+                                if view.state.sessions.iter().any(|row| row.session.id == id) {
+                                    view.select_session(&id, window, cx);
+                                }
+                            }
+                            NotificationAction::OpenBrainWeb(id) => {
+                                #[cfg(target_os = "macos")]
+                                view.select_brain_web(&id, window, cx);
+                                #[cfg(not(target_os = "macos"))]
+                                drop(id);
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
         })
         .detach();
         view
@@ -215,6 +257,7 @@ impl TetherWindow {
             timeline_scroll: ScrollHandle::new(),
             plugin_panel_open,
             web_sessions_collapsed: false,
+            notifications: NotificationManager::default(),
             #[cfg(target_os = "macos")]
             brain_web: brain_web::BrainWebState::new(),
             plugins: PluginsState::default(),
@@ -268,6 +311,7 @@ impl TetherWindow {
     ) {
         let runtime = self.runtime.clone().expect("已订阅运行时");
         let conversation_visible = self.conversation_visible();
+        let app_active = window.is_window_active();
         let follow =
             self.timeline_scroll.max_offset().y + self.timeline_scroll.offset().y <= px(24.);
         let mut timeline_changed = false;
@@ -276,6 +320,35 @@ impl TetherWindow {
         for event in events {
             runners_changed |= matches!(&event, RuntimeEvent::RunnerListUpdated(_));
             workspaces_changed |= matches!(&event, RuntimeEvent::WorkspaceChanged);
+            if let RuntimeEvent::SessionEventAppended(event) = &event {
+                if matches!(
+                    event.kind,
+                    tether_core::SessionEventKind::Completed { .. }
+                        | tether_core::SessionEventKind::Failed { .. }
+                ) && should_notify_session(
+                    self.notifications.enabled(),
+                    app_active,
+                    conversation_visible,
+                    self.state.active().map(|row| row.session.id.as_str()),
+                    &event.session_id,
+                ) {
+                    if let Some(row) = self
+                        .state
+                        .sessions
+                        .iter()
+                        .find(|row| row.session.id == event.session_id)
+                    {
+                        if let Some(payload) = format_session_notification(
+                            &event.session_id,
+                            self.state.runner_display_name(&row.session.runner_id),
+                            &row.session.title,
+                            &event.kind,
+                        ) {
+                            self.notifications.send(payload);
+                        }
+                    }
+                }
+            }
             let visible_failure = match &event {
                 RuntimeEvent::SessionEventAppended(event)
                     if conversation_visible

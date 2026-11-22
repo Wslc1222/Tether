@@ -85,7 +85,17 @@ pub struct BrainDescriptor {
     pub display_name: &'static str,
     pub web_url: Option<&'static str>,
     pub web_presentation: Option<BrainWebPresentation>,
+    pub web_notification: Option<BrainWebNotification>,
     pub fields: &'static [BrainConfigField],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrainWebNotification {
+    /// 标记网页正在生成回复的 DOM 选择器，留空时使用宿主通用规则。
+    pub busy_selectors: &'static [&'static str],
+    /// 提取最新回复摘要的 DOM 选择器，留空时使用宿主通用规则。
+    pub latest_message_selectors: &'static [&'static str],
 }
 
 type ConfigValues = BTreeMap<String, BrainConfigValue>;
@@ -521,6 +531,30 @@ mod tests {
         );
         assert_eq!(manager.web_url("grok").as_deref(), Some("https://grok.com"));
         assert_eq!(descriptors[1].web_presentation, None);
+        for (descriptor, busy, latest) in [
+            (
+                descriptors[0],
+                "button[data-testid='stop-button']",
+                "[data-message-author-role='assistant']",
+            ),
+            (
+                descriptors[1],
+                "[aria-busy='true']",
+                "[data-testid*='message' i]",
+            ),
+        ] {
+            let json = serde_json::to_value(descriptor).unwrap();
+            let rules = descriptor.web_notification.unwrap();
+            assert!(rules.busy_selectors.contains(&busy));
+            assert!(rules.latest_message_selectors.contains(&latest));
+            assert_eq!(
+                json["web_notification"],
+                serde_json::json!({
+                    "busySelectors": rules.busy_selectors,
+                    "latestMessageSelectors": rules.latest_message_selectors,
+                })
+            );
+        }
     }
 
     #[test]

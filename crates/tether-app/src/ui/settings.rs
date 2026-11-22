@@ -255,8 +255,78 @@ impl TetherWindow {
                         .child(workspaces)
                         .child(runners),
                 )
+                .child(self.notification_settings(window, cx))
                 .child(self.bridge_section(cx))
                 .children(plugin_settings),
+        )
+    }
+
+    fn notification_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let palette = Palette::current(cx);
+        let segments = [(true, "开启"), (false, "关闭")].map(|(enabled, label)| {
+            let selected = enabled == self.notifications.enabled();
+            let button = Button::new(label)
+                .small()
+                .h(px(22.))
+                .rounded(px(11.))
+                .label(label)
+                .toggled(selected)
+                .accessibility_label(format!("{label}系统提醒"))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.notifications.set_enabled(enabled);
+                    cx.notify();
+                }));
+            quiet_button(
+                button,
+                ("notification-mode", enabled as usize),
+                if selected {
+                    (palette.selection(), palette.accent)
+                } else {
+                    (transparent_black(), palette.text_primary)
+                },
+                window,
+                cx,
+            )
+        });
+        settings_card(palette).py(px(12.)).child(
+            h_flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.))
+                        .child(Label::new("系统提醒").text_sm().font_semibold())
+                        .child(
+                            Label::new("本地 CLI 完成、失败或大脑网页回复完成后发送 macOS 通知")
+                                .text_xs()
+                                .text_color(palette.text_secondary),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .child(segmented_control(palette, segments))
+                        .child(
+                            Button::new("test-system-notification")
+                                .ghost()
+                                .small()
+                                .label("测试提醒")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    let test = view.notifications.test();
+                                    cx.spawn(async move |view, cx| {
+                                        if let Err(error) = test.await {
+                                            let _ = view.update(cx, |view, cx| {
+                                                view.toast(ToastKind::Warning, error.message(), cx);
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                })),
+                        ),
+                ),
         )
     }
 
@@ -299,14 +369,7 @@ impl TetherWindow {
                 cx,
             )
         });
-        h_flex()
-            .gap_0p5()
-            .p(px(1.))
-            .rounded_full()
-            .border_1()
-            .border_color(palette.control_border)
-            .bg(palette.canvas_bg)
-            .children(buttons)
+        segmented_control(palette, buttons)
     }
 
     pub(super) fn choose_directory_button(
@@ -450,6 +513,17 @@ impl TetherWindow {
         })
         .detach();
     }
+}
+
+fn segmented_control(palette: Palette, buttons: [Stateful<Div>; 2]) -> Div {
+    h_flex()
+        .gap_0p5()
+        .p(px(1.))
+        .rounded_full()
+        .border_1()
+        .border_color(palette.control_border)
+        .bg(palette.canvas_bg)
+        .children(buttons)
 }
 
 fn display_path(path: &Path) -> String {

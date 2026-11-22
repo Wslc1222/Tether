@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 gpui-kit = "=0.10.0"
 serde_json.workspace = true
+serde.workspace = true
 tether-brains = { path = "../tether-brains" }
 tether-core = { path = "../tether-core" }
 tether-plugins = { path = "../tether-plugins" }
@@ -23,7 +24,15 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSPanel", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSSavePanel",
     "NSView", "NSWindow",
 ] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "NSObject", "NSString", "NSURL", "NSURLRequest", "NSUserDefaults"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "NSBundle", "NSDictionary", "NSError", "NSGeometry", "NSObject", "NSString", "NSURL",
+    "NSURLRequest", "NSUserDefaults",
+] }
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "UNNotification", "UNNotificationContent",
+    "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings",
+    "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter",
+] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKContentWorld",
     "WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate",

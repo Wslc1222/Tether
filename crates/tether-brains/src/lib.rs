@@ -16,7 +16,7 @@ pub use grok::GrokBrainAdapter;
 pub use keychain::{MacOsKeychainStore, MemorySecretStore, SecretStore};
 pub use manager::{
     BrainConfig, BrainConfigField, BrainConfigFieldKind, BrainConfigSnapshot, BrainConfigValue,
-    BrainDescriptor, BrainManager, BrainWebPresentation,
+    BrainDescriptor, BrainManager, BrainWebNotification, BrainWebPresentation,
 };
 
 use async_trait::async_trait;

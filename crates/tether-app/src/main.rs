@@ -2,6 +2,7 @@
 
 mod attachments;
 mod icons;
+mod notifications;
 mod plugin_worker;
 mod state;
 mod terminal;
@@ -31,10 +32,12 @@ fn main() {
         unsafe { env::set_var("PATH", path) };
     }
 
+    // 在 AppKit 完成启动前注册代理，接收从通知启动应用时的点击动作。
+    let (notifications, notification_actions) = notifications::NotificationManager::new();
     application()
         .with_assets(AppAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx| {
+        .run(move |cx| {
             init(cx);
             component::set_locale("zh-CN");
             cx.on_action(|_: &Quit, cx| cx.quit());
@@ -58,7 +61,7 @@ fn main() {
                 |window, cx| {
                     palette::sync(window, cx);
                     window.observe_window_appearance(palette::sync).detach();
-                    cx.new(|cx| TetherWindow::new(window, cx))
+                    cx.new(|cx| TetherWindow::new(window, cx, notifications, notification_actions))
                 },
             )
             .expect("无法打开 Tether 窗口");

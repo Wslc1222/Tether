@@ -17,6 +17,7 @@ static TEST_BRAIN: BrainDescriptor = BrainDescriptor {
     display_name: "测试大脑",
     web_url: None,
     web_presentation: None,
+    web_notification: None,
     fields: &[
         BrainConfigField {
             id: "address",

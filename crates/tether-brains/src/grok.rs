@@ -5,6 +5,7 @@ use crate::{
     tunnel::{self, TunnelProcess},
     BrainAdapter, BrainConfig, BrainConfigField, BrainConfigFieldKind, BrainConfigValue,
     BrainConnection, BrainConnectionState, BrainDescriptor, BrainError, BrainStatus,
+    BrainWebNotification,
 };
 use async_trait::async_trait;
 use std::{future, sync::Arc};
@@ -21,6 +22,14 @@ const GROK: BrainDescriptor = BrainDescriptor {
     display_name: "Grok Bot",
     web_url: Some("https://grok.com"),
     web_presentation: None,
+    web_notification: Some(BrainWebNotification {
+        busy_selectors: &[
+            "button[aria-label*='Stop' i]",
+            "button[aria-label*='停止']",
+            "[aria-busy='true']",
+        ],
+        latest_message_selectors: &["main article", "[data-testid*='message' i]"],
+    }),
     fields: &[
         BrainConfigField {
             id: "public_base_url",

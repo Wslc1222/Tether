@@ -2,13 +2,15 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     io,
     path::PathBuf,
     process::Command,
+    time::{Duration, Instant},
 };
 
 use block2::{DynBlock, RcBlock};
-use gpui_kit::{px, Bounds, Pixels, Window};
+use gpui_kit::{base::async_util::Sender, px, Bounds, Pixels, Window};
 use objc2::{
     define_class, msg_send, rc::Retained, runtime::ProtocolObject, sel, DefinedClass,
     MainThreadMarker, MainThreadOnly,
@@ -24,7 +26,89 @@ use objc2_web_kit::{
     WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use tether_brains::BrainWebPresentation;
+use serde::Deserialize;
+use tether_brains::{BrainDescriptor, BrainWebNotification, BrainWebPresentation};
+use url::{Origin, Url};
+
+const NOTIFICATION_HANDLER: &str = "tetherNotify";
+const NOTIFICATION_DEDUP_WINDOW: Duration = Duration::from_secs(8);
+
+pub(crate) struct WebNotificationEvent {
+    pub brain_id: String,
+    pub title: Option<String>,
+    pub body: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum NotificationSignal {
+    WebNotification,
+    TurnCompleted,
+}
+
+#[derive(Deserialize)]
+struct NotificationMessage {
+    kind: NotificationSignal,
+    title: Option<String>,
+    body: Option<String>,
+}
+
+struct WebNotifications {
+    brain_id: &'static str,
+    rule: Option<BrainWebNotification>,
+    send: Sender<WebNotificationEvent>,
+    page: RefCell<Option<PageNotifications>>,
+}
+
+struct PageNotifications {
+    origin: Origin,
+    last_sent: HashMap<Url, (NotificationSignal, Instant)>,
+}
+
+impl PageNotifications {
+    fn accept(
+        &mut self,
+        url: Url,
+        signal: NotificationSignal,
+        json: &str,
+        now: Instant,
+    ) -> Option<NotificationMessage> {
+        let message: NotificationMessage = serde_json::from_str(json).ok()?;
+        if message.kind != signal {
+            return None;
+        }
+        self.last_sent
+            .retain(|_, (_, at)| now.duration_since(*at) < NOTIFICATION_DEDUP_WINDOW);
+        if self
+            .last_sent
+            .get(&url)
+            .is_some_and(|(kind, _)| *kind != signal)
+        {
+            return None;
+        }
+        self.last_sent.insert(url, (signal, now));
+        Some(message)
+    }
+}
+
+fn build_notification_script(
+    origin: &Origin,
+    signal: NotificationSignal,
+    rule: Option<BrainWebNotification>,
+) -> String {
+    let origin = serde_json::json!(origin.ascii_serialization());
+    match signal {
+        NotificationSignal::WebNotification => {
+            let source = include_str!("webview/notification_bridge.js");
+            format!("{source}({origin});")
+        }
+        NotificationSignal::TurnCompleted => {
+            let source = include_str!("webview/notification_observer.js");
+            let rule = serde_json::json!(rule);
+            format!("{source}({origin}, {rule});")
+        }
+    }
+}
 
 struct PagePresentation {
     expected_url: String,
@@ -45,6 +129,7 @@ impl PagePresentation {
 
 struct WebViewDelegateState {
     presentation: RefCell<Option<PagePresentation>>,
+    notifications: Option<WebNotifications>,
     diagnostic_path: Option<PathBuf>,
 }
 
@@ -109,6 +194,16 @@ define_class!(
         fn did_finish_navigation(&self, view: &WKWebView, _navigation: Option<&WKNavigation>) {
             // 补注入尚未初始化的文档，并同步加载期间或缓存恢复后的开关状态。
             self.sync_presentation(view);
+            if let Some(notifications) = &self.ivars().notifications {
+                if let Some(page) = notifications.page.borrow().as_ref() {
+                    let script = build_notification_script(
+                        &page.origin,
+                        NotificationSignal::TurnCompleted,
+                        notifications.rule,
+                    );
+                    self.evaluate_script(view, &NSString::from_str(&script));
+                }
+            }
             if self.ivars().diagnostic_path.is_some() {
                 let state = self.ivars().presentation.borrow();
                 let source = NSString::from_str(&build_diagnostic_script(state.as_ref()));
@@ -119,26 +214,73 @@ define_class!(
 
     unsafe impl WKScriptMessageHandler for TetherWebViewDelegate {
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
-        fn receive_diagnostic(
+        fn receive_script_message(
             &self,
             _controller: &WKUserContentController,
             message: &WKScriptMessage,
         ) {
-            let Some(path) = &self.ivars().diagnostic_path else {
-                return;
-            };
-            // SAFETY: 该处理器仅在隔离内容世界注册，消息由 WebKit 在主线程交付。
+            // SAFETY: 消息由 WebKit 在主线程交付。
             let Ok(json) = (unsafe { message.body() }).downcast::<NSString>() else {
                 return;
             };
-            if let Err(error) = std::fs::write(path, json.to_string()) {
-                eprintln!("写入网页结构诊断失败 ({})：{error}", path.display());
+            match unsafe { message.name() }.to_string().as_str() {
+                NOTIFICATION_HANDLER => self.receive_notification(message, &json),
+                "tetherDiag" => {
+                    if let Some(path) = &self.ivars().diagnostic_path {
+                        if let Err(error) = std::fs::write(path, json.to_string()) {
+                            eprintln!("写入网页结构诊断失败 ({})：{error}", path.display());
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
 );
 
 impl TetherWebViewDelegate {
+    fn receive_notification(&self, message: &WKScriptMessage, json: &NSString) {
+        let Some(notifications) = &self.ivars().notifications else {
+            return;
+        };
+        let mut page = notifications.page.borrow_mut();
+        let Some(page) = page.as_mut() else { return };
+        // SAFETY: 在 WebKit 委托的主线程检查来源框架、内容世界及当前页面。
+        let (url, signal) = unsafe {
+            let frame = message.frameInfo();
+            if !frame.isMainFrame() {
+                return;
+            }
+            let url = |url: Option<Retained<NSURL>>| {
+                let parsed = Url::parse(&url?.absoluteString()?.to_string()).ok()?;
+                (matches!(parsed.scheme(), "https" | "http") && parsed.origin() == page.origin)
+                    .then_some(parsed)
+            };
+            if url(frame.request().URL()).is_none() {
+                return;
+            }
+            let Some(url) = message.webView().and_then(|view| url(view.URL())) else {
+                return;
+            };
+            let world = message.world();
+            let signal = if world == WKContentWorld::pageWorld(self.mtm()) {
+                NotificationSignal::WebNotification
+            } else if world == WKContentWorld::defaultClientWorld(self.mtm()) {
+                NotificationSignal::TurnCompleted
+            } else {
+                return;
+            };
+            (url, signal)
+        };
+        if let Some(message) = page.accept(url, signal, &json.to_string(), Instant::now()) {
+            let _ = notifications.send.try_send(WebNotificationEvent {
+                brain_id: notifications.brain_id.into(),
+                title: message.title,
+                body: message.body,
+            });
+        }
+    }
+
     fn sync_presentation(&self, view: &WKWebView) {
         let state = self.ivars().presentation.borrow();
         let Some(presentation) = state.as_ref() else {
@@ -171,15 +313,29 @@ pub(crate) struct WebView {
 }
 
 impl WebView {
-    pub(crate) fn new(window: &Window) -> Option<Self> {
+    pub(crate) fn new(
+        window: &Window,
+        brain: &BrainDescriptor,
+        send: Option<Sender<WebNotificationEvent>>,
+    ) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
         let view = gpui_native_view(window)?;
         // SAFETY: WebKit 数据存储在主线程获取。
         let data_store = unsafe { WKWebsiteDataStore::defaultDataStore(mtm) };
-        Self::from_native_view(view, &data_store)
+        let notifications = send.map(|send| WebNotifications {
+            brain_id: brain.id,
+            rule: brain.web_notification,
+            send,
+            page: RefCell::new(None),
+        });
+        Self::from_native_view(view, &data_store, notifications)
     }
 
-    fn from_native_view(gpui_view: Retained<NSView>, data_store: &WKWebsiteDataStore) -> Option<Self> {
+    fn from_native_view(
+        gpui_view: Retained<NSView>,
+        data_store: &WKWebsiteDataStore,
+        notifications: Option<WebNotifications>,
+    ) -> Option<Self> {
         let content = gpui_view.window()?.contentView()?;
         let mtm = gpui_view.mtm();
 
@@ -201,11 +357,24 @@ impl WebView {
                 super(
                     TetherWebViewDelegate::alloc(mtm).set_ivars(WebViewDelegateState {
                         presentation: RefCell::new(None),
+                        notifications,
                         diagnostic_path,
                     })
                 ),
                 init
             ];
+            if delegate.ivars().notifications.is_some() {
+                for world in [
+                    WKContentWorld::pageWorld(mtm),
+                    WKContentWorld::defaultClientWorld(mtm),
+                ] {
+                    content_controller.addScriptMessageHandler_contentWorld_name(
+                        ProtocolObject::from_ref(&*delegate),
+                        &world,
+                        &NSString::from_str(NOTIFICATION_HANDLER),
+                    );
+                }
+            }
             if delegate.ivars().diagnostic_path.is_some() {
                 content_controller.addScriptMessageHandler_contentWorld_name(
                     ProtocolObject::from_ref(&*delegate),
@@ -278,7 +447,12 @@ impl WebView {
         }
     }
 
-    pub(crate) fn navigate(&self, entry_url: &str, rule: Option<BrainWebPresentation>) -> bool {
+    pub(crate) fn navigate(
+        &self,
+        entry_url: &str,
+        rule: Option<BrainWebPresentation>,
+        notification_url: &str,
+    ) -> bool {
         let Some(url) = NSURL::URLWithString(&NSString::from_str(entry_url)) else {
             return false;
         };
@@ -298,7 +472,18 @@ impl WebView {
             enabled: self.presentation_enabled().unwrap_or(true),
         });
         let previous = self.delegate.ivars().presentation.replace(presentation);
-        self.register_presentation_script();
+        let notifications = self.delegate.ivars().notifications.as_ref();
+        let previous_notifications = notifications.and_then(|notifications| {
+            let next = Url::parse(notification_url)
+                .ok()
+                .filter(|url| matches!(url.scheme(), "https" | "http"))
+                .map(|url| PageNotifications {
+                    origin: url.origin(),
+                    last_sent: HashMap::new(),
+                });
+            notifications.page.replace(next)
+        });
+        self.register_user_scripts();
         // SAFETY: WebView 及请求均在主线程使用，URL 由 NSURL 构造。
         let started = unsafe {
             self.view
@@ -307,7 +492,10 @@ impl WebView {
         };
         if !started {
             self.delegate.ivars().presentation.replace(previous);
-            self.register_presentation_script();
+            if let Some(notifications) = notifications {
+                notifications.page.replace(previous_notifications);
+            }
+            self.register_user_scripts();
         }
         started
     }
@@ -329,17 +517,17 @@ impl WebView {
             };
             presentation.enabled = !presentation.enabled;
         }
-        self.register_presentation_script();
+        self.register_user_scripts();
         self.delegate.sync_presentation(&self.view);
     }
 
-    fn register_presentation_script(&self) {
+    fn register_user_scripts(&self) {
         let state = self.delegate.ivars().presentation.borrow();
         // SAFETY: WebKit 配置和脚本均在 WebView 所属的主线程上操作。
         unsafe {
             self.content_controller.removeAllUserScripts();
+            let mtm = self.delegate.mtm();
             if let Some(presentation) = state.as_ref() {
-                let mtm = self.delegate.mtm();
                 let script =
                     WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
                         WKUserScript::alloc(mtm),
@@ -349,6 +537,29 @@ impl WebView {
                         &WKContentWorld::defaultClientWorld(mtm),
                     );
                 self.content_controller.addUserScript(&script);
+            }
+            if let Some(notifications) = &self.delegate.ivars().notifications {
+                if let Some(page) = notifications.page.borrow().as_ref() {
+                    for (signal, injection_time, world) in [
+                        (
+                            NotificationSignal::WebNotification,
+                            WKUserScriptInjectionTime::AtDocumentStart,
+                            WKContentWorld::pageWorld(mtm),
+                        ),
+                        (
+                            NotificationSignal::TurnCompleted,
+                            WKUserScriptInjectionTime::AtDocumentEnd,
+                            WKContentWorld::defaultClientWorld(mtm),
+                        ),
+                    ] {
+                        let source =
+                            build_notification_script(&page.origin, signal, notifications.rule);
+                        let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                            WKUserScript::alloc(mtm), &NSString::from_str(&source), injection_time, true, &world,
+                        );
+                        self.content_controller.addUserScript(&script);
+                    }
+                }
             }
         }
     }
@@ -698,7 +909,7 @@ pub(crate) mod tests {
 
         // SAFETY: WebKit 数据存储在主线程创建。
         let data_store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
-        let web = WebView::from_native_view(gpui_view, &data_store).unwrap();
+        let web = WebView::from_native_view(gpui_view, &data_store, None).unwrap();
         web.view.setFrame(frame);
         web.view.setHidden(false);
         assert!(window.makeFirstResponder(Some(&web.view)));
@@ -1002,6 +1213,186 @@ pub(crate) mod tests {
             assert!(exception.is_none(), "{exception:?}");
             let json: Retained<NSString> = msg_send![&value, toString];
             serde_json::from_str(&json.to_string()).unwrap()
+        }
+    }
+
+    #[test]
+    fn web_notification_bridge_grants_and_forwards_only_on_the_expected_origin() {
+        let origin = Url::parse("https://example.com/chat").unwrap().origin();
+        let script = build_notification_script(&origin, NotificationSignal::WebNotification, None);
+        let source = format!(
+            r#"
+            class EventTarget {{}}
+            class NativeNotification {{ static permission = "default"; }}
+            function visit(origin) {{
+                const location = {{origin}};
+                const replies = [];
+                const window = {{
+                    Notification: NativeNotification,
+                    webkit: {{messageHandlers: {{tetherNotify: {{
+                        postMessage: (json) => replies.push(JSON.parse(json)),
+                    }}}}}},
+                }};
+                {script}
+                const info = {{permission: window.Notification.permission, replies}};
+                if (window.Notification !== NativeNotification) {{
+                    window.Notification.requestPermission().then(value => info.requested = value);
+                }}
+                new window.Notification("回复就绪", {{body: "任务已完成"}});
+                return info;
+            }}
+            const sameOrigin = visit("https://example.com");
+            const crossOrigin = visit("https://example.com:8080");
+            ({{toString: () => JSON.stringify({{sameOrigin, crossOrigin}})}})
+        "#
+        );
+        let result = evaluate_test_script(&NSString::from_str(&source));
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "sameOrigin": {
+                    "permission": "granted",
+                    "requested": "granted",
+                    "replies": [{ "kind": "web_notification", "title": "回复就绪", "body": "任务已完成" }],
+                },
+                "crossOrigin": { "permission": "default", "replies": [] },
+            })
+        );
+    }
+
+    #[test]
+    fn observer_waits_for_a_stable_turn_on_the_current_route() {
+        let origin = Url::parse("https://example.com/chat").unwrap().origin();
+        let script = build_notification_script(
+            &origin,
+            NotificationSignal::TurnCompleted,
+            Some(BrainWebNotification {
+                busy_selectors: &[".generating"],
+                latest_message_selectors: &[".reply"],
+            }),
+        );
+        let source = format!(
+            r#"
+            const posts = [];
+            const location = {{origin: "https://example.com", href: "https://example.com/chat/1"}};
+            const tetherNotify = {{postMessage: (json) => posts.push(JSON.parse(json))}};
+            const window = {{webkit: {{messageHandlers: {{tetherNotify}}}}}};
+            let time = 0, busy = true, visible = true;
+            const performance = {{now: () => time}};
+            const busyElement = {{getClientRects: () => visible ? [1] : []}};
+            const reply = {{getClientRects: () => [1], innerText: "  已完成\n\n这轮回复  "}};
+            const document = {{documentElement: {{}}, querySelectorAll: (selector) => {{
+                if (selector.includes(".generating")) return busy ? [busyElement] : [];
+                return selector === ".reply" ? [reply] : [];
+            }}}};
+            const getComputedStyle = () => ({{visibility: "visible", opacity: "1"}});
+            let mutations, timer;
+            let intervals = 0;
+            class MutationObserver {{
+                constructor(callback) {{ mutations = callback; }}
+                observe() {{}}
+            }}
+            const setInterval = (callback) => {{ timer = callback; intervals++; }};
+            {script}
+            {script}
+            function tick(at, generating = busy, shown = true) {{
+                time = at;
+                busy = generating;
+                visible = shown;
+                mutations();
+                timer();
+            }}
+            tick(1000);
+            tick(1250, false);
+            tick(3000);
+            tick(3050, true, false);
+            tick(4300, true, false);
+            tick(4500, true);
+            tick(5499, false);
+            tick(7100);
+            const early = posts.length;
+            tick(7200, true);
+            tick(8200);
+            tick(8250, false);
+            tick(9700, true);
+            tick(9900, false);
+            tick(11399);
+            const beforeIdle = posts.length;
+            tick(11400);
+            tick(12000);
+            tick(12500, true);
+            tick(13700);
+            tick(13800, false);
+            location.href = "https://example.com/chat/2";
+            tick(14500);
+            tick(14750, true);
+            tick(16000, false);
+            tick(19000);
+            JSON.stringify({{early, beforeIdle, posts, intervals}})
+        "#
+        );
+        let result = evaluate_test_script(&NSString::from_str(&source));
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "early": 0, "beforeIdle": 0, "intervals": 1,
+                "posts": [{"kind": "turn_completed", "title": null, "body": "已完成 这轮回复"}],
+            })
+        );
+    }
+
+    #[test]
+    fn web_and_dom_signals_share_a_dedup_window_per_route() {
+        use NotificationSignal::{TurnCompleted, WebNotification};
+
+        let url = Url::parse("https://example.com/chat/1").unwrap();
+        let other_url = Url::parse("https://example.com/chat/2").unwrap();
+        let now = Instant::now();
+        let web = r#"{"kind":"web_notification","title":"回复就绪","body":"完成"}"#;
+        let dom = r#"{"kind":"turn_completed","title":null,"body":"完成"}"#;
+        for ((first, first_json), (second, second_json)) in [
+            ((WebNotification, web), (TurnCompleted, dom)),
+            ((TurnCompleted, dom), (WebNotification, web)),
+        ] {
+            let mut page = PageNotifications {
+                origin: url.origin(),
+                last_sent: HashMap::new(),
+            };
+            assert!(page.accept(url.clone(), first, "[]", now).is_none());
+            assert!(page.accept(url.clone(), first, second_json, now).is_none());
+            assert!(page.accept(url.clone(), first, first_json, now).is_some());
+            assert!(page
+                .accept(
+                    url.clone(),
+                    second,
+                    second_json,
+                    now + Duration::from_millis(7999)
+                )
+                .is_none());
+            assert!(page
+                .accept(
+                    other_url.clone(),
+                    second,
+                    second_json,
+                    now + Duration::from_millis(7999)
+                )
+                .is_some());
+            assert!(page
+                .accept(
+                    url.clone(),
+                    second,
+                    second_json,
+                    now + Duration::from_millis(7999)
+                )
+                .is_none());
+            assert!(page
+                .accept(
+                    url.clone(),
+                    second,
+                    second_json,
+                    now + Duration::from_secs(8)
+                )
+                .is_some());
         }
     }
 
