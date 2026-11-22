@@ -681,8 +681,10 @@ impl TetherWindow {
             .bg(palette.rail_bg)
             .child(
                 div()
+                    .debug_selector(|| "rail-chrome-top".into())
                     .h(px(CHROME_TOP))
                     .w_full()
+                    .flex_shrink_0()
                     .bg(palette.sidebar_bg)
                     .border_b_1()
                     .border_color(palette.hairline),
@@ -716,7 +718,8 @@ impl TetherWindow {
             self.view.title().into()
         };
         h_flex()
-            .h(px(52.))
+            .debug_selector(|| "command-header".into())
+            .h(px(CHROME_TOP))
             .gap(px(14.))
             .px_5()
             .flex_shrink_0()

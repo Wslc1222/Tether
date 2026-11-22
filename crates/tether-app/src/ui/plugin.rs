@@ -35,7 +35,7 @@ use crate::{
 };
 
 use super::{
-    icon_button, palette::Palette, pill, settings_card, toast::ToastKind, TetherWindow,
+    icon_button, palette::Palette, pill, settings_card, toast::ToastKind, TetherWindow, CHROME_TOP,
     PLUGIN_PANEL_WIDTH,
 };
 
@@ -138,9 +138,13 @@ impl TetherWindow {
             .border_color(palette.hairline)
             .child(
                 h_flex()
-                    .h(px(52.))
+                    .debug_selector(|| "plugin-panel-header".into())
+                    .h(px(CHROME_TOP))
+                    .flex_shrink_0()
                     .px_4()
                     .justify_between()
+                    .border_b_1()
+                    .border_color(palette.hairline)
                     .child(Label::new("插件面板").text_sm().font_semibold())
                     .child(
                         icon_button("close-plugin-panel", AppIcon::Close, "关闭插件面板")

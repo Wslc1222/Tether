@@ -1,7 +1,8 @@
 use gpui_kit::{point, px, size, MouseButton, TestAppContext, VisualTestContext};
 
 use super::{
-    parse_rail_order, reorder_rail, serialize_rail_order, TetherWindow, View, DEFAULT_RAIL_ORDER,
+    parse_rail_order, reorder_rail, serialize_rail_order, TetherWindow, View, CHROME_TOP,
+    DEFAULT_RAIL_ORDER,
 };
 
 #[test]
@@ -60,6 +61,44 @@ fn rail_order_round_trips_and_repairs_saved_slots() {
         ),
     ] {
         assert_eq!(parse_rail_order(raw), expected);
+    }
+}
+
+#[gpui_kit::test]
+fn chrome_top_bars_share_height_and_alignment(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        TetherWindow::loading(window, cx, View::Command, false)
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let assert_top_bars = |visual: &mut VisualTestContext, selectors: &[&'static str]| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        for &selector in selectors {
+            let bounds = visual
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("找不到顶栏 {selector}"));
+            assert_eq!(bounds.size.height, px(CHROME_TOP), "{selector}");
+            assert_eq!(bounds.top(), px(0.), "{selector}");
+        }
+    };
+
+    assert_top_bars(&mut visual, &["rail-chrome-top", "command-header"]);
+    handle
+        .update(&mut visual, |view, _, cx| {
+            view.plugin_panel_open = true;
+            cx.notify();
+        })
+        .unwrap();
+    assert_top_bars(
+        &mut visual,
+        &["rail-chrome-top", "command-header", "plugin-panel-header"],
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let brain_web = visual.debug_bounds("rail-item:brain_web").unwrap();
+        visual.simulate_click(brain_web.center(), Default::default());
+        assert_top_bars(&mut visual, &["rail-chrome-top", "brain-web-toolbar"]);
     }
 }
 

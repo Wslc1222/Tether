@@ -19,7 +19,7 @@ use crate::{
 
 use super::{
     bridge::connection_appearance, icon_button, motion::quiet_button, palette::Palette, status_dot,
-    toast::ToastKind, TetherWindow, View,
+    toast::ToastKind, TetherWindow, View, CHROME_TOP,
 };
 
 const SELECTION_KEY: &str = "SelectedBrainWeb";
@@ -262,7 +262,8 @@ impl TetherWindow {
             })
             .collect::<Vec<_>>();
         let toolbar = h_flex()
-            .h(px(40.))
+            .debug_selector(|| "brain-web-toolbar".into())
+            .h(px(CHROME_TOP))
             .min_w_0()
             .flex_shrink_0()
             .gap(px(12.))
