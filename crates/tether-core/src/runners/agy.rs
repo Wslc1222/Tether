@@ -8,10 +8,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{btree_map::Entry, BTreeMap, HashSet},
+    env, fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -22,7 +23,9 @@ mod acp;
 mod tests;
 
 #[derive(Default)]
-pub struct AgyRunner;
+pub struct AgyRunner {
+    model_thinking_levels: Mutex<BTreeMap<String, Vec<String>>>,
+}
 
 const MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -42,17 +45,24 @@ impl AgentRunner for AgyRunner {
             .as_deref()
             .and_then(|path| probe_models(path, MODEL_PROBE_TIMEOUT))
             .unwrap_or_default();
+        let settings =
+            env::home_dir().map(|home| home.join(".gemini/antigravity-cli/settings.json"));
         let ModelOptions {
             detected_models,
+            default_model,
+            default_thinking_level,
             thinking_levels,
             model_thinking_levels,
-        } = model_options(&ids);
+        } = model_options(&ids, settings.as_deref());
+        *self.model_thinking_levels.lock().unwrap() = model_thinking_levels.clone();
         RunnerInfo {
             id: self.id().into(),
             display_name: "Antigravity".into(),
             available: binary_path.is_some(),
             binary_path,
             detected_models,
+            default_model,
+            default_thinking_level,
             thinking_levels,
             model_thinking_levels,
             supports_images: self.supports_images(),
@@ -66,8 +76,15 @@ impl AgentRunner for AgyRunner {
         emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
     ) -> Result<RunnerOutcome, RunnerError> {
         let binary = binary_path().ok_or_else(|| RunnerError::BinaryNotFound(self.id().into()))?;
+        let model_thinking_levels = self.model_thinking_levels.lock().unwrap().clone();
         if !request.images.is_empty() {
-            return acp::run(&binary, &request, cancellation, emit);
+            return acp::run(
+                &binary,
+                &request,
+                &model_thinking_levels,
+                cancellation,
+                emit,
+            );
         }
         let Some(mut process) = CliProcess::spawn(
             prompt_command(&binary, &request),
@@ -78,7 +95,7 @@ impl AgentRunner for AgyRunner {
             return Ok(RunnerOutcome::Cancelled);
         };
         let output = BufReader::new(process.stdout.as_mut().expect("已配置 stdout 管道"));
-        let result = read_stream(output, cancellation, emit);
+        let result = read_stream(output, &model_thinking_levels, cancellation, emit);
         let status = process.wait_for_exit(Duration::from_secs(1))?;
         if cancellation.is_cancelled() {
             return Ok(RunnerOutcome::Cancelled);
@@ -149,7 +166,23 @@ fn split_model_effort(model: &str) -> Option<(&str, &str)> {
         .filter(|(base, effort)| !base.is_empty() && EFFORTS.contains(effort))
 }
 
-fn model_options(ids: &[String]) -> ModelOptions {
+fn resolve_model(
+    model: &str,
+    model_thinking_levels: &BTreeMap<String, Vec<String>>,
+) -> (String, Option<String>) {
+    // 目录中未归并的完整 ID 是固定模型，即使名称带有档位后缀。
+    match split_model_effort(model).filter(|_| !model_thinking_levels.contains_key(model)) {
+        Some((base, effort)) => (base.into(), Some(effort.into())),
+        None => (model.into(), None),
+    }
+}
+
+fn model_options(ids: &[String], settings_path: Option<&Path>) -> ModelOptions {
+    #[derive(Deserialize)]
+    struct Settings {
+        model: Option<String>,
+    }
+
     let mut variants = BTreeMap::<_, HashSet<_>>::new();
     for (base, effort) in ids.iter().filter_map(|id| split_model_effort(id)) {
         variants.entry(base).or_default().insert(effort);
@@ -183,8 +216,23 @@ fn model_options(ids: &[String]) -> ModelOptions {
         .filter(|effort| ids.is_empty() || variants.values().any(|levels| levels.contains(effort)))
         .map(str::to_owned)
         .collect();
+    let configured_model = settings_path
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|data| serde_json::from_slice::<Settings>(&data).ok())
+        .and_then(|settings| settings.model)
+        .filter(|model| !model.trim().is_empty());
+    let (default_model, default_thinking_level) = configured_model
+        .as_ref()
+        .or_else(|| ids.first())
+        .map(|id| {
+            let (model, level) = resolve_model(id, &model_thinking_levels);
+            (Some(model), level)
+        })
+        .unwrap_or_default();
     ModelOptions {
         detected_models,
+        default_model,
+        default_thinking_level,
         thinking_levels,
         model_thinking_levels,
     }
@@ -272,6 +320,7 @@ enum StreamEvent {
 struct Conversation {
     #[serde(alias = "session_id")]
     conversation_id: Option<String>,
+    model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -311,6 +360,7 @@ struct PrintResult {
 
 fn read_stream(
     output: impl BufRead,
+    model_thinking_levels: &BTreeMap<String, Vec<String>>,
     cancellation: &CancellationToken,
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
@@ -342,6 +392,18 @@ fn read_stream(
             }
         }
         match event {
+            StreamEvent::Init { init, .. } => {
+                if let Some(id) = init
+                    .and_then(|init| init.model)
+                    .filter(|id| !id.trim().is_empty())
+                {
+                    let (model, thinking_level) = resolve_model(&id, model_thinking_levels);
+                    emit(RunnerEvent::ResolvedOptions {
+                        model: Some(model),
+                        thinking_level,
+                    })?;
+                }
+            }
             StreamEvent::StepUpdate { step_update: step } => {
                 if let Some(text) = step.thinking_summary.filter(|text| !text.is_empty()) {
                     emit(RunnerEvent::Progress(SessionEventKind::ThoughtDelta {
@@ -416,7 +478,7 @@ fn read_stream(
                     )),
                 };
             }
-            StreamEvent::Init { .. } | StreamEvent::Unknown => {}
+            StreamEvent::Unknown => {}
         }
     }
     if cancellation.is_cancelled() {

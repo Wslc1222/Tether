@@ -597,6 +597,22 @@ impl TetherMcp {
                         .take(80)
                         .collect()
                 });
+            let model = args.model.filter(|value| !value.trim().is_empty());
+            let thinking_level = args
+                .thinking_level
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| match model.as_deref() {
+                    Some(model)
+                        if runner.detected_models.iter().any(|id| id == model)
+                            || runner.default_model.as_deref() == Some(model) =>
+                    {
+                        runner
+                            .default_thinking_level_for(Some(model))
+                            .map(str::to_owned)
+                    }
+                    Some(_) => None,
+                    None => runner.default_thinking_level.clone(),
+                });
             let session = runtime
                 .create_session(
                     &workspace.id,
@@ -605,8 +621,8 @@ impl TetherMcp {
                         brain_id: state.brain_id.clone(),
                     },
                     title,
-                    args.model,
-                    args.thinking_level,
+                    model.or_else(|| runner.default_model.clone()),
+                    thinking_level,
                 )
                 .map_err(runtime_error)?;
             let request_id = runtime

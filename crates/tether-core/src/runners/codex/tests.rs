@@ -50,7 +50,7 @@ fn streams_app_server_events_and_sends_read_only_turn_parameters() {
     let output = r#"
 {"id":"initialize","result":{"userAgent":"codex/0.171.0"}}
 {"method":"thread/started","params":{"thread":{"id":"codex-thread"}}}
-{"id":"thread","result":{"thread":{"id":"codex-thread"}}}
+{"id":"thread","result":{"thread":{"id":"codex-thread"},"model":"active-model","reasoningEffort":"xhigh"}}
 {"id":"turn","result":{"turn":{"id":"current","status":"inProgress"}}}
 {"method":"turn/started","params":{"threadId":"codex-thread","turn":{"id":"current","status":"inProgress"}}}
 {"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"unrelated","itemId":"stale","delta":"跳过旧事件"}}
@@ -82,12 +82,14 @@ fn streams_app_server_events_and_sends_read_only_turn_parameters() {
     );
     assert!(matches!(&events[..], [
         RunnerEvent::ExternalSessionId(id),
+        RunnerEvent::ResolvedOptions { model: Some(model), thinking_level: Some(level) },
         RunnerEvent::Progress(SessionEventKind::ThoughtDelta { text: thought }),
         RunnerEvent::Progress(SessionEventKind::ToolCall { ok: None, .. }),
         RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name, summary, ok: Some(true) }),
         RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: first }),
         RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: last }),
-    ] if id == "codex-thread" && thought == "先检查文件" && tool_name == "commandExecution"
+    ] if id == "codex-thread" && model == "active-model" && level == "xhigh"
+        && thought == "先检查文件" && tool_name == "commandExecution"
         && summary == "pwd" && first == "已经" && last == "核对完成"));
 
     let rpc: Vec<Value> = messages
@@ -122,7 +124,7 @@ fn resumes_existing_thread_without_history_payload_and_reports_file_changes() {
     request.access_mode = AccessMode::AutoExecute;
     let output = r#"
 {"id":"initialize","result":{}}
-{"id":"thread","result":{"thread":{"id":"existing","turns":[]}}}
+{"id":"thread","result":{"thread":{"id":"existing","turns":[]},"model":" ","reasoningEffort":"medium"}}
 {"id":"turn","result":{"turn":{"id":"t","status":"inProgress"}}}
 {"id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"existing","turnId":"t","itemId":"p"}}
 {"method":"item/completed","params":{"threadId":"existing","turnId":"t","item":{"id":"p","type":"fileChange","status":"completed","changes":[{"path":"src/main.rs","diff":"+fn example() {}"}]}}}
@@ -130,18 +132,29 @@ fn resumes_existing_thread_without_history_payload_and_reports_file_changes() {
 {"method":"turn/completed","params":{"threadId":"existing","turn":{"id":"t","status":"completed","error":null}}}
 "#;
     let mut messages = Vec::new();
+    let mut options = None;
     let outcome = run_rpc(
         &request,
         &mut messages,
         output_from(output),
         &CancellationToken::default(),
-        &mut |_| Ok(()),
+        &mut |event| {
+            if let RunnerEvent::ResolvedOptions {
+                model,
+                thinking_level,
+            } = event
+            {
+                options = Some((model, thinking_level));
+            }
+            Ok(())
+        },
     )
     .unwrap();
     assert!(
         matches!(outcome, RunnerOutcome::Completed { changed_files, .. }
         if changed_files == ["src/main.rs"])
     );
+    assert_eq!(options, Some((None, Some("medium".into()))));
     let rpc: Vec<Value> = messages
         .lines()
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
@@ -310,4 +323,36 @@ fn detects_cached_models_and_their_reasoning_levels() {
     assert_eq!(options.detected_models, ["config-model"]);
     assert!(options.model_thinking_levels.is_empty());
     assert_eq!(options.thinking_levels, fallback);
+}
+
+#[test]
+fn detects_configured_defaults_and_falls_back_to_the_matching_cached_model() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = Some(directory.path());
+    let config = directory.path().join("config.toml");
+    fs::write(
+        directory.path().join("models_cache.json"),
+        r#"{"models":[
+            {"slug":"first","default_reasoning_level":"medium"},
+            {"slug":"second","default_reasoning_level":"high"}
+        ]}"#,
+    )
+    .unwrap();
+    let options = detect_options(path);
+    assert_eq!(options.default_model.as_deref(), Some("first"));
+    assert_eq!(options.default_thinking_level.as_deref(), Some("medium"));
+
+    fs::write(&config, "model = 'second'").unwrap();
+    let options = detect_options(path);
+    assert_eq!(options.default_model.as_deref(), Some("second"));
+    assert_eq!(options.default_thinking_level.as_deref(), Some("high"));
+
+    fs::write(
+        &config,
+        "model = 'second'\nmodel_reasoning_effort = 'xhigh'",
+    )
+    .unwrap();
+    let options = detect_options(path);
+    assert_eq!(options.default_model.as_deref(), Some("second"));
+    assert_eq!(options.default_thinking_level.as_deref(), Some("xhigh"));
 }

@@ -44,7 +44,7 @@ use crate::{icons::AppIcon, plugin_worker::PluginWorker, state::ConsoleState};
 use self::{
     bridge::BridgeState,
     motion::quiet_button,
-    new_session::SessionDraft,
+    new_session::{DraftOptions, SessionDraft},
     palette::Palette,
     plugin::PluginsState,
     toast::{Toast, ToastKind},
@@ -94,6 +94,7 @@ pub(crate) struct TetherWindow {
     bridge: BridgeState,
     view: View,
     session_draft: Option<SessionDraft>,
+    last_draft_options: Option<DraftOptions>,
     workspace_path: Entity<InputState>,
     collapsed_workspaces: HashSet<String>,
     workspace_session_limits: HashMap<String, usize>,
@@ -204,6 +205,7 @@ impl TetherWindow {
             bridge: BridgeState::default(),
             view,
             session_draft: None,
+            last_draft_options: None,
             workspace_path,
             collapsed_workspaces: HashSet::new(),
             workspace_session_limits: HashMap::new(),
@@ -271,7 +273,9 @@ impl TetherWindow {
             self.timeline_scroll.max_offset().y + self.timeline_scroll.offset().y <= px(24.);
         let mut timeline_changed = false;
         let mut workspaces_changed = false;
+        let mut runners_changed = false;
         for event in events {
+            runners_changed |= matches!(&event, RuntimeEvent::RunnerListUpdated(_));
             workspaces_changed |= matches!(&event, RuntimeEvent::WorkspaceChanged);
             let visible_failure = match &event {
                 RuntimeEvent::SessionEventAppended(event)
@@ -313,6 +317,9 @@ impl TetherWindow {
             if let Some(message) = visible_failure {
                 self.toast(ToastKind::Warning, message, cx);
             }
+        }
+        if runners_changed {
+            self.validate_draft_options();
         }
         if workspaces_changed {
             if self.draft_workspace().is_none() {

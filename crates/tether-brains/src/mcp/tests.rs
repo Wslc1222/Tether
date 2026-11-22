@@ -377,9 +377,11 @@ impl AgentRunner for MockRunner {
             display_name: self.id().into(),
             binary_path: None,
             available: true,
-            detected_models: vec!["mock-model".into()],
-            thinking_levels: Vec::new(),
-            model_thinking_levels: Default::default(),
+            detected_models: vec!["mock-model".into(), "fixed-model".into()],
+            thinking_levels: vec!["high".into()],
+            default_model: Some("mock-model".into()),
+            default_thinking_level: Some("high".into()),
+            model_thinking_levels: [("fixed-model".into(), Vec::new())].into(),
             supports_images: false,
         }
     }
@@ -435,6 +437,65 @@ impl AgentRunner for MockRunner {
 
     fn terminal_handoff_command(&self, _: &str) -> Option<String> {
         None
+    }
+}
+
+#[tokio::test]
+async fn start_session_prefills_defaults_only_when_compatible_with_the_selected_model() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let events = runtime.subscribe();
+    let (started, mut calls) = async_mpsc::unbounded_channel();
+    runtime.register_runner(Arc::new(MockRunner {
+        id: "synthetic",
+        started,
+    }));
+    let handler = TetherMcp {
+        state: Arc::new(McpState {
+            runtime: runtime.clone(),
+            brain_id: "synthetic-brain".into(),
+            notifications: McpNotifications::default(),
+            recent: Mutex::default(),
+        }),
+        tool_router: TetherMcp::tool_router(),
+        notification_task: OnceLock::new(),
+        notify_info: Arc::new(AtomicBool::new(false)),
+    };
+    for (requested_model, requested_level, expected_model, expected_level) in [
+        (None, None, "mock-model", Some("high")),
+        (Some("fixed-model"), None, "fixed-model", None),
+        (None, Some("low"), "mock-model", Some("low")),
+    ] {
+        let result = handler
+            .start_session(Parameters(StartSession {
+                workspace_id: workspace.id.clone(),
+                runner_id: None,
+                prompt: "开始".into(),
+                title: None,
+                model: requested_model.map(str::to_owned),
+                thinking_level: requested_level.map(str::to_owned),
+            }))
+            .await
+            .unwrap();
+        let accepted = result.structured_content.unwrap();
+        let session_id = accepted["session_id"].as_str().unwrap();
+        let call = tokio::time::timeout(WAIT, calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call.request.session_id, session_id);
+        assert_eq!(call.request.model.as_deref(), Some(expected_model));
+        assert_eq!(call.request.thinking_level.as_deref(), expected_level);
+        assert!(events.try_iter().any(
+            |event| matches!(event, RuntimeEvent::SessionUpserted(session)
+            if session.id == session_id && session.status == SessionStatus::Idle
+                && session.model.as_deref() == Some(expected_model)
+                && session.thinking_level.as_deref() == expected_level)
+        ));
+        call.finish.send(true).unwrap();
     }
 }
 
@@ -503,7 +564,7 @@ async fn streamable_http_runs_a_brain_session_and_local_user_resumes_it() {
     let runners = client.call("list_runners", json!({})).await;
     assert_eq!(
         runners["runners"][1]["detected_models"],
-        json!(["mock-model"])
+        json!(["mock-model", "fixed-model"])
     );
     let accepted = client
         .call(

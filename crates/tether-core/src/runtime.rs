@@ -110,7 +110,7 @@ impl TetherRuntime {
 
     pub fn register_default_runners(&self) {
         self.register_runner(Arc::new(CodexRunner));
-        self.register_runner(Arc::new(AgyRunner));
+        self.register_runner(Arc::new(AgyRunner::default()));
     }
 
     /// 探测当前注册的 Runner 并广播结果。
@@ -482,25 +482,39 @@ impl TetherRuntime {
     ) -> Result<(), RuntimeError> {
         let mut state = self.inner.state.lock().unwrap();
         let mut session = state.session(session_id)?;
+        // 运行时只回填缺失选项，保留会话已选定的参数。
         match event {
             RunnerEvent::ExternalSessionId(id) if !id.is_empty() => {
-                if session.external_session_id.as_deref() != Some(&id) {
-                    session.external_session_id = Some(id);
-                    session.updated_at_ms = now_ms().max(session.updated_at_ms);
-                    state.store.update_session(&session)?;
-                    self.inner
-                        .bus
-                        .publish(RuntimeEvent::SessionUpserted(session));
+                if session.external_session_id.as_deref() == Some(&id) {
+                    return Ok(());
                 }
-                Ok(())
+                session.external_session_id = Some(id);
+            }
+            RunnerEvent::ResolvedOptions {
+                model,
+                thinking_level,
+            } => {
+                let model = model.filter(|_| session.model.is_none());
+                let thinking_level = thinking_level.filter(|_| session.thinking_level.is_none());
+                if model.is_none() && thinking_level.is_none() {
+                    return Ok(());
+                }
+                session.model = model.or(session.model);
+                session.thinking_level = thinking_level.or(session.thinking_level);
             }
             RunnerEvent::Progress(
                 kind @ (SessionEventKind::ThoughtDelta { .. }
                 | SessionEventKind::AssistantDelta { .. }
                 | SessionEventKind::ToolCall { .. }),
-            ) => self.record_event(&mut state.store, session, request_id, kind, None),
-            _ => Err(RuntimeError::InvalidRunnerEvent),
+            ) => return self.record_event(&mut state.store, session, request_id, kind, None),
+            _ => return Err(RuntimeError::InvalidRunnerEvent),
         }
+        session.updated_at_ms = now_ms().max(session.updated_at_ms);
+        state.store.update_session(&session)?;
+        self.inner
+            .bus
+            .publish(RuntimeEvent::SessionUpserted(session));
+        Ok(())
     }
 
     fn record_event(

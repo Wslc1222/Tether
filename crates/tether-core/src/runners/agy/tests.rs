@@ -2,15 +2,17 @@ use super::{super::request, *};
 
 #[test]
 fn falls_back_to_default_efforts_only_when_no_models_were_detected() {
-    let options = model_options(&[]);
+    let options = model_options(&[], None);
     assert!(options.detected_models.is_empty());
     assert!(options.model_thinking_levels.is_empty());
     assert_eq!(options.thinking_levels, EFFORTS);
 
-    let options = model_options(&["fixed-max".into(), "fixed-max".into()]);
+    let options = model_options(&["fixed-max".into(), "fixed-max".into()], None);
     assert_eq!(options.detected_models, ["fixed-max"]);
     assert!(options.model_thinking_levels["fixed-max"].is_empty());
     assert!(options.thinking_levels.is_empty());
+    assert_eq!(options.default_model.as_deref(), Some("fixed-max"));
+    assert_eq!(options.default_thinking_level, None);
 }
 
 #[test]
@@ -59,7 +61,9 @@ fn supplies_prompt_mode_model_effort_and_native_resume_arguments() {
         ]
     );
     assert_eq!(
-        AgyRunner.terminal_handoff_command("id's").unwrap(),
+        AgyRunner::default()
+            .terminal_handoff_command("id's")
+            .unwrap(),
         "agy --conversation 'id'\\''s'"
     );
 }
@@ -82,7 +86,7 @@ fn omits_effort_for_model_ids_with_an_embedded_effort() {
 fn decodes_streamed_response_thoughts_and_tool_lifecycle() {
     // init、step_update 与 result 的封装来自 headless 协议。
     let stream = r#"
-{"event":"init","conversation_id":"agy-session","init":{"cwd":"/work","permission_mode":"request-review"}}
+{"event":"init","conversation_id":"agy-session","init":{"cwd":"/work","permission_mode":"request-review","model":"active-model-high"}}
 {"event":"step_update","step_update":{"conversation_id":"agy-session","step_index":0,"state":"DONE","step_type":"user_input"}}
 {"event":"step_update","step_update":{"conversation_id":"agy-session","step_index":1,"state":"ACTIVE","step_type":"thinking","text_delta":"先检查文件"}}
 {"event":"step_update","step_update":{"conversation_id":"agy-session","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"pwd"}}}}
@@ -97,6 +101,7 @@ future CLI banner
     let mut events = Vec::new();
     let result = read_stream(
         stream.as_bytes(),
+        &BTreeMap::new(),
         &CancellationToken::default(),
         &mut |event| {
             events.push(event);
@@ -107,12 +112,14 @@ future CLI banner
     assert!(matches!(result, RunnerOutcome::Completed { .. }));
     assert!(matches!(&events[..], [
         RunnerEvent::ExternalSessionId(id),
+        RunnerEvent::ResolvedOptions { model: Some(model), thinking_level: Some(level) },
         RunnerEvent::Progress(SessionEventKind::ThoughtDelta { text: thought }),
         RunnerEvent::Progress(SessionEventKind::ToolCall { ok: None, .. }),
         RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name, summary, ok: Some(true) }),
         RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: first }),
         RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: second }),
-    ] if id == "agy-session" && thought == "先检查文件" && tool_name == "run_command"
+    ] if id == "agy-session" && model == "active-model" && level == "high"
+        && thought == "先检查文件" && tool_name == "run_command"
         && summary == "pwd" && first == "核对" && second == "完成。"));
 }
 
@@ -121,7 +128,7 @@ fn consumes_final_only_text_and_handles_failure_cancellation_and_missing_result(
     let output = br#"{"event":"result","result":{"session_id":"alternate","status":"SUCCESS","response":"final only"}}"#;
     let mut events = Vec::new();
     let token = CancellationToken::default();
-    read_stream(&output[..], &token, &mut |event| {
+    read_stream(&output[..], &BTreeMap::new(), &token, &mut |event| {
         events.push(event);
         Ok(())
     })
@@ -133,16 +140,22 @@ fn consumes_final_only_text_and_handles_failure_cancellation_and_missing_result(
 
     let error = r#"{"event":"result","result":{"status":"ERROR","error":"模型不可用"}}"#;
     assert!(matches!(
-        read_stream(error.as_bytes(), &token, &mut |_| Ok(())),
+        read_stream(error.as_bytes(), &BTreeMap::new(), &token, &mut |_| Ok(())),
         Err(RunnerError::Runtime(message)) if message == "模型不可用"
     ));
     let interrupted =
         br#"{"event":"result","result":{"status":"ERROR","finished_reason":"interrupted"}}"#;
     assert!(matches!(
-        read_stream(&interrupted[..], &token, &mut |_| Ok(())).unwrap(),
+        read_stream(&interrupted[..], &BTreeMap::new(), &token, &mut |_| Ok(())).unwrap(),
         RunnerOutcome::Cancelled
     ));
-    assert!(read_stream(&b"{\"event\":\"init\"}"[..], &token, &mut |_| Ok(())).is_err());
+    assert!(read_stream(
+        &b"{\"event\":\"init\"}"[..],
+        &BTreeMap::new(),
+        &token,
+        &mut |_| Ok(())
+    )
+    .is_err());
 }
 
 #[test]
@@ -191,7 +204,9 @@ fn groups_twenty_three_flat_model_entries_into_nine_choices() {
     ]}}}"#;
     let models = parse_model_output(output).unwrap();
     assert_eq!(models.len(), 23);
-    let options = model_options(&models);
+    let options = model_options(&models, None);
+    assert_eq!(options.default_model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(options.default_thinking_level.as_deref(), Some("high"));
     let standard = ["low", "medium", "high"].as_slice();
     let extended = ["low", "medium", "high", "xhigh"].as_slice();
     let expected = [
@@ -211,6 +226,17 @@ fn groups_twenty_three_flat_model_entries_into_nine_choices() {
         assert_eq!(options.model_thinking_levels[model], levels, "{model}");
     }
     assert_eq!(options.thinking_levels, extended);
+}
+
+#[test]
+fn configured_model_takes_precedence_over_the_first_catalog_entry() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join("settings.json");
+    fs::write(&settings, r#"{"model":"active-model-low"}"#).unwrap();
+    let ids = ["active-model-high".into(), "active-model-low".into()];
+    let options = model_options(&ids, Some(&settings));
+    assert_eq!(options.default_model.as_deref(), Some("active-model"));
+    assert_eq!(options.default_thinking_level.as_deref(), Some("low"));
 }
 
 #[cfg(unix)]
@@ -282,7 +308,7 @@ esac
         .unwrap();
     let output = BufReader::new(process.stdout.as_mut().unwrap());
     assert!(matches!(
-        read_stream(output, &token, &mut |_| Ok(())).unwrap(),
+        read_stream(output, &BTreeMap::new(), &token, &mut |_| Ok(())).unwrap(),
         RunnerOutcome::Completed { .. }
     ));
     assert!(process

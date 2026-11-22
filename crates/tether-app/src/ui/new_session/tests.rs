@@ -6,19 +6,21 @@ use std::{
 
 use tether_core::{
     AccessMode, AgentRunner, CancellationToken, ImageAttachment, RunnerError, RunnerEvent,
-    RunnerOutcome, RunnerRequest, SessionEventKind, SqliteStore, TetherRuntime,
+    RunnerOutcome, RunnerRequest, Session, SessionEventKind, SessionOrigin, SessionStatus,
+    SqliteStore, TetherRuntime, Workspace,
 };
 
 use gpui_kit::{
     component::{Theme, ThemeMode},
-    point, px, size, AppContext, EntityInputHandler, Focusable, MouseButton, TestAppContext,
-    VisualTestContext,
+    point, px, size, EntityInputHandler, Focusable, MouseButton, TestAppContext, VisualTestContext,
 };
 
-use super::{thinking_label, DraftOptions, RunnerInfo, TetherWindow, View};
+use super::{
+    missing_composer_requirement, thinking_label, DraftOptions, RunnerInfo, TetherWindow, View,
+};
 use crate::state::ConsoleState;
 
-struct TestRunner(mpsc::Sender<RunnerRequest>);
+pub(in crate::ui) struct TestRunner(pub(in crate::ui) mpsc::Sender<RunnerRequest>);
 
 impl AgentRunner for TestRunner {
     fn id(&self) -> &'static str {
@@ -33,6 +35,8 @@ impl AgentRunner for TestRunner {
             available: true,
             detected_models: vec!["test-model".into()],
             thinking_levels: vec!["high".into()],
+            default_model: None,
+            default_thinking_level: None,
             model_thinking_levels: Default::default(),
             supports_images: self.supports_images(),
         }
@@ -65,7 +69,10 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let (sent, calls) = mpsc::channel();
     let runner = Arc::new(TestRunner(sent));
-    let runners = vec![runner.detect()];
+    let mut info = runner.detect();
+    info.default_model = Some("test-model".into());
+    info.default_thinking_level = Some("high".into());
+    let runners = vec![info];
     runtime.register_runner(runner);
     let directory = tempfile::tempdir().unwrap();
     let workspace = runtime
@@ -95,19 +102,59 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
             let id = view.composer_id().unwrap().to_owned();
             let input = view.draft(&id, window, cx);
             assert!(input.read(cx).focus_handle(cx).is_focused(window));
-            view.submit_prompt(window, cx);
-            assert!(runtime.list_sessions().unwrap().is_empty());
-            let draft = view.session_draft.as_mut().unwrap();
-            draft.options.model = Some("test-model".into());
-            draft.options.thinking_level = Some("high".into());
+            assert!(view.session_draft.as_ref().unwrap().options.model.is_none());
             input.update(cx, |input, cx| input.set_value(&text, window, cx));
             id
         })
         .unwrap();
 
-    cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let send = visual.debug_bounds("composer-action").unwrap();
+    assert!(visual.debug_bounds("思考程度").is_none());
+    visual.simulate_click(send.center(), Default::default());
+    handle
+        .update(cx, |view, _, _| assert!(view.toast.is_none()))
         .unwrap();
-    cx.simulate_keystrokes(handle.into(), "enter");
+    visual.simulate_keystrokes("enter");
+    handle
+        .update(cx, |view, window, cx| {
+            assert!(view.toast.take().is_some());
+            view.submit_new_session(&text, window, cx);
+            assert!(view.toast.take().is_some());
+            assert!(runtime.list_sessions().unwrap().is_empty());
+            assert_eq!(view.drafts[&draft_id].read(cx).value().as_ref(), text);
+        })
+        .unwrap();
+
+    let model = visual.debug_bounds("模型").unwrap();
+    visual.simulate_click(model.center(), Default::default());
+    visual.simulate_keystrokes("down enter");
+    handle
+        .update(cx, |view, _, _| {
+            let draft = view.session_draft.as_ref().unwrap();
+            assert_eq!(draft.options.model.as_deref(), Some("test-model"));
+            assert_eq!(draft.options.thinking_level, None);
+        })
+        .unwrap();
+
+    let send = visual.debug_bounds("composer-action").unwrap();
+    visual.simulate_click(send.center(), Default::default());
+    handle
+        .update(cx, |view, _, _| assert!(view.toast.is_none()))
+        .unwrap();
+    visual.simulate_keystrokes("enter");
+    handle
+        .update(cx, |view, _, _| {
+            assert!(view.toast.take().is_some());
+            assert!(runtime.list_sessions().unwrap().is_empty());
+        })
+        .unwrap();
+
+    let thinking = visual.debug_bounds("思考程度").unwrap();
+    visual.simulate_click(thinking.center(), Default::default());
+    visual.simulate_keystrokes("down enter");
+    let send = visual.debug_bounds("composer-action").unwrap();
+    visual.simulate_click(send.center(), Default::default());
 
     handle
         .update(cx, |view, window, cx| {
@@ -174,11 +221,15 @@ fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut Test
     let model = "test-a-very-long-model-name-for-the-composer-toolbar";
     runner.display_name = "测试一个名称很长的执行器".into();
     runner.detected_models = vec![model.into()];
+    runner.default_model = Some(model.into());
+    runner.default_thinking_level = Some("high".into());
     let other_runner = RunnerInfo {
         id: "other".into(),
         display_name: "其他执行器".into(),
-        detected_models: vec![],
+        detected_models: vec![model.into()],
         thinking_levels: vec!["low".into()],
+        default_model: None,
+        default_thinking_level: None,
         supports_images: false,
         ..runner.clone()
     };
@@ -188,10 +239,12 @@ fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut Test
         view.state = ConsoleState::load(&runtime).unwrap();
         view.state.runners = vec![runner, other_runner];
         view.runtime = Some(runtime);
+        view.last_draft_options = Some(DraftOptions {
+            runner_id: Some("test-runner".into()),
+            model: Some(model.into()),
+            thinking_level: Some("high".into()),
+        });
         view.begin_session(window, cx);
-        let draft = view.session_draft.as_mut().unwrap();
-        draft.options.model = Some(model.into());
-        draft.options.thinking_level = Some("high".into());
         view
     });
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
@@ -221,9 +274,18 @@ fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut Test
         .update(cx, |view, _, _| {
             let draft = view.session_draft.as_ref().unwrap();
             assert_eq!(draft.options.runner_id.as_deref(), Some("other"));
-            assert_eq!(draft.options.model, None);
+            assert_eq!(draft.options.model.as_deref(), Some(model));
             assert_eq!(draft.options.thinking_level, None);
-            assert!(!view.draft_runner(draft).unwrap().supports_images);
+            let runner = view.draft_runner(draft).unwrap();
+            assert!(!runner.supports_images);
+            let remembered = view.last_draft_options.as_ref().unwrap();
+            assert_eq!(remembered.runner_id.as_deref(), Some("other"));
+            assert_eq!(remembered.model.as_deref(), Some(model));
+            assert_eq!(remembered.thinking_level, None);
+            assert_eq!(
+                missing_composer_requirement(Some(runner), Some(model), None, true),
+                Some("请先选择思考程度"),
+            );
         })
         .unwrap();
 }
@@ -247,11 +309,9 @@ fn draft_composer_accepts_ime_after_model_menu_closes(cx: &mut TestAppContext) {
         view
     });
 
-    for keys in [Some("down down enter"), Some("escape"), None] {
+    for keys in [Some("down enter"), Some("escape"), None] {
         // 菜单打开前没有可恢复的焦点时，也必须主动聚焦当前草稿。
-        handle
-            .update(cx, |_, window, cx| window.blur(cx))
-            .unwrap();
+        handle.update(cx, |_, window, cx| window.blur(cx)).unwrap();
         let mut visual = VisualTestContext::from_window(handle.into(), cx);
         let model = visual.debug_bounds("模型").unwrap();
         visual.simulate_click(model.center(), Default::default());
@@ -285,9 +345,7 @@ fn draft_composer_accepts_ime_after_model_menu_closes(cx: &mut TestAppContext) {
             .unwrap();
     }
 
-    handle
-        .update(cx, |_, window, cx| window.blur(cx))
-        .unwrap();
+    handle.update(cx, |_, window, cx| window.blur(cx)).unwrap();
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     let card = visual.debug_bounds("composer").unwrap();
     visual.simulate_click(
@@ -311,7 +369,7 @@ fn composer_switches_models_clears_incompatible_effort_and_hides_fixed_options(
     let workspace = runtime
         .add_workspace(directory.path(), AccessMode::ReadOnly)
         .unwrap();
-    let (sent, _) = mpsc::channel();
+    let (sent, calls) = mpsc::channel();
     let runner = Arc::new(TestRunner(sent));
     let mut info = runner.detect();
     info.detected_models = vec!["test-model".into(), "low-only".into(), "fixed".into()];
@@ -338,7 +396,7 @@ fn composer_switches_models_clears_incompatible_effort_and_hides_fixed_options(
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     let model = visual.debug_bounds("模型").unwrap();
     visual.simulate_mouse_down(model.center(), MouseButton::Left, Default::default());
-    visual.simulate_keystrokes("down down down enter");
+    visual.simulate_keystrokes("down down enter");
     handle
         .update(cx, |view, _, _| {
             let options = &view.session_draft.as_ref().unwrap().options;
@@ -349,7 +407,7 @@ fn composer_switches_models_clears_incompatible_effort_and_hides_fixed_options(
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     let thinking = visual.debug_bounds("思考程度").unwrap();
     visual.simulate_mouse_down(thinking.center(), MouseButton::Left, Default::default());
-    visual.simulate_keystrokes("down down enter");
+    visual.simulate_keystrokes("down enter");
     handle
         .update(cx, |view, _, _| {
             let options = &view.session_draft.as_ref().unwrap().options;
@@ -361,10 +419,10 @@ fn composer_switches_models_clears_incompatible_effort_and_hides_fixed_options(
         .create_session(
             &workspace.id,
             "test-runner",
-            tether_core::SessionOrigin::Local,
+            SessionOrigin::Local,
             "空闲会话",
-            Some("test-model".into()),
-            Some("high".into()),
+            None,
+            None,
         )
         .unwrap();
     let id = session.id.clone();
@@ -372,17 +430,47 @@ fn composer_switches_models_clears_incompatible_effort_and_hides_fixed_options(
         .update(cx, |view, window, cx| {
             view.state.upsert_session(session);
             view.select_session(&id, window, cx);
+            view.drafts[&id].update(cx, |input, cx| input.set_value("继续", window, cx));
+            view.submit_prompt(window, cx);
+            assert!(view.toast.take().is_some());
+            assert!(runtime.list_session_events(&id).unwrap().is_empty());
         })
         .unwrap();
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    assert!(visual.debug_bounds("思考程度").is_some());
+    assert!(visual.debug_bounds("思考程度").is_none());
     let model = visual.debug_bounds("模型").unwrap();
-    visual.simulate_mouse_down(model.center(), MouseButton::Left, Default::default());
-    visual.simulate_keystrokes("down down down down enter");
+    visual.simulate_click(model.center(), Default::default());
+    visual.simulate_keystrokes("down enter");
+    assert!(visual.debug_bounds("思考程度").is_some());
+    visual.simulate_keystrokes("enter");
+    handle
+        .update(cx, |view, _, _| {
+            assert!(view.toast.take().is_some());
+            assert!(runtime.list_session_events(&id).unwrap().is_empty());
+        })
+        .unwrap();
+
+    let model = visual.debug_bounds("模型").unwrap();
+    visual.simulate_click(model.center(), Default::default());
+    visual.simulate_keystrokes("down down down enter");
     assert!(visual.debug_bounds("思考程度").is_none());
     let persisted = runtime.get_session(&id).unwrap().unwrap();
     assert_eq!(persisted.model.as_deref(), Some("fixed"));
     assert_eq!(persisted.thinking_level, None);
+    let send = visual.debug_bounds("composer-action").unwrap();
+    visual.simulate_click(send.center(), Default::default());
+    let request = calls.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(request.prompt, "继续");
+    assert_eq!(request.model.as_deref(), Some("fixed"));
+    assert_eq!(request.thinking_level, None);
+    handle
+        .update(cx, |view, window, cx| {
+            view.begin_session(window, cx);
+            let draft = view.session_draft.as_ref().unwrap();
+            assert_eq!(draft.options.model.as_deref(), Some("fixed"));
+            assert_eq!(draft.options.thinking_level, None);
+        })
+        .unwrap();
 }
 
 #[test]
@@ -399,13 +487,15 @@ fn switching_draft_runner_keeps_only_compatible_options() {
         available: true,
         detected_models: vec!["other-model".into()],
         thinking_levels: vec!["high".into()],
+        default_model: None,
+        default_thinking_level: None,
         model_thinking_levels: Default::default(),
         supports_images: false,
     };
     let switched = options.for_runner(&runner);
     assert_eq!(switched.runner_id.as_deref(), Some("next"));
     assert_eq!(switched.model, None);
-    assert_eq!(switched.thinking_level.as_deref(), Some("high"));
+    assert_eq!(switched.thinking_level, None);
 
     runner.detected_models = vec!["model".into()];
     runner
@@ -419,15 +509,117 @@ fn switching_draft_runner_keeps_only_compatible_options() {
 #[test]
 fn displays_compact_thinking_labels_and_preserves_new_values() {
     for (level, label) in [
-        (None, "思考 · 默认"),
-        (Some("low"), "低"),
-        (Some("medium"), "中"),
-        (Some("high"), "高"),
-        (Some("xhigh"), "极高"),
-        (Some("max"), "最高"),
-        (Some("ultra"), "极限"),
-        (Some("minimal"), "minimal"),
+        ("low", "低"),
+        ("medium", "中"),
+        ("high", "高"),
+        ("xhigh", "极高"),
+        ("max", "最高"),
+        ("ultra", "极限"),
+        ("minimal", "minimal"),
     ] {
         assert_eq!(thinking_label(level), label);
     }
+}
+
+#[test]
+fn composer_requires_available_runner_and_compatible_options() {
+    let (sent, _) = mpsc::channel();
+    let mut runner = TestRunner(sent).detect();
+    runner.detected_models.push("fixed".into());
+    runner.model_thinking_levels.insert("fixed".into(), vec![]);
+    assert_eq!(
+        missing_composer_requirement(None, None, None, true),
+        Some("暂无可用执行器")
+    );
+    for (model, level, expected) in [
+        (None, None, Some("请先选择模型")),
+        (Some("unknown"), Some("high"), Some("请先选择模型")),
+        (Some("test-model"), None, Some("请先选择思考程度")),
+        (Some("test-model"), Some("low"), Some("请先选择思考程度")),
+        (Some("test-model"), Some("high"), None),
+        (Some("fixed"), None, None),
+    ] {
+        assert_eq!(
+            missing_composer_requirement(Some(&runner), model, level, true),
+            expected
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn initializes_draft_from_most_recent_updated_local_session_with_a_model(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open_in_memory().unwrap();
+    let (sent, _) = mpsc::channel();
+    let mut runner = TestRunner(sent).detect();
+    runner.detected_models.push("newer-model".into());
+    let workspace = Workspace {
+        id: "test-workspace".into(),
+        name: "测试工作区".into(),
+        path: directory.path().to_owned(),
+        access_mode: AccessMode::ReadOnly,
+        default_runner: None,
+    };
+    store.create_workspace(&workspace).unwrap();
+    for (id, origin, model, created, updated) in [
+        (
+            "recently-updated",
+            SessionOrigin::Local,
+            Some("test-model"),
+            1,
+            4,
+        ),
+        (
+            "recently-created",
+            SessionOrigin::Local,
+            Some("newer-model"),
+            2,
+            2,
+        ),
+        ("no-model", SessionOrigin::Local, None, 5, 5),
+        (
+            "remote",
+            SessionOrigin::Brain {
+                brain_id: "test-brain".into(),
+            },
+            Some("newer-model"),
+            6,
+            6,
+        ),
+    ] {
+        store
+            .create_session(&Session {
+                id: id.into(),
+                title: id.into(),
+                workspace_id: workspace.id.clone(),
+                runner_id: runner.id.clone(),
+                origin,
+                status: SessionStatus::Idle,
+                external_session_id: None,
+                model: model.map(str::to_owned),
+                thinking_level: Some("high".into()),
+                unread: false,
+                created_at_ms: created,
+                updated_at_ms: updated,
+            })
+            .unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state.runners = vec![runner];
+        view.runtime = Some(runtime);
+        view.begin_session(window, cx);
+        view
+    });
+    handle
+        .update(cx, |view, _, _| {
+            let options = &view.session_draft.as_ref().unwrap().options;
+            assert_eq!(options.runner_id.as_deref(), Some("test-runner"));
+            assert_eq!(options.model.as_deref(), Some("test-model"));
+            assert_eq!(options.thinking_level.as_deref(), Some("high"));
+        })
+        .unwrap();
 }

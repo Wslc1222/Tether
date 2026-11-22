@@ -27,6 +27,10 @@ pub struct RunnerInfo {
     pub binary_path: Option<PathBuf>,
     pub available: bool,
     pub detected_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking_level: Option<String>,
     #[serde(default)]
     pub thinking_levels: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -38,8 +42,16 @@ pub struct RunnerInfo {
 impl RunnerInfo {
     pub fn thinking_levels_for(&self, model: Option<&str>) -> &[String] {
         model
+            .or(self.default_model.as_deref())
             .and_then(|id| self.model_thinking_levels.get(id))
             .unwrap_or(&self.thinking_levels)
+    }
+
+    pub fn default_thinking_level_for(&self, model: Option<&str>) -> Option<&str> {
+        self.default_thinking_level
+            .as_ref()
+            .filter(|level| self.thinking_levels_for(model).contains(level))
+            .map(String::as_str)
     }
 }
 
@@ -62,6 +74,10 @@ pub struct RunnerRequest {
 #[derive(Debug)]
 pub enum RunnerEvent {
     ExternalSessionId(String),
+    ResolvedOptions {
+        model: Option<String>,
+        thinking_level: Option<String>,
+    },
     /// 支持思考摘要、回复正文与工具调用。
     Progress(SessionEventKind),
 }
@@ -107,11 +123,17 @@ mod tests {
             "thinking_levels": ["low", "high"]
         }))
         .unwrap();
+        assert_eq!(runner.default_model, None);
+        assert_eq!(runner.default_thinking_level, None);
         assert!(runner.model_thinking_levels.is_empty());
-        assert!(serde_json::to_value(&runner)
-            .unwrap()
-            .get("model_thinking_levels")
-            .is_none());
+        let info = serde_json::to_value(&runner).unwrap();
+        for field in [
+            "default_model",
+            "default_thinking_level",
+            "model_thinking_levels",
+        ] {
+            assert!(info.get(field).is_none());
+        }
 
         runner.model_thinking_levels = BTreeMap::from([
             ("configurable".into(), vec!["high".into()]),

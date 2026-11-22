@@ -31,6 +31,7 @@ fn scripted_rpc(
     let mut events = Vec::new();
     let result = run_rpc(
         request,
+        &BTreeMap::new(),
         &mut input,
         output,
         &CancellationToken::default(),
@@ -116,6 +117,54 @@ fn new_session_sends_native_image_and_streams_text_thoughts_and_tool_results() {
             }}}),
         ]
     );
+}
+
+#[test]
+fn reports_effective_options_from_new_resume_and_model_selection() {
+    let mut request = request();
+    request.model = None;
+    request.thinking_level = None;
+    let prefix = r#"{"id":1,"result":{}}"#;
+    let suffix = r#"{"id":6,"result":{"stopReason":"end_turn"}}"#;
+    for (session_id, response, method, effort) in [
+        (
+            None,
+            r#"{"id":2,"result":{"sessionId":"native","configOptions":[{"id":"model","currentValue":"active-model"},{"id":"thought_level","currentValue":"xhigh"}],"models":{"currentModelId":"other"}}}"#,
+            "session/new",
+            "xhigh",
+        ),
+        (
+            Some("native".into()),
+            r#"{"id":2,"result":{"models":{"currentModelId":"active-model-high"}}}"#,
+            "session/resume",
+            "high",
+        ),
+    ] {
+        request.external_session_id = session_id;
+        let script = format!("{prefix}\n{response}\n{{\"id\":3,\"result\":{{}}}}\n{suffix}");
+        let (outcome, messages, events) = scripted_rpc(&request, &script);
+        assert!(matches!(outcome.unwrap(), RunnerOutcome::Completed { .. }));
+        assert_eq!(messages[1]["method"], method);
+        assert!(matches!(&events[..], [
+            RunnerEvent::ExternalSessionId(id),
+            RunnerEvent::ResolvedOptions {model: Some(model), thinking_level: Some(level)}
+        ] if id == "native" && model == "active-model" && level == effort));
+    }
+
+    request.model = Some("new-model".into());
+    let script = format!(
+        "{prefix}\n{}\n{suffix}",
+        r#"{"id":2,"result":{"models":{"currentModelId":"active-model-high"}}}
+{"id":3,"result":{}}
+{"id":4,"result":{"configOptions":[{"id":"model","currentValue":"new-model"},{"id":"thought_level","currentValue":"low"}]}}"#
+    );
+    let (outcome, _, events) = scripted_rpc(&request, &script);
+    assert!(matches!(outcome.unwrap(), RunnerOutcome::Completed { .. }));
+    assert!(matches!(&events[..], [
+        RunnerEvent::ExternalSessionId(_),
+        RunnerEvent::ResolvedOptions {model: Some(previous), thinking_level: None},
+        RunnerEvent::ResolvedOptions {model: Some(model), thinking_level: Some(level)}
+    ] if previous == "active-model" && model == "new-model" && level == "low"));
 }
 
 #[test]
@@ -276,7 +325,7 @@ printf '%s\n' '{"id":6,"result":{"stopReason":"cancelled"}}'
 "#,
     );
     let token = CancellationToken::default();
-    let result = run(&binary, &request, &token, &mut |event| {
+    let result = run(&binary, &request, &BTreeMap::new(), &token, &mut |event| {
         if matches!(
             event,
             RunnerEvent::Progress(SessionEventKind::ThoughtDelta { .. })

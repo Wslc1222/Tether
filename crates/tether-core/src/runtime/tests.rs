@@ -33,6 +33,8 @@ impl AgentRunner for MockRunner {
             available: true,
             detected_models: vec!["test-model".into()],
             thinking_levels: Vec::new(),
+            default_model: None,
+            default_thinking_level: None,
             model_thinking_levels: Default::default(),
             supports_images: self.supports_images(),
         }
@@ -48,6 +50,10 @@ impl AgentRunner for MockRunner {
             "native-{}",
             request.session_id
         )))?;
+        emit(RunnerEvent::ResolvedOptions {
+            model: Some("resolved-model".into()),
+            thinking_level: Some("xhigh".into()),
+        })?;
         emit(RunnerEvent::Progress(SessionEventKind::ThoughtDelta {
             text: "检查工作区".into(),
         }))?;
@@ -129,6 +135,52 @@ fn updates_idle_session_options_in_storage_and_broadcasts_them() {
         .update_session_options(&session.id, Some(" \t\n".into()), Some("  ".into()))
         .unwrap();
     assert_eq!((cleared.model, cleared.thinking_level), (None, None));
+}
+
+#[test]
+fn persists_and_broadcasts_resolved_options_without_overwriting_explicit_choices() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("test.db");
+    let runtime = TetherRuntime::new(SqliteStore::open(&database).unwrap()).unwrap();
+    let (started, calls) = mpsc::channel();
+    runtime.register_runner(Arc::new(MockRunner(started, false)));
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let events = runtime.subscribe();
+
+    for model in [None, Some("selected-model".to_owned())] {
+        let session = runtime
+            .create_session(
+                &workspace.id,
+                "mock",
+                SessionOrigin::Local,
+                "测试会话",
+                model.clone(),
+                None,
+            )
+            .unwrap();
+        runtime.send_prompt(&session.id, "本地", "开始").unwrap();
+        let call = calls.recv_timeout(WAIT).unwrap();
+        assert_eq!(call.request.model, model);
+        assert_eq!(call.request.thinking_level, None);
+        let expected_model = model.as_deref().unwrap_or("resolved-model");
+        next_event(&events, |event| {
+            matches!(event, RuntimeEvent::SessionUpserted(updated)
+                if updated.id == session.id && updated.status == SessionStatus::Running
+                    && updated.model.as_deref() == Some(expected_model)
+                    && updated.thinking_level.as_deref() == Some("xhigh"))
+        });
+        let stored = SqliteStore::open(&database)
+            .unwrap()
+            .get_session(&session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.model.as_deref(), Some(expected_model));
+        assert_eq!(stored.thinking_level.as_deref(), Some("xhigh"));
+        call.finish.send(Finish::Success).unwrap();
+        wait_status(&events, &session.id, SessionStatus::Completed);
+    }
 }
 
 #[test]

@@ -18,7 +18,7 @@ use crate::icons::AppIcon;
 
 use super::{palette::Palette, toast::ToastKind, TetherWindow, View};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct DraftOptions {
     pub(super) runner_id: Option<String>,
     pub(super) model: Option<String>,
@@ -31,14 +31,26 @@ impl DraftOptions {
             .model
             .clone()
             .filter(|model| runner.detected_models.contains(model));
-        let thinking_level = self
-            .thinking_level
-            .clone()
-            .filter(|level| runner.thinking_levels_for(model.as_deref()).contains(level));
+        let thinking_level = model.as_deref().and_then(|model| {
+            self.thinking_level
+                .as_ref()
+                .filter(|level| runner.thinking_levels_for(Some(model)).contains(level))
+                .cloned()
+        });
         Self {
             runner_id: Some(runner.id.clone()),
             model,
             thinking_level,
+        }
+    }
+}
+
+impl From<&Session> for DraftOptions {
+    fn from(session: &Session) -> Self {
+        Self {
+            runner_id: Some(session.runner_id.clone()),
+            model: session.model.clone(),
+            thinking_level: session.thinking_level.clone(),
         }
     }
 }
@@ -60,7 +72,8 @@ impl TetherWindow {
         if self.runtime.is_none() {
             return;
         }
-        if self.session_draft.is_none() {
+        let new_draft = self.session_draft.is_none();
+        if new_draft {
             let Some(workspace_id) = self
                 .state
                 .active()
@@ -69,25 +82,28 @@ impl TetherWindow {
             else {
                 return;
             };
-            let options = self
-                .state
-                .sessions
-                .iter()
-                .map(|row| &row.session)
-                .filter(|session| session.origin == SessionOrigin::Local)
-                .max_by_key(|session| session.created_at_ms)
-                .map(|session| DraftOptions {
-                    runner_id: Some(session.runner_id.clone()),
-                    model: session.model.clone(),
-                    thinking_level: session.thinking_level.clone(),
-                })
-                .unwrap_or_default();
             self.session_draft = Some(SessionDraft {
                 id: Uuid::new_v4().to_string(),
                 workspace_id: workspace_id.clone(),
-                options,
+                options: DraftOptions::default(),
             });
         }
+        if new_draft || self.state.active().is_some() {
+            let options = self.last_draft_options.get_or_insert_with(|| {
+                self.state
+                    .sessions
+                    .iter()
+                    .map(|row| &row.session)
+                    .filter(|session| {
+                        session.origin == SessionOrigin::Local && session.model.is_some()
+                    })
+                    .max_by_key(|session| (session.updated_at_ms, session.created_at_ms))
+                    .map(DraftOptions::from)
+                    .unwrap_or_default()
+            });
+            self.session_draft.as_mut().unwrap().options = options.clone();
+        }
+        self.validate_draft_options();
         self.state.clear_selection();
         self.set_view(View::Command, window, cx);
         self.focus_composer(window, cx);
@@ -113,6 +129,16 @@ impl TetherWindow {
             .or_else(|| available.clone().next())
     }
 
+    pub(super) fn validate_draft_options(&mut self) {
+        if let Some(options) = self
+            .session_draft
+            .as_ref()
+            .and_then(|draft| Some(draft.options.for_runner(self.draft_runner(draft)?)))
+        {
+            self.session_draft.as_mut().unwrap().options = options;
+        }
+    }
+
     pub(super) fn submit_new_session(
         &mut self,
         text: &str,
@@ -122,6 +148,17 @@ impl TetherWindow {
         let (Some(runtime), Some(draft)) = (&self.runtime, &self.session_draft) else {
             return;
         };
+        let runner = self.draft_runner(draft);
+        if let Some(reason) = missing_composer_requirement(
+            runner,
+            draft.options.model.as_deref(),
+            draft.options.thinking_level.as_deref(),
+            true,
+        ) {
+            self.toast(ToastKind::Warning, reason, cx);
+            return;
+        }
+        let Some(runner) = runner else { return };
         let has_images = self
             .draft_images
             .get(&draft.id)
@@ -129,9 +166,6 @@ impl TetherWindow {
         if text.trim().is_empty() && !has_images {
             return;
         }
-        let Some(runner) = self.draft_runner(draft) else {
-            return;
-        };
         if has_images && !runner.supports_images {
             self.toast(ToastKind::Warning, "当前执行器不支持图片", cx);
             return;
@@ -168,6 +202,9 @@ impl TetherWindow {
         let result = self
             .state
             .submit_prompt_with_images(runtime, text, &mut images);
+        if matches!(result, Ok(true)) {
+            self.last_draft_options = Some(options);
+        }
         let input = self.draft(&id, window, cx);
         input.update(cx, |input, cx| {
             if result.is_err() {
@@ -289,7 +326,7 @@ impl TetherWindow {
                 } else {
                     workspace.name.clone()
                 };
-                (Some(workspace.id.clone()), label.into())
+                (workspace.id.clone(), label.into())
             })
             .collect();
         Some(composer_choice(
@@ -300,8 +337,8 @@ impl TetherWindow {
             choices,
             false,
             |view, value, cx| {
-                if let (Some(draft), Some(workspace_id)) = (&mut view.session_draft, value) {
-                    draft.workspace_id = workspace_id;
+                if let Some(draft) = &mut view.session_draft {
+                    draft.workspace_id = value;
                     cx.notify();
                 }
             },
@@ -317,15 +354,17 @@ impl TetherWindow {
         cx: &Context<Self>,
     ) -> Div {
         let draft = self.session_draft.as_ref().filter(|_| session.is_none());
-        let draft_options = draft
-            .zip(runner)
-            .map(|(draft, runner)| draft.options.for_runner(runner));
         let (model, level) = session
             .map(|session| (session.model.as_deref(), session.thinking_level.as_deref()))
             .or_else(|| {
-                draft_options
-                    .as_ref()
-                    .map(|options| (options.model.as_deref(), options.thinking_level.as_deref()))
+                draft.zip(runner).map(|(draft, runner)| {
+                    (
+                        draft.options.model.as_deref().filter(|model| {
+                            runner.detected_models.iter().any(|item| item == model)
+                        }),
+                        draft.options.thinking_level.as_deref(),
+                    )
+                })
             })
             .unwrap_or_default();
         let runner_title: SharedString = if let Some(runner) = runner {
@@ -342,7 +381,7 @@ impl TetherWindow {
             .runners
             .iter()
             .filter(|runner| draft.is_some() && runner.available)
-            .map(|runner| (Some(runner.id.clone()), runner.display_name.clone().into()))
+            .map(|runner| (runner.id.clone(), runner.display_name.clone().into()))
             .collect();
         let runner_control = if runners.len() > 1 {
             composer_choice(
@@ -353,11 +392,15 @@ impl TetherWindow {
                 runners,
                 false,
                 |view, value, cx| {
-                    if let Some(runner) = view.state.runners.iter().find(|runner| {
-                        value.as_deref() == Some(runner.id.as_str()) && runner.available
-                    }) {
+                    if let Some(runner) = view
+                        .state
+                        .runners
+                        .iter()
+                        .find(|runner| value == runner.id && runner.available)
+                    {
                         if let Some(draft) = &mut view.session_draft {
                             draft.options = draft.options.for_runner(runner);
+                            view.last_draft_options = Some(draft.options.clone());
                             cx.notify();
                         }
                     }
@@ -376,49 +419,42 @@ impl TetherWindow {
         };
 
         let running = session.is_some_and(|session| session.status == SessionStatus::Running);
-        let mut models = vec![(None, "默认模型".into())];
-        models.extend(
-            runner
-                .into_iter()
-                .flat_map(|runner| &runner.detected_models)
-                .map(|model| (Some(model.clone()), model.clone().into())),
-        );
-        let model_locked = running || (models.len() == 1 && model.is_none());
+        let models: Vec<_> = runner
+            .into_iter()
+            .flat_map(|runner| &runner.detected_models)
+            .map(|model| (model.clone(), model.clone().into()))
+            .collect();
         let model_control = composer_choice(
             id,
             "模型",
-            model.unwrap_or("默认模型").to_owned().into(),
+            model.unwrap_or("选择模型").to_owned().into(),
             model,
             models,
-            model_locked,
+            running,
             |view, value, cx| view.set_composer_option(SessionOption::Model, value, cx),
             cx,
         );
-        let thinking_control = runner
-            .map(|runner| runner.thinking_levels_for(model))
-            .filter(|levels| !levels.is_empty())
-            .map(|thinking_levels| {
-                let level = level.filter(|level| thinking_levels.iter().any(|item| item == level));
-                let mut levels = vec![(None, thinking_label(None).into())];
-                levels.extend(thinking_levels.iter().map(|level| {
-                    (
-                        Some(level.clone()),
-                        SharedString::from(thinking_label(Some(level)).to_owned()),
-                    )
-                }));
-                composer_choice(
-                    id,
-                    "思考程度",
-                    thinking_label(level).to_owned().into(),
-                    level,
-                    levels,
-                    running,
-                    |view, value, cx| {
-                        view.set_composer_option(SessionOption::ThinkingLevel, value, cx)
-                    },
-                    cx,
-                )
-            });
+        let thinking_levels = runner
+            .zip(model)
+            .map(|(runner, model)| runner.thinking_levels_for(Some(model)))
+            .unwrap_or_default();
+        let thinking_control = (!thinking_levels.is_empty()).then(|| {
+            let level = level.filter(|level| thinking_levels.iter().any(|item| item == level));
+            let levels = thinking_levels
+                .iter()
+                .map(|level| (level.clone(), thinking_label(level).to_owned().into()))
+                .collect();
+            composer_choice(
+                id,
+                "思考程度",
+                level.map_or("选择思考", thinking_label).to_owned().into(),
+                level,
+                levels,
+                running,
+                |view, value, cx| view.set_composer_option(SessionOption::ThinkingLevel, value, cx),
+                cx,
+            )
+        });
         h_flex()
             .min_w_0()
             .gap_1()
@@ -430,7 +466,7 @@ impl TetherWindow {
     fn set_composer_option(
         &mut self,
         option: SessionOption,
-        value: Option<String>,
+        value: String,
         cx: &mut Context<Self>,
     ) {
         let Some(id) = self.composer_id() else { return };
@@ -445,18 +481,21 @@ impl TetherWindow {
         let (model, level) = match option {
             SessionOption::Model => {
                 let level = level.clone().filter(|level| {
-                    self.composer_runner(id).is_none_or(|runner| {
-                        runner.thinking_levels_for(value.as_deref()).contains(level)
+                    self.composer_runner(id).is_some_and(|runner| {
+                        runner.thinking_levels_for(Some(&value)).contains(level)
                     })
                 });
-                (value, level)
+                (Some(value), level)
             }
-            SessionOption::ThinkingLevel => (model.clone(), value),
+            SessionOption::ThinkingLevel => (model.clone(), Some(value)),
         };
         if let Some(session) = session {
             let Some(runtime) = &self.runtime else { return };
             match runtime.update_session_options(&session.id, model, level) {
-                Ok(session) => self.state.upsert_session(session),
+                Ok(session) => {
+                    self.last_draft_options = Some(DraftOptions::from(&session));
+                    self.state.upsert_session(session);
+                }
                 Err(error) => {
                     self.toast(ToastKind::Warning, format!("切换会话参数失败：{error}"), cx)
                 }
@@ -464,21 +503,44 @@ impl TetherWindow {
         } else if let Some(draft) = &mut self.session_draft {
             draft.options.model = model;
             draft.options.thinking_level = level;
+            self.last_draft_options = Some(draft.options.clone());
         }
         cx.notify();
     }
 }
 
-fn thinking_label(level: Option<&str>) -> &str {
+pub(super) fn missing_composer_requirement(
+    runner: Option<&RunnerInfo>,
+    model: Option<&str>,
+    thinking_level: Option<&str>,
+    is_draft: bool,
+) -> Option<&'static str> {
+    let Some(runner) = runner.filter(|runner| runner.available) else {
+        return Some("暂无可用执行器");
+    };
+    let Some(model) =
+        model.filter(|model| !is_draft || runner.detected_models.iter().any(|item| item == model))
+    else {
+        return Some("请先选择模型");
+    };
+    let levels = runner.thinking_levels_for(Some(model));
+    if !levels.is_empty()
+        && !thinking_level.is_some_and(|level| levels.iter().any(|item| item == level))
+    {
+        return Some("请先选择思考程度");
+    }
+    None
+}
+
+fn thinking_label(level: &str) -> &str {
     match level {
-        None => "思考 · 默认",
-        Some("low") => "低",
-        Some("medium") => "中",
-        Some("high") => "高",
-        Some("xhigh") => "极高",
-        Some("max") => "最高",
-        Some("ultra") => "极限",
-        Some(level) => level,
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        "xhigh" => "极高",
+        "max" => "最高",
+        "ultra" => "极限",
+        level => level,
     }
 }
 
@@ -488,11 +550,12 @@ fn composer_choice(
     label: &'static str,
     title: SharedString,
     selected: Option<&str>,
-    options: Vec<(Option<String>, SharedString)>,
+    options: Vec<(String, SharedString)>,
     disabled: bool,
-    update: impl Fn(&mut TetherWindow, Option<String>, &mut Context<TetherWindow>) + 'static,
+    update: impl Fn(&mut TetherWindow, String, &mut Context<TetherWindow>) + 'static,
     cx: &Context<TetherWindow>,
 ) -> AnyElement {
+    let disabled = disabled || options.is_empty();
     let title_with_label = format!("{label}，{title}");
     let color = Palette::current(cx).text_secondary;
     let color = if disabled { color.opacity(0.55) } else { color };
@@ -547,39 +610,40 @@ fn composer_choice(
     };
     control
         .child(
-            trigger.dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                options.iter().fold(
-                    menu.min_w(px(160.)).scrollable(true),
-                    |menu, (value, label)| {
-                        let checked = selected == *value;
-                        let value = value.clone();
-                        let view = view.clone();
-                        let id = id.clone();
-                        let update = update.clone();
-                        menu.item(
-                            PopupMenuItem::new(label.clone())
-                                .when(checked, |item| item.icon(Icon::new(AppIcon::Check)))
-                                .on_click(move |_, window, cx| {
-                                    let _ = view.update(cx, |view, cx| {
-                                        if view.composer_id() == Some(id.as_str()) {
-                                            update(view, value.clone(), cx);
-                                            view.focus_composer(window, cx);
-                                        }
-                                    });
-                                }),
-                        )
-                    },
-                )
-            })
-            .on_open_change(move |open, window, cx| {
-                if !open {
-                    // 等待菜单的 DismissEvent 和本次点击的焦点处理结束。
-                    window.defer(cx, restore_focus.clone());
-                }
-            }),
+            trigger
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                    options.iter().fold(
+                        menu.min_w(px(160.)).scrollable(true),
+                        |menu, (value, label)| {
+                            let checked = selected.as_ref() == Some(value);
+                            let value = value.clone();
+                            let view = view.clone();
+                            let id = id.clone();
+                            let update = update.clone();
+                            menu.item(
+                                PopupMenuItem::new(label.clone())
+                                    .when(checked, |item| item.icon(Icon::new(AppIcon::Check)))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = view.update(cx, |view, cx| {
+                                            if view.composer_id() == Some(id.as_str()) {
+                                                update(view, value.clone(), cx);
+                                                view.focus_composer(window, cx);
+                                            }
+                                        });
+                                    }),
+                            )
+                        },
+                    )
+                })
+                .on_open_change(move |open, window, cx| {
+                    if !open {
+                        // 等待菜单的 DismissEvent 和本次点击的焦点处理结束。
+                        window.defer(cx, restore_focus.clone());
+                    }
+                }),
         )
         .into_any_element()
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

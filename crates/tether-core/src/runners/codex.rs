@@ -42,6 +42,8 @@ impl AgentRunner for CodexRunner {
             .or_else(|| env::home_dir().map(|home| home.join(".codex")));
         let ModelOptions {
             detected_models,
+            default_model,
+            default_thinking_level,
             thinking_levels,
             model_thinking_levels,
         } = detect_options(directory.as_deref());
@@ -51,6 +53,8 @@ impl AgentRunner for CodexRunner {
             available: binary_path.is_some(),
             binary_path,
             detected_models,
+            default_model,
+            default_thinking_level,
             thinking_levels,
             model_thinking_levels,
             supports_images: self.supports_images(),
@@ -117,6 +121,7 @@ fn detect_options(directory: Option<&Path>) -> ModelOptions {
     #[derive(Deserialize)]
     struct Model {
         slug: String,
+        default_reasoning_level: Option<String>,
         supported_reasoning_levels: Option<Vec<ReasoningLevel>>,
     }
     #[derive(Deserialize)]
@@ -126,8 +131,22 @@ fn detect_options(directory: Option<&Path>) -> ModelOptions {
     #[derive(Deserialize)]
     struct Config {
         model: Option<String>,
+        model_reasoning_effort: Option<String>,
     }
 
+    let config = directory
+        .and_then(|dir| fs::read_to_string(dir.join("config.toml")).ok())
+        .and_then(|text| toml::from_str::<Config>(&text).ok());
+    let (mut default_model, mut default_thinking_level) = config
+        .map(|config| {
+            (
+                config.model.filter(|value| !value.trim().is_empty()),
+                config
+                    .model_reasoning_effort
+                    .filter(|value| !value.trim().is_empty()),
+            )
+        })
+        .unwrap_or_default();
     let mut detected_models = Vec::new();
     let mut thinking_levels = Vec::new();
     let mut model_thinking_levels = BTreeMap::<_, Vec<_>>::new();
@@ -136,8 +155,15 @@ fn detect_options(directory: Option<&Path>) -> ModelOptions {
         .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
     {
         for model in cache.models {
-            if model.slug.is_empty() {
+            if model.slug.trim().is_empty() {
                 continue;
+            }
+            if default_model.get_or_insert_with(|| model.slug.clone()) == &model.slug
+                && default_thinking_level.is_none()
+            {
+                default_thinking_level = model
+                    .default_reasoning_level
+                    .filter(|value| !value.trim().is_empty());
             }
             let entry = model_thinking_levels.entry(model.slug);
             if let Entry::Vacant(entry) = &entry {
@@ -156,17 +182,13 @@ fn detect_options(directory: Option<&Path>) -> ModelOptions {
         }
     }
     if detected_models.is_empty() {
-        detected_models.extend(
-            directory
-                .and_then(|dir| fs::read_to_string(dir.join("config.toml")).ok())
-                .and_then(|text| toml::from_str::<Config>(&text).ok())
-                .and_then(|config| config.model)
-                .filter(|model| !model.is_empty()),
-        );
+        detected_models.extend(default_model.iter().cloned());
         thinking_levels = ["low", "medium", "high", "xhigh"].map(String::from).into();
     }
     ModelOptions {
         detected_models,
+        default_model,
+        default_thinking_level,
         thinking_levels,
         model_thinking_levels,
     }
@@ -266,6 +288,16 @@ fn run_rpc(
                         let response: ThreadResponse = serde_json::from_value(message.result)?;
                         let thread_id = response.thread.id;
                         emit(RunnerEvent::ExternalSessionId(thread_id.clone()))?;
+                        let model = response.model.filter(|value| !value.trim().is_empty());
+                        let thinking_level = response
+                            .reasoning_effort
+                            .filter(|value| !value.trim().is_empty());
+                        if model.is_some() || thinking_level.is_some() {
+                            emit(RunnerEvent::ResolvedOptions {
+                                model,
+                                thinking_level,
+                            })?;
+                        }
                         if cancellation.is_cancelled() {
                             return Ok(RunnerOutcome::Cancelled);
                         }
@@ -375,8 +407,11 @@ struct RpcError {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ThreadResponse {
     thread: ResourceId,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Deserialize)]

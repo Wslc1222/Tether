@@ -22,20 +22,26 @@ fn initial_view_uses_command_by_default_and_recognizes_navigation_pages() {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc};
 
     use gpui_kit::{px, size, TestAppContext};
-    use tether_core::{AccessMode, SessionOrigin, SqliteStore, TetherRuntime};
+    use tether_core::{AccessMode, AgentRunner, SessionOrigin, SqliteStore, TetherRuntime};
 
     use super::View;
-    use crate::{state::ConsoleState, ui::TetherWindow};
+    use crate::{
+        state::ConsoleState,
+        ui::{new_session::tests::TestRunner, TetherWindow},
+    };
 
     #[gpui_kit::test]
     fn web_session_sidebar_collapses_and_session_selection_returns_to_command(
         cx: &mut TestAppContext,
     ) {
         let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
-        runtime.register_default_runners();
+        let (sent, _) = mpsc::channel();
+        let runner = TestRunner(sent);
+        let runner_id = runner.id();
+        runtime.register_runner(Arc::new(runner));
         let directory = tempfile::tempdir().unwrap();
         let workspace = runtime
             .add_workspace(directory.path(), AccessMode::ReadOnly)
@@ -43,7 +49,7 @@ mod macos {
         let initial_session = runtime
             .create_session(
                 &workspace.id,
-                "codex",
+                runner_id,
                 SessionOrigin::Local,
                 "当前会话",
                 None,
@@ -53,7 +59,7 @@ mod macos {
         let session = runtime
             .create_session(
                 &workspace.id,
-                "codex",
+                runner_id,
                 SessionOrigin::Local,
                 "另一个会话",
                 None,

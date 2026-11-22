@@ -1,4 +1,4 @@
-use super::split_model_effort;
+use super::{resolve_model, split_model_effort};
 use crate::{
     process::CliProcess, proxy::child_proxy_environment, AccessMode, CancellationToken,
     RunnerError, RunnerEvent, RunnerOutcome, RunnerRequest, SessionEventKind,
@@ -6,7 +6,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{self, BufRead, BufReader, BufWriter, Write},
     path::Path,
@@ -24,6 +24,7 @@ const CANCEL_GRACE: Duration = Duration::from_secs(2);
 pub(super) fn run(
     binary: &Path,
     request: &RunnerRequest,
+    model_thinking_levels: &BTreeMap<String, Vec<String>>,
     cancellation: &CancellationToken,
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
@@ -47,6 +48,7 @@ pub(super) fn run(
     })?;
     let result = run_rpc(
         request,
+        model_thinking_levels,
         BufWriter::new(process.stdin.as_mut().expect("已配置 stdin 管道")),
         output,
         cancellation,
@@ -91,6 +93,7 @@ struct RpcError {
 
 fn run_rpc(
     request: &RunnerRequest,
+    model_thinking_levels: &BTreeMap<String, Vec<String>>,
     mut input: impl Write,
     output: mpsc::Receiver<io::Result<String>>,
     cancellation: &CancellationToken,
@@ -240,6 +243,20 @@ fn run_rpc(
                             RunnerError::Runtime("Antigravity ACP 未返回会话 ID".into())
                         })?;
                         emit(RunnerEvent::ExternalSessionId(sid.into()))?;
+                        let (resolved_model, mut thinking_level) =
+                            resolved_options(&message.result, model_thinking_levels);
+                        if model
+                            .is_some_and(|requested| resolved_model.as_deref() != Some(requested))
+                        {
+                            // 模型切换前的档位可能属于另一个模型。
+                            thinking_level = None;
+                        }
+                        if resolved_model.is_some() || thinking_level.is_some() {
+                            emit(RunnerEvent::ResolvedOptions {
+                                model: resolved_model,
+                                thinking_level,
+                            })?;
+                        }
                         let mode = match request.access_mode {
                             AccessMode::ReadOnly => "plan",
                             AccessMode::AutoExecute => "auto",
@@ -256,6 +273,18 @@ fn run_rpc(
                     | Request::Model
                     | Request::LegacyModel
                     | Request::ThoughtLevel => {
+                        if matches!(pending, Request::Model | Request::LegacyModel)
+                            && request.thinking_level.is_none()
+                        {
+                            let (model, thinking_level) =
+                                resolved_options(&message.result, model_thinking_levels);
+                            if thinking_level.is_some() {
+                                emit(RunnerEvent::ResolvedOptions {
+                                    model,
+                                    thinking_level,
+                                })?;
+                            }
+                        }
                         let sid = session_id.as_deref().expect("已建立 ACP 会话");
                         let has_embedded_effort = pending == Request::LegacyModel
                             && model.and_then(split_model_effort).is_some();
@@ -324,6 +353,40 @@ fn run_rpc(
             "Antigravity ACP 在收到结果前结束输出".into(),
         ))
     }
+}
+
+fn resolved_options(
+    result: &Value,
+    model_thinking_levels: &BTreeMap<String, Vec<String>>,
+) -> (Option<String>, Option<String>) {
+    let config = |id| {
+        result["configOptions"]
+            .as_array()?
+            .iter()
+            .find_map(|option| {
+                (option["id"] == id)
+                    .then(|| option["currentValue"].as_str())
+                    .flatten()
+                    .filter(|value| !value.trim().is_empty())
+            })
+    };
+    let model = config("model").or_else(|| {
+        result["models"]["currentModelId"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+    });
+    let (model, embedded_level) = model
+        .map(|model| {
+            let (model, level) = resolve_model(model, model_thinking_levels);
+            (Some(model), level)
+        })
+        .unwrap_or_default();
+    (
+        model,
+        config("thought_level")
+            .map(str::to_owned)
+            .or(embedded_level),
+    )
 }
 
 fn send_request(

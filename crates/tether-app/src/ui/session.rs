@@ -37,6 +37,7 @@ use crate::{
 use super::{
     icon_button,
     motion::{quiet_button, running_dot},
+    new_session::missing_composer_requirement,
     palette::Palette,
     pill, status_dot,
     toast::ToastKind,
@@ -407,7 +408,15 @@ impl TetherWindow {
             .get(id)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let can_send = (session.is_some() || runner.is_some())
+        let (model, thinking_level) = if let Some(session) = session {
+            (session.model.as_deref(), session.thinking_level.as_deref())
+        } else {
+            let options = &self.session_draft.as_ref().unwrap().options;
+            (options.model.as_deref(), options.thinking_level.as_deref())
+        };
+        let missing =
+            missing_composer_requirement(runner, model, thinking_level, session.is_none());
+        let can_send = missing.is_none()
             && (!input_state.value().trim().is_empty() || !images.is_empty())
             && (supports_images || images.is_empty());
         let workspace = session
@@ -469,11 +478,11 @@ impl TetherWindow {
             icon_button(
                 "send-prompt",
                 AppIcon::ArrowUp,
-                if !supports_images && !images.is_empty() {
+                missing.unwrap_or(if !supports_images && !images.is_empty() {
                     "移除图片后发送"
                 } else {
                     "发送"
-                },
+                }),
             )
             .disabled(!can_send)
             .on_click(cx.listener(|view, _, window, cx| view.submit_prompt(window, cx)))
@@ -732,7 +741,7 @@ impl TetherWindow {
         self.state
             .runners
             .iter()
-            .find(|runner| runner.id == session.runner_id)
+            .find(|runner| runner.id == session.runner_id && runner.available)
     }
 
     fn choose_images(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -850,8 +859,20 @@ impl TetherWindow {
         let session_id = id.to_owned();
         let input = &self.drafts[&session_id];
         let text = input.read(cx).value();
-        if self.state.active().is_none() {
+        let Some(row) = self.state.active() else {
             self.submit_new_session(&text, window, cx);
+            return;
+        };
+        if row.session.status == SessionStatus::Running {
+            return;
+        }
+        if let Some(reason) = missing_composer_requirement(
+            self.composer_runner(&session_id),
+            row.session.model.as_deref(),
+            row.session.thinking_level.as_deref(),
+            false,
+        ) {
+            self.toast(ToastKind::Warning, reason, cx);
             return;
         }
         let images = self.draft_images.entry(session_id.clone()).or_default();

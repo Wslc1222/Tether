@@ -158,6 +158,8 @@ impl AgentRunner for TestRunner {
             available: true,
             detected_models: vec![],
             thinking_levels: Vec::new(),
+            default_model: None,
+            default_thinking_level: None,
             model_thinking_levels: Default::default(),
             supports_images: false,
         }

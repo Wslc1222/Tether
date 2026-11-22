@@ -12,6 +12,8 @@ use std::{
 
 struct ModelOptions {
     detected_models: Vec<String>,
+    default_model: Option<String>,
+    default_thinking_level: Option<String>,
     thinking_levels: Vec<String>,
     model_thinking_levels: BTreeMap<String, Vec<String>>,
 }
