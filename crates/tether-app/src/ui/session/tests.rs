@@ -12,8 +12,9 @@ use tether_core::{
 use super::{
     collapsed_prompt_excerpt,
     minimap::{active_turn_index, turn_minimap_items, TurnMinimapItem},
-    recent_session_events, session_turn_starts, tool_call_run, workspace_session_limit,
-    SessionEvent, SessionEventKind, TetherWindow, View, SESSION_TURN_PAGE, WORKSPACE_SESSION_PAGE,
+    recent_session_events, session_turn_starts, tool_call_run, tool_group_header,
+    workspace_session_limit, SessionEvent, SessionEventKind, TetherWindow, View, SESSION_TURN_PAGE,
+    WORKSPACE_SESSION_PAGE,
 };
 use crate::{icons::has_runner_icon, state::ConsoleState, ui::new_session::tests::TestRunner};
 
@@ -540,9 +541,25 @@ fn tool_runs_follow_request_and_timeline_boundaries() {
             .collect::<Vec<_>>(),
         ["read", "check", "list", "test"]
     );
-    assert_eq!((run.completed, run.failed), (2, 1));
-    assert_eq!(run.events.len() - run.completed, 2);
-    assert_eq!(run.latest_running, Some(("测试", "cargo test")));
+    assert_eq!(
+        tool_group_header(&run, true),
+        ("正在执行 · 测试 cargo test".into(), "执行中", true)
+    );
+    assert_eq!(
+        tool_group_header(&run, false),
+        ("已执行 4 个步骤".into(), "已完成", false)
+    );
+
+    let finished = tool_call_run(&events[..2]).unwrap();
+    assert_eq!(
+        tool_group_header(&finished, true),
+        ("已执行 2 个步骤".into(), "已完成", false)
+    );
+    let failed_step = tool_call_run(&events[1..2]).unwrap();
+    assert_eq!(
+        tool_group_header(&failed_step, false),
+        ("检查 cargo check".into(), "已完成", false)
+    );
 
     for index in [4, 6] {
         assert!(tool_call_run(&events[index..]).is_none());
@@ -551,10 +568,7 @@ fn tool_runs_follow_request_and_timeline_boundaries() {
         let run = tool_call_run(&events[index..]).unwrap();
         assert_eq!(run.events.len(), 1);
         assert_eq!(run.events[0].id, id);
-        assert_eq!(
-            (run.completed, run.failed, run.latest_running),
-            (1, 0, None)
-        );
+        assert!(run.latest_running.is_none());
     }
     assert!(tool_call_run(&[]).is_none());
 }

@@ -1416,37 +1416,11 @@ impl TetherWindow {
         let key = format!("tool-group:{}", run.events[0].id);
         let expanded = self.expanded_events.contains(&key);
         let total = run.events.len();
-        let running = run.latest_running.filter(|_| live);
-        let step_title = |name: &str, summary: &str| {
-            summary_line(summary)
-                .filter(|line| *line != name)
-                .map_or_else(|| name.to_owned(), |line| format!("{name} {line}"))
-        };
-        let title = match (running, run.events) {
-            (Some((name, summary)), _) => format!("正在执行 · {}", step_title(name, summary)),
-            (
-                None,
-                [SessionEvent {
-                    kind:
-                        SessionEventKind::ToolCall {
-                            tool_name, summary, ..
-                        },
-                    ..
-                }],
-            ) => step_title(tool_name, summary),
-            (None, _) if run.failed > 0 => {
-                format!("已执行 {total} 个步骤 · {} 项失败", run.failed)
-            }
-            (None, _) => format!("已执行 {total} 个步骤"),
-        };
-        let (status, status_color) = if running.is_some() {
-            (format!("{}/{total} 步", run.completed), palette.accent)
-        } else if run.failed > 0 {
-            ("失败".into(), cx.theme().danger)
-        } else if run.completed < total {
-            ("已结束".into(), palette.text_secondary)
+        let (title, status, running) = tool_group_header(&run, live);
+        let status_color = if running {
+            palette.accent
         } else {
-            ("已完成".into(), palette.status_ok)
+            palette.status_ok
         };
         let button = Button::new("toggle-tool-group")
             .debug_selector(|| key.clone())
@@ -1470,7 +1444,7 @@ impl TetherWindow {
                         .flex_shrink_0()
                         .text_color(palette.text_secondary),
                     )
-                    .child(if running.is_some() {
+                    .child(if running {
                         running_dot(palette.accent, cx)
                     } else {
                         Icon::new(AppIcon::Wrench)
@@ -1707,16 +1681,12 @@ struct Disclosure<'a> {
 
 struct ToolCallRun<'a> {
     events: &'a [SessionEvent],
-    completed: usize,
-    failed: usize,
     latest_running: Option<(&'a str, &'a str)>,
 }
 
 fn tool_call_run(events: &[SessionEvent]) -> Option<ToolCallRun<'_>> {
     let request_id = events.first()?.request_id.as_ref();
     let mut len = 0;
-    let mut completed = 0;
-    let mut failed = 0;
     let mut latest_running = None;
     for event in events {
         if len > 0 && (request_id.is_none() || event.request_id.as_ref() != request_id) {
@@ -1731,21 +1701,42 @@ fn tool_call_run(events: &[SessionEvent]) -> Option<ToolCallRun<'_>> {
             break;
         };
         len += 1;
-        match ok {
-            Some(true) => completed += 1,
-            Some(false) => {
-                completed += 1;
-                failed += 1;
-            }
-            None => latest_running = Some((tool_name.as_str(), summary.as_str())),
+        if ok.is_none() {
+            latest_running = Some((tool_name.as_str(), summary.as_str()));
         }
     }
     (len > 0).then_some(ToolCallRun {
         events: &events[..len],
-        completed,
-        failed,
         latest_running,
     })
+}
+
+fn tool_group_header(run: &ToolCallRun<'_>, live: bool) -> (String, &'static str, bool) {
+    let step_title = |name: &str, summary: &str| {
+        summary_line(summary)
+            .filter(|line| *line != name)
+            .map_or_else(|| name.to_owned(), |line| format!("{name} {line}"))
+    };
+    if let Some((name, summary)) = run.latest_running.filter(|_| live) {
+        return (
+            format!("正在执行 · {}", step_title(name, summary)),
+            "执行中",
+            true,
+        );
+    }
+    let title = match run.events {
+        [SessionEvent {
+            kind: SessionEventKind::ToolCall {
+                tool_name, summary, ..
+            },
+            ..
+        }] => step_title(tool_name, summary),
+        _ => {
+            let total = run.events.len();
+            format!("已执行 {total} 个步骤")
+        }
+    };
+    (title, "已完成", false)
 }
 
 fn collapsed_prompt_excerpt(text: &str) -> Option<&str> {
