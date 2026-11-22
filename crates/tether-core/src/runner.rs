@@ -27,6 +27,8 @@ pub struct RunnerInfo {
     pub available: bool,
     pub detected_models: Vec<String>,
     #[serde(default)]
+    pub thinking_levels: Vec<String>,
+    #[serde(default)]
     pub supports_images: bool,
 }
 

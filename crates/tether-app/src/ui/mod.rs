@@ -44,7 +44,7 @@ use crate::{icons::AppIcon, plugin_worker::PluginWorker, state::ConsoleState};
 use self::{
     bridge::BridgeState,
     motion::quiet_button,
-    new_session::SessionForm,
+    new_session::SessionDraft,
     palette::Palette,
     plugin::PluginsState,
     toast::{Toast, ToastKind},
@@ -93,7 +93,7 @@ pub(crate) struct TetherWindow {
     state: ConsoleState,
     bridge: BridgeState,
     view: View,
-    session_form: Option<SessionForm>,
+    session_draft: Option<SessionDraft>,
     workspace_path: Entity<InputState>,
     collapsed_workspaces: HashSet<String>,
     workspace_session_limits: HashMap<String, usize>,
@@ -157,6 +157,8 @@ impl TetherWindow {
                         if let Some(id) = view.state.active().map(|row| row.session.id.clone()) {
                             view.draft(&id, window, cx);
                             view.timeline_scroll.scroll_to_bottom();
+                        } else if view.view == View::Command {
+                            view.begin_session(window, cx);
                         }
                         view.detect_runners(cx);
                     }
@@ -201,7 +203,7 @@ impl TetherWindow {
             state: ConsoleState::default(),
             bridge: BridgeState::default(),
             view,
-            session_form: None,
+            session_draft: None,
             workspace_path,
             collapsed_workspaces: HashSet::new(),
             workspace_session_limits: HashMap::new(),
@@ -248,7 +250,7 @@ impl TetherWindow {
             while let Ok(first) = receive.recv().await {
                 let events = iter::once(first).chain(iter::from_fn(|| receive.try_recv().ok()));
                 if view
-                    .update_in(cx, |view, _, cx| view.sync_events(events, cx))
+                    .update_in(cx, |view, window, cx| view.sync_events(events, window, cx))
                     .is_err()
                 {
                     break;
@@ -257,7 +259,12 @@ impl TetherWindow {
         }));
     }
 
-    fn sync_events(&mut self, events: impl Iterator<Item = RuntimeEvent>, cx: &mut Context<Self>) {
+    fn sync_events(
+        &mut self,
+        events: impl Iterator<Item = RuntimeEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let runtime = self.runtime.clone().expect("已订阅运行时");
         let conversation_visible = self.conversation_visible();
         let follow =
@@ -308,6 +315,15 @@ impl TetherWindow {
             }
         }
         if workspaces_changed {
+            if self.draft_workspace().is_none() {
+                if let Some(draft) = &mut self.session_draft {
+                    if let Some(workspace) = self.state.workspaces.first() {
+                        draft.workspace_id.clone_from(&workspace.id);
+                    } else {
+                        self.session_draft = None;
+                    }
+                }
+            }
             let workspace_exists = |id: &String| {
                 self.state
                     .workspaces
@@ -316,20 +332,23 @@ impl TetherWindow {
             };
             let session_exists =
                 |id: &String| self.state.sessions.iter().any(|row| row.session.id == *id);
+            let draft_exists = |id: &String| {
+                self.session_draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.id == *id)
+                    || session_exists(id)
+            };
             self.collapsed_workspaces.retain(workspace_exists);
             self.workspace_session_limits
                 .retain(|id, _| workspace_exists(id));
             self.session_turn_limits.retain(|id, _| session_exists(id));
-            self.drafts.retain(|id, _| session_exists(id));
-            self.draft_images.retain(|id, _| session_exists(id));
-            if self.session_form.as_ref().is_some_and(|form| {
-                !self
-                    .state
-                    .workspaces
-                    .iter()
-                    .any(|workspace| workspace.id == form.workspace_id)
-            }) {
-                self.session_form = None;
+            self.drafts.retain(|id, _| draft_exists(id));
+            self.draft_images.retain(|id, _| draft_exists(id));
+            if self.view == View::Command
+                && self.state.active().is_none()
+                && self.session_draft.is_none()
+            {
+                self.begin_session(window, cx);
             }
         }
         if timeline_changed && follow {
@@ -350,7 +369,17 @@ impl TetherWindow {
     }
 
     fn conversation_visible(&self) -> bool {
-        self.view == View::Command && self.session_form.is_none()
+        self.view == View::Command && self.state.active().is_some()
+    }
+
+    fn composer_id(&self) -> Option<&str> {
+        if self.view != View::Command {
+            return None;
+        }
+        self.state
+            .active()
+            .map(|row| row.session.id.as_str())
+            .or_else(|| self.session_draft.as_ref().map(|draft| draft.id.as_str()))
     }
 
     fn session_list_visible(&self) -> bool {
@@ -369,10 +398,11 @@ impl TetherWindow {
             window.blur(cx);
         }
         self.view = view;
-        self.session_form = None;
         if view == View::Command {
             if let Some(row) = self.state.active_mut() {
                 row.session.unread = false;
+            } else {
+                self.begin_session(window, cx);
             }
         }
         if view == View::Settings {
@@ -471,10 +501,11 @@ impl TetherWindow {
     fn header(&self, cx: &Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let session = self.state.active().filter(|_| self.conversation_visible());
+        let workspace = self.draft_workspace().filter(|_| session.is_none());
         let title = if let Some(row) = session {
             row.session.title.clone()
-        } else if self.session_form.is_some() {
-            "新建会话".into()
+        } else if workspace.is_some() {
+            "新会话".into()
         } else {
             self.view.title().into()
         };
@@ -497,7 +528,10 @@ impl TetherWindow {
                             .min_w_0()
                             .truncate(),
                     )
-                    .children(session.map(|row| self.session_metadata(&row.session, cx))),
+                    .children(session.map(|row| self.session_metadata(&row.session, cx)))
+                    .children(
+                        workspace.map(|workspace| pill(workspace.name.clone(), cx).max_w(px(180.))),
+                    ),
             )
             .children(session.map(|_| {
                 icon_button("terminal", AppIcon::SquareTerminal, "在系统终端打开")
@@ -532,8 +566,7 @@ impl Render for TetherWindow {
             .session_list_visible()
             .then(|| self.session_list(window, cx));
         let palette = Palette::current(cx);
-        let has_composer =
-            self.conversation_visible() && self.state.active().is_some() && self.runtime.is_some();
+        let has_composer = self.composer_id().is_some() && self.runtime.is_some();
         let toast = (!has_composer && !showing_web)
             .then(|| self.toast_element(false, window, cx))
             .flatten();

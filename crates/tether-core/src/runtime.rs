@@ -229,6 +229,26 @@ impl TetherRuntime {
         Ok(self.inner.state.lock().unwrap().store.get_session(id)?)
     }
 
+    pub fn update_session_options(
+        &self,
+        session_id: &str,
+        model: Option<String>,
+        thinking_level: Option<String>,
+    ) -> Result<Session, RuntimeError> {
+        let state = self.inner.state.lock().unwrap();
+        let mut session = state.session(session_id)?;
+        if state.active.contains_key(session_id) || session.status == SessionStatus::Running {
+            return Err(RuntimeError::SessionBusy(session_id.into()));
+        }
+        session.model = model.filter(|value| !value.trim().is_empty());
+        session.thinking_level = thinking_level.filter(|value| !value.trim().is_empty());
+        state.store.update_session(&session)?;
+        self.inner
+            .bus
+            .publish(RuntimeEvent::SessionUpserted(session.clone()));
+        Ok(session)
+    }
+
     pub fn list_session_events(&self, session_id: &str) -> Result<Vec<SessionEvent>, RuntimeError> {
         Ok(self
             .inner

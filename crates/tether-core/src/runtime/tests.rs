@@ -32,6 +32,7 @@ impl AgentRunner for MockRunner {
             binary_path: None,
             available: true,
             detected_models: vec!["test-model".into()],
+            thinking_levels: Vec::new(),
             supports_images: self.supports_images(),
         }
     }
@@ -81,6 +82,81 @@ fn runtime() -> (TetherRuntime, mpsc::Receiver<Call>) {
     let (started, calls) = mpsc::channel();
     runtime.register_runner(Arc::new(MockRunner(started, false)));
     (runtime, calls)
+}
+
+#[test]
+fn updates_idle_session_options_in_storage_and_broadcasts_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("test.db");
+    let runtime = TetherRuntime::new(SqliteStore::open(&database).unwrap()).unwrap();
+    let (started, calls) = mpsc::channel();
+    runtime.register_runner(Arc::new(MockRunner(started, false)));
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+    assert!(matches!(
+        runtime.update_session_options("missing", None, None),
+        Err(RuntimeError::SessionNotFound(id)) if id == "missing"
+    ));
+    let updated = runtime
+        .update_session_options(&session.id, Some("new-model".into()), Some("high".into()))
+        .unwrap();
+    let stored = SqliteStore::open(&database)
+        .unwrap()
+        .get_session(&session.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.model.as_deref(), Some("new-model"));
+    assert_eq!(stored.thinking_level.as_deref(), Some("high"));
+    assert_eq!(updated.model, stored.model);
+    assert_eq!(updated.thinking_level, stored.thinking_level);
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        RuntimeEvent::SessionUpserted(session)
+            if session.id == updated.id && session.model == updated.model
+                && session.thinking_level == updated.thinking_level
+    ));
+    runtime.send_prompt(&session.id, "你", "继续").unwrap();
+    let call = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(call.request.model, stored.model);
+    assert_eq!(call.request.thinking_level, stored.thinking_level);
+    call.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &session.id, SessionStatus::Completed);
+    let cleared = runtime
+        .update_session_options(&session.id, Some(" \t\n".into()), Some("  ".into()))
+        .unwrap();
+    assert_eq!((cleared.model, cleared.thinking_level), (None, None));
+}
+
+#[test]
+fn rejects_updates_while_active_or_marked_running() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let mut session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+    runtime.send_prompt(&session.id, "你", "继续").unwrap();
+    let call = calls.recv_timeout(WAIT).unwrap();
+    assert!(matches!(
+        runtime.update_session_options(&session.id, Some("other-model".into()), None),
+        Err(RuntimeError::SessionBusy(id)) if id == session.id
+    ));
+    call.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &session.id, SessionStatus::Completed);
+
+    session.status = SessionStatus::Running;
+    let state = runtime.inner.state.lock().unwrap();
+    assert!(state.active.is_empty());
+    state.store.update_session(&session).unwrap();
+    drop(state);
+    assert!(matches!(
+        runtime.update_session_options(&session.id, None, None),
+        Err(RuntimeError::SessionBusy(id)) if id == session.id
+    ));
 }
 
 #[test]

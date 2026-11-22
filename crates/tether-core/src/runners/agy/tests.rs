@@ -1,6 +1,14 @@
 use super::{super::request, *};
 
 #[test]
+fn reports_supported_thinking_levels() {
+    assert_eq!(
+        AgyRunner.detect().thinking_levels,
+        ["low", "medium", "high", "xhigh", "max"]
+    );
+}
+
+#[test]
 fn supplies_prompt_mode_model_effort_and_native_resume_arguments() {
     let mut request = request();
     let binary = Path::new("/bin/agy");

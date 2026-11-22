@@ -120,6 +120,17 @@ impl ConsoleState {
         self.sessions.iter_mut().find(|row| row.session.id == id)
     }
 
+    pub(crate) fn clear_selection(&mut self) {
+        self.selected_session = None;
+    }
+
+    pub(crate) fn select_created(&mut self, session: Session) {
+        self.selected_session = Some(session.id.clone());
+        let mut row = SessionTimeline::new(session);
+        row.timeline = Some(Timeline::default());
+        self.sessions.insert(0, row);
+    }
+
     pub(crate) fn select(&mut self, runtime: &TetherRuntime, id: &str) -> Result<(), RuntimeError> {
         let row = self
             .sessions

@@ -261,9 +261,14 @@ fn interrupts_active_turn_while_server_is_silent() {
 }
 
 #[test]
-fn detects_cached_model_slugs_and_falls_back_to_root_model_setting() {
+fn detects_cached_models_and_reasoning_levels_with_independent_fallbacks() {
     let directory = tempfile::tempdir().unwrap();
-    assert!(detect_models(directory.path()).is_empty());
+    let path = Some(directory.path());
+    let fallback = ["low", "medium", "high", "xhigh"];
+    assert_eq!(detect_options(None).1, fallback);
+    let (models, levels) = detect_options(path);
+    assert!(models.is_empty());
+    assert_eq!(levels, fallback);
     let config = directory.path().join("config.toml");
     let cache = directory.path().join("models_cache.json");
     fs::write(
@@ -271,16 +276,24 @@ fn detects_cached_model_slugs_and_falls_back_to_root_model_setting() {
         "model = 'config-model' # local default\n[profiles.other]\nmodel = 'ignored'",
     )
     .unwrap();
-    assert_eq!(detect_models(directory.path()), ["config-model"]);
+    assert_eq!(detect_options(path).0, ["config-model"]);
     fs::write(
         &cache,
-        r#"{"models":[{"slug":"cached-one","display_name":"Test"},{"slug":"cached-two"}]}"#,
+        r#"{"models":[{"slug":"cached-one","display_name":"Test"},{"slug":"cached-two","supported_reasoning_levels":null}]}"#,
     )
     .unwrap();
-    assert_eq!(
-        detect_models(directory.path()),
-        ["cached-one", "cached-two"]
-    );
+    let (models, levels) = detect_options(path);
+    assert_eq!(models, ["cached-one", "cached-two"]);
+    assert_eq!(levels, fallback);
+    fs::write(&cache, r#"{"models":[
+        {"slug":"cached-one","supported_reasoning_levels":[{"effort":"high"},{"effort":"low"}]},
+        {"slug":"cached-two","supported_reasoning_levels":[{"effort":"low"},{"effort":"ultra"},{"effort":""}]}
+    ]}"#).unwrap();
+    let (models, levels) = detect_options(path);
+    assert_eq!(models, ["cached-one", "cached-two"]);
+    assert_eq!(levels, ["high", "low", "ultra"]);
     fs::write(&cache, "invalid JSON").unwrap();
-    assert_eq!(detect_models(directory.path()), ["config-model"]);
+    let (models, levels) = detect_options(path);
+    assert_eq!(models, ["config-model"]);
+    assert_eq!(levels, fallback);
 }

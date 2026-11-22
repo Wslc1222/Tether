@@ -44,6 +44,9 @@ impl AgentRunner for AgyRunner {
             available: binary_path.is_some(),
             binary_path,
             detected_models,
+            thinking_levels: ["low", "medium", "high", "xhigh", "max"]
+                .map(String::from)
+                .into(),
             supports_images: self.supports_images(),
         }
     }

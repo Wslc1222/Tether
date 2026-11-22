@@ -30,6 +30,7 @@ impl AgentRunner for TestRunner {
             binary_path: None,
             available: true,
             detected_models: vec!["test-model".into()],
+            thinking_levels: Vec::new(),
             supports_images: self.supports_images(),
         }
     }

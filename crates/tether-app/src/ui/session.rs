@@ -14,7 +14,7 @@ use gpui_kit::{
     },
     component::{
         button::{Button, ButtonVariants},
-        input::{InputEvent, Textarea, TextareaState},
+        input::{Enter, InputEvent, Textarea, TextareaState},
         label::Label,
         tooltip::Tooltip,
         ActiveTheme, Disableable, Icon, Sizable,
@@ -23,7 +23,8 @@ use gpui_kit::{
     *,
 };
 use tether_core::{
-    ImageAttachment, Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus,
+    ImageAttachment, RunnerInfo, Session, SessionEvent, SessionEventKind, SessionOrigin,
+    SessionStatus,
 };
 
 use crate::{
@@ -202,7 +203,9 @@ impl TetherWindow {
                                     .disabled(
                                         self.state.workspaces.is_empty() || self.runtime.is_none(),
                                     )
-                                    .on_click(cx.listener(|view, _, _, cx| view.begin_session(cx))),
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.begin_session(window, cx)
+                                    })),
                             ),
                     ),
             )
@@ -335,9 +338,7 @@ impl TetherWindow {
                 cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
                 let id = id.to_owned();
                 cx.subscribe_in(&input, window, move |view, _, event, window, cx| {
-                    if !view.conversation_visible()
-                        || !view.state.active().is_some_and(|row| row.session.id == id)
-                    {
+                    if view.composer_id() != Some(id.as_str()) {
                         return;
                     }
                     match event {
@@ -379,37 +380,41 @@ impl TetherWindow {
     }
 
     pub(super) fn conversation(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        if let Some(form) = &self.session_form {
-            return self.new_session_form(form, cx);
-        }
-        let Some(row) = self.state.active().filter(|_| self.runtime.is_some()) else {
+        let Some(id) = self.composer_id().filter(|_| self.runtime.is_some()) else {
             return self.empty_console(cx);
         };
+        let row = self.state.active();
+        let session = row.map(|row| &row.session);
+        let runner = self.composer_runner(id);
         let palette = Palette::current(cx);
-        let input = &self.drafts[&row.session.id];
+        let input = &self.drafts[id];
         let input_state = input.read(cx);
         let focused = input_state.focus_handle(cx).is_focused(window);
-        let running = row.session.status == SessionStatus::Running;
-        let session_id = &row.session.id;
-        let supports_images = self.supports_images(&row.session);
+        let running = session.is_some_and(|session| session.status == SessionStatus::Running);
+        let supports_images = runner.is_some_and(|runner| runner.supports_images);
         let images = self
             .draft_images
-            .get(session_id)
+            .get(id)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let can_send = !input_state.value().trim().is_empty() || !images.is_empty();
-        let workspace = self
-            .state
-            .workspaces
-            .iter()
-            .find(|workspace| workspace.id == row.session.workspace_id)
+        let can_send = (session.is_some() || runner.is_some())
+            && (!input_state.value().trim().is_empty() || !images.is_empty())
+            && (supports_images || images.is_empty());
+        let workspace = session
+            .and_then(|session| {
+                self.state
+                    .workspaces
+                    .iter()
+                    .find(|workspace| workspace.id == session.workspace_id)
+            })
             .map(|workspace| workspace.path.as_path());
         let visible_turns = self
             .session_turn_limits
-            .get(session_id)
+            .get(id)
             .copied()
             .unwrap_or(SESSION_TURN_PAGE);
-        let (events, earlier_turns) = recent_session_events(row.events(), visible_turns);
+        let (events, earlier_turns) =
+            recent_session_events(row.map_or(&[], |row| row.events()), visible_turns);
         let mut has_reply = false;
         let latest_request = events.last().and_then(|event| event.request_id.as_deref());
         let items = events.iter().enumerate().map(|(index, event)| {
@@ -437,12 +442,20 @@ impl TetherWindow {
         }).collect::<Vec<_>>();
         let send = if running {
             icon_button("stop-prompt", AppIcon::Square, "停止")
-                .disabled(row.stopping)
+                .disabled(row.is_some_and(|row| row.stopping))
                 .on_click(cx.listener(|view, _, _, cx| view.cancel_session(cx)))
         } else {
-            icon_button("send-prompt", AppIcon::ArrowUp, "发送")
-                .disabled(!can_send)
-                .on_click(cx.listener(|view, _, window, cx| view.submit_prompt(window, cx)))
+            icon_button(
+                "send-prompt",
+                AppIcon::ArrowUp,
+                if !supports_images && !images.is_empty() {
+                    "移除图片后发送"
+                } else {
+                    "发送"
+                },
+            )
+            .disabled(!can_send)
+            .on_click(cx.listener(|view, _, window, cx| view.submit_prompt(window, cx)))
         };
         let send = quiet_button(
             send,
@@ -491,7 +504,7 @@ impl TetherWindow {
                                     .size(px(18.))
                                     .bg(palette.surface_bg)
                                     .on_click(cx.listener({
-                                        let session_id = session_id.clone();
+                                        let session_id = id.to_owned();
                                         let path = image.path.clone();
                                         move |view, _, _, cx| {
                                             if let Some(images) =
@@ -512,9 +525,9 @@ impl TetherWindow {
             .flex_1()
             .min_h_0()
             .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
-                if let Some(row) = view.state.active() {
+                if let Some(id) = view.composer_id() {
                     view.import_images(
-                        row.session.id.clone(),
+                        id.to_owned(),
                         paths
                             .paths()
                             .iter()
@@ -542,7 +555,7 @@ impl TetherWindow {
                             .max_w(px(READING_WIDTH))
                             .mx_auto()
                             .when(earlier_turns > 0, |timeline| {
-                                let session_id = session_id.clone();
+                                let session_id = id.to_owned();
                                 timeline.child(
                                     Button::new("timeline-load-earlier")
                                         .ghost()
@@ -561,7 +574,7 @@ impl TetherWindow {
                                 )
                             })
                             .children(items)
-                            .children(row.save_error.as_ref().map(|error| {
+                            .children(row.and_then(|row| row.save_error.as_ref()).map(|error| {
                                 Label::new(format!("保存结果失败：{error}"))
                                     .mt_3()
                                     .text_sm()
@@ -577,6 +590,7 @@ impl TetherWindow {
                     .child(
                         div().relative().child(
                             v_flex()
+                                .debug_selector(|| "composer".into())
                                 .w_full()
                                 .max_w(px(READING_WIDTH))
                                 .min_h(px(48.))
@@ -591,8 +605,14 @@ impl TetherWindow {
                                 })
                                 .bg(palette.surface_bg)
                                 .when(!cx.theme().is_dark(), |el| el.shadow_sm())
+                                .on_action(|action: &Enter, _, cx| {
+                                    if !action.secondary && !action.shift {
+                                        // Textarea 已发出提交事件，消费按键以避免系统再插入换行。
+                                        cx.stop_propagation();
+                                    }
+                                })
                                 .capture_action({
-                                    let session_id = session_id.clone();
+                                    let session_id = id.to_owned();
                                     move |_: &Paste, window, cx| {
                                         let sources = attachments::from_clipboard(cx);
                                         if !sources.is_empty()
@@ -613,21 +633,46 @@ impl TetherWindow {
                                 })
                                 .children(thumbnails)
                                 .child(
+                                    div().px(px(10.)).child(
+                                        Textarea::new(input)
+                                            .appearance(false)
+                                            .w_full()
+                                            .min_w_0()
+                                            .aria_label("输入消息"),
+                                    ),
+                                )
+                                .child(
                                     h_flex()
                                         .w_full()
-                                        .min_h(px(36.))
-                                        .items_end()
-                                        .gap_1()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
                                         .px(px(10.))
-                                        .child(attach.mb_1())
                                         .child(
-                                            Textarea::new(input)
-                                                .appearance(false)
-                                                .flex_1()
+                                            h_flex()
                                                 .min_w_0()
-                                                .aria_label("输入消息"),
+                                                .gap_1()
+                                                .child(attach.flex_shrink_0())
+                                                .children(
+                                                    session
+                                                        .is_none()
+                                                        .then(|| self.composer_workspace(id, cx))
+                                                        .flatten(),
+                                                ),
                                         )
-                                        .child(send.mb_1()),
+                                        .child(
+                                            h_flex()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(
+                                                    self.composer_options(id, session, runner, cx),
+                                                )
+                                                .child(
+                                                    send.flex_shrink_0().debug_selector(|| {
+                                                        "composer-action".into()
+                                                    }),
+                                                ),
+                                        ),
                                 ),
                         ),
                     )
@@ -643,18 +688,27 @@ impl TetherWindow {
             )
     }
 
-    fn supports_images(&self, session: &Session) -> bool {
+    fn composer_runner(&self, id: &str) -> Option<&RunnerInfo> {
+        if let Some(draft) = self.session_draft.as_ref().filter(|draft| draft.id == id) {
+            return self.draft_runner(draft);
+        }
+        let session = &self
+            .state
+            .sessions
+            .iter()
+            .find(|row| row.session.id == id)?
+            .session;
         self.state
             .runners
             .iter()
-            .any(|runner| runner.id == session.runner_id && runner.supports_images)
+            .find(|runner| runner.id == session.runner_id)
     }
 
     fn choose_images(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(row) = self.state.active() else {
+        let Some(id) = self.composer_id() else {
             return;
         };
-        let session_id = row.session.id.clone();
+        let session_id = id.to_owned();
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -667,12 +721,7 @@ impl TetherWindow {
                 .map_err(|error| error.to_string())
                 .and_then(|paths| paths.map_err(|error| error.to_string()));
             let _ = view.update_in(cx, |view, window, cx| {
-                if view.conversation_visible()
-                    && view
-                        .state
-                        .active()
-                        .is_some_and(|row| row.session.id == session_id)
-                {
+                if view.composer_id() == Some(session_id.as_str()) {
                     view.drafts[&session_id].update(cx, |input, cx| input.focus(window, cx));
                 }
                 match result {
@@ -701,15 +750,13 @@ impl TetherWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = self
-            .state
-            .sessions
-            .iter()
-            .find(|row| row.session.id == session_id)
-        else {
+        if !self.drafts.contains_key(&session_id) {
             return;
-        };
-        if !self.supports_images(&row.session) {
+        }
+        if !self
+            .composer_runner(&session_id)
+            .is_some_and(|runner| runner.supports_images)
+        {
             self.toast(ToastKind::Warning, "当前执行器不支持图片", cx);
             return;
         }
@@ -743,25 +790,16 @@ impl TetherWindow {
         cx.spawn_in(window, async move |view, cx| {
             let (mut images, mut warning) = save.await;
             let _ = view.update_in(cx, |view, _, cx| {
-                if view
-                    .state
-                    .sessions
-                    .iter()
-                    .any(|row| row.session.id == session_id)
-                {
+                if view.drafts.contains_key(&session_id) {
                     let draft = view.draft_images.entry(session_id.clone()).or_default();
                     let accepted = images.len().min(MAX_IMAGES - draft.len());
                     draft.extend(images.drain(..accepted));
                     if !images.is_empty() {
                         warning.get_or_insert("每条消息最多添加 6 张图片".into());
                     }
-                    if let Some(warning) = warning.filter(|_| {
-                        view.conversation_visible()
-                            && view
-                                .state
-                                .active()
-                                .is_some_and(|row| row.session.id == session_id)
-                    }) {
+                    if let Some(warning) =
+                        warning.filter(|_| view.composer_id() == Some(session_id.as_str()))
+                    {
                         view.toast(ToastKind::Warning, warning, cx);
                     }
                     cx.notify();
@@ -774,20 +812,19 @@ impl TetherWindow {
         .detach();
     }
 
-    fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.conversation_visible() {
-            return;
-        }
-        let (Some(runtime), Some(row)) = (&self.runtime, self.state.active()) else {
+    pub(super) fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(runtime), Some(id)) = (&self.runtime, self.composer_id()) else {
             return;
         };
-        let session_id = row.session.id.clone();
+        let session_id = id.to_owned();
         let input = &self.drafts[&session_id];
+        let text = input.read(cx).value();
+        if self.state.active().is_none() {
+            self.submit_new_session(&text, window, cx);
+            return;
+        }
         let images = self.draft_images.entry(session_id.clone()).or_default();
-        match self
-            .state
-            .submit_prompt_with_images(runtime, &input.read(cx).value(), images)
-        {
+        match self.state.submit_prompt_with_images(runtime, &text, images) {
             Ok(true) => {
                 self.draft_images.remove(&session_id);
                 input.update(cx, |state, cx| {

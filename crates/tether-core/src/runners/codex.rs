@@ -35,18 +35,18 @@ impl AgentRunner for CodexRunner {
 
     fn detect(&self) -> RunnerInfo {
         let binary_path = binary_path();
-        let detected_models = env::var_os("CODEX_HOME")
+        let directory = env::var_os("CODEX_HOME")
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
-            .or_else(|| env::home_dir().map(|home| home.join(".codex")))
-            .map(|path| detect_models(&path))
-            .unwrap_or_default();
+            .or_else(|| env::home_dir().map(|home| home.join(".codex")));
+        let (detected_models, thinking_levels) = detect_options(directory.as_deref());
         RunnerInfo {
             id: self.id().into(),
             display_name: "Codex".into(),
             available: binary_path.is_some(),
             binary_path,
             detected_models,
+            thinking_levels,
             supports_images: self.supports_images(),
         }
     }
@@ -102,7 +102,7 @@ fn binary_path() -> Option<PathBuf> {
     find_binary("codex", Some(PathBuf::from("/opt/homebrew/bin/codex")))
 }
 
-fn detect_models(directory: &Path) -> Vec<String> {
+fn detect_options(directory: Option<&Path>) -> (Vec<String>, Vec<String>) {
     #[derive(Deserialize)]
     struct Cache {
         models: Vec<Model>,
@@ -110,33 +110,48 @@ fn detect_models(directory: &Path) -> Vec<String> {
     #[derive(Deserialize)]
     struct Model {
         slug: String,
+        supported_reasoning_levels: Option<Vec<ReasoningLevel>>,
+    }
+    #[derive(Deserialize)]
+    struct ReasoningLevel {
+        effort: String,
     }
     #[derive(Deserialize)]
     struct Config {
         model: Option<String>,
     }
 
-    if let Some(cache) = fs::read(directory.join("models_cache.json"))
-        .ok()
+    let mut models = Vec::new();
+    let mut thinking_levels = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(cache) = directory
+        .and_then(|dir| fs::read(dir.join("models_cache.json")).ok())
         .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
     {
-        let models: Vec<_> = cache
-            .models
-            .into_iter()
-            .map(|model| model.slug)
-            .filter(|slug| !slug.is_empty())
-            .collect();
-        if !models.is_empty() {
-            return models;
+        for model in cache.models {
+            if !model.slug.is_empty() {
+                models.push(model.slug);
+            }
+            for level in model.supported_reasoning_levels.into_iter().flatten() {
+                if !level.effort.trim().is_empty() && seen.insert(level.effort.clone()) {
+                    thinking_levels.push(level.effort);
+                }
+            }
         }
     }
-    fs::read_to_string(directory.join("config.toml"))
-        .ok()
-        .and_then(|text| toml::from_str::<Config>(&text).ok())
-        .and_then(|config| config.model)
-        .filter(|model| !model.is_empty())
-        .into_iter()
-        .collect()
+    if models.is_empty() {
+        models.extend(
+            directory
+                .and_then(|dir| fs::read_to_string(dir.join("config.toml")).ok())
+                .and_then(|text| toml::from_str::<Config>(&text).ok())
+                .and_then(|config| config.model)
+                .filter(|model| !model.is_empty()),
+        );
+    }
+    if thinking_levels.is_empty() {
+        thinking_levels = ["low", "medium", "high", "xhigh"].map(String::from).into();
+    }
+    (models, thinking_levels)
 }
 
 fn run_rpc(
