@@ -1,4 +1,8 @@
-use super::View;
+use gpui_kit::{point, px, size, MouseButton, TestAppContext, VisualTestContext};
+
+use super::{
+    parse_rail_order, reorder_rail, serialize_rail_order, TetherWindow, View, DEFAULT_RAIL_ORDER,
+};
 
 #[test]
 fn initial_view_uses_command_by_default_and_recognizes_navigation_pages() {
@@ -18,6 +22,118 @@ fn initial_view_uses_command_by_default_and_recognizes_navigation_pages() {
     }
     assert_eq!(View::initial(None, true), View::BrainWeb);
     assert_eq!(View::initial(Some("bridge"), true), View::Settings);
+}
+
+#[test]
+fn rail_reorder_inserts_into_the_target_slot() {
+    use View::{BrainWeb, Command, Plugins, Settings};
+
+    for (dragged, slot, expected) in [
+        (Command, 2, [BrainWeb, Plugins, Command]),
+        (Plugins, 0, [Plugins, Command, BrainWeb]),
+        (BrainWeb, 2, [Command, Plugins, BrainWeb]),
+        (BrainWeb, 0, [BrainWeb, Command, Plugins]),
+        (BrainWeb, 1, DEFAULT_RAIL_ORDER),
+        (Command, 3, DEFAULT_RAIL_ORDER),
+        (Settings, 0, DEFAULT_RAIL_ORDER),
+    ] {
+        assert_eq!(reorder_rail(DEFAULT_RAIL_ORDER, dragged, slot), expected);
+    }
+}
+
+#[test]
+fn rail_order_round_trips_and_repairs_saved_slots() {
+    use View::{BrainWeb, Command, Plugins};
+
+    let order = [BrainWeb, Command, Plugins];
+    let serialized = serialize_rail_order(order);
+    assert_eq!(serialized, "brain_web,command,plugins");
+    assert_eq!(parse_rail_order(&serialized), order);
+
+    for (raw, expected) in [
+        ("", DEFAULT_RAIL_ORDER),
+        ("unknown,settings", DEFAULT_RAIL_ORDER),
+        ("plugins", [Plugins, Command, BrainWeb]),
+        (
+            " plugins,plugins, ,unknown, brain_web,settings ",
+            [Plugins, BrainWeb, Command],
+        ),
+    ] {
+        assert_eq!(parse_rail_order(raw), expected);
+    }
+}
+
+#[gpui_kit::test]
+fn rail_drag_reorders_fixed_slots_and_preserves_click_navigation(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        TetherWindow::loading(window, cx, View::Command, false)
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let selectors = ["rail-slot:0", "rail-slot:1", "rail-slot:2"];
+    let slots = selectors.map(|selector| visual.debug_bounds(selector).unwrap());
+    assert!(slots
+        .windows(2)
+        .all(|pair| pair[0].bottom() < pair[1].top()));
+    let settings = visual.debug_bounds("rail-item:settings").unwrap();
+    assert!(slots[2].bottom() < settings.top());
+    let assert_slots = |visual: &mut VisualTestContext, items| {
+        for ((selector, bounds), item) in selectors.into_iter().zip(slots).zip(items) {
+            assert_eq!(bounds.size, size(px(32.), px(32.)));
+            assert_eq!(visual.debug_bounds(selector), Some(bounds));
+            assert_eq!(visual.debug_bounds(item), Some(bounds));
+        }
+        assert_eq!(visual.debug_bounds("rail-item:settings"), Some(settings));
+    };
+    assert_slots(
+        &mut visual,
+        [
+            "rail-item:command",
+            "rail-item:brain_web",
+            "rail-item:plugins",
+        ],
+    );
+
+    let drag = |visual: &mut VisualTestContext, from, to| {
+        visual.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(
+            from + point(px(0.), px(4.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        assert!(visual.update(|_, cx| cx.has_active_drag()));
+        visual.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        assert!(!visual.update(|_, cx| cx.has_active_drag()));
+    };
+    drag(&mut visual, slots[0].center(), slots[2].center());
+    let reordered = [
+        "rail-item:brain_web",
+        "rail-item:plugins",
+        "rail-item:command",
+    ];
+    assert_slots(&mut visual, reordered);
+
+    let from = slots[1].center();
+    let gap = point(from.x, (slots[1].bottom() + slots[2].top()) / 2.);
+    for target in [settings.center(), gap, from] {
+        drag(&mut visual, from, target);
+        assert_slots(&mut visual, reordered);
+        handle
+            .update(&mut visual, |view, _, _| {
+                assert_eq!(view.view, View::Command)
+            })
+            .unwrap();
+    }
+
+    visual.simulate_click(slots[1].center(), Default::default());
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(view.view, View::Plugins)
+        })
+        .unwrap();
+    assert_slots(&mut visual, reordered);
 }
 
 #[cfg(target_os = "macos")]

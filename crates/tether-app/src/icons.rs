@@ -14,7 +14,7 @@ macro_rules! declare_icons {
     (default: [$($default:ident),* $(,)?], extra: [$($extra:ident),* $(,)?]) => {
         icon_assets!(ExtraIcons, [$($extra),*]);
 
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, PartialEq, Eq)]
         pub(crate) enum AppIcon {
             $($default,)*
             $($extra,)*

@@ -36,6 +36,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
+#[cfg(target_os = "macos")]
+use objc2_foundation::{NSString, NSUserDefaults};
 use tether_core::{ImageAttachment, RuntimeError, RuntimeEvent, SqliteStore, TetherRuntime};
 use tether_plugins::PluginHost;
 
@@ -63,6 +65,9 @@ const CHROME_TOP: f32 = 40.;
 const RAIL_WIDTH: f32 = 52.;
 const SIDEBAR_WIDTH: f32 = 236.;
 const PLUGIN_PANEL_WIDTH: f32 = 252.;
+const DEFAULT_RAIL_ORDER: [View; 3] = [View::Command, View::BrainWeb, View::Plugins];
+#[cfg(target_os = "macos")]
+const RAIL_ORDER_KEY: &str = "LeftRailOrder";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
@@ -73,6 +78,24 @@ enum View {
 }
 
 impl View {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::BrainWeb => "brain_web",
+            Self::Plugins => "plugins",
+            Self::Settings => "settings",
+        }
+    }
+
+    fn icon(self) -> AppIcon {
+        match self {
+            Self::Command => AppIcon::MessageSquareCode,
+            Self::BrainWeb => AppIcon::Brain,
+            Self::Plugins => AppIcon::Blocks,
+            Self::Settings => AppIcon::Settings,
+        }
+    }
+
     fn initial(value: Option<&str>, open_brain_web: bool) -> Self {
         match value {
             Some("command") => Self::Command,
@@ -94,6 +117,40 @@ impl View {
     }
 }
 
+fn reorder_rail(mut order: [View; 3], dragged: View, target_slot: usize) -> [View; 3] {
+    if target_slot >= order.len() {
+        return order;
+    }
+    let Some(source_slot) = order.iter().position(|&view| view == dragged) else {
+        return order;
+    };
+    if source_slot < target_slot {
+        order[source_slot..=target_slot].rotate_left(1);
+    } else {
+        order[target_slot..=source_slot].rotate_right(1);
+    }
+    order
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn serialize_rail_order(order: [View; 3]) -> String {
+    order.map(View::key).join(",")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_rail_order(raw: &str) -> [View; 3] {
+    let mut order = DEFAULT_RAIL_ORDER;
+    let mut next_slot = 0;
+    for key in raw.split(',').map(str::trim) {
+        let remaining = &mut order[next_slot..];
+        if let Some(index) = remaining.iter().position(|view| view.key() == key) {
+            remaining[..=index].rotate_right(1);
+            next_slot += 1;
+        }
+    }
+    order
+}
+
 pub(crate) struct TetherWindow {
     runtime: Option<Arc<TetherRuntime>>,
     _runtime_events: Option<Task<()>>,
@@ -101,6 +158,7 @@ pub(crate) struct TetherWindow {
     state: ConsoleState,
     bridge: BridgeState,
     view: View,
+    rail_order: [View; 3],
     session_draft: Option<SessionDraft>,
     last_draft_options: Option<DraftOptions>,
     workspace_path: Entity<InputState>,
@@ -138,6 +196,12 @@ impl TetherWindow {
             ),
             plugin::initial_panel_open(env::var("TETHER_OPEN_PLUGINS").ok().as_deref()),
         );
+        #[cfg(target_os = "macos")]
+        if let Some(order) =
+            NSUserDefaults::standardUserDefaults().stringForKey(&NSString::from_str(RAIL_ORDER_KEY))
+        {
+            view.rail_order = parse_rail_order(&order.to_string());
+        }
         view.notifications = notifications;
         view.notifications.request_authorization_if_enabled();
         #[cfg(target_os = "macos")]
@@ -247,6 +311,7 @@ impl TetherWindow {
             state: ConsoleState::default(),
             bridge: BridgeState::default(),
             view,
+            rail_order: DEFAULT_RAIL_ORDER,
             session_draft: None,
             last_draft_options: None,
             workspace_path,
@@ -502,6 +567,23 @@ impl TetherWindow {
         }
     }
 
+    fn reorder_rail_item(&mut self, dragged: View, target_slot: usize, cx: &mut Context<Self>) {
+        let order = reorder_rail(self.rail_order, dragged, target_slot);
+        if order == self.rail_order {
+            return;
+        }
+        self.rail_order = order;
+        #[cfg(all(target_os = "macos", not(test)))]
+        // SAFETY: NSString 是 NSUserDefaults 支持的属性列表值。
+        unsafe {
+            NSUserDefaults::standardUserDefaults().setObject_forKey(
+                Some(&NSString::from_str(&serialize_rail_order(order))),
+                &NSString::from_str(RAIL_ORDER_KEY),
+            );
+        }
+        cx.notify();
+    }
+
     fn rail(
         &self,
         plugin_rail: Option<Stateful<Div>>,
@@ -510,7 +592,7 @@ impl TetherWindow {
     ) -> Div {
         let palette = Palette::current(cx);
         let compact_tooltips = !self.session_list_visible();
-        let mut entry = |view: View, icon: AppIcon, pinned: bool| {
+        let entry = |view: View, pinned: bool, window: &mut Window, cx: &mut Context<Self>| {
             let title = view.title();
             let active = self.view == view;
             let colors = if active {
@@ -522,13 +604,16 @@ impl TetherWindow {
                 Button::new(title)
                     .size(px(32.))
                     .p_0()
-                    .child(Icon::new(icon).size(px(17.)))
+                    .child(Icon::new(view.icon()).size(px(17.)))
                     .accessibility_label(title)
                     .when(!compact_tooltips, |button| {
                         button.tooltip(title).tooltip_placement(Placement::Right)
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.show_view(view, window, cx);
+                        // 拖拽由外层槽位接管，鼠标回到原按钮时仍在拖拽中。
+                        if !cx.has_active_drag() {
+                            this.show_view(view, window, cx);
+                        }
                     })),
                 ("rail", view as usize),
                 colors,
@@ -537,6 +622,7 @@ impl TetherWindow {
             );
             div()
                 .id(title)
+                .debug_selector(|| format!("rail-item:{}", view.key()))
                 .when(compact_tooltips, |this| {
                     this.tooltip(move |window, cx| {
                         // 原生网页覆盖主区，收起会话栏时提示留在图标条内。
@@ -553,13 +639,42 @@ impl TetherWindow {
                 })
                 .child(button)
         };
-        let top = [
-            (View::Command, AppIcon::MessageSquareCode),
-            (View::BrainWeb, AppIcon::Brain),
-            (View::Plugins, AppIcon::Blocks),
-        ]
-        .map(|(view, icon)| entry(view, icon, false));
-        let settings = entry(View::Settings, AppIcon::Settings, true);
+        let settings = entry(View::Settings, true, window, cx);
+        let top = self
+            .rail_order
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(slot_index, view)| {
+                div()
+                    .id(("rail-slot", slot_index))
+                    .debug_selector(|| format!("rail-slot:{slot_index}"))
+                    .w(px(32.))
+                    .h(px(32.))
+                    .flex_shrink_0()
+                    .rounded(px(8.))
+                    .on_drag(
+                        RailDrag {
+                            view,
+                            icon: view.icon(),
+                        },
+                        |drag, _, _, cx| cx.new(|_| RailDragPreview(*drag)),
+                    )
+                    .drag_over::<RailDrag>(move |style, drag, _, _| {
+                        if drag.view == view {
+                            style
+                        } else {
+                            style
+                                .border_1()
+                                .border_color(palette.accent)
+                                .bg(palette.selection())
+                        }
+                    })
+                    .on_drop(cx.listener(move |this, drag: &RailDrag, _, cx| {
+                        this.reorder_rail_item(drag.view, slot_index, cx);
+                    }))
+                    .child(entry(view, false, window, cx))
+            });
         v_flex()
             .w(px(RAIL_WIDTH))
             .flex_shrink_0()
@@ -629,6 +744,32 @@ impl TetherWindow {
                     .text_color(palette.text_secondary)
                     .on_click(cx.listener(|view, _, _, cx| view.open_terminal(cx)))
             }))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RailDrag {
+    view: View,
+    icon: AppIcon,
+}
+
+struct RailDragPreview(RailDrag);
+
+impl Render for RailDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::current(cx);
+        h_flex()
+            .relative()
+            .left(px(6.))
+            .size(px(32.))
+            .justify_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(palette.control_border)
+            .bg(palette.surface_bg)
+            .shadow_sm()
+            .text_color(palette.accent)
+            .child(Icon::new(self.0.icon).size(px(17.)))
     }
 }
 
