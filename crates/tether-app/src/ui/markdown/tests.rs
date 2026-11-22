@@ -1,0 +1,239 @@
+use std::{
+    fs,
+    sync::{Arc, Mutex},
+};
+
+use gpui_kit::{
+    base::text::{MarkdownExtensions, TextView},
+    component::{Theme, ThemeMode},
+    div, px, size, Context, FontWeight, ParentElement, Render, TestAppContext, Window,
+};
+
+use super::{link_target, parse_code_block, CodeBlock, Palette, Strong};
+
+struct MarkdownSample(Arc<Mutex<Vec<(String, String)>>>);
+
+impl Render for MarkdownSample {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let blocks = self.0.clone();
+        TextView::markdown(
+            "sample",
+            "# 一级\n\n## 二级\n\n### 三级\n\n#### 四级\n\n**Rust + GPUI** 和 *斜体*。\n\n| 模块 | 职责 |\n| --- | --- |\n| `core` | [架构][doc] |\n\n> ~~~bash extra\n> printf '你好'\n> ~~~\n\n- 无序\n\n1. 有序\n\n[doc]: https://example.com\n\n````rust\nlet fence = \"```\";",
+        )
+        .markdown_extensions(MarkdownExtensions::default()
+            .plugin(Strong)
+            .block_parser(parse_code_block)
+            .block_renderer("code-card", move |node, _, _| {
+                let block = node.data::<CodeBlock>().unwrap();
+                blocks.lock().unwrap().push((block.language.to_string(), block.code.to_string()));
+                div().child(block.code.clone())
+            }))
+        .table_actions(|table, _, _| {
+            assert_eq!(table.headers[0].as_str(), "模块");
+            assert_eq!(table.rows[0].iter().map(|cell| cell.as_str()).collect::<Vec<_>>(), ["core", "架构"]);
+            div()
+        })
+    }
+}
+
+#[gpui_kit::test]
+fn strong_uses_semantic_color_and_semibold_in_both_appearances(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            Theme::change(mode, None, cx);
+            let palette = Palette::current(cx);
+            let style = Strong::style(palette, palette.text_body);
+            assert_eq!(style.color, Some(palette.md_strong));
+            assert_eq!(style.font_weight, Some(FontWeight::SEMIBOLD));
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn native_markdown_parses_gfm_and_hands_fenced_blocks_to_code_cards(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let blocks = Arc::new(Mutex::new(Vec::new()));
+    cx.open_window(size(px(720.), px(540.)), |_, _| {
+        MarkdownSample(blocks.clone())
+    });
+    cx.run_until_parked();
+    let blocks = blocks.lock().unwrap();
+    assert!(blocks
+        .iter()
+        .any(|block| block.0 == "bash" && block.1 == "printf '你好'"));
+    assert!(blocks
+        .iter()
+        .any(|block| block.0 == "rust" && block.1.contains("let fence = \"```\";")));
+}
+
+#[test]
+fn markdown_opens_web_links_and_files_within_the_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(workspace.join("设计 说明.md"), "").unwrap();
+    fs::write(temp.path().join("outside.md"), "").unwrap();
+    let opened = link_target(
+        "%E8%AE%BE%E8%AE%A1%20%E8%AF%B4%E6%98%8E.md",
+        Some(&workspace),
+    )
+    .unwrap();
+    assert_eq!(
+        opened.to_file_path().unwrap(),
+        workspace.canonicalize().unwrap().join("设计 说明.md")
+    );
+    assert!(link_target("../outside.md", Some(&workspace)).is_none());
+    assert!(link_target("javascript:void(0)", Some(&workspace)).is_none());
+    assert!(link_target("https://example.com", None).is_some());
+}
+
+struct RichMarkdown {
+    text: String,
+    registry: &'static super::RichBlockRegistry,
+}
+
+impl Render for RichMarkdown {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        use gpui_kit::Styled;
+
+        div().w_full().text_size(px(14.)).child(
+            TextView::markdown("rich-markdown", self.text.clone()).markdown_extensions(
+                super::code_cards(self.registry, "rich-markdown".into(), |_| {}).raw_html(false),
+            ),
+        )
+    }
+}
+
+#[gpui_kit::test]
+fn mermaid_preview_scrolls_and_switches_to_copyable_source(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        base::test_support::snapshots, point, ScrollDelta, ScrollEvent, VisualTestContext,
+    };
+
+    const FLOW: &str = include_str!("mermaid/fixtures/window-flowchart.mmd");
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(440.), px(510.)), |_, _| RichMarkdown {
+        text: format!("```MeRmAiD\n{FLOW}```"),
+        registry: super::RichBlockRegistry::default_registry(),
+    });
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let control = |visual: &mut VisualTestContext, label| {
+        visual.update(|window, _| {
+            snapshots(window)
+                .into_iter()
+                .find(|element| element.visible() && element.label() == Some(label))
+                .unwrap_or_else(|| panic!("找不到按钮 {label}"))
+                .bounds()
+                .center()
+        })
+    };
+    draw(&mut visual);
+    assert!(visual.debug_bounds("Mermaid · 流程图").is_some());
+    assert!(visual.debug_bounds("code-text").is_none());
+    let canvas = visual.debug_bounds("diagram-canvas").unwrap();
+    assert!(canvas.size.width > px(440.));
+    let scroll_at = point(px(220.), canvas.center().y);
+    visual.simulate_event(ScrollEvent {
+        position: scroll_at,
+        delta: ScrollDelta::Pixels(point(px(-162.), px(0.))),
+        ..Default::default()
+    });
+    draw(&mut visual);
+    assert!(visual.debug_bounds("diagram-canvas").unwrap().origin.x < canvas.origin.x);
+
+    let copy = control(&mut visual, "复制代码");
+    visual.simulate_click(copy, Default::default());
+    assert_eq!(
+        visual.read_from_clipboard().unwrap().text().as_deref(),
+        Some(FLOW.trim_end())
+    );
+
+    let source = control(&mut visual, "源码");
+    visual.simulate_click(source, Default::default());
+    draw(&mut visual);
+    assert!(visual.debug_bounds("Mermaid · 流程图").is_some());
+    assert!(visual.debug_bounds("diagram-canvas").is_none());
+    assert!(visual.debug_bounds("code-text").is_some());
+    let preview = control(&mut visual, "预览");
+    visual.simulate_click(preview, Default::default());
+    draw(&mut visual);
+    assert!(visual.debug_bounds("diagram-canvas").is_some());
+    assert!(visual.debug_bounds("code-text").is_none());
+}
+
+#[gpui_kit::test]
+fn registered_rich_blocks_keep_independent_state_and_fall_back_to_source(cx: &mut TestAppContext) {
+    use std::sync::LazyLock;
+
+    use gpui_kit::{App, InteractiveElement, IntoElement, VisualTestContext};
+
+    use super::rich_block::{
+        RichBlockInput, RichBlockRegistry, RichBlockRender, RichBlockRenderer,
+    };
+
+    struct Custom;
+
+    impl RichBlockRenderer for Custom {
+        fn matches(&self, language: &str) -> bool {
+            language.eq_ignore_ascii_case("custom-demo")
+        }
+
+        fn render(
+            &self,
+            input: &RichBlockInput<'_>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<RichBlockRender> {
+            (input.code != "fallback").then(|| RichBlockRender {
+                label: format!("测试预览 {}", input.code).into(),
+                body: div()
+                    .debug_selector(|| format!("内容 {}", input.code))
+                    .child(input.code.to_owned())
+                    .into_any_element(),
+            })
+        }
+    }
+
+    static REGISTRY: LazyLock<RichBlockRegistry> = LazyLock::new(|| {
+        let mut registry = RichBlockRegistry::new();
+        registry.register(Custom);
+        registry
+    });
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(420.), px(520.)), |_, _| RichMarkdown {
+        text: [
+            "> ```Custom-Demo\n> first\n> ```",
+            "```custom-demo\nsecond\n```",
+            "```custom-demo\nfallback\n```",
+            "```custom-demo\nstreaming",
+        ]
+        .join("\n\n"),
+        registry: &REGISTRY,
+    });
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    draw(&mut visual);
+    assert!(visual.debug_bounds("测试预览 first").is_some());
+    assert!(visual.debug_bounds("测试预览 second").is_some());
+    assert!(visual.debug_bounds("测试预览 fallback").is_none());
+    assert!(visual.debug_bounds("测试预览 streaming").is_none());
+    assert!(visual.debug_bounds("custom-demo").is_some());
+    assert!(visual.debug_bounds("code-text").is_some());
+    let source = visual.debug_bounds("源码").unwrap().center();
+    visual.simulate_click(source, Default::default());
+    draw(&mut visual);
+    assert!(visual.debug_bounds("源码").is_some());
+    assert!(visual.debug_bounds("预览").is_some());
+    assert_ne!(
+        visual.debug_bounds("内容 first").is_some(),
+        visual.debug_bounds("内容 second").is_some(),
+    );
+}

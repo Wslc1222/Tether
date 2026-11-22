@@ -1116,7 +1116,7 @@ impl TetherWindow {
                 .when(!position.first, |el| el.mt_4())
                 .into_any_element(),
             SessionEventKind::AssistantDelta { text } => self
-                .markdown(text, workspace, cx)
+                .markdown(&event.id, text, workspace, cx)
                 .when(!position.first, |el| el.mt(px(12.)))
                 .into_any_element(),
             SessionEventKind::ThoughtDelta { text } => self
@@ -1144,7 +1144,8 @@ impl TetherWindow {
                 changed_files,
             } => v_flex()
                 .when(!position.has_reply && !summary.trim().is_empty(), |el| {
-                    el.mt_3().child(self.markdown(summary, workspace, cx))
+                    el.mt_3()
+                        .child(self.markdown(&event.id, summary, workspace, cx))
                 })
                 .when(!changed_files.is_empty(), |el| {
                     el.child(h_flex().mt(px(14.)).gap(px(8.)).flex_wrap().children(
@@ -1301,7 +1302,7 @@ impl TetherWindow {
                                     .child(format!("{excerpt}…")),
                             )
                         } else {
-                            el.child(self.markdown(text, workspace, cx))
+                            el.child(self.markdown(id, text, workspace, cx))
                         }
                     })
             })

@@ -49,6 +49,12 @@ pub(super) fn highlight_code(
             "add all alter and as asc between by case check create cross default delete desc distinct drop else end exists from full group having in index inner insert into is join left like limit not offset on or order outer over partition primary references returning right select set table then union unique update using values view when where with",
             "true false null",
         ),
+        "mermaid" => (
+            "%%",
+            false,
+            "flowchart graph sequenceDiagram stateDiagram stateDiagram-v2 classDiagram erDiagram subgraph direction end participant actor as Note alt else opt loop par and classDef class style linkStyle click state",
+            "LR RL TB TD BT",
+        ),
         _ => return Vec::new(),
     };
     let shell = matches!(language.as_str(), "bash" | "sh" | "zsh" | "shell");
@@ -61,7 +67,8 @@ pub(super) fn highlight_code(
             language.as_str(),
             "javascript" | "js" | "jsx" | "typescript" | "ts" | "tsx"
         );
-    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_' || (shell && ch == '-');
+    let hyphenated_words = shell || language == "mermaid";
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_' || (hyphenated_words && ch == '-');
     let is_keyword = |words: &str, word: &str| {
         words.split_ascii_whitespace().any(|keyword| {
             if sql {
@@ -330,6 +337,16 @@ mod tests {
                         ("\"你好\"", palette.syntax_string),
                         ("nil", palette.syntax_constant),
                         ("// 中文", palette.syntax_comment),
+                    ],
+                ),
+                (
+                    "MeRmAiD",
+                    "flowchart LR\nA[\"输入\"] --> B %% 注释",
+                    vec![
+                        ("flowchart", palette.syntax_keyword),
+                        ("LR", palette.syntax_constant),
+                        ("\"输入\"", palette.syntax_string),
+                        ("%% 注释", palette.syntax_comment),
                     ],
                 ),
                 (

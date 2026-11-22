@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    path::PathBuf,
+};
 
 use gpui_kit::{
     base::{
@@ -9,7 +12,12 @@ use gpui_kit::{
         },
         v_flex, StyledExt,
     },
-    component::{label::Label, ActiveTheme},
+    component::{
+        button::{Button, ButtonVariants},
+        label::Label,
+        ActiveTheme,
+    },
+    prelude::FluentBuilder,
     *,
 };
 use url::{ParseError, Url};
@@ -19,8 +27,10 @@ use crate::icons::AppIcon;
 use super::{icon_button, palette::Palette, toast::ToastKind, TetherWindow};
 
 mod highlight;
+mod rich_block;
 
 use highlight::highlight_code;
+use rich_block::{RichBlockInput, RichBlockRegistry};
 
 struct Strong;
 
@@ -84,6 +94,8 @@ impl MarkdownPlugin for Strong {
 struct CodeBlock {
     language: SharedString,
     code: SharedString,
+    offset: usize,
+    closed: bool,
 }
 
 fn parse_code_block(
@@ -93,20 +105,36 @@ fn parse_code_block(
     let markdown_ast::Node::Code(code) = node else {
         return None;
     };
+    let source = cx.node_source(node).unwrap_or_default();
+    let mut lines = source.lines();
+    let opening = lines.next().unwrap_or_default().trim_start();
+    let closed = opening.starts_with(['`', '~'])
+        && lines.last().is_some_and(|closing| {
+            let fence = opening.as_bytes()[0];
+            let length = opening.bytes().take_while(|&byte| byte == fence).count();
+            let mut closing = closing.trim();
+            while let Some(quoted) = closing.strip_prefix('>') {
+                closing = quoted.trim_start();
+            }
+            closing.len() >= length && closing.bytes().all(|byte| byte == fence)
+        });
     let block = CodeBlock {
         language: code.lang.as_deref().unwrap_or("纯文本").into(),
         code: code.value.clone().into(),
+        offset: cx.offset() + code.position.as_ref().map_or(0, |pos| pos.start.offset),
+        closed,
     };
     Some(
         MarkdownNode::new("code-card", block.clone())
             .text(block.code)
-            .markdown(cx.node_source(node).unwrap_or_default()),
+            .markdown(source),
     )
 }
 
 impl TetherWindow {
     pub(super) fn markdown(
         &self,
+        message_id: &str,
         text: &str,
         workspace: Option<&std::path::Path>,
         cx: &Context<Self>,
@@ -116,6 +144,7 @@ impl TetherWindow {
         let view = cx.weak_entity();
         let link_view = view.clone();
         let workspace = workspace.map(PathBuf::from);
+        let message_id = SharedString::from(message_id.to_owned());
         let mut table = StyleRefinement::default()
             .rounded(px(8.))
             .bg(palette.canvas_bg);
@@ -162,66 +191,17 @@ impl TetherWindow {
                     .px(px(11.))
                     .py(px(5.)),
             );
-        let extensions = MarkdownExtensions::default()
-            .raw_html(false)
-            .plugin(Strong)
-            .block_parser(parse_code_block)
-            .block_renderer("code-card", move |node, _, cx| {
-                let block = node.data::<CodeBlock>().expect("代码块来自 Markdown 解析");
-                let code = block.code.clone();
-                let view = view.clone();
-                let palette = Palette::current(cx);
-                let highlights = highlight_code(&block.language, &code, &palette);
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(palette.hairline)
-                    .bg(palette.soft_bg)
-                    .child(
-                        h_flex()
-                            .h(px(28.))
-                            .justify_between()
-                            .px(px(11.))
-                            .child(
-                                Label::new(block.language.clone())
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(px(11.))
-                                    .text_color(palette.text_secondary),
-                            )
-                            .child(
-                                icon_button("copy-code", AppIcon::Copy, "复制代码")
-                                    .size(px(20.))
-                                    .text_color(palette.text_secondary)
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            code.to_string(),
-                                        ));
-                                        let _ = view.update(cx, |view, cx| {
-                                            view.toast(ToastKind::Success, "已复制代码", cx);
-                                        });
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("code-text")
-                            .min_w_0()
-                            .max_h(px(300.))
-                            .overflow_scroll()
-                            .px(px(11.))
-                            .pb(px(11.))
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(13.))
-                            .line_height(px(19.))
-                            .text_color(palette.text_body)
-                            .whitespace_nowrap()
-                            .child(StyledText::new(block.code.clone()).with_highlights(highlights)),
-                    )
-            });
+        let extensions = code_cards(
+            RichBlockRegistry::default_registry(),
+            message_id.clone(),
+            move |cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.toast(ToastKind::Success, "已复制代码", cx);
+                });
+            },
+        )
+        .raw_html(false)
+        .plugin(Strong);
 
         div()
             .w_full()
@@ -230,7 +210,7 @@ impl TetherWindow {
             .line_height(px(21.))
             .text_color(palette.text_body)
             .child(
-                TextView::markdown("markdown", text.to_owned())
+                TextView::markdown(message_id, text.to_owned())
                     .style(style)
                     .markdown_extensions(extensions)
                     .on_link_click(move |href, event, _, cx| {
@@ -256,6 +236,154 @@ impl TetherWindow {
     }
 }
 
+fn code_cards(
+    registry: &'static RichBlockRegistry,
+    message_id: SharedString,
+    copied: impl Fn(&mut App) + Clone + Send + Sync + 'static,
+) -> MarkdownExtensions {
+    MarkdownExtensions::default()
+        .block_parser(parse_code_block)
+        .block_renderer("code-card", move |node, window, cx| {
+            let block = node.data::<CodeBlock>().expect("代码块来自 Markdown 解析");
+            let mut hasher = DefaultHasher::new();
+            (&message_id, block.offset).hash(&mut hasher);
+            let block_key = hasher.finish();
+            let palette = Palette::current(cx);
+            let rich = block
+                .closed
+                .then(|| {
+                    registry.render(
+                        &RichBlockInput {
+                            language: &block.language,
+                            code: &block.code,
+                            block_key,
+                            palette,
+                        },
+                        window,
+                        cx,
+                    )
+                })
+                .flatten();
+            let (label, toggle, body) = if let Some(rich) = rich {
+                let state = window.use_keyed_state(("code-source", block_key), cx, |_, _| false);
+                let show_source = *state.read(cx);
+                let action = if show_source { "预览" } else { "源码" };
+                let toggle = div().debug_selector(|| action.to_owned()).child(
+                    Button::new(("code-toggle", block_key))
+                        .ghost()
+                        .compact()
+                        .h(px(22.))
+                        .px(px(7.))
+                        .text_size(px(11.))
+                        .text_color(palette.text_secondary)
+                        .label(action)
+                        .on_click(move |_, _, cx| {
+                            state.update(cx, |show_source, cx| {
+                                *show_source = !*show_source;
+                                cx.notify();
+                            })
+                        }),
+                );
+                let body = if show_source {
+                    code_body(block, palette, cx)
+                } else {
+                    rich.body
+                };
+                let body = if cx.reduce_motion() {
+                    body
+                } else {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .child(body)
+                        .with_animation(
+                            ("code-content", u64::from(show_source)),
+                            Animation::new(super::motion::HOVER),
+                            |body, progress| body.opacity(0.82 + 0.18 * progress),
+                        )
+                        .into_any_element()
+                };
+                (rich.label, Some(toggle), body)
+            } else {
+                (block.language.clone(), None, code_body(block, palette, cx))
+            };
+            let code = block.code.clone();
+            let copied = copied.clone();
+            v_flex()
+                .id(("code-card", block_key))
+                .w_full()
+                .min_w_0()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(palette.hairline)
+                .bg(palette.soft_bg)
+                .child(
+                    h_flex()
+                        .h(px(28.))
+                        .justify_between()
+                        .px(px(11.))
+                        .child(
+                            div().min_w_0().debug_selector(|| label.to_string()).child(
+                                Label::new(label)
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(toggle.is_none(), |label| {
+                                        label.font_family(cx.theme().mono_font_family.clone())
+                                    })
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_secondary),
+                            ),
+                        )
+                        .child(
+                            h_flex().flex_shrink_0().gap(px(3.)).children(toggle).child(
+                                div().debug_selector(|| "copy-code".into()).child(
+                                    icon_button(
+                                        ("copy-code", block_key),
+                                        AppIcon::Copy,
+                                        "复制代码",
+                                    )
+                                    .size(px(20.))
+                                    .text_color(palette.text_secondary)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                code.to_string(),
+                                            ));
+                                            copied(cx);
+                                        },
+                                    ),
+                                ),
+                            ),
+                        ),
+                )
+                .child(body)
+        })
+}
+
+fn code_body(block: &CodeBlock, palette: Palette, cx: &App) -> AnyElement {
+    div()
+        .id("code-text")
+        .debug_selector(|| "code-text".into())
+        .min_w_0()
+        .max_h(px(300.))
+        .overflow_scroll()
+        .px(px(11.))
+        .pb(px(11.))
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(px(13.))
+        .line_height(px(19.))
+        .text_color(palette.text_body)
+        .whitespace_nowrap()
+        .child(
+            StyledText::new(block.code.clone()).with_highlights(highlight_code(
+                &block.language,
+                &block.code,
+                &palette,
+            )),
+        )
+        .into_any_element()
+}
+
 fn link_target(href: &str, workspace: Option<&std::path::Path>) -> Option<Url> {
     match Url::parse(href) {
         Ok(url) if matches!(url.scheme(), "http" | "https" | "mailto") => Some(url),
@@ -275,94 +403,4 @@ fn link_target(href: &str, workspace: Option<&std::path::Path>) -> Option<Url> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        fs,
-        sync::{Arc, Mutex},
-    };
-
-    use gpui_kit::{
-        base::text::{MarkdownExtensions, TextView},
-        component::{Theme, ThemeMode},
-        div, px, size, Context, FontWeight, ParentElement, Render, TestAppContext, Window,
-    };
-
-    use super::{link_target, parse_code_block, CodeBlock, Palette, Strong};
-
-    struct MarkdownSample(Arc<Mutex<Vec<(String, String)>>>);
-
-    impl Render for MarkdownSample {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui_kit::IntoElement {
-            let blocks = self.0.clone();
-            TextView::markdown(
-                "sample",
-                "# 一级\n\n## 二级\n\n### 三级\n\n#### 四级\n\n**Rust + GPUI** 和 *斜体*。\n\n| 模块 | 职责 |\n| --- | --- |\n| `core` | [架构][doc] |\n\n> ~~~bash extra\n> printf '你好'\n> ~~~\n\n- 无序\n\n1. 有序\n\n[doc]: https://example.com\n\n````rust\nlet fence = \"```\";",
-            )
-            .markdown_extensions(MarkdownExtensions::default()
-                .plugin(Strong)
-                .block_parser(parse_code_block)
-                .block_renderer("code-card", move |node, _, _| {
-                    let block = node.data::<CodeBlock>().unwrap();
-                    blocks.lock().unwrap().push((block.language.to_string(), block.code.to_string()));
-                    div().child(block.code.clone())
-                }))
-            .table_actions(|table, _, _| {
-                assert_eq!(table.headers[0].as_str(), "模块");
-                assert_eq!(table.rows[0].iter().map(|cell| cell.as_str()).collect::<Vec<_>>(), ["core", "架构"]);
-                div()
-            })
-        }
-    }
-
-    #[gpui_kit::test]
-    fn strong_uses_semantic_color_and_semibold_in_both_appearances(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            for mode in [ThemeMode::Light, ThemeMode::Dark] {
-                Theme::change(mode, None, cx);
-                let palette = Palette::current(cx);
-                let style = Strong::style(palette, palette.text_body);
-                assert_eq!(style.color, Some(palette.md_strong));
-                assert_eq!(style.font_weight, Some(FontWeight::SEMIBOLD));
-            }
-        });
-    }
-
-    #[gpui_kit::test]
-    fn native_markdown_parses_gfm_and_hands_fenced_blocks_to_code_cards(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let blocks = Arc::new(Mutex::new(Vec::new()));
-        cx.open_window(size(px(720.), px(540.)), |_, _| {
-            MarkdownSample(blocks.clone())
-        });
-        cx.run_until_parked();
-        let blocks = blocks.lock().unwrap();
-        assert!(blocks
-            .iter()
-            .any(|block| block.0 == "bash" && block.1 == "printf '你好'"));
-        assert!(blocks
-            .iter()
-            .any(|block| block.0 == "rust" && block.1.contains("let fence = \"```\";")));
-    }
-
-    #[test]
-    fn markdown_opens_web_links_and_files_within_the_workspace() {
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("workspace");
-        fs::create_dir(&workspace).unwrap();
-        fs::write(workspace.join("设计 说明.md"), "").unwrap();
-        fs::write(temp.path().join("outside.md"), "").unwrap();
-        let opened = link_target(
-            "%E8%AE%BE%E8%AE%A1%20%E8%AF%B4%E6%98%8E.md",
-            Some(&workspace),
-        )
-        .unwrap();
-        assert_eq!(
-            opened.to_file_path().unwrap(),
-            workspace.canonicalize().unwrap().join("设计 说明.md")
-        );
-        assert!(link_target("../outside.md", Some(&workspace)).is_none());
-        assert!(link_target("javascript:void(0)", Some(&workspace)).is_none());
-        assert!(link_target("https://example.com", None).is_some());
-    }
-}
+mod tests;
