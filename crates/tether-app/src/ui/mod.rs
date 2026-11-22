@@ -397,7 +397,7 @@ impl TetherWindow {
                 Button::new(title)
                     .size(px(32.))
                     .p_0()
-                    .child(Icon::new(icon).size(px(16.)))
+                    .child(Icon::new(icon).size(px(17.)))
                     .accessibility_label(title)
                     .when(!compact_tooltips, |button| {
                         button.tooltip(title).tooltip_placement(Placement::Right)
@@ -429,9 +429,9 @@ impl TetherWindow {
                 .child(button)
         };
         let top = [
-            (View::Command, AppIcon::SquareTerminal),
-            (View::BrainWeb, AppIcon::Globe),
-            (View::Plugins, AppIcon::FolderClosed),
+            (View::Command, AppIcon::MessageSquareCode),
+            (View::BrainWeb, AppIcon::Brain),
+            (View::Plugins, AppIcon::Blocks),
         ]
         .map(|(view, icon)| entry(view, icon, false));
         let settings = entry(View::Settings, AppIcon::Settings, true);
