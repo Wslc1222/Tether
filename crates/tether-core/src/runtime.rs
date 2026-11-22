@@ -1,9 +1,11 @@
 use crate::{
+    is_local_prompt_sender,
     runners::{shell_quote, AgyRunner, CodexRunner},
     storage::now_ms,
-    AccessMode, AgentRunner, CancellationToken, EventBus, ImageAttachment, RunnerError,
-    RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest, RuntimeEvent, Session, SessionEvent,
-    SessionEventKind, SessionOrigin, SessionStatus, SqliteStore, StoreError, Workspace,
+    AccessMode, AgentRunner, CancellationToken, EventBus, ImageAttachment, RunnerBrand,
+    RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest, RuntimeEvent, Session,
+    SessionEvent, SessionEventKind, SessionOrigin, SessionStatus, SqliteStore, StoreError,
+    Workspace,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -99,6 +101,12 @@ impl TetherRuntime {
         Self::new(SqliteStore::open_default()?)
     }
 
+    pub fn with_default_runners(store: SqliteStore) -> Result<Self, RuntimeError> {
+        let runtime = Self::new(store)?;
+        runtime.register_default_runners();
+        Ok(runtime)
+    }
+
     pub fn subscribe(&self) -> mpsc::Receiver<RuntimeEvent> {
         self.inner.bus.subscribe()
     }
@@ -111,6 +119,17 @@ impl TetherRuntime {
     pub fn register_default_runners(&self) {
         self.register_runner(Arc::new(CodexRunner));
         self.register_runner(Arc::new(AgyRunner::default()));
+    }
+
+    /// 读取已注册执行器的品牌描述，无需调用 CLI。
+    pub fn runner_brands(&self) -> BTreeMap<String, RunnerBrand> {
+        self.inner
+            .runners
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(&id, runner)| runner.brand().map(|brand| (id.into(), brand)))
+            .collect()
     }
 
     /// 探测当前注册的 Runner 并广播结果。
@@ -205,6 +224,7 @@ impl TetherRuntime {
             title: title.into(),
             workspace_id: workspace_id.into(),
             runner_id: runner_id.into(),
+            has_brain_prompt: matches!(origin, SessionOrigin::Brain { .. }),
             origin,
             status: SessionStatus::Idle,
             external_session_id: None,
@@ -296,7 +316,7 @@ impl TetherRuntime {
         if state.active.contains_key(session_id) {
             return Err(RuntimeError::SessionBusy(session_id.into()));
         }
-        let session = state.session(session_id)?;
+        let mut session = state.session(session_id)?;
         let runner = self.runner(&session.runner_id)?;
         if !images.is_empty() && !runner.supports_images() {
             return Err(RuntimeError::ImagesNotSupported(session.runner_id));
@@ -338,12 +358,14 @@ impl TetherRuntime {
             })
             .map_err(RuntimeError::Worker)?;
 
+        let sender = sender.into();
+        session.has_brain_prompt |= !is_local_prompt_sender(&sender);
         self.record_event(
             &mut state.store,
             session,
             &request_id,
             SessionEventKind::Prompt {
-                sender: sender.into(),
+                sender,
                 text: prompt,
                 images,
             },

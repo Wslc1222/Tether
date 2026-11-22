@@ -27,6 +27,9 @@ pub struct Session {
     pub workspace_id: String,
     pub runner_id: String,
     pub origin: SessionOrigin,
+    /// 会话由大脑创建，或历史中已有大脑发送的指令。
+    #[serde(default)]
+    pub has_brain_prompt: bool,
     pub status: SessionStatus,
     /// 底层 CLI 原生会话 ID（如 `agy --conversation <id>` 或 Codex thread ID），
     /// 用于多轮续聊与“一键在系统终端接管”。
@@ -36,4 +39,11 @@ pub struct Session {
     pub unread: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+pub fn is_local_prompt_sender(sender: &str) -> bool {
+    let sender = sender.trim();
+    ["", "你", "本地", "local", "user"]
+        .iter()
+        .any(|local| sender.eq_ignore_ascii_case(local))
 }

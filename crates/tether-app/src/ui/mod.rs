@@ -136,8 +136,7 @@ impl TetherWindow {
                 Some(path) => SqliteStore::open(path),
                 None => SqliteStore::open_default(),
             }?;
-            let runtime = Arc::new(TetherRuntime::new(store)?);
-            runtime.register_default_runners();
+            let runtime = Arc::new(TetherRuntime::with_default_runners(store)?);
             let subscription = runtime.subscribe();
             let state = ConsoleState::load(&runtime)?;
             let bridge = BridgeState::open(runtime.clone());

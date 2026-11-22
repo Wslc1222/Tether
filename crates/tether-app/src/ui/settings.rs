@@ -209,9 +209,17 @@ impl TetherWindow {
                             .justify_between()
                             .gap_2()
                             .child(
-                                Label::new(runner.display_name.clone())
-                                    .text_sm()
-                                    .font_medium(),
+                                h_flex()
+                                    .min_w_0()
+                                    .gap(px(6.))
+                                    .child(self.runner_icon(&runner.id, px(15.), cx))
+                                    .child(
+                                        Label::new(runner.display_name.clone())
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_medium(),
+                                    ),
                             )
                             .child(
                                 h_flex().gap_1p5().child(status_dot(color)).child(

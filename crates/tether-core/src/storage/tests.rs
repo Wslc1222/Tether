@@ -17,6 +17,7 @@ fn session(id: &str, workspace_id: &str) -> Session {
         title: "新会话".into(),
         workspace_id: workspace_id.into(),
         runner_id: "codex".into(),
+        has_brain_prompt: true,
         origin: SessionOrigin::Brain {
             brain_id: "example".into(),
         },
@@ -101,6 +102,72 @@ fn persists_workspace_and_session_metadata_with_foreign_keys() {
     assert!(store.get_session(&alpha.id).unwrap().is_none());
     assert!(store.list_session_events(&alpha.id).unwrap().is_empty());
     assert!(store.get_session("beta").unwrap().is_some());
+}
+
+#[test]
+fn derives_brain_prompt_from_session_origin_and_stored_prompts() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store.create_workspace(&workspace("work")).unwrap();
+    store.create_session(&session("brain", "work")).unwrap();
+    let local = Session {
+        origin: SessionOrigin::Local,
+        has_brain_prompt: false,
+        ..session("local", "work")
+    };
+    store.create_session(&local).unwrap();
+
+    let assert_flags = |has_brain_prompt| {
+        assert_eq!(
+            store
+                .get_session("local")
+                .unwrap()
+                .unwrap()
+                .has_brain_prompt,
+            has_brain_prompt
+        );
+        assert!(
+            store
+                .get_session("brain")
+                .unwrap()
+                .unwrap()
+                .has_brain_prompt
+        );
+        for filter in [None, Some("work")] {
+            let sessions = store.list_sessions(filter).unwrap();
+            assert_eq!(sessions.len(), 2);
+            assert!(sessions[0].has_brain_prompt);
+            assert_eq!(sessions[1].has_brain_prompt, has_brain_prompt);
+            assert_eq!(sessions[1].origin, SessionOrigin::Local);
+        }
+    };
+    assert_flags(false);
+    for (i, sender) in ["你", "本地", "\tLoCaL\n", "\u{3000}USER ", ""]
+        .into_iter()
+        .enumerate()
+    {
+        store
+            .append_event(&SessionEvent {
+                kind: SessionEventKind::Prompt {
+                    sender: sender.into(),
+                    text: "继续".into(),
+                    images: Vec::new(),
+                },
+                ..event(&format!("local-{i}"), &local.id, 11)
+            })
+            .unwrap();
+    }
+    assert_flags(false);
+    store
+        .append_event(&SessionEvent {
+            kind: SessionEventKind::Prompt {
+                sender: "brain-x".into(),
+                text: "检查进度".into(),
+                images: Vec::new(),
+            },
+            ..event("remote-prompt", &local.id, 12)
+        })
+        .unwrap();
+    assert_flags(true);
 }
 
 #[test]

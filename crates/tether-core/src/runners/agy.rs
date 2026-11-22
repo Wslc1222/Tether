@@ -1,8 +1,8 @@
 use super::{find_binary, shell_quote, ModelOptions};
 use crate::{
     process::CliProcess, proxy::child_proxy_environment, AccessMode, AgentRunner,
-    CancellationToken, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest,
-    SessionEventKind,
+    CancellationToken, RunnerBrand, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
+    RunnerRequest, SessionEventKind,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -33,6 +33,17 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 impl AgentRunner for AgyRunner {
     fn id(&self) -> &'static str {
         "agy"
+    }
+
+    fn brand(&self) -> Option<RunnerBrand> {
+        Some(RunnerBrand {
+            icon_svg: r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3.3c2.4 0 3.9 2.9 5.1 7.4 1 3.6 2.1 6.3 3.6 7.9.8.8.2 1.9-.9 1.8-2.2-.2-4.3-2.1-5.8-4.9-.8-1.5-1.4-2.4-2-2.4s-1.2.9-2 2.4c-1.5 2.8-3.6 4.7-5.8 4.9-1.1.1-1.7-1-.9-1.8 1.5-1.6 2.6-4.3 3.6-7.9C8.1 6.2 9.6 3.3 12 3.3z"/>
+</svg>"#
+                .into(),
+            accent_light: 0x0284C7,
+            accent_dark: 0x38BDF8,
+        })
     }
 
     fn supports_images(&self) -> bool {
@@ -66,6 +77,7 @@ impl AgentRunner for AgyRunner {
             thinking_levels,
             model_thinking_levels,
             supports_images: self.supports_images(),
+            brand: self.brand(),
         }
     }
 

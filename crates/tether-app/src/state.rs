@@ -1,9 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use tether_core::{
-    ImageAttachment, RunnerInfo, RuntimeError, RuntimeEvent, Session, SessionEvent,
-    SessionEventKind, SessionOrigin, SessionStatus, TetherRuntime, Workspace,
+    is_local_prompt_sender, ImageAttachment, RunnerBrand, RunnerInfo, RuntimeError, RuntimeEvent,
+    Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus, TetherRuntime,
+    Workspace,
 };
+
+use crate::icons::register_runner_icon;
 
 #[cfg(test)]
 mod tests;
@@ -101,6 +104,7 @@ pub(crate) struct ConsoleState {
     pub(crate) workspaces: Vec<Workspace>,
     pub(crate) sessions: Vec<SessionTimeline>,
     pub(crate) runners: Vec<RunnerInfo>,
+    pub(crate) runner_brands: BTreeMap<String, RunnerBrand>,
     pub(crate) detecting: bool,
     selected_session: Option<String>,
 }
@@ -114,12 +118,27 @@ impl ConsoleState {
                 .into_iter()
                 .map(SessionTimeline::new)
                 .collect(),
+            runner_brands: runtime.runner_brands(),
             ..Self::default()
         };
+        for (id, brand) in &state.runner_brands {
+            register_runner_icon(id, &brand.icon_svg);
+        }
         if let Some(first_id) = state.sessions.first().map(|row| row.session.id.clone()) {
             state.select(runtime, &first_id)?;
         }
         Ok(state)
+    }
+
+    pub(crate) fn runner_brand(&self, runner_id: &str) -> Option<&RunnerBrand> {
+        self.runner_brands.get(runner_id)
+    }
+
+    pub(crate) fn runner_display_name<'a>(&'a self, runner_id: &'a str) -> &'a str {
+        self.runners
+            .iter()
+            .find(|runner| runner.id == runner_id)
+            .map_or(runner_id, |runner| runner.display_name.as_str())
     }
 
     pub(crate) fn active(&self) -> Option<&SessionTimeline> {
@@ -170,6 +189,7 @@ impl ConsoleState {
             // 未读取决于窗口当前显示的会话，运行时快照只更新会话数据。
             session.unread = row.session.unread;
             session.updated_at_ms = session.updated_at_ms.max(row.session.updated_at_ms);
+            session.has_brain_prompt |= row.session.has_brain_prompt;
             if session.status != SessionStatus::Running {
                 row.stopping = false;
             }
@@ -209,6 +229,12 @@ impl ConsoleState {
     ) -> Result<bool, RuntimeError> {
         match event {
             RuntimeEvent::RunnerListUpdated(runners) => {
+                for runner in &runners {
+                    if let Some(brand) = &runner.brand {
+                        register_runner_icon(&runner.id, &brand.icon_svg);
+                        self.runner_brands.insert(runner.id.clone(), brand.clone());
+                    }
+                }
                 self.runners = runners;
                 self.detecting = false;
             }
@@ -241,7 +267,12 @@ impl ConsoleState {
                     .find(|row| row.session.id == event.session_id)
                 {
                     let timestamp = event.timestamp_ms;
-                    let is_prompt = matches!(&event.kind, SessionEventKind::Prompt { .. });
+                    let is_prompt = if let SessionEventKind::Prompt { sender, .. } = &event.kind {
+                        row.session.has_brain_prompt |= !is_local_prompt_sender(sender);
+                        true
+                    } else {
+                        false
+                    };
                     if row
                         .timeline
                         .as_mut()

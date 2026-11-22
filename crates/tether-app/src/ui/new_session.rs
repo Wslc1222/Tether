@@ -333,6 +333,7 @@ impl TetherWindow {
             id,
             "工作区",
             workspace.name.clone().into(),
+            None,
             Some(&workspace.id),
             choices,
             false,
@@ -367,15 +368,18 @@ impl TetherWindow {
                 })
             })
             .unwrap_or_default();
-        let runner_title: SharedString = if let Some(runner) = runner {
-            runner.display_name.clone().into()
-        } else if let Some(session) = session {
-            session.runner_id.clone().into()
+        let runner_id = runner
+            .map(|runner| runner.id.as_str())
+            .or_else(|| session.map(|session| session.runner_id.as_str()));
+        let runner_title = if let Some(id) = runner_id {
+            self.state.runner_display_name(id)
         } else if self.state.detecting {
-            "探测执行器…".into()
+            "探测执行器…"
         } else {
-            "暂无可用执行器".into()
+            "暂无可用执行器"
         };
+        let runner_title: SharedString = runner_title.to_owned().into();
+        let runner_icon = runner_id.map(|id| self.runner_icon(id, px(13.), cx));
         let runners: Vec<_> = self
             .state
             .runners
@@ -388,7 +392,8 @@ impl TetherWindow {
                 id,
                 "CLI 执行器",
                 runner_title,
-                runner.map(|runner| runner.id.as_str()),
+                runner_icon,
+                runner_id,
                 runners,
                 false,
                 |view, value, cx| {
@@ -408,13 +413,19 @@ impl TetherWindow {
                 cx,
             )
         } else {
-            Label::new(runner_title)
+            h_flex()
                 .min_w_0()
                 .max_w(px(110.))
                 .px_1()
-                .truncate()
-                .text_size(px(12.))
-                .text_color(Palette::current(cx).text_secondary)
+                .gap(px(3.))
+                .children(runner_icon)
+                .child(
+                    Label::new(runner_title)
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(Palette::current(cx).text_secondary),
+                )
                 .into_any_element()
         };
 
@@ -428,6 +439,7 @@ impl TetherWindow {
             id,
             "模型",
             model.unwrap_or("选择模型").to_owned().into(),
+            None,
             model,
             models,
             running,
@@ -448,6 +460,7 @@ impl TetherWindow {
                 id,
                 "思考程度",
                 level.map_or("选择思考", thinking_label).to_owned().into(),
+                None,
                 level,
                 levels,
                 running,
@@ -549,6 +562,7 @@ fn composer_choice(
     id: &str,
     label: &'static str,
     title: SharedString,
+    icon: Option<AnyElement>,
     selected: Option<&str>,
     options: Vec<(String, SharedString)>,
     disabled: bool,
@@ -573,6 +587,7 @@ fn composer_choice(
             h_flex()
                 .min_w_0()
                 .gap(px(3.))
+                .children(icon)
                 .child(
                     Label::new(title)
                         .min_w_0()

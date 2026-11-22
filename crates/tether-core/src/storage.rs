@@ -1,4 +1,4 @@
-use crate::{AccessMode, Session, SessionEvent, SessionStatus, Workspace};
+use crate::{AccessMode, Session, SessionEvent, SessionOrigin, SessionStatus, Workspace};
 use rusqlite::{params, types::Type, Connection, OptionalExtension, Row};
 use serde::de::{value::StrDeserializer, DeserializeOwned};
 use std::{
@@ -70,6 +70,17 @@ CREATE INDEX IF NOT EXISTS session_events_order ON session_events(session_id, se
 const WORKSPACE_COLUMNS: &str = "id, name, path, access_mode, default_runner";
 const SESSION_COLUMNS: &str = "id, title, workspace_id, runner_id, origin, status,
     external_session_id, model, thinking_level, unread, created_at_ms, updated_at_ms";
+
+// SQLite 的 trim 默认只去掉空格。指定 Unicode 空白字符以对齐 Rust 的 str::trim。
+const HAS_BRAIN_PROMPT: &str = "EXISTS(
+    SELECT 1 FROM session_events e
+    WHERE e.session_id = sessions.id
+      AND json_extract(e.kind, '$.type') = 'prompt'
+      AND lower(trim(COALESCE(json_extract(e.kind, '$.sender'), ''),
+          char(9, 10, 11, 12, 13, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196,
+               8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)))
+          NOT IN ('', '你', '本地', 'local', 'user')
+)";
 
 impl SqliteStore {
     /// 默认使用 `$XDG_DATA_HOME/tether/tether.db` 或 `~/.local/share/tether/tether.db`。
@@ -200,7 +211,9 @@ impl SqliteStore {
         Ok(self
             .db
             .query_row(
-                &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
+                &format!(
+                    "SELECT {SESSION_COLUMNS}, {HAS_BRAIN_PROMPT} FROM sessions WHERE id = ?1"
+                ),
                 [id],
                 read_session,
             )
@@ -214,7 +227,8 @@ impl SqliteStore {
             ""
         };
         let mut query = self.db.prepare(&format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions {filter} ORDER BY updated_at_ms DESC, id"
+            "SELECT {SESSION_COLUMNS}, {HAS_BRAIN_PROMPT}
+             FROM sessions {filter} ORDER BY updated_at_ms DESC, id"
         ))?;
         let rows = query.query_map(rusqlite::params_from_iter(workspace_id), read_session)?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -313,12 +327,15 @@ fn read_workspace(row: &Row<'_>) -> rusqlite::Result<Workspace> {
 }
 
 fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
+    let origin = read_json(row, 4)?;
     Ok(Session {
         id: row.get(0)?,
         title: row.get(1)?,
         workspace_id: row.get(2)?,
         runner_id: row.get(3)?,
-        origin: read_json(row, 4)?,
+        has_brain_prompt: matches!(origin, SessionOrigin::Brain { .. })
+            || row.get::<_, bool>(12)?,
+        origin,
         status: read_enum(row, 5)?,
         external_session_id: row.get(6)?,
         model: row.get(7)?,

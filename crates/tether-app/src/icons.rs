@@ -1,4 +1,8 @@
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    sync::{LazyLock, RwLock},
+};
 
 use gpui_kit::{
     assets::{icon_assets, Assets, IconName, IconNamed},
@@ -76,8 +80,32 @@ declare_icons!(
 
 pub(crate) struct AppAssets;
 
+static RUNNER_ICONS: LazyLock<RwLock<HashMap<SharedString, Vec<u8>>>> =
+    LazyLock::new(RwLock::default);
+
+pub(crate) fn runner_icon_path(runner_id: &str) -> SharedString {
+    format!("runner-icons/{runner_id}.svg").into()
+}
+
+pub(crate) fn register_runner_icon(runner_id: &str, svg: &str) {
+    RUNNER_ICONS
+        .write()
+        .unwrap()
+        .insert(runner_icon_path(runner_id), svg.as_bytes().to_vec());
+}
+
+pub(crate) fn has_runner_icon(runner_id: &str) -> bool {
+    RUNNER_ICONS
+        .read()
+        .unwrap()
+        .contains_key(&runner_icon_path(runner_id))
+}
+
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(bytes) = RUNNER_ICONS.read().unwrap().get(path).cloned() {
+            return Ok(Some(Cow::Owned(bytes)));
+        }
         // 默认资源包遇到未知路径会返回错误，先查额外嵌入的图标。
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
@@ -99,8 +127,42 @@ mod tests {
     use std::sync::Arc;
 
     use gpui_kit::SvgRenderer;
+    use tether_core::{SqliteStore, TetherRuntime};
 
     use super::*;
+
+    #[test]
+    fn default_runner_brand_icons_rasterize_at_ui_size() {
+        let runtime =
+            TetherRuntime::with_default_runners(SqliteStore::open_in_memory().unwrap()).unwrap();
+        let brands = runtime.runner_brands();
+        assert!(!brands.is_empty());
+        let assets = Arc::new(AppAssets);
+        let renderer = SvgRenderer::new(assets.clone());
+        for (id, brand) in brands {
+            register_runner_icon(&id, &brand.icon_svg);
+            let path = runner_icon_path(&id);
+            assert!(has_runner_icon(&id));
+            let bytes = assets.load(&path).unwrap().unwrap();
+            let svg = std::str::from_utf8(&bytes).unwrap();
+            for attribute in [
+                r#"width="24""#,
+                r#"height="24""#,
+                r#"viewBox="0 0 24 24""#,
+                r#"stroke="currentColor""#,
+            ] {
+                assert!(svg.contains(attribute), "{path} 缺少 {attribute}");
+            }
+            let image = renderer
+                .render_single_frame(&bytes, 13.5 / 24.)
+                .unwrap_or_else(|error| panic!("{path} 光栅化失败：{error}"));
+            let (pixels, _) = image.as_bytes(0).expect("图标应有一帧").as_chunks::<4>();
+            assert!(
+                pixels.iter().any(|pixel| pixel[3] != 0),
+                "{path} 没有可见像素"
+            );
+        }
+    }
 
     #[test]
     fn app_icons_render_visible_lucide_svgs() {

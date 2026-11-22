@@ -1,16 +1,109 @@
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use gpui_kit::{px, size, TestAppContext, VisualTestContext};
 use tether_core::{
-    AccessMode, Session, SessionOrigin, SessionStatus, SqliteStore, TetherRuntime, Workspace,
+    is_local_prompt_sender, AccessMode, AgentRunner, RuntimeEvent, Session, SessionOrigin,
+    SessionStatus, SqliteStore, TetherRuntime, Workspace,
 };
 
 use super::{
-    collapsed_prompt_excerpt, is_local_user_prompt, recent_session_events, session_turn_starts,
-    tool_call_run, workspace_session_limit, SessionEvent, SessionEventKind, TetherWindow, View,
-    SESSION_TURN_PAGE, WORKSPACE_SESSION_PAGE,
+    collapsed_prompt_excerpt, recent_session_events, session_turn_starts, tool_call_run,
+    workspace_session_limit, SessionEvent, SessionEventKind, TetherWindow, View, SESSION_TURN_PAGE,
+    WORKSPACE_SESSION_PAGE,
 };
-use crate::state::ConsoleState;
+use crate::{icons::has_runner_icon, state::ConsoleState, ui::new_session::tests::TestRunner};
+
+#[gpui_kit::test]
+fn session_badges_show_brain_activity_and_only_display_the_explicit_model(cx: &mut TestAppContext) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let workspace = Workspace {
+        id: "work".into(),
+        name: "项目".into(),
+        path: std::env::temp_dir(),
+        access_mode: AccessMode::ReadOnly,
+        default_runner: None,
+    };
+    store.create_workspace(&workspace).unwrap();
+    let runtime = Arc::new(TetherRuntime::with_default_runners(store).unwrap());
+    let (runner_id, _) = runtime.runner_brands().into_iter().next().unwrap();
+    let (sent, _) = mpsc::channel();
+    let mut runner = TestRunner(sent).detect();
+    runner.id = runner_id.clone();
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            &runner_id,
+            SessionOrigin::Local,
+            "本地会话",
+            None,
+            None,
+        )
+        .unwrap();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        assert!(view.state.runner_brand(&runner_id).is_some());
+        assert!(has_runner_icon(&runner_id));
+        assert_eq!(view.session_badge_label(&session), runner_id);
+        view.state
+            .apply_event(
+                &runtime,
+                RuntimeEvent::RunnerListUpdated(vec![runner]),
+                true,
+            )
+            .unwrap();
+        assert_eq!(view.session_badge_label(&session), "测试执行器");
+        view.runtime = Some(runtime.clone());
+        view.draft(&session.id, window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let sidebar_icons: &'static str = format!("session-icons:{}", session.id).leak();
+    let widths = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        (
+            visual.debug_bounds(sidebar_icons).unwrap().size.width,
+            visual.debug_bounds("session-metadata").unwrap().size.width,
+        )
+    };
+    assert_eq!(widths(&mut visual), (px(13.5), px(29.5)));
+
+    handle
+        .update(&mut visual, |view, _, cx| {
+            let event = SessionEvent {
+                id: "prompt".into(),
+                session_id: session.id.clone(),
+                request_id: None,
+                timestamp_ms: session.updated_at_ms,
+                kind: SessionEventKind::Prompt {
+                    sender: "brain-x".into(),
+                    text: "继续".into(),
+                    images: Vec::new(),
+                },
+            };
+            view.state
+                .apply_event(&runtime, RuntimeEvent::SessionEventAppended(event), true)
+                .unwrap();
+            assert_eq!(
+                view.session_badge_label(&view.state.active().unwrap().session),
+                "包含大脑指令 · 测试执行器"
+            );
+            cx.notify();
+        })
+        .unwrap();
+    assert_eq!(widths(&mut visual), (px(33.), px(49.)));
+
+    handle
+        .update(&mut visual, |view, _, cx| {
+            view.state.active_mut().unwrap().session.model = Some("long-model-".repeat(20));
+            cx.notify();
+        })
+        .unwrap();
+    let (sidebar_width, metadata_width) = widths(&mut visual);
+    assert_eq!(sidebar_width, px(33.));
+    assert!(metadata_width > px(49.) && metadata_width <= px(220.));
+}
 
 #[test]
 fn workspace_pages_include_the_selected_session() {
@@ -121,11 +214,20 @@ fn timeline_groups_events_at_prompts_and_shows_the_latest_five_turns() {
 
 #[test]
 fn distinguishes_local_prompt_senders_from_remote_brain_ids() {
-    for sender in ["你", "本地", "local", "user", " \t本地\n", " user "] {
-        assert!(is_local_user_prompt(sender), "{sender:?}");
+    for sender in [
+        "你",
+        "本地",
+        "local",
+        "user",
+        " \t本地\n",
+        " UsEr ",
+        "LOCAL",
+        "",
+    ] {
+        assert!(is_local_prompt_sender(sender), "{sender:?}");
     }
-    for sender in ["remote-brain", "custom-adapter", "LOCAL", "本地大脑", ""] {
-        assert!(!is_local_user_prompt(sender), "{sender:?}");
+    for sender in ["remote-brain", "custom-adapter", "本地大脑"] {
+        assert!(!is_local_prompt_sender(sender), "{sender:?}");
     }
 }
 
@@ -235,6 +337,7 @@ fn timeline_discloses_brain_prompts_and_tool_steps_independently(cx: &mut TestAp
         title: "会话".into(),
         workspace_id: workspace.id,
         runner_id: "test-runner".into(),
+        has_brain_prompt: true,
         origin: SessionOrigin::Brain {
             brain_id: "test-brain".into(),
         },

@@ -23,13 +23,13 @@ use gpui_kit::{
     *,
 };
 use tether_core::{
-    ImageAttachment, RunnerInfo, Session, SessionEvent, SessionEventKind, SessionOrigin,
-    SessionStatus,
+    is_local_prompt_sender, ImageAttachment, RunnerInfo, Session, SessionEvent, SessionEventKind,
+    SessionOrigin, SessionStatus,
 };
 
 use crate::{
     attachments::{self, AttachmentSource, MAX_IMAGES},
-    icons::AppIcon,
+    icons::{has_runner_icon, runner_icon_path, AppIcon},
     state::origin_label,
     terminal,
 };
@@ -39,7 +39,7 @@ use super::{
     motion::{quiet_button, running_dot},
     new_session::missing_composer_requirement,
     palette::Palette,
-    pill, status_dot,
+    status_dot,
     toast::ToastKind,
     TetherWindow, View, CHROME_TOP, READING_WIDTH, SIDEBAR_WIDTH,
 };
@@ -61,6 +61,24 @@ impl TetherWindow {
                 .entry(&row.session.workspace_id)
                 .or_default()
                 .push(&row.session);
+        }
+        if let Some(selected) =
+            selected.filter(|session| !self.collapsed_workspaces.contains(&session.workspace_id))
+        {
+            let id = &selected.workspace_id;
+            let selected_index = sessions_by_workspace[id.as_str()]
+                .iter()
+                .position(|session| session.id == selected.id);
+            let limit = self
+                .workspace_session_limits
+                .get(id)
+                .copied()
+                .unwrap_or(WORKSPACE_SESSION_PAGE);
+            let visible_count = workspace_session_limit(limit, selected_index);
+            if visible_count > limit {
+                self.workspace_session_limits
+                    .insert(id.clone(), visible_count);
+            }
         }
         let groups = self
             .state
@@ -129,26 +147,14 @@ impl TetherWindow {
                 if collapsed {
                     return group;
                 }
-                let selected_index = selected
-                    .filter(|session| session.workspace_id == *id)
-                    .and_then(|selected| {
-                        sessions
-                            .iter()
-                            .position(|session| session.id == selected.id)
-                    });
-                let limit = self
+                let visible_count = self
                     .workspace_session_limits
                     .get(id)
                     .copied()
                     .unwrap_or(WORKSPACE_SESSION_PAGE);
-                let visible_count = workspace_session_limit(limit, selected_index);
-                if visible_count > limit {
-                    self.workspace_session_limits
-                        .insert(id.clone(), visible_count);
-                }
                 group
                     .children(sessions.iter().take(visible_count).map(|session| {
-                        Self::session_row(
+                        self.session_row(
                             session,
                             highlight_selection && selected_id == Some(session.id.as_str()),
                             window,
@@ -234,6 +240,7 @@ impl TetherWindow {
     }
 
     fn session_row(
+        &self,
         session: &Session,
         selected: bool,
         window: &mut Window,
@@ -247,8 +254,12 @@ impl TetherWindow {
             SessionStatus::Failed => "失败",
             SessionStatus::Cancelled => "已取消",
         };
-        let source = origin_label(&session.origin);
         let unread = if session.unread { "，未读" } else { "" };
+        let label = format!(
+            "{} · {} · {status}{unread}",
+            session.title,
+            self.session_badge_label(session)
+        );
         let id: SharedString = session.id.clone().into();
         let dot = if session.status == SessionStatus::Running {
             Some(running_dot(palette.status_ok, cx))
@@ -261,11 +272,8 @@ impl TetherWindow {
             .w_full()
             .h(px(50.))
             .px(px(10.))
-            .tooltip(format!("{} · {status}{unread}", session.title))
-            .accessibility_label(format!(
-                "{}，{source}，{}，{status}{unread}",
-                session.title, session.runner_id
-            ))
+            .tooltip(label.clone())
+            .accessibility_label(label)
             .toggled(selected)
             .child(
                 h_flex()
@@ -285,10 +293,16 @@ impl TetherWindow {
                                     .font_medium(),
                             )
                             .child(
-                                Label::new(format!("{source} · {}", session.runner_id))
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(palette.text_secondary),
+                                h_flex()
+                                    .debug_selector(|| format!("session-icons:{id}"))
+                                    .self_start()
+                                    .gap(px(6.))
+                                    .children(
+                                        session
+                                            .has_brain_prompt
+                                            .then(|| Self::brain_badge_icon(px(13.5), cx)),
+                                    )
+                                    .child(self.runner_icon(&session.runner_id, px(13.5), cx)),
                             ),
                     )
                     .children(dot),
@@ -313,12 +327,77 @@ impl TetherWindow {
         )
     }
 
-    pub(super) fn session_metadata(&self, session: &Session, cx: &App) -> Div {
-        let source = origin_label(&session.origin);
-        let model = session.model.as_deref().unwrap_or(&session.runner_id);
-        pill(format!("{source} · {model}"), cx)
-            .min_w(px(108.))
+    pub(super) fn runner_icon(&self, runner_id: &str, size: Pixels, cx: &App) -> AnyElement {
+        let palette = Palette::current(cx);
+        if let Some(brand) = self
+            .state
+            .runner_brand(runner_id)
+            .filter(|_| has_runner_icon(runner_id))
+        {
+            return svg()
+                .path(runner_icon_path(runner_id))
+                .size(size)
+                .flex_shrink_0()
+                .text_color(palette.runner_brand_color(brand))
+                .into_any_element();
+        }
+        Icon::new(AppIcon::SquareTerminal)
+            .size(size)
+            .flex_shrink_0()
+            .text_color(palette.text_secondary)
+            .into_any_element()
+    }
+
+    fn brain_badge_icon(size: Pixels, cx: &App) -> AnyElement {
+        Icon::new(AppIcon::Brain)
+            .size(size)
+            .flex_shrink_0()
+            .text_color(Palette::current(cx).brain_accent)
+            .into_any_element()
+    }
+
+    fn session_badge_label(&self, session: &Session) -> String {
+        let runner_name = self.state.runner_display_name(&session.runner_id);
+        if session.has_brain_prompt {
+            format!("包含大脑指令 · {runner_name}")
+        } else {
+            runner_name.to_owned()
+        }
+    }
+
+    pub(super) fn session_metadata(&self, session: &Session, cx: &App) -> Stateful<Div> {
+        let palette = Palette::current(cx);
+        let mut label = self.session_badge_label(session);
+        if let Some(model) = &session.model {
+            label.push_str(" · ");
+            label.push_str(model);
+        }
+        h_flex()
+            .id("session-metadata")
+            .debug_selector(|| "session-metadata".into())
+            .role(Role::Group)
+            .aria_label(label.clone())
+            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            .min_w_0()
             .max_w(px(220.))
+            .h(px(22.))
+            .px_2()
+            .gap(px(6.))
+            .rounded(px(6.))
+            .bg(palette.soft_bg)
+            .children(
+                session
+                    .has_brain_prompt
+                    .then(|| Self::brain_badge_icon(px(13.5), cx)),
+            )
+            .child(self.runner_icon(&session.runner_id, px(13.5), cx))
+            .children(session.model.as_ref().map(|model| {
+                Label::new(model.clone())
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(palette.text_secondary)
+            }))
     }
 
     pub(super) fn draft(
@@ -1040,7 +1119,7 @@ impl TetherWindow {
         cx: &Context<Self>,
     ) -> Div {
         let palette = Palette::current(cx);
-        let local = is_local_user_prompt(sender);
+        let local = is_local_prompt_sender(sender);
         let has_text = !text.trim().is_empty();
         let content = v_flex()
             .min_w_0()
@@ -1088,19 +1167,14 @@ impl TetherWindow {
                             .bottom(px(10.))
                             .w(px(3.))
                             .rounded_full()
-                            .bg(palette.accent.opacity(0.65)),
+                            .bg(palette.brain_accent),
                     )
                     .child(
                         h_flex()
                             .w_full()
                             .gap_2()
                             .min_h(px(24.))
-                            .child(
-                                Icon::new(AppIcon::Brain)
-                                    .size(px(13.))
-                                    .flex_shrink_0()
-                                    .text_color(palette.accent),
-                            )
+                            .child(Self::brain_badge_icon(px(13.), cx))
                             .child(
                                 Label::new(source)
                                     .text_size(px(12.))
@@ -1594,10 +1668,6 @@ fn recent_session_events(
     let earlier_turns = starts.len().saturating_sub(visible_turns);
     let start = starts.get(earlier_turns).copied().unwrap_or(events.len());
     (&events[start..], earlier_turns)
-}
-
-fn is_local_user_prompt(sender: &str) -> bool {
-    matches!(sender.trim(), "你" | "本地" | "local" | "user")
 }
 
 fn summary_line(text: &str) -> Option<&str> {

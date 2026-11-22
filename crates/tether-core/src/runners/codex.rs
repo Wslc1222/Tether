@@ -1,8 +1,8 @@
 use super::{find_binary, shell_quote, ModelOptions};
 use crate::{
     process::CliProcess, proxy::child_proxy_environment, AccessMode, AgentRunner,
-    CancellationToken, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest,
-    SessionEventKind,
+    CancellationToken, RunnerBrand, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
+    RunnerRequest, SessionEventKind,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -28,6 +28,19 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 impl AgentRunner for CodexRunner {
     fn id(&self) -> &'static str {
         "codex"
+    }
+
+    fn brand(&self) -> Option<RunnerBrand> {
+        Some(RunnerBrand {
+            icon_svg: r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M 16.06 4.97 A 4.45 4.45 0 0 1 20.11 12.00 A 4.45 4.45 0 0 1 16.06 19.03 A 4.45 4.45 0 0 1 7.94 19.03 A 4.45 4.45 0 0 1 3.89 12.00 A 4.45 4.45 0 0 1 7.94 4.97 A 4.45 4.45 0 0 1 16.06 4.97 Z"/>
+  <path d="M8.4 9.2 11.1 12l-2.7 2.8"/>
+  <path d="M12.9 14.8h3.1"/>
+</svg>"#
+                .into(),
+            accent_light: 0x694BE0,
+            accent_dark: 0xA48BFF,
+        })
     }
 
     fn supports_images(&self) -> bool {
@@ -58,6 +71,7 @@ impl AgentRunner for CodexRunner {
             thinking_levels,
             model_thinking_levels,
             supports_images: self.supports_images(),
+            brand: self.brand(),
         }
     }
 

@@ -3,6 +3,7 @@ use gpui_kit::{
     component::{ActiveTheme, Theme},
     px, rgb, App, Hsla, Window,
 };
+use tether_core::RunnerBrand;
 
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
@@ -31,7 +32,9 @@ pub(super) struct Palette {
     pub(super) syntax_comment: Hsla,
     pub(super) accent: Hsla,
     pub(super) accent_foreground: Hsla,
+    pub(super) brain_accent: Hsla,
     pub(super) status_ok: Hsla,
+    pub(super) is_dark: bool,
 }
 
 pub(crate) fn sync(window: &mut Window, cx: &mut App) {
@@ -69,12 +72,23 @@ impl Palette {
             syntax_comment: color(0x6E7787, 0x7B8498),
             accent: color(0x4A5DB5, 0xA3AFF2),
             accent_foreground: color(0xFFFFFF, 0x16171B),
+            brain_accent: color(0xD4790A, 0xF5AE52),
             status_ok: color(0x24734C, 0x7AC8A0),
+            is_dark: dark,
         }
     }
 
     pub(super) fn current(cx: &App) -> Self {
         Self::new(cx.theme().is_dark())
+    }
+
+    pub(super) fn runner_brand_color(&self, brand: &RunnerBrand) -> Hsla {
+        rgb(if self.is_dark {
+            brand.accent_dark
+        } else {
+            brand.accent_light
+        })
+        .into()
     }
 
     pub(super) fn selection(self) -> Hsla {

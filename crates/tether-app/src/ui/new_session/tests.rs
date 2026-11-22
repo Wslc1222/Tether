@@ -39,6 +39,7 @@ impl AgentRunner for TestRunner {
             default_thinking_level: None,
             model_thinking_levels: Default::default(),
             supports_images: self.supports_images(),
+            brand: None,
         }
     }
 
@@ -231,6 +232,7 @@ fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut Test
         default_model: None,
         default_thinking_level: None,
         supports_images: false,
+        brand: None,
         ..runner.clone()
     };
     cx.update(gpui_kit::init);
@@ -491,6 +493,7 @@ fn switching_draft_runner_keeps_only_compatible_options() {
         default_thinking_level: None,
         model_thinking_levels: Default::default(),
         supports_images: false,
+        brand: None,
     };
     let switched = options.for_runner(&runner);
     assert_eq!(switched.runner_id.as_deref(), Some("next"));
@@ -593,6 +596,7 @@ fn initializes_draft_from_most_recent_updated_local_session_with_a_model(cx: &mu
                 title: id.into(),
                 workspace_id: workspace.id.clone(),
                 runner_id: runner.id.clone(),
+                has_brain_prompt: matches!(origin, SessionOrigin::Brain { .. }),
                 origin,
                 status: SessionStatus::Idle,
                 external_session_id: None,

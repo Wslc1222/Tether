@@ -35,6 +35,11 @@ impl AgentRunner for TestRunner {
             default_thinking_level: None,
             model_thinking_levels: Default::default(),
             supports_images: self.supports_images(),
+            brand: Some(RunnerBrand {
+                icon_svg: r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 12h20" stroke="currentColor"/></svg>"#.into(),
+                accent_light: 0x456789,
+                accent_dark: 0xABCDEF,
+            }),
         }
     }
 
@@ -200,6 +205,8 @@ fn empty_console_follows_runtime_workspace_and_runner_changes() {
     let mut state = ConsoleState::load(&runtime).unwrap();
     assert!(state.active().is_none());
     assert!(state.workspaces.is_empty());
+    assert_eq!(state.runner_display_name("test"), "test");
+    assert!(state.runner_brand("test").is_none());
     assert!(!state
         .submit_prompt_with_images(&runtime, "没有会话", &mut Vec::new())
         .unwrap());
@@ -224,6 +231,9 @@ fn empty_console_follows_runtime_workspace_and_runner_changes() {
     }
     assert_eq!(state.workspaces[0].access_mode, AccessMode::ReadOnly);
     assert_eq!(state.runners[0].detected_models, ["test-model"]);
+    assert_eq!(state.runner_display_name("test"), "测试执行器");
+    assert_eq!(state.runner_brand("test"), state.runners[0].brand.as_ref());
+    assert!(crate::icons::has_runner_icon("test"));
     assert!(!state.detecting);
     state.select(&runtime, &session.id).unwrap();
     assert!(state.active().unwrap().events().is_empty());
@@ -243,6 +253,54 @@ fn empty_console_follows_runtime_workspace_and_runner_changes() {
     assert!(state.workspaces.is_empty());
     assert!(state.sessions.is_empty());
     assert!(state.active().is_none());
+}
+
+#[test]
+fn remote_prompt_marks_a_local_session_even_before_an_upsert() {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let (started, _) = mpsc::channel();
+    runtime.register_runner(Arc::new(TestRunner(started)));
+    let workspace = runtime
+        .add_workspace(std::env::temp_dir(), AccessMode::ReadOnly)
+        .unwrap();
+    let original = runtime
+        .create_session(
+            &workspace.id,
+            "test",
+            SessionOrigin::Local,
+            "会话",
+            None,
+            None,
+        )
+        .unwrap();
+    let mut state = ConsoleState::load(&runtime).unwrap();
+    assert!(!state.active().unwrap().session.has_brain_prompt);
+
+    for (sender, expected) in [(" USER ", false), ("brain-x", true), ("你", true)] {
+        let event = SessionEvent {
+            id: sender.into(),
+            session_id: original.id.clone(),
+            request_id: None,
+            timestamp_ms: original.updated_at_ms,
+            kind: SessionEventKind::Prompt {
+                sender: sender.into(),
+                text: "继续".into(),
+                images: Vec::new(),
+            },
+        };
+        state
+            .apply_event(&runtime, RuntimeEvent::SessionEventAppended(event), true)
+            .unwrap();
+        assert_eq!(state.active().unwrap().session.has_brain_prompt, expected);
+        state
+            .apply_event(
+                &runtime,
+                RuntimeEvent::SessionUpserted(original.clone()),
+                true,
+            )
+            .unwrap();
+        assert_eq!(state.active().unwrap().session.has_brain_prompt, expected);
+    }
 }
 
 #[test]

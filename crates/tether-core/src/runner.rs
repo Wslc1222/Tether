@@ -19,6 +19,14 @@ pub enum RunnerError {
     Runtime(String),
 }
 
+/// 本地执行器的品牌视觉描述符（24x24 线条化 SVG 与深浅主题重点色）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerBrand {
+    pub icon_svg: String,
+    pub accent_light: u32,
+    pub accent_dark: u32,
+}
+
 /// 自动探测到的本地 CLI 运行时信息（用于极简零手填下拉菜单）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerInfo {
@@ -37,6 +45,8 @@ pub struct RunnerInfo {
     pub model_thinking_levels: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub supports_images: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand: Option<RunnerBrand>,
 }
 
 impl RunnerInfo {
@@ -95,6 +105,9 @@ pub enum RunnerOutcome {
 pub trait AgentRunner: Send + Sync {
     fn id(&self) -> &'static str;
     fn detect(&self) -> RunnerInfo;
+    fn brand(&self) -> Option<RunnerBrand> {
+        None
+    }
     fn supports_images(&self) -> bool {
         false
     }
@@ -125,12 +138,14 @@ mod tests {
         .unwrap();
         assert_eq!(runner.default_model, None);
         assert_eq!(runner.default_thinking_level, None);
+        assert_eq!(runner.brand, None);
         assert!(runner.model_thinking_levels.is_empty());
         let info = serde_json::to_value(&runner).unwrap();
         for field in [
             "default_model",
             "default_thinking_level",
             "model_thinking_levels",
+            "brand",
         ] {
             assert!(info.get(field).is_none());
         }

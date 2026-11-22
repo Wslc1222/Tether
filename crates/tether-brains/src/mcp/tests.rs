@@ -21,6 +21,7 @@ fn test_session(id: &str, workspace_id: &str) -> Session {
         title: "测试会话".into(),
         workspace_id: workspace_id.into(),
         runner_id: "synthetic".into(),
+        has_brain_prompt: false,
         origin: SessionOrigin::Local,
         status: SessionStatus::Idle,
         external_session_id: None,
@@ -383,6 +384,7 @@ impl AgentRunner for MockRunner {
             default_thinking_level: Some("high".into()),
             model_thinking_levels: [("fixed-model".into(), Vec::new())].into(),
             supports_images: false,
+            brand: None,
         }
     }
 

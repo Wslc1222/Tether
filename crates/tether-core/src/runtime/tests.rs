@@ -37,6 +37,7 @@ impl AgentRunner for MockRunner {
             default_thinking_level: None,
             model_thinking_levels: Default::default(),
             supports_images: self.supports_images(),
+            brand: None,
         }
     }
 
@@ -89,6 +90,48 @@ fn runtime() -> (TetherRuntime, mpsc::Receiver<Call>) {
     let (started, calls) = mpsc::channel();
     runtime.register_runner(Arc::new(MockRunner(started, false)));
     (runtime, calls)
+}
+
+#[test]
+fn default_runner_brands_are_available_before_detection() {
+    let runtime =
+        TetherRuntime::with_default_runners(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let brands = runtime.runner_brands();
+    assert_eq!(brands.len(), 2);
+    for (id, light, dark) in [("codex", 0x694BE0, 0xA48BFF), ("agy", 0x0284C7, 0x38BDF8)] {
+        let brand = &brands[id];
+        assert!(brand.icon_svg.starts_with("<svg"));
+        assert_eq!((brand.accent_light, brand.accent_dark), (light, dark));
+    }
+}
+
+#[test]
+fn brain_prompt_marks_a_local_session_in_the_first_running_update() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    assert!(!session.has_brain_prompt);
+    let events = runtime.subscribe();
+
+    runtime.send_prompt(&session.id, "brain-x", "继续").unwrap();
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        RuntimeEvent::SessionEventAppended(event)
+            if event.session_id == session.id
+                && matches!(&event.kind, SessionEventKind::Prompt { sender, .. } if sender == "brain-x")
+    ));
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        RuntimeEvent::SessionUpserted(updated)
+            if updated.id == session.id && updated.has_brain_prompt
+                && updated.origin == SessionOrigin::Local && updated.status == SessionStatus::Running
+    ));
+    let call = calls.recv_timeout(WAIT).unwrap();
+    call.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &session.id, SessionStatus::Completed);
 }
 
 #[test]
@@ -320,6 +363,7 @@ fn parallel_sessions_stream_to_every_subscriber_and_resume_with_native_id() {
             brain_id: "brain".into(),
         },
     );
+    assert!(second.has_brain_prompt);
     assert!(runtime.terminal_handoff_command(&first.id).is_none());
     let first_request = runtime
         .send_prompt(&first.id, "本地", "读取 README")

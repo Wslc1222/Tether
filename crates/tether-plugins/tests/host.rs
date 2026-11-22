@@ -344,6 +344,7 @@ impl AgentRunner for SyntheticRunner {
             default_thinking_level: None,
             model_thinking_levels: Default::default(),
             supports_images: false,
+            brand: None,
         }
     }
 
