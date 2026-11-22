@@ -4,6 +4,7 @@ use std::sync::{mpsc, Mutex};
 #[derive(Debug, Clone)]
 pub enum RuntimeEvent {
     SessionUpserted(Session),
+    SessionDeleted(String),
     SessionEventAppended(SessionEvent),
     WorkspaceChanged,
     RunnerListUpdated(Vec<RunnerInfo>),

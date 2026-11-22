@@ -159,6 +159,12 @@ impl TurnLayout {
 }
 
 impl TurnMinimap {
+    pub(in crate::ui) fn forget_session(&mut self, id: &str) {
+        if self.session_id.as_deref() == Some(id) {
+            self.reset_for(None);
+        }
+    }
+
     pub(super) fn reset_for(&mut self, session_id: Option<&str>) {
         if self.session_id.as_deref() != session_id {
             *self = Self {

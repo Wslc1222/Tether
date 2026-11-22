@@ -12,13 +12,14 @@ use gpui_kit::{
         h_flex,
         input::Paste,
         motion::{transition, MotionReveal, Transition},
-        v_flex, StyledExt,
+        v_flex, ElementExt, StyledExt,
     },
     component::{
         button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{Enter, InputEvent, Textarea, TextareaState},
         label::Label,
-        menu::{DropdownMenu, PopupMenuItem},
+        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+        popover::Popover,
         tooltip::Tooltip,
         ActiveTheme, Disableable, Icon, Sizable,
     },
@@ -51,6 +52,160 @@ const WORKSPACE_SESSION_PAGE: usize = 5;
 const SESSION_TURN_PAGE: usize = 5;
 const PROMPT_PREVIEW_LINES: usize = 4;
 const PROMPT_PREVIEW_CHARS: usize = 240;
+const TITLE_MARQUEE_INITIAL_PAUSE: f32 = 0.35;
+const TITLE_MARQUEE_END_PAUSE: f32 = 0.9;
+const TITLE_MARQUEE_SPEED: f32 = 36.;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SessionSortMode {
+    #[default]
+    RecentUpdated,
+    RecentCreated,
+    Title,
+    Manual,
+}
+
+impl SessionSortMode {
+    const ALL: [Self; 4] = [
+        Self::RecentUpdated,
+        Self::RecentCreated,
+        Self::Title,
+        Self::Manual,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::RecentUpdated => "最近更新",
+            Self::RecentCreated => "最近创建",
+            Self::Title => "按名称",
+            Self::Manual => "手动排序",
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn serialize(self) -> &'static str {
+        match self {
+            Self::RecentUpdated => "recent_updated",
+            Self::RecentCreated => "recent_created",
+            Self::Title => "title",
+            Self::Manual => "manual",
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn parse(value: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.serialize() == value)
+            .unwrap_or_default()
+    }
+}
+
+pub(super) type WorkspaceSessionOrder = HashMap<String, Vec<String>>;
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn serialize_workspace_session_order(order: &WorkspaceSessionOrder) -> String {
+    serde_json::to_string(order).expect("工作区会话顺序可以序列化为 JSON")
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn parse_workspace_session_order(value: &str) -> WorkspaceSessionOrder {
+    serde_json::from_str(value).unwrap_or_default()
+}
+
+fn sort_workspace_sessions(
+    sessions: &mut [&Session],
+    mode: SessionSortMode,
+    manual_order: &[String],
+) {
+    use std::cmp::Reverse;
+
+    match mode {
+        SessionSortMode::RecentUpdated => {
+            sessions.sort_by_key(|&session| (Reverse(session.updated_at_ms), session.id.as_str()));
+        }
+        SessionSortMode::RecentCreated => {
+            sessions.sort_by_key(|&session| (Reverse(session.created_at_ms), session.id.as_str()));
+        }
+        SessionSortMode::Title => {
+            sessions
+                .sort_by_cached_key(|&session| (session.title.to_lowercase(), session.id.as_str()));
+        }
+        SessionSortMode::Manual => {
+            let ranks: HashMap<_, _> = manual_order
+                .iter()
+                .map(String::as_str)
+                .enumerate()
+                .map(|(rank, id)| (id, rank + 1))
+                .collect();
+            sessions.sort_by_key(|&session| {
+                (
+                    ranks.get(session.id.as_str()).copied().unwrap_or(0),
+                    Reverse(session.updated_at_ms),
+                    session.id.as_str(),
+                )
+            });
+        }
+    }
+}
+
+fn grouped_workspace_sessions<'a>(
+    sessions: impl Iterator<Item = &'a Session>,
+    mode: SessionSortMode,
+    order: &WorkspaceSessionOrder,
+) -> HashMap<&'a str, Vec<&'a Session>> {
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    for session in sessions {
+        groups
+            .entry(session.workspace_id.as_str())
+            .or_default()
+            .push(session);
+    }
+    for (id, sessions) in &mut groups {
+        sort_workspace_sessions(sessions, mode, order.get(*id).map_or(&[], Vec::as_slice));
+    }
+    groups
+}
+
+fn title_overflow(text_width: Pixels, container_width: Pixels) -> Option<f32> {
+    let overflow = f32::from(text_width - container_width).max(0.);
+    (container_width > Pixels::ZERO && overflow > 2.).then_some(overflow)
+}
+
+fn title_marquee_duration(overflow: f32) -> f32 {
+    TITLE_MARQUEE_INITIAL_PAUSE + overflow / TITLE_MARQUEE_SPEED + TITLE_MARQUEE_END_PAUSE
+}
+
+fn title_marquee_offset(progress: f32, overflow: f32) -> f32 {
+    let elapsed = progress * title_marquee_duration(overflow);
+    -((elapsed - TITLE_MARQUEE_INITIAL_PAUSE) * TITLE_MARQUEE_SPEED).clamp(0., overflow)
+}
+
+struct SessionDrag {
+    session_id: String,
+    workspace_id: String,
+    title: String,
+}
+
+struct SessionDragPreview(String);
+
+impl Render for SessionDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::current(cx);
+        div()
+            .debug_selector(|| "session-drag-preview".into())
+            .max_w(px(SIDEBAR_WIDTH - 28.))
+            .rounded(px(8.))
+            .bg(palette.surface_bg)
+            .border_1()
+            .border_color(palette.control_border)
+            .shadow_md()
+            .px_2()
+            .py_1()
+            .text_color(palette.text_primary)
+            .child(Label::new(self.0.clone()).text_size(px(13.)).truncate())
+    }
+}
 
 impl TetherWindow {
     pub(super) fn session_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -58,13 +213,11 @@ impl TetherWindow {
         let selected = self.state.active().map(|row| &row.session);
         let selected_id = selected.map(|session| session.id.as_str());
         let highlight_selection = self.conversation_visible() || self.view == View::BrainWeb;
-        let mut sessions_by_workspace = HashMap::<&str, Vec<&Session>>::new();
-        for row in &self.state.sessions {
-            sessions_by_workspace
-                .entry(&row.session.workspace_id)
-                .or_default()
-                .push(&row.session);
-        }
+        let sessions_by_workspace = grouped_workspace_sessions(
+            self.state.sessions.iter().map(|row| &row.session),
+            self.session_sort_mode,
+            &self.workspace_session_order,
+        );
         if let Some(selected) =
             selected.filter(|session| !self.collapsed_workspaces.contains(&session.workspace_id))
         {
@@ -203,6 +356,7 @@ impl TetherWindow {
                     .child(
                         h_flex()
                             .gap_1()
+                            .child(self.session_sort_control(cx))
                             .child(
                                 icon_button("add-workspace", AppIcon::FolderPlus, "添加工作区")
                                     .text_color(palette.text_secondary)
@@ -237,11 +391,122 @@ impl TetherWindow {
             )
     }
 
+    fn session_sort_control(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let current = self.session_sort_mode;
+        let view = cx.weak_entity();
+        div()
+            .id("session-sort-tooltip")
+            .tooltip(|window, cx| {
+                Tooltip::element(|_, _| Label::new("排序方式").into_any_element()).build(window, cx)
+            })
+            .child(
+                Button::new("session-sort")
+                    .ghost()
+                    .size(px(28.))
+                    .p_0()
+                    .child(Icon::new(AppIcon::ArrowUpDown).size(px(15.)))
+                    .accessibility_label("排序方式")
+                    .debug_selector(|| "session-sort".into())
+                    .text_color(Palette::current(cx).text_secondary)
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                        for mode in SessionSortMode::ALL {
+                            let view = view.clone();
+                            let item = PopupMenuItem::new(mode.label())
+                                .when(mode == current, |item| item.icon(Icon::new(AppIcon::Check)))
+                                .on_click(move |_, _, cx| {
+                                    let _ = view.update(cx, |view, cx| {
+                                        view.session_sort_mode = mode;
+                                        view.persist_session_order();
+                                        cx.notify();
+                                    });
+                                });
+                            menu = menu.item(item);
+                        }
+                        menu
+                    }),
+            )
+    }
+
     fn toggle_workspace(&mut self, id: &str) {
         if !self.collapsed_workspaces.remove(id) {
             self.collapsed_workspaces.insert(id.into());
             self.workspace_session_limits.remove(id);
         }
+    }
+
+    fn reorder_workspace_session(
+        &mut self,
+        drag: &SessionDrag,
+        workspace_id: &str,
+        target_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if workspace_id != drag.workspace_id || target_id == drag.session_id {
+            return;
+        }
+        let mut sessions = self
+            .state
+            .sessions
+            .iter()
+            .map(|row| &row.session)
+            .filter(|session| session.workspace_id == drag.workspace_id)
+            .collect::<Vec<_>>();
+        sort_workspace_sessions(
+            &mut sessions,
+            self.session_sort_mode,
+            self.workspace_session_order
+                .get(&drag.workspace_id)
+                .map_or(&[], Vec::as_slice),
+        );
+        let Some(from) = sessions
+            .iter()
+            .position(|session| session.id == drag.session_id)
+        else {
+            return;
+        };
+        let Some(to) = sessions.iter().position(|session| session.id == target_id) else {
+            return;
+        };
+        let session = sessions.remove(from);
+        sessions.insert(to, session);
+        self.workspace_session_order.insert(
+            drag.workspace_id.clone(),
+            sessions
+                .into_iter()
+                .map(|session| session.id.clone())
+                .collect(),
+        );
+        self.session_sort_mode = SessionSortMode::Manual;
+        self.persist_session_order();
+        cx.notify();
+    }
+
+    pub(super) fn session_replacement_candidates(&self, session: &Session) -> Vec<String> {
+        let groups = grouped_workspace_sessions(
+            self.state.sessions.iter().map(|row| &row.session),
+            self.session_sort_mode,
+            &self.workspace_session_order,
+        );
+        let siblings = &groups[session.workspace_id.as_str()];
+        let index = siblings
+            .iter()
+            .position(|row| row.id == session.id)
+            .unwrap();
+        siblings[index + 1..]
+            .iter()
+            .copied()
+            .chain(siblings[..index].iter().rev().copied())
+            .chain(
+                self.state
+                    .workspaces
+                    .iter()
+                    .filter(|workspace| workspace.id != session.workspace_id)
+                    .filter_map(|workspace| groups.get(workspace.id.as_str()))
+                    .flatten()
+                    .copied(),
+            )
+            .map(|row| row.id.clone())
+            .collect()
     }
 
     fn session_row(
@@ -267,23 +532,79 @@ impl TetherWindow {
         );
         let id: SharedString = session.id.clone().into();
         let row_id = SharedString::from(format!("session-row:{id}"));
-        let (hovered, menu_open, background) =
+        let menu_open = self.open_session_menu.as_deref() == Some(id.as_str());
+        let (hovered, title_width, background) =
             window.with_element_namespace(row_id.clone(), |window| {
                 let hovered = window.use_keyed_state("hovered", cx, |_, _| false);
-                let menu_open = window.use_keyed_state("menu-open", cx, |_, _| false);
-                let base = if selected {
-                    palette.selection()
-                } else {
-                    transparent_black()
-                };
-                let target = if *hovered.read(cx) || *menu_open.read(cx) {
-                    base.blend(palette.hover())
-                } else {
-                    base
+                let title_width = window.use_keyed_state("title-width", cx, |_, _| Pixels::ZERO);
+                let highlighted = *hovered.read(cx) || menu_open;
+                let target = match (selected, highlighted) {
+                    (true, true) => palette.selection().blend(palette.hover()),
+                    (true, false) => palette.selection(),
+                    (false, true) => palette.text_secondary.opacity(0.14),
+                    (false, false) => transparent_black(),
                 };
                 let background =
                     transition("background", target, Transition::new(HOVER), window, cx);
-                (hovered, menu_open, background)
+                (hovered, title_width, background)
+            });
+        let shown_title: SharedString = session.title.replace(['\r', '\n'], " ").into();
+        let title_size = px(13.);
+        let mut font = window.text_style().font();
+        font.weight = FontWeight::MEDIUM;
+        let title = Label::new(shown_title.clone());
+        let marquee = if *hovered.read(cx) && !cx.reduce_motion() && !cx.has_active_drag() {
+            let runs = [TextRun {
+                len: shown_title.len(),
+                font: font.clone(),
+                color: palette.text_primary,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+            let width = window
+                .text_system()
+                .shape_line(shown_title, title_size, &runs, None)
+                .width();
+            title_overflow(width, *title_width.read(cx)).map(|overflow| (width, overflow))
+        } else {
+            None
+        };
+        let title = div()
+            .debug_selector(|| format!("session-title:{id}"))
+            .relative()
+            .w_full()
+            .h(px(17.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(title_size)
+            .line_height(px(17.))
+            .font(font)
+            .on_prepaint(move |bounds, _, cx| {
+                title_width.update(cx, |width, cx| {
+                    if *width != bounds.size.width {
+                        *width = bounds.size.width;
+                        cx.notify();
+                    }
+                });
+            })
+            .child(match marquee {
+                Some((width, overflow)) => div()
+                    .debug_selector(|| format!("session-title-marquee:{id}"))
+                    .absolute()
+                    .top_0()
+                    .w(width + px(1.))
+                    .child(title)
+                    .with_animation(
+                        "title-marquee",
+                        Animation::new(Duration::from_secs_f32(title_marquee_duration(overflow)))
+                            .repeat(),
+                        move |title, progress| {
+                            title.left(px(title_marquee_offset(progress, overflow)))
+                        },
+                    )
+                    .into_any_element(),
+                None => title.w_full().truncate().into_any_element(),
             });
         let dot = if session.status == SessionStatus::Running {
             Some(running_dot(palette.status_ok, cx))
@@ -298,7 +619,7 @@ impl TetherWindow {
             .min_w_0()
             .h_full()
             .px(px(10.))
-            .tooltip(label.clone())
+            .cursor_pointer()
             .accessibility_label(label)
             .toggled(selected)
             .child(
@@ -307,14 +628,7 @@ impl TetherWindow {
                     .w_full()
                     .min_w_0()
                     .gap(px(3.))
-                    .child(
-                        Label::new(session.title.clone())
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.))
-                            .line_height(px(17.))
-                            .font_medium(),
-                    )
+                    .child(title)
                     .child(
                         h_flex()
                             .debug_selector(|| format!("session-icons:{id}"))
@@ -334,71 +648,17 @@ impl TetherWindow {
                 let id = id.clone();
                 move |view, _, window, cx| view.select_session(id.as_str(), window, cx)
             }));
-        let actions = (*hovered.read(cx) || *menu_open.read(cx)).then(|| {
-            let external_id = session
-                .external_session_id
-                .clone()
-                .filter(|id| !id.is_empty());
-            let view = cx.weak_entity();
-            let copy_item = {
-                let view = view.clone();
-                move |label: &'static str, icon, id: &str| {
-                    let id = id.to_owned();
-                    let view = view.clone();
-                    PopupMenuItem::new(label)
-                        .icon(Icon::new(icon))
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
-                            let _ = view.update(cx, |view, cx| {
-                                view.toast(ToastKind::Success, format!("已{label}"), cx);
-                            });
-                        })
-                }
-            };
-            icon_button("session-actions", AppIcon::EllipsisVertical, "更多操作")
-                .size(px(24.))
-                .text_color(palette.text_secondary)
-                .debug_selector(|| format!("session-actions:{id}"))
-                .dropdown_menu_with_anchor(Anchor::BottomRight, {
-                    let id = id.clone();
-                    move |menu, _, _| {
-                        menu.item(copy_item("复制会话 ID", AppIcon::Copy, id.as_str()))
-                            .when_some(external_id.as_deref(), |menu, external_id| {
-                                menu.item(copy_item(
-                                    "复制 CLI 原生 ID",
-                                    AppIcon::SquareTerminal,
-                                    external_id,
-                                ))
-                            })
-                    }
-                })
-                .on_open_change(move |open, window, cx| {
-                    menu_open.update(cx, |current, cx| {
-                        *current = *open;
-                        cx.notify();
-                    });
-                    if !open {
-                        // 菜单项也通过关闭事件恢复焦点，等 GPUI 处理完本次点击。
-                        let view = view.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = view.update(cx, |view, cx| {
-                                if view
-                                    .composer_id()
-                                    .is_some_and(|id| view.drafts.contains_key(id))
-                                {
-                                    view.focus_composer(window, cx);
-                                }
-                            });
-                        });
-                    }
-                })
-        });
+        let actions =
+            (*hovered.read(cx) || menu_open).then(|| self.session_actions(session, menu_open, cx));
         h_flex()
             .id(row_id.clone())
             .debug_selector(|| row_id.to_string())
+            .cursor_pointer()
             .h(px(46.))
             .rounded(px(8.))
             .bg(background)
+            .border_1()
+            .border_color(transparent_black())
             .on_hover(move |next, _, cx| {
                 hovered.update(cx, |current, cx| {
                     if *current != *next {
@@ -407,6 +667,47 @@ impl TetherWindow {
                     }
                 });
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener({
+                    let id = session.id.clone();
+                    move |_, _, window, cx| {
+                        cx.stop_propagation();
+                        // 先处理已打开菜单收到的外部点击，再打开本行菜单。
+                        let (view, id) = (cx.weak_entity(), id.clone());
+                        window.defer(cx, move |_, cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                view.open_session_menu = Some(id);
+                                cx.notify();
+                            });
+                        });
+                    }
+                }),
+            )
+            .on_drag(
+                SessionDrag {
+                    session_id: session.id.clone(),
+                    workspace_id: session.workspace_id.clone(),
+                    title: session.title.clone(),
+                },
+                |drag, _, _, cx| cx.new(|_| SessionDragPreview(drag.title.clone())),
+            )
+            .drag_over::<SessionDrag>({
+                let (id, workspace_id) = (session.id.clone(), session.workspace_id.clone());
+                move |style, drag, _, _| {
+                    if drag.workspace_id == workspace_id && drag.session_id != id {
+                        style.border_color(palette.accent).bg(palette.selection())
+                    } else {
+                        style
+                    }
+                }
+            })
+            .on_drop(cx.listener({
+                let (id, workspace_id) = (session.id.clone(), session.workspace_id.clone());
+                move |view, drag: &SessionDrag, _, cx| {
+                    view.reorder_workspace_session(drag, &workspace_id, &id, cx)
+                }
+            }))
             .child(select)
             .when(dot.is_some() || actions.is_some(), |row| {
                 row.child(
@@ -418,6 +719,121 @@ impl TetherWindow {
                         .children(actions),
                 )
             })
+    }
+
+    fn session_actions(
+        &self,
+        session: &Session,
+        menu_open: bool,
+        cx: &mut Context<Self>,
+    ) -> Popover {
+        let id: SharedString = session.id.clone().into();
+        let external_id = session
+            .external_session_id
+            .clone()
+            .filter(|id| !id.is_empty());
+        let disabled = self.runtime.is_none() || session.status == SessionStatus::Running;
+        let menu_key = SharedString::from(format!("session-menu:{id}:{disabled}:{external_id:?}"));
+        let view = cx.weak_entity();
+        let menu_id = id.clone();
+        Popover::new("session-popover")
+            // GPUI 用弹出层的顶边对齐触发按钮的底边。
+            .anchor(Anchor::TopRight)
+            .appearance(false)
+            .overlay_closable(false)
+            .open(menu_open)
+            .trigger(
+                icon_button("session-actions", AppIcon::EllipsisVertical, "更多操作")
+                    .size(px(24.))
+                    .text_color(Palette::current(cx).text_secondary)
+                    .debug_selector(|| format!("session-actions:{id}")),
+            )
+            .on_open_change(cx.listener(move |view, open: &bool, window, cx| {
+                if *open {
+                    view.open_session_menu = Some(menu_id.to_string());
+                } else if view.open_session_menu.as_deref() == Some(menu_id.as_str()) {
+                    view.open_session_menu = None;
+                    Self::restore_session_menu_focus(window, cx);
+                }
+                cx.notify();
+            }))
+            .content(move |_, window, cx| {
+                let popover = cx.weak_entity();
+                let menu = window
+                    .use_keyed_state(menu_key.clone(), cx, |window, cx| {
+                        let copy_item = |label: &'static str, icon, value: &str| {
+                            let value = value.to_owned();
+                            let view = view.clone();
+                            PopupMenuItem::new(label).icon(Icon::new(icon)).on_click(
+                                move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                                    let _ = view.update(cx, |view, cx| {
+                                        view.toast(ToastKind::Success, format!("已{label}"), cx);
+                                    });
+                                },
+                            )
+                        };
+                        let delete = PopupMenuItem::new("删除会话")
+                            .icon(Icon::new(AppIcon::Trash2))
+                            .disabled(disabled)
+                            .on_click({
+                                let (view, id) = (view.clone(), id.clone());
+                                move |_, _, cx| {
+                                    let _ = view.update(cx, |view, cx| {
+                                        if let Some(runtime) = &view.runtime {
+                                            match runtime.delete_session(id.as_str()) {
+                                                Ok(()) => {
+                                                    view.toast(ToastKind::Success, "已删除会话", cx)
+                                                }
+                                                Err(error) => view.toast(
+                                                    ToastKind::Warning,
+                                                    format!("删除会话失败：{error}"),
+                                                    cx,
+                                                ),
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                        let menu = PopupMenu::build(window, cx, |menu, _, _| {
+                            menu.item(copy_item("复制会话 ID", AppIcon::Copy, id.as_str()))
+                                .when_some(external_id.as_deref(), |menu, native_id| {
+                                    menu.item(copy_item(
+                                        "复制 CLI 原生 ID",
+                                        AppIcon::SquareTerminal,
+                                        native_id,
+                                    ))
+                                })
+                                .separator()
+                                .item(delete)
+                        });
+                        window
+                            .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
+                                let _ = popover.update(cx, |state, cx| state.dismiss(window, cx));
+                            })
+                            .detach();
+                        menu
+                    })
+                    .read(cx)
+                    .clone();
+                let focus = menu.focus_handle(cx);
+                if !focus.contains_focused(window, cx) {
+                    focus.focus(window, cx);
+                }
+                menu
+            })
+    }
+
+    pub(super) fn restore_session_menu_focus(window: &mut Window, cx: &mut Context<Self>) {
+        // 等点击的目标和菜单完成焦点更新，再把焦点交还输入框。
+        let view = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let _ = view.update(cx, |view, cx| {
+                if view.open_session_menu.is_none() {
+                    view.focus_composer(window, cx);
+                }
+            });
+        });
     }
 
     pub(super) fn runner_icon(&self, runner_id: &str, size: Pixels, cx: &App) -> AnyElement {

@@ -56,7 +56,7 @@ use self::{
     new_session::{DraftOptions, SessionDraft},
     palette::Palette,
     plugin::PluginsState,
-    session::minimap::TurnMinimap,
+    session::{minimap::TurnMinimap, SessionSortMode, WorkspaceSessionOrder},
     toast::{Toast, ToastKind},
 };
 
@@ -68,6 +68,10 @@ const PLUGIN_PANEL_WIDTH: f32 = 252.;
 const DEFAULT_RAIL_ORDER: [View; 3] = [View::Command, View::BrainWeb, View::Plugins];
 #[cfg(target_os = "macos")]
 const RAIL_ORDER_KEY: &str = "LeftRailOrder";
+#[cfg(target_os = "macos")]
+const SESSION_SORT_MODE_KEY: &str = "SessionSortMode";
+#[cfg(target_os = "macos")]
+const WORKSPACE_SESSION_ORDER_KEY: &str = "WorkspaceSessionOrder";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
@@ -164,6 +168,9 @@ pub(crate) struct TetherWindow {
     workspace_path: Entity<InputState>,
     collapsed_workspaces: HashSet<String>,
     workspace_session_limits: HashMap<String, usize>,
+    session_sort_mode: SessionSortMode,
+    workspace_session_order: WorkspaceSessionOrder,
+    open_session_menu: Option<String>,
     session_turn_limits: HashMap<String, usize>,
     drafts: HashMap<String, Entity<TextareaState>>,
     draft_images: HashMap<String, Vec<ImageAttachment>>,
@@ -197,10 +204,20 @@ impl TetherWindow {
             plugin::initial_panel_open(env::var("TETHER_OPEN_PLUGINS").ok().as_deref()),
         );
         #[cfg(target_os = "macos")]
-        if let Some(order) =
-            NSUserDefaults::standardUserDefaults().stringForKey(&NSString::from_str(RAIL_ORDER_KEY))
         {
-            view.rail_order = parse_rail_order(&order.to_string());
+            let defaults = NSUserDefaults::standardUserDefaults();
+            if let Some(order) = defaults.stringForKey(&NSString::from_str(RAIL_ORDER_KEY)) {
+                view.rail_order = parse_rail_order(&order.to_string());
+            }
+            if let Some(mode) = defaults.stringForKey(&NSString::from_str(SESSION_SORT_MODE_KEY)) {
+                view.session_sort_mode = SessionSortMode::parse(&mode.to_string());
+            }
+            if let Some(order) =
+                defaults.stringForKey(&NSString::from_str(WORKSPACE_SESSION_ORDER_KEY))
+            {
+                view.workspace_session_order =
+                    session::parse_workspace_session_order(&order.to_string());
+            }
         }
         view.notifications = notifications;
         view.notifications.request_authorization_if_enabled();
@@ -317,6 +334,9 @@ impl TetherWindow {
             workspace_path,
             collapsed_workspaces: HashSet::new(),
             workspace_session_limits: HashMap::new(),
+            session_sort_mode: SessionSortMode::default(),
+            workspace_session_order: WorkspaceSessionOrder::new(),
+            open_session_menu: None,
             session_turn_limits: HashMap::new(),
             drafts: HashMap::new(),
             draft_images: HashMap::new(),
@@ -385,9 +405,35 @@ impl TetherWindow {
         let mut timeline_changed = false;
         let mut workspaces_changed = false;
         let mut runners_changed = false;
+        let mut order_changed = false;
+        let mut replacement_candidates = None;
         for event in events {
             runners_changed |= matches!(&event, RuntimeEvent::RunnerListUpdated(_));
             workspaces_changed |= matches!(&event, RuntimeEvent::WorkspaceChanged);
+            if let RuntimeEvent::SessionDeleted(id) = &event {
+                if let Some(row) = self
+                    .state
+                    .active()
+                    .filter(|row| self.view == View::Command && row.session.id == *id)
+                {
+                    replacement_candidates =
+                        Some(self.session_replacement_candidates(&row.session));
+                }
+                self.drafts.remove(id);
+                self.draft_images.remove(id);
+                self.session_turn_limits.remove(id);
+                self.turn_minimap.forget_session(id);
+                if self.open_session_menu.as_ref() == Some(id) {
+                    self.open_session_menu = None;
+                    Self::restore_session_menu_focus(window, cx);
+                }
+                self.workspace_session_order.retain(|_, order| {
+                    let count = order.len();
+                    order.retain(|session_id| session_id != id);
+                    order_changed |= order.len() != count;
+                    !order.is_empty()
+                });
+            }
             if let RuntimeEvent::SessionEventAppended(event) = &event {
                 if matches!(
                     event.kind,
@@ -461,6 +507,22 @@ impl TetherWindow {
         if runners_changed {
             self.validate_draft_options();
         }
+        if let Some(candidates) = replacement_candidates {
+            if let Some(id) = candidates
+                .into_iter()
+                .find(|id| self.state.sessions.iter().any(|row| row.session.id == *id))
+                .or_else(|| {
+                    self.state
+                        .sessions
+                        .first()
+                        .map(|row| row.session.id.clone())
+                })
+            {
+                self.select_session(&id, window, cx);
+            } else {
+                self.begin_session(window, cx);
+            }
+        }
         if workspaces_changed {
             if self.draft_workspace().is_none() {
                 if let Some(draft) = &mut self.session_draft {
@@ -491,12 +553,27 @@ impl TetherWindow {
             self.session_turn_limits.retain(|id, _| session_exists(id));
             self.drafts.retain(|id, _| draft_exists(id));
             self.draft_images.retain(|id, _| draft_exists(id));
+            if self
+                .open_session_menu
+                .as_ref()
+                .is_some_and(|id| !session_exists(id))
+            {
+                self.open_session_menu = None;
+                Self::restore_session_menu_focus(window, cx);
+            }
+            let workspace_count = self.workspace_session_order.len();
+            self.workspace_session_order
+                .retain(|id, _| workspace_exists(id));
+            order_changed |= workspace_count != self.workspace_session_order.len();
             if self.view == View::Command
                 && self.state.active().is_none()
                 && self.session_draft.is_none()
             {
                 self.begin_session(window, cx);
             }
+        }
+        if order_changed {
+            self.persist_session_order();
         }
         if timeline_changed && follow {
             self.timeline_scroll.scroll_to_bottom();
@@ -582,6 +659,24 @@ impl TetherWindow {
             );
         }
         cx.notify();
+    }
+
+    fn persist_session_order(&self) {
+        #[cfg(all(target_os = "macos", not(test)))]
+        // SAFETY: 两个值均为 NSUserDefaults 支持的 NSString。
+        unsafe {
+            let defaults = NSUserDefaults::standardUserDefaults();
+            defaults.setObject_forKey(
+                Some(&NSString::from_str(self.session_sort_mode.serialize())),
+                &NSString::from_str(SESSION_SORT_MODE_KEY),
+            );
+            defaults.setObject_forKey(
+                Some(&NSString::from_str(
+                    &session::serialize_workspace_session_order(&self.workspace_session_order),
+                )),
+                &NSString::from_str(WORKSPACE_SESSION_ORDER_KEY),
+            );
+        }
     }
 
     fn rail(

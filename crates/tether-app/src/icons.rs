@@ -18,6 +18,7 @@ macro_rules! declare_icons {
         pub(crate) enum AppIcon {
             $($default,)*
             $($extra,)*
+            Trash2,
         }
 
         impl IconNamed for AppIcon {
@@ -25,13 +26,14 @@ macro_rules! declare_icons {
                 match self {
                     $(Self::$default => IconName::$default.path(),)*
                     $(Self::$extra => IconName::$extra.path(),)*
+                    Self::Trash2 => TRASH_ICON_PATH.into(),
                 }
             }
         }
 
         #[cfg(test)]
         impl AppIcon {
-            const ALL: &[Self] = &[$(Self::$default,)* $(Self::$extra,)*];
+            const ALL: &[Self] = &[$(Self::$default,)* $(Self::$extra,)* Self::Trash2];
         }
     };
 }
@@ -60,6 +62,7 @@ declare_icons!(
         Close,
     ],
     extra: [
+        ArrowUpDown,
         Blocks,
         Brain,
         Cable,
@@ -80,6 +83,8 @@ declare_icons!(
 );
 
 pub(crate) struct AppAssets;
+
+const TRASH_ICON_PATH: &str = "icons/trash-2.svg";
 
 static RUNNER_ICONS: LazyLock<RwLock<HashMap<SharedString, Vec<u8>>>> =
     LazyLock::new(RwLock::default);
@@ -104,6 +109,9 @@ pub(crate) fn has_runner_icon(runner_id: &str) -> bool {
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == TRASH_ICON_PATH {
+            return Ok(Some(Cow::Borrowed(include_bytes!("icons/trash-2.svg"))));
+        }
         if let Some(bytes) = RUNNER_ICONS.read().unwrap().get(path).cloned() {
             return Ok(Some(Cow::Owned(bytes)));
         }
@@ -117,6 +125,9 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut paths = Assets.list(path)?;
         paths.extend(ExtraIcons.list(path)?);
+        if TRASH_ICON_PATH.starts_with(path) {
+            paths.push(TRASH_ICON_PATH.into());
+        }
         paths.sort_unstable();
         paths.dedup();
         Ok(paths)

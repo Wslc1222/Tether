@@ -135,6 +135,39 @@ fn brain_prompt_marks_a_local_session_in_the_first_running_update() {
 }
 
 #[test]
+fn deletes_idle_sessions_and_broadcasts_deletion_but_refuses_running_sessions() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let idle = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let running = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+
+    runtime.delete_session(&idle.id).unwrap();
+    assert!(
+        matches!(events.recv_timeout(WAIT).unwrap(), RuntimeEvent::SessionDeleted(id) if id == idle.id)
+    );
+    assert!(runtime.get_session(&idle.id).unwrap().is_none());
+    assert!(
+        matches!(runtime.delete_session(&idle.id), Err(RuntimeError::SessionNotFound(id)) if id == idle.id)
+    );
+
+    runtime.send_prompt(&running.id, "你", "继续").unwrap();
+    let call = calls.recv_timeout(WAIT).unwrap();
+    assert!(
+        matches!(runtime.delete_session(&running.id), Err(RuntimeError::SessionBusy(id)) if id == running.id)
+    );
+    assert_eq!(
+        runtime.get_session(&running.id).unwrap().unwrap().status,
+        SessionStatus::Running
+    );
+    call.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &running.id, SessionStatus::Completed);
+}
+
+#[test]
 fn updates_idle_session_options_in_storage_and_broadcasts_them() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("test.db");

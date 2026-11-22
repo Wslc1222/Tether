@@ -1,8 +1,12 @@
-use std::sync::{mpsc, Arc};
+use std::{
+    sync::{mpsc, Arc},
+    time::Duration,
+};
 
 use gpui_kit::{
-    base::test_support::snapshots, point, px, size, EntityInputHandler, Focusable, ScrollDelta,
-    ScrollEvent, TestAppContext, TouchPhase, VisualTestContext, Window,
+    base::test_support::{snapshots, texts},
+    point, px, size, EntityInputHandler, Focusable, MouseButton, ScrollDelta, ScrollEvent,
+    TestAppContext, TouchPhase, VisualTestContext, Window,
 };
 use tether_core::{
     is_local_prompt_sender, AccessMode, AgentRunner, ImageAttachment, RuntimeEvent, Session,
@@ -16,7 +20,88 @@ use super::{
     workspace_session_limit, SessionEvent, SessionEventKind, TetherWindow, View, SESSION_TURN_PAGE,
     WORKSPACE_SESSION_PAGE,
 };
+use super::{
+    parse_workspace_session_order, serialize_workspace_session_order, sort_workspace_sessions,
+    title_marquee_duration, title_marquee_offset, title_overflow, SessionSortMode,
+    WorkspaceSessionOrder,
+};
 use crate::{icons::has_runner_icon, state::ConsoleState, ui::new_session::tests::TestRunner};
+
+fn sidebar_session(id: &str, workspace: &str, title: &str) -> Session {
+    Session {
+        id: id.into(),
+        title: title.into(),
+        workspace_id: workspace.into(),
+        runner_id: "test-runner".into(),
+        has_brain_prompt: false,
+        origin: SessionOrigin::Local,
+        status: SessionStatus::Completed,
+        external_session_id: None,
+        model: None,
+        thinking_level: None,
+        unread: false,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    }
+}
+
+#[test]
+fn title_marquee_requires_overflow_and_pauses_at_both_ends() {
+    assert_eq!(title_overflow(px(200.), px(0.)), None);
+    assert_eq!(title_overflow(px(100.), px(110.)), None);
+    assert_eq!(title_overflow(px(102.), px(100.)), None);
+    assert_eq!(title_overflow(px(102.5), px(100.)), Some(2.5));
+
+    let overflow = 72.;
+    let duration = title_marquee_duration(overflow);
+    for (elapsed, expected) in [
+        (0., 0.),
+        (0.34, 0.),
+        (0.85, -18.),
+        (1.35, -36.),
+        (2.35, -72.),
+        (duration - 0.01, -72.),
+        (duration, -72.),
+    ] {
+        assert!((title_marquee_offset(elapsed / duration, overflow) - expected).abs() < 0.001);
+    }
+}
+
+#[test]
+fn sorts_sessions_and_recovers_from_invalid_preferences() {
+    let mut alpha = sidebar_session("a", "work", "alpha");
+    let mut beta = sidebar_session("b", "work", "Beta");
+    let mut gamma = sidebar_session("g", "work", "gamma");
+    let mut delta = sidebar_session("d", "work", "Delta");
+    (alpha.created_at_ms, alpha.updated_at_ms) = (1, 9);
+    (beta.created_at_ms, beta.updated_at_ms) = (6, 7);
+    (gamma.created_at_ms, gamma.updated_at_ms) = (4, 11);
+    (delta.created_at_ms, delta.updated_at_ms) = (5, 8);
+    let order = ["b".into(), "已删除".into(), "a".into()];
+    for (mode, expected) in [
+        (SessionSortMode::RecentUpdated, ["g", "a", "d", "b"]),
+        (SessionSortMode::RecentCreated, ["b", "d", "g", "a"]),
+        (SessionSortMode::Title, ["a", "b", "d", "g"]),
+        (SessionSortMode::Manual, ["g", "d", "b", "a"]),
+    ] {
+        assert_eq!(SessionSortMode::parse(mode.serialize()), mode);
+        let mut sessions = [&beta, &gamma, &alpha, &delta];
+        sort_workspace_sessions(&mut sessions, mode, &order);
+        assert_eq!(sessions.map(|session| session.id.as_str()), expected);
+    }
+    assert_eq!(
+        SessionSortMode::parse("invalid"),
+        SessionSortMode::RecentUpdated
+    );
+    let saved = WorkspaceSessionOrder::from([("work".into(), order.to_vec())]);
+    assert_eq!(
+        parse_workspace_session_order(&serialize_workspace_session_order(&saved)),
+        saved
+    );
+    for invalid in ["", "{", "[]", r#"{"work": false}"#] {
+        assert!(parse_workspace_session_order(invalid).is_empty());
+    }
+}
 
 #[gpui_kit::test]
 fn session_badges_show_brain_activity_and_only_display_the_explicit_model(cx: &mut TestAppContext) {
@@ -336,6 +421,343 @@ fn sidebar_session_actions_copy_ids_and_restore_composer(cx: &mut TestAppContext
             })
             .unwrap();
         visual.simulate_mouse_move(point(px(400.), px(130.)), None, Default::default());
+    }
+}
+
+#[gpui_kit::test]
+fn sidebar_marquee_scrolls_only_overflowing_hovered_titles_without_a_tooltip(
+    cx: &mut TestAppContext,
+) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace(&Workspace {
+            id: "work".into(),
+            name: "项目".into(),
+            path: std::env::temp_dir(),
+            access_mode: AccessMode::ReadOnly,
+            default_runner: None,
+        })
+        .unwrap();
+    let long_title = "侧栏会话标题".repeat(6);
+    store
+        .create_session(&sidebar_session("long", "work", &long_title))
+        .unwrap();
+    store
+        .create_session(&sidebar_session("short", "work", "短标题"))
+        .unwrap();
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(false);
+    });
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.draft("long", window, cx);
+        view
+    });
+
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let redraw = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    redraw(&mut visual);
+    let sort_trigger = visual.debug_bounds("session-sort").unwrap();
+    visual.simulate_mouse_move(sort_trigger.center(), None, Default::default());
+    visual.executor().advance_clock(Duration::from_secs(1));
+    redraw(&mut visual);
+    visual.update(|window, _| {
+        assert!(texts(window)
+            .iter()
+            .any(|item| item.visible() && item.text() == "排序方式"));
+    });
+
+    let long = visual.debug_bounds("session-title:long").unwrap();
+    let short = visual.debug_bounds("session-title:short").unwrap();
+    let marquee = "session-title-marquee:long";
+    assert!(visual.debug_bounds(marquee).is_none());
+    visual.simulate_mouse_move(long.center(), None, Default::default());
+    redraw(&mut visual);
+    let start = visual.debug_bounds(marquee).unwrap();
+    assert!(start.size.width > long.size.width);
+    visual.executor().advance_clock(Duration::from_secs(1));
+    redraw(&mut visual);
+    assert!(visual.debug_bounds(marquee).unwrap().left() < start.left());
+    let label = format!("{long_title} · test-runner · 已完成");
+    visual.update(|window, _| {
+        let elements = snapshots(window);
+        let find = |label| {
+            elements
+                .iter()
+                .find(|item| item.visible() && item.label() == Some(label))
+                .unwrap()
+        };
+        assert_eq!(find(label.as_str()).description(), None);
+        assert!(!texts(window).iter().any(|item| item.text() == label));
+    });
+
+    visual.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        window.refresh();
+    });
+    redraw(&mut visual);
+    assert!(visual.debug_bounds(marquee).is_none());
+    visual.update(|window, cx| {
+        cx.set_reduce_motion(false);
+        window.refresh();
+    });
+    visual.simulate_mouse_move(short.center(), None, Default::default());
+    redraw(&mut visual);
+    assert!(visual.debug_bounds(marquee).is_none());
+    assert!(visual.debug_bounds("session-title-marquee:short").is_none());
+}
+
+#[gpui_kit::test]
+fn sidebar_drag_reorders_only_within_the_workspace_and_preserves_clicks(cx: &mut TestAppContext) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    for (id, name) in [("first", "项目 A"), ("second", "项目 B")] {
+        store
+            .create_workspace(&Workspace {
+                id: id.into(),
+                name: name.into(),
+                path: std::env::temp_dir().join(id),
+                access_mode: AccessMode::ReadOnly,
+                default_runner: None,
+            })
+            .unwrap();
+    }
+    for (id, workspace, created) in [
+        ("a", "first", 1),
+        ("b", "first", 2),
+        ("c", "first", 3),
+        ("d", "second", 4),
+    ] {
+        store
+            .create_session(&Session {
+                created_at_ms: created,
+                ..sidebar_session(id, workspace, id)
+            })
+            .unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.focus_composer(window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let row = |visual: &mut VisualTestContext, id| visual.debug_bounds(id).unwrap().center();
+    let (a, b, c, d) = (
+        "session-row:a",
+        "session-row:b",
+        "session-row:c",
+        "session-row:d",
+    );
+    let assert_order = |visual: &mut VisualTestContext, ids: [&'static str; 3]| {
+        let [top, middle, bottom] = ids.map(|id| row(visual, id).y);
+        assert!(
+            top < middle && middle < bottom,
+            "{ids:?} 应按顺序从上到下显示"
+        );
+    };
+    assert_order(&mut visual, [a, b, c]);
+
+    let sort_button = row(&mut visual, "session-sort");
+    visual.simulate_click(sort_button, Default::default());
+    let recent_created = visual.update(|window, _| {
+        snapshots(window)
+            .into_iter()
+            .find(|item| item.visible() && item.label() == Some("最近创建"))
+            .unwrap()
+            .bounds()
+            .center()
+    });
+    visual.simulate_click(recent_created, Default::default());
+    assert_order(&mut visual, [c, b, a]);
+
+    let drag = |visual: &mut VisualTestContext, from, to| {
+        visual.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(
+            from + point(px(0.), px(4.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        assert!(visual.update(|_, cx| cx.has_active_drag()));
+        assert!(visual.debug_bounds("session-drag-preview").is_some());
+        visual.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        assert!(!visual.update(|_, cx| cx.has_active_drag()));
+    };
+    for (source, target, expected) in [(c, a, [b, a, c]), (c, b, [c, b, a]), (c, d, [c, b, a])] {
+        let from = row(&mut visual, source);
+        let to = row(&mut visual, target);
+        drag(&mut visual, from, to);
+        assert_order(&mut visual, expected);
+    }
+    let from = row(&mut visual, b);
+    drag(&mut visual, from, point(px(430.), px(230.)));
+    assert_order(&mut visual, [c, b, a]);
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(view.session_sort_mode, SessionSortMode::Manual);
+            assert_eq!(view.workspace_session_order["first"], ["c", "b", "a"]);
+            assert!(!view.workspace_session_order.contains_key("second"));
+            assert_eq!(view.state.active().unwrap().session.id, "a");
+        })
+        .unwrap();
+
+    let target = row(&mut visual, b);
+    visual.simulate_click(target, Default::default());
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(view.state.active().unwrap().session.id, "b");
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn sidebar_right_click_opens_actions_and_deleting_selects_the_next_composer(
+    cx: &mut TestAppContext,
+) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace(&Workspace {
+            id: "work".into(),
+            name: "项目".into(),
+            path: std::env::temp_dir(),
+            access_mode: AccessMode::ReadOnly,
+            default_runner: None,
+        })
+        .unwrap();
+    for id in ["current", "next", "other"] {
+        store
+            .create_session(&sidebar_session(id, "work", id))
+            .unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    let events = runtime.subscribe();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime.clone());
+        view.session_sort_mode = SessionSortMode::Manual;
+        view.workspace_session_order.insert(
+            "work".into(),
+            vec!["current".into(), "next".into(), "other".into()],
+        );
+        view.session_turn_limits.insert("current".into(), 10);
+        view.draft_images.insert("current".into(), Vec::new());
+        view.focus_composer(window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let bounds = |visual: &mut VisualTestContext, label| {
+        visual.update(|window, _| {
+            snapshots(window)
+                .into_iter()
+                .find(|item| item.visible() && item.label() == Some(label))
+                .map(|item| item.bounds())
+        })
+    };
+    let right_click = |visual: &mut VisualTestContext, pos| {
+        visual.simulate_mouse_down(pos, MouseButton::Right, Default::default());
+        visual.simulate_mouse_up(pos, MouseButton::Right, Default::default());
+    };
+    let next = visual.debug_bounds("session-row:next").unwrap();
+    assert!(visual.debug_bounds("session-actions:next").is_none());
+    right_click(&mut visual, next.center());
+    let trigger = visual.debug_bounds("session-actions:next").unwrap();
+    let delete = bounds(&mut visual, "删除会话").unwrap();
+    assert!(delete.top() >= trigger.bottom());
+    right_click(&mut visual, next.center());
+    assert!(bounds(&mut visual, "删除会话").is_some());
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(view.open_session_menu.as_deref(), Some("next"));
+            assert_eq!(view.state.active().unwrap().session.id, "current");
+        })
+        .unwrap();
+
+    visual.simulate_keystrokes("escape");
+    assert!(bounds(&mut visual, "删除会话").is_none());
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.drafts["current"].update(cx, |input, cx| {
+                assert!(input.focus_handle(cx).is_focused(window));
+                input.replace_and_mark_text_in_range(None, "nihao", Some(5..5), window, cx);
+                assert_eq!(input.marked_text_range(window, cx), Some(0..5));
+                input.replace_text_in_range(None, "你好", window, cx);
+                assert_eq!(input.value(), "你好");
+            });
+        })
+        .unwrap();
+
+    let other = visual.debug_bounds("session-row:other").unwrap();
+    right_click(&mut visual, other.center());
+    assert!(bounds(&mut visual, "删除会话").is_some());
+    runtime.delete_session("other").unwrap();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.sync_events(events.try_iter(), window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            assert!(view.open_session_menu.is_none());
+            assert!(view.drafts["current"]
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window));
+        })
+        .unwrap();
+
+    for (selector, id, expected) in [
+        ("session-row:current", "current", Some("next")),
+        ("session-row:next", "next", None),
+    ] {
+        let row = visual.debug_bounds(selector).unwrap();
+        right_click(&mut visual, row.center());
+        let delete = bounds(&mut visual, "删除会话").unwrap();
+        visual.simulate_click(delete.center(), Default::default());
+        assert!(runtime.get_session(id).unwrap().is_none());
+        assert!(bounds(&mut visual, "删除会话").is_none());
+        handle
+            .update(&mut visual, |view, window, cx| {
+                // 手动派发实际运行时事件，避免测试依赖转发线程的调度时序。
+                view.sync_events(events.try_iter(), window, cx);
+                assert_eq!(
+                    view.state.active().map(|row| row.session.id.as_str()),
+                    expected
+                );
+                let composer = view.composer_id().unwrap();
+                assert!(view.drafts[composer]
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window));
+                assert!(!view.drafts.contains_key(id));
+                assert!(!view.draft_images.contains_key(id));
+                assert!(!view.session_turn_limits.contains_key(id));
+                assert!(view.open_session_menu.is_none());
+                match expected {
+                    Some(next) => assert_eq!(view.workspace_session_order["work"], [next]),
+                    None => {
+                        assert!(view.workspace_session_order.is_empty());
+                        assert!(view.session_draft.is_some());
+                    }
+                }
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds(selector).is_none());
+        assert!(bounds(&mut visual, "已删除会话，关闭提示").is_some());
     }
 }
 

@@ -77,6 +77,48 @@ impl AgentRunner for TestRunner {
 }
 
 #[test]
+fn deleting_a_session_clears_only_its_selection() {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let (started, _) = mpsc::channel();
+    runtime.register_runner(Arc::new(TestRunner(started)));
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(dir.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let create = |title| {
+        runtime
+            .create_session(
+                &workspace.id,
+                "test",
+                SessionOrigin::Local,
+                title,
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    let current = create("当前");
+    let other = create("其他");
+    let mut state = ConsoleState::load(&runtime).unwrap();
+    state.select(&runtime, &current.id).unwrap();
+    let events = runtime.subscribe();
+
+    runtime.delete_session(&other.id).unwrap();
+    state
+        .apply_event(&runtime, events.recv_timeout(WAIT).unwrap(), true)
+        .unwrap();
+    assert_eq!(state.sessions.len(), 1);
+    assert_eq!(state.active().unwrap().session.id, current.id);
+
+    runtime.delete_session(&current.id).unwrap();
+    state
+        .apply_event(&runtime, events.recv_timeout(WAIT).unwrap(), true)
+        .unwrap();
+    assert!(state.sessions.is_empty());
+    assert!(state.selected_session.is_none());
+}
+
+#[test]
 fn merges_adjacent_deltas_of_the_same_kind_and_request() {
     let thought = |text: &str| SessionEventKind::ThoughtDelta { text: text.into() };
     let reply = |text: &str| SessionEventKind::AssistantDelta { text: text.into() };

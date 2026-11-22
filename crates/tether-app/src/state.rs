@@ -258,6 +258,12 @@ impl ConsoleState {
                     self.upsert_session(session);
                 }
             }
+            RuntimeEvent::SessionDeleted(id) => {
+                self.sessions.retain(|row| row.session.id != id);
+                if self.selected_session.as_deref() == Some(&id) {
+                    self.clear_selection();
+                }
+            }
             RuntimeEvent::SessionEventAppended(event) => {
                 let visible = conversation_visible
                     && self.selected_session.as_deref() == Some(&event.session_id);

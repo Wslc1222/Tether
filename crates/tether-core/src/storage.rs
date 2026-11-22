@@ -207,6 +207,13 @@ impl SqliteStore {
         write_session_update(&self.db, session)
     }
 
+    pub fn delete_session(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .db
+            .execute("DELETE FROM sessions WHERE id = ?1", [id])?
+            != 0)
+    }
+
     pub fn get_session(&self, id: &str) -> Result<Option<Session>, StoreError> {
         Ok(self
             .db

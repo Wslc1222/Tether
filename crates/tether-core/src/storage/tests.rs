@@ -105,6 +105,23 @@ fn persists_workspace_and_session_metadata_with_foreign_keys() {
 }
 
 #[test]
+fn deleting_session_cascades_to_its_events_only() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store.create_workspace(&workspace("work")).unwrap();
+    for id in ["deleted", "kept"] {
+        store.create_session(&session(id, "work")).unwrap();
+        store.append_event(&event(id, id, 11)).unwrap();
+    }
+
+    assert!(store.delete_session("deleted").unwrap());
+    assert!(!store.delete_session("deleted").unwrap());
+    assert!(store.get_session("deleted").unwrap().is_none());
+    assert!(store.list_session_events("deleted").unwrap().is_empty());
+    assert!(store.get_workspace("work").unwrap().is_some());
+    assert_eq!(store.list_session_events("kept").unwrap().len(), 1);
+}
+
+#[test]
 fn derives_brain_prompt_from_session_origin_and_stored_prompts() {
     let store = SqliteStore::open_in_memory().unwrap();
     store.create_workspace(&workspace("work")).unwrap();

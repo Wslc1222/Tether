@@ -249,6 +249,22 @@ impl TetherRuntime {
         Ok(self.inner.state.lock().unwrap().store.get_session(id)?)
     }
 
+    /// 删除 Tether 中的会话及其时间线。运行中的请求需先结束。
+    pub fn delete_session(&self, session_id: &str) -> Result<(), RuntimeError> {
+        let state = self.inner.state.lock().unwrap();
+        let session = state.session(session_id)?;
+        if state.active.contains_key(session_id) || session.status == SessionStatus::Running {
+            return Err(RuntimeError::SessionBusy(session_id.into()));
+        }
+        if !state.store.delete_session(session_id)? {
+            return Err(RuntimeError::SessionNotFound(session_id.into()));
+        }
+        self.inner
+            .bus
+            .publish(RuntimeEvent::SessionDeleted(session_id.into()));
+        Ok(())
+    }
+
     pub fn update_session_options(
         &self,
         session_id: &str,
