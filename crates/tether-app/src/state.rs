@@ -37,22 +37,34 @@ impl Timeline {
                     text.push_str(delta);
                     return true;
                 }
-                (
-                    SessionEventKind::ToolCall {
-                        tool_name,
-                        summary,
-                        ok: pending @ None,
-                    },
+                _ => {}
+            }
+        }
+        if let (
+            Some(request_id),
+            SessionEventKind::ToolCall {
+                tool_name,
+                summary,
+                ok: Some(ok),
+            },
+        ) = (&event.request_id, &event.kind)
+        {
+            let pending = self
+                .events
+                .iter_mut()
+                .rev()
+                .filter(|row| row.request_id.as_ref() == Some(request_id))
+                .find_map(|row| match &mut row.kind {
                     SessionEventKind::ToolCall {
                         tool_name: name,
                         summary: result,
-                        ok: Some(ok),
-                    },
-                ) if tool_name == name && summary == result => {
-                    *pending = Some(*ok);
-                    return true;
-                }
-                _ => {}
+                        ok: pending @ None,
+                    } if name == tool_name && result == summary => Some(pending),
+                    _ => None,
+                });
+            if let Some(pending) = pending {
+                *pending = Some(*ok);
+                return true;
             }
         }
         self.events.push(event);

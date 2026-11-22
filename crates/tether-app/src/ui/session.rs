@@ -45,6 +45,8 @@ use super::{
 
 const WORKSPACE_SESSION_PAGE: usize = 5;
 const SESSION_TURN_PAGE: usize = 5;
+const PROMPT_PREVIEW_LINES: usize = 4;
+const PROMPT_PREVIEW_CHARS: usize = 240;
 
 impl TetherWindow {
     pub(super) fn session_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -425,29 +427,40 @@ impl TetherWindow {
             recent_session_events(row.map_or(&[], |row| row.events()), visible_turns);
         let mut has_reply = false;
         let latest_request = events.last().and_then(|event| event.request_id.as_deref());
-        let items = events.iter().enumerate().map(|(index, event)| {
+        let mut items = Vec::new();
+        let mut remaining = events;
+        while let Some((event, rest)) = remaining.split_first() {
+            let index = events.len() - remaining.len();
             if index == 0 || events[index - 1].request_id != event.request_id {
                 has_reply = false;
             }
             if matches!(event.kind, SessionEventKind::Prompt { .. }) {
                 has_reply = false;
             }
-            if matches!(&event.kind, SessionEventKind::AssistantDelta { text } if !text.trim().is_empty()) {
+            if matches!(&event.kind, SessionEventKind::AssistantDelta { text } if !text.trim().is_empty())
+            {
                 has_reply = true;
+            }
+            let live = running && event.request_id.as_deref() == latest_request;
+            if let Some(run) = tool_call_run(remaining) {
+                remaining = &remaining[run.events.len()..];
+                items.push(self.tool_group(run, live, window, cx));
+                continue;
             }
             let position = EventPosition {
                 first: index == 0,
-                followed_by_disclosure: events.get(index + 1).is_some_and(|event| {
-                    matches!(event.kind, SessionEventKind::ThoughtDelta { .. } | SessionEventKind::ToolCall { .. })
+                followed_by_disclosure: rest.first().is_some_and(|event| {
+                    matches!(
+                        event.kind,
+                        SessionEventKind::ThoughtDelta { .. } | SessionEventKind::ToolCall { .. }
+                    )
                 }),
-                live: running
-                    && event.request_id.as_deref() == latest_request
-                    && (!matches!(event.kind, SessionEventKind::ThoughtDelta { .. })
-                        || index + 1 == events.len()),
+                live: live && rest.is_empty(),
                 has_reply,
             };
-            self.event(event, position, workspace, window, cx)
-        }).collect::<Vec<_>>();
+            items.push(self.event(event, position, workspace, window, cx));
+            remaining = rest;
+        }
         let send = if running {
             icon_button("stop-prompt", AppIcon::Square, "停止")
                 .disabled(row.is_some_and(|row| row.stopping))
@@ -908,116 +921,89 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let palette = Palette::current(cx);
-        let content =
-            match &event.kind {
-                SessionEventKind::Prompt {
-                    sender,
-                    text,
-                    images,
-                } => self
-                    .prompt(sender, text, images, workspace, cx)
-                    .when(!position.first, |el| el.mt_4())
-                    .mb(px(6.))
-                    .into_any_element(),
-                SessionEventKind::AssistantDelta { text } => self
-                    .markdown(text, workspace, cx)
-                    .when(!position.first, |el| el.mt(px(12.)))
-                    .into_any_element(),
-                SessionEventKind::ThoughtDelta { text } => self
-                    .disclosure(
-                        &event.id,
-                        Disclosure {
-                            icon: AppIcon::Sparkles,
-                            title: summary_line(text).unwrap_or("思考摘要"),
-                            tool_name: None,
-                            detail: text,
-                            status: if position.live {
-                                ("归纳中", palette.text_secondary)
-                            } else {
-                                ("已归纳", palette.text_secondary)
-                            },
-                            border: position.followed_by_disclosure,
+        let content = match &event.kind {
+            SessionEventKind::Prompt {
+                sender,
+                text,
+                images,
+            } => self
+                .prompt(&event.id, sender, text, images, workspace, cx)
+                .when(!position.first, |el| el.mt_4())
+                .into_any_element(),
+            SessionEventKind::AssistantDelta { text } => self
+                .markdown(text, workspace, cx)
+                .when(!position.first, |el| el.mt(px(12.)))
+                .into_any_element(),
+            SessionEventKind::ThoughtDelta { text } => self
+                .disclosure(
+                    &event.id,
+                    Disclosure {
+                        icon: AppIcon::Sparkles,
+                        title: summary_line(text).unwrap_or("思考摘要"),
+                        tool_name: None,
+                        detail: text,
+                        status: if position.live {
+                            ("归纳中", palette.text_secondary)
+                        } else {
+                            ("已归纳", palette.text_secondary)
                         },
-                        window,
-                        cx,
-                    )
-                    .into_any_element(),
-                SessionEventKind::ToolCall {
-                    tool_name,
-                    summary,
-                    ok,
-                } => self
-                    .disclosure(
-                        &event.id,
-                        Disclosure {
-                            icon: AppIcon::Wrench,
-                            title: summary_line(summary)
-                                .filter(|line| line != tool_name)
-                                .unwrap_or_default(),
-                            tool_name: Some(tool_name),
-                            detail: summary,
-                            status: match ok {
-                                Some(true) => ("已完成", palette.status_ok),
-                                Some(false) => ("失败", cx.theme().danger),
-                                None if position.live => ("执行中", palette.accent),
-                                None => ("已结束", palette.text_secondary),
-                            },
-                            border: position.followed_by_disclosure,
-                        },
-                        window,
-                        cx,
-                    )
-                    .into_any_element(),
-                SessionEventKind::Completed {
-                    summary,
-                    changed_files,
-                } => v_flex()
-                    .when(!position.has_reply && !summary.trim().is_empty(), |el| {
-                        el.mt_3().child(self.markdown(summary, workspace, cx))
-                    })
-                    .when(!changed_files.is_empty(), |el| {
-                        el.child(h_flex().mt(px(14.)).gap(px(8.)).flex_wrap().children(
-                            changed_files.iter().enumerate().map(|(index, path)| {
-                                let full = SharedString::from(path.clone());
-                                let name = Path::new(path)
-                                    .file_name()
-                                    .and_then(|name| name.to_str())
-                                    .unwrap_or(path);
-                                h_flex()
-                                    .id(("changed-file", index))
-                                    .gap_1p5()
-                                    .max_w_full()
-                                    .rounded(px(7.))
-                                    .px(px(9.))
-                                    .h(px(25.))
-                                    .bg(palette.soft_bg)
-                                    .text_color(palette.text_secondary)
-                                    .child(Icon::new(AppIcon::FileText).size(px(12.)))
-                                    .child(
-                                        Label::new(name.to_owned())
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(11.))
-                                            .font_family(cx.theme().mono_font_family.clone()),
-                                    )
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(full.clone()).build(window, cx)
-                                    })
-                            }),
-                        ))
-                    })
-                    .into_any_element(),
-                SessionEventKind::Failed { message } => Label::new(format!("执行失败：{message}"))
-                    .mt_3()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .into_any_element(),
-                SessionEventKind::Cancelled => Label::new("已停止")
-                    .mt_3()
-                    .text_sm()
-                    .text_color(palette.text_secondary)
-                    .into_any_element(),
-            };
+                        border: position.followed_by_disclosure,
+                    },
+                    window,
+                    cx,
+                )
+                .into_any_element(),
+            SessionEventKind::ToolCall { .. } => unreachable!("工具调用由步骤组渲染"),
+            SessionEventKind::Completed {
+                summary,
+                changed_files,
+            } => v_flex()
+                .when(!position.has_reply && !summary.trim().is_empty(), |el| {
+                    el.mt_3().child(self.markdown(summary, workspace, cx))
+                })
+                .when(!changed_files.is_empty(), |el| {
+                    el.child(h_flex().mt(px(14.)).gap(px(8.)).flex_wrap().children(
+                        changed_files.iter().enumerate().map(|(index, path)| {
+                            let full = SharedString::from(path.clone());
+                            let name = Path::new(path)
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or(path);
+                            h_flex()
+                                .id(("changed-file", index))
+                                .gap_1p5()
+                                .max_w_full()
+                                .rounded(px(7.))
+                                .px(px(9.))
+                                .h(px(25.))
+                                .bg(palette.soft_bg)
+                                .text_color(palette.text_secondary)
+                                .child(Icon::new(AppIcon::FileText).size(px(12.)))
+                                .child(
+                                    Label::new(name.to_owned())
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .font_family(cx.theme().mono_font_family.clone()),
+                                )
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(full.clone()).build(window, cx)
+                                })
+                        }),
+                    ))
+                })
+                .into_any_element(),
+            SessionEventKind::Failed { message } => Label::new(format!("执行失败：{message}"))
+                .mt_3()
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .into_any_element(),
+            SessionEventKind::Cancelled => Label::new("已停止")
+                .mt_3()
+                .text_sm()
+                .text_color(palette.text_secondary)
+                .into_any_element(),
+        };
         div()
             .id(SharedString::from(event.id.clone()))
             .child(content)
@@ -1025,6 +1011,7 @@ impl TetherWindow {
 
     fn prompt(
         &self,
+        id: &str,
         sender: &str,
         text: &str,
         images: &[ImageAttachment],
@@ -1051,6 +1038,9 @@ impl TetherWindow {
                     .when(has_text, |el| el.child(text.to_owned()))
             })
             .when(!local, |el| {
+                let key = format!("prompt:{id}");
+                let expanded = self.expanded_events.contains(&key);
+                let excerpt = collapsed_prompt_excerpt(text);
                 let source = self.bridge.display_name(sender).map_or_else(
                     || {
                         origin_label(&SessionOrigin::Brain {
@@ -1060,12 +1050,80 @@ impl TetherWindow {
                     str::to_owned,
                 );
                 el.w_full()
+                    .relative()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(palette.hairline)
+                    .bg(palette.soft_bg)
+                    .pl_4()
+                    .pr_3()
+                    .py_3()
+                    .mb_4()
                     .child(
-                        Label::new(source)
-                            .text_xs()
-                            .text_color(palette.text_secondary),
+                        div()
+                            .absolute()
+                            .left(px(1.))
+                            .top(px(10.))
+                            .bottom(px(10.))
+                            .w(px(3.))
+                            .rounded_full()
+                            .bg(palette.accent.opacity(0.65)),
                     )
-                    .when(has_text, |el| el.child(self.markdown(text, workspace, cx)))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .min_h(px(24.))
+                            .child(
+                                Icon::new(AppIcon::Brain)
+                                    .size(px(13.))
+                                    .flex_shrink_0()
+                                    .text_color(palette.accent),
+                            )
+                            .child(
+                                Label::new(source)
+                                    .text_size(px(12.))
+                                    .font_medium()
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(
+                                Label::new("指令")
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_secondary)
+                                    .flex_shrink_0(),
+                            )
+                            .children(excerpt.map(|_| {
+                                Button::new("toggle-prompt")
+                                    .debug_selector(|| key.clone())
+                                    .ghost()
+                                    .ml_auto()
+                                    .h(px(24.))
+                                    .px_2()
+                                    .flex_shrink_0()
+                                    .toggled(expanded)
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_secondary)
+                                    .label(if expanded { "收起" } else { "展开全部" })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.toggle_event(&key, cx);
+                                    }))
+                            })),
+                    )
+                    .when(has_text, |el| {
+                        if let Some(excerpt) = excerpt.filter(|_| !expanded) {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .line_clamp(PROMPT_PREVIEW_LINES)
+                                    .text_ellipsis()
+                                    .child(format!("{excerpt}…")),
+                            )
+                        } else {
+                            el.child(self.markdown(text, workspace, cx))
+                        }
+                    })
             })
             .when(!images.is_empty(), |el| {
                 el.child(
@@ -1078,7 +1136,7 @@ impl TetherWindow {
                 )
             });
         if local {
-            h_flex().w_full().justify_end().child(content)
+            h_flex().w_full().justify_end().mb(px(6.)).child(content)
         } else {
             content
         }
@@ -1134,6 +1192,162 @@ impl TetherWindow {
             .into_any_element()
     }
 
+    fn tool_group(
+        &self,
+        run: ToolCallRun<'_>,
+        live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = Palette::current(cx);
+        let key = format!("tool-group:{}", run.events[0].id);
+        let expanded = self.expanded_events.contains(&key);
+        let total = run.events.len();
+        let running = run.latest_running.filter(|_| live);
+        let step_title = |name: &str, summary: &str| {
+            summary_line(summary)
+                .filter(|line| *line != name)
+                .map_or_else(|| name.to_owned(), |line| format!("{name} {line}"))
+        };
+        let title = match (running, run.events) {
+            (Some((name, summary)), _) => format!("正在执行 · {}", step_title(name, summary)),
+            (
+                None,
+                [SessionEvent {
+                    kind:
+                        SessionEventKind::ToolCall {
+                            tool_name, summary, ..
+                        },
+                    ..
+                }],
+            ) => step_title(tool_name, summary),
+            (None, _) if run.failed > 0 => {
+                format!("已执行 {total} 个步骤 · {} 项失败", run.failed)
+            }
+            (None, _) => format!("已执行 {total} 个步骤"),
+        };
+        let (status, status_color) = if running.is_some() {
+            (format!("{}/{total} 步", run.completed), palette.accent)
+        } else if run.failed > 0 {
+            ("失败".into(), cx.theme().danger)
+        } else if run.completed < total {
+            ("已结束".into(), palette.text_secondary)
+        } else {
+            ("已完成".into(), palette.status_ok)
+        };
+        let button = Button::new("toggle-tool-group")
+            .debug_selector(|| key.clone())
+            .w_full()
+            .h(px(27.))
+            .px(px(3.))
+            .rounded(px(4.))
+            .toggled(expanded)
+            .accessibility_label(format!("{title}，{status}"))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(7.))
+                    .child(
+                        Icon::new(if expanded {
+                            AppIcon::ChevronDown
+                        } else {
+                            AppIcon::ChevronRight
+                        })
+                        .size(px(12.))
+                        .flex_shrink_0()
+                        .text_color(palette.text_secondary),
+                    )
+                    .child(if running.is_some() {
+                        running_dot(palette.accent, cx)
+                    } else {
+                        Icon::new(AppIcon::Wrench)
+                            .size(px(13.))
+                            .flex_shrink_0()
+                            .text_color(palette.text_secondary)
+                            .into_any_element()
+                    })
+                    .child(
+                        Label::new(title)
+                            .text_size(px(12.5))
+                            .min_w_0()
+                            .flex_1()
+                            .truncate(),
+                    )
+                    .child(
+                        Label::new(status)
+                            .text_size(px(11.))
+                            .flex_shrink_0()
+                            .text_color(status_color),
+                    ),
+            )
+            .on_click(cx.listener({
+                let key = key.clone();
+                move |view, _, _, cx| view.toggle_event(&key, cx)
+            }));
+        let button = quiet_button(
+            button,
+            SharedString::from(format!("disclosure-hover/{key}")),
+            (transparent_black(), palette.text_primary),
+            window,
+            cx,
+        );
+        v_flex()
+            .id(SharedString::from(key))
+            .child(button)
+            .when(expanded, |el| {
+                el.child(
+                    v_flex()
+                        .ml(px(20.))
+                        .my_1()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(palette.hairline)
+                        .bg(palette.soft_bg)
+                        .children(run.events.iter().enumerate().map(|(index, event)| {
+                            let SessionEventKind::ToolCall {
+                                tool_name,
+                                summary,
+                                ok,
+                            } = &event.kind
+                            else {
+                                unreachable!("步骤组仅包含工具调用");
+                            };
+                            div().id(SharedString::from(event.id.clone())).child(
+                                self.disclosure(
+                                    &event.id,
+                                    Disclosure {
+                                        icon: AppIcon::Wrench,
+                                        title: summary_line(summary)
+                                            .filter(|line| line != tool_name)
+                                            .unwrap_or_default(),
+                                        tool_name: Some(tool_name),
+                                        detail: summary,
+                                        status: match ok {
+                                            Some(true) => ("已完成", palette.status_ok),
+                                            Some(false) => ("失败", cx.theme().danger),
+                                            None if live => ("执行中", palette.accent),
+                                            None => ("已结束", palette.text_secondary),
+                                        },
+                                        border: index + 1 < total,
+                                    },
+                                    window,
+                                    cx,
+                                ),
+                            )
+                        })),
+                )
+            })
+    }
+
+    fn toggle_event(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.expanded_events.remove(id) {
+            self.expanded_events.insert(id.to_owned());
+        }
+        cx.notify();
+    }
+
     fn disclosure(
         &self,
         id: &str,
@@ -1159,6 +1373,7 @@ impl TetherWindow {
             None => format!("{title}，{status}"),
         };
         let button = Button::new("disclosure")
+            .debug_selector(|| format!("disclosure:{id}"))
             .w_full()
             .h(px(27.))
             .px(px(3.))
@@ -1220,12 +1435,7 @@ impl TetherWindow {
             )
             .on_click(cx.listener({
                 let id = id.to_owned();
-                move |view, _, _, cx| {
-                    if !view.expanded_events.remove(&id) {
-                        view.expanded_events.insert(id.clone());
-                    }
-                    cx.notify();
-                }
+                move |view, _, _, cx| view.toggle_event(&id, cx)
             }));
         let button = quiet_button(
             button,
@@ -1280,6 +1490,63 @@ struct Disclosure<'a> {
     detail: &'a str,
     status: (&'static str, Hsla),
     border: bool,
+}
+
+struct ToolCallRun<'a> {
+    events: &'a [SessionEvent],
+    completed: usize,
+    failed: usize,
+    latest_running: Option<(&'a str, &'a str)>,
+}
+
+fn tool_call_run(events: &[SessionEvent]) -> Option<ToolCallRun<'_>> {
+    let request_id = events.first()?.request_id.as_ref();
+    let mut len = 0;
+    let mut completed = 0;
+    let mut failed = 0;
+    let mut latest_running = None;
+    for event in events {
+        if len > 0 && (request_id.is_none() || event.request_id.as_ref() != request_id) {
+            break;
+        }
+        let SessionEventKind::ToolCall {
+            tool_name,
+            summary,
+            ok,
+        } = &event.kind
+        else {
+            break;
+        };
+        len += 1;
+        match ok {
+            Some(true) => completed += 1,
+            Some(false) => {
+                completed += 1;
+                failed += 1;
+            }
+            None => latest_running = Some((tool_name.as_str(), summary.as_str())),
+        }
+    }
+    (len > 0).then_some(ToolCallRun {
+        events: &events[..len],
+        completed,
+        failed,
+        latest_running,
+    })
+}
+
+fn collapsed_prompt_excerpt(text: &str) -> Option<&str> {
+    let text = text.trim_end();
+    let char_limit = text
+        .char_indices()
+        .nth(PROMPT_PREVIEW_CHARS)
+        .map_or(text.len(), |(index, _)| index);
+    let excerpt = &text[..char_limit];
+    let line_limit = excerpt
+        .match_indices('\n')
+        .nth(PROMPT_PREVIEW_LINES - 1)
+        .map_or(excerpt.len(), |(index, _)| index);
+    (line_limit < text.len()).then(|| excerpt[..line_limit].trim_end())
 }
 
 fn workspace_session_limit(limit: usize, selected_index: Option<usize>) -> usize {

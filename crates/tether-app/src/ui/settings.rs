@@ -9,6 +9,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         input::Input,
         label::Label,
+        tooltip::Tooltip,
         ActiveTheme, Disableable, Icon, Sizable,
     },
     prelude::FluentBuilder as _,
@@ -19,8 +20,8 @@ use tether_core::{AccessMode, Workspace};
 use crate::icons::AppIcon;
 
 use super::{
-    details, motion::quiet_button, palette::Palette, settings_card, settings_columns, status_dot,
-    toast::ToastKind, TetherWindow, View, READING_WIDTH,
+    details, icon_button, motion::quiet_button, palette::Palette, settings_card, settings_columns,
+    status_dot, toast::ToastKind, TetherWindow, View, READING_WIDTH,
 };
 
 impl TetherWindow {
@@ -32,56 +33,101 @@ impl TetherWindow {
     ) -> Stateful<Div> {
         let palette = Palette::current(cx);
         let ready = self.runtime.is_some();
-        let workspace_rows = self
-            .state
-            .workspaces
-            .iter()
-            .map(|workspace| {
-                let id = workspace.id.clone();
-                let name = workspace.name.clone();
-                let path = display_path(&workspace.path);
-                v_flex()
-                    .id(SharedString::from(id.clone()))
-                    .gap(px(10.))
-                    .pb(px(12.))
-                    .border_b_1()
-                    .border_color(palette.hairline)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Label::new(path)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .font_family(cx.theme().mono_font_family.clone()),
-                            )
-                            .child(
-                                Button::new("remove-workspace")
-                                    .ghost()
-                                    .small()
-                                    .label("移除")
-                                    .accessibility_label(format!("移除工作区 {name}"))
-                                    .disabled(!ready)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.confirm_remove_workspace(
-                                            id.clone(),
-                                            &name,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    )
-                    .child(self.workspace_access(workspace, window, cx))
-            })
-            .collect::<Vec<_>>();
+        let workspace_count = self.state.workspaces.len();
+        let workspace_rows = self.state.workspaces.iter().map(|workspace| {
+            let id = workspace.id.clone();
+            let name = workspace.name.clone();
+            let full_path = SharedString::from(workspace.path.display().to_string());
+            let mono_font = cx.theme().mono_font_family.clone();
+            h_flex()
+                .id(SharedString::from(id.clone()))
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .flex_shrink_0()
+                .py(px(8.))
+                .border_b_1()
+                .border_color(palette.hairline)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            Label::new(name.clone())
+                                .text_size(px(13.))
+                                .line_height(px(16.))
+                                .font_medium()
+                                .truncate(),
+                        )
+                        .child(
+                            div()
+                                .id("workspace-path")
+                                .min_w_0()
+                                .tooltip({
+                                    let mono_font = mono_font.clone();
+                                    move |window, cx| {
+                                        Tooltip::new(full_path.clone())
+                                            .max_w(px(440.))
+                                            .font_family(mono_font.clone())
+                                            .build(window, cx)
+                                    }
+                                })
+                                .child(
+                                    Label::new(display_path(&workspace.path))
+                                        .text_size(px(11.))
+                                        .line_height(px(14.))
+                                        .font_family(mono_font)
+                                        .text_color(palette.text_secondary)
+                                        .truncate(),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .child(self.workspace_access(workspace, window, cx))
+                        .child(
+                            Button::new("remove-workspace")
+                                .ghost()
+                                .small()
+                                .label("移除")
+                                .accessibility_label(format!("移除工作区 {name}"))
+                                .disabled(!ready)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.confirm_remove_workspace(id.clone(), &name, window, cx);
+                                })),
+                        ),
+                )
+        });
         let workspaces = settings_card(palette)
             .flex_1()
-            .child(Label::new("工作区").text_size(px(18.)).font_semibold())
-            .children(workspace_rows)
-            .when(ready && self.state.workspaces.is_empty(), |el| {
+            .gap_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(Label::new("工作区").text_size(px(18.)).font_semibold())
+                    .when(workspace_count > 0, |el| {
+                        el.child(
+                            Label::new(format!("{workspace_count} 个"))
+                                .text_xs()
+                                .text_color(palette.text_secondary),
+                        )
+                    }),
+            )
+            .when(workspace_count > 0, |el| {
+                el.child(
+                    v_flex()
+                        .id("settings-workspaces-list")
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
+                        .children(workspace_rows),
+                )
+            })
+            .when(ready && workspace_count == 0, |el| {
                 el.child(
                     Label::new("尚未添加工作区")
                         .text_sm()
@@ -89,43 +135,42 @@ impl TetherWindow {
                 )
             })
             .child(
-                v_flex()
+                h_flex()
+                    .items_center()
                     .gap_2()
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Styled::h(Input::new(&self.workspace_path), px(36.))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .bg(palette.canvas_bg)
-                                    .disabled(!ready)
-                                    .aria_label("工作区目录路径"),
-                            )
-                            .child(
-                                Button::new("add-workspace-path")
-                                    .primary()
-                                    .h(px(36.))
-                                    .label("添加")
-                                    .disabled(
-                                        !ready
-                                            || self
-                                                .workspace_path
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .is_empty(),
-                                    )
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.add_typed_workspace(window, cx)
-                                    })),
-                            ),
+                        Styled::h(Input::new(&self.workspace_path), px(36.))
+                            .flex_1()
+                            .min_w_0()
+                            .bg(palette.canvas_bg)
+                            .disabled(!ready)
+                            .aria_label("工作区目录路径"),
                     )
-                    .child(h_flex().justify_end().child(self.choose_directory_button(
-                        "choose-workspace-directory",
-                        false,
-                        cx,
-                    ))),
+                    .child(
+                        icon_button(
+                            "choose-workspace-directory",
+                            AppIcon::FolderOpen,
+                            "选择目录…",
+                        )
+                        .outline()
+                        .size(px(36.))
+                        .disabled(!ready)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.choose_workspace_directory(window, cx);
+                        })),
+                    )
+                    .child(
+                        Button::new("add-workspace-path")
+                            .primary()
+                            .h(px(36.))
+                            .label("添加")
+                            .disabled(
+                                !ready || self.workspace_path.read(cx).value().trim().is_empty(),
+                            )
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.add_typed_workspace(window, cx)
+                            })),
+                    ),
             );
         let runners = settings_card(palette)
             .flex_1()
@@ -223,9 +268,9 @@ impl TetherWindow {
             let selected = workspace.access_mode == mode;
             let id = workspace.id.clone();
             let button = Button::new(title)
-                .h(px(30.))
-                .flex_1()
-                .rounded(px(6.))
+                .small()
+                .h(px(22.))
+                .rounded(px(11.))
                 .label(title)
                 .toggled(selected)
                 .accessibility_label(format!("{} · {title}", workspace.name))
@@ -245,26 +290,15 @@ impl TetherWindow {
                 window,
                 cx,
             )
-            .flex_1()
         });
-        v_flex()
-            .gap(px(6.))
-            .child(
-                Label::new("执行权限")
-                    .text_sm()
-                    .text_color(palette.text_secondary),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_0p5()
-                    .p_0p5()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(palette.control_border)
-                    .bg(palette.canvas_bg)
-                    .children(buttons),
-            )
+        h_flex()
+            .gap_0p5()
+            .p(px(1.))
+            .rounded_full()
+            .border_1()
+            .border_color(palette.control_border)
+            .bg(palette.canvas_bg)
+            .children(buttons)
     }
 
     pub(super) fn choose_directory_button(

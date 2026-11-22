@@ -1,9 +1,16 @@
-use gpui_kit::{px, size, TestAppContext};
+use std::sync::Arc;
+
+use gpui_kit::{px, size, TestAppContext, VisualTestContext};
+use tether_core::{
+    AccessMode, Session, SessionOrigin, SessionStatus, SqliteStore, TetherRuntime, Workspace,
+};
 
 use super::{
-    is_local_user_prompt, recent_session_events, session_turn_starts, workspace_session_limit,
-    SessionEvent, SessionEventKind, TetherWindow, View, SESSION_TURN_PAGE, WORKSPACE_SESSION_PAGE,
+    collapsed_prompt_excerpt, is_local_user_prompt, recent_session_events, session_turn_starts,
+    tool_call_run, workspace_session_limit, SessionEvent, SessionEventKind, TetherWindow, View,
+    SESSION_TURN_PAGE, WORKSPACE_SESSION_PAGE,
 };
+use crate::state::ConsoleState;
 
 #[test]
 fn workspace_pages_include_the_selected_session() {
@@ -120,4 +127,197 @@ fn distinguishes_local_prompt_senders_from_remote_brain_ids() {
     for sender in ["remote-brain", "custom-adapter", "LOCAL", "本地大脑", ""] {
         assert!(!is_local_user_prompt(sender), "{sender:?}");
     }
+}
+
+#[test]
+fn tool_runs_follow_request_and_timeline_boundaries() {
+    let event = |id: &str, request: Option<&str>, kind| SessionEvent {
+        id: id.into(),
+        session_id: "session".into(),
+        request_id: request.map(str::to_owned),
+        timestamp_ms: 0,
+        kind,
+    };
+    let tool = |id, request, name: &str, summary: &str, ok| {
+        event(
+            id,
+            request,
+            SessionEventKind::ToolCall {
+                tool_name: name.into(),
+                summary: summary.into(),
+                ok,
+            },
+        )
+    };
+    let events = [
+        tool("read", Some("first"), "读取", "README.md", Some(true)),
+        tool("check", Some("first"), "检查", "cargo check", Some(false)),
+        tool("list", Some("first"), "列出", "src", None),
+        tool("test", Some("first"), "测试", "cargo test", None),
+        event(
+            "reply",
+            Some("first"),
+            SessionEventKind::AssistantDelta {
+                text: "回答".into(),
+            },
+        ),
+        tool("inspect", Some("first"), "查看", "Cargo.toml", Some(true)),
+        event(
+            "thought",
+            Some("first"),
+            SessionEventKind::ThoughtDelta {
+                text: "思考".into(),
+            },
+        ),
+        tool("build", Some("first"), "构建", "cargo build", Some(true)),
+        tool("next", Some("second"), "读取", "AGENTS.md", Some(true)),
+        tool("legacy-a", None, "读取", "a", Some(true)),
+        tool("legacy-b", None, "读取", "b", Some(true)),
+    ];
+    let run = tool_call_run(&events).unwrap();
+    assert_eq!(
+        run.events
+            .iter()
+            .map(|event| event.id.as_str())
+            .collect::<Vec<_>>(),
+        ["read", "check", "list", "test"]
+    );
+    assert_eq!((run.completed, run.failed), (2, 1));
+    assert_eq!(run.events.len() - run.completed, 2);
+    assert_eq!(run.latest_running, Some(("测试", "cargo test")));
+
+    for index in [4, 6] {
+        assert!(tool_call_run(&events[index..]).is_none());
+    }
+    for (index, id) in [(5, "inspect"), (7, "build"), (8, "next"), (9, "legacy-a")] {
+        let run = tool_call_run(&events[index..]).unwrap();
+        assert_eq!(run.events.len(), 1);
+        assert_eq!(run.events[0].id, id);
+        assert_eq!(
+            (run.completed, run.failed, run.latest_running),
+            (1, 0, None)
+        );
+    }
+    assert!(tool_call_run(&[]).is_none());
+}
+
+#[test]
+fn only_long_brain_prompts_get_a_unicode_safe_excerpt() {
+    let four_lines = "第一行\n第二行\n第三行\n第四行";
+    assert_eq!(collapsed_prompt_excerpt(""), None);
+    assert_eq!(collapsed_prompt_excerpt("请检查本次改动"), None);
+    assert_eq!(collapsed_prompt_excerpt(four_lines), None);
+    let five_lines = format!("{four_lines}\n第五行");
+    assert_eq!(collapsed_prompt_excerpt(&five_lines), Some(four_lines));
+
+    let at_limit = "读".repeat(240);
+    assert_eq!(collapsed_prompt_excerpt(&at_limit), None);
+    let over_limit = format!("{at_limit}📄");
+    assert_eq!(
+        collapsed_prompt_excerpt(&over_limit),
+        Some(at_limit.as_str())
+    );
+}
+
+#[gpui_kit::test]
+fn timeline_discloses_brain_prompts_and_tool_steps_independently(cx: &mut TestAppContext) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let workspace = Workspace {
+        id: "workspace".into(),
+        name: "工作区".into(),
+        path: std::env::temp_dir(),
+        access_mode: AccessMode::ReadOnly,
+        default_runner: None,
+    };
+    store.create_workspace(&workspace).unwrap();
+    let session = Session {
+        id: "session".into(),
+        title: "会话".into(),
+        workspace_id: workspace.id,
+        runner_id: "test-runner".into(),
+        origin: SessionOrigin::Brain {
+            brain_id: "test-brain".into(),
+        },
+        status: SessionStatus::Completed,
+        external_session_id: None,
+        model: None,
+        thinking_level: None,
+        unread: false,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    };
+    store.create_session(&session).unwrap();
+    let prompt = |text: &str| SessionEventKind::Prompt {
+        sender: "test-brain".into(),
+        text: text.into(),
+        images: Vec::new(),
+    };
+    let tool = |summary: &str, ok| SessionEventKind::ToolCall {
+        tool_name: "读取文件".into(),
+        summary: summary.into(),
+        ok: Some(ok),
+    };
+    for (id, kind) in [
+        ("short", prompt("请继续。")),
+        (
+            "long",
+            prompt("检查工作区\n检查时间线\n核对状态\n查看结果\n整理报告"),
+        ),
+        ("step-a", tool("README.md", true)),
+        ("step-b", tool("Cargo.toml", false)),
+        (
+            "reply",
+            SessionEventKind::AssistantDelta {
+                text: "已检查。".into(),
+            },
+        ),
+    ] {
+        store
+            .append_event(&SessionEvent {
+                id: id.into(),
+                session_id: session.id.clone(),
+                request_id: Some("request".into()),
+                timestamp_ms: 0,
+                kind,
+            })
+            .unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.draft(&session.id, window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let redraw = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    redraw(&mut visual);
+    assert!(visual.debug_bounds("prompt:short").is_none());
+    assert!(visual.debug_bounds("disclosure:step-a").is_none());
+    let prompt = visual.debug_bounds("prompt:long").unwrap();
+    let group = visual.debug_bounds("tool-group:step-a").unwrap();
+    visual.simulate_click(group.center(), Default::default());
+    redraw(&mut visual);
+    let step = visual.debug_bounds("disclosure:step-a").unwrap();
+    let next_step = visual.debug_bounds("disclosure:step-b").unwrap();
+    assert!(step.top() >= group.bottom());
+    assert!(next_step.top() >= step.bottom());
+    visual.simulate_click(step.center(), Default::default());
+    visual.simulate_click(prompt.center(), Default::default());
+    visual.update(|window, cx| {
+        let view = window.root::<TetherWindow>().unwrap().unwrap();
+        let expanded = &view.read(cx).expanded_events;
+        assert!(expanded.contains("prompt:long"));
+        assert!(expanded.contains("tool-group:step-a"));
+        assert!(expanded.contains("step-a"));
+    });
+    redraw(&mut visual);
+    let group = visual.debug_bounds("tool-group:step-a").unwrap();
+    visual.simulate_click(group.center(), Default::default());
+    redraw(&mut visual);
+    assert!(visual.debug_bounds("disclosure:step-a").is_none());
 }

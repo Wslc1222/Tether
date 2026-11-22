@@ -130,9 +130,9 @@ fn matching_tool_completion_updates_the_original_row() {
     };
     let completed = tool("done", "first", Some(true));
     assert!(timeline.append(tool("start", "first", None)));
+    assert!(timeline.append(tool("next", "second", None)));
     assert!(timeline.append(completed.clone()));
     assert!(!timeline.append(completed));
-    assert!(timeline.append(tool("next", "second", None)));
 
     let [finished, running] = timeline.events.as_slice() else {
         panic!("完成通知应更新原工具行，同名的新请求应有独立行");
@@ -145,6 +145,47 @@ fn matching_tool_completion_updates_the_original_row() {
     assert!(matches!(
         running.kind,
         SessionEventKind::ToolCall { ok: None, .. }
+    ));
+}
+
+#[test]
+fn parallel_tool_completions_update_their_original_rows() {
+    let mut timeline = Timeline::default();
+    let tool = |id: &str, summary: &str, ok| SessionEvent {
+        id: id.into(),
+        session_id: "session".into(),
+        request_id: Some("request".into()),
+        timestamp_ms: 0,
+        kind: SessionEventKind::ToolCall {
+            tool_name: "读取文件".into(),
+            summary: summary.into(),
+            ok,
+        },
+    };
+    assert!(timeline.append(tool("start-a", "README.md", None)));
+    assert!(timeline.append(tool("start-b", "Cargo.toml", None)));
+    assert!(timeline.append(tool("done-a", "README.md", Some(true))));
+    assert!(matches!(
+        timeline.events[1].kind,
+        SessionEventKind::ToolCall { ok: None, .. }
+    ));
+    assert!(timeline.append(tool("done-b", "Cargo.toml", Some(false))));
+
+    let [finished_a, finished_b] = timeline.events.as_slice() else {
+        panic!("并行工具完成后应只保留两条原始工具行");
+    };
+    assert_eq!(finished_a.id, "start-a");
+    assert_eq!(finished_b.id, "start-b");
+    assert!(matches!(
+        finished_a.kind,
+        SessionEventKind::ToolCall { ok: Some(true), .. }
+    ));
+    assert!(matches!(
+        finished_b.kind,
+        SessionEventKind::ToolCall {
+            ok: Some(false),
+            ..
+        }
     ));
 }
 
