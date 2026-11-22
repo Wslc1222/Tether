@@ -1,18 +1,19 @@
 use std::sync::{mpsc, Arc};
 
 use gpui_kit::{
-    base::test_support::snapshots, point, px, size, EntityInputHandler, Focusable, TestAppContext,
-    VisualTestContext, Window,
+    base::test_support::snapshots, point, px, size, EntityInputHandler, Focusable, ScrollDelta,
+    ScrollEvent, TestAppContext, TouchPhase, VisualTestContext, Window,
 };
 use tether_core::{
-    is_local_prompt_sender, AccessMode, AgentRunner, RuntimeEvent, Session, SessionOrigin,
-    SessionStatus, SqliteStore, TetherRuntime, Workspace,
+    is_local_prompt_sender, AccessMode, AgentRunner, ImageAttachment, RuntimeEvent, Session,
+    SessionOrigin, SessionStatus, SqliteStore, TetherRuntime, Workspace,
 };
 
 use super::{
-    collapsed_prompt_excerpt, recent_session_events, session_turn_starts, tool_call_run,
-    workspace_session_limit, SessionEvent, SessionEventKind, TetherWindow, View, SESSION_TURN_PAGE,
-    WORKSPACE_SESSION_PAGE,
+    collapsed_prompt_excerpt,
+    minimap::{active_turn_index, turn_minimap_items, TurnMinimapItem},
+    recent_session_events, session_turn_starts, tool_call_run, workspace_session_limit,
+    SessionEvent, SessionEventKind, TetherWindow, View, SESSION_TURN_PAGE, WORKSPACE_SESSION_PAGE,
 };
 use crate::{icons::has_runner_icon, state::ConsoleState, ui::new_session::tests::TestRunner};
 
@@ -341,25 +342,130 @@ fn timeline_groups_events_at_prompts_and_shows_the_latest_five_turns() {
     })
     .collect();
 
-    assert_eq!(session_turn_starts(&events), [0, 2, 7, 9, 11, 12, 13, 14]);
+    let starts = session_turn_starts(&events);
+    assert_eq!(starts, [0, 2, 7, 9, 11, 12, 13, 14]);
     assert_eq!(SESSION_TURN_PAGE, 5);
-    let (visible, remaining) = recent_session_events(&events, SESSION_TURN_PAGE);
+    let (visible, remaining) = recent_session_events(&events, &starts, SESSION_TURN_PAGE);
     assert_eq!(remaining, 3);
     assert_eq!(visible.first().unwrap().id, "9");
     assert_eq!(visible.last().unwrap().id, "14");
 
-    let (visible, remaining) = recent_session_events(&events, 2 * SESSION_TURN_PAGE);
+    let (visible, remaining) = recent_session_events(&events, &starts, 2 * SESSION_TURN_PAGE);
     assert_eq!(remaining, 0);
     assert_eq!(visible.len(), events.len());
     assert_eq!(
-        recent_session_events(&events[..2], SESSION_TURN_PAGE)
+        recent_session_events(&events[..2], &[0], SESSION_TURN_PAGE)
             .0
             .len(),
         2
     );
-    let (visible, remaining) = recent_session_events(&[], SESSION_TURN_PAGE);
+    let (visible, remaining) = recent_session_events(&[], &[], SESSION_TURN_PAGE);
     assert!(visible.is_empty());
     assert_eq!(remaining, 0);
+}
+
+#[test]
+fn minimap_summarizes_turns_across_the_loaded_page_boundary() {
+    let prompt = |sender: &str, text: String, images| SessionEventKind::Prompt {
+        sender: sender.into(),
+        text,
+        images,
+    };
+    let first_line = format!("{}👩‍💻", "读".repeat(47));
+    let events: Vec<_> = [
+        SessionEventKind::Failed {
+            message: "\n先前的错误\n错误详情".into(),
+        },
+        prompt(
+            "remote-brain",
+            format!("\n {first_line}完\n第二行"),
+            Vec::new(),
+        ),
+        SessionEventKind::AssistantDelta {
+            text: "收到。".into(),
+        },
+        prompt(
+            "你",
+            " \n".into(),
+            vec![ImageAttachment {
+                path: "image.png".into(),
+                mime_type: "image/png".into(),
+                name: None,
+            }],
+        ),
+        SessionEventKind::ToolCall {
+            tool_name: "查看".into(),
+            summary: String::new(),
+            ok: None,
+        },
+        prompt(" local ", "合计字符数".into(), Vec::new()),
+        SessionEventKind::ThoughtDelta {
+            text: "想".repeat(79),
+        },
+        SessionEventKind::AssistantDelta {
+            text: "答".repeat(81),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, kind)| SessionEvent {
+        id: index.to_string(),
+        session_id: "session".into(),
+        request_id: None,
+        timestamp_ms: 0,
+        kind,
+    })
+    .collect();
+    let starts = session_turn_starts(&events);
+    assert!(turn_minimap_items(&[], &[], 0).is_empty());
+    assert_eq!(
+        turn_minimap_items(&events, &starts, 2),
+        [
+            TurnMinimapItem {
+                index: 0,
+                loaded: false,
+                from_brain: false,
+                substantial: false,
+                preview: "先前的错误".into()
+            },
+            TurnMinimapItem {
+                index: 1,
+                loaded: false,
+                from_brain: true,
+                substantial: false,
+                preview: format!("{first_line}…")
+            },
+            TurnMinimapItem {
+                index: 2,
+                loaded: true,
+                from_brain: false,
+                substantial: true,
+                preview: "图片消息".into()
+            },
+            TurnMinimapItem {
+                index: 3,
+                loaded: true,
+                from_brain: false,
+                substantial: true,
+                preview: "合计字符数".into()
+            },
+        ]
+    );
+}
+
+#[test]
+fn minimap_active_turn_follows_the_viewport_and_bottom_threshold() {
+    let offsets = [(2, px(68.)), (3, px(240.)), (4, px(780.)), (5, px(999.))];
+    let active = |scroll_top| active_turn_index(&offsets, px(scroll_top), px(940.), 6);
+    assert_eq!(active(0.), 2); // 顶部还有加载历史的按钮
+    assert_eq!(active(191.), 2);
+    assert_eq!(active(192.), 3);
+    assert_eq!(active(720.), 3); // 长回复中途保持当前轮
+    assert_eq!(active(732.), 4);
+    assert_eq!(active(915.), 4);
+    assert_eq!(active(916.), 5);
+    assert_eq!(active(940.), 5);
+    assert_eq!(active_turn_index(&offsets, px(0.), px(0.), 6), 5);
 }
 
 #[test]
@@ -573,4 +679,191 @@ fn timeline_discloses_brain_prompts_and_tool_steps_independently(cx: &mut TestAp
     visual.simulate_click(group.center(), Default::default());
     redraw(&mut visual);
     assert!(visual.debug_bounds("disclosure:step-a").is_none());
+}
+
+#[gpui_kit::test]
+fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppContext) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let workspace = Workspace {
+        id: "workspace".into(),
+        name: "工作区".into(),
+        path: std::env::temp_dir(),
+        access_mode: AccessMode::ReadOnly,
+        default_runner: None,
+    };
+    store.create_workspace(&workspace).unwrap();
+    for (id, turns) in [("empty", 0), ("one", 1), ("many", 7), ("overflow", 22)] {
+        store
+            .create_session(&Session {
+                id: id.into(),
+                title: id.into(),
+                workspace_id: workspace.id.clone(),
+                runner_id: "test-runner".into(),
+                has_brain_prompt: turns > 1,
+                origin: SessionOrigin::Local,
+                status: SessionStatus::Completed,
+                external_session_id: None,
+                model: None,
+                thinking_level: None,
+                unread: false,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            })
+            .unwrap();
+        for index in 0..turns {
+            let sender = if index == 0 && turns > 1 {
+                "test-brain"
+            } else {
+                "你"
+            };
+            let text = if sender == "你" {
+                format!("第 {} 轮指令", index + 1)
+            } else {
+                "检查工作区\n检查时间线\n核对状态\n查看结果\n整理报告".into()
+            };
+            let reply = if (turns == 7 && index % 2 == 0) || (turns > 7 && index + 1 == turns) {
+                "这是用于滚动定位的会话正文。\n\n".repeat(18)
+            } else {
+                "收到。".into()
+            };
+            for (part, kind) in [
+                (
+                    "prompt",
+                    SessionEventKind::Prompt {
+                        sender: sender.into(),
+                        text,
+                        images: Vec::new(),
+                    },
+                ),
+                ("reply", SessionEventKind::AssistantDelta { text: reply }),
+            ] {
+                store
+                    .append_event(&SessionEvent {
+                        id: format!("{id}-{index}-{part}"),
+                        session_id: id.into(),
+                        request_id: Some(format!("{id}-{index}")),
+                        timestamp_ms: index,
+                        kind,
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.select_session("empty", window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let select = |id, visual: &mut VisualTestContext| {
+        handle
+            .update(visual, |view, window, cx| {
+                view.select_session(id, window, cx)
+            })
+            .unwrap();
+        draw(visual);
+    };
+    let assert_active = |visual: &mut VisualTestContext, selector| {
+        let active = visual.debug_bounds("turn-minimap-active").unwrap();
+        let center = visual.debug_bounds(selector).unwrap().center();
+        assert!((active.center().x - center.x).abs() <= px(0.5));
+        assert!((active.center().y - center.y).abs() <= px(0.5));
+    };
+
+    draw(&mut visual);
+    assert!(visual.debug_bounds("turn-minimap").is_none());
+    select("one", &mut visual);
+    assert!(visual.debug_bounds("turn-minimap").is_none());
+    select("many", &mut visual);
+    draw(&mut visual);
+    for index in 0..7 {
+        let selector = format!("turn-minimap:{index}").leak();
+        assert!(visual.debug_bounds(selector).is_some());
+    }
+    assert!(visual.debug_bounds("turn-minimap:7").is_none());
+    assert!(visual.debug_bounds("prompt:many-0-prompt").is_none());
+    assert_active(&mut visual, "turn-minimap:6");
+
+    let first = visual.debug_bounds("turn-minimap:0").unwrap();
+    visual.simulate_click(first.center(), Default::default());
+    draw(&mut visual);
+    draw(&mut visual);
+    let timeline = visual.debug_bounds("timeline").unwrap();
+    let rail = visual.debug_bounds("turn-minimap").unwrap();
+    let composer = visual.debug_bounds("composer").unwrap();
+    let first_prompt = visual.debug_bounds("prompt:many-0-prompt").unwrap();
+    assert!(first_prompt.left() > rail.right());
+    assert!(rail.bottom() < composer.top());
+    assert!((timeline.top()..timeline.top() + px(65.)).contains(&first_prompt.top()));
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(view.session_turn_limits["many"], 7);
+            assert!((-view.timeline_scroll.offset().y - px(4.)).abs() <= px(1.));
+        })
+        .unwrap();
+    assert_active(&mut visual, "turn-minimap:0");
+
+    let last = visual.debug_bounds("turn-minimap:6").unwrap();
+    visual.simulate_click(last.center(), Default::default());
+    draw(&mut visual);
+    handle
+        .update(&mut visual, |view, _, _| {
+            let scroll = &view.timeline_scroll;
+            assert!(scroll.max_offset().y > px(540.));
+            assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        })
+        .unwrap();
+    assert_active(&mut visual, "turn-minimap:6");
+
+    visual.simulate_event(ScrollEvent {
+        position: timeline.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(10_000.))),
+        modifiers: Default::default(),
+        touch_phase: TouchPhase::Moved,
+        source: Default::default(),
+    });
+    draw(&mut visual);
+    draw(&mut visual);
+    assert_active(&mut visual, "turn-minimap:0");
+
+    select("overflow", &mut visual);
+    draw(&mut visual);
+    let rail = visual.debug_bounds("turn-minimap").unwrap();
+    let latest = visual.debug_bounds("turn-minimap:21").unwrap();
+    assert!(rail.contains(&latest.center()));
+    let offset = visual.update(|window, cx| {
+        let view = window.root::<TetherWindow>().unwrap().unwrap();
+        view.read(cx).timeline_scroll.offset().y
+    });
+    assert!(offset < px(0.));
+    visual.simulate_event(ScrollEvent {
+        position: rail.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(1000.))),
+        modifiers: Default::default(),
+        touch_phase: TouchPhase::Moved,
+        source: Default::default(),
+    });
+    draw(&mut visual);
+    assert!(rail.contains(&visual.debug_bounds("turn-minimap:0").unwrap().center()));
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(view.timeline_scroll.offset().y, offset);
+        })
+        .unwrap();
+
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.begin_session(window, cx)
+        })
+        .unwrap();
+    draw(&mut visual);
+    assert!(visual.debug_bounds("turn-minimap").is_none());
 }

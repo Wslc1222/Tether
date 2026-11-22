@@ -54,6 +54,7 @@ use self::{
     new_session::{DraftOptions, SessionDraft},
     palette::Palette,
     plugin::PluginsState,
+    session::minimap::TurnMinimap,
     toast::{Toast, ToastKind},
 };
 
@@ -110,6 +111,7 @@ pub(crate) struct TetherWindow {
     draft_images: HashMap<String, Vec<ImageAttachment>>,
     expanded_events: HashSet<String>,
     timeline_scroll: ScrollHandle,
+    turn_minimap: TurnMinimap,
     plugin_panel_open: bool,
     web_sessions_collapsed: bool,
     notifications: NotificationManager,
@@ -255,6 +257,7 @@ impl TetherWindow {
             draft_images: HashMap::new(),
             expanded_events: HashSet::new(),
             timeline_scroll: ScrollHandle::new(),
+            turn_minimap: TurnMinimap::default(),
             plugin_panel_open,
             web_sessions_collapsed: false,
             notifications: NotificationManager::default(),

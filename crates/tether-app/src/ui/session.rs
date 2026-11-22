@@ -1,3 +1,5 @@
+pub(super) mod minimap;
+
 #[cfg(test)]
 mod tests;
 
@@ -554,7 +556,9 @@ impl TetherWindow {
             .update(cx, |input, cx| input.focus(window, cx));
     }
 
-    pub(super) fn conversation(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        self.turn_minimap
+            .reset_for(self.state.active().map(|row| row.session.id.as_str()));
         let Some(id) = self.composer_id().filter(|_| self.runtime.is_some()) else {
             return self.empty_console(cx);
         };
@@ -596,14 +600,24 @@ impl TetherWindow {
             .get(id)
             .copied()
             .unwrap_or(SESSION_TURN_PAGE);
-        let (events, earlier_turns) =
-            recent_session_events(row.map_or(&[], |row| row.events()), visible_turns);
+        let all_events = row.map_or(&[][..], |row| row.events());
+        let starts = session_turn_starts(all_events);
+        let total_turns = starts.len();
+        let show_minimap = total_turns >= 2;
+        let (events, earlier_turns) = recent_session_events(all_events, &starts, visible_turns);
+        let mut turn_starts = starts[earlier_turns..].iter().copied().peekable();
+        let first_event = all_events.len() - events.len();
+        let mut turn_children = Vec::new();
         let mut has_reply = false;
         let latest_request = events.last().and_then(|event| event.request_id.as_deref());
         let mut items = Vec::new();
         let mut remaining = events;
         while let Some((event, rest)) = remaining.split_first() {
             let index = events.len() - remaining.len();
+            if show_minimap && turn_starts.next_if_eq(&(first_event + index)).is_some() {
+                // 多个连续工具调用可能合并成一个时间线条目。
+                turn_children.push(items.len() + usize::from(earlier_turns > 0));
+            }
             if index == 0 || events[index - 1].request_id != event.request_id {
                 has_reply = false;
             }
@@ -713,6 +727,43 @@ impl TetherWindow {
                         )
                 }))
         });
+        let timeline_content = v_flex()
+            .w_full()
+            .max_w(px(READING_WIDTH))
+            .mx_auto()
+            .when(earlier_turns > 0, |timeline| {
+                let session_id = id.to_owned();
+                timeline.child(
+                    Button::new("timeline-load-earlier")
+                        .ghost()
+                        .small()
+                        .self_center()
+                        .mb_3()
+                        .text_color(palette.text_secondary)
+                        .label(format!("加载更早的对话（剩余 {earlier_turns} 轮）"))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.session_turn_limits
+                                .insert(session_id.clone(), visible_turns + SESSION_TURN_PAGE);
+                            cx.notify();
+                        })),
+                )
+            })
+            .children(items)
+            .children(row.and_then(|row| row.save_error.as_ref()).map(|error| {
+                Label::new(format!("保存结果失败：{error}"))
+                    .mt_3()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+            }))
+            .when(show_minimap, |timeline| {
+                self.turn_minimap.measure_timeline(
+                    timeline,
+                    turn_children,
+                    earlier_turns..total_turns,
+                    &self.timeline_scroll,
+                    cx,
+                )
+            });
         let view = cx.entity().downgrade();
         let toast = self.toast_element(false, window, cx);
         v_flex()
@@ -734,47 +785,28 @@ impl TetherWindow {
                 }
             }))
             .child(
-                div()
-                    .id("timeline")
+                v_flex()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .px_6()
-                    .pt_5()
-                    .pb_4()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.timeline_scroll)
                     .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(px(READING_WIDTH))
-                            .mx_auto()
-                            .when(earlier_turns > 0, |timeline| {
-                                let session_id = id.to_owned();
-                                timeline.child(
-                                    Button::new("timeline-load-earlier")
-                                        .ghost()
-                                        .small()
-                                        .self_center()
-                                        .mb_3()
-                                        .text_color(palette.text_secondary)
-                                        .label(format!("加载更早的对话（剩余 {earlier_turns} 轮）"))
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.session_turn_limits.insert(
-                                                session_id.clone(),
-                                                visible_turns + SESSION_TURN_PAGE,
-                                            );
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .children(items)
-                            .children(row.and_then(|row| row.save_error.as_ref()).map(|error| {
-                                Label::new(format!("保存结果失败：{error}"))
-                                    .mt_3()
-                                    .text_sm()
-                                    .text_color(cx.theme().danger)
-                            })),
-                    ),
+                        div()
+                            .id("timeline")
+                            .debug_selector(|| "timeline".into())
+                            .flex_1()
+                            .min_h_0()
+                            .px_6()
+                            .when(show_minimap, |timeline| timeline.pl(px(36.)))
+                            .pt_5()
+                            .pb_4()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.timeline_scroll)
+                            .child(timeline_content),
+                    )
+                    .children(show_minimap.then(|| {
+                        let turns = minimap::turn_minimap_items(all_events, &starts, earlier_turns);
+                        self.turn_minimap.rail(id, turns, palette, window, cx)
+                    })),
             )
             .child(
                 div()
@@ -1746,11 +1778,11 @@ fn session_turn_starts(events: &[SessionEvent]) -> Vec<usize> {
         .collect()
 }
 
-fn recent_session_events(
-    events: &[SessionEvent],
+fn recent_session_events<'a>(
+    events: &'a [SessionEvent],
+    starts: &[usize],
     visible_turns: usize,
-) -> (&[SessionEvent], usize) {
-    let starts = session_turn_starts(events);
+) -> (&'a [SessionEvent], usize) {
     let earlier_turns = starts.len().saturating_sub(visible_turns);
     let start = starts.get(earlier_turns).copied().unwrap_or(events.len());
     (&events[start..], earlier_turns)
