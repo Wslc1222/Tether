@@ -60,7 +60,6 @@ const PLUGIN_PANEL_WIDTH: f32 = 252.;
 enum View {
     Command,
     BrainWeb,
-    Bridge,
     Plugins,
     Settings,
 }
@@ -70,9 +69,8 @@ impl View {
         match value {
             Some("command") => Self::Command,
             Some("brain_web" | "brain-web" | "web") => Self::BrainWeb,
-            Some("bridge") => Self::Bridge,
             Some("plugins") => Self::Plugins,
-            Some("settings") => Self::Settings,
+            Some("bridge" | "settings") => Self::Settings,
             _ if open_brain_web => Self::BrainWeb,
             _ => Self::Command,
         }
@@ -82,7 +80,6 @@ impl View {
         match self {
             Self::Command => "指挥台",
             Self::BrainWeb => "大脑网页",
-            Self::Bridge => "大脑桥接",
             Self::Plugins => "插件",
             Self::Settings => "设置",
         }
@@ -98,6 +95,9 @@ pub(crate) struct TetherWindow {
     view: View,
     session_form: Option<SessionForm>,
     workspace_path: Entity<InputState>,
+    collapsed_workspaces: HashSet<String>,
+    workspace_session_limits: HashMap<String, usize>,
+    session_turn_limits: HashMap<String, usize>,
     drafts: HashMap<String, Entity<TextareaState>>,
     draft_images: HashMap<String, Vec<ImageAttachment>>,
     expanded_events: HashSet<String>,
@@ -203,6 +203,9 @@ impl TetherWindow {
             view,
             session_form: None,
             workspace_path,
+            collapsed_workspaces: HashSet::new(),
+            workspace_session_limits: HashMap::new(),
+            session_turn_limits: HashMap::new(),
             drafts: HashMap::new(),
             draft_images: HashMap::new(),
             expanded_events: HashSet::new(),
@@ -305,10 +308,20 @@ impl TetherWindow {
             }
         }
         if workspaces_changed {
-            self.drafts
-                .retain(|id, _| self.state.sessions.iter().any(|row| row.session.id == *id));
-            self.draft_images
-                .retain(|id, _| self.state.sessions.iter().any(|row| row.session.id == *id));
+            let workspace_exists = |id: &String| {
+                self.state
+                    .workspaces
+                    .iter()
+                    .any(|workspace| workspace.id == *id)
+            };
+            let session_exists =
+                |id: &String| self.state.sessions.iter().any(|row| row.session.id == *id);
+            self.collapsed_workspaces.retain(workspace_exists);
+            self.workspace_session_limits
+                .retain(|id, _| workspace_exists(id));
+            self.session_turn_limits.retain(|id, _| session_exists(id));
+            self.drafts.retain(|id, _| session_exists(id));
+            self.draft_images.retain(|id, _| session_exists(id));
             if self.session_form.as_ref().is_some_and(|form| {
                 !self
                     .state
@@ -350,13 +363,16 @@ impl TetherWindow {
         cx.notify();
     }
 
-    fn show_view(&mut self, view: View, cx: &mut Context<Self>) {
+    fn show_view(&mut self, view: View, window: &Window, cx: &mut Context<Self>) {
         self.view = view;
         self.session_form = None;
         if view == View::Command {
             if let Some(row) = self.state.active_mut() {
                 row.session.unread = false;
             }
+        }
+        if view == View::Settings {
+            self.ensure_bridge_loaded(window, cx);
         }
         cx.notify();
     }
@@ -387,11 +403,7 @@ impl TetherWindow {
                         button.tooltip(title).tooltip_placement(Placement::Right)
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if view == View::Bridge {
-                            this.show_bridge(window, cx);
-                        } else {
-                            this.show_view(view, cx);
-                        }
+                        this.show_view(view, window, cx);
                     })),
                 ("rail", view as usize),
                 colors,
@@ -419,7 +431,6 @@ impl TetherWindow {
         let top = [
             (View::Command, AppIcon::SquareTerminal),
             (View::BrainWeb, AppIcon::Globe),
-            (View::Bridge, AppIcon::Link),
             (View::Plugins, AppIcon::FolderClosed),
         ]
         .map(|(view, icon)| entry(view, icon, false));
@@ -531,7 +542,6 @@ impl Render for TetherWindow {
                 .px_6()
                 .py_4()
                 .into_any_element(),
-            View::Bridge => self.bridge(window, cx).into_any_element(),
             View::Plugins => {
                 let status = self.plugin_status(window, cx);
                 self.plugin_management(status, cx).into_any_element()

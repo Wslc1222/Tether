@@ -202,63 +202,9 @@ impl TetherWindow {
                         .child(workspaces)
                         .child(runners),
                 )
+                .child(self.bridge_section(cx))
                 .children(plugin_settings),
         )
-    }
-
-    pub(super) fn bridge_workspace_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let palette = Palette::current(cx);
-        let workspace = self
-            .state
-            .active()
-            .and_then(|row| {
-                self.state
-                    .workspaces
-                    .iter()
-                    .find(|workspace| workspace.id == row.session.workspace_id)
-            })
-            .or_else(|| self.state.workspaces.first());
-        settings_card(palette)
-            .flex_1()
-            .gap_3()
-            .pb(px(27.))
-            .child(Label::new("设置").text_size(px(18.)).font_semibold())
-            .child(
-                v_flex()
-                    .mt_3()
-                    .gap(px(6.))
-                    .child(
-                        Label::new("工作区")
-                            .text_sm()
-                            .text_color(palette.text_secondary),
-                    )
-                    .child(
-                        Button::new("workspace-settings")
-                            .outline()
-                            .h(px(36.))
-                            .w_full()
-                            .bg(palette.canvas_bg)
-                            .tooltip("管理工作区")
-                            .accessibility_label("管理工作区")
-                            .child(
-                                Label::new(workspace.map_or_else(
-                                    || "添加工作区".to_owned(),
-                                    |workspace| display_path(&workspace.path),
-                                ))
-                                .text_sm()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .when(workspace.is_some(), |el| {
-                                    el.font_family(cx.theme().mono_font_family.clone())
-                                }),
-                            )
-                            .on_click(
-                                cx.listener(|view, _, _, cx| view.show_view(View::Settings, cx)),
-                            ),
-                    ),
-            )
-            .children(workspace.map(|workspace| self.workspace_access(workspace, window, cx)))
     }
 
     fn workspace_access(
@@ -341,7 +287,7 @@ impl TetherWindow {
         }
     }
 
-    fn choose_workspace_directory(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn choose_workspace_directory(&mut self, window: &Window, cx: &mut Context<Self>) {
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -374,7 +320,7 @@ impl TetherWindow {
     }
 
     pub(super) fn focus_workspace_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_view(View::Settings, cx);
+        self.show_view(View::Settings, window, cx);
         self.workspace_path
             .update(cx, |input, cx| input.focus(window, cx));
     }

@@ -17,8 +17,8 @@ use rmcp::{
     },
     ErrorData, RoleServer, ServerHandler,
 };
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     io,
@@ -31,8 +31,8 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tether_core::{
-    RuntimeError, RuntimeEvent, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus,
-    TetherRuntime,
+    RuntimeError, RuntimeEvent, Session, SessionEvent, SessionEventKind, SessionOrigin,
+    SessionStatus, TetherRuntime,
 };
 use tokio::{
     net::TcpListener,
@@ -343,6 +343,11 @@ struct TetherMcp {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct ListSessions {
+    workspace_id: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct StartSession {
     workspace_id: String,
     runner_id: Option<String>,
@@ -365,9 +370,155 @@ struct GetRequestResult {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct GetSessionHistory {
+    session_id: String,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct CancelRequest {
     request_id: Option<String>,
     session_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Turn {
+    request_id: Option<String>,
+    sender: Option<String>,
+    prompt: Option<String>,
+    images: Vec<Value>,
+    status: SessionStatus,
+    thinking_summary: String,
+    assistant_output: String,
+    tool_calls: Vec<Value>,
+    summary: Option<String>,
+    changed_files: Vec<String>,
+    error: Option<String>,
+}
+
+impl Turn {
+    fn new(request_id: Option<String>, status: SessionStatus) -> Self {
+        Self {
+            request_id,
+            sender: None,
+            prompt: None,
+            images: Vec::new(),
+            status,
+            thinking_summary: String::new(),
+            assistant_output: String::new(),
+            tool_calls: Vec::new(),
+            summary: None,
+            changed_files: Vec::new(),
+            error: None,
+        }
+    }
+
+    fn apply(&mut self, kind: SessionEventKind) {
+        match kind {
+            SessionEventKind::Prompt {
+                sender,
+                text,
+                images,
+            } => {
+                self.sender = Some(sender);
+                self.prompt = Some(text);
+                self.images = images
+                    .into_iter()
+                    .map(|image| {
+                        let name = image.name.or_else(|| {
+                            image
+                                .path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                        });
+                        json!({ "name": name, "mime_type": image.mime_type })
+                    })
+                    .collect();
+            }
+            SessionEventKind::ThoughtDelta { text } => self.thinking_summary.push_str(&text),
+            SessionEventKind::AssistantDelta { text } => self.assistant_output.push_str(&text),
+            SessionEventKind::ToolCall {
+                tool_name,
+                summary,
+                ok,
+            } => {
+                self.tool_calls
+                    .push(json!({ "tool_name": tool_name, "summary": summary, "ok": ok }));
+            }
+            SessionEventKind::Completed {
+                summary,
+                changed_files,
+            } => {
+                self.status = SessionStatus::Completed;
+                self.summary = Some(summary);
+                self.changed_files = changed_files;
+            }
+            SessionEventKind::Failed { message } => {
+                self.status = SessionStatus::Failed;
+                self.error = Some(message);
+            }
+            SessionEventKind::Cancelled => self.status = SessionStatus::Cancelled,
+        }
+    }
+}
+
+fn session_metadata(session: &Session) -> Value {
+    json!({
+        "id": session.id,
+        "title": session.title,
+        "workspace_id": session.workspace_id,
+        "runner_id": session.runner_id,
+        "origin": session.origin,
+        "status": session.status,
+        "updated_at_ms": session.updated_at_ms,
+    })
+}
+
+fn session_list(sessions: Vec<Session>, workspace_id: Option<&str>) -> Value {
+    let workspace_id = workspace_id.filter(|id| !id.trim().is_empty());
+    let sessions: Vec<_> = sessions
+        .iter()
+        .filter(|session| workspace_id.is_none_or(|id| session.workspace_id == id))
+        .map(session_metadata)
+        .collect();
+    json!({ "sessions": sessions })
+}
+
+fn session_history(session: &Session, events: Vec<SessionEvent>, limit: Option<usize>) -> Value {
+    let limit = limit.unwrap_or(10).clamp(1, 50);
+    let mut turns: Vec<Turn> = Vec::new();
+    for event in events {
+        if matches!(event.kind, SessionEventKind::Prompt { .. })
+            || turns.last().is_none_or(|turn| {
+                event.request_id.is_some() && event.request_id != turn.request_id
+            })
+        {
+            turns.push(Turn::new(event.request_id, SessionStatus::Running));
+        }
+        turns.last_mut().unwrap().apply(event.kind);
+    }
+    let total_turns = turns.len();
+    let start = total_turns.saturating_sub(limit);
+    let turns = &mut turns[start..];
+    if let Some((latest, previous)) = turns.split_last_mut() {
+        // 运行时重启后只更新会话状态，已经中断的请求可能缺少终态事件。
+        if latest.status == SessionStatus::Running {
+            latest.status = session.status;
+        }
+        for turn in previous
+            .iter_mut()
+            .filter(|turn| turn.status == SessionStatus::Running)
+        {
+            turn.status = SessionStatus::Cancelled;
+        }
+    }
+    json!({
+        "session": session_metadata(session),
+        "total_turns": total_turns,
+        "returned_turns": turns.len(),
+        "has_more": start > 0,
+        "turns": turns,
+    })
 }
 
 #[tool_router]
@@ -393,27 +544,14 @@ impl TetherMcp {
         .await
     }
 
-    #[tool(description = "列出 Tether 会话及其来源、状态和更新时间")]
-    async fn list_sessions(&self) -> ToolResult {
-        self.with_runtime(|state| {
-            let sessions: Vec<_> = state
-                .runtime
-                .list_sessions()
-                .map_err(runtime_error)?
-                .into_iter()
-                .map(|session| {
-                    json!({
-                        "id": session.id,
-                        "title": session.title,
-                        "workspace_id": session.workspace_id,
-                        "runner_id": session.runner_id,
-                        "origin": session.origin,
-                        "status": session.status,
-                        "updated_at_ms": session.updated_at_ms,
-                    })
-                })
-                .collect();
-            Ok(CallToolResult::structured(json!({ "sessions": sessions })))
+    #[tool(description = "列出 Tether 会话及其来源、状态和更新时间，可按 workspace_id 过滤")]
+    async fn list_sessions(&self, Parameters(args): Parameters<ListSessions>) -> ToolResult {
+        self.with_runtime(move |state| {
+            let sessions = state.runtime.list_sessions().map_err(runtime_error)?;
+            Ok(CallToolResult::structured(session_list(
+                sessions,
+                args.workspace_id.as_deref(),
+            )))
         })
         .await
     }
@@ -506,74 +644,63 @@ impl TetherMcp {
                 .rev()
                 .find_map(|event| event.request_id.clone());
             let request_id = args.request_id.or_else(|| latest_id.clone());
-            let mut status = if request_id == latest_id {
+            let status = if request_id == latest_id {
                 session.status
             } else {
                 SessionStatus::Cancelled
             };
-            let mut thinking_summary = String::new();
-            let mut assistant_output = String::new();
-            let mut tool_calls = Vec::new();
-            let mut summary = None;
-            let mut changed_files = Vec::new();
-            let mut error = None;
-            if let Some(request_id) = request_id.as_deref() {
+            let mut turn = Turn::new(request_id, status);
+            if let Some(request_id) = turn.request_id.clone() {
                 let mut matches = events
                     .into_iter()
-                    .filter(|event| event.request_id.as_deref() == Some(request_id))
+                    .filter(|event| event.request_id.as_deref() == Some(request_id.as_str()))
                     .peekable();
                 if matches.peek().is_none() {
                     return Err(ErrorData::invalid_params("请求不属于该会话", None));
                 }
                 for event in matches {
-                    match event.kind {
-                        SessionEventKind::ThoughtDelta { text } => thinking_summary.push_str(&text),
-                        SessionEventKind::AssistantDelta { text } => {
-                            assistant_output.push_str(&text)
-                        }
-                        SessionEventKind::ToolCall {
-                            tool_name,
-                            summary,
-                            ok,
-                        } => {
-                            tool_calls.push(
-                                json!({ "tool_name": tool_name, "summary": summary, "ok": ok }),
-                            );
-                        }
-                        SessionEventKind::Completed {
-                            summary: value,
-                            changed_files: files,
-                        } => {
-                            status = SessionStatus::Completed;
-                            summary = Some(value);
-                            changed_files = files;
-                        }
-                        SessionEventKind::Failed { message } => {
-                            status = SessionStatus::Failed;
-                            error = Some(message);
-                        }
-                        SessionEventKind::Cancelled => status = SessionStatus::Cancelled,
-                        SessionEventKind::Prompt { .. } => {}
-                    }
+                    turn.apply(event.kind);
                 }
                 if let Some(update) = state.recent.lock().unwrap().iter().rev().find(|update| {
                     update.session_id == session.id && update.request_id == request_id
                 }) {
-                    status = update.status;
-                    error.clone_from(&update.error);
+                    turn.status = update.status;
+                    turn.error.clone_from(&update.error);
                 }
             }
             Ok(CallToolResult::structured(json!({
                 "session_id": session.id,
-                "request_id": request_id,
-                "status": status,
-                "thinking_summary": thinking_summary,
-                "tool_calls": tool_calls,
-                "assistant_output": assistant_output,
-                "summary": summary,
-                "changed_files": changed_files,
-                "error": error,
+                "request_id": turn.request_id,
+                "status": turn.status,
+                "sender": turn.sender,
+                "prompt": turn.prompt,
+                "image_count": turn.images.len(),
+                "thinking_summary": turn.thinking_summary,
+                "tool_calls": turn.tool_calls,
+                "assistant_output": turn.assistant_output,
+                "summary": turn.summary,
+                "changed_files": turn.changed_files,
+                "error": turn.error,
             })))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "按轮次读取 Tether 会话历史，返回最近的轮次并按时间升序排列（limit 默认 10，范围 1 至 50）"
+    )]
+    async fn get_session_history(
+        &self,
+        Parameters(args): Parameters<GetSessionHistory>,
+    ) -> ToolResult {
+        self.with_runtime(move |state| {
+            let (session, events) = state
+                .runtime
+                .session_timeline(&args.session_id)
+                .map_err(runtime_error)?;
+            Ok(CallToolResult::structured(session_history(
+                &session, events, args.limit,
+            )))
         })
         .await
     }

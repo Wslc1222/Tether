@@ -31,8 +31,7 @@ use self::{
 use crate::icons::AppIcon;
 
 use super::{
-    details, icon_button, palette::Palette, settings_card, settings_columns, status_dot,
-    toast::ToastKind, TetherWindow, View, READING_WIDTH,
+    icon_button, palette::Palette, settings_card, status_dot, toast::ToastKind, TetherWindow, View,
 };
 
 pub(super) struct BridgeStartup {
@@ -93,6 +92,13 @@ impl BridgeState {
         self.worker.as_ref().map(|worker| worker.manager.as_ref())
     }
 
+    pub(super) fn display_name(&self, id: &str) -> Option<&'static str> {
+        self.cards
+            .iter()
+            .find(|card| card.descriptor.id == id)
+            .map(|card| card.descriptor.display_name)
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn web_brains(
         &self,
@@ -109,14 +115,16 @@ impl BridgeState {
             .find(|card| card.descriptor.id == id)
             .expect("已注册的大脑应有对应卡片")
     }
+
+    fn selected_card(&self) -> Option<&BrainCard> {
+        self.cards
+            .iter()
+            .find(|card| self.selected == Some(card.descriptor.id))
+            .or_else(|| self.cards.first())
+    }
 }
 
 impl TetherWindow {
-    pub(super) fn show_bridge(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.show_view(View::Bridge, cx);
-        self.load_bridge_forms(window, cx);
-    }
-
     pub(super) fn attach_bridge(
         &mut self,
         startup: Result<BridgeStartup, SharedString>,
@@ -153,8 +161,8 @@ impl TetherWindow {
             .collect();
         worker.observe_app_quit(stopped, cx);
         self.bridge.worker = Some(worker);
-        if self.view == View::Bridge {
-            self.load_bridge_forms(window, cx);
+        if self.view == View::Settings {
+            self.ensure_bridge_loaded(window, cx);
         }
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(update) = updates.recv().await {
@@ -211,18 +219,11 @@ impl TetherWindow {
         .detach();
     }
 
-    pub(super) fn load_bridge_forms(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let ids: Vec<_> = self
-            .bridge
-            .cards
-            .iter()
-            .filter(|card| {
-                card.fields.is_none() && card.operation.is_none() && card.problem.is_none()
-            })
-            .map(|card| card.descriptor.id)
-            .collect();
-        for id in ids {
-            self.load_bridge_form(id, window, cx);
+    pub(super) fn ensure_bridge_loaded(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(card) = self.bridge.selected_card().filter(|card| {
+            card.fields.is_none() && card.operation.is_none() && card.problem.is_none()
+        }) {
+            self.load_bridge_form(card.descriptor.id, window, cx);
         }
     }
 
@@ -411,14 +412,9 @@ impl TetherWindow {
         cx.notify();
     }
 
-    pub(super) fn bridge(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn bridge_section(&self, cx: &Context<Self>) -> Div {
         let palette = Palette::current(cx);
-        let selected = self
-            .bridge
-            .cards
-            .iter()
-            .find(|card| self.bridge.selected == Some(card.descriptor.id))
-            .or_else(|| self.bridge.cards.first());
+        let selected = self.bridge.selected_card();
         let notice = if let Some(error) = self.startup_error.as_ref().or(self.bridge.error.as_ref())
         {
             Some((error.clone(), cx.theme().danger))
@@ -429,22 +425,13 @@ impl TetherWindow {
         } else {
             None
         };
-        let form = settings_card(palette)
-            .flex_1()
+        settings_card(palette)
+            .w_full()
             .child(Label::new("大脑桥接").text_size(px(18.)).font_semibold())
             .children(
                 notice.map(|(message, color)| Label::new(message).text_sm().text_color(color)),
             )
-            .children(selected.map(|card| self.bridge_card(card, cx)));
-        let workspace = self.bridge_workspace_card(window, cx);
-        details().child(
-            settings_columns(window, self.plugin_panel_open)
-                .w_full()
-                .max_w(px(READING_WIDTH))
-                .mx_auto()
-                .child(form)
-                .child(workspace),
-        )
+            .children(selected.map(|card| self.bridge_card(card, cx)))
     }
 
     fn bridge_card(&self, card: &BrainCard, cx: &Context<Self>) -> Stateful<Div> {
@@ -543,7 +530,7 @@ impl TetherWindow {
                                                 let _ = view.update(cx, |view, cx| {
                                                     view.bridge.selected = Some(target);
                                                     view.bridge.advanced = false;
-                                                    view.load_bridge_forms(window, cx);
+                                                    view.ensure_bridge_loaded(window, cx);
                                                     cx.notify();
                                                 });
                                             }),

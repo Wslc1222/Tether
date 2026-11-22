@@ -1,4 +1,7 @@
-use std::{fs, path::Path, time::Duration};
+#[cfg(test)]
+mod tests;
+
+use std::{collections::HashMap, fs, path::Path, time::Duration};
 
 use gpui_kit::{
     assets::IconNamed,
@@ -14,12 +17,14 @@ use gpui_kit::{
         input::{InputEvent, Textarea, TextareaState},
         label::Label,
         tooltip::Tooltip,
-        ActiveTheme, Disableable, Icon,
+        ActiveTheme, Disableable, Icon, Sizable,
     },
     prelude::FluentBuilder as _,
     *,
 };
-use tether_core::{ImageAttachment, Session, SessionEvent, SessionEventKind, SessionStatus};
+use tether_core::{
+    ImageAttachment, Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus,
+};
 
 use crate::{
     attachments::{self, AttachmentSource, MAX_IMAGES},
@@ -37,29 +42,65 @@ use super::{
     TetherWindow, View, CHROME_TOP, READING_WIDTH, SIDEBAR_WIDTH,
 };
 
+const WORKSPACE_SESSION_PAGE: usize = 5;
+const SESSION_TURN_PAGE: usize = 5;
+
 impl TetherWindow {
-    pub(super) fn session_list(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn session_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
-        let selected_id = self
-            .state
-            .active()
-            .filter(|_| self.conversation_visible() || self.view == View::BrainWeb)
-            .map(|row| row.session.id.as_str());
+        let selected = self.state.active().map(|row| &row.session);
+        let selected_id = selected.map(|session| session.id.as_str());
+        let highlight_selection = self.conversation_visible() || self.view == View::BrainWeb;
+        let mut sessions_by_workspace = HashMap::<&str, Vec<&Session>>::new();
+        for row in &self.state.sessions {
+            sessions_by_workspace
+                .entry(&row.session.workspace_id)
+                .or_default()
+                .push(&row.session);
+        }
         let groups = self
             .state
             .workspaces
             .iter()
             .map(|workspace| {
-                v_flex()
-                    .id(SharedString::from(workspace.id.clone()))
-                    .gap(px(4.))
+                let id = &workspace.id;
+                let sessions = sessions_by_workspace
+                    .get(id.as_str())
+                    .map_or(&[][..], Vec::as_slice);
+                let collapsed = self.collapsed_workspaces.contains(id);
+                let activity = if collapsed
+                    && sessions
+                        .iter()
+                        .any(|session| session.status == SessionStatus::Running)
+                {
+                    Some(("有会话运行中", palette.status_ok))
+                } else if collapsed && sessions.iter().any(|session| session.unread) {
+                    Some(("有未读会话", palette.accent))
+                } else {
+                    None
+                };
+                let (state, chevron, folder) = if collapsed {
+                    ("已折叠", AppIcon::ChevronRight, AppIcon::FolderClosed)
+                } else {
+                    ("已展开", AppIcon::ChevronDown, AppIcon::FolderOpen)
+                };
+                let title = Button::new("workspace-toggle")
+                    .ghost()
+                    .w_full()
+                    .h(px(32.))
+                    .px_2()
+                    .text_color(palette.text_secondary)
+                    .accessibility_label(match activity {
+                        Some((status, _)) => format!("{}，{state}，{status}", workspace.name),
+                        None => format!("{}，{state}", workspace.name),
+                    })
                     .child(
                         h_flex()
-                            .h(px(32.))
-                            .px_2()
-                            .gap(px(8.))
-                            .text_color(palette.text_secondary)
-                            .child(Icon::new(AppIcon::FolderClosed).size(px(15.)))
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .child(Icon::new(chevron).size(px(12.)).flex_shrink_0())
+                            .child(Icon::new(folder).size(px(15.)).flex_shrink_0())
                             .child(
                                 Label::new(workspace.name.clone())
                                     .flex_1()
@@ -67,22 +108,67 @@ impl TetherWindow {
                                     .truncate()
                                     .text_size(px(13.))
                                     .font_medium(),
-                            ),
+                            )
+                            .children(activity.map(|(_, color)| status_dot(color))),
                     )
-                    .children(
-                        self.state
-                            .sessions
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |view, _, _, cx| {
+                            view.toggle_workspace(&id);
+                            cx.notify();
+                        }
+                    }));
+                let group = v_flex()
+                    .id(SharedString::from(id.clone()))
+                    .gap(px(4.))
+                    .child(title);
+                if collapsed {
+                    return group;
+                }
+                let selected_index = selected
+                    .filter(|session| session.workspace_id == *id)
+                    .and_then(|selected| {
+                        sessions
                             .iter()
-                            .filter(|row| row.session.workspace_id == workspace.id)
-                            .map(|row| {
-                                Self::session_row(
-                                    &row.session,
-                                    selected_id == Some(row.session.id.as_str()),
-                                    window,
-                                    cx,
-                                )
-                            }),
-                    )
+                            .position(|session| session.id == selected.id)
+                    });
+                let limit = self
+                    .workspace_session_limits
+                    .get(id)
+                    .copied()
+                    .unwrap_or(WORKSPACE_SESSION_PAGE);
+                let visible_count = workspace_session_limit(limit, selected_index);
+                if visible_count > limit {
+                    self.workspace_session_limits
+                        .insert(id.clone(), visible_count);
+                }
+                group
+                    .children(sessions.iter().take(visible_count).map(|session| {
+                        Self::session_row(
+                            session,
+                            highlight_selection && selected_id == Some(session.id.as_str()),
+                            window,
+                            cx,
+                        )
+                    }))
+                    .when(sessions.len() > visible_count, |group| {
+                        let remaining = sessions.len() - visible_count;
+                        let id = id.clone();
+                        group.child(
+                            Button::new("workspace-show-more")
+                                .ghost()
+                                .small()
+                                .self_start()
+                                .ml_2()
+                                .text_color(palette.text_secondary)
+                                .label(format!("展开更多（剩余 {remaining} 条）"))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.workspace_session_limits
+                                        .insert(id.clone(), visible_count + WORKSPACE_SESSION_PAGE);
+                                    cx.notify();
+                                })),
+                        )
+                    })
             })
             .collect::<Vec<_>>();
         v_flex()
@@ -100,10 +186,24 @@ impl TetherWindow {
                     .pr(px(11.))
                     .child(Label::new("会话").text_size(px(14.)).font_semibold())
                     .child(
-                        icon_button("new-session", AppIcon::Plus, "新建会话")
-                            .text_color(palette.text_secondary)
-                            .disabled(self.state.workspaces.is_empty() || self.runtime.is_none())
-                            .on_click(cx.listener(|view, _, _, cx| view.begin_session(cx))),
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                icon_button("add-workspace", AppIcon::FolderPlus, "添加工作区")
+                                    .text_color(palette.text_secondary)
+                                    .disabled(self.runtime.is_none())
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.choose_workspace_directory(window, cx)
+                                    })),
+                            )
+                            .child(
+                                icon_button("new-session", AppIcon::Plus, "新建会话")
+                                    .text_color(palette.text_secondary)
+                                    .disabled(
+                                        self.state.workspaces.is_empty() || self.runtime.is_none(),
+                                    )
+                                    .on_click(cx.listener(|view, _, _, cx| view.begin_session(cx))),
+                            ),
                     ),
             )
             .child(
@@ -118,6 +218,13 @@ impl TetherWindow {
                     .overflow_y_scroll()
                     .children(groups),
             )
+    }
+
+    fn toggle_workspace(&mut self, id: &str) {
+        if !self.collapsed_workspaces.remove(id) {
+            self.collapsed_workspaces.insert(id.into());
+            self.workspace_session_limits.remove(id);
+        }
     }
 
     fn session_row(
@@ -260,7 +367,10 @@ impl TetherWindow {
             self.toast(ToastKind::Warning, format!("打开会话失败：{error}"), cx);
             return;
         }
-        self.show_view(View::Command, cx);
+        if let Some(row) = self.state.active() {
+            self.collapsed_workspaces.remove(&row.session.workspace_id);
+        }
+        self.show_view(View::Command, window, cx);
         self.draft(id, window, cx)
             .update(cx, |input, cx| input.focus(window, cx));
         if scroll {
@@ -294,7 +404,12 @@ impl TetherWindow {
             .iter()
             .find(|workspace| workspace.id == row.session.workspace_id)
             .map(|workspace| workspace.path.as_path());
-        let events = row.events();
+        let visible_turns = self
+            .session_turn_limits
+            .get(session_id)
+            .copied()
+            .unwrap_or(SESSION_TURN_PAGE);
+        let (events, earlier_turns) = recent_session_events(row.events(), visible_turns);
         let mut has_reply = false;
         let latest_request = events.last().and_then(|event| event.request_id.as_deref());
         let items = events.iter().enumerate().map(|(index, event)| {
@@ -426,6 +541,25 @@ impl TetherWindow {
                             .w_full()
                             .max_w(px(READING_WIDTH))
                             .mx_auto()
+                            .when(earlier_turns > 0, |timeline| {
+                                let session_id = session_id.clone();
+                                timeline.child(
+                                    Button::new("timeline-load-earlier")
+                                        .ghost()
+                                        .small()
+                                        .self_center()
+                                        .mb_3()
+                                        .text_color(palette.text_secondary)
+                                        .label(format!("加载更早的对话（剩余 {earlier_turns} 轮）"))
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.session_turn_limits.insert(
+                                                session_id.clone(),
+                                                visible_turns + SESSION_TURN_PAGE,
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .children(items)
                             .children(row.save_error.as_ref().map(|error| {
                                 Label::new(format!("保存结果失败：{error}"))
@@ -721,30 +855,14 @@ impl TetherWindow {
         let palette = Palette::current(cx);
         let content =
             match &event.kind {
-                SessionEventKind::Prompt { text, images, .. } => v_flex()
+                SessionEventKind::Prompt {
+                    sender,
+                    text,
+                    images,
+                } => self
+                    .prompt(sender, text, images, workspace, cx)
                     .when(!position.first, |el| el.mt_4())
                     .mb(px(6.))
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(palette.hairline)
-                    .bg(palette.soft_bg)
-                    .px(px(13.))
-                    .py(px(12.))
-                    .text_size(px(14.))
-                    .line_height(px(19.))
-                    .text_color(palette.text_body)
-                    .when(!text.trim().is_empty(), |el| el.child(text.clone()))
-                    .when(!images.is_empty(), |el| {
-                        el.child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .when(!text.trim().is_empty(), |el| el.mt_2())
-                                .children(images.iter().enumerate().map(|(index, image)| {
-                                    Self::prompt_image(index, image, palette)
-                                })),
-                        )
-                    })
                     .into_any_element(),
                 SessionEventKind::AssistantDelta { text } => self
                     .markdown(text, workspace, cx)
@@ -848,6 +966,67 @@ impl TetherWindow {
         div()
             .id(SharedString::from(event.id.clone()))
             .child(content)
+    }
+
+    fn prompt(
+        &self,
+        sender: &str,
+        text: &str,
+        images: &[ImageAttachment],
+        workspace: Option<&Path>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let palette = Palette::current(cx);
+        let local = is_local_user_prompt(sender);
+        let has_text = !text.trim().is_empty();
+        let content = v_flex()
+            .min_w_0()
+            .gap_2()
+            .text_size(px(14.))
+            .line_height(px(19.))
+            .text_color(palette.text_body)
+            .when(local, |el| {
+                el.max_w(px(560.))
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(palette.control_border)
+                    .bg(palette.soft_bg)
+                    .px(px(13.))
+                    .py(px(12.))
+                    .when(has_text, |el| el.child(text.to_owned()))
+            })
+            .when(!local, |el| {
+                let source = self.bridge.display_name(sender).map_or_else(
+                    || {
+                        origin_label(&SessionOrigin::Brain {
+                            brain_id: sender.to_owned(),
+                        })
+                    },
+                    str::to_owned,
+                );
+                el.w_full()
+                    .child(
+                        Label::new(source)
+                            .text_xs()
+                            .text_color(palette.text_secondary),
+                    )
+                    .when(has_text, |el| el.child(self.markdown(text, workspace, cx)))
+            })
+            .when(!images.is_empty(), |el| {
+                el.child(
+                    h_flex().flex_wrap().gap_2().children(
+                        images
+                            .iter()
+                            .enumerate()
+                            .map(|(index, image)| Self::prompt_image(index, image, palette)),
+                    ),
+                )
+            });
+        if local {
+            h_flex().w_full().justify_end().child(content)
+        } else {
+            content
+        }
     }
 
     fn prompt_image(index: usize, image: &ImageAttachment, palette: Palette) -> AnyElement {
@@ -1046,6 +1225,36 @@ struct Disclosure<'a> {
     detail: &'a str,
     status: (&'static str, Hsla),
     border: bool,
+}
+
+fn workspace_session_limit(limit: usize, selected_index: Option<usize>) -> usize {
+    selected_index.map_or(limit, |index| {
+        limit.max((index + 1).next_multiple_of(WORKSPACE_SESSION_PAGE))
+    })
+}
+
+fn session_turn_starts(events: &[SessionEvent]) -> Vec<usize> {
+    events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            (index == 0 || matches!(event.kind, SessionEventKind::Prompt { .. })).then_some(index)
+        })
+        .collect()
+}
+
+fn recent_session_events(
+    events: &[SessionEvent],
+    visible_turns: usize,
+) -> (&[SessionEvent], usize) {
+    let starts = session_turn_starts(events);
+    let earlier_turns = starts.len().saturating_sub(visible_turns);
+    let start = starts.get(earlier_turns).copied().unwrap_or(events.len());
+    (&events[start..], earlier_turns)
+}
+
+fn is_local_user_prompt(sender: &str) -> bool {
+    matches!(sender.trim(), "你" | "本地" | "local" | "user")
 }
 
 fn summary_line(text: &str) -> Option<&str> {

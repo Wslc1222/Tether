@@ -7,13 +7,219 @@ use reqwest::{Client, RequestBuilder};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tether_core::{
-    AccessMode, AgentRunner, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest,
-    SqliteStore, Workspace,
+    AccessMode, AgentRunner, ImageAttachment, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
+    RunnerRequest, SqliteStore, Workspace,
 };
 use tokio::sync::mpsc as async_mpsc;
 
 const WAIT: Duration = Duration::from_secs(5);
 const VERSION: &str = "2025-11-25";
+
+fn test_session(id: &str, workspace_id: &str) -> Session {
+    Session {
+        id: id.into(),
+        title: "测试会话".into(),
+        workspace_id: workspace_id.into(),
+        runner_id: "synthetic".into(),
+        origin: SessionOrigin::Local,
+        status: SessionStatus::Idle,
+        external_session_id: None,
+        model: None,
+        thinking_level: None,
+        unread: false,
+        created_at_ms: 1,
+        updated_at_ms: 2,
+    }
+}
+
+#[test]
+fn session_list_filters_only_for_nonempty_workspace_ids() {
+    let sessions = vec![
+        test_session("newest", "primary"),
+        test_session("other", "secondary"),
+        test_session("older", "primary"),
+    ];
+    for (args, expected) in [
+        (json!({}), vec!["newest", "other", "older"]),
+        (
+            json!({ "workspace_id": " \t" }),
+            vec!["newest", "other", "older"],
+        ),
+        (
+            json!({ "workspace_id": "primary" }),
+            vec!["newest", "older"],
+        ),
+        (json!({ "workspace_id": " secondary " }), vec![]),
+        (json!({ "workspace_id": "unknown" }), vec![]),
+    ] {
+        let args: ListSessions = serde_json::from_value(args).unwrap();
+        let result = session_list(sessions.clone(), args.workspace_id.as_deref());
+        let ids: Vec<_> = result["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|session| session["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+    }
+}
+
+#[test]
+fn session_history_groups_events_and_keeps_each_turn_status() {
+    use SessionEventKind::*;
+
+    let mut session = test_session("session", "primary");
+    session.status = SessionStatus::Running;
+    let events = [
+        (
+            Some("first"),
+            Prompt {
+                sender: "云端".into(),
+                text: "首轮".into(),
+                images: vec![ImageAttachment {
+                    path: "/tmp/test/screenshot.png".into(),
+                    mime_type: "image/png".into(),
+                    name: None,
+                }],
+            },
+        ),
+        (
+            Some("first"),
+            ThoughtDelta {
+                text: "检查".into(),
+            },
+        ),
+        (
+            Some("first"),
+            ThoughtDelta {
+                text: "项目".into(),
+            },
+        ),
+        (
+            Some("first"),
+            ToolCall {
+                tool_name: "read".into(),
+                summary: "README.md".into(),
+                ok: Some(true),
+            },
+        ),
+        (
+            Some("first"),
+            AssistantDelta {
+                text: "读完".into(),
+            },
+        ),
+        (Some("first"), AssistantDelta { text: "了".into() }),
+        (
+            Some("first"),
+            Completed {
+                summary: "读取完成".into(),
+                changed_files: vec!["notes.md".into()],
+            },
+        ),
+        (
+            Some("second"),
+            Failed {
+                message: "合成错误".into(),
+            },
+        ),
+        (
+            None,
+            Prompt {
+                sender: "本地".into(),
+                text: "取消这轮".into(),
+                images: vec![],
+            },
+        ),
+        (None, Cancelled),
+        (
+            None,
+            Prompt {
+                sender: "本地".into(),
+                text: "继续".into(),
+                images: vec![],
+            },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (request_id, kind))| SessionEvent {
+        id: index.to_string(),
+        session_id: session.id.clone(),
+        request_id: request_id.map(str::to_owned),
+        timestamp_ms: 2,
+        kind,
+    })
+    .collect::<Vec<_>>();
+
+    let history = session_history(&session, events.clone(), None);
+    assert_eq!(history["total_turns"], 4);
+    assert_eq!(history["returned_turns"], 4);
+    assert_eq!(history["has_more"], false);
+    assert_eq!(
+        history["turns"][0],
+        json!({
+            "request_id": "first",
+            "sender": "云端",
+            "prompt": "首轮",
+            "images": [{"name": "screenshot.png", "mime_type": "image/png"}],
+            "status": "completed",
+            "thinking_summary": "检查项目",
+            "assistant_output": "读完了",
+            "tool_calls": [{"tool_name": "read", "summary": "README.md", "ok": true}],
+            "summary": "读取完成",
+            "changed_files": ["notes.md"],
+            "error": null,
+        })
+    );
+    assert_eq!(history["turns"][1]["request_id"], "second");
+    assert_eq!(history["turns"][1]["prompt"], Value::Null);
+    assert_eq!(history["turns"][1]["status"], "failed");
+    assert_eq!(history["turns"][1]["error"], "合成错误");
+    assert_eq!(history["turns"][2]["status"], "cancelled");
+    assert_eq!(history["turns"][3]["status"], "running");
+    assert_eq!(history["turns"][3]["prompt"], "继续");
+
+    session.status = SessionStatus::Cancelled;
+    let recovered = session_history(&session, events, Some(1));
+    assert_eq!(recovered["turns"][0]["status"], "cancelled");
+}
+
+#[test]
+fn session_history_returns_recent_turns_in_order_with_bounded_limit() {
+    let session = test_session("session", "primary");
+    let empty = session_history(&session, vec![], None);
+    assert_eq!(empty["turns"], json!([]));
+    assert_eq!(empty["total_turns"], 0);
+    assert_eq!(empty["returned_turns"], 0);
+    assert_eq!(empty["has_more"], false);
+
+    let events = (1..=52)
+        .map(|index| SessionEvent {
+            id: index.to_string(),
+            session_id: session.id.clone(),
+            request_id: Some(index.to_string()),
+            timestamp_ms: index,
+            kind: SessionEventKind::Cancelled,
+        })
+        .collect::<Vec<_>>();
+    for (limit, returned) in [(None, 10), (Some(0), 1), (Some(2), 2), (Some(99), 50)] {
+        let history = session_history(&session, events.clone(), limit);
+        assert_eq!(history["total_turns"], 52);
+        assert_eq!(history["returned_turns"], returned);
+        assert_eq!(history["has_more"], true);
+        let ids: Vec<_> = history["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|turn| turn["request_id"].as_str().unwrap())
+            .collect();
+        let expected: Vec<_> = (53 - returned..=52)
+            .map(|index| index.to_string())
+            .collect();
+        assert_eq!(ids, expected);
+    }
+}
 
 pub(crate) struct TestClient {
     http: Client,
@@ -285,6 +491,7 @@ async fn streamable_http_runs_a_brain_session_and_local_user_resumes_it() {
             "start_session",
             "send_message",
             "get_request_result",
+            "get_session_history",
             "cancel_request",
         ]
         .into()
@@ -316,9 +523,6 @@ async fn streamable_http_runs_a_brain_session_and_local_user_resumes_it() {
     };
     assert!(events.try_iter().any(|event| matches!(event, RuntimeEvent::SessionUpserted(session)
         if session.id == session_id && session.origin == expected_origin && session.status == SessionStatus::Running)));
-    let sessions = client.call("list_sessions", json!({})).await;
-    assert_eq!(sessions["sessions"][0]["origin"], json!(expected_origin));
-    assert_eq!(sessions["sessions"][0]["runner_id"], "preferred");
     let first = tokio::time::timeout(WAIT, calls.recv())
         .await
         .unwrap()
@@ -328,10 +532,41 @@ async fn streamable_http_runs_a_brain_session_and_local_user_resumes_it() {
     assert_eq!(first.request.model.as_deref(), Some("mock-model"));
     assert_eq!(first.request.thinking_level.as_deref(), Some("high"));
     assert!(first.request.external_session_id.is_none());
+
+    let other_directory = tempfile::tempdir().unwrap();
+    let other_workspace = runtime
+        .add_workspace(other_directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    runtime
+        .create_session(
+            &other_workspace.id,
+            "first",
+            SessionOrigin::Local,
+            "其他工作区会话",
+            None,
+            None,
+        )
+        .unwrap();
+    let sessions = client.call("list_sessions", json!({})).await;
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 2);
+    let without_arguments = client
+        .rpc("tools/call", json!({ "name": "list_sessions" }))
+        .await;
+    assert_eq!(without_arguments["structuredContent"], sessions);
+    let filtered = client
+        .call("list_sessions", json!({ "workspace_id": workspace.id }))
+        .await;
+    assert_eq!(filtered["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["sessions"][0]["id"], session_id);
+    assert_eq!(filtered["sessions"][0]["origin"], json!(expected_origin));
+    assert_eq!(filtered["sessions"][0]["runner_id"], "preferred");
     let partial = client
         .call("get_request_result", json!({ "session_id": session_id }))
         .await;
     assert_eq!(partial["status"], "running");
+    assert_eq!(partial["sender"], "dot");
+    assert_eq!(partial["prompt"], "首轮");
+    assert_eq!(partial["image_count"], 0);
     assert_eq!(partial["thinking_summary"], "检查项目");
     assert_eq!(partial["assistant_output"], "首轮完成");
     assert_eq!(
@@ -389,6 +624,41 @@ async fn streamable_http_runs_a_brain_session_and_local_user_resumes_it() {
         )
         .await;
     assert_eq!(previous["assistant_output"], "首轮完成");
+
+    let history = client
+        .call("get_session_history", json!({ "session_id": session_id }))
+        .await;
+    let session = runtime.get_session(session_id).unwrap().unwrap();
+    assert_eq!(
+        history["session"],
+        json!({
+            "id": session_id,
+            "title": "首轮",
+            "workspace_id": workspace.id,
+            "runner_id": "preferred",
+            "origin": expected_origin,
+            "status": "completed",
+            "updated_at_ms": session.updated_at_ms,
+        })
+    );
+    assert_eq!(history["total_turns"], 2);
+    assert_eq!(history["returned_turns"], 2);
+    assert_eq!(history["has_more"], false);
+    assert_eq!(history["turns"][0]["request_id"], request_id);
+    assert_eq!(history["turns"][0]["sender"], "dot");
+    assert_eq!(history["turns"][1]["request_id"], local_id);
+    assert_eq!(history["turns"][1]["sender"], "本地");
+    assert_eq!(history["turns"][1]["prompt"], "本地接管");
+    let recent = client
+        .call(
+            "get_session_history",
+            json!({ "session_id": session_id, "limit": 1 }),
+        )
+        .await;
+    assert_eq!(recent["total_turns"], 2);
+    assert_eq!(recent["returned_turns"], 1);
+    assert_eq!(recent["has_more"], true);
+    assert_eq!(recent["turns"], json!([history["turns"][1]]));
 
     let local = runtime
         .create_session(

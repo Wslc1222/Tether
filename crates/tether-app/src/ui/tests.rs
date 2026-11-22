@@ -10,14 +10,14 @@ fn initial_view_uses_command_by_default_and_recognizes_navigation_pages() {
         (Some("brain_web"), View::BrainWeb),
         (Some("brain-web"), View::BrainWeb),
         (Some("web"), View::BrainWeb),
-        (Some("bridge"), View::Bridge),
+        (Some("bridge"), View::Settings),
         (Some("plugins"), View::Plugins),
         (Some("settings"), View::Settings),
     ] {
         assert_eq!(View::initial(value, false), expected);
     }
     assert_eq!(View::initial(None, true), View::BrainWeb);
-    assert_eq!(View::initial(Some("bridge"), true), View::Bridge);
+    assert_eq!(View::initial(Some("bridge"), true), View::Settings);
 }
 
 #[cfg(target_os = "macos")]
@@ -80,9 +80,9 @@ mod macos {
                 assert!(view.session_list_visible());
                 view.toggle_web_sessions(cx);
                 assert!(!view.session_list_visible());
-                view.show_view(View::Bridge, cx);
+                view.show_view(View::Settings, window, cx);
                 assert!(view.session_list_visible());
-                view.show_view(View::BrainWeb, cx);
+                view.show_view(View::BrainWeb, window, cx);
                 assert!(!view.session_list_visible());
                 view.toggle_web_sessions(cx);
                 assert!(view.session_list_visible());

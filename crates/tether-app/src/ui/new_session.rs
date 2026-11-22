@@ -124,8 +124,8 @@ impl TetherWindow {
                                 Button::new("empty-manage-workspaces")
                                     .ghost()
                                     .label("管理工作区")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.show_view(View::Settings, cx)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.show_view(View::Settings, window, cx)
                                     })),
                             ),
                     )
@@ -227,8 +227,8 @@ impl TetherWindow {
                                 .link()
                                 .label("在设置中查看本地执行器")
                                 .on_click(
-                                    cx.listener(|view, _, _, cx| {
-                                        view.show_view(View::Settings, cx)
+                                    cx.listener(|view, _, window, cx| {
+                                        view.show_view(View::Settings, window, cx)
                                     }),
                                 ),
                         )
@@ -242,8 +242,8 @@ impl TetherWindow {
                                 Button::new("dismiss-session-form")
                                     .ghost()
                                     .label("取消")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.show_view(View::Command, cx)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.show_view(View::Command, window, cx)
                                     })),
                             )
                             .child(

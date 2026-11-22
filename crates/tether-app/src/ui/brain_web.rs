@@ -12,7 +12,7 @@ use crate::{icons::AppIcon, webview::WebView};
 
 use super::{
     bridge::connection_appearance, icon_button, motion::quiet_button, palette::Palette, status_dot,
-    toast::ToastKind, TetherWindow,
+    toast::ToastKind, TetherWindow, View,
 };
 
 const SELECTION_KEY: &str = "SelectedBrainWeb";
@@ -251,8 +251,10 @@ impl TetherWindow {
                             })),
                     )
                     .child(
-                        web_button("web-bridge", AppIcon::Cable, "大脑桥接").on_click(
-                            cx.listener(|view, _, window, cx| view.show_bridge(window, cx)),
+                        web_button("web-bridge", AppIcon::Cable, "在设置中管理大脑桥接").on_click(
+                            cx.listener(|view, _, window, cx| {
+                                view.show_view(View::Settings, window, cx)
+                            }),
                         ),
                     ),
             );
