@@ -157,6 +157,7 @@ impl AgentRunner for TestRunner {
             binary_path: None,
             available: true,
             detected_models: vec![],
+            supports_images: false,
         }
     }
 

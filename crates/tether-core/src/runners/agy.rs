@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod acp;
+
 #[cfg(test)]
 mod tests;
 
@@ -24,6 +26,10 @@ pub struct AgyRunner;
 impl AgentRunner for AgyRunner {
     fn id(&self) -> &'static str {
         "agy"
+    }
+
+    fn supports_images(&self) -> bool {
+        true
     }
 
     fn detect(&self) -> RunnerInfo {
@@ -38,6 +44,7 @@ impl AgentRunner for AgyRunner {
             available: binary_path.is_some(),
             binary_path,
             detected_models,
+            supports_images: self.supports_images(),
         }
     }
 
@@ -48,6 +55,9 @@ impl AgentRunner for AgyRunner {
         emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
     ) -> Result<RunnerOutcome, RunnerError> {
         let binary = binary_path().ok_or_else(|| RunnerError::BinaryNotFound(self.id().into()))?;
+        if !request.images.is_empty() {
+            return acp::run(&binary, &request, cancellation, emit);
+        }
         let Some(mut process) = CliProcess::spawn(
             prompt_command(&binary, &request),
             cancellation,

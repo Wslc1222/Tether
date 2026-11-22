@@ -36,7 +36,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tether_core::{RuntimeError, RuntimeEvent, SqliteStore, TetherRuntime};
+use tether_core::{ImageAttachment, RuntimeError, RuntimeEvent, SqliteStore, TetherRuntime};
 use tether_plugins::PluginHost;
 
 use crate::{icons::AppIcon, plugin_worker::PluginWorker, state::ConsoleState};
@@ -99,6 +99,7 @@ pub(crate) struct TetherWindow {
     session_form: Option<SessionForm>,
     workspace_path: Entity<InputState>,
     drafts: HashMap<String, Entity<TextareaState>>,
+    draft_images: HashMap<String, Vec<ImageAttachment>>,
     expanded_events: HashSet<String>,
     timeline_scroll: ScrollHandle,
     plugin_panel_open: bool,
@@ -203,6 +204,7 @@ impl TetherWindow {
             session_form: None,
             workspace_path,
             drafts: HashMap::new(),
+            draft_images: HashMap::new(),
             expanded_events: HashSet::new(),
             timeline_scroll: ScrollHandle::new(),
             plugin_panel_open,
@@ -304,6 +306,8 @@ impl TetherWindow {
         }
         if workspaces_changed {
             self.drafts
+                .retain(|id, _| self.state.sessions.iter().any(|row| row.session.id == *id));
+            self.draft_images
                 .retain(|id, _| self.state.sessions.iter().any(|row| row.session.id == *id));
             if self.session_form.as_ref().is_some_and(|form| {
                 !self

@@ -1,15 +1,16 @@
-use std::{path::Path, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 use gpui_kit::{
     assets::IconNamed,
     base::{
         animation::cubic_bezier,
         h_flex,
+        input::Paste,
         motion::{transition, MotionReveal, Transition},
         v_flex, StyledExt,
     },
     component::{
-        button::Button,
+        button::{Button, ButtonVariants},
         input::{InputEvent, Textarea, TextareaState},
         label::Label,
         tooltip::Tooltip,
@@ -18,9 +19,14 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tether_core::{Session, SessionEvent, SessionEventKind, SessionStatus};
+use tether_core::{ImageAttachment, Session, SessionEvent, SessionEventKind, SessionStatus};
 
-use crate::{icons::AppIcon, state::origin_label, terminal};
+use crate::{
+    attachments::{self, AttachmentSource, MAX_IMAGES},
+    icons::AppIcon,
+    state::origin_label,
+    terminal,
+};
 
 use super::{
     icon_button,
@@ -274,7 +280,14 @@ impl TetherWindow {
         let input_state = input.read(cx);
         let focused = input_state.focus_handle(cx).is_focused(window);
         let running = row.session.status == SessionStatus::Running;
-        let can_send = !input_state.value().trim().is_empty();
+        let session_id = &row.session.id;
+        let supports_images = self.supports_images(&row.session);
+        let images = self
+            .draft_images
+            .get(session_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let can_send = !input_state.value().trim().is_empty() || !images.is_empty();
         let workspace = self
             .state
             .workspaces
@@ -327,10 +340,77 @@ impl TetherWindow {
             window,
             cx,
         );
+        let attach = icon_button(
+            "attach-images",
+            AppIcon::Image,
+            if supports_images {
+                "添加图片"
+            } else {
+                "当前执行器不支持图片"
+            },
+        )
+        .disabled(!supports_images)
+        .on_click(cx.listener(|view, _, window, cx| view.choose_images(window, cx)));
+        let thumbnails = (!images.is_empty()).then(|| {
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .px(px(10.))
+                .pt_1()
+                .pb_1()
+                .children(images.iter().enumerate().map(|(index, image)| {
+                    div()
+                        .relative()
+                        .size(px(56.))
+                        .rounded(px(8.))
+                        .overflow_hidden()
+                        .bg(palette.inset_bg)
+                        .child(
+                            img(image.path.clone())
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                        .child(
+                            div().absolute().top(px(2.)).right(px(2.)).child(
+                                icon_button(("remove-image", index), AppIcon::Close, "移除图片")
+                                    .size(px(18.))
+                                    .bg(palette.surface_bg)
+                                    .on_click(cx.listener({
+                                        let session_id = session_id.clone();
+                                        let path = image.path.clone();
+                                        move |view, _, _, cx| {
+                                            if let Some(images) =
+                                                view.draft_images.get_mut(&session_id)
+                                            {
+                                                images.retain(|image| image.path != path);
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                            ),
+                        )
+                }))
+        });
+        let view = cx.entity().downgrade();
         let toast = self.toast_element(false, window, cx);
         v_flex()
             .flex_1()
             .min_h_0()
+            .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
+                if let Some(row) = view.state.active() {
+                    view.import_images(
+                        row.session.id.clone(),
+                        paths
+                            .paths()
+                            .iter()
+                            .cloned()
+                            .map(AttachmentSource::File)
+                            .collect(),
+                        window,
+                        cx,
+                    );
+                }
+            }))
             .child(
                 div()
                     .id("timeline")
@@ -362,14 +442,11 @@ impl TetherWindow {
                     .flex_shrink_0()
                     .child(
                         div().relative().child(
-                            h_flex()
+                            v_flex()
                                 .w_full()
                                 .max_w(px(READING_WIDTH))
                                 .min_h(px(48.))
                                 .mx_auto()
-                                .items_end()
-                                .gap_1()
-                                .pr(px(10.))
                                 .py(px(5.))
                                 .rounded(px(13.))
                                 .border_1()
@@ -380,14 +457,44 @@ impl TetherWindow {
                                 })
                                 .bg(palette.surface_bg)
                                 .when(!cx.theme().is_dark(), |el| el.shadow_sm())
+                                .capture_action({
+                                    let session_id = session_id.clone();
+                                    move |_: &Paste, window, cx| {
+                                        let sources = attachments::from_clipboard(cx);
+                                        if !sources.is_empty()
+                                            && view
+                                                .update(cx, |view, cx| {
+                                                    view.import_images(
+                                                        session_id.clone(),
+                                                        sources,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })
+                                                .is_ok()
+                                        {
+                                            cx.stop_propagation();
+                                        }
+                                    }
+                                })
+                                .children(thumbnails)
                                 .child(
-                                    Textarea::new(input)
-                                        .appearance(false)
-                                        .flex_1()
-                                        .min_w_0()
-                                        .aria_label("输入消息"),
-                                )
-                                .child(send.mb_1()),
+                                    h_flex()
+                                        .w_full()
+                                        .min_h(px(36.))
+                                        .items_end()
+                                        .gap_1()
+                                        .px(px(10.))
+                                        .child(attach.mb_1())
+                                        .child(
+                                            Textarea::new(input)
+                                                .appearance(false)
+                                                .flex_1()
+                                                .min_w_0()
+                                                .aria_label("输入消息"),
+                                        )
+                                        .child(send.mb_1()),
+                                ),
                         ),
                     )
                     .relative()
@@ -402,6 +509,137 @@ impl TetherWindow {
             )
     }
 
+    fn supports_images(&self, session: &Session) -> bool {
+        self.state
+            .runners
+            .iter()
+            .any(|runner| runner.id == session.runner_id && runner.supports_images)
+    }
+
+    fn choose_images(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(row) = self.state.active() else {
+            return;
+        };
+        let session_id = row.session.id.clone();
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("添加图片".into()),
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = picker
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|paths| paths.map_err(|error| error.to_string()));
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.conversation_visible()
+                    && view
+                        .state
+                        .active()
+                        .is_some_and(|row| row.session.id == session_id)
+                {
+                    view.drafts[&session_id].update(cx, |input, cx| input.focus(window, cx));
+                }
+                match result {
+                    Ok(Some(paths)) => view.import_images(
+                        session_id,
+                        paths.into_iter().map(AttachmentSource::File).collect(),
+                        window,
+                        cx,
+                    ),
+                    Ok(None) => {}
+                    Err(error) => view.toast(
+                        ToastKind::Warning,
+                        format!("无法打开图片选择器：{error}"),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn import_images(
+        &mut self,
+        session_id: String,
+        sources: Vec<AttachmentSource>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self
+            .state
+            .sessions
+            .iter()
+            .find(|row| row.session.id == session_id)
+        else {
+            return;
+        };
+        if !self.supports_images(&row.session) {
+            self.toast(ToastKind::Warning, "当前执行器不支持图片", cx);
+            return;
+        }
+        let remaining = MAX_IMAGES - self.draft_images.get(&session_id).map_or(0, Vec::len);
+        if remaining == 0 {
+            self.toast(ToastKind::Warning, "每条消息最多添加 6 张图片", cx);
+            return;
+        }
+        let save = cx.background_spawn(async move {
+            let mut images = Vec::new();
+            let mut warning = None;
+            match attachments::directory() {
+                Ok(directory) => {
+                    for source in sources {
+                        if images.len() == remaining {
+                            warning.get_or_insert("每条消息最多添加 6 张图片".into());
+                            break;
+                        }
+                        match source.save(&directory) {
+                            Ok(image) => images.push(image),
+                            Err(error) => {
+                                warning.get_or_insert(error.to_string());
+                            }
+                        }
+                    }
+                }
+                Err(error) => warning = Some(error.to_string()),
+            }
+            (images, warning)
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let (mut images, mut warning) = save.await;
+            let _ = view.update_in(cx, |view, _, cx| {
+                if view
+                    .state
+                    .sessions
+                    .iter()
+                    .any(|row| row.session.id == session_id)
+                {
+                    let draft = view.draft_images.entry(session_id.clone()).or_default();
+                    let accepted = images.len().min(MAX_IMAGES - draft.len());
+                    draft.extend(images.drain(..accepted));
+                    if !images.is_empty() {
+                        warning.get_or_insert("每条消息最多添加 6 张图片".into());
+                    }
+                    if let Some(warning) = warning.filter(|_| {
+                        view.conversation_visible()
+                            && view
+                                .state
+                                .active()
+                                .is_some_and(|row| row.session.id == session_id)
+                    }) {
+                        view.toast(ToastKind::Warning, warning, cx);
+                    }
+                    cx.notify();
+                }
+            });
+            for image in images {
+                let _ = fs::remove_file(image.path);
+            }
+        })
+        .detach();
+    }
+
     fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.conversation_visible() {
             return;
@@ -409,9 +647,15 @@ impl TetherWindow {
         let (Some(runtime), Some(row)) = (&self.runtime, self.state.active()) else {
             return;
         };
-        let input = &self.drafts[&row.session.id];
-        match self.state.submit_prompt(runtime, &input.read(cx).value()) {
+        let session_id = row.session.id.clone();
+        let input = &self.drafts[&session_id];
+        let images = self.draft_images.entry(session_id.clone()).or_default();
+        match self
+            .state
+            .submit_prompt_with_images(runtime, &input.read(cx).value(), images)
+        {
             Ok(true) => {
+                self.draft_images.remove(&session_id);
                 input.update(cx, |state, cx| {
                     state.set_value("", window, cx);
                     state.focus(window, cx);
@@ -475,123 +719,185 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let palette = Palette::current(cx);
-        let content = match &event.kind {
-            SessionEventKind::Prompt { text, .. } => div()
-                .when(!position.first, |el| el.mt_4())
-                .mb(px(6.))
-                .rounded(px(12.))
-                .border_1()
-                .border_color(palette.hairline)
-                .bg(palette.soft_bg)
-                .px(px(13.))
-                .py(px(12.))
-                .text_size(px(14.))
-                .line_height(px(19.))
-                .text_color(palette.text_body)
-                .child(text.clone())
-                .into_any_element(),
-            SessionEventKind::AssistantDelta { text } => self
-                .markdown(text, workspace, cx)
-                .when(!position.first, |el| el.mt(px(12.)))
-                .into_any_element(),
-            SessionEventKind::ThoughtDelta { text } => self
-                .disclosure(
-                    &event.id,
-                    Disclosure {
-                        icon: AppIcon::Sparkles,
-                        title: summary_line(text).unwrap_or("思考摘要"),
-                        tool_name: None,
-                        detail: text,
-                        status: if position.live {
-                            ("归纳中", palette.text_secondary)
-                        } else {
-                            ("已归纳", palette.text_secondary)
-                        },
-                        border: position.followed_by_disclosure,
-                    },
-                    window,
-                    cx,
-                )
-                .into_any_element(),
-            SessionEventKind::ToolCall {
-                tool_name,
-                summary,
-                ok,
-            } => self
-                .disclosure(
-                    &event.id,
-                    Disclosure {
-                        icon: AppIcon::Wrench,
-                        title: summary_line(summary)
-                            .filter(|line| line != tool_name)
-                            .unwrap_or_default(),
-                        tool_name: Some(tool_name),
-                        detail: summary,
-                        status: match ok {
-                            Some(true) => ("已完成", palette.status_ok),
-                            Some(false) => ("失败", cx.theme().danger),
-                            None if position.live => ("执行中", palette.accent),
-                            None => ("已结束", palette.text_secondary),
-                        },
-                        border: position.followed_by_disclosure,
-                    },
-                    window,
-                    cx,
-                )
-                .into_any_element(),
-            SessionEventKind::Completed {
-                summary,
-                changed_files,
-            } => v_flex()
-                .when(!position.has_reply && !summary.trim().is_empty(), |el| {
-                    el.mt_3().child(self.markdown(summary, workspace, cx))
-                })
-                .when(!changed_files.is_empty(), |el| {
-                    el.child(h_flex().mt(px(14.)).gap(px(8.)).flex_wrap().children(
-                        changed_files.iter().enumerate().map(|(index, path)| {
-                            let full = SharedString::from(path.clone());
-                            let name = Path::new(path)
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .unwrap_or(path);
+        let content =
+            match &event.kind {
+                SessionEventKind::Prompt { text, images, .. } => v_flex()
+                    .when(!position.first, |el| el.mt_4())
+                    .mb(px(6.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(palette.hairline)
+                    .bg(palette.soft_bg)
+                    .px(px(13.))
+                    .py(px(12.))
+                    .text_size(px(14.))
+                    .line_height(px(19.))
+                    .text_color(palette.text_body)
+                    .when(!text.trim().is_empty(), |el| el.child(text.clone()))
+                    .when(!images.is_empty(), |el| {
+                        el.child(
                             h_flex()
-                                .id(("changed-file", index))
-                                .gap_1p5()
-                                .max_w_full()
-                                .rounded(px(7.))
-                                .px(px(9.))
-                                .h(px(25.))
-                                .bg(palette.soft_bg)
-                                .text_color(palette.text_secondary)
-                                .child(Icon::new(AppIcon::FileText).size(px(12.)))
-                                .child(
-                                    Label::new(name.to_owned())
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(11.))
-                                        .font_family(cx.theme().mono_font_family.clone()),
-                                )
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(full.clone()).build(window, cx)
-                                })
-                        }),
-                    ))
-                })
-                .into_any_element(),
-            SessionEventKind::Failed { message } => Label::new(format!("执行失败：{message}"))
-                .mt_3()
-                .text_sm()
-                .text_color(cx.theme().danger)
-                .into_any_element(),
-            SessionEventKind::Cancelled => Label::new("已停止")
-                .mt_3()
-                .text_sm()
-                .text_color(palette.text_secondary)
-                .into_any_element(),
-        };
+                                .flex_wrap()
+                                .gap_2()
+                                .when(!text.trim().is_empty(), |el| el.mt_2())
+                                .children(images.iter().enumerate().map(|(index, image)| {
+                                    Self::prompt_image(index, image, palette)
+                                })),
+                        )
+                    })
+                    .into_any_element(),
+                SessionEventKind::AssistantDelta { text } => self
+                    .markdown(text, workspace, cx)
+                    .when(!position.first, |el| el.mt(px(12.)))
+                    .into_any_element(),
+                SessionEventKind::ThoughtDelta { text } => self
+                    .disclosure(
+                        &event.id,
+                        Disclosure {
+                            icon: AppIcon::Sparkles,
+                            title: summary_line(text).unwrap_or("思考摘要"),
+                            tool_name: None,
+                            detail: text,
+                            status: if position.live {
+                                ("归纳中", palette.text_secondary)
+                            } else {
+                                ("已归纳", palette.text_secondary)
+                            },
+                            border: position.followed_by_disclosure,
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                SessionEventKind::ToolCall {
+                    tool_name,
+                    summary,
+                    ok,
+                } => self
+                    .disclosure(
+                        &event.id,
+                        Disclosure {
+                            icon: AppIcon::Wrench,
+                            title: summary_line(summary)
+                                .filter(|line| line != tool_name)
+                                .unwrap_or_default(),
+                            tool_name: Some(tool_name),
+                            detail: summary,
+                            status: match ok {
+                                Some(true) => ("已完成", palette.status_ok),
+                                Some(false) => ("失败", cx.theme().danger),
+                                None if position.live => ("执行中", palette.accent),
+                                None => ("已结束", palette.text_secondary),
+                            },
+                            border: position.followed_by_disclosure,
+                        },
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                SessionEventKind::Completed {
+                    summary,
+                    changed_files,
+                } => v_flex()
+                    .when(!position.has_reply && !summary.trim().is_empty(), |el| {
+                        el.mt_3().child(self.markdown(summary, workspace, cx))
+                    })
+                    .when(!changed_files.is_empty(), |el| {
+                        el.child(h_flex().mt(px(14.)).gap(px(8.)).flex_wrap().children(
+                            changed_files.iter().enumerate().map(|(index, path)| {
+                                let full = SharedString::from(path.clone());
+                                let name = Path::new(path)
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or(path);
+                                h_flex()
+                                    .id(("changed-file", index))
+                                    .gap_1p5()
+                                    .max_w_full()
+                                    .rounded(px(7.))
+                                    .px(px(9.))
+                                    .h(px(25.))
+                                    .bg(palette.soft_bg)
+                                    .text_color(palette.text_secondary)
+                                    .child(Icon::new(AppIcon::FileText).size(px(12.)))
+                                    .child(
+                                        Label::new(name.to_owned())
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .font_family(cx.theme().mono_font_family.clone()),
+                                    )
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(full.clone()).build(window, cx)
+                                    })
+                            }),
+                        ))
+                    })
+                    .into_any_element(),
+                SessionEventKind::Failed { message } => Label::new(format!("执行失败：{message}"))
+                    .mt_3()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .into_any_element(),
+                SessionEventKind::Cancelled => Label::new("已停止")
+                    .mt_3()
+                    .text_sm()
+                    .text_color(palette.text_secondary)
+                    .into_any_element(),
+            };
         div()
             .id(SharedString::from(event.id.clone()))
             .child(content)
+    }
+
+    fn prompt_image(index: usize, image: &ImageAttachment, palette: Palette) -> AnyElement {
+        let path = image.path.clone();
+        let name: SharedString = image
+            .name
+            .clone()
+            .or_else(|| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "图片".into())
+            .into();
+        let unavailable = {
+            let name = name.clone();
+            move || {
+                h_flex()
+                    .max_w(px(190.))
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .bg(palette.inset_bg)
+                    .text_color(palette.text_secondary)
+                    .text_sm()
+                    .child(Icon::new(AppIcon::Image).size(px(14.)).flex_shrink_0())
+                    .child(div().min_w_0().truncate().child(name.clone()))
+                    .into_any_element()
+            }
+        };
+        if !path.is_file() {
+            return unavailable();
+        }
+        Button::new(("prompt-image", index))
+            .ghost()
+            .p_0()
+            .w(px(120.))
+            .h(px(90.))
+            .rounded(px(8.))
+            .overflow_hidden()
+            .accessibility_label(format!("打开图片 {name}"))
+            .child(
+                img(path.clone())
+                    .size_full()
+                    .rounded(px(8.))
+                    .object_fit(ObjectFit::Cover)
+                    .with_fallback(unavailable),
+            )
+            .on_click(move |_, _, cx| cx.open_with_system(&path))
+            .into_any_element()
     }
 
     fn disclosure(

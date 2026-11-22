@@ -60,6 +60,7 @@ declare_icons!(
         Cable,
         Ellipsis,
         FileText,
+        Image,
         Link,
         LockKeyhole,
         PanelLeftDashed,

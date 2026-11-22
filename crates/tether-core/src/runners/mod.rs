@@ -44,6 +44,7 @@ fn request() -> crate::RunnerRequest {
         workspace_path: "/work/测试目录".into(),
         access_mode: crate::AccessMode::ReadOnly,
         prompt: "核对 README\n列出测试".into(),
+        images: Vec::new(),
         model: Some("test-model".into()),
         thinking_level: Some("high".into()),
     }

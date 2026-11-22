@@ -1,9 +1,9 @@
 use crate::{
     runners::{shell_quote, AgyRunner, CodexRunner},
     storage::now_ms,
-    AccessMode, AgentRunner, CancellationToken, EventBus, RunnerError, RunnerEvent, RunnerInfo,
-    RunnerOutcome, RunnerRequest, RuntimeEvent, Session, SessionEvent, SessionEventKind,
-    SessionOrigin, SessionStatus, SqliteStore, StoreError, Workspace,
+    AccessMode, AgentRunner, CancellationToken, EventBus, ImageAttachment, RunnerError,
+    RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest, RuntimeEvent, Session, SessionEvent,
+    SessionEventKind, SessionOrigin, SessionStatus, SqliteStore, StoreError, Workspace,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -46,6 +46,10 @@ pub enum RuntimeError {
     SessionBusy(String),
     #[error("提示词不能为空")]
     EmptyPrompt,
+    #[error("Runner 不支持图片: {0}")]
+    ImagesNotSupported(String),
+    #[error("无法读取图片附件: {0:?}")]
+    InvalidAttachment(PathBuf),
     #[error("无法启动后台执行线程: {0}")]
     Worker(#[source] std::io::Error),
     #[error("Runner 返回了无效的增量事件")]
@@ -254,8 +258,18 @@ impl TetherRuntime {
         sender: impl Into<String>,
         prompt: impl Into<String>,
     ) -> Result<String, RuntimeError> {
+        self.send_prompt_with_images(session_id, sender, prompt, Vec::new())
+    }
+
+    pub fn send_prompt_with_images(
+        &self,
+        session_id: &str,
+        sender: impl Into<String>,
+        prompt: impl Into<String>,
+        mut images: Vec<ImageAttachment>,
+    ) -> Result<String, RuntimeError> {
         let prompt = prompt.into();
-        if prompt.trim().is_empty() {
+        if prompt.trim().is_empty() && images.is_empty() {
             return Err(RuntimeError::EmptyPrompt);
         }
         let mut state = self.inner.state.lock().unwrap();
@@ -264,6 +278,17 @@ impl TetherRuntime {
         }
         let session = state.session(session_id)?;
         let runner = self.runner(&session.runner_id)?;
+        if !images.is_empty() && !runner.supports_images() {
+            return Err(RuntimeError::ImagesNotSupported(session.runner_id));
+        }
+        for image in &mut images {
+            let invalid = || RuntimeError::InvalidAttachment(image.path.clone());
+            let path = std::path::absolute(&image.path).map_err(|_| invalid())?;
+            if path.to_str().is_none() || !path.is_file() || fs::File::open(&path).is_err() {
+                return Err(invalid());
+            }
+            image.path = path;
+        }
         let workspace = state.workspace(&session.workspace_id)?;
         if canonical_directory(&workspace.path)? != workspace.path {
             return Err(RuntimeError::WorkspacePathChanged(workspace.path));
@@ -278,6 +303,7 @@ impl TetherRuntime {
             model: session.model.clone(),
             thinking_level: session.thinking_level.clone(),
             prompt: prompt.clone(),
+            images: images.clone(),
         };
         let cancellation = CancellationToken::default();
         let worker_cancellation = cancellation.clone();
@@ -299,6 +325,7 @@ impl TetherRuntime {
             SessionEventKind::Prompt {
                 sender: sender.into(),
                 text: prompt,
+                images,
             },
             Some(SessionStatus::Running),
         )?;

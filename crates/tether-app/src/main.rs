@@ -1,5 +1,6 @@
 //! Tether macOS 原生桌面应用入口。
 
+mod attachments;
 mod icons;
 mod plugin_worker;
 mod state;

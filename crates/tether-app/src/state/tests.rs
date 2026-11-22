@@ -19,6 +19,10 @@ impl AgentRunner for TestRunner {
         "test"
     }
 
+    fn supports_images(&self) -> bool {
+        true
+    }
+
     fn detect(&self) -> RunnerInfo {
         RunnerInfo {
             id: self.id().into(),
@@ -26,6 +30,7 @@ impl AgentRunner for TestRunner {
             binary_path: None,
             available: true,
             detected_models: vec!["test-model".into()],
+            supports_images: self.supports_images(),
         }
     }
 
@@ -150,7 +155,9 @@ fn empty_console_follows_runtime_workspace_and_runner_changes() {
     let mut state = ConsoleState::load(&runtime).unwrap();
     assert!(state.active().is_none());
     assert!(state.workspaces.is_empty());
-    assert!(!state.submit_prompt(&runtime, "没有会话").unwrap());
+    assert!(!state
+        .submit_prompt_with_images(&runtime, "没有会话", &mut Vec::new())
+        .unwrap());
 
     let workspace = runtime
         .add_workspace(std::env::temp_dir(), AccessMode::ReadOnly)
@@ -225,13 +232,21 @@ fn selected_session_receives_prompts_and_other_sessions_keep_streaming() {
     let mut state = ConsoleState::load(&runtime).unwrap();
     state.select(&runtime, &first.id).unwrap();
 
-    assert!(!state.submit_prompt(&runtime, " \n ").unwrap());
-    assert!(state.submit_prompt(&runtime, "核对第一条").unwrap());
+    assert!(!state
+        .submit_prompt_with_images(&runtime, " \n ", &mut Vec::new())
+        .unwrap());
+    assert!(state
+        .submit_prompt_with_images(&runtime, "核对第一条", &mut Vec::new())
+        .unwrap());
     let (_, release_first) = running.recv_timeout(WAIT).unwrap();
-    assert!(!state.submit_prompt(&runtime, "重复提交").unwrap());
+    assert!(!state
+        .submit_prompt_with_images(&runtime, "重复提交", &mut Vec::new())
+        .unwrap());
 
     state.select(&runtime, &second.id).unwrap();
-    assert!(state.submit_prompt(&runtime, "核对第二条").unwrap());
+    assert!(state
+        .submit_prompt_with_images(&runtime, "核对第二条", &mut Vec::new())
+        .unwrap());
     let (_, release_second) = running.recv_timeout(WAIT).unwrap();
     for event in feed.try_iter() {
         state.apply_event(&runtime, event, true).unwrap();
@@ -378,10 +393,12 @@ fn external_brain_sessions_appear_live_and_resume_in_the_console() {
     let active = state.active().unwrap();
     assert!(!active.session.unread);
     assert!(matches!(&active.events()[0].kind,
-        SessionEventKind::Prompt { sender, text } if sender == "remote-test" && text == "远程发起"));
+        SessionEventKind::Prompt { sender, text, .. } if sender == "remote-test" && text == "远程发起"));
     assert!(matches!(&active.events()[1].kind,
         SessionEventKind::AssistantDelta { text } if text == "远程发起"));
-    assert!(!state.submit_prompt(&runtime, "重复提交").unwrap());
+    assert!(!state
+        .submit_prompt_with_images(&runtime, "重复提交", &mut Vec::new())
+        .unwrap());
     finish_first.send(()).unwrap();
     while state.active().unwrap().session.status == SessionStatus::Running {
         state
@@ -393,7 +410,9 @@ fn external_brain_sessions_appear_live_and_resume_in_the_console() {
         SessionStatus::Completed
     );
 
-    assert!(state.submit_prompt(&runtime, "本地接管续聊").unwrap());
+    assert!(state
+        .submit_prompt_with_images(&runtime, "本地接管续聊", &mut Vec::new())
+        .unwrap());
     let (second, finish_second) = running.recv_timeout(WAIT).unwrap();
     assert_ne!(second.request_id, first_id);
     assert_eq!(second.session_id, remote.id);
@@ -413,7 +432,7 @@ fn external_brain_sessions_appear_live_and_resume_in_the_console() {
     assert_eq!(state.sessions.len(), 2);
     assert!(active.events().iter().any(|event| {
         event.request_id.as_deref() == Some(&second.request_id)
-            && matches!(&event.kind, SessionEventKind::Prompt { sender, text }
+            && matches!(&event.kind, SessionEventKind::Prompt { sender, text, .. }
                 if sender == "你" && text == "本地接管续聊")
     }));
     assert!(active.events().iter().any(|event| {
@@ -421,4 +440,53 @@ fn external_brain_sessions_appear_live_and_resume_in_the_console() {
             && matches!(&event.kind, SessionEventKind::AssistantDelta { text }
                 if text == "本地接管续聊")
     }));
+}
+
+#[test]
+fn image_only_submission_clears_the_draft_only_after_acceptance() {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let (started, running) = mpsc::channel();
+    runtime.register_runner(Arc::new(TestRunner(started)));
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            "test",
+            SessionOrigin::Local,
+            "图片会话",
+            None,
+            None,
+        )
+        .unwrap();
+    let mut state = ConsoleState::load(&runtime).unwrap();
+    state.select(&runtime, &session.id).unwrap();
+    let path = directory.path().join("image.png");
+    let mut draft = vec![ImageAttachment {
+        path: path.clone(),
+        mime_type: "image/png".into(),
+        name: None,
+    }];
+    assert!(matches!(
+        state.submit_prompt_with_images(&runtime, "", &mut draft),
+        Err(RuntimeError::InvalidAttachment(_))
+    ));
+    assert_eq!(draft.len(), 1);
+
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+    let image = draft[0].clone();
+    assert!(state
+        .submit_prompt_with_images(&runtime, "", &mut draft)
+        .unwrap());
+    assert!(draft.is_empty());
+    assert_eq!(
+        state.active().unwrap().session.status,
+        SessionStatus::Running
+    );
+    let (request, release) = running.recv_timeout(WAIT).unwrap();
+    assert!(request.prompt.is_empty());
+    assert_eq!(request.images, [image]);
+    release.send(()).unwrap();
 }

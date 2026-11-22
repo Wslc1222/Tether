@@ -179,7 +179,7 @@ for raw in sys.stdin:
         .unwrap()
         .iter()
         .any(
-            |event| matches!(&event.kind, SessionEventKind::Prompt { sender, text }
+            |event| matches!(&event.kind, SessionEventKind::Prompt { sender, text, .. }
             if sender == "plugin:guarded" && text == "插件指令")
         ));
 
@@ -339,6 +339,7 @@ impl AgentRunner for SyntheticRunner {
             binary_path: None,
             available: true,
             detected_models: vec![],
+            supports_images: false,
         }
     }
 

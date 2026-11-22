@@ -9,6 +9,42 @@ fn output_from(lines: &str) -> mpsc::Receiver<io::Result<String>> {
 }
 
 #[test]
+fn turn_start_uses_native_local_images_with_or_without_text() {
+    use crate::ImageAttachment;
+
+    let mut request = request();
+    request.images = vec![
+        ImageAttachment {
+            path: "/tmp/截图.png".into(),
+            mime_type: "image/png".into(),
+            name: None,
+        },
+        ImageAttachment {
+            path: "/tmp/photo.jpg".into(),
+            mime_type: "image/jpeg".into(),
+            name: None,
+        },
+    ];
+    let images = [
+        json!({"type": "localImage", "path": "/tmp/截图.png"}),
+        json!({"type": "localImage", "path": "/tmp/photo.jpg"}),
+    ];
+    let message = turn_request(&request, "/work", "thread");
+    assert_eq!(message["method"], "turn/start");
+    let input = message["params"]["input"].as_array().unwrap();
+    assert_eq!(
+        input[0],
+        json!({"type": "text", "text": request.prompt, "text_elements": []})
+    );
+    assert_eq!(input[1..], images);
+    request.prompt = " \n ".into();
+    assert_eq!(
+        turn_request(&request, "/work", "thread")["params"]["input"],
+        json!(images)
+    );
+}
+
+#[test]
 fn streams_app_server_events_and_sends_read_only_turn_parameters() {
     // Codex 0.171.0 app-server 的 JSONL 消息结构。省略本测试无需读取的字段。
     let output = r#"

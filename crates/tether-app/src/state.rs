@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use tether_core::{
-    RunnerInfo, RuntimeError, RuntimeEvent, Session, SessionEvent, SessionEventKind, SessionOrigin,
-    SessionStatus, TetherRuntime, Workspace,
+    ImageAttachment, RunnerInfo, RuntimeError, RuntimeEvent, Session, SessionEvent,
+    SessionEventKind, SessionOrigin, SessionStatus, TetherRuntime, Workspace,
 };
 
 #[cfg(test)]
@@ -156,18 +156,22 @@ impl ConsoleState {
         }
     }
 
-    pub(crate) fn submit_prompt(
+    pub(crate) fn submit_prompt_with_images(
         &mut self,
         runtime: &TetherRuntime,
         text: &str,
+        images: &mut Vec<ImageAttachment>,
     ) -> Result<bool, RuntimeError> {
         let Some(row) = self.active_mut() else {
             return Ok(false);
         };
-        if row.session.status == SessionStatus::Running || text.trim().is_empty() {
+        if row.session.status == SessionStatus::Running
+            || (text.trim().is_empty() && images.is_empty())
+        {
             return Ok(false);
         }
-        runtime.send_prompt(&row.session.id, "你", text)?;
+        runtime.send_prompt_with_images(&row.session.id, "你", text, images.clone())?;
+        images.clear();
         row.session.status = SessionStatus::Running;
         row.save_error = None;
         Ok(true)

@@ -14,11 +14,15 @@ struct Call {
     finish: mpsc::Sender<Finish>,
 }
 
-struct MockRunner(mpsc::Sender<Call>);
+struct MockRunner(mpsc::Sender<Call>, bool);
 
 impl AgentRunner for MockRunner {
     fn id(&self) -> &'static str {
         "mock"
+    }
+
+    fn supports_images(&self) -> bool {
+        self.1
     }
 
     fn detect(&self) -> RunnerInfo {
@@ -28,6 +32,7 @@ impl AgentRunner for MockRunner {
             binary_path: None,
             available: true,
             detected_models: vec!["test-model".into()],
+            supports_images: self.supports_images(),
         }
     }
 
@@ -74,8 +79,56 @@ impl AgentRunner for MockRunner {
 fn runtime() -> (TetherRuntime, mpsc::Receiver<Call>) {
     let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
     let (started, calls) = mpsc::channel();
-    runtime.register_runner(Arc::new(MockRunner(started)));
+    runtime.register_runner(Arc::new(MockRunner(started, false)));
     (runtime, calls)
+}
+
+#[test]
+fn image_only_prompt_is_persisted_and_validated_before_starting_the_runner() {
+    let (runtime, _) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let mut image = ImageAttachment {
+        path: directory.path().join("截图.png"),
+        mime_type: "image/png".into(),
+        name: Some("截图.png".into()),
+    };
+    assert!(matches!(
+        runtime.send_prompt_with_images(&session.id, "你", "", vec![image.clone()]),
+        Err(RuntimeError::ImagesNotSupported(id)) if id == "mock"
+    ));
+    let (started, calls) = mpsc::channel();
+    runtime.register_runner(Arc::new(MockRunner(started, true)));
+    for path in [&image.path, directory.path()] {
+        assert!(matches!(
+            runtime.send_prompt_with_images(
+                &session.id, "你", "", vec![ImageAttachment { path: path.to_owned(), ..image.clone() }]
+            ),
+            Err(RuntimeError::InvalidAttachment(invalid)) if invalid == path
+        ));
+    }
+    assert!(runtime.session_timeline(&session.id).unwrap().1.is_empty());
+
+    fs::write(&image.path, b"\x89PNG\r\n\x1a\n").unwrap();
+    image.path = std::path::absolute(&image.path).unwrap();
+    let events = runtime.subscribe();
+    let request_id = runtime
+        .send_prompt_with_images(&session.id, "你", "", vec![image.clone()])
+        .unwrap();
+    let call = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(call.request.request_id, request_id);
+    assert!(call.request.prompt.is_empty());
+    assert_eq!(call.request.images, [image.clone()]);
+    let (_, history) = runtime.session_timeline(&session.id).unwrap();
+    assert!(
+        matches!(&history[0].kind, SessionEventKind::Prompt { text, images, .. }
+        if text.is_empty() && images == &[image])
+    );
+    call.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &session.id, SessionStatus::Completed);
 }
 
 fn next_event(
@@ -166,7 +219,7 @@ fn parallel_sessions_stream_to_every_subscriber_and_resume_with_native_id() {
     let stored = runtime.list_session_events(&first.id).unwrap();
     assert_eq!(stored.len(), 3);
     assert!(matches!(&stored[0].kind,
-        SessionEventKind::Prompt { sender, text } if sender == "本地" && text == "读取 README"
+        SessionEventKind::Prompt { sender, text, .. } if sender == "本地" && text == "读取 README"
     ));
     for subscriber in [&left, &right] {
         next_event(subscriber, |event| {

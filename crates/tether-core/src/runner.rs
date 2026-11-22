@@ -1,5 +1,5 @@
 pub use crate::process::CancellationToken;
-use crate::{AccessMode, SessionEventKind};
+use crate::{AccessMode, ImageAttachment, SessionEventKind};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use thiserror::Error;
@@ -26,6 +26,8 @@ pub struct RunnerInfo {
     pub binary_path: Option<PathBuf>,
     pub available: bool,
     pub detected_models: Vec<String>,
+    #[serde(default)]
+    pub supports_images: bool,
 }
 
 /// 发起或续接一次本地 CLI 执行的统一请求。
@@ -37,6 +39,8 @@ pub struct RunnerRequest {
     pub workspace_path: PathBuf,
     pub access_mode: AccessMode,
     pub prompt: String,
+    #[serde(default)]
+    pub images: Vec<ImageAttachment>,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
 }
@@ -62,6 +66,9 @@ pub enum RunnerOutcome {
 pub trait AgentRunner: Send + Sync {
     fn id(&self) -> &'static str;
     fn detect(&self) -> RunnerInfo;
+    fn supports_images(&self) -> bool {
+        false
+    }
     /// 在后台线程执行一轮对话。收到取消信号或 emit 返回错误时应尽快退出。
     fn run(
         &self,

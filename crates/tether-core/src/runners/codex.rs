@@ -29,6 +29,10 @@ impl AgentRunner for CodexRunner {
         "codex"
     }
 
+    fn supports_images(&self) -> bool {
+        true
+    }
+
     fn detect(&self) -> RunnerInfo {
         let binary_path = binary_path();
         let detected_models = env::var_os("CODEX_HOME")
@@ -43,6 +47,7 @@ impl AgentRunner for CodexRunner {
             available: binary_path.is_some(),
             binary_path,
             detected_models,
+            supports_images: self.supports_images(),
         }
     }
 
@@ -290,6 +295,16 @@ fn thread_request(request: &RunnerRequest, cwd: &str) -> Value {
 }
 
 fn turn_request(request: &RunnerRequest, cwd: &str, thread_id: &str) -> Value {
+    let mut input = Vec::new();
+    if !request.prompt.trim().is_empty() {
+        input.push(json!({"type": "text", "text": request.prompt, "text_elements": []}));
+    }
+    input.extend(
+        request
+            .images
+            .iter()
+            .map(|image| json!({"type": "localImage", "path": image.path})),
+    );
     let sandbox = match request.access_mode {
         AccessMode::ReadOnly => json!({"type": "readOnly", "networkAccess": false}),
         AccessMode::AutoExecute => json!({
@@ -302,7 +317,7 @@ fn turn_request(request: &RunnerRequest, cwd: &str, thread_id: &str) -> Value {
     };
     json!({"id": "turn", "method": "turn/start", "params": {
         "threadId": thread_id,
-        "input": [{"type": "text", "text": request.prompt, "text_elements": []}],
+        "input": input,
         "cwd": cwd,
         "approvalPolicy": "never",
         "sandboxPolicy": sandbox,

@@ -13,7 +13,7 @@ pub mod storage;
 pub mod workspace;
 
 pub use bus::{EventBus, RuntimeEvent};
-pub use event::{SessionEvent, SessionEventKind};
+pub use event::{ImageAttachment, SessionEvent, SessionEventKind};
 pub use runner::{
     AgentRunner, CancellationToken, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
     RunnerRequest,
