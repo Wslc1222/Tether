@@ -363,7 +363,11 @@ impl TetherWindow {
         cx.notify();
     }
 
-    fn show_view(&mut self, view: View, window: &Window, cx: &mut Context<Self>) {
+    fn show_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if view == View::BrainWeb && self.view != View::BrainWeb {
+            window.blur(cx);
+        }
         self.view = view;
         self.session_form = None;
         if view == View::Command {

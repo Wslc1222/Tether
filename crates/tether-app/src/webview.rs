@@ -1,21 +1,27 @@
 //! 大脑网页的 macOS 原生视图。所有 AppKit / WebKit 操作都在主线程进行。
 
-use std::{cell::RefCell, io, path::PathBuf, process::Command};
+use std::{
+    cell::{Cell, RefCell},
+    io,
+    path::PathBuf,
+    process::Command,
+};
 
+use block2::{DynBlock, RcBlock};
 use gpui_kit::{px, Bounds, Pixels, Window};
 use objc2::{
     define_class, msg_send, rc::Retained, runtime::ProtocolObject, sel, DefinedClass,
     MainThreadMarker, MainThreadOnly,
 };
-use objc2_app_kit::NSView;
+use objc2_app_kit::{NSModalResponseOK, NSOpenPanel, NSView};
 use objc2_foundation::{
-    NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURLRequest, NSURL,
+    NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURLRequest, NSURL,
 };
 use objc2_web_kit::{
-    WKContentWorld, WKNavigation, WKNavigationAction, WKNavigationDelegate, WKScriptMessage,
-    WKScriptMessageHandler, WKUIDelegate, WKUserContentController, WKUserScript,
-    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
-    WKWindowFeatures,
+    WKContentWorld, WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationDelegate,
+    WKOpenPanelParameters, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate,
+    WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+    WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tether_brains::BrainWebPresentation;
@@ -62,6 +68,39 @@ define_class!(
             // WebKit 在主线程调用委托。保留新窗口请求的原始方法和请求头。
             unsafe { view.loadRequest(&action.request()) };
             None
+        }
+
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn run_open_panel(
+            &self,
+            view: &WKWebView,
+            parameters: &WKOpenPanelParameters,
+            _frame: &WKFrameInfo,
+            completion_handler: &DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
+        ) {
+            let panel = NSOpenPanel::openPanel(self.mtm());
+            // SAFETY: WebKit 在主线程传入当前文件输入控件的参数。
+            unsafe {
+                panel.setAllowsMultipleSelection(parameters.allowsMultipleSelection());
+                panel.setCanChooseDirectories(parameters.allowsDirectories());
+            }
+
+            // 面板结束时释放持有的面板和 WebKit 回调，并在调用前取走它们。
+            let pending = Cell::new(Some((panel.clone(), completion_handler.copy())));
+            let on_close = RcBlock::new(move |response| {
+                if let Some((panel, completion_handler)) = pending.take() {
+                    let urls = (response == NSModalResponseOK).then(|| panel.URLs());
+                    let urls_ptr = urls.as_ref().map_or(std::ptr::null_mut(), |urls| {
+                        Retained::as_ptr(urls).cast_mut()
+                    });
+                    completion_handler.call((urls_ptr,));
+                }
+            });
+            if let Some(window) = view.window() {
+                panel.beginSheetModalForWindow_completionHandler(&window, &on_close);
+            } else {
+                panel.beginWithCompletionHandler(&on_close);
+            }
         }
     }
 

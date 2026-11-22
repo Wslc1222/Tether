@@ -9,7 +9,10 @@ mod ui;
 #[cfg(target_os = "macos")]
 mod webview;
 
-use gpui_kit::*;
+use gpui_kit::{
+    base::input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
+    *,
+};
 use icons::AppAssets;
 #[cfg(target_os = "macos")]
 use std::{
@@ -36,7 +39,7 @@ fn main() {
             component::set_locale("zh-CN");
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-            cx.set_menus([Menu::new("Tether").items([MenuItem::action("退出 Tether", Quit)])]);
+            set_app_menus(cx);
 
             let bounds = Bounds::centered(None, size(px(1120.), px(720.)), cx);
             open_window(
@@ -63,6 +66,21 @@ fn main() {
         });
 }
 
+fn set_app_menus(cx: &App) {
+    cx.set_menus([
+        Menu::new("Tether").items([MenuItem::action("退出 Tether", Quit)]),
+        Menu::new("编辑").items([
+            MenuItem::os_action("撤销", Undo, OsAction::Undo),
+            MenuItem::os_action("重做", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("剪切", Cut, OsAction::Cut),
+            MenuItem::os_action("复制", Copy, OsAction::Copy),
+            MenuItem::os_action("粘贴", Paste, OsAction::Paste),
+            MenuItem::os_action("全选", SelectAll, OsAction::SelectAll),
+        ]),
+    ]);
+}
+
 #[cfg(target_os = "macos")]
 fn augmented_path(
     path: Option<&OsStr>,
@@ -87,8 +105,62 @@ fn augmented_path(
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::augmented_path;
+    use super::{augmented_path, set_app_menus};
+    use gpui_kit::{
+        component::input::{Textarea, TextareaState},
+        px, size, AppContext, ClipboardItem, Context, Entity, IntoElement, KeyDownEvent, Keystroke,
+        OsAction, OwnedMenuItem, PlatformInput, Render, TestAppContext, Window,
+    };
     use std::{ffi::OsStr, path::Path};
+
+    #[gpui_kit::test]
+    fn edit_menu_keeps_textarea_paste_single_and_consumed(cx: &mut TestAppContext) {
+        struct Composer(Entity<TextareaState>);
+
+        impl Render for Composer {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                Textarea::new(&self.0)
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            set_app_menus(cx);
+            let menus = cx.get_menus().unwrap();
+            let edit_menu = menus.iter().find(|menu| menu.name == "编辑").unwrap();
+            assert!(edit_menu.items.iter().any(|item| matches!(
+                item,
+                OwnedMenuItem::Action {
+                    os_action: Some(OsAction::Paste),
+                    ..
+                }
+            )));
+        });
+
+        let handle = cx.open_window(size(px(400.), px(200.)), |window, cx| {
+            let input = cx.new(|cx| {
+                let input = TextareaState::new(window, cx);
+                input.focus(window, cx);
+                input
+            });
+            Composer(input)
+        });
+        cx.write_to_clipboard(ClipboardItem::new_string("粘贴一次".into()));
+        cx.update_window(handle.into(), |root, window, cx| {
+            let result = window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: Keystroke::parse("cmd-v").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            assert!(!result.propagate);
+            let composer = root.downcast::<Composer>().unwrap();
+            assert_eq!(composer.read(cx).0.read(cx).value(), "粘贴一次");
+        })
+        .unwrap();
+    }
 
     #[test]
     fn appends_missing_directories_in_order() {

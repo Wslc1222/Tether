@@ -80,10 +80,12 @@ mod macos {
                 assert!(view.session_list_visible());
                 view.toggle_web_sessions(cx);
                 assert!(!view.session_list_visible());
-                view.show_view(View::Settings, window, cx);
+                view.focus_workspace_path(window, cx);
                 assert!(view.session_list_visible());
+                assert!(window.focused(cx).is_some());
                 view.show_view(View::BrainWeb, window, cx);
                 assert!(!view.session_list_visible());
+                assert!(window.focused(cx).is_none());
                 view.toggle_web_sessions(cx);
                 assert!(view.session_list_visible());
 
