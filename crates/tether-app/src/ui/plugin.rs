@@ -638,6 +638,9 @@ impl PluginRenderer<'_, '_> {
         let declared = declared.map(str::to_owned);
         let options = options.to_vec();
         let view = self.cx.weak_entity();
+        let overlay_view = view.clone();
+        let overlay_key = SharedString::from(format!("plugin/{slot:?}/{plugin}/{path}"));
+        let menu_key = overlay_key.clone();
         let compact = matches!(slot, PluginSlot::LeftRail | PluginSlot::StatusBar);
         Button::new(path.clone())
             .outline()
@@ -662,7 +665,8 @@ impl PluginRenderer<'_, '_> {
                             .flex_shrink_0(),
                     ),
             )
-            .dropdown_menu(move |menu, _, _| {
+            .dropdown_menu(move |menu, _, cx| {
+                TetherWindow::clear_overlay_on_menu_release(view.clone(), menu_key.clone(), cx);
                 options.iter().fold(
                     menu.min_w(px(144.)).max_w(px(320.)).scrollable(true),
                     |menu, option| {
@@ -706,6 +710,11 @@ impl PluginRenderer<'_, '_> {
                         )
                     },
                 )
+            })
+            .on_open_change(move |open, _, cx| {
+                let _ = overlay_view.update(cx, |view, cx| {
+                    view.set_overlay_open(overlay_key.clone(), *open, cx);
+                });
             })
             .into_any_element()
     }

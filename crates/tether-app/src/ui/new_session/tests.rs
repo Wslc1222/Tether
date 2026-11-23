@@ -129,9 +129,15 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
 
     let model = visual.debug_bounds("模型").unwrap();
     visual.simulate_click(model.center(), Default::default());
+    handle
+        .update(cx, |view, _, _| {
+            assert!(view.open_overlays.contains("模型"))
+        })
+        .unwrap();
     visual.simulate_keystrokes("down enter");
     handle
         .update(cx, |view, _, _| {
+            assert!(view.open_overlays.is_empty());
             let draft = view.session_draft.as_ref().unwrap();
             assert_eq!(draft.options.model.as_deref(), Some("test-model"));
             assert_eq!(draft.options.thinking_level, None);
@@ -153,7 +159,20 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
 
     let thinking = visual.debug_bounds("思考程度").unwrap();
     visual.simulate_click(thinking.center(), Default::default());
+    handle
+        .update(cx, |view, _, _| {
+            assert!(view.open_overlays.contains("思考程度"));
+        })
+        .unwrap();
+    visual.simulate_keystrokes("escape");
+    handle
+        .update(cx, |view, _, _| assert!(view.open_overlays.is_empty()))
+        .unwrap();
+    visual.simulate_click(thinking.center(), Default::default());
     visual.simulate_keystrokes("down enter");
+    handle
+        .update(cx, |view, _, _| assert!(view.open_overlays.is_empty()))
+        .unwrap();
     let send = visual.debug_bounds("composer-action").unwrap();
     visual.simulate_click(send.center(), Default::default());
 
@@ -289,6 +308,20 @@ fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut Test
                 Some("请先选择思考程度"),
             );
         })
+        .unwrap();
+
+    let thinking = visual.debug_bounds("思考程度").unwrap();
+    visual.simulate_click(thinking.center(), Default::default());
+    handle
+        .update(cx, |view, _, cx| {
+            assert!(view.open_overlays.contains("思考程度"));
+            view.state.runners.clear();
+            cx.notify();
+        })
+        .unwrap();
+    assert!(visual.debug_bounds("思考程度").is_none());
+    handle
+        .update(cx, |view, _, _| assert!(view.open_overlays.is_empty()))
         .unwrap();
 }
 

@@ -12,7 +12,7 @@ pub(crate) struct Palette {
     pub(super) canvas_bg: Hsla,
     pub(super) surface_bg: Hsla,
     pub(super) soft_bg: Hsla,
-    pub(super) inset_bg: Hsla,
+    pub(crate) inset_bg: Hsla,
     pub(super) hairline: Hsla,
     pub(super) control_border: Hsla,
     pub(super) text_primary: Hsla,

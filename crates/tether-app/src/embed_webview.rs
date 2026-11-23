@@ -483,6 +483,9 @@ impl EmbedSlot {
                     return;
                 }
                 let mut host = host.borrow_mut();
+                if host.occluded {
+                    window.paint_quad(gpui_kit::fill(bounds, palette.inset_bg));
+                }
                 if host.clip.is_none() {
                     let Some(gpui_view) = gpui_native_view(window) else {
                         return;
@@ -521,6 +524,7 @@ impl EmbedSlot {
 
 #[derive(Default)]
 pub(crate) struct EmbedWebViewHost {
+    occluded: bool,
     viewport: Option<Bounds<Pixels>>,
     clip: Option<(Retained<NSView>, Retained<EmbedClipContainer>)>,
     shown: Vec<Rc<EmbedWebView>>,
@@ -529,7 +533,8 @@ pub(crate) struct EmbedWebViewHost {
 }
 
 impl EmbedWebViewHost {
-    pub(crate) fn begin_frame(&mut self) {
+    pub(crate) fn begin_frame(&mut self, occluded: bool) {
+        self.occluded = occluded;
         self.viewport = None;
         for view in &self.shown {
             view.active.set(false);
@@ -598,7 +603,11 @@ impl EmbedWebViewHost {
 
     fn finish_views(&mut self, restore_focus: impl FnOnce()) {
         let mut restore_focus = Some(restore_focus);
-        for web in self.shown.drain(..).filter(|web| !web.active.get()) {
+        for web in self.shown.drain(..) {
+            let active = web.active.get();
+            if active && !self.occluded {
+                continue;
+            }
             if web
                 .view
                 .window()
@@ -610,11 +619,13 @@ impl EmbedWebViewHost {
                     restore();
                 }
             }
-            web.view.setHidden(true);
+            if !active {
+                web.view.setHidden(true);
+            }
         }
         std::mem::swap(&mut self.shown, &mut self.painting);
         if let Some((_, clip)) = &self.clip {
-            let hide = self.shown.is_empty();
+            let hide = self.occluded || self.shown.is_empty();
             if clip.isHidden() != hide {
                 clip.setHidden(hide);
             }
@@ -818,7 +829,7 @@ pub(crate) mod tests {
         ));
         let viewport = Bounds::new(point(px(14.), px(30.)), size(px(290.), px(140.)));
         let widget = Bounds::new(point(px(32.), px(10.)), size(px(240.), px(120.)));
-        host.begin_frame();
+        host.begin_frame(false);
         host.set_viewport(viewport);
         host.show(&web, widget, viewport, light);
         host.finish_views(|| panic!("首帧不需要恢复焦点"));
@@ -840,13 +851,67 @@ pub(crate) mod tests {
         let editor = NSTextView::initWithFrame(NSTextView::alloc(mtm), NSRect::ZERO);
         web.view.addSubview(&editor);
         assert!(window.makeFirstResponder(Some(&editor)));
-        host.begin_frame();
+        host.begin_frame(false);
         host.finish_views(|| {
             window.makeFirstResponder(Some(&gpui));
         });
         assert!(web.view.isHidden());
         assert!(clip.isHidden());
         assert_eq!(window.firstResponder().as_deref(), Some(&**gpui));
+        window.close();
+    }
+
+    #[allow(dead_code)] // 由 webview_focus 在主线程调用。
+    pub(crate) fn embedded_html_preserves_webview_while_occluded() {
+        let mtm = MainThreadMarker::new().unwrap();
+        let window = native_test_window(mtm);
+        let content = window.contentView().unwrap();
+        let gpui = NSTextView::initWithFrame(NSTextView::alloc(mtm), content.bounds());
+        let gpui = gpui.into_super().into_super();
+        content.addSubview(&gpui);
+        let mut host = EmbedWebViewHost::default();
+        host.attach(gpui.clone());
+        let clip = host.clip.as_ref().unwrap().1.clone();
+        let palette = Palette::new(false);
+        let web = Rc::new(EmbedWebView::new(
+            "<title>浮层测试</title>".into(),
+            palette,
+            Some(gpui.clone()),
+            None,
+            mtm,
+        ));
+        let view = Rc::downgrade(&web);
+        let native = Retained::as_ptr(&web.view);
+        let viewport = Bounds::new(point(px(14.), px(30.)), size(px(290.), px(140.)));
+        let bounds = Bounds::new(point(px(32.), px(40.)), size(px(240.), px(120.)));
+        let paint = |host: &mut EmbedWebViewHost, web: &Rc<EmbedWebView>, occluded| {
+            host.begin_frame(occluded);
+            host.set_viewport(viewport);
+            host.show(web, bounds, viewport, palette);
+            host.finish_views(|| assert!(window.makeFirstResponder(Some(&gpui))));
+        };
+        paint(&mut host, &web, false);
+        assert!(!clip.isHidden());
+        let frame = web.view.frame();
+        window.makeKeyAndOrderFront(None);
+        let editor = NSTextView::initWithFrame(NSTextView::alloc(mtm), NSRect::ZERO);
+        web.view.addSubview(&editor);
+        assert!(window.makeFirstResponder(Some(&editor)));
+
+        paint(&mut host, &web, true);
+        drop(web);
+        assert!(clip.isHidden());
+        assert_eq!(window.firstResponder().as_deref(), Some(&**gpui));
+        let web = view.upgrade().expect("遮挡时宿主应保留 WebView");
+        assert!(!web.view.isHidden());
+        assert!(web.view.isDescendantOf(&clip));
+        assert_eq!(Retained::as_ptr(&web.view), native);
+
+        paint(&mut host, &web, false);
+        assert!(!web.view.isHiddenOrHasHiddenAncestor());
+        assert!(web.view.isDescendantOf(&clip));
+        assert_eq!(web.view.frame(), frame);
+        assert_eq!(Retained::as_ptr(&host.shown[0].view), native);
         window.close();
     }
 

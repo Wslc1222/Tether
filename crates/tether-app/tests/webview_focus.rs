@@ -49,6 +49,10 @@ fn main() {
                 embed_webview::tests::embedded_html_clips_and_restores_focus,
             ),
             (
+                "embedded_html_preserves_webview_while_occluded",
+                embed_webview::tests::embedded_html_preserves_webview_while_occluded,
+            ),
+            (
                 "expanded_html_window_releases_its_webview_on_close",
                 embed_webview::tests::expanded_html_window_releases_its_webview_on_close,
             ),

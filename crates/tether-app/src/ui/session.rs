@@ -394,6 +394,7 @@ impl TetherWindow {
     fn session_sort_control(&self, cx: &Context<Self>) -> Stateful<Div> {
         let current = self.session_sort_mode;
         let view = cx.weak_entity();
+        let overlay_view = view.clone();
         div()
             .id("session-sort-tooltip")
             .tooltip(|window, cx| {
@@ -408,7 +409,8 @@ impl TetherWindow {
                     .accessibility_label("排序方式")
                     .debug_selector(|| "session-sort".into())
                     .text_color(Palette::current(cx).text_secondary)
-                    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
+                        Self::clear_overlay_on_menu_release(view.clone(), "session-sort", cx);
                         for mode in SessionSortMode::ALL {
                             let view = view.clone();
                             let item = PopupMenuItem::new(mode.label())
@@ -423,6 +425,11 @@ impl TetherWindow {
                             menu = menu.item(item);
                         }
                         menu
+                    })
+                    .on_open_change(move |open, _, cx| {
+                        let _ = overlay_view.update(cx, |view, cx| {
+                            view.set_overlay_open("session-sort", *open, cx);
+                        });
                     }),
             )
     }

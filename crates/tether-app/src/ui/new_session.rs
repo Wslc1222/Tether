@@ -198,6 +198,8 @@ impl TetherWindow {
         let mut images = self.draft_images.remove(&draft.id).unwrap_or_default();
         self.drafts.remove(&draft.id);
         self.session_draft = None;
+        self.open_overlays.clear();
+        self.open_session_menu = None;
         self.state.select_created(session);
         let result = self
             .state
@@ -611,6 +613,7 @@ fn composer_choice(
     let selected = selected.map(str::to_owned);
     let id = id.to_owned();
     let view = cx.weak_entity();
+    let overlay_view = view.clone();
     let update = Rc::new(update);
     let restore_focus = {
         let view = view.clone();
@@ -626,7 +629,8 @@ fn composer_choice(
     control
         .child(
             trigger
-                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, cx| {
+                    TetherWindow::clear_overlay_on_menu_release(view.clone(), label, cx);
                     options.iter().fold(
                         menu.min_w(px(160.)).scrollable(true),
                         |menu, (value, label)| {
@@ -651,6 +655,9 @@ fn composer_choice(
                     )
                 })
                 .on_open_change(move |open, window, cx| {
+                    let _ = overlay_view.update(cx, |view, cx| {
+                        view.set_overlay_open(label, *open, cx);
+                    });
                     if !open {
                         // 等待菜单的 DismissEvent 和本次点击的焦点处理结束。
                         window.defer(cx, restore_focus.clone());

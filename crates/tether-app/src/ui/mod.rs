@@ -30,6 +30,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         input::{InputEvent, InputState, TextareaState},
         label::Label,
+        menu::PopupMenu,
         tooltip::Tooltip,
         Icon,
     },
@@ -172,6 +173,7 @@ pub(crate) struct TetherWindow {
     workspace_session_limits: HashMap<String, usize>,
     session_sort_mode: SessionSortMode,
     workspace_session_order: WorkspaceSessionOrder,
+    open_overlays: HashSet<SharedString>,
     open_session_menu: Option<String>,
     session_turn_limits: HashMap<String, usize>,
     drafts: HashMap<String, Entity<TextareaState>>,
@@ -340,6 +342,7 @@ impl TetherWindow {
             workspace_session_limits: HashMap::new(),
             session_sort_mode: SessionSortMode::default(),
             workspace_session_order: WorkspaceSessionOrder::new(),
+            open_overlays: HashSet::new(),
             open_session_menu: None,
             session_turn_limits: HashMap::new(),
             drafts: HashMap::new(),
@@ -620,12 +623,44 @@ impl TetherWindow {
         cx.notify();
     }
 
+    fn set_overlay_open(
+        &mut self,
+        key: impl Into<SharedString>,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let was_empty = self.open_overlays.is_empty();
+        if open {
+            self.open_overlays.insert(key.into());
+        } else {
+            self.open_overlays.remove(&key.into());
+        }
+        if was_empty != self.open_overlays.is_empty() {
+            cx.notify();
+        }
+    }
+
+    fn clear_overlay_on_menu_release(
+        view: WeakEntity<Self>,
+        key: impl Into<SharedString>,
+        cx: &Context<PopupMenu>,
+    ) {
+        let key = key.into();
+        // 执行器或插件更新可能在菜单打开时移除触发按钮，跳过关闭回调。
+        cx.on_release(move |_, cx| {
+            let _ = view.update(cx, |view, cx| view.set_overlay_open(key, false, cx));
+        })
+        .detach();
+    }
+
     fn set_view(&mut self, view: View, _window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         if view == View::BrainWeb && self.view != View::BrainWeb {
             _window.blur(cx);
         }
         self.view = view;
+        self.open_overlays.clear();
+        self.open_session_menu = None;
         #[cfg(target_os = "macos")]
         if view != View::BrainWeb {
             self.brain_web.hide(_window, view);
@@ -930,9 +965,10 @@ impl Render for TetherWindow {
         #[cfg(target_os = "macos")]
         let root = root.child({
             let host = self.embed_webviews.clone();
+            let overlay_open = !self.open_overlays.is_empty() || self.open_session_menu.is_some();
             canvas(
                 |_, _, _| (),
-                move |_, (), _, _| host.borrow_mut().begin_frame(),
+                move |_, (), _, _| host.borrow_mut().begin_frame(overlay_open),
             )
             .absolute()
         });
