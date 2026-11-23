@@ -3,6 +3,21 @@
 #[allow(dead_code)]
 mod webview;
 
+#[cfg(target_os = "macos")]
+#[path = "../src/ui/palette.rs"]
+#[allow(dead_code, unused_imports)]
+mod palette;
+
+#[cfg(target_os = "macos")]
+mod ui {
+    pub(crate) use crate::palette;
+}
+
+#[cfg(target_os = "macos")]
+#[path = "../src/embed_webview.rs"]
+#[allow(dead_code)]
+mod embed_webview;
+
 // AppKit 和 WebKit 要求在进程主线程上创建窗口和视图。
 fn main() {
     #[cfg(target_os = "macos")]
@@ -13,6 +28,9 @@ fn main() {
             webview_focus_bypasses_gpui_key_equivalents,
         };
 
+        let filter = std::env::args()
+            .skip(1)
+            .find(|argument| !argument.starts_with('-'));
         for (name, test) in [
             (
                 "hiding_webview_restores_gpui_first_responder",
@@ -26,7 +44,22 @@ fn main() {
                 "webview_arrows_move_caret_without_inserting_text",
                 webview_arrows_move_caret_without_inserting_text,
             ),
+            (
+                "embedded_html_clips_and_restores_focus",
+                embed_webview::tests::embedded_html_clips_and_restores_focus,
+            ),
+            (
+                "expanded_html_window_releases_its_webview_on_close",
+                embed_webview::tests::expanded_html_window_releases_its_webview_on_close,
+            ),
+            (
+                "embedded_html_sandbox_runs_widgets_and_reports_height",
+                embed_webview::tests::embedded_html_sandbox_runs_widgets_and_reports_height,
+            ),
         ] {
+            if filter.as_ref().is_some_and(|filter| !name.contains(filter)) {
+                continue;
+            }
             objc2::rc::autoreleasepool(|_| test());
             println!("test {name} ... ok");
         }

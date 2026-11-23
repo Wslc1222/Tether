@@ -7,6 +7,8 @@ authors.workspace = true
 
 [dependencies]
 gpui-kit = "=0.10.0"
+markdown = "1"
+regex = "1"
 serde_json.workspace = true
 serde.workspace = true
 tether-brains = { path = "../tether-brains" }
@@ -26,8 +28,8 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSView", "NSWindow",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
-    "NSBundle", "NSDictionary", "NSError", "NSGeometry", "NSObject", "NSString", "NSURL",
-    "NSURLRequest", "NSUserDefaults",
+    "NSBundle", "NSDictionary", "NSError", "NSGeometry", "NSKeyValueCoding", "NSObject", "NSString", "NSURL",
+    "NSNotification", "NSURLRequest", "NSUserDefaults",
 ] }
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = [
     "std", "block2", "UNNotification", "UNNotificationContent",

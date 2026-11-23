@@ -1,6 +1,8 @@
 use std::{
+    borrow::Cow,
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
+    sync::LazyLock,
 };
 
 use gpui_kit::{
@@ -20,6 +22,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
+use regex::Regex;
 use url::{ParseError, Url};
 
 use crate::icons::AppIcon;
@@ -96,6 +99,64 @@ struct CodeBlock {
     code: SharedString,
     offset: usize,
     closed: bool,
+}
+
+fn normalize_embeds(source: &str) -> Cow<'_, str> {
+    static OPEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)^<agent-embed(?:\s+[^\s=/>"']+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*?\s+src="([^"\r\n]+)""#)
+            .expect("内嵌标签语法有效")
+    });
+    static CLOSE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^\s*</agent-embed>").expect("内嵌标签闭合语法有效"));
+    const TAG: &str = "<agent-embed";
+    if !source.match_indices('<').any(|(start, _)| {
+        source
+            .get(start..start + TAG.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TAG))
+    }) {
+        return Cow::Borrowed(source);
+    }
+    // 关闭块级 HTML，避免独立标签吞掉同一段里的正文或紧随其后的围栏。
+    // Markdown 仍负责识别围栏、行内代码、转义和合法的 HTML 标签边界。
+    let mut options = markdown::ParseOptions::gfm();
+    options.constructs.html_flow = false;
+    let Ok(root) = markdown::to_mdast(source, &options) else {
+        return Cow::Borrowed(source);
+    };
+    let mut pending = vec![&root];
+    let mut output = String::new();
+    let mut cursor = 0;
+    while let Some(node) = pending.pop() {
+        if let Some(children) = node.children() {
+            pending.extend(children.iter().rev());
+        }
+        let markdown_ast::Node::Html(tag) = node else {
+            continue;
+        };
+        let Some(position) = &tag.position else {
+            continue;
+        };
+        let start = position.start.offset;
+        let end = position.end.offset;
+        if start < cursor {
+            continue;
+        }
+        let Some(src) = OPEN.captures(&source[start..end]).and_then(|m| m.get(1)) else {
+            continue;
+        };
+        let src = src.as_str();
+        // 保持 src 原文，围栏至少比 src 开头连续的波浪号长。
+        let fence =
+            "~".repeat(3.max(src.trim_start().bytes().take_while(|&b| b == b'~').count() + 1));
+        output.push_str(&source[cursor..start]);
+        output.push_str(&format!("\n\n{fence}agent-embed\n{src}\n{fence}\n\n"));
+        cursor = end + CLOSE.find(&source[end..]).map_or(0, |m| m.end());
+    }
+    if cursor == 0 {
+        return Cow::Borrowed(source);
+    }
+    output.push_str(&source[cursor..]);
+    Cow::Owned(output)
 }
 
 fn parse_code_block(
@@ -210,7 +271,7 @@ impl TetherWindow {
             .line_height(px(21.))
             .text_color(palette.text_body)
             .child(
-                TextView::markdown(message_id, text.to_owned())
+                TextView::markdown(message_id, normalize_embeds(text).into_owned())
                     .style(style)
                     .markdown_extensions(extensions)
                     .on_link_click(move |href, event, _, cx| {
@@ -264,7 +325,8 @@ fn code_cards(
                     )
                 })
                 .flatten();
-            let (label, toggle, body) = if let Some(rich) = rich {
+            let (label, toggle, body, extra_actions, code) = if let Some(rich) = rich {
+                let code = rich.source_override.unwrap_or_else(|| block.code.clone());
                 let state = window.use_keyed_state(("code-source", block_key), cx, |_, _| false);
                 let show_source = *state.read(cx);
                 let action = if show_source { "预览" } else { "源码" };
@@ -285,7 +347,7 @@ fn code_cards(
                         }),
                 );
                 let body = if show_source {
-                    code_body(block, palette, cx)
+                    code_body(&block.language, &code, palette, cx)
                 } else {
                     rich.body
                 };
@@ -303,11 +365,16 @@ fn code_cards(
                         )
                         .into_any_element()
                 };
-                (rich.label, Some(toggle), body)
+                (rich.label, Some(toggle), body, rich.extra_actions, code)
             } else {
-                (block.language.clone(), None, code_body(block, palette, cx))
+                (
+                    block.language.clone(),
+                    None,
+                    code_body(&block.language, &block.code, palette, cx),
+                    vec![],
+                    block.code.clone(),
+                )
             };
-            let code = block.code.clone();
             let copied = copied.clone();
             v_flex()
                 .id(("code-card", block_key))
@@ -335,32 +402,37 @@ fn code_cards(
                             ),
                         )
                         .child(
-                            h_flex().flex_shrink_0().gap(px(3.)).children(toggle).child(
-                                div().debug_selector(|| "copy-code".into()).child(
-                                    icon_button(
-                                        ("copy-code", block_key),
-                                        AppIcon::Copy,
-                                        "复制代码",
-                                    )
-                                    .size(px(20.))
-                                    .text_color(palette.text_secondary)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                code.to_string(),
-                                            ));
-                                            copied(cx);
-                                        },
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap(px(3.))
+                                .children(toggle)
+                                .child(
+                                    div().debug_selector(|| "copy-code".into()).child(
+                                        icon_button(
+                                            ("copy-code", block_key),
+                                            AppIcon::Copy,
+                                            "复制代码",
+                                        )
+                                        .size(px(20.))
+                                        .text_color(palette.text_secondary)
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    code.to_string(),
+                                                ));
+                                                copied(cx);
+                                            },
+                                        ),
                                     ),
-                                ),
-                            ),
+                                )
+                                .children(extra_actions),
                         ),
                 )
                 .child(body)
         })
 }
 
-fn code_body(block: &CodeBlock, palette: Palette, cx: &App) -> AnyElement {
+fn code_body(language: &str, code: &SharedString, palette: Palette, cx: &App) -> AnyElement {
     div()
         .id("code-text")
         .debug_selector(|| "code-text".into())
@@ -375,11 +447,7 @@ fn code_body(block: &CodeBlock, palette: Palette, cx: &App) -> AnyElement {
         .text_color(palette.text_body)
         .whitespace_nowrap()
         .child(
-            StyledText::new(block.code.clone()).with_highlights(highlight_code(
-                &block.language,
-                &block.code,
-                &palette,
-            )),
+            StyledText::new(code.clone()).with_highlights(highlight_code(language, code, &palette)),
         )
         .into_any_element()
 }

@@ -1188,6 +1188,19 @@ impl TetherWindow {
             });
         let view = cx.entity().downgrade();
         let toast = self.toast_element(false, window, cx);
+        let timeline = v_flex().relative().flex_1().min_h_0();
+        #[cfg(target_os = "macos")]
+        let timeline = timeline.child({
+            let host = self.embed_webviews.clone();
+            let scroll = self.timeline_scroll.clone();
+            gpui_kit::canvas(
+                |_, _, _| (),
+                move |_, (), _, _| {
+                    host.borrow_mut().set_viewport(scroll.bounds());
+                },
+            )
+            .absolute()
+        });
         v_flex()
             .flex_1()
             .min_h_0()
@@ -1207,10 +1220,7 @@ impl TetherWindow {
                 }
             }))
             .child(
-                v_flex()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
+                timeline
                     .child(
                         div()
                             .id("timeline")

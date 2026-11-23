@@ -156,6 +156,8 @@ fn parse_rail_order(raw: &str) -> [View; 3] {
 }
 
 pub(crate) struct TetherWindow {
+    #[cfg(target_os = "macos")]
+    embed_webviews: std::rc::Rc<std::cell::RefCell<crate::embed_webview::EmbedWebViewHost>>,
     runtime: Option<Arc<TetherRuntime>>,
     _runtime_events: Option<Task<()>>,
     startup_error: Option<SharedString>,
@@ -322,6 +324,8 @@ impl TetherWindow {
         .detach();
 
         Self {
+            #[cfg(target_os = "macos")]
+            embed_webviews: Default::default(),
             runtime: None,
             _runtime_events: None,
             startup_error: None,
@@ -916,13 +920,23 @@ impl Render for TetherWindow {
             }
         };
 
-        h_flex()
+        let root = h_flex()
             .items_stretch()
             .size_full()
             .overflow_hidden()
             .bg(palette.canvas_bg)
             .text_color(palette.text_primary)
-            .text_size(px(14.))
+            .text_size(px(14.));
+        #[cfg(target_os = "macos")]
+        let root = root.child({
+            let host = self.embed_webviews.clone();
+            canvas(
+                |_, _, _| (),
+                move |_, (), _, _| host.borrow_mut().begin_frame(),
+            )
+            .absolute()
+        });
+        let root = root
             .child(rail)
             .children(sessions)
             .child(
@@ -946,7 +960,17 @@ impl Render for TetherWindow {
                         toast.map(|toast| div().absolute().right(px(21.)).bottom_6().child(toast)),
                     ),
             )
-            .children(panel)
+            .children(panel);
+        #[cfg(target_os = "macos")]
+        let root = root.child({
+            let host = self.embed_webviews.clone();
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, _| host.borrow_mut().end_frame(window, palette),
+            )
+            .absolute()
+        });
+        root
     }
 }
 

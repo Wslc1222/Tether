@@ -58,6 +58,14 @@ fn window_flowchart_preserves_rich_labels_and_invisible_layout_chain() {
     }
     assert!(scene.nodes[2].text.lines[1].is_empty());
     assert!(scene.nodes[2].rect.h > scene.nodes[1].rect.h);
+    assert!(scene.width <= 720.);
+    assert!(scene.nodes[2].text.lines.iter().any(|line| {
+        line.iter()
+            .any(|span| span.bold && span.text == "status_bar")
+            && line
+                .iter()
+                .any(|span| !span.bold && span.text.contains("显示"))
+    }));
 }
 
 #[test]

@@ -6,7 +6,7 @@ use gpui_kit::{
 use tether_core::RunnerBrand;
 
 #[derive(Clone, Copy)]
-pub(super) struct Palette {
+pub(crate) struct Palette {
     pub(super) rail_bg: Hsla,
     pub(super) sidebar_bg: Hsla,
     pub(super) canvas_bg: Hsla,
@@ -34,7 +34,7 @@ pub(super) struct Palette {
     pub(super) accent_foreground: Hsla,
     pub(super) brain_accent: Hsla,
     pub(super) status_ok: Hsla,
-    pub(super) is_dark: bool,
+    pub(crate) is_dark: bool,
 }
 
 pub(crate) fn sync(window: &mut Window, cx: &mut App) {
@@ -44,7 +44,7 @@ pub(crate) fn sync(window: &mut Window, cx: &mut App) {
 }
 
 impl Palette {
-    fn new(dark: bool) -> Self {
+    pub(crate) fn new(dark: bool) -> Self {
         let color = |light, night| Hsla::from(rgb(if dark { night } else { light }));
         Self {
             rail_bg: color(0xEDF0F3, 0x1C1D22),
@@ -80,6 +80,60 @@ impl Palette {
 
     pub(super) fn current(cx: &App) -> Self {
         Self::new(cx.theme().is_dark())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn widget_theme(self) -> (&'static str, String) {
+        let mode = if self.is_dark { "dark" } else { "light" };
+        let mut css = format!(":root {{color-scheme:{mode};");
+        for (name, color) in [
+            ("background", self.canvas_bg),
+            ("content", self.canvas_bg),
+            ("card", self.surface_bg),
+            ("sidebar", self.sidebar_bg),
+            ("card-border", self.hairline),
+            ("border", self.control_border),
+            ("foreground", self.text_primary),
+            ("muted-foreground", self.text_secondary),
+            ("placeholder", self.text_secondary),
+            ("code-foreground", self.md_code),
+            ("primary", self.accent),
+            ("primary-foreground", self.accent_foreground),
+            ("secondary", self.inset_bg),
+            ("secondary-foreground", self.text_primary),
+            ("accent", self.inset_bg),
+            ("link", self.md_link),
+            ("success", self.status_ok),
+            ("warning", self.syntax_constant),
+            ("error", self.md_strong),
+            ("chart-1", self.md_link),
+            ("chart-2", self.status_ok),
+            ("chart-3", self.brain_accent),
+            ("chart-4", self.md_strong),
+            ("chart-5", self.accent),
+            ("chart-6", self.tool_verb),
+        ] {
+            use std::fmt::Write;
+            let color = gpui_kit::Rgba::from(color);
+            let byte = |channel: f32| (channel * 255.).round() as u8;
+            write!(
+                css,
+                "--{name}:#{:02x}{:02x}{:02x};",
+                byte(color.r),
+                byte(color.g),
+                byte(color.b)
+            )
+            .expect("写入 CSS 字符串");
+        }
+        css.push_str(concat!(
+            "}",
+            "html,body{margin:0;background:transparent}",
+            "body{display:flow-root;color:var(--foreground);font:14px system-ui,sans-serif}",
+            "a{color:var(--link)}",
+            "::placeholder{color:var(--placeholder)}",
+            ":focus-visible{outline-color:var(--primary)}"
+        ));
+        (mode, css)
     }
 
     pub(super) fn runner_brand_color(&self, brand: &RunnerBrand) -> Hsla {
@@ -174,6 +228,47 @@ mod tests {
     use gpui_kit::{base, component::ThemeMode, Rgba, TestAppContext};
 
     use super::*;
+
+    #[test]
+    fn widget_css_uses_palette_colors_and_includes_all_theme_variables() {
+        for (dark, expected_mode, background, foreground) in [
+            (false, "light", "#ffffff", "#212631"),
+            (true, "dark", "#16171b", "#eceef3"),
+        ] {
+            let (mode, css) = Palette::new(dark).widget_theme();
+            assert_eq!(mode, expected_mode);
+            assert!(css.contains(&format!("color-scheme:{mode};")));
+            assert!(css.contains(&format!("--background:{background};")));
+            assert!(css.contains(&format!("--foreground:{foreground};")));
+            for name in [
+                "content",
+                "card",
+                "sidebar",
+                "card-border",
+                "border",
+                "muted-foreground",
+                "placeholder",
+                "code-foreground",
+                "primary",
+                "primary-foreground",
+                "secondary",
+                "secondary-foreground",
+                "accent",
+                "link",
+                "success",
+                "warning",
+                "error",
+                "chart-1",
+                "chart-2",
+                "chart-3",
+                "chart-4",
+                "chart-5",
+                "chart-6",
+            ] {
+                assert!(css.contains(&format!("--{name}:#")), "{name}");
+            }
+        }
+    }
 
     #[gpui_kit::test]
     fn penpot_colors_and_component_tokens_follow_both_appearances(cx: &mut TestAppContext) {

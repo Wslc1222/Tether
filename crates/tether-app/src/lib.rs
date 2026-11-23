@@ -1,6 +1,8 @@
 //! Tether macOS 原生桌面应用入口。
 
 mod attachments;
+#[cfg(target_os = "macos")]
+mod embed_webview;
 mod icons;
 mod notifications;
 mod plugin_worker;

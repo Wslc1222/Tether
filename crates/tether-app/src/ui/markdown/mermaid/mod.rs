@@ -48,6 +48,8 @@ impl RichBlockRenderer for MermaidRenderer {
         Some(RichBlockRender {
             label: label.into(),
             body: view::render(scene, fonts, input.palette, input.block_key),
+            extra_actions: vec![],
+            source_override: None,
         })
     }
 }

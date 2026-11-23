@@ -7,6 +7,7 @@ use super::parser::{
 pub(super) const FONT_SIZE: f32 = 13.;
 pub(super) const LINE_HEIGHT: f32 = 19.;
 const MAX_TEXT: f32 = 240.;
+const COMPACT_FLOW_TEXT: f32 = 166.;
 const NODE_GAP: f32 = 24.;
 const GROUP_PAD: f32 = 12.;
 
@@ -68,8 +69,28 @@ fn estimated_char_width(ch: char) -> f32 {
 
 impl Text {
     fn new(source: &Label, measure: &impl Fn(&[Span]) -> f32) -> Self {
+        Self::with_width(source, MAX_TEXT, measure)
+    }
+
+    fn with_width(source: &Label, max_width: f32, measure: &impl Fn(&[Span]) -> f32) -> Self {
         let mut lines = vec![];
         for source_line in source {
+            let actual = measure(source_line);
+            if actual <= max_width {
+                lines.push(source_line.clone());
+                continue;
+            }
+            let wrap_width = if max_width == COMPACT_FLOW_TEXT {
+                // 将超宽行分得均衡一些，为行尾相邻的粗体或代码留出正文。
+                let estimated = source_line
+                    .iter()
+                    .flat_map(|span| span.text.chars())
+                    .map(estimated_char_width)
+                    .sum::<f32>();
+                (estimated / (actual / max_width).ceil() + FONT_SIZE).min(max_width)
+            } else {
+                max_width
+            };
             let mut line: Vec<Span> = vec![];
             let mut width = 0.;
             for span in source_line {
@@ -79,13 +100,13 @@ impl Text {
                     .split_inclusive(|ch: char| ch.is_whitespace() || !ch.is_ascii())
                 {
                     let token_width = token.chars().map(estimated_char_width).sum::<f32>();
-                    if width > 0. && token_width <= MAX_TEXT && width + token_width > MAX_TEXT {
+                    if width > 0. && token_width <= wrap_width && width + token_width > wrap_width {
                         lines.push(std::mem::take(&mut line));
                         width = 0.;
                     }
                     for ch in token.chars() {
                         let char_width = estimated_char_width(ch);
-                        if width + char_width > MAX_TEXT {
+                        if width + char_width > wrap_width {
                             lines.push(std::mem::take(&mut line));
                             width = 0.;
                         }
@@ -113,14 +134,14 @@ impl Text {
         let mut width = 0.0f32;
         while let Some(mut line) = pending.pop() {
             let actual = measure(&line);
-            if actual > MAX_TEXT {
+            if actual > max_width {
                 let count = line
                     .iter()
                     .map(|span| span.text.chars().count())
                     .sum::<usize>();
                 if count > 1 {
                     let mut take =
-                        ((count as f32 * MAX_TEXT / actual).floor() as usize).clamp(1, count - 1);
+                        ((count as f32 * max_width / actual).floor() as usize).clamp(1, count - 1);
                     let (run, offset) = line
                         .iter()
                         .enumerate()
@@ -334,8 +355,11 @@ impl Axis {
     }
 }
 
-fn node_size(shape: Shape, text: &Text) -> (f32, f32) {
-    let (w, h) = ((text.width + 28.).max(60.), (text.height() + 22.).max(42.));
+fn node_size(shape: Shape, text: &Text, padding: f32) -> (f32, f32) {
+    let (w, h) = (
+        (text.width + padding).max(60.),
+        (text.height() + 22.).max(42.),
+    );
     match shape {
         Shape::Start | Shape::End => (18., 18.),
         Shape::Circle => {
@@ -359,6 +383,7 @@ fn graph_layout(graph: Graph, kind: Kind, measure: &impl Fn(&[Span]) -> f32) -> 
             1.
         },
     };
+    let compact = kind == Kind::Flow && axis.horizontal;
     let rank = ranks(&graph);
     let count = rank.iter().max().unwrap() + 1;
     let texts: Vec<_> = graph
@@ -371,6 +396,8 @@ fn graph_layout(graph: Graph, kind: Kind, measure: &impl Fn(&[Span]) -> f32) -> 
                     span.bold = true;
                 }
                 Text::new(&text, measure)
+            } else if compact {
+                Text::with_width(&node.text, COMPACT_FLOW_TEXT, measure)
             } else {
                 Text::new(&node.text, measure)
             }
@@ -381,7 +408,7 @@ fn graph_layout(graph: Graph, kind: Kind, measure: &impl Fn(&[Span]) -> f32) -> 
         .iter()
         .zip(&texts)
         .map(|(node, text)| {
-            let (w, h) = node_size(node.shape, text);
+            let (w, h) = node_size(node.shape, text, if compact { 22. } else { 28. });
             axis.size(w, h)
         })
         .collect();
@@ -469,7 +496,7 @@ fn graph_layout(graph: Graph, kind: Kind, measure: &impl Fn(&[Span]) -> f32) -> 
         }
     }
 
-    let mut gaps = vec![22.0f32; count];
+    let mut gaps = vec![if compact { 20.0f32 } else { 22. }; count];
     let mut edge_texts = Vec::with_capacity(graph.edges.len());
     for edge in &graph.edges {
         let text = edge
@@ -482,7 +509,11 @@ fn graph_layout(graph: Graph, kind: Kind, measure: &impl Fn(&[Span]) -> f32) -> 
             let title = text
                 .as_ref()
                 .map_or(0., |text| axis.size(text.width + 14., text.height() + 4.).0);
-            let reserved = 52.0f32.max(title + 24.);
+            let reserved = if compact {
+                36.0f32.max(title + 20.)
+            } else {
+                52.0f32.max(title + 24.)
+            };
             gaps[lo] = gaps[lo].max(reserved);
             if hi > lo {
                 gaps[hi - 1] = gaps[hi - 1].max(reserved);

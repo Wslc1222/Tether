@@ -9,7 +9,7 @@ use gpui_kit::{
     div, px, size, Context, FontWeight, ParentElement, Render, TestAppContext, Window,
 };
 
-use super::{link_target, parse_code_block, CodeBlock, Palette, Strong};
+use super::{link_target, normalize_embeds, parse_code_block, CodeBlock, Palette, Strong};
 
 struct MarkdownSample(Arc<Mutex<Vec<(String, String)>>>);
 
@@ -88,6 +88,58 @@ fn markdown_opens_web_links_and_files_within_the_workspace() {
     assert!(link_target("https://example.com", None).is_some());
 }
 
+#[test]
+fn embed_tags_become_closed_code_blocks_outside_code_literals() {
+    for (source, expected_src) in [
+        (
+            r#"<agent-embed src="file:///a.html"></agent-embed>"#,
+            "file:///a.html",
+        ),
+        (
+            r#"<agent-embed variant="small" src="file:///b.html" />"#,
+            "file:///b.html",
+        ),
+        (
+            r#"前文 <agent-embed src="file:///c.html"></agent-embed> 后文"#,
+            "file:///c.html",
+        ),
+        (r#"<AGENT-EMBED src="file:///d.html">"#, "file:///d.html"),
+    ] {
+        let expanded = normalize_embeds(source);
+        let root = markdown::to_mdast(&expanded, &markdown::ParseOptions::gfm()).unwrap();
+        let blocks: Vec<_> = root
+            .children()
+            .unwrap()
+            .iter()
+            .filter_map(|node| match node {
+                markdown::mdast::Node::Code(block) => Some(block),
+                _ => None,
+            })
+            .collect();
+        let [block] = blocks.as_slice() else {
+            panic!("{expanded}");
+        };
+        assert_eq!(block.lang.as_deref(), Some("agent-embed"));
+        assert_eq!(block.value, expected_src);
+        assert!(expanded[..block.position.as_ref().unwrap().end.offset].ends_with("~~~"));
+        if source.starts_with("前文") {
+            assert!(expanded.starts_with("前文"));
+            assert!(expanded.ends_with("后文"));
+        }
+    }
+    let tag = r#"<agent-embed src="file:///literal.html"></agent-embed>"#;
+    for source in [
+        format!("~~~html\n{tag}\n~~~"),
+        format!("> ```markdown\n> {tag}\n> ```"),
+        format!("```html\n{tag}"),
+        format!("例子 `{tag}`"),
+        format!("<!-- {tag} -->"),
+        r#"<agent-embed data-src="file:///a.html"></agent-embed>"#.into(),
+    ] {
+        assert_eq!(normalize_embeds(&source), source, "{source}");
+    }
+}
+
 struct RichMarkdown {
     text: String,
     registry: &'static super::RichBlockRegistry,
@@ -98,11 +150,140 @@ impl Render for RichMarkdown {
         use gpui_kit::Styled;
 
         div().w_full().text_size(px(14.)).child(
-            TextView::markdown("rich-markdown", self.text.clone()).markdown_extensions(
+            TextView::markdown(
+                "rich-markdown",
+                super::normalize_embeds(&self.text).into_owned(),
+            )
+            .markdown_extensions(
                 super::code_cards(self.registry, "rich-markdown".into(), |_| {}).raw_html(false),
             ),
         )
     }
+}
+
+#[gpui_kit::test]
+fn file_embed_card_switches_to_and_copies_the_html_document(cx: &mut TestAppContext) {
+    use crate::{
+        state::ConsoleState,
+        ui::{TetherWindow, View},
+    };
+    use gpui_kit::{
+        base::test_support::snapshots, point, AppContext, Bounds, VisualTestContext, WindowBounds,
+        WindowOptions,
+    };
+    use tether_core::{
+        AccessMode, Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus,
+        SqliteStore, TetherRuntime, Workspace,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("交互组件.html");
+    let html = "<!doctype html>\n<title>卡片测试</title><button>更新</button>\n";
+    fs::write(&file, html).unwrap();
+    let url = url::Url::from_file_path(&file).unwrap();
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace(&Workspace {
+            id: "work".into(),
+            name: "工作区".into(),
+            path: directory.path().into(),
+            access_mode: AccessMode::ReadOnly,
+            default_runner: None,
+        })
+        .unwrap();
+    let session = Session {
+        id: "embed-session".into(),
+        title: "交互组件".into(),
+        workspace_id: "work".into(),
+        runner_id: "test-runner".into(),
+        has_brain_prompt: false,
+        origin: SessionOrigin::Local,
+        status: SessionStatus::Completed,
+        external_session_id: None,
+        model: None,
+        thinking_level: None,
+        unread: false,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    };
+    store.create_session(&session).unwrap();
+    store.append_event(&SessionEvent {
+        id: "embed-message".into(),
+        session_id: session.id.clone(),
+        request_id: None,
+        timestamp_ms: 0,
+        kind: SessionEventKind::AssistantDelta {
+            text: format!("<agent-embed src=\"{url}\"></agent-embed>\n\n```html\n<div>普通示例</div>\n```"),
+        },
+    }).unwrap();
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    let handle = cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(960.), px(680.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                cx.new(|cx| {
+                    let mut view = TetherWindow::loading(window, cx, View::Command, false);
+                    view.state = ConsoleState::load(&runtime).unwrap();
+                    view.runtime = Some(runtime);
+                    view.draft(&session.id, window, cx);
+                    view
+                })
+            },
+        )
+        .unwrap()
+        .0
+    });
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(handle, cx);
+    let draw = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let click = |visual: &mut VisualTestContext, label| {
+        let position = visual.update(|window, _| {
+            snapshots(window)
+                .into_iter()
+                .filter(|element| element.visible() && element.label() == Some(label))
+                .min_by_key(|element| element.bounds().top())
+                .unwrap_or_else(|| panic!("找不到按钮 {label}"))
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(position, Default::default());
+    };
+    draw(&mut visual);
+    assert!(visual.debug_bounds("卡片测试").is_some());
+    assert!(visual.debug_bounds("html").is_some());
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        visual
+            .debug_bounds("html-widget-preview")
+            .unwrap()
+            .size
+            .height,
+        px(280.)
+    );
+    click(&mut visual, "复制代码");
+    assert_eq!(
+        visual.read_from_clipboard().unwrap().text().as_deref(),
+        Some(html)
+    );
+    click(&mut visual, "源码");
+    draw(&mut visual);
+    assert!(visual.debug_bounds("预览").is_some());
+    assert!(visual.debug_bounds("code-text").is_some());
+    assert!(visual.debug_bounds("html-widget-preview").is_none());
+    click(&mut visual, "预览");
+    draw(&mut visual);
+    assert!(visual.debug_bounds("源码").is_some());
+    assert!(visual.debug_bounds("预览").is_none());
 }
 
 #[gpui_kit::test]
@@ -137,6 +318,7 @@ fn mermaid_preview_scrolls_and_switches_to_copyable_source(cx: &mut TestAppConte
     assert!(visual.debug_bounds("code-text").is_none());
     let canvas = visual.debug_bounds("diagram-canvas").unwrap();
     assert!(canvas.size.width > px(440.));
+    assert!(canvas.left() >= px(0.));
     let scroll_at = point(px(220.), canvas.center().y);
     visual.simulate_event(ScrollEvent {
         position: scroll_at,
@@ -164,6 +346,16 @@ fn mermaid_preview_scrolls_and_switches_to_copyable_source(cx: &mut TestAppConte
     draw(&mut visual);
     assert!(visual.debug_bounds("diagram-canvas").is_some());
     assert!(visual.debug_bounds("code-text").is_none());
+
+    let wide = cx.open_window(size(px(760.), px(510.)), |_, _| RichMarkdown {
+        text: format!("```mermaid\n{FLOW}```"),
+        registry: super::RichBlockRegistry::default_registry(),
+    });
+    let mut visual = VisualTestContext::from_window(wide.into(), cx);
+    draw(&mut visual);
+    let canvas = visual.debug_bounds("diagram-canvas").unwrap();
+    assert!(canvas.size.width < px(760.));
+    assert!((canvas.center().x - px(380.)).abs() <= px(1.));
 }
 
 #[gpui_kit::test]
@@ -195,6 +387,8 @@ fn registered_rich_blocks_keep_independent_state_and_fall_back_to_source(cx: &mu
                     .debug_selector(|| format!("内容 {}", input.code))
                     .child(input.code.to_owned())
                     .into_any_element(),
+                extra_actions: vec![],
+                source_override: None,
             })
         }
     }

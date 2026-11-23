@@ -601,7 +601,7 @@ impl WebView {
     }
 }
 
-fn install_webview_key_equivalent_guard(gpui_view: &NSView) {
+pub(crate) fn install_webview_key_equivalent_guard(gpui_view: &NSView) {
     static ORIGINAL_IMPS: LazyLock<Mutex<HashMap<usize, Imp>>> = LazyLock::new(Mutex::default);
 
     let class = gpui_view.class();
@@ -662,7 +662,7 @@ pub(crate) fn ensure_gpui_first_responder(window: &Window) {
     }
 }
 
-fn gpui_native_view(window: &Window) -> Option<Retained<NSView>> {
+pub(crate) fn gpui_native_view(window: &Window) -> Option<Retained<NSView>> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
         return None;
@@ -902,7 +902,7 @@ fn build_diagnostic_script(presentation: Option<&PagePresentation>) -> String {
     format!("{script}({entry_url}, {rule}, {enabled});")
 }
 
-fn appkit_frame(bounds: Bounds<Pixels>, viewport: NSRect, is_flipped: bool) -> NSRect {
+pub(crate) fn appkit_frame(bounds: Bounds<Pixels>, viewport: NSRect, is_flipped: bool) -> NSRect {
     let x = f64::from(bounds.origin.x);
     let y = f64::from(bounds.origin.y);
     let width = f64::from(bounds.size.width);
@@ -982,7 +982,7 @@ pub(crate) mod tests {
         }
     );
 
-    fn native_test_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
+    pub(crate) fn native_test_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
         NSApplication::sharedApplication(mtm);
         let frame = NSRect::new(NSPoint::ZERO, NSSize::new(320., 200.));
         // SAFETY: 窗口在主线程创建，由 Retained 管理生命周期。
@@ -1043,7 +1043,10 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn wait_on_main_run_loop<T>(description: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    pub(crate) fn wait_on_main_run_loop<T>(
+        description: &str,
+        mut ready: impl FnMut() -> Option<T>,
+    ) -> T {
         let deadline = Instant::now() + Duration::from_secs(10);
         let run_loop = NSRunLoop::currentRunLoop();
         loop {
@@ -1059,7 +1062,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn evaluate_editor_script(view: &WKWebView, script: &str) -> String {
+    pub(crate) fn evaluate_editor_script(view: &WKWebView, script: &str) -> String {
         let result = Rc::new(Cell::new(None));
         let done = Rc::clone(&result);
         let completion = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
@@ -1493,7 +1496,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn evaluate_test_script(source: &NSString) -> serde_json::Value {
+    pub(crate) fn evaluate_test_script(source: &NSString) -> serde_json::Value {
         // SAFETY: 使用 JavaScriptCore 的独立上下文执行脚本，不访问 AppKit 或 WebKit 视图。
         unsafe {
             let context: Retained<NSObject> = msg_send![objc2::class!(JSContext), new];

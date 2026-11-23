@@ -14,6 +14,8 @@ pub(super) struct RichBlockInput<'a> {
 pub(super) struct RichBlockRender {
     pub(super) label: SharedString,
     pub(super) body: AnyElement,
+    pub(super) extra_actions: Vec<AnyElement>,
+    pub(super) source_override: Option<SharedString>,
 }
 
 pub(super) trait RichBlockRenderer: Send + Sync {
