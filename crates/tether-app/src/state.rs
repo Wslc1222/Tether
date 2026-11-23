@@ -273,6 +273,12 @@ impl ConsoleState {
                     .find(|row| row.session.id == event.session_id)
                 {
                     let timestamp = event.timestamp_ms;
+                    let terminal = matches!(
+                        event.kind,
+                        SessionEventKind::Completed { .. }
+                            | SessionEventKind::Failed { .. }
+                            | SessionEventKind::Cancelled
+                    );
                     let is_prompt = if let SessionEventKind::Prompt { sender, .. } = &event.kind {
                         row.session.has_brain_prompt |= !is_local_prompt_sender(sender);
                         true
@@ -286,7 +292,9 @@ impl ConsoleState {
                     {
                         return Ok(false);
                     }
-                    row.session.updated_at_ms = row.session.updated_at_ms.max(timestamp);
+                    if terminal {
+                        row.session.updated_at_ms = row.session.updated_at_ms.max(timestamp);
+                    }
                     row.session.unread = !visible;
                     if is_prompt {
                         row.save_error = None;

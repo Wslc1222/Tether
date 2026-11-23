@@ -16,16 +16,20 @@ use tether_core::{
 use super::{
     collapsed_prompt_excerpt,
     minimap::{active_turn_index, turn_minimap_items, TurnMinimapItem},
-    recent_session_events, session_turn_starts, tool_call_run, tool_group_header,
-    workspace_session_limit, SessionEvent, SessionEventKind, TetherWindow, View, SESSION_TURN_PAGE,
-    WORKSPACE_SESSION_PAGE,
+    process_group_header, process_run, recent_session_events, session_turn_starts,
+    workspace_session_limit, ProcessRun, SessionEvent, SessionEventKind, TetherWindow, View,
+    SESSION_TURN_PAGE, WORKSPACE_SESSION_PAGE,
 };
 use super::{
     parse_workspace_session_order, serialize_workspace_session_order, sort_workspace_sessions,
     title_marquee_duration, title_marquee_offset, title_overflow, SessionSortMode,
     WorkspaceSessionOrder,
 };
-use crate::{icons::has_runner_icon, state::ConsoleState, ui::new_session::tests::TestRunner};
+use crate::{
+    icons::{has_runner_icon, AppIcon},
+    state::ConsoleState,
+    ui::new_session::tests::TestRunner,
+};
 
 fn sidebar_session(id: &str, workspace: &str, title: &str) -> Session {
     Session {
@@ -93,6 +97,8 @@ fn sorts_sessions_and_recovers_from_invalid_preferences() {
         SessionSortMode::parse("invalid"),
         SessionSortMode::RecentUpdated
     );
+    assert_eq!(SessionSortMode::RecentUpdated.label(), "最近完成");
+    assert_eq!(SessionSortMode::RecentUpdated.serialize(), "recent_updated");
     let saved = WorkspaceSessionOrder::from([("work".into(), order.to_vec())]);
     assert_eq!(
         parse_workspace_session_order(&serialize_workspace_session_order(&saved)),
@@ -993,7 +999,7 @@ fn distinguishes_local_prompt_senders_from_remote_brain_ids() {
 }
 
 #[test]
-fn tool_runs_follow_request_and_timeline_boundaries() {
+fn process_runs_follow_request_and_timeline_boundaries() {
     let event = |id: &str, request: Option<&str>, kind| SessionEvent {
         id: id.into(),
         session_id: "session".into(),
@@ -1012,11 +1018,18 @@ fn tool_runs_follow_request_and_timeline_boundaries() {
             },
         )
     };
+    let thought = |id, request, text: &str| {
+        event(
+            id,
+            request,
+            SessionEventKind::ThoughtDelta { text: text.into() },
+        )
+    };
     let events = [
+        thought("plan", Some("first"), "先读取"),
         tool("read", Some("first"), "读取", "README.md", Some(true)),
+        thought("review", Some("first"), "再检查"),
         tool("check", Some("first"), "检查", "cargo check", Some(false)),
-        tool("list", Some("first"), "列出", "src", None),
-        tool("test", Some("first"), "测试", "cargo test", None),
         event(
             "reply",
             Some("first"),
@@ -1025,56 +1038,146 @@ fn tool_runs_follow_request_and_timeline_boundaries() {
             },
         ),
         tool("inspect", Some("first"), "查看", "Cargo.toml", Some(true)),
-        event(
-            "thought",
-            Some("first"),
-            SessionEventKind::ThoughtDelta {
-                text: "思考".into(),
-            },
-        ),
-        tool("build", Some("first"), "构建", "cargo build", Some(true)),
+        thought("thought", Some("first"), "思考"),
         tool("next", Some("second"), "读取", "AGENTS.md", Some(true)),
-        tool("legacy-a", None, "读取", "a", Some(true)),
+        thought("legacy-a", None, "旧记录"),
         tool("legacy-b", None, "读取", "b", Some(true)),
     ];
-    let run = tool_call_run(&events).unwrap();
-    assert_eq!(
-        run.events
-            .iter()
-            .map(|event| event.id.as_str())
-            .collect::<Vec<_>>(),
-        ["read", "check", "list", "test"]
-    );
-    assert_eq!(
-        tool_group_header(&run, true),
-        ("正在执行 · 测试 cargo test".into(), "执行中", true)
-    );
-    assert_eq!(
-        tool_group_header(&run, false),
-        ("已执行 4 个步骤".into(), "已完成", false)
-    );
-
-    let finished = tool_call_run(&events[..2]).unwrap();
-    assert_eq!(
-        tool_group_header(&finished, true),
-        ("已执行 2 个步骤".into(), "已完成", false)
-    );
-    let failed_step = tool_call_run(&events[1..2]).unwrap();
-    assert_eq!(
-        tool_group_header(&failed_step, false),
-        ("检查 cargo check".into(), "已完成", false)
-    );
-
-    for index in [4, 6] {
-        assert!(tool_call_run(&events[index..]).is_none());
+    for (index, expected) in [
+        (0, &["plan", "read", "review", "check"][..]),
+        (5, &["inspect", "thought"]),
+        (7, &["next"]),
+        (8, &["legacy-a"]),
+        (9, &["legacy-b"]),
+    ] {
+        let run = process_run(&events[index..]).unwrap();
+        assert_eq!(
+            run.events
+                .iter()
+                .map(|event| event.id.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
-    for (index, id) in [(5, "inspect"), (7, "build"), (8, "next"), (9, "legacy-a")] {
-        let run = tool_call_run(&events[index..]).unwrap();
-        assert_eq!(run.events.len(), 1);
-        assert_eq!(run.events[0].id, id);
-        assert!(run.latest_running.is_none());
+    assert!(process_run(&events[4..]).is_none());
+    assert!(process_run(&[]).is_none());
+    for kind in [
+        SessionEventKind::Prompt {
+            sender: "你".into(),
+            text: "开始".into(),
+            images: Vec::new(),
+        },
+        SessionEventKind::Completed {
+            summary: String::new(),
+            changed_files: Vec::new(),
+        },
+        SessionEventKind::Failed {
+            message: "失败".into(),
+        },
+        SessionEventKind::Cancelled,
+    ] {
+        let boundary = [
+            events[0].clone(),
+            event("boundary", Some("first"), kind),
+            events[1].clone(),
+        ];
+        assert_eq!(process_run(&boundary).unwrap().events.len(), 1);
+        assert!(process_run(&boundary[1..]).is_none());
     }
-    assert!(tool_call_run(&[]).is_none());
+}
+
+#[test]
+fn process_header_tracks_running_tool_and_tail_thought() {
+    let event = |kind| SessionEvent {
+        id: String::new(),
+        session_id: "session".into(),
+        request_id: Some("request".into()),
+        timestamp_ms: 0,
+        kind,
+    };
+    let thought = |text: &str| event(SessionEventKind::ThoughtDelta { text: text.into() });
+    let tool = |name: &str, summary: &str, ok| {
+        event(SessionEventKind::ToolCall {
+            tool_name: name.into(),
+            summary: summary.into(),
+            ok,
+        })
+    };
+    let assert_header = |run: &ProcessRun<'_>, live, at_tail, icon, title, running| {
+        let (actual_icon, actual_title, actual_running) = process_group_header(run, live, at_tail);
+        assert!(actual_icon == icon);
+        assert_eq!(actual_title, title);
+        assert_eq!(actual_running, running);
+    };
+    let mut events = [
+        thought("检查项目"),
+        tool("读取", "README.md", None),
+        tool("测试", "cargo test\n细节", None),
+        thought("\n核对结果\n完整过程"),
+    ];
+    let run = process_run(&events).unwrap();
+    assert_header(
+        &run,
+        true,
+        true,
+        AppIcon::Wrench,
+        "正在执行 · 测试 cargo test",
+        true,
+    );
+    assert_header(
+        &run,
+        false,
+        true,
+        AppIcon::Wrench,
+        "已思考并执行 2 个步骤",
+        false,
+    );
+    events[1] = tool("读取", "README.md", Some(true));
+    events[2] = tool("测试", "cargo test\n细节", Some(false));
+    let run = process_run(&events).unwrap();
+    assert_header(
+        &run,
+        true,
+        true,
+        AppIcon::Sparkles,
+        "正在思考 · 核对结果",
+        true,
+    );
+    assert_header(
+        &run,
+        true,
+        false,
+        AppIcon::Wrench,
+        "已思考并执行 2 个步骤",
+        false,
+    );
+    assert_header(
+        &process_run(&events[1..3]).unwrap(),
+        true,
+        true,
+        AppIcon::Wrench,
+        "已执行 2 个步骤",
+        false,
+    );
+    assert_header(
+        &process_run(&events[2..3]).unwrap(),
+        false,
+        true,
+        AppIcon::Wrench,
+        "测试 cargo test",
+        false,
+    );
+    let thoughts = [events[0].clone(), thought(" \n")];
+    let run = process_run(&thoughts).unwrap();
+    assert_header(&run, true, true, AppIcon::Sparkles, "正在思考", true);
+    assert_header(
+        &run,
+        false,
+        true,
+        AppIcon::Sparkles,
+        "已归纳 2 段思考",
+        false,
+    );
 }
 
 #[test]
@@ -1096,7 +1199,7 @@ fn only_long_brain_prompts_get_a_unicode_safe_excerpt() {
 }
 
 #[gpui_kit::test]
-fn timeline_discloses_brain_prompts_and_tool_steps_independently(cx: &mut TestAppContext) {
+fn timeline_discloses_brain_prompts_and_mixed_process_items_independently(cx: &mut TestAppContext) {
     let store = SqliteStore::open_in_memory().unwrap();
     let workspace = Workspace {
         id: "workspace".into(),
@@ -1134,13 +1237,16 @@ fn timeline_discloses_brain_prompts_and_tool_steps_independently(cx: &mut TestAp
         summary: summary.into(),
         ok: Some(ok),
     };
+    let thought = |text: &str| SessionEventKind::ThoughtDelta { text: text.into() };
     for (id, kind) in [
         ("short", prompt("请继续。")),
         (
             "long",
             prompt("检查工作区\n检查时间线\n核对状态\n查看结果\n整理报告"),
         ),
-        ("step-a", tool("README.md", true)),
+        ("thought-a", thought("先梳理目录\n完整目录思考")),
+        ("step-a", tool("README.md\n完整读取结果", true)),
+        ("thought-b", thought("再核对配置\n完整配置思考")),
         ("step-b", tool("Cargo.toml", false)),
         (
             "reply",
@@ -1148,6 +1254,7 @@ fn timeline_discloses_brain_prompts_and_tool_steps_independently(cx: &mut TestAp
                 text: "已检查。".into(),
             },
         ),
+        ("standalone", thought("单条思考\n单条思考全文")),
     ] {
         store
             .append_event(&SessionEvent {
@@ -1160,8 +1267,11 @@ fn timeline_discloses_brain_prompts_and_tool_steps_independently(cx: &mut TestAp
             .unwrap();
     }
     let runtime = Arc::new(TetherRuntime::new(store).unwrap());
-    cx.update(gpui_kit::init);
-    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let handle = cx.open_window(size(px(820.), px(680.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, false);
         view.state = ConsoleState::load(&runtime).unwrap();
         view.runtime = Some(runtime);
@@ -1174,29 +1284,99 @@ fn timeline_discloses_brain_prompts_and_tool_steps_independently(cx: &mut TestAp
     };
     redraw(&mut visual);
     assert!(visual.debug_bounds("prompt:short").is_none());
-    assert!(visual.debug_bounds("disclosure:step-a").is_none());
+    for selector in [
+        "disclosure:thought-a",
+        "disclosure:step-a",
+        "disclosure:thought-b",
+        "disclosure:step-b",
+    ] {
+        assert!(visual.debug_bounds(selector).is_none());
+    }
+    assert!(visual.debug_bounds("process-group:standalone").is_none());
+    assert!(visual.debug_bounds("disclosure:standalone").is_some());
+    visual.update(|window, _| {
+        let elements = snapshots(window);
+        for label in ["已思考并执行 2 个步骤，已完成", "单条思考，已归纳"] {
+            assert!(elements
+                .iter()
+                .any(|item| item.visible() && item.label() == Some(label)));
+        }
+        let texts = texts(window);
+        assert!(texts
+            .iter()
+            .any(|item| item.visible() && item.text() == "已检查。"));
+        assert!(!texts
+            .iter()
+            .any(|item| item.text().contains("单条思考全文")));
+    });
     let prompt = visual.debug_bounds("prompt:long").unwrap();
-    let group = visual.debug_bounds("tool-group:step-a").unwrap();
+    let group = visual.debug_bounds("process-group:thought-a").unwrap();
     visual.simulate_click(group.center(), Default::default());
     redraw(&mut visual);
+    let thought = visual.debug_bounds("disclosure:thought-a").unwrap();
     let step = visual.debug_bounds("disclosure:step-a").unwrap();
+    let next_thought = visual.debug_bounds("disclosure:thought-b").unwrap();
     let next_step = visual.debug_bounds("disclosure:step-b").unwrap();
-    assert!(step.top() >= group.bottom());
-    assert!(next_step.top() >= step.bottom());
+    for (previous, next) in [
+        (group, thought),
+        (thought, step),
+        (step, next_thought),
+        (next_thought, next_step),
+    ] {
+        assert!(next.top() >= previous.bottom());
+    }
+    visual.update(|window, _| {
+        let elements = snapshots(window);
+        for label in [
+            "先梳理目录，已归纳",
+            "读取文件，README.md，已完成",
+            "再核对配置，已归纳",
+            "读取文件，Cargo.toml，失败",
+        ] {
+            assert!(elements
+                .iter()
+                .any(|item| item.visible() && item.label() == Some(label)));
+        }
+    });
+    visual.simulate_click(thought.center(), Default::default());
+    redraw(&mut visual);
+    redraw(&mut visual);
+    let step = visual.debug_bounds("disclosure:step-a").unwrap();
     visual.simulate_click(step.center(), Default::default());
+    redraw(&mut visual);
+    redraw(&mut visual);
+    visual.update(|window, _| {
+        let texts = texts(window);
+        for detail in ["先梳理目录\n完整目录思考", "README.md\n完整读取结果"] {
+            assert!(texts
+                .iter()
+                .any(|item| item.visible() && item.text() == detail));
+        }
+    });
     visual.simulate_click(prompt.center(), Default::default());
     visual.update(|window, cx| {
         let view = window.root::<TetherWindow>().unwrap().unwrap();
         let expanded = &view.read(cx).expanded_events;
         assert!(expanded.contains("prompt:long"));
-        assert!(expanded.contains("tool-group:step-a"));
+        assert!(expanded.contains("process-group:thought-a"));
+        assert!(expanded.contains("thought-a"));
         assert!(expanded.contains("step-a"));
+        assert!(!expanded.contains("thought-b"));
     });
     redraw(&mut visual);
-    let group = visual.debug_bounds("tool-group:step-a").unwrap();
+    let group = visual.debug_bounds("process-group:thought-a").unwrap();
     visual.simulate_click(group.center(), Default::default());
     redraw(&mut visual);
-    assert!(visual.debug_bounds("disclosure:step-a").is_none());
+    assert!(visual.debug_bounds("disclosure:thought-a").is_none());
+    let group = visual.debug_bounds("process-group:thought-a").unwrap();
+    visual.simulate_click(group.center(), Default::default());
+    redraw(&mut visual);
+    redraw(&mut visual);
+    visual.update(|window, _| {
+        assert!(texts(window)
+            .iter()
+            .any(|item| item.visible() && item.text() == "先梳理目录\n完整目录思考"));
+    });
 }
 
 #[gpui_kit::test]
@@ -1244,17 +1424,32 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
             } else {
                 "收到。".into()
             };
-            for (part, kind) in [
+            let prompt = SessionEventKind::Prompt {
+                sender: sender.into(),
+                text,
+                images: Vec::new(),
+            };
+            let process = [
                 (
-                    "prompt",
-                    SessionEventKind::Prompt {
-                        sender: sender.into(),
-                        text,
-                        images: Vec::new(),
+                    "thought",
+                    SessionEventKind::ThoughtDelta {
+                        text: "检查上下文".into(),
                     },
                 ),
-                ("reply", SessionEventKind::AssistantDelta { text: reply }),
-            ] {
+                (
+                    "tool",
+                    SessionEventKind::ToolCall {
+                        tool_name: "读取".into(),
+                        summary: "README.md".into(),
+                        ok: Some(true),
+                    },
+                ),
+            ];
+            for (part, kind) in [("prompt", prompt)]
+                .into_iter()
+                .chain((id == "many").then_some(process).into_iter().flatten())
+                .chain([("reply", SessionEventKind::AssistantDelta { text: reply })])
+            {
                 store
                     .append_event(&SessionEvent {
                         id: format!("{id}-{index}-{part}"),
@@ -1308,6 +1503,9 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
     }
     assert!(visual.debug_bounds("turn-minimap:7").is_none());
     assert!(visual.debug_bounds("prompt:many-0-prompt").is_none());
+    assert!(visual
+        .debug_bounds("process-group:many-0-thought")
+        .is_none());
     assert_active(&mut visual, "turn-minimap:6");
 
     let first = visual.debug_bounds("turn-minimap:0").unwrap();
@@ -1318,6 +1516,8 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
     let rail = visual.debug_bounds("turn-minimap").unwrap();
     let composer = visual.debug_bounds("composer").unwrap();
     let first_prompt = visual.debug_bounds("prompt:many-0-prompt").unwrap();
+    let first_group = visual.debug_bounds("process-group:many-0-thought").unwrap();
+    assert!(first_group.top() >= first_prompt.bottom());
     assert!(first_prompt.left() > rail.right());
     assert!(rail.bottom() < composer.top());
     assert!((timeline.top()..timeline.top() + px(65.)).contains(&first_prompt.top()));

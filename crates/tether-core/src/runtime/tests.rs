@@ -61,6 +61,11 @@ impl AgentRunner for MockRunner {
         emit(RunnerEvent::Progress(SessionEventKind::AssistantDelta {
             text: "已读取".into(),
         }))?;
+        emit(RunnerEvent::Progress(SessionEventKind::ToolCall {
+            tool_name: "读取".into(),
+            summary: "README.md".into(),
+            ok: Some(true),
+        }))?;
         let (finish, ready) = mpsc::channel();
         self.0.send(Call { request, finish }).unwrap();
         while !cancellation.is_cancelled() {
@@ -423,7 +428,7 @@ fn parallel_sessions_stream_to_every_subscriber_and_resume_with_native_id() {
         SessionStatus::Running
     );
     let stored = runtime.list_session_events(&first.id).unwrap();
-    assert_eq!(stored.len(), 3);
+    assert_eq!(stored.len(), 4);
     assert!(matches!(&stored[0].kind,
         SessionEventKind::Prompt { sender, text, .. } if sender == "本地" && text == "读取 README"
     ));
@@ -480,11 +485,124 @@ fn parallel_sessions_stream_to_every_subscriber_and_resume_with_native_id() {
     call.finish.send(Finish::Success).unwrap();
     wait_status(&left, &first.id, SessionStatus::Completed);
     let stored = runtime.list_session_events(&first.id).unwrap();
-    assert_eq!(stored.len(), 8);
+    assert_eq!(stored.len(), 10);
     assert!(
-        matches!(&stored[7].kind, SessionEventKind::Completed { changed_files, .. } if changed_files == &["README.md"])
+        matches!(&stored[9].kind, SessionEventKind::Completed { changed_files, .. } if changed_files == &["README.md"])
     );
-    assert_eq!(stored[7].request_id.as_deref(), Some(follow_up.as_str()));
+    assert_eq!(stored[9].request_id.as_deref(), Some(follow_up.as_str()));
+}
+
+#[test]
+fn parallel_sessions_only_reorder_when_a_request_ends() {
+    for terminal in [
+        SessionStatus::Completed,
+        SessionStatus::Failed,
+        SessionStatus::Cancelled,
+    ] {
+        let (runtime, calls) = runtime();
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = runtime
+            .add_workspace(directory.path(), AccessMode::ReadOnly)
+            .unwrap();
+        let create = |title, timestamp| {
+            let mut session = runtime
+                .create_session(
+                    &workspace.id,
+                    "mock",
+                    SessionOrigin::Local,
+                    title,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(session.updated_at_ms, session.created_at_ms);
+            // 固定旧会话的排序时间，避免依赖两个请求之间的毫秒差。
+            session.updated_at_ms = timestamp;
+            runtime
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .store
+                .update_session(&session)
+                .unwrap();
+            session
+        };
+        let first = create("会话 A", 10);
+        let second = create("会话 B", 20);
+        let events = runtime.subscribe();
+        let options = runtime
+            .update_session_options(&second.id, Some("已选模型".into()), None)
+            .unwrap();
+        assert_eq!(options.updated_at_ms, 20);
+
+        runtime.send_prompt(&second.id, "你", "开始 B").unwrap();
+        let second_call = calls.recv_timeout(WAIT).unwrap();
+        runtime.send_prompt(&first.id, "你", "继续 A").unwrap();
+        let first_call = calls.recv_timeout(WAIT).unwrap();
+        for event in events.try_iter() {
+            if let RuntimeEvent::SessionUpserted(session) = event {
+                let expected = if session.id == first.id { 10 } else { 20 };
+                assert_eq!(session.updated_at_ms, expected);
+            }
+        }
+        let sessions = runtime.list_sessions().unwrap();
+        assert_eq!(
+            sessions
+                .iter()
+                .map(|session| (session.id.as_str(), session.updated_at_ms, session.status))
+                .collect::<Vec<_>>(),
+            [
+                (second.id.as_str(), 20, SessionStatus::Running),
+                (first.id.as_str(), 10, SessionStatus::Running),
+            ]
+        );
+        for session in &sessions {
+            assert!(session.external_session_id.is_some());
+            assert_eq!(session.thinking_level.as_deref(), Some("xhigh"));
+            let timeline = runtime.list_session_events(&session.id).unwrap();
+            assert!(matches!(
+                timeline
+                    .iter()
+                    .map(|event| &event.kind)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [
+                    SessionEventKind::Prompt { .. },
+                    SessionEventKind::ThoughtDelta { .. },
+                    SessionEventKind::AssistantDelta { .. },
+                    SessionEventKind::ToolCall { .. },
+                ]
+            ));
+            assert!(timeline.iter().all(|event| event.timestamp_ms > 20));
+        }
+
+        match terminal {
+            SessionStatus::Completed => first_call.finish.send(Finish::Success).unwrap(),
+            SessionStatus::Failed => first_call.finish.send(Finish::Fail).unwrap(),
+            SessionStatus::Cancelled => assert!(runtime.cancel_session(&first.id)),
+            _ => unreachable!("测试仅覆盖终态"),
+        }
+        let RuntimeEvent::SessionEventAppended(event) = events.recv_timeout(WAIT).unwrap() else {
+            panic!("应先广播终态事件");
+        };
+        let RuntimeEvent::SessionUpserted(updated) = events.recv_timeout(WAIT).unwrap() else {
+            panic!("应广播已结束的会话快照");
+        };
+        assert_eq!(event.session_id, first.id);
+        assert_eq!(updated.id, first.id);
+        assert_eq!(updated.status, terminal);
+        assert_eq!(updated.updated_at_ms, event.timestamp_ms);
+        let sessions = runtime.list_sessions().unwrap();
+        assert_eq!(sessions[0].id, first.id);
+        assert_eq!(sessions[0].updated_at_ms, event.timestamp_ms);
+        assert_eq!(sessions[1].id, second.id);
+        assert_eq!(sessions[1].updated_at_ms, 20);
+        assert_eq!(sessions[1].status, SessionStatus::Running);
+
+        second_call.finish.send(Finish::Success).unwrap();
+        wait_status(&events, &second.id, SessionStatus::Completed);
+    }
 }
 
 #[test]

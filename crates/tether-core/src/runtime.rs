@@ -547,7 +547,6 @@ impl TetherRuntime {
             ) => return self.record_event(&mut state.store, session, request_id, kind, None),
             _ => return Err(RuntimeError::InvalidRunnerEvent),
         }
-        session.updated_at_ms = now_ms().max(session.updated_at_ms);
         state.store.update_session(&session)?;
         self.inner
             .bus
@@ -563,7 +562,7 @@ impl TetherRuntime {
         kind: SessionEventKind,
         status: Option<SessionStatus>,
     ) -> Result<(), RuntimeError> {
-        let timestamp_ms = now_ms().max(session.updated_at_ms);
+        let timestamp_ms = now_ms();
         let event = SessionEvent {
             id: Uuid::new_v4().to_string(),
             session_id: session.id.clone(),
@@ -571,11 +570,18 @@ impl TetherRuntime {
             timestamp_ms,
             kind,
         };
-        session.updated_at_ms = timestamp_ms;
         if let Some(status) = status {
+            if matches!(
+                status,
+                SessionStatus::Completed | SessionStatus::Failed | SessionStatus::Cancelled
+            ) {
+                session.updated_at_ms = timestamp_ms.max(session.updated_at_ms);
+            }
             session.status = status;
+            store.record_event(&session, &event)?;
+        } else {
+            store.append_event(&event)?;
         }
-        store.record_event(&session, &event)?;
         self.inner
             .bus
             .publish(RuntimeEvent::SessionEventAppended(event));

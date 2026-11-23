@@ -75,7 +75,7 @@ impl SessionSortMode {
 
     fn label(self) -> &'static str {
         match self {
-            Self::RecentUpdated => "最近更新",
+            Self::RecentUpdated => "最近完成",
             Self::RecentCreated => "最近创建",
             Self::Title => "按名称",
             Self::Manual => "手动排序",
@@ -1044,7 +1044,7 @@ impl TetherWindow {
         while let Some((event, rest)) = remaining.split_first() {
             let index = events.len() - remaining.len();
             if show_minimap && turn_starts.next_if_eq(&(first_event + index)).is_some() {
-                // 多个连续工具调用可能合并成一个时间线条目。
+                // 连续的思考与工具调用可能合并成一个时间线条目。
                 turn_children.push(items.len() + usize::from(earlier_turns > 0));
             }
             if index == 0 || events[index - 1].request_id != event.request_id {
@@ -1058,23 +1058,22 @@ impl TetherWindow {
                 has_reply = true;
             }
             let live = running && event.request_id.as_deref() == latest_request;
-            if let Some(run) = tool_call_run(remaining) {
+            if let Some(run) = process_run(remaining) {
                 remaining = &remaining[run.events.len()..];
-                items.push(self.tool_group(run, live, window, cx));
+                let at_tail = remaining.is_empty();
+                let item = if run.events.len() == 1 && run.thought_count == 1 {
+                    self.process_item(event, live, at_tail, false, window, cx)
+                } else {
+                    self.process_group(run, live, at_tail, window, cx)
+                };
+                items.push(item);
                 continue;
             }
             let position = EventPosition {
                 first: index == 0,
-                followed_by_disclosure: rest.first().is_some_and(|event| {
-                    matches!(
-                        event.kind,
-                        SessionEventKind::ThoughtDelta { .. } | SessionEventKind::ToolCall { .. }
-                    )
-                }),
-                live: live && rest.is_empty(),
                 has_reply,
             };
-            items.push(self.event(event, position, workspace, window, cx));
+            items.push(self.event(event, position, workspace, cx));
             remaining = rest;
         }
         let send = if running {
@@ -1573,7 +1572,6 @@ impl TetherWindow {
         event: &SessionEvent,
         position: EventPosition,
         workspace: Option<&Path>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let palette = Palette::current(cx);
@@ -1590,26 +1588,9 @@ impl TetherWindow {
                 .markdown(&event.id, text, workspace, cx)
                 .when(!position.first, |el| el.mt(px(12.)))
                 .into_any_element(),
-            SessionEventKind::ThoughtDelta { text } => self
-                .disclosure(
-                    &event.id,
-                    Disclosure {
-                        icon: AppIcon::Sparkles,
-                        title: summary_line(text).unwrap_or("思考摘要"),
-                        tool_name: None,
-                        detail: text,
-                        status: if position.live {
-                            ("归纳中", palette.text_secondary)
-                        } else {
-                            ("已归纳", palette.text_secondary)
-                        },
-                        border: position.followed_by_disclosure,
-                    },
-                    window,
-                    cx,
-                )
-                .into_any_element(),
-            SessionEventKind::ToolCall { .. } => unreachable!("工具调用由步骤组渲染"),
+            SessionEventKind::ThoughtDelta { .. } | SessionEventKind::ToolCall { .. } => {
+                unreachable!("思考与工具调用由过程组渲染")
+            }
             SessionEventKind::Completed {
                 summary,
                 changed_files,
@@ -1844,72 +1825,72 @@ impl TetherWindow {
             .into_any_element()
     }
 
-    fn tool_group(
+    fn process_group(
         &self,
-        run: ToolCallRun<'_>,
+        run: ProcessRun<'_>,
         live: bool,
+        at_tail: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let palette = Palette::current(cx);
-        let key = format!("tool-group:{}", run.events[0].id);
+        let key = format!("process-group:{}", run.events[0].id);
         let expanded = self.expanded_events.contains(&key);
         let total = run.events.len();
-        let (title, status, running) = tool_group_header(&run, live);
-        let status_color = if running {
-            palette.accent
+        let (icon, title, running) = process_group_header(&run, live, at_tail);
+        let (status, status_color) = if running {
+            ("执行中", palette.accent)
         } else {
-            palette.status_ok
+            ("已完成", palette.status_ok)
         };
-        let button = Button::new("toggle-tool-group")
-            .debug_selector(|| key.clone())
-            .w_full()
-            .h(px(27.))
-            .px(px(3.))
-            .rounded(px(4.))
-            .toggled(expanded)
-            .accessibility_label(format!("{title}，{status}"))
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(7.))
-                    .child(
-                        Icon::new(if expanded {
-                            AppIcon::ChevronDown
-                        } else {
-                            AppIcon::ChevronRight
-                        })
-                        .size(px(12.))
-                        .flex_shrink_0()
-                        .text_color(palette.text_secondary),
-                    )
-                    .child(if running {
-                        running_dot(palette.accent, cx)
-                    } else {
-                        Icon::new(AppIcon::Wrench)
-                            .size(px(13.))
+        let button =
+            Button::new("toggle-process-group")
+                .debug_selector(|| key.clone())
+                .w_full()
+                .h(px(27.))
+                .px(px(3.))
+                .rounded(px(4.))
+                .toggled(expanded)
+                .accessibility_label(format!("{title}，{status}"))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(7.))
+                        .child(
+                            Icon::new(if expanded {
+                                AppIcon::ChevronDown
+                            } else {
+                                AppIcon::ChevronRight
+                            })
+                            .size(px(12.))
                             .flex_shrink_0()
-                            .text_color(palette.text_secondary)
-                            .into_any_element()
-                    })
-                    .child(
-                        Label::new(title)
-                            .text_size(px(12.5))
-                            .min_w_0()
-                            .flex_1()
-                            .truncate(),
-                    )
-                    .child(
-                        Label::new(status)
-                            .text_size(px(11.))
-                            .flex_shrink_0()
-                            .text_color(status_color),
-                    ),
-            )
-            .on_click(cx.listener({
-                let key = key.clone();
-                move |view, _, _, cx| view.toggle_event(&key, cx)
-            }));
+                            .text_color(palette.text_secondary),
+                        )
+                        .child(Icon::new(icon).size(px(13.)).flex_shrink_0().text_color(
+                            if running {
+                                palette.accent
+                            } else {
+                                palette.text_secondary
+                            },
+                        ))
+                        .child(
+                            Label::new(title)
+                                .text_size(px(12.5))
+                                .min_w_0()
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .child(
+                            Label::new(status)
+                                .text_size(px(11.))
+                                .flex_shrink_0()
+                                .text_color(status_color),
+                        ),
+                )
+                .on_click(cx.listener({
+                    let key = key.clone();
+                    move |view, _, _, cx| view.toggle_event(&key, cx)
+                }));
         let button = quiet_button(
             button,
             SharedString::from(format!("disclosure-hover/{key}")),
@@ -1932,39 +1913,63 @@ impl TetherWindow {
                         .border_color(palette.hairline)
                         .bg(palette.soft_bg)
                         .children(run.events.iter().enumerate().map(|(index, event)| {
-                            let SessionEventKind::ToolCall {
-                                tool_name,
-                                summary,
-                                ok,
-                            } = &event.kind
-                            else {
-                                unreachable!("步骤组仅包含工具调用");
-                            };
-                            div().id(SharedString::from(event.id.clone())).child(
-                                self.disclosure(
-                                    &event.id,
-                                    Disclosure {
-                                        icon: AppIcon::Wrench,
-                                        title: summary_line(summary)
-                                            .filter(|line| line != tool_name)
-                                            .unwrap_or_default(),
-                                        tool_name: Some(tool_name),
-                                        detail: summary,
-                                        status: match ok {
-                                            Some(true) => ("已完成", palette.status_ok),
-                                            Some(false) => ("失败", cx.theme().danger),
-                                            None if live => ("执行中", palette.accent),
-                                            None => ("已结束", palette.text_secondary),
-                                        },
-                                        border: index + 1 < total,
-                                    },
-                                    window,
-                                    cx,
-                                ),
-                            )
+                            let last = index + 1 == total;
+                            self.process_item(event, live, last && at_tail, !last, window, cx)
                         })),
                 )
             })
+    }
+
+    fn process_item(
+        &self,
+        event: &SessionEvent,
+        live: bool,
+        at_tail: bool,
+        border: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = Palette::current(cx);
+        let disclosure = match &event.kind {
+            SessionEventKind::ThoughtDelta { text } => Disclosure {
+                icon: AppIcon::Sparkles,
+                title: summary_line(text).unwrap_or("思考摘要"),
+                tool_name: None,
+                detail: text,
+                status: (
+                    if live && at_tail {
+                        "归纳中"
+                    } else {
+                        "已归纳"
+                    },
+                    palette.text_secondary,
+                ),
+                border,
+            },
+            SessionEventKind::ToolCall {
+                tool_name,
+                summary,
+                ok,
+            } => Disclosure {
+                icon: AppIcon::Wrench,
+                title: summary_line(summary)
+                    .filter(|line| line != tool_name)
+                    .unwrap_or_default(),
+                tool_name: Some(tool_name),
+                detail: summary,
+                status: match ok {
+                    Some(true) => ("已完成", palette.status_ok),
+                    Some(false) => ("失败", cx.theme().danger),
+                    None if live => ("执行中", palette.accent),
+                    None => ("已结束", palette.text_secondary),
+                },
+                border,
+            },
+            _ => unreachable!("过程条目仅包含思考或工具调用"),
+        };
+        div()
+            .id(SharedString::from(event.id.clone()))
+            .child(self.disclosure(&event.id, disclosure, window, cx))
     }
 
     fn toggle_event(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -2081,7 +2086,7 @@ impl TetherWindow {
                 el.child(MotionReveal::new(
                     "details-reveal",
                     progress,
-                    div()
+                    Label::new(disclosure.detail.to_owned())
                         .w_full()
                         .pl(px(34.))
                         .pr_2()
@@ -2092,7 +2097,6 @@ impl TetherWindow {
                         .line_height(px(18.))
                         .text_color(palette.text_secondary)
                         .opacity(progress)
-                        .child(disclosure.detail.to_owned())
                         .into_any_element(),
                 ))
             })
@@ -2104,8 +2108,6 @@ impl TetherWindow {
 
 struct EventPosition {
     first: bool,
-    followed_by_disclosure: bool,
-    live: bool,
     has_reply: bool,
 }
 
@@ -2118,64 +2120,86 @@ struct Disclosure<'a> {
     border: bool,
 }
 
-struct ToolCallRun<'a> {
+struct ProcessRun<'a> {
     events: &'a [SessionEvent],
+    thought_count: usize,
     latest_running: Option<(&'a str, &'a str)>,
 }
 
-fn tool_call_run(events: &[SessionEvent]) -> Option<ToolCallRun<'_>> {
+fn process_run(events: &[SessionEvent]) -> Option<ProcessRun<'_>> {
     let request_id = events.first()?.request_id.as_ref();
     let mut len = 0;
+    let mut thought_count = 0;
     let mut latest_running = None;
     for event in events {
         if len > 0 && (request_id.is_none() || event.request_id.as_ref() != request_id) {
             break;
         }
-        let SessionEventKind::ToolCall {
-            tool_name,
-            summary,
-            ok,
-        } = &event.kind
-        else {
-            break;
-        };
-        len += 1;
-        if ok.is_none() {
-            latest_running = Some((tool_name.as_str(), summary.as_str()));
+        match &event.kind {
+            SessionEventKind::ThoughtDelta { .. } => thought_count += 1,
+            SessionEventKind::ToolCall {
+                tool_name,
+                summary,
+                ok,
+            } => {
+                if ok.is_none() {
+                    latest_running = Some((tool_name.as_str(), summary.as_str()));
+                }
+            }
+            _ => break,
         }
+        len += 1;
     }
-    (len > 0).then_some(ToolCallRun {
+    (len > 0).then_some(ProcessRun {
         events: &events[..len],
+        thought_count,
         latest_running,
     })
 }
 
-fn tool_group_header(run: &ToolCallRun<'_>, live: bool) -> (String, &'static str, bool) {
+fn process_group_header(
+    run: &ProcessRun<'_>,
+    live: bool,
+    at_tail: bool,
+) -> (AppIcon, String, bool) {
     let step_title = |name: &str, summary: &str| {
         summary_line(summary)
             .filter(|line| *line != name)
             .map_or_else(|| name.to_owned(), |line| format!("{name} {line}"))
     };
-    if let Some((name, summary)) = run.latest_running.filter(|_| live) {
-        return (
-            format!("正在执行 · {}", step_title(name, summary)),
-            "执行中",
-            true,
-        );
+    if live {
+        if let Some((name, summary)) = run.latest_running {
+            return (
+                AppIcon::Wrench,
+                format!("正在执行 · {}", step_title(name, summary)),
+                true,
+            );
+        }
+        if let Some(SessionEventKind::ThoughtDelta { text }) = run
+            .events
+            .last()
+            .map(|event| &event.kind)
+            .filter(|_| at_tail)
+        {
+            let title = summary_line(text)
+                .map_or_else(|| "正在思考".into(), |line| format!("正在思考 · {line}"));
+            return (AppIcon::Sparkles, title, true);
+        }
     }
-    let title = match run.events {
+    let thought_count = run.thought_count;
+    let tool_count = run.events.len() - thought_count;
+    let (icon, title) = match run.events {
         [SessionEvent {
             kind: SessionEventKind::ToolCall {
                 tool_name, summary, ..
             },
             ..
-        }] => step_title(tool_name, summary),
-        _ => {
-            let total = run.events.len();
-            format!("已执行 {total} 个步骤")
-        }
+        }] => (AppIcon::Wrench, step_title(tool_name, summary)),
+        _ if tool_count == 0 => (AppIcon::Sparkles, format!("已归纳 {thought_count} 段思考")),
+        _ if thought_count == 0 => (AppIcon::Wrench, format!("已执行 {tool_count} 个步骤")),
+        _ => (AppIcon::Wrench, format!("已思考并执行 {tool_count} 个步骤")),
     };
-    (title, "已完成", false)
+    (icon, title, false)
 }
 
 fn collapsed_prompt_excerpt(text: &str) -> Option<&str> {

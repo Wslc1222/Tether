@@ -233,14 +233,14 @@ fn reopens_wal_database_and_recovers_only_running_sessions() {
         store.create_session(&completed).unwrap();
     }
 
+    let recovery_started_at = now_ms();
     let runtime = TetherRuntime::new(SqliteStore::open(&path).unwrap()).unwrap();
     let recovered = runtime.get_session("active").unwrap().unwrap();
     assert_eq!(recovered.status, SessionStatus::Cancelled);
     assert_eq!(recovered.external_session_id.as_deref(), Some("resumable"));
-    assert!(recovered.updated_at_ms >= recovered.created_at_ms);
+    assert!(recovered.updated_at_ms >= recovery_started_at);
     assert_eq!(runtime.list_session_events("active").unwrap().len(), 1);
-    assert_eq!(
-        runtime.get_session("done").unwrap().unwrap().status,
-        SessionStatus::Completed
-    );
+    let completed = runtime.get_session("done").unwrap().unwrap();
+    assert_eq!(completed.status, SessionStatus::Completed);
+    assert_eq!(completed.updated_at_ms, 10);
 }

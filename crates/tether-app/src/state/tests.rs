@@ -442,6 +442,138 @@ fn selected_session_receives_prompts_and_other_sessions_keep_streaming() {
 }
 
 #[test]
+fn sidebar_timestamps_advance_only_on_terminal_events() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let workspace = Workspace {
+        id: "workspace".into(),
+        name: "工作区".into(),
+        path: std::env::temp_dir(),
+        access_mode: AccessMode::ReadOnly,
+        default_runner: None,
+    };
+    store.create_workspace(&workspace).unwrap();
+    let running = |id: &str, timestamp| Session {
+        id: id.into(),
+        title: format!("会话 {id}"),
+        workspace_id: workspace.id.clone(),
+        runner_id: "test".into(),
+        origin: SessionOrigin::Local,
+        status: SessionStatus::Running,
+        has_brain_prompt: false,
+        external_session_id: None,
+        model: None,
+        thinking_level: None,
+        unread: false,
+        created_at_ms: timestamp,
+        updated_at_ms: timestamp,
+    };
+    let a = running("A", 10);
+    let b = running("B", 20);
+    let runtime = TetherRuntime::new(store).unwrap();
+    let assert_order = |state: &ConsoleState, expected| {
+        let mut sessions: Vec<_> = state.sessions.iter().map(|row| &row.session).collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at_ms));
+        assert_eq!(
+            sessions
+                .iter()
+                .map(|session| (session.id.as_str(), session.updated_at_ms))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    };
+    let append = |session: &Session, timestamp_ms, kind| {
+        RuntimeEvent::SessionEventAppended(SessionEvent {
+            id: format!("{}-{timestamp_ms}", session.id),
+            session_id: session.id.clone(),
+            request_id: Some(format!("request-{}", session.id)),
+            timestamp_ms,
+            kind,
+        })
+    };
+    for (status, terminal) in [
+        (
+            SessionStatus::Completed,
+            SessionEventKind::Completed {
+                summary: "已完成".into(),
+                changed_files: Vec::new(),
+            },
+        ),
+        (
+            SessionStatus::Failed,
+            SessionEventKind::Failed {
+                message: "执行失败".into(),
+            },
+        ),
+        (SessionStatus::Cancelled, SessionEventKind::Cancelled),
+    ] {
+        let mut state = ConsoleState {
+            workspaces: vec![workspace.clone()],
+            ..ConsoleState::default()
+        };
+        state.upsert_session(a.clone());
+        state.upsert_session(b.clone());
+        for session in [&a, &b] {
+            let mut native = session.clone();
+            native.external_session_id = Some(format!("native-{}", session.id));
+            for event in [
+                append(
+                    session,
+                    30,
+                    SessionEventKind::Prompt {
+                        sender: "你".into(),
+                        text: "继续".into(),
+                        images: Vec::new(),
+                    },
+                ),
+                RuntimeEvent::SessionUpserted(native),
+                append(
+                    session,
+                    40,
+                    SessionEventKind::ThoughtDelta {
+                        text: "思考".into(),
+                    },
+                ),
+                append(
+                    session,
+                    50,
+                    SessionEventKind::AssistantDelta {
+                        text: "正文".into(),
+                    },
+                ),
+                append(
+                    session,
+                    60,
+                    SessionEventKind::ToolCall {
+                        tool_name: "读取".into(),
+                        summary: "README.md".into(),
+                        ok: Some(true),
+                    },
+                ),
+            ] {
+                state.apply_event(&runtime, event, true).unwrap();
+                assert_order(&state, [("B", 20), ("A", 10)]);
+            }
+        }
+        state
+            .apply_event(&runtime, append(&a, 70, terminal), true)
+            .unwrap();
+        assert_order(&state, [("A", 70), ("B", 20)]);
+
+        let mut ended = a.clone();
+        ended.status = status;
+        ended.updated_at_ms = 70;
+        state
+            .apply_event(&runtime, RuntimeEvent::SessionUpserted(ended), true)
+            .unwrap();
+        assert_order(&state, [("A", 70), ("B", 20)]);
+        assert!(state
+            .sessions
+            .iter()
+            .any(|row| row.session.id == "A" && row.session.status == status));
+    }
+}
+
+#[test]
 fn history_snapshot_and_queued_events_do_not_duplicate_output() {
     let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
     let (started, running) = mpsc::channel();
