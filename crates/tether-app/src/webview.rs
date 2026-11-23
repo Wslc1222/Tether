@@ -274,7 +274,9 @@ define_class!(
             }
             if self.ivars().diagnostic_path.is_some() {
                 let state = self.ivars().presentation.borrow();
-                let source = NSString::from_str(&build_diagnostic_script(state.as_ref()));
+                let notification = self.ivars().notifications.as_ref().and_then(|item| item.rule);
+                let source =
+                    NSString::from_str(&build_diagnostic_script(state.as_ref(), notification));
                 self.evaluate_script(view, &source);
             }
         }
@@ -1057,7 +1059,10 @@ fn build_presentation_script(
     format!("{setup}{diagnostic_property}{finish}({expected_url}, {rule}, {enabled});")
 }
 
-fn build_diagnostic_script(presentation: Option<&PagePresentation>) -> String {
+fn build_diagnostic_script(
+    presentation: Option<&PagePresentation>,
+    notification: Option<BrainWebNotification>,
+) -> String {
     let (entry_url, rule, enabled) = presentation.map_or((None, None, false), |presentation| {
         (
             Some(presentation.expected_url.as_str()),
@@ -1067,15 +1072,30 @@ fn build_diagnostic_script(presentation: Option<&PagePresentation>) -> String {
     });
     let entry_url = serde_json::to_string(&entry_url).unwrap();
     let rule = serde_json::to_string(&rule).unwrap();
+    let notification = serde_json::json!(notification);
     let script = r#"
-((entryUrl, rule, enabled) => {
+((entryUrl, rule, enabled, notification) => {
     // data: URL 的 pathname 可能包含整份页面。
-    if (location.protocol !== "http:" && location.protocol !== "https:") return;
+    if ((location.protocol !== "http:" && location.protocol !== "https:") ||
+        globalThis.__tetherPageDiagnostic) return;
+    globalThis.__tetherPageDiagnostic = true;
     const expected = entryUrl ? new URL(entryUrl) : null;
     const normalizePath = (path) => path.replace(/\/+$/, "") || "/";
     const entryPath = expected ? normalizePath(expected.pathname) : null;
     const dialog = '[role="dialog"], [role="alertdialog"]';
     const snapshots = [];
+    const messageSelector = [
+        ...(notification?.incomingMessageSelectors ?? []),
+        ...(notification?.outgoingMessageSelectors ?? []),
+        'article', '[role="listitem"]', '[data-message-id]', '[data-message-author-role]',
+        '[data-role]', '[data-author-role]', '[data-sender]',
+    ].join(", ");
+    const excluded = [
+        "aside", "nav", "header", "footer", "form", dialog,
+        '[role="menu"]', '[role="listbox"]', '[role="tooltip"]', '[role="status"]', '[role="alert"]',
+        '[contenteditable="true"]', "textarea", "input", "button", '[role="button"]', "svg",
+        "script", "style", "time", '[aria-hidden="true"]', "[data-tether-page-hidden]",
+    ].join(", ");
 
     function describe(element, {left, top, width, height}) {
         const parent = element.parentElement;
@@ -1121,6 +1141,30 @@ fn build_diagnostic_script(presentation: Option<&PagePresentation>) -> String {
             }
         }
 
+        const messageCandidates = [];
+        const elements = document.querySelectorAll("main *");
+        for (let i = elements.length - 1; i >= 0 && messageCandidates.length < 40; i--) {
+            const element = elements[i];
+            if (element.closest(excluded) || element.querySelector('[contenteditable="true"], textarea')) continue;
+            if (!element.matches(messageSelector) &&
+                !Array.from(element.childNodes).some((node) => node.nodeType === 3 && node.nodeValue.trim())) continue;
+            const {left, right, top, width, height} = element.getBoundingClientRect();
+            if (!width || !height) continue;
+            const textLength = element.textContent.trim().length;
+            if (!textLength) continue;
+            messageCandidates.push({
+                tag: element.localName,
+                id: element.id,
+                className: element.getAttribute("class"),
+                role: element.getAttribute("role"),
+                testId: element.getAttribute("data-testid"),
+                authorRole: element.getAttribute("data-message-author-role") ?? element.getAttribute("data-author-role")
+                    ?? element.getAttribute("data-role") ?? element.getAttribute("data-sender"),
+                left, right, top, width, height, textLength,
+            });
+        }
+
+        if (snapshots.length === 2) snapshots.shift();
         snapshots.push({
             origin, pathname,
             enabled: window.__tetherPagePresentation?.enabled ?? enabled,
@@ -1140,15 +1184,28 @@ fn build_diagnostic_script(presentation: Option<&PagePresentation>) -> String {
                 display: panel ? getComputedStyle(panel).display : null
             },
             leftShellCandidates,
-            mainCandidates: Array.from(main.values())
+            mainCandidates: Array.from(main.values()),
+            messageCandidates: messageCandidates.reverse(),
         });
         window.webkit.messageHandlers.tetherDiag.postMessage(JSON.stringify(snapshots));
     }
 
-    setTimeout(sample, 3000);
-    setTimeout(sample, 6000);
+    const initialRoute = location.href;
+    let route = initialRoute;
+    function schedule(url, delay) {
+        setTimeout(() => {
+            if (location.href === url) sample();
+        }, delay);
+    }
+    schedule(initialRoute, 3000);
+    schedule(initialRoute, 6000);
+    setInterval(() => {
+        if (route === location.href) return;
+        route = location.href;
+        schedule(route, 3000);
+    }, 1000);
 })"#;
-    format!("{script}({entry_url}, {rule}, {enabled});")
+    format!("{script}({entry_url}, {rule}, {enabled}, {notification});")
 }
 
 pub(crate) fn appkit_frame(bounds: Bounds<Pixels>, viewport: NSRect, is_flipped: bool) -> NSRect {
@@ -1248,7 +1305,9 @@ pub(crate) mod tests {
         }
     }
 
-    fn mock_gpui_webview() -> (Retained<NSWindow>, Retained<MockGpuiView>, WebView) {
+    fn mock_gpui_webview(
+        notifications: Option<WebNotifications>,
+    ) -> (Retained<NSWindow>, Retained<MockGpuiView>, WebView) {
         let mtm = MainThreadMarker::new().expect("AppKit 测试必须在主线程运行");
         let window = native_test_window(mtm);
         let content = window.contentView().unwrap();
@@ -1265,7 +1324,7 @@ pub(crate) mod tests {
         let web = WebView::from_native_view(
             gpui_view.clone().into_super().into_super().into_super(),
             &data_store,
-            None,
+            notifications,
         )
         .unwrap();
         web.show(Bounds::new(
@@ -1338,7 +1397,7 @@ pub(crate) mod tests {
 
     #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
     pub(crate) fn webview_focus_bypasses_gpui_key_equivalents() {
-        let (window, gpui_view, web) = mock_gpui_webview();
+        let (window, gpui_view, web) = mock_gpui_webview(None);
         let native = web.native.borrow();
         let native = native.as_ref().unwrap();
         assert!(window.makeFirstResponder(Some(&native.view)));
@@ -1371,7 +1430,7 @@ pub(crate) mod tests {
 
     #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
     pub(crate) fn webview_arrows_move_caret_without_inserting_text() {
-        let (window, gpui_view, web) = mock_gpui_webview();
+        let (window, gpui_view, web) = mock_gpui_webview(None);
         let native = web.native.borrow();
         let native = native.as_ref().unwrap();
         window.makeKeyAndOrderFront(None);
@@ -1613,7 +1672,7 @@ pub(crate) mod tests {
 
     #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
     pub(crate) fn webview_process_termination_reloads_with_limit() {
-        let (_window, _gpui_view, web) = mock_gpui_webview();
+        let (_window, _gpui_view, web) = mock_gpui_webview(None);
         assert!(web.navigate(RECOVERY_TEST_URL, None, RECOVERY_TEST_URL));
         let native = web.native.borrow();
         let native = native.as_ref().unwrap();
@@ -1636,6 +1695,108 @@ pub(crate) mod tests {
                 assert_eq!(evaluate_editor_script(view, "document.title"), "modified");
             }
         }
+    }
+
+    #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
+    pub(crate) fn hidden_webview_notifies_only_for_new_incoming_im_bubbles() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::{Ipv4Addr, TcpListener},
+        };
+
+        use gpui_kit::base::async_util::unbounded;
+
+        const PAGE: &str = r#"<!doctype html><title>im-ready</title>
+            <style>
+                main { width: 280px; }
+                .row { display: flex; }
+                .right { justify-content: flex-end; }
+            </style>
+            <main class="thread"><div class="row"><div class="bubble">首屏历史</div></div></main>
+            <script>
+                function appendBubble(text, side) {
+                    const row = document.createElement('div');
+                    row.className = 'row ' + side;
+                    const bubble = document.createElement('div');
+                    bubble.className = 'bubble';
+                    bubble.textContent = text;
+                    row.append(bubble);
+                    document.querySelector('main').append(row);
+                    return text;
+                }
+            </script>"#;
+        // 使用回环 HTTP 页面，走生产通知桥的导航和同源校验。
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("监听本地聊天测试页面");
+        let url = format!("http://{}/chat", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&stream).lines();
+            assert!(request.next().unwrap().unwrap().starts_with("GET /chat "));
+            for line in request {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
+                PAGE.len()
+            )
+            .unwrap();
+        });
+        let (send, receive) = unbounded();
+        let (window, _gpui_view, web) = mock_gpui_webview(Some(WebNotifications {
+            brain_id: "im-test",
+            rule: Some(BrainWebNotification {
+                busy_selectors: &[],
+                latest_message_selectors: &[],
+                incoming_message_selectors: &[],
+                outgoing_message_selectors: &[],
+                message_container_selectors: &["main.thread"],
+            }),
+            send,
+            page: RefCell::new(None),
+        }));
+        web.hide();
+        window.makeKeyAndOrderFront(None);
+        assert!(web.navigate(&url, None, &url));
+        let native = web.native.borrow();
+        let native = native.as_ref().unwrap();
+        let view = &*native.view;
+        assert!(view.isHidden());
+        wait_for_webview_title(view, "im-ready");
+        server.join().unwrap();
+
+        let assert_quiet_for = |duration| {
+            let deadline = Instant::now() + duration;
+            wait_on_main_run_loop("隐藏网页保持静默", || {
+                assert!(
+                    matches!(receive.try_recv(), Err(error) if error.is_empty()),
+                    "首屏历史和右侧用户气泡不应发出通知"
+                );
+                (Instant::now() >= deadline).then_some(())
+            });
+        };
+        assert_quiet_for(Duration::from_millis(3600));
+        assert_eq!(
+            evaluate_editor_script(view, "appendBubble('用户自己发出的消息', 'right')"),
+            "用户自己发出的消息"
+        );
+        assert_quiet_for(Duration::from_millis(2300));
+        assert_eq!(
+            evaluate_editor_script(view, "appendBubble('  对方的新消息  ', 'left')"),
+            "  对方的新消息  "
+        );
+        let event =
+            wait_on_main_run_loop("隐藏网页的新消息通知", || receive.try_recv().ok());
+        assert!(view.isHidden());
+        assert_eq!(event.brain_id, "im-test");
+        assert_eq!(event.title, None);
+        assert_eq!(event.body.as_deref(), Some("对方的新消息"));
+        window.close();
     }
 
     #[test]
@@ -1847,23 +2008,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn diagnostic_script_reports_two_structural_snapshots() {
-        let diagnostics = build_diagnostic_script(Some(&PagePresentation {
-            expected_url: "https://example.com/preview/home".into(),
-            rule: BrainWebPresentation {
-                route_prefix: Some("/preview/"),
-                excluded_routes: &["/preview/settings"],
-                target: "aside",
-                content: "main",
-                required: &["nav", "footer"],
-                flush_overlay: Some(".overlay"),
-                ..PREVIEW_RULE
-            },
-            enabled: true,
-        }));
+    fn diagnostic_script_reports_structure_without_message_text_and_resamples_after_navigation() {
+        let diagnostics = build_diagnostic_script(
+            Some(&PagePresentation {
+                expected_url: "https://example.com/preview/home".into(),
+                rule: BrainWebPresentation {
+                    route_prefix: Some("/preview/"),
+                    excluded_routes: &["/preview/settings"],
+                    target: "aside",
+                    content: "main",
+                    required: &["nav", "footer"],
+                    flush_overlay: Some(".overlay"),
+                    ..PREVIEW_RULE
+                },
+                enabled: true,
+            }),
+            None,
+        );
         let source = NSString::from_str(&format!(
             r##"
             const location = {{protocol: "https:", origin: "https://example.com",
+                href: "https://example.com/preview/home/?secret#fragment",
                 pathname: "/preview/home/", search: "?secret", hash: "#fragment"}};
             class URL {{
                 constructor() {{
@@ -1887,10 +2052,21 @@ pub(crate) mod tests {
             const thread = box("div", "composer-container", 500, 400, 400, main);
             const wrapper = box("div", "composer-wrapper", 500, 400, 40, thread);
             const editor = box("div", "composer", 500, 400, 40, wrapper);
+            const privateText = "不应出现在诊断报告";
+            const message = Object.assign(box("article", "reply", 64, 220, 40, main), {{
+                matches: () => true,
+                closest: () => null,
+                querySelector: () => null,
+                textContent: privateText,
+                getAttribute: (name) => ({{class: "bubble", role: "listitem",
+                    "data-testid": "reply", "data-author-role": "assistant"}})[name] ?? null,
+                getBoundingClientRect: () => ({{left: 64, right: 284, top: 30, width: 220, height: 40}})
+            }});
             const rails = Array.from({{length: 21}}, (_, i) => box("div", String(i), 0, 36, 300, body));
             const matches = new Map([["aside", [panel]], ["main", [main]], ["nav", [panel]],
                 ["body *", [panel, main, thread, wrapper, editor, ...rails]],
                 ["main, [contenteditable='true']", [main, editor]],
+                ["main *", [message]],
                 ['[role="dialog"], [role="alertdialog"]', [{{}}]]]);
             const document = {{body, querySelectorAll: (selector) => matches.get(selector) ?? []}};
             const state = {{enabled: true}};
@@ -1899,18 +2075,26 @@ pub(crate) mod tests {
             const window = {{__tetherPagePresentation: state,
                 webkit: {{messageHandlers: {{tetherDiag: {{postMessage: (report) => reports.push(JSON.parse(report))}}}}}}}};
             function setTimeout(callback, delay) {{ timers.push({{delay, callback}}); }}
+            let checkRoute;
+            function setInterval(callback) {{ checkRoute = callback; }}
             {diagnostics}
             timers[0].callback();
-            state.enabled = false;
-            location.pathname = "/preview/settings/account";
             timers[1].callback();
+            state.enabled = false;
+            location.href = "https://example.com/preview/settings/account?another-secret";
+            location.pathname = "/preview/settings/account";
+            checkRoute();
+            checkRoute();
+            timers[2].callback();
             location.protocol = "data:";
             {diagnostics}
-            JSON.stringify({{delays: timers.map((timer) => timer.delay), reports}});
+            JSON.stringify({{delays: timers.map((timer) => timer.delay), reports,
+                leaked: JSON.stringify(reports).includes(privateText) || JSON.stringify(reports).includes("secret")}});
             "##
         ));
         let json = evaluate_test_script(&source);
-        assert_eq!(json["delays"], serde_json::json!([3000, 6000]));
+        assert_eq!(json["delays"], serde_json::json!([3000, 6000, 3000]));
+        assert_eq!(json["leaked"], false);
         let reports = json["reports"].as_array().unwrap();
         assert_eq!(reports[0].as_array().unwrap().len(), 1);
         assert_eq!(reports[1].as_array().unwrap().len(), 2);
@@ -1945,7 +2129,17 @@ pub(crate) mod tests {
         assert_eq!(first["mainCandidates"].as_array().unwrap().len(), 2);
         assert_eq!(first["mainCandidates"][0]["id"], "thread");
         assert_eq!(first["mainCandidates"][1]["id"], "composer-container");
-        let second = &reports[1][1];
+        assert_eq!(
+            first["messageCandidates"],
+            serde_json::json!([{
+                "tag": "article", "id": "reply", "className": "bubble", "role": "listitem",
+                "testId": "reply", "authorRole": "assistant", "left": 64, "right": 284,
+                "top": 30, "width": 220, "height": 40, "textLength": 9
+            }])
+        );
+        assert_eq!(reports[2].as_array().unwrap().len(), 2);
+        let second = &reports[2][1];
+        assert_eq!(second["pathname"], "/preview/settings/account");
         assert_eq!(second["enabled"], false);
         assert_eq!(second["excludedMatched"], true);
         assert_eq!(
@@ -2019,6 +2213,9 @@ pub(crate) mod tests {
             Some(BrainWebNotification {
                 busy_selectors: &[".generating"],
                 latest_message_selectors: &[".reply"],
+                incoming_message_selectors: &[],
+                outgoing_message_selectors: &[],
+                message_container_selectors: &[],
             }),
         );
         let source = format!(
@@ -2087,6 +2284,262 @@ pub(crate) mod tests {
             serde_json::json!({
                 "early": 0, "beforeIdle": 0, "intervals": 1,
                 "posts": [{"kind": "turn_completed", "title": null, "body": "已完成 这轮回复"}],
+            })
+        );
+    }
+
+    fn run_im_observer_test(scenario: &str) -> serde_json::Value {
+        let fixture = r#"
+            const posts = [], timeouts = [], listeners = new Map();
+            const location = {origin: "https://example.com", href: "https://example.com/chat/1"};
+            const tetherNotify = {postMessage: (json) => posts.push(JSON.parse(json))};
+            const window = {webkit: {messageHandlers: {tetherNotify}}};
+            let time = 0, generating = false, sample, mutations;
+            const performance = {now: () => time};
+            const getComputedStyle = (element) => ({visibility: "visible", opacity: "1", ...element.style});
+            const setInterval = (callback) => { sample = callback; };
+            const setTimeout = (callback, delay) => { timeouts.push({callback, delay}); };
+            class MutationObserver {
+                constructor(callback) { mutations = callback; }
+                observe(options, config) {
+                    if (!config.characterData) throw new Error("需要观察正文更新");
+                }
+            }
+            class Element {
+                constructor(tag, text = null, left = 0, width = 1000, selectors = []) {
+                    this.nodeType = 1;
+                    this.childNodes = [];
+                    this.parentElement = null;
+                    this.selectors = [tag, ...selectors];
+                    this.rect = {left, right: left + width, width};
+                    if (text !== null) this.childNodes.push({nodeType: 3, nodeValue: text, parentElement: this});
+                }
+                get children() { return this.childNodes.filter((node) => node.nodeType === 1); }
+                add(element, before = false) {
+                    element.parentElement = this;
+                    if (before) this.childNodes.unshift(element);
+                    else this.childNodes.push(element);
+                    return element;
+                }
+                getClientRects() { return [this.rect]; }
+                getBoundingClientRect() { return this.rect; }
+                matches(selector) {
+                    return selector.split(",").some((part) => this.selectors.includes(part.trim().replace(/'/g, '"')));
+                }
+                closest(selector) {
+                    return this.matches(selector) ? this : (this.parentElement?.closest(selector) ?? null);
+                }
+                contains(other) {
+                    return this === other || (other.parentElement ? this.contains(other.parentElement) : false);
+                }
+                querySelectorAll(selector) {
+                    return this.children.flatMap((child) => [
+                        ...(selector === "*" || child.matches(selector) ? [child] : []),
+                        ...child.querySelectorAll(selector),
+                    ]);
+                }
+                querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+                compareDocumentPosition(other) {
+                    if (this === other) return 0;
+                    if (this.contains(other)) return 4 | 16;
+                    if (other.contains(this)) return 2 | 8;
+                    const order = root.querySelectorAll("*");
+                    if (!order.includes(this) || !order.includes(other)) return 1;
+                    return order.indexOf(this) < order.indexOf(other) ? 4 : 2;
+                }
+            }
+            const root = new Element("html");
+            const main = root.add(new Element("main", null, 0, 1000, [".thread"]));
+            const stop = new Element("button");
+            const document = {
+                documentElement: root,
+                querySelectorAll: (selector) => selector.includes(".generating")
+                    ? (generating ? [stop] : []) : root.querySelectorAll(selector),
+                addEventListener: (name, callback) => listeners.set(name, callback),
+            };
+            function tick(at) { time = at; sample(); }
+            function mount(at, element, parent = main, before = false) {
+                time = at;
+                parent.add(element, before);
+                mutations([{type: "childList", target: parent, addedNodes: [element]}]);
+                return element;
+            }
+            function edit(at, element, text) {
+                time = at;
+                const node = element.childNodes[0];
+                node.nodeValue = text;
+                mutations([{type: "characterData", target: node}]);
+            }
+            const assistant = (text) => new Element("div", text, 0, 250, ['[data-role="assistant"]', ".reply"]);
+            const bubble = (text, left = 0) => new Element("div", text, left, 250, [".bubble"]);
+        "#;
+        let origin = Url::parse("https://example.com/chat").unwrap().origin();
+        let script = build_notification_script(
+            &origin,
+            NotificationSignal::TurnCompleted,
+            Some(BrainWebNotification {
+                busy_selectors: &[".generating"],
+                latest_message_selectors: &[".reply"],
+                incoming_message_selectors: &[".incoming"],
+                outgoing_message_selectors: &[".outgoing"],
+                message_container_selectors: &[".thread"],
+            }),
+        );
+        evaluate_test_script(&NSString::from_str(&format!(
+            "{fixture}\n{script}\n{scenario}"
+        )))
+    }
+
+    #[test]
+    fn observer_notifies_stable_semantic_im_replies_after_warmup() {
+        let result = run_im_observer_test(
+            r#"
+            main.add(new Element("div", "首屏历史", 0, 250, [".incoming"]));
+            tick(2499);
+            tick(2500);
+            const reply = assistant("  五秒后\n收到回复  ");
+            reply.add(new Element("button", "复制"));
+            reply.add(new Element("span", "图标", 0, 20, ['[aria-hidden="true"]']));
+            reply.add(new Element("time", "14:05"));
+            reply.add(assistant(""));
+            const outgoing = new Element("div", "语义标记的自发消息", 0, 250, [".outgoing"]);
+            outgoing.add(assistant("用户消息中的嵌套标记"));
+            mount(7200, outgoing);
+            mount(7300, bubble("存在语义选择器时不使用几何兜底"));
+            mount(7500, reply);
+            tick(8499);
+            const beforeStable = posts.length;
+            time = 8550;
+            timeouts[0].callback();
+            mount(9000, assistant("旧路由尚未稳定的回复"));
+            location.href = "https://example.com/chat/2";
+            tick(9500);
+            main.childNodes = [];
+            main.add(assistant("新路由的历史"));
+            tick(12000);
+            tick(13000);
+            JSON.stringify({beforeStable, posts, delay: timeouts[0].delay});
+            "#,
+        );
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "beforeStable": 0, "delay": 1050,
+                "posts": [{"kind": "turn_completed", "title": null, "body": "五秒后 收到回复"}]
+            })
+        );
+    }
+
+    #[test]
+    fn observer_baselines_history_when_the_message_container_mounts_after_warmup() {
+        let result = run_im_observer_test(
+            r#"
+            root.childNodes = [];
+            main.parentElement = null;
+            tick(3000);
+            main.add(assistant("冷启动历史"));
+            mount(4000, main, root);
+            tick(5000);
+            const afterHistory = posts.length;
+            mount(5250, assistant("对方的新消息"));
+            tick(6250);
+            JSON.stringify({afterHistory, posts});
+            "#,
+        );
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "afterHistory": 0,
+                "posts": [{"kind": "turn_completed", "title": null, "body": "对方的新消息"}],
+            })
+        );
+    }
+
+    #[test]
+    fn observer_notifies_new_left_im_bubbles_and_ignores_history_controls_and_echoes() {
+        let result = run_im_observer_test(
+            r#"
+            const list = main.add(new Element("div", null, 0, 760));
+            const history = list.add(bubble("首屏历史"));
+            const editor = main.add(new Element("textarea"));
+            const submit = main.add(new Element("button", "发送", 0, 50, ['button[type="submit"]']));
+            tick(2500);
+            mount(3500, bubble("右侧自发气泡", 750), list);
+            const aligned = bubble("使用 CSS 对齐的自发气泡");
+            aligned.style = {justifyContent: "flex-end"};
+            mount(3600, aligned, list);
+            editor.value = "  自己发送\n的消息 ";
+            time = 3700;
+            listeners.get("keydown")({type: "keydown", key: "Enter", target: editor});
+            const echo = mount(3800, bubble("自己发送 的消息"), list);
+            mount(3900, bubble("翻页历史"), list, true);
+            mount(3950, new Element("div", "复制", 0, 25), echo);
+            mount(4000, new Element("button", "点赞"), history);
+            for (const text of ["14:05", "上午11:30", "刚刚", "昨天", "……"]) {
+                mount(4100, bubble(text), list);
+            }
+            editor.value = "点击按钮发送";
+            listeners.get("click")({type: "click", target: submit});
+            mount(4200, bubble("点击按钮发送"), list);
+            tick(5200);
+            const ignored = posts.length;
+            const first = mount(5500, bubble("对方"), list);
+            edit(5800, first, "  对方的\n第一条  ");
+            mount(6000, bubble("对方的第二条"), list);
+            tick(6799);
+            const beforeStable = posts.length;
+            tick(6800);
+            const afterFirst = posts.length;
+            tick(7000);
+            mount(15000, bubble("点击按钮发送"), list);
+            tick(16000);
+            JSON.stringify({ignored, beforeStable, afterFirst, posts});
+            "#,
+        );
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "ignored": 0, "beforeStable": 0, "afterFirst": 1,
+                "posts": [
+                    {"kind": "turn_completed", "title": null, "body": "对方的 第一条"},
+                    {"kind": "turn_completed", "title": null, "body": "对方的第二条"},
+                    {"kind": "turn_completed", "title": null, "body": "点击按钮发送"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn observer_reports_a_streamed_reply_once_at_turn_completion() {
+        let result = run_im_observer_test(
+            r#"
+            tick(2500);
+            generating = true;
+            tick(3000);
+            const reply = mount(3300, assistant("流式"));
+            tick(4400);
+            edit(4500, reply, "流式回复");
+            generating = false;
+            tick(4600);
+            tick(6099);
+            const beforeIdle = posts.length;
+            tick(6100);
+            tick(8000);
+            const afterTurn = posts.length;
+            // 文本相同的独立新气泡仍应各自通知。
+            mount(8500, assistant("流式回复"));
+            tick(9500);
+            JSON.stringify({beforeIdle, afterTurn, posts});
+            "#,
+        );
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "beforeIdle": 0, "afterTurn": 1,
+                "posts": [
+                    {"kind": "turn_completed", "title": null, "body": "流式回复"},
+                    {"kind": "turn_completed", "title": null, "body": "流式回复"}
+                ]
             })
         );
     }

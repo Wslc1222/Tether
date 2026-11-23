@@ -29,6 +29,17 @@ const GROK: BrainDescriptor = BrainDescriptor {
             "[aria-busy='true']",
         ],
         latest_message_selectors: &["main article", "[data-testid*='message' i]"],
+        incoming_message_selectors: &[
+            "[data-message-author-role='assistant']",
+            "[data-role='assistant']",
+            "[data-sender='assistant']",
+        ],
+        outgoing_message_selectors: &[
+            "[data-message-author-role='user']",
+            "[data-role='user']",
+            "[data-sender='user']",
+        ],
+        message_container_selectors: &["main [role='log']", "main"],
     }),
     fields: &[
         BrainConfigField {

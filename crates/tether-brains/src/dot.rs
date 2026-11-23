@@ -58,6 +58,17 @@ static DOT: LazyLock<BrainDescriptor> = LazyLock::new(|| BrainDescriptor {
             "[data-message-author-role='assistant']",
             "article[data-testid^='conversation-turn-']",
         ],
+        incoming_message_selectors: &[
+            "[data-message-author-role='assistant']",
+            "[data-role='assistant']",
+            "[data-author-role='assistant']",
+        ],
+        outgoing_message_selectors: &[
+            "[data-message-author-role='user']",
+            "[data-role='user']",
+            "[data-author-role='user']",
+        ],
+        message_container_selectors: &["main.thread-pane", "main [role='log']", "main"],
     }),
     fields: DOT_FIELDS.as_slice(),
 });

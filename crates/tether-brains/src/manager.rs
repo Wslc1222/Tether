@@ -96,6 +96,12 @@ pub struct BrainWebNotification {
     pub busy_selectors: &'static [&'static str],
     /// 提取最新回复摘要的 DOM 选择器，留空时使用宿主通用规则。
     pub latest_message_selectors: &'static [&'static str],
+    /// 明确标记对方消息的 DOM 选择器。
+    pub incoming_message_selectors: &'static [&'static str],
+    /// 明确标记用户自发消息的 DOM 选择器。
+    pub outgoing_message_selectors: &'static [&'static str],
+    /// 按优先顺序查找主消息区的 DOM 选择器。
+    pub message_container_selectors: &'static [&'static str],
 }
 
 type ConfigValues = BTreeMap<String, BrainConfigValue>;
@@ -552,6 +558,9 @@ mod tests {
                 serde_json::json!({
                     "busySelectors": rules.busy_selectors,
                     "latestMessageSelectors": rules.latest_message_selectors,
+                    "incomingMessageSelectors": rules.incoming_message_selectors,
+                    "outgoingMessageSelectors": rules.outgoing_message_selectors,
+                    "messageContainerSelectors": rules.message_container_selectors,
                 })
             );
         }

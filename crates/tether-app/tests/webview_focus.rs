@@ -23,6 +23,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         use webview::tests::{
+            hidden_webview_notifies_only_for_new_incoming_im_bubbles,
             hiding_webview_restores_gpui_first_responder,
             webview_arrows_move_caret_without_inserting_text,
             webview_focus_bypasses_gpui_key_equivalents, webview_probe_detects_hang_and_rebuilds,
@@ -52,6 +53,10 @@ fn main() {
             (
                 "webview_process_termination_reloads_with_limit",
                 webview_process_termination_reloads_with_limit,
+            ),
+            (
+                "hidden_webview_notifies_only_for_new_incoming_im_bubbles",
+                hidden_webview_notifies_only_for_new_incoming_im_bubbles,
             ),
             (
                 "embedded_html_clips_and_restores_focus",
