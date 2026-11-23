@@ -101,6 +101,46 @@ struct CodeBlock {
     closed: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EmbedReference {
+    src: String,
+    title: Option<String>,
+}
+
+const VISUALIZE_START: &str = "\u{e200}visualize\u{e202}";
+
+fn visualize_embed(payload: &str) -> Option<(String, usize)> {
+    #[derive(serde::Deserialize)]
+    struct Directive {
+        path: PathBuf,
+        title: Option<String>,
+    }
+
+    if !payload.trim_start().starts_with('{') {
+        return None;
+    }
+    let mut json = serde_json::Deserializer::from_str(payload).into_iter::<Directive>();
+    let Directive { path, title } = json.next()?.ok()?;
+    let rest = payload[json.byte_offset()..]
+        .trim_start()
+        .strip_prefix('\u{e201}')?;
+    let extension = path.extension()?.to_str()?;
+    if !extension.eq_ignore_ascii_case("html") && !extension.eq_ignore_ascii_case("htm") {
+        return None;
+    }
+    let url = Url::from_file_path(path).ok()?;
+    let src = if title.is_some() {
+        serde_json::to_string(&EmbedReference {
+            src: url.into(),
+            title,
+        })
+        .expect("内嵌引用可以序列化为 JSON")
+    } else {
+        url.into()
+    };
+    Some((src, payload.len() - rest.len()))
+}
+
 fn normalize_embeds(source: &str) -> Cow<'_, str> {
     static OPEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)^<agent-embed(?:\s+[^\s=/>"']+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*?\s+src="([^"\r\n]+)""#)
@@ -109,11 +149,13 @@ fn normalize_embeds(source: &str) -> Cow<'_, str> {
     static CLOSE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)^\s*</agent-embed>").expect("内嵌标签闭合语法有效"));
     const TAG: &str = "<agent-embed";
-    if !source.match_indices('<').any(|(start, _)| {
-        source
-            .get(start..start + TAG.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TAG))
-    }) {
+    if !source.contains(VISUALIZE_START)
+        && !source.match_indices('<').any(|(start, _)| {
+            source
+                .get(start..start + TAG.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TAG))
+        })
+    {
         return Cow::Borrowed(source);
     }
     // 关闭块级 HTML，避免独立标签吞掉同一段里的正文或紧随其后的围栏。
@@ -126,31 +168,45 @@ fn normalize_embeds(source: &str) -> Cow<'_, str> {
     let mut pending = vec![&root];
     let mut output = String::new();
     let mut cursor = 0;
-    while let Some(node) = pending.pop() {
-        if let Some(children) = node.children() {
-            pending.extend(children.iter().rev());
-        }
-        let markdown_ast::Node::Html(tag) = node else {
-            continue;
-        };
-        let Some(position) = &tag.position else {
-            continue;
-        };
-        let start = position.start.offset;
-        let end = position.end.offset;
+    let mut replace = |start, end, src: &str| {
         if start < cursor {
-            continue;
+            return;
         }
-        let Some(src) = OPEN.captures(&source[start..end]).and_then(|m| m.get(1)) else {
-            continue;
-        };
-        let src = src.as_str();
         // 保持 src 原文，围栏至少比 src 开头连续的波浪号长。
         let fence =
             "~".repeat(3.max(src.trim_start().bytes().take_while(|&b| b == b'~').count() + 1));
         output.push_str(&source[cursor..start]);
         output.push_str(&format!("\n\n{fence}agent-embed\n{src}\n{fence}\n\n"));
-        cursor = end + CLOSE.find(&source[end..]).map_or(0, |m| m.end());
+        cursor = end;
+    };
+    while let Some(node) = pending.pop() {
+        if let Some(children) = node.children() {
+            pending.extend(children.iter().rev());
+        }
+        let Some(position) = node.position() else {
+            continue;
+        };
+        let start = position.start.offset;
+        let end = position.end.offset;
+        match node {
+            markdown_ast::Node::Html(_) => {
+                if let Some(src) = OPEN.captures(&source[start..end]).and_then(|m| m.get(1)) {
+                    let end = end + CLOSE.find(&source[end..]).map_or(0, |m| m.end());
+                    replace(start, end, src.as_str());
+                }
+            }
+            markdown_ast::Node::Text(_) => {
+                for (offset, _) in source[start..end].match_indices(VISUALIZE_START) {
+                    let start = start + offset;
+                    let payload = start + VISUALIZE_START.len();
+                    // JSON 字符串可能含 Markdown 标记，指令结尾可以跨越文本节点。
+                    if let Some((src, consumed)) = visualize_embed(&source[payload..]) {
+                        replace(start, payload + consumed, &src);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     if cursor == 0 {
         return Cow::Borrowed(source);

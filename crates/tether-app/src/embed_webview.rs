@@ -41,10 +41,25 @@ const INITIAL_HEIGHT: f32 = 280.;
 const HEIGHT_HANDLER: &str = "tetherEmbedHeight";
 const LINK_HANDLER: &str = "tetherEmbedLink";
 const CSP: &str = concat!(
-    "default-src 'none'; base-uri 'none'; form-action 'none'; ",
-    "script-src 'unsafe-inline' https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js; ",
-    "style-src 'unsafe-inline'; img-src data: blob:"
+    "default-src 'none'; base-uri 'none'; connect-src 'none'; form-action 'none'; ",
+    "script-src 'unsafe-inline' https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js ",
+    "https://cdnjs.cloudflare.com https://esm.sh https://cdn.jsdelivr.net https://unpkg.com ",
+    "https://persistent.oaistatic.com/plugins/visualize/; ",
+    "style-src 'unsafe-inline' https://fonts.googleapis.com https://fonts.bunny.net ",
+    "https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; ",
+    "font-src data: https://fonts.gstatic.com https://fonts.bunny.net; ",
+    "img-src data: blob:"
 );
+
+const WIDGET_STATE_SHIM: &str = r#"
+(() => {
+    let widgetState = null;
+    window.openai = {
+        get widgetState() { return widgetState; },
+        async setWidgetState(state) { widgetState = state; }
+    };
+})();
+"#;
 
 const MEASURE_HEIGHT: &str = r#"
 (() => {
@@ -102,12 +117,28 @@ fn widget_document(html: &str, mode: &str, css: &str) -> String {
         Regex::new(r#"(?is)^\u{feff}?\s*(?:(?:<!doctype\s+html[^>]*>|<!--.*?-->)\s*)*<html(?:\s+(?:[^"'>]|"[^"]*"|'[^']*')*)?>"#)
             .expect("HTML 根标签语法有效")
     });
-    let (before_theme, after_theme) = html.split_at(ROOT_TAG.find(html).map_or(0, |tag| tag.end()));
+    static BODY_TAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"(?is)<!--.*?-->|<(?:script|style|title|textarea)\b[^>]*>.*?</(?:script|style|title|textarea)\s*>"#,
+            r#"|(<body(?:\s+(?:[^"'>]|"[^"]*"|'[^']*')*)?>)|</?[a-z](?:[^"'>]|"[^"]*"|'[^']*')*>"#,
+        ))
+        .expect("HTML body 标签语法有效")
+    });
+    let head = format!(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">\
+         <style id=\"tether-embed-theme\">{css}</style><script>{WIDGET_STATE_SHIM}</script>"
+    );
+    let root = ROOT_TAG.find(html);
+    if root.is_none() && !BODY_TAG.captures_iter(html).any(|tag| tag.get(1).is_some()) {
+        return format!(
+            "<!DOCTYPE html><html class=\"{mode}\"><head>{head}</head><body>{html}</body></html>"
+        );
+    }
+    let (before_theme, after_theme) = html.split_at(root.map_or(0, |tag| tag.end()));
     // CSP 必须位于任何组件输入之前。重复 doctype 由 HTML 解析器忽略。
     // 在根标签后设置初始主题，让组件原有的根元素 class 保持有效。
     format!(
-        "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">\
-         <style id=\"tether-embed-theme\">{css}</style>{before_theme}\
+        "<!DOCTYPE html>{head}{before_theme}\
          <script>document.documentElement.classList.remove('dark','light');\
          document.documentElement.classList.add('{mode}')</script>{after_theme}"
     )
@@ -120,11 +151,12 @@ fn theme_script(mode: &str, css: &str) -> String {
             const root = document.documentElement;
             const style = document.getElementById('tether-embed-theme');
             if (!root || !style) return;
-            const changed = !root.classList.contains('{mode}') || style.textContent !== {css};
+            const css = {css};
+            const changed = !root.classList.contains('{mode}') || style.textContent !== css;
             root.classList.toggle('dark', '{mode}' === 'dark');
             root.classList.toggle('light', '{mode}' === 'light');
             if (changed) {{
-                style.textContent = {css};
+                style.textContent = css;
                 window.dispatchEvent(new CustomEvent('themechange'));
             }}
         }})()"#
@@ -703,6 +735,26 @@ pub(crate) mod tests {
     };
 
     #[test]
+    fn document_wraps_fragments_with_a_theme_and_widget_state() {
+        let fragment = r#"<div data-template="<body>"><h2>组件</h2><script>const markup = "<body>"</script></div>"#;
+        for palette in [Palette::new(false), Palette::new(true)] {
+            let (mode, css) = palette.widget_theme();
+            let document = widget_document(fragment, mode, &css);
+            assert!(document.starts_with(&format!("<!DOCTYPE html><html class=\"{mode}\"><head>")));
+            assert!(document.ends_with(&format!("</head><body>{fragment}</body></html>")));
+            let (head, _) = document.split_once("</head>").unwrap();
+            assert!(head.contains("Content-Security-Policy"));
+            assert!(head.contains("default-src 'none'; base-uri 'none'; connect-src 'none'; form-action 'none';"));
+            assert!(head.contains(&format!(":root {{color-scheme: {mode};")));
+            assert!(head.contains("async setWidgetState"));
+        }
+
+        let (mode, css) = Palette::new(false).widget_theme();
+        let body = r#"<body class="widget"><h2>自带 body</h2></body>"#;
+        assert!(widget_document(body, mode, &css).ends_with(&format!("</script>{body}")));
+    }
+
+    #[test]
     fn document_installs_csp_before_widget_markup_and_updates_the_live_theme() {
         let (mode, css) = Palette::new(false).widget_theme();
         let html = r#"<html class="demo"><script>window.widget = true</script></html>"#;
@@ -713,8 +765,9 @@ pub(crate) mod tests {
         let widget = document.find("window.widget = true").unwrap();
         assert!(csp < root && root < theme && theme < widget);
 
+        let light = theme_script(mode, &css);
         let (mode, css) = Palette::new(true).widget_theme();
-        let theme = theme_script(mode, &css);
+        let dark = theme_script(mode, &css);
         let script = format!(
             r#"const classes = new Set(['demo', 'light']);
             const style = {{textContent: 'initial'}};
@@ -726,14 +779,22 @@ pub(crate) mod tests {
             class CustomEvent {{ constructor(type) {{ this.type = type; }} }}
             const events = [];
             const window = {{dispatchEvent: (event) => events.push(event.type)}};
-            {theme};
-            {theme};
-            JSON.stringify([[...classes], events, style.textContent.includes('--background:#16171b;')])"#
+            {dark};
+            {dark};
+            const darkTheme = [[...classes], style.textContent.includes('color-scheme: dark;'),
+                style.textContent.includes('--background:#16171b;')];
+            {light};
+            JSON.stringify([darkTheme, [...classes], events, style.textContent.includes('color-scheme: light;')])"#
         );
         let result = crate::webview::tests::evaluate_test_script(&NSString::from_str(&script));
         assert_eq!(
             result,
-            serde_json::json!([["demo", "dark"], ["themechange"], true])
+            serde_json::json!([
+                [["demo", "dark"], true, true],
+                ["demo", "light"],
+                ["themechange", "themechange"],
+                true
+            ])
         );
     }
 
@@ -796,8 +857,8 @@ pub(crate) mod tests {
         let content = window.contentView().unwrap();
         let light = Palette::new(false);
         let dark = Palette::new(true);
-        let html = r##"<!DOCTYPE html><html lang="zh-CN" class="demo dark"><head><title>交互测试</title></head>
-            <body><main style="height:50px">
+        let html = r##"<title>交互测试</title>
+            <main style="height:50px; background-color:light-dark(#fff, #16171b)">
             <input id="editor"><a id="jump" href="#editor">跳转</a>
             <a id="local" href="file:///tmp/other.html">本地文件</a>
             </main>
@@ -806,7 +867,8 @@ pub(crate) mod tests {
                 window.themeChanges = 0;
                 window.addEventListener('themechange', () => window.themeChanges++);
                 document.querySelector('#editor').value = '初始';
-            </script></body></html>"##;
+                window.openai.setWidgetState({privateContent: {selected: 1}}).catch(() => {});
+            </script>"##;
         let web = EmbedWebView::new(html.into(), light, Some(content.clone()), None, mtm);
         web.view.setFrame(content.bounds());
         content.addSubview(&web.view);
@@ -817,16 +879,16 @@ pub(crate) mod tests {
         });
         assert!(!unsafe { web.view.configuration().websiteDataStore().isPersistent() });
         assert_eq!(
-            evaluate_editor_script(&web.view, "JSON.stringify([document.title,document.querySelector('#editor').value,window.externalRan??null,!!window.webkit?.messageHandlers?.tetherEmbedHeight,document.documentElement.className])"),
-            r#"["交互测试","初始",null,false,"demo light"]"#
+            evaluate_editor_script(&web.view, "JSON.stringify([document.title,document.querySelector('#editor').value,window.externalRan??null,!!window.webkit?.messageHandlers?.tetherEmbedHeight,document.documentElement.className,getComputedStyle(document.querySelector('main')).backgroundColor,window.openai.widgetState.privateContent.selected])"),
+            r#"["交互测试","初始",null,false,"light","rgb(255, 255, 255)",1]"#
         );
         wait_on_main_run_loop("组件内容高度", || {
             (web.view.ivars().metrics.get().height == 96.).then_some(())
         });
         web.sync_theme(dark);
         assert_eq!(
-            evaluate_editor_script(&web.view, "JSON.stringify([document.documentElement.className,getComputedStyle(document.documentElement).getPropertyValue('--background'),window.themeChanges])"),
-            r##"["demo dark","#16171b",1]"##
+            evaluate_editor_script(&web.view, "JSON.stringify([document.documentElement.className,getComputedStyle(document.querySelector('main')).backgroundColor,window.themeChanges,window.openai.widgetState.privateContent.selected])"),
+            r#"["dark","rgb(22, 23, 27)",1,1]"#
         );
         evaluate_editor_script(
             &web.view,

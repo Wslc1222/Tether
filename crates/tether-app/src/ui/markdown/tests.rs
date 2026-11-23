@@ -140,6 +140,76 @@ fn embed_tags_become_closed_code_blocks_outside_code_literals() {
     }
 }
 
+#[test]
+fn visualize_directives_become_agent_embeds_in_lines_and_paragraphs() {
+    use markdown::mdast::Node;
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("窗口 # 布局.HTM");
+    let url = url::Url::from_file_path(&path).unwrap();
+    let payload = json!({"path": path, "mode": "wide"});
+    let directive = format!("\u{e200}visualize\u{e202}{payload}\u{e201}");
+    let title = "窗口 *布局* <b>示例</b> 与 `卡片`";
+    let titled = json!({"path": path, "mode": "wide", "title": title});
+    let titled_directive = format!("\u{e200}visualize\u{e202}{titled}\u{e201}");
+    for (source, expected) in [
+        (format!("{directive}\n"), None),
+        (format!("前文{directive}后文"), None),
+        (format!("前文{titled_directive}后文"), Some(title)),
+    ] {
+        let expanded = normalize_embeds(&source);
+        assert!(!expanded.contains('\u{e200}'), "{expanded}");
+        if source.starts_with("前文") {
+            assert!(expanded.starts_with("前文") && expanded.ends_with("后文"));
+        }
+        let root = markdown::to_mdast(&expanded, &markdown::ParseOptions::gfm()).unwrap();
+        let blocks: Vec<_> = root
+            .children()
+            .unwrap()
+            .iter()
+            .filter_map(|node| match node {
+                Node::Code(block) => Some(block),
+                _ => None,
+            })
+            .collect();
+        let [block] = blocks.as_slice() else {
+            panic!("{expanded}");
+        };
+        assert_eq!(block.lang.as_deref(), Some("agent-embed"));
+        assert!(expanded[..block.position.as_ref().unwrap().end.offset].ends_with("~~~"));
+        if let Some(title) = expected {
+            let reference: super::EmbedReference = serde_json::from_str(&block.value).unwrap();
+            assert_eq!(reference.src, url.as_str());
+            assert_eq!(reference.title.as_deref(), Some(title));
+        } else {
+            assert_eq!(block.value, url.as_str());
+        }
+    }
+}
+
+#[test]
+fn visualize_directives_leave_code_literals_and_invalid_payloads_untouched() {
+    let wrap = |json: &str| format!("\u{e200}visualize\u{e202}{json}\u{e201}");
+    let literal = wrap(r#"{"path":"/tmp/view.html","mode":"wide"}"#);
+    for source in [
+        format!("~~~html\n{literal}\n~~~"),
+        format!("> ~~~markdown\n> {literal}\n> ~~~"),
+        format!("结尾\n\n```markdown\n{literal}"),
+        format!("例子 `{literal}`"),
+        wrap(r#"{"path":"/tmp/view.html",}"#),
+        wrap(r#"{"path":"/tmp/view.txt","mode":"wide"}"#),
+        wrap(r#"{"path":"relative.html"}"#),
+        wrap(r#"{"path":"https://example.test/view.html"}"#),
+        wrap(r#"{"title":"缺少路径"}"#),
+        wrap(r#"["/tmp/view.html","数组"]"#),
+        wrap(r#"{"path":"/tmp/view.html"} extra"#),
+        literal.trim_end_matches('\u{e201}').to_owned(),
+    ] {
+        assert_eq!(normalize_embeds(&source), source, "{source}");
+    }
+}
+
 struct RichMarkdown {
     text: String,
     registry: &'static super::RichBlockRegistry,
@@ -162,7 +232,7 @@ impl Render for RichMarkdown {
 }
 
 #[gpui_kit::test]
-fn file_embed_card_switches_to_and_copies_the_html_document(cx: &mut TestAppContext) {
+fn saved_visualize_directive_renders_a_card_and_copies_the_html_fragment(cx: &mut TestAppContext) {
     use crate::{
         state::ConsoleState,
         ui::{TetherWindow, View},
@@ -178,9 +248,9 @@ fn file_embed_card_switches_to_and_copies_the_html_document(cx: &mut TestAppCont
 
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("交互组件.html");
-    let html = "<!doctype html>\n<title>卡片测试</title><button>更新</button>\n";
+    let html = "<section><h2>卡片测试</h2><button>更新</button></section>\n";
     fs::write(&file, html).unwrap();
-    let url = url::Url::from_file_path(&file).unwrap();
+    let payload = serde_json::json!({"path": file, "mode": "wide"});
     let store = SqliteStore::open_in_memory().unwrap();
     store
         .create_workspace(&Workspace {
@@ -213,7 +283,7 @@ fn file_embed_card_switches_to_and_copies_the_html_document(cx: &mut TestAppCont
         request_id: None,
         timestamp_ms: 0,
         kind: SessionEventKind::AssistantDelta {
-            text: format!("<agent-embed src=\"{url}\"></agent-embed>\n\n```html\n<div>普通示例</div>\n```"),
+            text: format!("\u{e200}visualize\u{e202}{payload}\u{e201}\n\n```html\n<div>普通示例</div>\n```"),
         },
     }).unwrap();
     let runtime = Arc::new(TetherRuntime::new(store).unwrap());

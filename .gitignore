@@ -15,6 +15,7 @@ Cargo.lock
 .env
 .env.*
 /.tether-local/
+/.visualizations/
 
 # IDE
 .vscode/

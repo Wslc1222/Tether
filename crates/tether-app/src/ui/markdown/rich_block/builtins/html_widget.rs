@@ -5,6 +5,7 @@ use regex::Regex;
 use url::Url;
 
 use super::super::{RichBlockInput, RichBlockRender, RichBlockRenderer};
+use crate::ui::markdown::EmbedReference;
 
 const MAX_HTML_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -38,8 +39,7 @@ impl RichBlockRenderer for HtmlWidgetRenderer {
         if cached.as_ref().is_none_or(|cached| {
             cached.source.as_ref() != input.code || cached.language.as_ref() != input.language
         }) {
-            let html = widget_source(input.language, input.code)?;
-            let title = widget_title(&html);
+            let (html, title) = widget_source(input.language, input.code)?;
             *cached = Some(WidgetDocument {
                 language: input.language.into(),
                 source: input.code.into(),
@@ -122,12 +122,19 @@ impl RichBlockRenderer for HtmlWidgetRenderer {
     }
 }
 
-fn widget_source(language: &str, source: &str) -> Option<SharedString> {
+fn widget_source(language: &str, source: &str) -> Option<(SharedString, SharedString)> {
     if language.eq_ignore_ascii_case("agent-embed") {
-        if !source.get(..7)?.eq_ignore_ascii_case("file://") {
+        let reference;
+        let (src, title) = if source.starts_with('{') {
+            reference = serde_json::from_str::<EmbedReference>(source).ok()?;
+            (reference.src.as_str(), reference.title.as_deref())
+        } else {
+            (source, None)
+        };
+        if !src.get(..7)?.eq_ignore_ascii_case("file://") {
             return None;
         }
-        let url = Url::parse(source).ok()?;
+        let url = Url::parse(src).ok()?;
         if url.has_host() || url.query().is_some() || url.fragment().is_some() {
             return None;
         }
@@ -146,7 +153,13 @@ fn widget_source(language: &str, source: &str) -> Option<SharedString> {
             .take(MAX_HTML_BYTES + 1)
             .read_to_string(&mut html)
             .ok()?;
-        return (html.len() as u64 <= MAX_HTML_BYTES).then(|| html.into());
+        return (html.len() as u64 <= MAX_HTML_BYTES).then(|| {
+            let title = title
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map_or_else(|| widget_title(&html), SharedString::from);
+            (html.into(), title)
+        });
     }
     if source.len() as u64 > MAX_HTML_BYTES {
         return None;
@@ -162,44 +175,62 @@ fn widget_source(language: &str, source: &str) -> Option<SharedString> {
             return None;
         }
     }
-    Some(source.into())
+    Some((source.into(), widget_title(source)))
 }
 
 fn widget_title(html: &str) -> SharedString {
-    // 跳过注释与脚本、样式的原始文本，避免将其中的标签字面量当成文档标题。
-    static TITLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?is)<!--.*?-->|<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>|<title\b[^>]*>(.*?)</title\s*>")
+    // 跳过注释、脚本与样式中的标题字面量。
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?is)<!--.*?-->|<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>",
+            r#"|<title(?:\s+(?:[^"'>]|"[^"]*"|'[^']*')*)?>(?<title>.*?)</title\s*>"#,
+            r#"|<h[12](?:\s+(?:[^"'>]|"[^"]*"|'[^']*')*)?>(?<heading>.*?)</h[12]\s*>"#,
+        ))
             .expect("HTML 标题语法有效")
+    });
+    static HEADING_TAGS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)<!--.*?-->|</?[a-z](?:[^"'>]|"[^"]*"|'[^']*')*>"#)
+            .expect("HTML 行内标签语法有效")
     });
     static ENTITY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"&(#(?:[xX][0-9a-fA-F]+|[0-9]+)|[a-zA-Z][a-zA-Z0-9]*);")
             .expect("HTML 字符引用语法有效")
     });
-    TITLE
-        .captures_iter(html)
-        .find_map(|matched| matched.get(1))
-        .map(|title| {
-            ENTITY
-                .replace_all(title.as_str(), |captures: &regex::Captures<'_>| {
-                    let entity = &captures[1];
-                    if let Some(value) = entity
-                        .strip_prefix("#x")
-                        .or_else(|| entity.strip_prefix("#X"))
-                    {
-                        markdown::decode_numeric(value, 16)
-                    } else if let Some(value) = entity.strip_prefix('#') {
-                        markdown::decode_numeric(value, 10)
-                    } else {
-                        markdown::decode_named(entity, true)
-                            .unwrap_or_else(|| captures[0].to_owned())
-                    }
-                })
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .filter(|title| !title.is_empty())
-        .map_or_else(|| "交互组件".into(), SharedString::from)
+    let mut heading = None;
+    for label in LABEL.captures_iter(html) {
+        let title = label.name("title");
+        let text = if let Some(title) = title {
+            std::borrow::Cow::Borrowed(title.as_str())
+        } else if let Some(first) = label.name("heading").filter(|_| heading.is_none()) {
+            HEADING_TAGS.replace_all(first.as_str(), "")
+        } else {
+            continue;
+        };
+        let text = ENTITY
+            .replace_all(&text, |captures: &regex::Captures<'_>| {
+                let entity = &captures[1];
+                if let Some(value) = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                {
+                    markdown::decode_numeric(value, 16)
+                } else if let Some(value) = entity.strip_prefix('#') {
+                    markdown::decode_numeric(value, 10)
+                } else {
+                    markdown::decode_named(entity, true).unwrap_or_else(|| captures[0].to_owned())
+                }
+            })
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !text.is_empty() {
+            if title.is_some() {
+                return text.into();
+            }
+            heading = Some(text);
+        }
+    }
+    heading.map_or_else(|| "交互组件".into(), SharedString::from)
 }
 
 #[cfg(test)]
@@ -228,10 +259,9 @@ mod tests {
         let html = "<title>组件</title>";
         std::fs::write(&good, html).unwrap();
         let url = |path: &std::path::Path| Url::from_file_path(path).unwrap().to_string();
-        assert_eq!(
-            widget_source("agent-embed", &url(&good)).as_deref(),
-            Some(html)
-        );
+        let (source, title) = widget_source("agent-embed", &url(&good)).unwrap();
+        assert_eq!(source, html);
+        assert_eq!(title, "组件");
 
         let wrong = dir.path().join("widget.txt");
         std::fs::write(&wrong, html).unwrap();
@@ -251,6 +281,9 @@ mod tests {
             url(&wrong),
             url(&large),
             url(&directory),
+            serde_json::json!({"src": url(&wrong), "title": "无效组件"}).to_string(),
+            serde_json::json!({"src": "https://example.test/widget.html", "title": "远程组件"})
+                .to_string(),
         ] {
             assert!(
                 widget_source("agent-embed", &invalid).is_none(),
@@ -269,11 +302,31 @@ mod tests {
     fn extracts_the_document_title_with_html_character_references() {
         assert_eq!(
             widget_title(
-                r#"<script>const example = "<title>示例</title>"</script><TITLE> A &amp; B &#x56FE; </TITLE>"#
+                r#"<script>const example = "<title>示例</title>"</script><h1>次要标题</h1><TITLE> A &amp; B &#x56FE; </TITLE>"#
             ),
             "A & B 图"
         );
         assert_eq!(widget_title("<title>  </title>"), "交互组件");
         assert_eq!(widget_title("<div>组件正文</div>"), "交互组件");
+    }
+
+    #[test]
+    fn prefers_the_embed_title_and_falls_back_to_a_fragment_heading() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fragment.html");
+        let html = r#"<div><script>const h = "<h1>脚本示例</h1>"</script>
+            <h2 data-label="a>b"> 布局 <em>&amp; 组件</em><!-- 注释 --></h2><h1>后续标题</h1></div>"#;
+        std::fs::write(&path, html).unwrap();
+        let src = Url::from_file_path(&path).unwrap().to_string();
+        for (title, expected) in [(" 指令标题 ", "指令标题"), ("  ", "布局 & 组件")] {
+            let reference = serde_json::json!({"src": src, "title": title}).to_string();
+            let (source, title) = widget_source("agent-embed", &reference).unwrap();
+            assert_eq!(source, html);
+            assert_eq!(title, expected);
+        }
+        assert_eq!(
+            widget_title("<title> </title><h1>一级标题</h1><h2>二级标题</h2>"),
+            "一级标题"
+        );
     }
 }

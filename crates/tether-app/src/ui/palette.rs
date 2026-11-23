@@ -85,15 +85,19 @@ impl Palette {
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn widget_theme(self) -> (&'static str, String) {
         let mode = if self.is_dark { "dark" } else { "light" };
-        let mut css = format!(":root {{color-scheme:{mode};");
+        let mut css = format!(":root {{color-scheme: {mode};");
         for (name, color) in [
             ("background", self.canvas_bg),
             ("content", self.canvas_bg),
             ("card", self.surface_bg),
+            ("card-foreground", self.text_primary),
             ("sidebar", self.sidebar_bg),
             ("card-border", self.hairline),
             ("border", self.control_border),
             ("foreground", self.text_primary),
+            ("popover", self.surface_bg),
+            ("popover-foreground", self.text_primary),
+            ("muted", self.soft_bg),
             ("muted-foreground", self.text_secondary),
             ("placeholder", self.text_secondary),
             ("code-foreground", self.md_code),
@@ -102,16 +106,32 @@ impl Palette {
             ("secondary", self.inset_bg),
             ("secondary-foreground", self.text_primary),
             ("accent", self.inset_bg),
+            ("accent-foreground", self.text_primary),
+            ("destructive", self.md_strong),
+            ("input", self.control_border),
+            ("ring", self.accent),
             ("link", self.md_link),
             ("success", self.status_ok),
             ("warning", self.syntax_constant),
             ("error", self.md_strong),
+            ("blue", self.md_link),
+            ("orange", self.brain_accent),
+            ("green", self.status_ok),
+            ("red", self.md_strong),
+            ("purple", self.accent),
+            ("yellow", self.syntax_constant),
             ("chart-1", self.md_link),
             ("chart-2", self.status_ok),
             ("chart-3", self.brain_accent),
             ("chart-4", self.md_strong),
             ("chart-5", self.accent),
             ("chart-6", self.tool_verb),
+            ("viz-series-1", self.md_link),
+            ("viz-series-2", self.status_ok),
+            ("viz-series-3", self.brain_accent),
+            ("viz-series-4", self.md_strong),
+            ("viz-series-5", self.accent),
+            ("viz-series-6", self.tool_verb),
         ] {
             use std::fmt::Write;
             let color = gpui_kit::Rgba::from(color);
@@ -237,15 +257,19 @@ mod tests {
         ] {
             let (mode, css) = Palette::new(dark).widget_theme();
             assert_eq!(mode, expected_mode);
-            assert!(css.contains(&format!("color-scheme:{mode};")));
+            assert!(css.contains(&format!("color-scheme: {mode};")));
             assert!(css.contains(&format!("--background:{background};")));
             assert!(css.contains(&format!("--foreground:{foreground};")));
             for name in [
                 "content",
                 "card",
+                "card-foreground",
                 "sidebar",
                 "card-border",
                 "border",
+                "popover",
+                "popover-foreground",
+                "muted",
                 "muted-foreground",
                 "placeholder",
                 "code-foreground",
@@ -254,16 +278,32 @@ mod tests {
                 "secondary",
                 "secondary-foreground",
                 "accent",
+                "accent-foreground",
+                "destructive",
+                "input",
+                "ring",
                 "link",
                 "success",
                 "warning",
                 "error",
+                "blue",
+                "orange",
+                "green",
+                "red",
+                "purple",
+                "yellow",
                 "chart-1",
                 "chart-2",
                 "chart-3",
                 "chart-4",
                 "chart-5",
                 "chart-6",
+                "viz-series-1",
+                "viz-series-2",
+                "viz-series-3",
+                "viz-series-4",
+                "viz-series-5",
+                "viz-series-6",
             ] {
                 assert!(css.contains(&format!("--{name}:#")), "{name}");
             }
