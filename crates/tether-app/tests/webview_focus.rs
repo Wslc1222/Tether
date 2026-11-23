@@ -25,7 +25,8 @@ fn main() {
         use webview::tests::{
             hiding_webview_restores_gpui_first_responder,
             webview_arrows_move_caret_without_inserting_text,
-            webview_focus_bypasses_gpui_key_equivalents,
+            webview_focus_bypasses_gpui_key_equivalents, webview_probe_detects_hang_and_rebuilds,
+            webview_process_termination_reloads_with_limit,
         };
 
         let filter = std::env::args()
@@ -43,6 +44,14 @@ fn main() {
             (
                 "webview_arrows_move_caret_without_inserting_text",
                 webview_arrows_move_caret_without_inserting_text,
+            ),
+            (
+                "webview_probe_detects_hang_and_rebuilds",
+                webview_probe_detects_hang_and_rebuilds,
+            ),
+            (
+                "webview_process_termination_reloads_with_limit",
+                webview_process_termination_reloads_with_limit,
             ),
             (
                 "embedded_html_clips_and_restores_focus",

@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     path::PathBuf,
     process::Command,
@@ -20,7 +20,8 @@ use objc2::{
 };
 use objc2_app_kit::{NSEvent, NSModalResponseOK, NSOpenPanel, NSView, NSWindow};
 use objc2_foundation::{
-    NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURLRequest, NSURL,
+    NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize,
+    NSString, NSTimer, NSURLRequest, NSURL,
 };
 use objc2_web_kit::{
     WKContentWorld, WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationDelegate,
@@ -31,10 +32,34 @@ use objc2_web_kit::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::Deserialize;
 use tether_brains::{BrainDescriptor, BrainWebNotification, BrainWebPresentation};
+use tokio::sync::oneshot;
 use url::{Origin, Url};
 
 const NOTIFICATION_HANDLER: &str = "tetherNotify";
+const PROBE_HANDLER: &str = "tetherProbe";
 const NOTIFICATION_DEDUP_WINDOW: Duration = Duration::from_secs(8);
+const AUTO_RELOAD_WINDOW: Duration = Duration::from_secs(15);
+const AUTO_RELOAD_LIMIT: usize = 2;
+
+#[derive(Default)]
+struct AutoReloads(VecDeque<Instant>);
+
+impl AutoReloads {
+    fn allow(&mut self, now: Instant) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= AUTO_RELOAD_WINDOW)
+        {
+            self.0.pop_front();
+        }
+        if self.0.len() >= AUTO_RELOAD_LIMIT {
+            return false;
+        }
+        self.0.push_back(now);
+        true
+    }
+}
 
 pub(crate) struct WebNotificationEvent {
     pub brain_id: String,
@@ -130,10 +155,28 @@ impl PagePresentation {
     }
 }
 
+struct PendingProbe {
+    token: String,
+    send: oneshot::Sender<bool>,
+    timer: Retained<NSTimer>,
+}
+
+impl PendingProbe {
+    fn finish(self, responsive: Option<bool>) {
+        self.timer.invalidate();
+        if let Some(responsive) = responsive {
+            let _ = self.send.send(responsive);
+        }
+    }
+}
+
 struct WebViewDelegateState {
     presentation: RefCell<Option<PagePresentation>>,
     notifications: Option<WebNotifications>,
     diagnostic_path: Option<PathBuf>,
+    auto_reloads: RefCell<AutoReloads>,
+    probe: RefCell<Option<PendingProbe>>,
+    next_probe_id: Cell<u64>,
 }
 
 define_class!(
@@ -143,6 +186,20 @@ define_class!(
     struct TetherWebViewDelegate;
 
     unsafe impl NSObjectProtocol for TetherWebViewDelegate {}
+
+    impl TetherWebViewDelegate {
+        #[unsafe(method(tetherProbeDidTimeOut:))]
+        fn probe_did_time_out(&self, timer: &NSTimer) {
+            let probe = self
+                .ivars()
+                .probe
+                .borrow_mut()
+                .take_if(|probe| std::ptr::eq(&*probe.timer, timer));
+            if let Some(probe) = probe {
+                probe.finish(Some(false));
+            }
+        }
+    }
 
     unsafe impl WKUIDelegate for TetherWebViewDelegate {
         #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
@@ -193,6 +250,14 @@ define_class!(
     }
 
     unsafe impl WKNavigationDelegate for TetherWebViewDelegate {
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        fn web_content_process_did_terminate(&self, view: &WKWebView) {
+            if self.ivars().auto_reloads.borrow_mut().allow(Instant::now()) {
+                // 安全性：WebKit 在主线程传入当前视图，原有配置和历史仍由该视图持有。
+                unsafe { view.reload() };
+            }
+        }
+
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish_navigation(&self, view: &WKWebView, _navigation: Option<&WKNavigation>) {
             // 补注入尚未初始化的文档，并同步加载期间或缓存恢复后的开关状态。
@@ -223,14 +288,33 @@ define_class!(
             message: &WKScriptMessage,
         ) {
             // SAFETY: 消息由 WebKit 在主线程交付。
-            let Ok(json) = (unsafe { message.body() }).downcast::<NSString>() else {
+            let Ok(body) = (unsafe { message.body() }).downcast::<NSString>() else {
                 return;
             };
             match unsafe { message.name() }.to_string().as_str() {
-                NOTIFICATION_HANDLER => self.receive_notification(message, &json),
+                PROBE_HANDLER => {
+                    // SAFETY: 在 WebKit 委托的主线程验证探测回包的来源。
+                    let valid_source = unsafe {
+                        message.frameInfo().isMainFrame()
+                            && message.world() == WKContentWorld::defaultClientWorld(self.mtm())
+                    };
+                    if !valid_source {
+                        return;
+                    }
+                    let token = body.to_string();
+                    let probe = self
+                        .ivars()
+                        .probe
+                        .borrow_mut()
+                        .take_if(|probe| probe.token == token);
+                    if let Some(probe) = probe {
+                        probe.finish(Some(true));
+                    }
+                }
+                NOTIFICATION_HANDLER => self.receive_notification(message, &body),
                 "tetherDiag" => {
                     if let Some(path) = &self.ivars().diagnostic_path {
-                        if let Err(error) = std::fs::write(path, json.to_string()) {
+                        if let Err(error) = std::fs::write(path, body.to_string()) {
                             eprintln!("写入网页结构诊断失败 ({})：{error}", path.display());
                         }
                     }
@@ -242,6 +326,12 @@ define_class!(
 );
 
 impl TetherWebViewDelegate {
+    fn cancel_probe(&self) {
+        if let Some(probe) = self.ivars().probe.take() {
+            probe.finish(None);
+        }
+    }
+
     fn receive_notification(&self, message: &WKScriptMessage, json: &NSString) {
         let Some(notifications) = &self.ivars().notifications else {
             return;
@@ -309,6 +399,10 @@ impl TetherWebViewDelegate {
 }
 
 pub(crate) struct WebView {
+    native: RefCell<Option<NativeWebView>>,
+}
+
+struct NativeWebView {
     view: Retained<WKWebView>,
     content_controller: Retained<WKUserContentController>,
     delegate: Retained<TetherWebViewDelegate>,
@@ -363,10 +457,18 @@ impl WebView {
                         presentation: RefCell::new(None),
                         notifications,
                         diagnostic_path,
+                        auto_reloads: RefCell::default(),
+                        probe: RefCell::new(None),
+                        next_probe_id: Cell::new(0),
                     })
                 ),
                 init
             ];
+            content_controller.addScriptMessageHandler_contentWorld_name(
+                ProtocolObject::from_ref(&*delegate),
+                &WKContentWorld::defaultClientWorld(mtm),
+                &NSString::from_str(PROBE_HANDLER),
+            );
             if delegate.ivars().notifications.is_some() {
                 for world in [
                     WKContentWorld::pageWorld(mtm),
@@ -399,11 +501,33 @@ impl WebView {
         view.setHidden(true);
         content.addSubview(&view);
         Some(Self {
-            view,
-            content_controller,
-            delegate,
-            gpui_view,
+            native: RefCell::new(Some(NativeWebView {
+                view,
+                content_controller,
+                delegate,
+                gpui_view,
+            })),
         })
+    }
+
+    pub(crate) fn close(&self) {
+        let Some(native) = self.native.borrow_mut().take() else {
+            return;
+        };
+        native.delegate.cancel_probe();
+        if !native.view.isHidden() {
+            native.hide();
+        }
+        // 安全性：视图和配置都在所属的主线程解除，控制器仅供该视图使用。
+        unsafe {
+            native.view.stopLoading();
+            native.view.setUIDelegate(None);
+            native.view.setNavigationDelegate(None);
+            native.content_controller.removeAllUserScripts();
+            // 同时移除网页内容世界和隔离内容世界的消息处理器。
+            native.content_controller.removeAllScriptMessageHandlers();
+        }
+        native.view.removeFromSuperview();
     }
 
     pub(crate) fn show(&self, bounds: Bounds<Pixels>) {
@@ -411,22 +535,189 @@ impl WebView {
             self.hide_without_restoring_focus();
             return;
         }
-        // SAFETY: 视图只在主线程挂载及布局。
-        if let Some(parent) = unsafe { self.view.superview() } {
-            let viewport = self
+        let native = self.native.borrow();
+        let Some(native) = native.as_ref() else {
+            return;
+        };
+        // 安全性：视图只在主线程挂载及布局。
+        if let Some(parent) = unsafe { native.view.superview() } {
+            let viewport = native
                 .gpui_view
-                .convertRect_toView(self.gpui_view.bounds(), Some(&parent));
+                .convertRect_toView(native.gpui_view.bounds(), Some(&parent));
             let frame = appkit_frame(bounds, viewport, parent.isFlipped());
-            if self.view.frame() != frame {
-                self.view.setFrame(frame);
+            if native.view.frame() != frame {
+                native.view.setFrame(frame);
             }
-            if self.view.isHidden() {
-                self.view.setHidden(false);
+            if native.view.isHidden() {
+                native.view.setHidden(false);
             }
         }
     }
 
     pub(crate) fn hide(&self) {
+        if let Some(native) = self.native.borrow().as_ref() {
+            native.hide();
+        }
+    }
+
+    pub(crate) fn hide_without_restoring_focus(&self) {
+        if let Some(native) = self.native.borrow().as_ref() {
+            native.hide_without_restoring_focus();
+        }
+    }
+
+    pub(crate) fn navigate(
+        &self,
+        entry_url: &str,
+        rule: Option<BrainWebPresentation>,
+        notification_url: &str,
+    ) -> bool {
+        let native = self.native.borrow();
+        let Some(native) = native.as_ref() else {
+            return false;
+        };
+        let Some(url) = navigation_url(entry_url) else {
+            return false;
+        };
+        let presentation = rule.map(|rule| PagePresentation {
+            expected_url: url
+                .absoluteString()
+                .map_or_else(|| entry_url.to_owned(), |url| url.to_string()),
+            rule,
+            enabled: native.presentation_enabled().unwrap_or(true),
+        });
+        native.navigate(&url, presentation, notification_url)
+    }
+
+    pub(crate) fn presentation_enabled(&self) -> Option<bool> {
+        self.native.borrow().as_ref()?.presentation_enabled()
+    }
+
+    pub(crate) fn toggle_presentation(&self) {
+        let native = self.native.borrow();
+        let Some(native) = native.as_ref() else {
+            return;
+        };
+        {
+            let mut state = native.delegate.ivars().presentation.borrow_mut();
+            let Some(presentation) = state.as_mut() else {
+                return;
+            };
+            presentation.enabled = !presentation.enabled;
+        }
+        native.register_user_scripts();
+        native.delegate.sync_presentation(&native.view);
+    }
+
+    pub(crate) fn go_back(&self) {
+        if let Some(native) = self.native.borrow().as_ref() {
+            unsafe { native.view.goBack() };
+        }
+    }
+
+    pub(crate) fn go_forward(&self) {
+        if let Some(native) = self.native.borrow().as_ref() {
+            unsafe { native.view.goForward() };
+        }
+    }
+
+    pub(crate) fn reload(&self) {
+        if let Some(native) = self.native.borrow().as_ref() {
+            unsafe { native.view.reload() };
+        }
+    }
+
+    pub(crate) fn browser_url(&self) -> Option<String> {
+        self.native
+            .borrow()
+            .as_ref()?
+            .browser_url()?
+            .absoluteString()
+            .map(|url| url.to_string())
+    }
+
+    pub(crate) fn probe_responsive(&self, timeout: Duration) -> Option<oneshot::Receiver<bool>> {
+        let native = self.native.borrow();
+        let native = native.as_ref()?;
+        let delegate = &native.delegate;
+        delegate.cancel_probe();
+        let state = delegate.ivars();
+        let id = state.next_probe_id.get();
+        state.next_probe_id.set(id + 1);
+        let token = id.to_string();
+        let (send, receive) = oneshot::channel();
+        // SAFETY: 委托实现了定时器选择器，定时器仅在当前主线程的 RunLoop 执行。
+        let timer = unsafe {
+            let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                timeout.as_secs_f64(),
+                delegate,
+                sel!(tetherProbeDidTimeOut:),
+                None,
+                false,
+            );
+            NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+            timer
+        };
+        let source = NSString::from_str(&format!(
+            r#"window.webkit?.messageHandlers?.{PROBE_HANDLER}?.postMessage("{token}")"#,
+        ));
+        state
+            .probe
+            .replace(Some(PendingProbe { token, send, timer }));
+        // 通过隔离内容世界的消息回包，避免 WebKit 等待 JS 完成时持有视图。
+        delegate.evaluate_script(&native.view, &source);
+        Some(receive)
+    }
+
+    pub(crate) fn rebuild(&self, entry_url: &str) -> Option<Self> {
+        let (gpui_view, data_store, url, presentation, notifications) = {
+            let native = self.native.borrow();
+            let native = native.as_ref()?;
+            let state = native.delegate.ivars();
+            let notifications =
+                state
+                    .notifications
+                    .as_ref()
+                    .map(|notifications| WebNotifications {
+                        brain_id: notifications.brain_id,
+                        rule: notifications.rule,
+                        send: notifications.send.clone(),
+                        page: RefCell::new(None),
+                    });
+            // 安全性：在原视图所属的主线程取得网站数据存储，继续使用已有登录态。
+            let data_store = unsafe { native.view.configuration().websiteDataStore() };
+            // 保留精简模式开关和原有适用范围，恢复地址可能已经跳转到其他站点。
+            (
+                native.gpui_view.clone(),
+                data_store,
+                native.browser_url(),
+                state.presentation.take(),
+                notifications,
+            )
+        };
+        self.close();
+        let url = url.or_else(|| navigation_url(entry_url))?;
+        let replacement = Self::from_native_view(gpui_view, &data_store, notifications)?;
+        let started = replacement
+            .native
+            .borrow()
+            .as_ref()?
+            .navigate(&url, presentation, entry_url);
+        started.then_some(replacement)
+    }
+
+    pub(crate) fn open_in_browser(url: &str) -> io::Result<()> {
+        let status = Command::new("/usr/bin/open").args(["-u", url]).status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("open 退出状态 {status}")))
+        }
+    }
+}
+
+impl NativeWebView {
+    fn hide(&self) {
         let window = self.view.window();
         if let Some(window) = &window {
             // 隐藏网页时，AppKit 会立即清除网页子视图的 firstResponder。
@@ -445,36 +736,18 @@ impl WebView {
         }
     }
 
-    pub(crate) fn hide_without_restoring_focus(&self) {
+    fn hide_without_restoring_focus(&self) {
         if !self.view.isHidden() {
             self.view.setHidden(true);
         }
     }
 
-    pub(crate) fn navigate(
+    fn navigate(
         &self,
-        entry_url: &str,
-        rule: Option<BrainWebPresentation>,
+        url: &NSURL,
+        presentation: Option<PagePresentation>,
         notification_url: &str,
     ) -> bool {
-        let Some(url) = NSURL::URLWithString(&NSString::from_str(entry_url)) else {
-            return false;
-        };
-        if !url.scheme().is_some_and(|scheme| {
-            matches!(
-                scheme.to_string().to_ascii_lowercase().as_str(),
-                "http" | "https" | "data"
-            )
-        }) {
-            return false;
-        }
-        let presentation = rule.map(|rule| PagePresentation {
-            expected_url: url
-                .absoluteString()
-                .map_or_else(|| entry_url.to_owned(), |url| url.to_string()),
-            rule,
-            enabled: self.presentation_enabled().unwrap_or(true),
-        });
         let previous = self.delegate.ivars().presentation.replace(presentation);
         let notifications = self.delegate.ivars().notifications.as_ref();
         let previous_notifications = notifications.and_then(|notifications| {
@@ -491,7 +764,7 @@ impl WebView {
         // SAFETY: WebView 及请求均在主线程使用，URL 由 NSURL 构造。
         let started = unsafe {
             self.view
-                .loadRequest(&NSURLRequest::requestWithURL(&url))
+                .loadRequest(&NSURLRequest::requestWithURL(url))
                 .is_some()
         };
         if !started {
@@ -504,25 +777,13 @@ impl WebView {
         started
     }
 
-    pub(crate) fn presentation_enabled(&self) -> Option<bool> {
+    fn presentation_enabled(&self) -> Option<bool> {
         self.delegate
             .ivars()
             .presentation
             .borrow()
             .as_ref()
             .map(|presentation| presentation.enabled)
-    }
-
-    pub(crate) fn toggle_presentation(&self) {
-        {
-            let mut state = self.delegate.ivars().presentation.borrow_mut();
-            let Some(presentation) = state.as_mut() else {
-                return;
-            };
-            presentation.enabled = !presentation.enabled;
-        }
-        self.register_user_scripts();
-        self.delegate.sync_presentation(&self.view);
     }
 
     fn register_user_scripts(&self) {
@@ -568,19 +829,7 @@ impl WebView {
         }
     }
 
-    pub(crate) fn go_back(&self) {
-        unsafe { self.view.goBack() };
-    }
-
-    pub(crate) fn go_forward(&self) {
-        unsafe { self.view.goForward() };
-    }
-
-    pub(crate) fn reload(&self) {
-        unsafe { self.view.reload() };
-    }
-
-    pub(crate) fn browser_url(&self) -> Option<String> {
+    fn browser_url(&self) -> Option<Retained<NSURL>> {
         let url = unsafe { self.view.URL() }?;
         if !matches!(
             url.scheme()?.to_string().to_ascii_lowercase().as_str(),
@@ -588,17 +837,17 @@ impl WebView {
         ) {
             return None;
         }
-        url.absoluteString().map(|url| url.to_string())
+        Some(url)
     }
+}
 
-    pub(crate) fn open_in_browser(url: &str) -> io::Result<()> {
-        let status = Command::new("/usr/bin/open").args(["-u", url]).status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!("open 退出状态 {status}")))
-        }
-    }
+fn navigation_url(url: &str) -> Option<Retained<NSURL>> {
+    let url = NSURL::URLWithString(&NSString::from_str(url))?;
+    matches!(
+        url.scheme()?.to_string().to_ascii_lowercase().as_str(),
+        "http" | "https" | "data"
+    )
+    .then_some(url)
 }
 
 pub(crate) fn install_webview_key_equivalent_guard(gpui_view: &NSView) {
@@ -679,7 +928,7 @@ fn ensure_first_responder(window: &NSWindow, view: &NSView) {
 
 impl Drop for WebView {
     fn drop(&mut self) {
-        self.view.removeFromSuperview();
+        self.close();
     }
 }
 
@@ -922,12 +1171,12 @@ pub(crate) fn appkit_frame(bounds: Bounds<Pixels>, viewport: NSRect, is_flipped:
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use objc2::runtime::AnyObject;
+    use objc2::{rc::Weak, runtime::AnyObject};
     use objc2_app_kit::{
         NSApplication, NSBackingStoreType, NSEventModifierFlags, NSEventType, NSTextView,
         NSWindowStyleMask,
     };
-    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSError, NSProcessInfo, NSRunLoop};
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSError, NSProcessInfo};
     use std::rc::Rc;
 
     #[link(name = "JavaScriptCore", kind = "framework")]
@@ -1090,13 +1339,15 @@ pub(crate) mod tests {
     #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
     pub(crate) fn webview_focus_bypasses_gpui_key_equivalents() {
         let (window, gpui_view, web) = mock_gpui_webview();
-        assert!(window.makeFirstResponder(Some(&web.view)));
+        let native = web.native.borrow();
+        let native = native.as_ref().unwrap();
+        assert!(window.makeFirstResponder(Some(&native.view)));
         assert!(window
             .firstResponder()
             .unwrap()
             .downcast::<NSView>()
             .unwrap()
-            .isDescendantOf(&web.view));
+            .isDescendantOf(&native.view));
         for (characters, key_code) in ARROW_KEYS {
             window.performKeyEquivalent(&arrow_event(&window, characters, key_code));
             assert_eq!(
@@ -1107,7 +1358,10 @@ pub(crate) mod tests {
         }
 
         web.hide();
-        assert_eq!(window.firstResponder().as_deref(), Some(&**web.gpui_view));
+        assert_eq!(
+            window.firstResponder().as_deref(),
+            Some(&**native.gpui_view)
+        );
         for (characters, key_code) in ARROW_KEYS {
             let count = gpui_view.ivars().get();
             window.performKeyEquivalent(&arrow_event(&window, characters, key_code));
@@ -1118,16 +1372,22 @@ pub(crate) mod tests {
     #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
     pub(crate) fn webview_arrows_move_caret_without_inserting_text() {
         let (window, gpui_view, web) = mock_gpui_webview();
+        let native = web.native.borrow();
+        let native = native.as_ref().unwrap();
         window.makeKeyAndOrderFront(None);
         // SAFETY: 在主线程安装导航委托并加载本地测试页面。
         let navigation = unsafe {
             let navigation: Retained<TetherTestEditorNavigation> = msg_send![
-                super(TetherTestEditorNavigation::alloc(web.view.mtm()).set_ivars(Cell::new(None))),
+                super(
+                    TetherTestEditorNavigation::alloc(native.view.mtm()).set_ivars(Cell::new(None))
+                ),
                 init
             ];
-            web.view
+            native
+                .view
                 .setNavigationDelegate(Some(ProtocolObject::from_ref(&*navigation)));
-            web.view
+            native
+                .view
                 .loadHTMLString_baseURL(
                     &NSString::from_str(r#"<div id="ed" contenteditable="true">abc</div>"#),
                     None,
@@ -1137,10 +1397,10 @@ pub(crate) mod tests {
         };
         wait_on_main_run_loop("网页加载完成", || navigation.ivars().take())
             .unwrap_or_else(|error| panic!("加载本地测试页面失败：{error}"));
-        assert!(window.makeFirstResponder(Some(&web.view)));
+        assert!(window.makeFirstResponder(Some(&native.view)));
         assert_eq!(
             evaluate_editor_script(
-                &web.view,
+                &native.view,
                 "const ed = document.getElementById('ed'); ed.focus(); \
                  getSelection().collapse(ed.firstChild, 2); document.activeElement.id"
             ),
@@ -1151,13 +1411,13 @@ pub(crate) mod tests {
             .unwrap()
             .downcast::<NSView>()
             .unwrap()
-            .isDescendantOf(&web.view));
+            .isDescendantOf(&native.view));
 
         for ((characters, key_code), expected_offset) in ARROW_KEYS.into_iter().zip([1, 2]) {
             window.sendEvent(&arrow_event(&window, characters, key_code));
             wait_on_main_run_loop("方向键移动光标", || {
                 let state = evaluate_editor_script(
-                    &web.view,
+                    &native.view,
                     "JSON.stringify([ed.textContent, getSelection().focusOffset, \
                      getSelection().isCollapsed && getSelection().focusNode === ed.firstChild])",
                 );
@@ -1202,22 +1462,220 @@ pub(crate) mod tests {
         // SAFETY: WebKit 数据存储在主线程创建。
         let data_store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
         let web = WebView::from_native_view(gpui_view.into_super(), &data_store, None).unwrap();
-        web.view.setFrame(frame);
-        web.view.setHidden(false);
-        assert!(window.makeFirstResponder(Some(&web.view)));
+        let native_state = web.native.borrow();
+        let native = native_state.as_ref().unwrap();
+        native.view.setFrame(frame);
+        native.view.setHidden(false);
+        assert!(window.makeFirstResponder(Some(&native.view)));
         let responder = window
             .firstResponder()
             .unwrap()
             .downcast::<NSView>()
             .unwrap();
-        assert!(responder.isDescendantOf(&web.view));
+        assert!(responder.isDescendantOf(&native.view));
         web.hide();
-        assert!(web.view.isHidden());
-        assert_eq!(window.firstResponder().as_deref(), Some(&**web.gpui_view));
+        assert!(native.view.isHidden());
+        assert_eq!(
+            window.firstResponder().as_deref(),
+            Some(&**native.gpui_view)
+        );
 
         assert!(window.makeFirstResponder(Some(&window)));
         web.hide();
-        assert_eq!(window.firstResponder().as_deref(), Some(&**web.gpui_view));
+        assert_eq!(
+            window.firstResponder().as_deref(),
+            Some(&**native.gpui_view)
+        );
+
+        let view = native.view.clone();
+        let gpui_view = native.gpui_view.clone();
+        drop(native_state);
+        view.setHidden(false);
+        assert!(window.makeFirstResponder(Some(&view)));
+        web.close();
+        assert!(web.native.borrow().is_none());
+        assert!(view.isHidden());
+        assert_eq!(
+            window.firstResponder().as_deref(),
+            Some(gpui_view.as_super())
+        );
+        // 安全性：在主线程检查从宿主移除后保留的原生视图。
+        unsafe {
+            assert!(view.superview().is_none());
+            assert!(view.navigationDelegate().is_none());
+            assert!(view.UIDelegate().is_none());
+        }
+    }
+
+    const RECOVERY_TEST_URL: &str = "data:text/html,%3Ctitle%3Eready%3C/title%3E";
+
+    #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
+    fn wait_for_webview_title(view: &WKWebView, title: &str) {
+        wait_on_main_run_loop(title, || {
+            // 安全性：主线程读取 WebKit 已记录的加载状态和标题。
+            unsafe {
+                (!view.isLoading() && view.title().is_some_and(|value| value.to_string() == title))
+                    .then_some(())
+            }
+        });
+    }
+
+    #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
+    fn probe_on_main_run_loop(web: &WebView, timeout: Duration) -> bool {
+        let mut probe = web.probe_responsive(timeout).expect("启动网页探测");
+        wait_on_main_run_loop("网页探测结果", || match probe.try_recv() {
+            Ok(responsive) => Some(responsive),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => panic!("探测通道提前关闭"),
+        })
+    }
+
+    #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
+    pub(crate) fn webview_probe_detects_hang_and_rebuilds() {
+        let mtm = MainThreadMarker::new().expect("AppKit 测试必须在主线程运行");
+        let window = native_test_window(mtm);
+        let content = window.contentView().unwrap();
+        let frame = content.bounds();
+        // SAFETY: 视图和非持久化数据存储在主线程创建。
+        let (gpui_view, data_store) = unsafe {
+            let view: Retained<MockGpuiView> = msg_send![
+                super(MockGpuiView::alloc(mtm).set_ivars(Cell::new(0))),
+                initWithFrame: frame
+            ];
+            (
+                view.into_super().into_super().into_super(),
+                WKWebsiteDataStore::nonPersistentDataStore(mtm),
+            )
+        };
+        content.addSubview(&gpui_view);
+        window.makeKeyAndOrderFront(None);
+        let (old_frame, replacement, old_view, old_store) = objc2::rc::autoreleasepool(|_| {
+            let web =
+                Rc::new(WebView::from_native_view(gpui_view.clone(), &data_store, None).unwrap());
+            let old_frame = web.clone();
+            web.show(Bounds::new(
+                gpui_kit::point(px(0.), px(0.)),
+                gpui_kit::size(px(frame.size.width as f32), px(frame.size.height as f32)),
+            ));
+            assert!(web.navigate(RECOVERY_TEST_URL, Some(PREVIEW_RULE), RECOVERY_TEST_URL));
+            web.toggle_presentation();
+            assert_eq!(web.presentation_enabled(), Some(false));
+            let (old_view, old_store) = {
+                let native = web.native.borrow();
+                let view = &*native.as_ref().unwrap().view;
+                wait_for_webview_title(view, "ready");
+                assert!(probe_on_main_run_loop(&web, Duration::from_millis(1200)));
+                assert!(window.makeFirstResponder(Some(view)));
+                assert_eq!(
+                    evaluate_editor_script(
+                        view,
+                        "setTimeout(() => { while (true) {} }, 0); 'scheduled'"
+                    ),
+                    "scheduled"
+                );
+                // 首次探测可能早于定时器启动，网页仍有响应时继续探测。
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while probe_on_main_run_loop(&web, Duration::from_millis(200)) {
+                    assert!(Instant::now() < deadline, "等待网页停止响应超时");
+                }
+                let store = unsafe { view.configuration().websiteDataStore() };
+                (Weak::new(view), store)
+            };
+            let replacement = web.rebuild(RECOVERY_TEST_URL).expect("重建原生网页");
+            (old_frame, replacement, old_view, old_store)
+        });
+        assert!(
+            old_frame.native.borrow().is_none(),
+            "旧帧仍持有的网页应已关闭"
+        );
+        assert_eq!(
+            window.firstResponder().as_deref(),
+            Some(gpui_view.as_super())
+        );
+        assert_eq!(replacement.presentation_enabled(), Some(false));
+        {
+            let native = replacement.native.borrow();
+            let view = &*native.as_ref().unwrap().view;
+            let store = unsafe { view.configuration().websiteDataStore() };
+            assert!(std::ptr::eq(&*old_store, &*store));
+            wait_for_webview_title(view, "ready");
+            assert!(probe_on_main_run_loop(
+                &replacement,
+                Duration::from_millis(1200)
+            ));
+            assert_eq!(evaluate_editor_script(view, "document.title"), "ready");
+        }
+        wait_on_main_run_loop("旧原生视图释放", || {
+            old_view.load().is_none().then_some(())
+        });
+        window.close();
+    }
+
+    #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
+    pub(crate) fn webview_process_termination_reloads_with_limit() {
+        let (_window, _gpui_view, web) = mock_gpui_webview();
+        assert!(web.navigate(RECOVERY_TEST_URL, None, RECOVERY_TEST_URL));
+        let native = web.native.borrow();
+        let native = native.as_ref().unwrap();
+        let view = &*native.view;
+        wait_for_webview_title(view, "ready");
+        for (attempt, expected) in [1, 2, 2].into_iter().enumerate() {
+            evaluate_editor_script(view, "document.title = 'modified'; document.title");
+            wait_for_webview_title(view, "modified");
+            // 安全性：在主线程通过 ObjC 分派 WebKit 的进程终止委托入口。
+            let _: () =
+                unsafe { msg_send![&native.delegate, webViewWebContentProcessDidTerminate: view] };
+            assert_eq!(
+                native.delegate.ivars().auto_reloads.borrow().0.len(),
+                expected
+            );
+            if attempt < AUTO_RELOAD_LIMIT {
+                wait_for_webview_title(view, "ready");
+            } else {
+                assert!(!unsafe { view.isLoading() });
+                assert_eq!(evaluate_editor_script(view, "document.title"), "modified");
+            }
+        }
+    }
+
+    #[test]
+    fn auto_reload_limit_uses_a_sliding_window() {
+        let mut reloads = AutoReloads::default();
+        let start = Instant::now();
+        let seconds = |seconds| start + Duration::from_secs(seconds);
+        assert!(reloads.allow(seconds(0)));
+        assert!(reloads.allow(seconds(4)));
+        assert!(!reloads.allow(seconds(14)));
+        assert!(reloads.allow(seconds(15)));
+        assert!(!reloads.allow(seconds(18)));
+        assert!(reloads.allow(seconds(19)));
+        assert!(reloads.allow(seconds(34)));
+        assert!(reloads.allow(seconds(34)));
+        assert!(!reloads.allow(seconds(34)));
+    }
+
+    #[test]
+    fn closed_webview_methods_are_safe() {
+        let web = WebView {
+            native: RefCell::new(None),
+        };
+        web.close();
+        web.show(Bounds::new(
+            gpui_kit::point(px(0.), px(0.)),
+            gpui_kit::size(px(1.), px(1.)),
+        ));
+        web.show(Bounds::default());
+        web.hide();
+        web.hide_without_restoring_focus();
+        web.go_back();
+        web.go_forward();
+        web.reload();
+        web.toggle_presentation();
+        assert!(web.presentation_enabled().is_none());
+        assert!(web.browser_url().is_none());
+        assert!(!web.navigate(RECOVERY_TEST_URL, None, RECOVERY_TEST_URL));
+        assert!(web.probe_responsive(Duration::ZERO).is_none());
+        assert!(web.rebuild(RECOVERY_TEST_URL).is_none());
     }
 
     const PREVIEW_RULE: BrainWebPresentation = BrainWebPresentation {

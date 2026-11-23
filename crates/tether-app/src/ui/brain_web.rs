@@ -1,4 +1,4 @@
-use std::{collections::HashMap, env, rc::Rc};
+use std::{collections::HashMap, env, rc::Rc, time::Duration};
 
 use gpui_kit::{
     base::{
@@ -23,11 +23,13 @@ use super::{
 };
 
 const SELECTION_KEY: &str = "SelectedBrainWeb";
+const REFRESH_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 
 pub(super) struct BrainWebState {
     selected: Option<String>,
     preview_url: Option<String>,
     pages: HashMap<&'static str, BrainPage>,
+    refresh: Option<Task<()>>,
     notifications: Option<Sender<WebNotificationEvent>>,
 }
 
@@ -44,11 +46,13 @@ impl BrainWebState {
                 .map(|id| id.to_string()),
             preview_url: env::var("TETHER_BRAIN_WEB_URL").ok(),
             pages: HashMap::new(),
+            refresh: None,
             notifications: None,
         }
     }
 
-    pub(super) fn hide(&self, window: &Window, view: View) {
+    pub(super) fn hide(&mut self, window: &Window, view: View) {
+        self.refresh = None;
         for page in self.pages.values() {
             if view == View::BrainWeb {
                 page.view.hide_without_restoring_focus();
@@ -164,6 +168,60 @@ impl TetherWindow {
         self.show_view(View::BrainWeb, window, cx);
     }
 
+    fn refresh_brain_web(&mut self, cx: &mut Context<Self>) {
+        if self.view != View::BrainWeb || self.brain_web.refresh.is_some() {
+            return;
+        }
+        let Some(brain) = self.selected_web_brain() else {
+            return;
+        };
+        let Some(probe) = self
+            .brain_web
+            .pages
+            .get(brain.id)
+            .and_then(|page| page.view.probe_responsive(REFRESH_PROBE_TIMEOUT))
+        else {
+            return;
+        };
+        self.brain_web.refresh = Some(cx.spawn(async move |view, cx| {
+            let response = probe.await;
+            let _ = view.update(cx, |view, cx| {
+                view.brain_web.refresh = None;
+                cx.notify();
+                match response {
+                    Ok(true) => {
+                        if let Some(page) = view.brain_web.pages.get(brain.id) {
+                            page.view.reload();
+                        }
+                    }
+                    Ok(false) => {
+                        let Some(BrainPage {
+                            entry_url,
+                            view: old,
+                        }) = view.brain_web.pages.remove(brain.id)
+                        else {
+                            return;
+                        };
+                        if let Some(replacement) = old.rebuild(&entry_url) {
+                            view.brain_web.pages.insert(
+                                brain.id,
+                                BrainPage {
+                                    entry_url,
+                                    view: Rc::new(replacement),
+                                },
+                            );
+                            view.toast(ToastKind::Success, "网页无响应，已自动重建", cx);
+                        } else {
+                            view.toast(ToastKind::Warning, "网页无响应，重建失败", cx);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            });
+        }));
+        cx.notify();
+    }
+
     pub(super) fn brain_web_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let manager = self.bridge.manager();
@@ -208,7 +266,6 @@ impl TetherWindow {
                 "前进",
                 WebView::go_forward,
             ),
-            ("web-reload", AppIcon::RefreshCw, "刷新", WebView::reload),
         ]
         .map(|(id, icon, label, action)| {
             let page = page.clone();
@@ -294,6 +351,11 @@ impl TetherWindow {
                     .flex_shrink_0()
                     .children(presentation)
                     .children(navigation)
+                    .child(
+                        web_button("web-reload", AppIcon::RefreshCw, "刷新")
+                            .disabled(page.is_none() || self.brain_web.refresh.is_some())
+                            .on_click(cx.listener(|view, _, _, cx| view.refresh_brain_web(cx))),
+                    )
                     .child(
                         web_button("web-open-browser", AppIcon::ExternalLink, "在浏览器中打开")
                             .disabled(browser_page.is_none())
