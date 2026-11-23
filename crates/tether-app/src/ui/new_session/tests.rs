@@ -39,6 +39,7 @@ impl AgentRunner for TestRunner {
             default_thinking_level: None,
             model_thinking_levels: Default::default(),
             supports_images: self.supports_images(),
+            supports_steer: false,
             brand: None,
         }
     }
@@ -251,6 +252,7 @@ fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut Test
         default_model: None,
         default_thinking_level: None,
         supports_images: false,
+        supports_steer: false,
         brand: None,
         ..runner.clone()
     };
@@ -526,6 +528,7 @@ fn switching_draft_runner_keeps_only_compatible_options() {
         default_thinking_level: None,
         model_thinking_levels: Default::default(),
         supports_images: false,
+        supports_steer: false,
         brand: None,
     };
     let switched = options.for_runner(&runner);

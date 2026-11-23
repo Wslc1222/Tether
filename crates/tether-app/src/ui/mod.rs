@@ -39,7 +39,9 @@ use gpui_kit::{
 };
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSString, NSUserDefaults};
-use tether_core::{ImageAttachment, RuntimeError, RuntimeEvent, SqliteStore, TetherRuntime};
+use tether_core::{
+    FollowUpMode, ImageAttachment, RuntimeError, RuntimeEvent, SqliteStore, TetherRuntime,
+};
 use tether_plugins::PluginHost;
 
 use crate::{
@@ -73,6 +75,8 @@ const RAIL_ORDER_KEY: &str = "LeftRailOrder";
 const SESSION_SORT_MODE_KEY: &str = "SessionSortMode";
 #[cfg(target_os = "macos")]
 const WORKSPACE_SESSION_ORDER_KEY: &str = "WorkspaceSessionOrder";
+#[cfg(target_os = "macos")]
+const FOLLOW_UP_MODE_KEY: &str = "FollowUpMode";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
@@ -172,6 +176,7 @@ pub(crate) struct TetherWindow {
     collapsed_workspaces: HashSet<String>,
     workspace_session_limits: HashMap<String, usize>,
     session_sort_mode: SessionSortMode,
+    follow_up_mode: FollowUpMode,
     workspace_session_order: WorkspaceSessionOrder,
     open_overlays: HashSet<SharedString>,
     open_session_menu: Option<String>,
@@ -216,6 +221,9 @@ impl TetherWindow {
             }
             if let Some(mode) = defaults.stringForKey(&NSString::from_str(SESSION_SORT_MODE_KEY)) {
                 view.session_sort_mode = SessionSortMode::parse(&mode.to_string());
+            }
+            if let Some(mode) = defaults.stringForKey(&NSString::from_str(FOLLOW_UP_MODE_KEY)) {
+                view.follow_up_mode = settings::parse_follow_up_mode(&mode.to_string());
             }
             if let Some(order) =
                 defaults.stringForKey(&NSString::from_str(WORKSPACE_SESSION_ORDER_KEY))
@@ -344,6 +352,7 @@ impl TetherWindow {
             collapsed_workspaces: HashSet::new(),
             workspace_session_limits: HashMap::new(),
             session_sort_mode: SessionSortMode::default(),
+            follow_up_mode: FollowUpMode::default(),
             workspace_session_order: WorkspaceSessionOrder::new(),
             open_overlays: HashSet::new(),
             open_session_menu: None,
@@ -499,6 +508,17 @@ impl TetherWindow {
                         .is_some_and(|row| &row.session.id == session_id) =>
                 {
                     Some(format!("保存结果失败：{message}"))
+                }
+                RuntimeEvent::QueueStartFailed {
+                    session_id,
+                    message,
+                } if conversation_visible
+                    && self
+                        .state
+                        .active()
+                        .is_some_and(|row| &row.session.id == session_id) =>
+                {
+                    Some(format!("待发消息发送失败：{message}"))
                 }
                 _ => None,
             };

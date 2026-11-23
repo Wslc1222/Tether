@@ -15,7 +15,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tether_core::{AccessMode, Workspace};
+use tether_core::{AccessMode, FollowUpMode, Workspace};
 
 use crate::icons::AppIcon;
 
@@ -256,8 +256,69 @@ impl TetherWindow {
                         .child(runners),
                 )
                 .child(self.notification_settings(window, cx))
+                .child(self.follow_up_settings(window, cx))
                 .child(self.bridge_section(cx))
                 .children(plugin_settings),
+        )
+    }
+
+    fn follow_up_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let palette = Palette::current(cx);
+        let segments = [
+            (FollowUpMode::Steer, "插话", "follow-up-mode-steer"),
+            (FollowUpMode::Queue, "排队", "follow-up-mode-queue"),
+        ]
+        .map(|(mode, label, selector)| {
+            let selected = self.follow_up_mode == mode;
+            let button = Button::new(label)
+                .small()
+                .h(px(22.))
+                .rounded(px(11.))
+                .label(label)
+                .toggled(selected)
+                .accessibility_label(format!("运行中发消息默认{label}"))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.follow_up_mode = mode;
+                    #[cfg(target_os = "macos")]
+                    // NSString 是用户偏好设置支持的属性列表值。
+                    unsafe {
+                        super::NSUserDefaults::standardUserDefaults().setObject_forKey(
+                            Some(&super::NSString::from_str(serialize_follow_up_mode(mode))),
+                            &super::NSString::from_str(super::FOLLOW_UP_MODE_KEY),
+                        );
+                    }
+                    cx.notify();
+                }));
+            quiet_button(
+                button,
+                selector,
+                if selected {
+                    (palette.selection(), palette.accent)
+                } else {
+                    (transparent_black(), palette.text_primary)
+                },
+                window,
+                cx,
+            )
+            .debug_selector(move || selector.into())
+        });
+        settings_card(palette).py(px(12.)).child(
+            h_flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.))
+                        .child(Label::new("运行中发消息").text_sm().font_semibold())
+                        .child(
+                            Label::new("会话执行期间按 Enter 或点击发送的默认行为；支持实时纠正的执行器直接注入当前轮次，其余自动打断并续聊")
+                                .text_xs()
+                                .text_color(palette.text_secondary),
+                        ),
+                )
+                .child(segmented_control(palette, segments).flex_shrink_0()),
         )
     }
 
@@ -512,6 +573,22 @@ impl TetherWindow {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn parse_follow_up_mode(raw: &str) -> FollowUpMode {
+    match raw {
+        "queue" => FollowUpMode::Queue,
+        _ => FollowUpMode::default(),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn serialize_follow_up_mode(mode: FollowUpMode) -> &'static str {
+    match mode {
+        FollowUpMode::Steer => "steer",
+        FollowUpMode::Queue => "queue",
     }
 }
 

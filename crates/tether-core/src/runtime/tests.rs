@@ -1,4 +1,5 @@
 use super::*;
+use crate::CancellationToken;
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -7,6 +8,8 @@ enum Finish {
     Success,
     Fail,
     Panic,
+    AcceptSteer,
+    RejectSteer,
 }
 
 struct Call {
@@ -14,7 +17,7 @@ struct Call {
     finish: mpsc::Sender<Finish>,
 }
 
-struct MockRunner(mpsc::Sender<Call>, bool);
+struct MockRunner(mpsc::Sender<Call>, bool, bool);
 
 impl AgentRunner for MockRunner {
     fn id(&self) -> &'static str {
@@ -23,6 +26,10 @@ impl AgentRunner for MockRunner {
 
     fn supports_images(&self) -> bool {
         self.1
+    }
+
+    fn supports_steer(&self) -> bool {
+        self.2
     }
 
     fn detect(&self) -> RunnerInfo {
@@ -37,6 +44,7 @@ impl AgentRunner for MockRunner {
             default_thinking_level: None,
             model_thinking_levels: Default::default(),
             supports_images: self.supports_images(),
+            supports_steer: self.supports_steer(),
             brand: None,
         }
     }
@@ -45,6 +53,15 @@ impl AgentRunner for MockRunner {
         &self,
         request: RunnerRequest,
         cancellation: &CancellationToken,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<RunnerOutcome, RunnerError> {
+        self.run_with_control(request, &RunnerControl::new(cancellation.clone()), emit)
+    }
+
+    fn run_with_control(
+        &self,
+        request: RunnerRequest,
+        control: &RunnerControl,
         emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
     ) -> Result<RunnerOutcome, RunnerError> {
         emit(RunnerEvent::ExternalSessionId(format!(
@@ -68,7 +85,7 @@ impl AgentRunner for MockRunner {
         }))?;
         let (finish, ready) = mpsc::channel();
         self.0.send(Call { request, finish }).unwrap();
-        while !cancellation.is_cancelled() {
+        while !control.cancellation().is_cancelled() {
             match ready.recv_timeout(Duration::from_millis(10)) {
                 Ok(Finish::Success) => {
                     return Ok(RunnerOutcome::Completed {
@@ -78,6 +95,12 @@ impl AgentRunner for MockRunner {
                 }
                 Ok(Finish::Fail) => return Err(RunnerError::Runtime("测试失败".into())),
                 Ok(Finish::Panic) => panic!("测试 Runner 异常退出"),
+                Ok(Finish::AcceptSteer) => {
+                    emit(RunnerEvent::SteerAccepted(control.try_pop_steer().unwrap()))?;
+                }
+                Ok(Finish::RejectSteer) => {
+                    emit(RunnerEvent::SteerRejected(control.try_pop_steer().unwrap()))?;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -93,7 +116,7 @@ impl AgentRunner for MockRunner {
 fn runtime() -> (TetherRuntime, mpsc::Receiver<Call>) {
     let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
     let (started, calls) = mpsc::channel();
-    runtime.register_runner(Arc::new(MockRunner(started, false)));
+    runtime.register_runner(Arc::new(MockRunner(started, false, false)));
     (runtime, calls)
 }
 
@@ -178,7 +201,7 @@ fn updates_idle_session_options_in_storage_and_broadcasts_them() {
     let database = directory.path().join("test.db");
     let runtime = TetherRuntime::new(SqliteStore::open(&database).unwrap()).unwrap();
     let (started, calls) = mpsc::channel();
-    runtime.register_runner(Arc::new(MockRunner(started, false)));
+    runtime.register_runner(Arc::new(MockRunner(started, false, false)));
     let workspace = runtime
         .add_workspace(directory.path(), AccessMode::ReadOnly)
         .unwrap();
@@ -224,7 +247,7 @@ fn persists_and_broadcasts_resolved_options_without_overwriting_explicit_choices
     let database = directory.path().join("test.db");
     let runtime = TetherRuntime::new(SqliteStore::open(&database).unwrap()).unwrap();
     let (started, calls) = mpsc::channel();
-    runtime.register_runner(Arc::new(MockRunner(started, false)));
+    runtime.register_runner(Arc::new(MockRunner(started, false, false)));
     let workspace = runtime
         .add_workspace(directory.path(), AccessMode::ReadOnly)
         .unwrap();
@@ -311,7 +334,7 @@ fn image_only_prompt_is_persisted_and_validated_before_starting_the_runner() {
         Err(RuntimeError::ImagesNotSupported(id)) if id == "mock"
     ));
     let (started, calls) = mpsc::channel();
-    runtime.register_runner(Arc::new(MockRunner(started, true)));
+    runtime.register_runner(Arc::new(MockRunner(started, true, false)));
     for path in [&image.path, directory.path()] {
         assert!(matches!(
             runtime.send_prompt_with_images(
@@ -375,6 +398,228 @@ fn create_session(runtime: &TetherRuntime, workspace_id: &str, origin: SessionOr
             Some("high".into()),
         )
         .unwrap()
+}
+
+#[test]
+fn queued_follow_ups_run_in_order_and_can_be_removed() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+    let submit = |text| {
+        runtime
+            .submit_follow_up(&session.id, "你", text, vec![], FollowUpMode::Queue)
+            .unwrap()
+    };
+
+    let FollowUpOutcome::Started { request_id } = submit("第一轮") else {
+        panic!("会话应立即启动")
+    };
+    let first = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(first.request.request_id, request_id);
+    assert!(matches!(
+        runtime.send_prompt(&session.id, "你", "旧接口"),
+        Err(RuntimeError::SessionBusy(_))
+    ));
+    let FollowUpOutcome::Queued { queued_id } = submit("将被移除") else {
+        panic!("应入队")
+    };
+    submit("第二轮");
+    submit("第三轮");
+    assert!(runtime.remove_queued_prompt(&session.id, &queued_id));
+    assert!(!runtime.remove_queued_prompt(&session.id, &queued_id));
+    next_event(&events, |event| {
+        matches!(event, RuntimeEvent::QueueUpdated { session_id, queued }
+        if session_id == &session.id && queued.len() == 2 && queued[0].text == "第二轮")
+    });
+    assert!(calls.try_recv().is_err());
+
+    first.finish.send(Finish::Success).unwrap();
+    for prompt in ["第二轮", "第三轮"] {
+        let call = calls.recv_timeout(WAIT).unwrap();
+        assert_eq!(call.request.prompt, prompt);
+        assert_eq!(
+            call.request.external_session_id.as_deref(),
+            Some(format!("native-{}", session.id).as_str())
+        );
+        call.finish.send(Finish::Success).unwrap();
+    }
+    next_event(
+        &events,
+        |event| matches!(event, RuntimeEvent::QueueUpdated { queued, .. } if queued.is_empty()),
+    );
+    wait_status(&events, &session.id, SessionStatus::Completed);
+    assert!(runtime.list_queued_prompts(&session.id).is_empty());
+    assert_eq!(
+        runtime
+            .list_session_events(&session.id)
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                matches!(&event.kind, SessionEventKind::Prompt { text, .. } if text == "将被移除")
+            })
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn user_stop_and_failure_leave_unsent_prompts_for_manual_resume() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    for status in [SessionStatus::Cancelled, SessionStatus::Failed] {
+        let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+        let events = runtime.subscribe();
+        runtime.send_prompt(&session.id, "你", "执行").unwrap();
+        let first = calls.recv_timeout(WAIT).unwrap();
+        for text in ["继续执行", "仍待发送"] {
+            runtime
+                .submit_follow_up(&session.id, "你", text, vec![], FollowUpMode::Queue)
+                .unwrap();
+        }
+        if status == SessionStatus::Cancelled {
+            assert!(runtime.cancel_session(&session.id));
+        } else {
+            first.finish.send(Finish::Fail).unwrap();
+        }
+        wait_status(&events, &session.id, status);
+        assert_eq!(runtime.list_queued_prompts(&session.id).len(), 2);
+        assert!(calls.try_recv().is_err());
+
+        let resumed = runtime.resume_queued_prompt(&session.id).unwrap().unwrap();
+        let call = calls.recv_timeout(WAIT).unwrap();
+        assert_eq!(call.request.request_id, resumed);
+        assert_eq!(call.request.prompt, "继续执行");
+        assert!(runtime.cancel_request(&resumed));
+        wait_status(&events, &session.id, SessionStatus::Cancelled);
+        assert_eq!(runtime.list_queued_prompts(&session.id)[0].text, "仍待发送");
+        runtime.delete_session(&session.id).unwrap();
+        assert!(runtime.list_queued_prompts(&session.id).is_empty());
+    }
+}
+
+#[test]
+fn native_steers_share_the_current_request_and_unaccepted_steers_resume_in_order() {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let (started, calls) = mpsc::channel();
+    runtime.register_runner(Arc::new(MockRunner(started, false, true)));
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+    let request_id = runtime.send_prompt(&session.id, "你", "开始").unwrap();
+    let first = calls.recv_timeout(WAIT).unwrap();
+    let updated_at_ms = runtime
+        .get_session(&session.id)
+        .unwrap()
+        .unwrap()
+        .updated_at_ms;
+    let steer = |prompt| {
+        assert_eq!(
+            runtime
+                .submit_follow_up(&session.id, "你", prompt, vec![], FollowUpMode::Steer)
+                .unwrap(),
+            FollowUpOutcome::Steered {
+                request_id: request_id.clone()
+            }
+        );
+    };
+    steer("已纠正");
+    first.finish.send(Finish::AcceptSteer).unwrap();
+    next_event(&events, |event| {
+        matches!(event, RuntimeEvent::SessionEventAppended(event)
+        if event.request_id.as_deref() == Some(&request_id)
+            && matches!(&event.kind, SessionEventKind::Prompt { text, .. } if text == "已纠正"))
+    });
+    let current = runtime.get_session(&session.id).unwrap().unwrap();
+    assert_eq!(current.updated_at_ms, updated_at_ms);
+    assert_eq!(current.status, SessionStatus::Running);
+    assert!(runtime.list_queued_prompts(&session.id).is_empty());
+
+    runtime
+        .submit_follow_up(&session.id, "你", "普通排队", vec![], FollowUpMode::Queue)
+        .unwrap();
+    steer("已拒绝");
+    steer("未消费");
+    first.finish.send(Finish::RejectSteer).unwrap();
+    next_event(&events, |event| {
+        matches!(event, RuntimeEvent::QueueUpdated { queued, .. }
+        if queued.len() == 2 && queued[0].text == "已拒绝")
+    });
+    first.finish.send(Finish::Success).unwrap();
+    for prompt in ["已拒绝", "未消费", "普通排队"] {
+        let call = calls.recv_timeout(WAIT).unwrap();
+        assert_eq!(call.request.prompt, prompt);
+        assert_ne!(call.request.request_id, request_id);
+        call.finish.send(Finish::Success).unwrap();
+    }
+    next_event(
+        &events,
+        |event| matches!(event, RuntimeEvent::QueueUpdated { queued, .. } if queued.is_empty()),
+    );
+    wait_status(&events, &session.id, SessionStatus::Completed);
+    let stored = runtime.list_session_events(&session.id).unwrap();
+    let prompts: Vec<_> = stored
+        .iter()
+        .filter_map(|event| match &event.kind {
+            SessionEventKind::Prompt { text, .. }
+                if event.request_id.as_deref() == Some(&request_id) =>
+            {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, ["开始", "已纠正"]);
+}
+
+#[test]
+fn non_native_steer_interrupts_and_resumes_the_same_external_session() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+    let request_id = runtime.send_prompt(&session.id, "你", "执行").unwrap();
+    let first = calls.recv_timeout(WAIT).unwrap();
+    runtime
+        .submit_follow_up(&session.id, "你", "原队列", vec![], FollowUpMode::Queue)
+        .unwrap();
+    assert_eq!(
+        runtime
+            .submit_follow_up(
+                &session.id,
+                "你",
+                "打断并优先续聊",
+                vec![],
+                FollowUpMode::Steer
+            )
+            .unwrap(),
+        FollowUpOutcome::Steered { request_id },
+    );
+    wait_status(&events, &session.id, SessionStatus::Cancelled);
+    let second = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(second.request.prompt, "打断并优先续聊");
+    assert_eq!(
+        second.request.external_session_id,
+        Some(format!("native-{}", first.request.session_id))
+    );
+    assert_eq!(runtime.list_queued_prompts(&session.id)[0].text, "原队列");
+    second.finish.send(Finish::Success).unwrap();
+    let third = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(third.request.prompt, "原队列");
+    third.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &session.id, SessionStatus::Completed);
 }
 
 #[test]

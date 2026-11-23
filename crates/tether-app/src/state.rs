@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 
 use tether_core::{
-    is_local_prompt_sender, ImageAttachment, RunnerBrand, RunnerInfo, RuntimeError, RuntimeEvent,
-    Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus, TetherRuntime,
-    Workspace,
+    is_local_prompt_sender, ImageAttachment, QueuedPrompt, RunnerBrand, RunnerInfo, RuntimeError,
+    RuntimeEvent, Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus,
+    TetherRuntime, Workspace,
 };
 
 use crate::icons::register_runner_icon;
@@ -77,6 +77,7 @@ impl Timeline {
 
 pub(crate) struct SessionTimeline {
     pub(crate) session: Session,
+    pub(crate) queued: Vec<QueuedPrompt>,
     pub(crate) stopping: bool,
     pub(crate) save_error: Option<String>,
     timeline: Option<Timeline>,
@@ -86,6 +87,7 @@ impl SessionTimeline {
     fn new(session: Session) -> Self {
         Self {
             session,
+            queued: Vec::new(),
             stopping: false,
             save_error: None,
             timeline: None,
@@ -116,7 +118,13 @@ impl ConsoleState {
             sessions: runtime
                 .list_sessions()?
                 .into_iter()
-                .map(SessionTimeline::new)
+                .map(|session| {
+                    let queued = runtime.list_queued_prompts(&session.id);
+                    SessionTimeline {
+                        queued,
+                        ..SessionTimeline::new(session)
+                    }
+                })
                 .collect(),
             runner_brands: runtime.runner_brands(),
             ..Self::default()
@@ -264,6 +272,16 @@ impl ConsoleState {
                     self.clear_selection();
                 }
             }
+            RuntimeEvent::QueueUpdated { session_id, queued } => {
+                if let Some(row) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|row| row.session.id == session_id)
+                {
+                    row.queued = queued;
+                }
+            }
+            RuntimeEvent::QueueStartFailed { .. } => {}
             RuntimeEvent::SessionEventAppended(event) => {
                 let visible = conversation_visible
                     && self.selected_session.as_deref() == Some(&event.session_id);

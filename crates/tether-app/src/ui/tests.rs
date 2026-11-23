@@ -3,13 +3,70 @@ use gpui_kit::{
     point, px, rgb, size, Hsla, MouseButton, TestAppContext, VisualTestContext,
 };
 use tether_brains::BrainDescriptor;
+use tether_core::FollowUpMode;
 
 use crate::notifications::{NotificationManager, WebNotificationEvent};
 
 use super::{
-    bridge::BridgeState, parse_rail_order, reorder_rail, serialize_rail_order, TetherWindow, View,
-    CHROME_TOP, DEFAULT_RAIL_ORDER,
+    bridge::BridgeState,
+    parse_rail_order, reorder_rail, serialize_rail_order,
+    settings::{parse_follow_up_mode, serialize_follow_up_mode},
+    TetherWindow, View, CHROME_TOP, DEFAULT_RAIL_ORDER,
 };
+
+#[test]
+fn follow_up_mode_round_trips_and_defaults_to_steer() {
+    assert_eq!(serialize_follow_up_mode(FollowUpMode::Steer), "steer");
+    assert_eq!(serialize_follow_up_mode(FollowUpMode::Queue), "queue");
+    for mode in [FollowUpMode::Steer, FollowUpMode::Queue] {
+        assert_eq!(parse_follow_up_mode(serialize_follow_up_mode(mode)), mode);
+    }
+    assert_eq!(parse_follow_up_mode(""), FollowUpMode::Steer);
+    assert_eq!(parse_follow_up_mode("未知"), FollowUpMode::Steer);
+}
+
+#[gpui_kit::test]
+fn settings_switch_the_default_follow_up_mode(cx: &mut TestAppContext) {
+    #[cfg(target_os = "macos")]
+    let (defaults, key, previous) = {
+        let defaults = super::NSUserDefaults::standardUserDefaults();
+        let key = super::NSString::from_str(super::FOLLOW_UP_MODE_KEY);
+        let previous = defaults.objectForKey(&key);
+        (defaults, key, previous)
+    };
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(900.)), |window, cx| {
+        TetherWindow::loading(window, cx, View::Settings, false)
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(view.follow_up_mode, FollowUpMode::Steer);
+        })
+        .unwrap();
+    for (selector, expected) in [
+        ("follow-up-mode-queue", FollowUpMode::Queue),
+        ("follow-up-mode-steer", FollowUpMode::Steer),
+    ] {
+        let bounds = visual.debug_bounds(selector).unwrap();
+        visual.simulate_click(bounds.center(), Default::default());
+        handle
+            .update(&mut visual, |view, _, _| {
+                assert_eq!(view.follow_up_mode, expected);
+            })
+            .unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            parse_follow_up_mode(&defaults.stringForKey(&key).unwrap().to_string()),
+            expected
+        );
+    }
+    #[cfg(target_os = "macos")]
+    // 恢复运行测试前的设置。
+    unsafe {
+        defaults.setObject_forKey(previous.as_deref(), &key);
+    }
+}
 
 #[test]
 fn initial_view_uses_command_by_default_and_recognizes_navigation_pages() {

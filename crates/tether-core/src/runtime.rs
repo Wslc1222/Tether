@@ -2,13 +2,14 @@ use crate::{
     is_local_prompt_sender,
     runners::{shell_quote, AgyRunner, CodexRunner},
     storage::now_ms,
-    AccessMode, AgentRunner, CancellationToken, EventBus, ImageAttachment, RunnerBrand,
-    RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest, RuntimeEvent, Session,
+    AccessMode, AgentRunner, EventBus, ImageAttachment, RunnerBrand, RunnerControl, RunnerError,
+    RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest, RunnerSteer, RuntimeEvent, Session,
     SessionEvent, SessionEventKind, SessionOrigin, SessionStatus, SqliteStore, StoreError,
     Workspace,
 };
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     fs,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
@@ -20,6 +21,31 @@ use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpMode {
+    #[default]
+    Steer,
+    Queue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPrompt {
+    pub id: String,
+    pub session_id: String,
+    pub sender: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FollowUpOutcome {
+    Started { request_id: String },
+    Steered { request_id: String },
+    Queued { queued_id: String },
+}
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -73,12 +99,16 @@ struct RuntimeInner {
 struct RuntimeState {
     store: SqliteStore,
     active: HashMap<String, ActiveRequest>,
+    queues: HashMap<String, VecDeque<QueuedPrompt>>,
 }
 
 struct ActiveRequest {
     request_id: String,
     workspace_id: String,
-    cancellation: CancellationToken,
+    control: Arc<RunnerControl>,
+    supports_steer: bool,
+    interrupt_for_steer: bool,
+    requeued_steers: usize,
 }
 
 impl TetherRuntime {
@@ -90,6 +120,7 @@ impl TetherRuntime {
                 state: Mutex::new(RuntimeState {
                     store,
                     active: HashMap::new(),
+                    queues: HashMap::new(),
                 }),
                 runners: Mutex::default(),
                 bus: EventBus::default(),
@@ -197,10 +228,14 @@ impl TetherRuntime {
 
     /// 删除工作区和它在 Tether 中的会话及时间线。运行中的请求需先结束。
     pub fn remove_workspace(&self, id: &str) -> Result<(), RuntimeError> {
-        let state = self.inner.state.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap();
         state.ensure_workspace_idle(id)?;
+        let sessions = state.store.list_sessions(Some(id))?;
         if !state.store.remove_workspace(id)? {
             return Err(RuntimeError::WorkspaceNotFound(id.into()));
+        }
+        for session in sessions {
+            state.queues.remove(&session.id);
         }
         self.inner.bus.publish(RuntimeEvent::WorkspaceChanged);
         Ok(())
@@ -251,7 +286,7 @@ impl TetherRuntime {
 
     /// 删除 Tether 中的会话及其时间线。运行中的请求需先结束。
     pub fn delete_session(&self, session_id: &str) -> Result<(), RuntimeError> {
-        let state = self.inner.state.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap();
         let session = state.session(session_id)?;
         if state.active.contains_key(session_id) || session.status == SessionStatus::Running {
             return Err(RuntimeError::SessionBusy(session_id.into()));
@@ -259,6 +294,7 @@ impl TetherRuntime {
         if !state.store.delete_session(session_id)? {
             return Err(RuntimeError::SessionNotFound(session_id.into()));
         }
+        state.queues.remove(session_id);
         self.inner
             .bus
             .publish(RuntimeEvent::SessionDeleted(session_id.into()));
@@ -322,22 +358,135 @@ impl TetherRuntime {
         session_id: &str,
         sender: impl Into<String>,
         prompt: impl Into<String>,
-        mut images: Vec<ImageAttachment>,
+        images: Vec<ImageAttachment>,
     ) -> Result<String, RuntimeError> {
-        let prompt = prompt.into();
-        if prompt.trim().is_empty() && images.is_empty() {
+        match self.submit_prompt(session_id, sender.into(), prompt.into(), images, None)? {
+            FollowUpOutcome::Started { request_id } => Ok(request_id),
+            _ => unreachable!("普通发送只启动新轮次"),
+        }
+    }
+
+    pub fn submit_follow_up(
+        &self,
+        session_id: &str,
+        sender: impl Into<String>,
+        prompt: impl Into<String>,
+        images: Vec<ImageAttachment>,
+        mode: FollowUpMode,
+    ) -> Result<FollowUpOutcome, RuntimeError> {
+        self.submit_prompt(session_id, sender.into(), prompt.into(), images, Some(mode))
+    }
+
+    fn submit_prompt(
+        &self,
+        session_id: &str,
+        sender: String,
+        text: String,
+        mut images: Vec<ImageAttachment>,
+        mode: Option<FollowUpMode>,
+    ) -> Result<FollowUpOutcome, RuntimeError> {
+        if text.trim().is_empty() && images.is_empty() {
             return Err(RuntimeError::EmptyPrompt);
         }
+        let mut state = self.inner.state.lock().unwrap();
+        if mode.is_none() && state.active.contains_key(session_id) {
+            return Err(RuntimeError::SessionBusy(session_id.into()));
+        }
+        let (session, runner, workspace) = self.prepare_prompt(&state, session_id, &mut images)?;
+        let RuntimeState { active, queues, .. } = &mut *state;
+        if let (Some(mode), Some(active)) = (mode, active.get_mut(session_id)) {
+            if mode == FollowUpMode::Steer && active.supports_steer {
+                active.control.push_steer(RunnerSteer {
+                    sender,
+                    prompt: text,
+                    images,
+                });
+                return Ok(FollowUpOutcome::Steered {
+                    request_id: active.request_id.clone(),
+                });
+            }
+            let queued_id = Uuid::new_v4().to_string();
+            let prompt = QueuedPrompt {
+                id: queued_id.clone(),
+                session_id: session_id.into(),
+                sender,
+                text,
+                images,
+            };
+            let queue = queues.entry(session_id.into()).or_default();
+            let outcome = match mode {
+                FollowUpMode::Queue => {
+                    queue.push_back(prompt);
+                    FollowUpOutcome::Queued { queued_id }
+                }
+                FollowUpMode::Steer => {
+                    queue.push_front(prompt);
+                    if !active.control.cancellation().is_cancelled() {
+                        active.interrupt_for_steer = true;
+                        active.control.cancellation().cancel();
+                    }
+                    FollowUpOutcome::Steered {
+                        request_id: active.request_id.clone(),
+                    }
+                }
+            };
+            self.publish_queue(&mut state, session_id);
+            return Ok(outcome);
+        }
+        let prompt = QueuedPrompt {
+            id: Uuid::new_v4().to_string(),
+            session_id: session_id.into(),
+            sender,
+            text,
+            images,
+        };
+        let request_id = self.start_request(&mut state, session, runner, workspace, prompt)?;
+        Ok(FollowUpOutcome::Started { request_id })
+    }
+
+    pub fn list_queued_prompts(&self, session_id: &str) -> Vec<QueuedPrompt> {
+        self.inner.state.lock().unwrap().queued_prompts(session_id)
+    }
+
+    pub fn remove_queued_prompt(&self, session_id: &str, queued_id: &str) -> bool {
+        let mut state = self.inner.state.lock().unwrap();
+        let Some(queue) = state.queues.get_mut(session_id) else {
+            return false;
+        };
+        let Some(index) = queue.iter().position(|prompt| prompt.id == queued_id) else {
+            return false;
+        };
+        queue.remove(index);
+        if let Some(active) = state.active.get_mut(session_id) {
+            if index < active.requeued_steers {
+                active.requeued_steers -= 1;
+            }
+        }
+        self.publish_queue(&mut state, session_id);
+        true
+    }
+
+    /// 重新发送因停止或失败而保留的队首消息。
+    pub fn resume_queued_prompt(&self, session_id: &str) -> Result<Option<String>, RuntimeError> {
         let mut state = self.inner.state.lock().unwrap();
         if state.active.contains_key(session_id) {
             return Err(RuntimeError::SessionBusy(session_id.into()));
         }
-        let mut session = state.session(session_id)?;
+        self.start_queued_prompt(&mut state, session_id)
+    }
+
+    fn prepare_prompt(
+        &self,
+        state: &RuntimeState,
+        session_id: &str,
+        images: &mut [ImageAttachment],
+    ) -> Result<(Session, Arc<dyn AgentRunner>, Workspace), RuntimeError> {
+        let session = state.session(session_id)?;
         let runner = self.runner(&session.runner_id)?;
         if !images.is_empty() && !runner.supports_images() {
             return Err(RuntimeError::ImagesNotSupported(session.runner_id));
         }
-        for image in &mut images {
+        for image in images {
             let invalid = || RuntimeError::InvalidAttachment(image.path.clone());
             let path = std::path::absolute(&image.path).map_err(|_| invalid())?;
             if path.to_str().is_none() || !path.is_file() || fs::File::open(&path).is_err() {
@@ -349,32 +498,71 @@ impl TetherRuntime {
         if canonical_directory(&workspace.path)? != workspace.path {
             return Err(RuntimeError::WorkspacePathChanged(workspace.path));
         }
-        let request_id = Uuid::new_v4().to_string();
+        Ok((session, runner, workspace))
+    }
+
+    fn start_queued_prompt(
+        &self,
+        state: &mut RuntimeState,
+        session_id: &str,
+    ) -> Result<Option<String>, RuntimeError> {
+        let Some(mut prompt) = state
+            .queues
+            .get(session_id)
+            .and_then(VecDeque::front)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        // 等待期间工作区或附件可能发生变化，启动时重新检查。
+        let (session, runner, workspace) =
+            self.prepare_prompt(state, session_id, &mut prompt.images)?;
+        let request_id = self.start_request(state, session, runner, workspace, prompt)?;
+        state.queues.get_mut(session_id).unwrap().pop_front();
+        self.publish_queue(state, session_id);
+        Ok(Some(request_id))
+    }
+
+    fn start_request(
+        &self,
+        state: &mut RuntimeState,
+        mut session: Session,
+        runner: Arc<dyn AgentRunner>,
+        workspace: Workspace,
+        prompt: QueuedPrompt,
+    ) -> Result<String, RuntimeError> {
+        let QueuedPrompt {
+            id: request_id,
+            session_id,
+            sender,
+            text,
+            images,
+        } = prompt;
         let request = RunnerRequest {
             request_id: request_id.clone(),
-            session_id: session_id.into(),
+            session_id: session_id.clone(),
             external_session_id: session.external_session_id.clone(),
             workspace_path: workspace.path,
             access_mode: workspace.access_mode,
             model: session.model.clone(),
             thinking_level: session.thinking_level.clone(),
-            prompt: prompt.clone(),
+            prompt: text.clone(),
             images: images.clone(),
         };
-        let cancellation = CancellationToken::default();
-        let worker_cancellation = cancellation.clone();
+        let supports_steer = runner.supports_steer();
+        let control = Arc::new(RunnerControl::default());
+        let worker_control = control.clone();
         let runtime = self.clone();
         let (start, ready) = mpsc::channel();
         thread::Builder::new()
             .name("tether-runner".into())
             .spawn(move || {
                 if ready.recv().is_ok() {
-                    runtime.run_request(runner.as_ref(), request, &worker_cancellation);
+                    runtime.run_request(runner.as_ref(), request, &worker_control);
                 }
             })
             .map_err(RuntimeError::Worker)?;
 
-        let sender = sender.into();
         session.has_brain_prompt |= !is_local_prompt_sender(&sender);
         self.record_event(
             &mut state.store,
@@ -382,32 +570,74 @@ impl TetherRuntime {
             &request_id,
             SessionEventKind::Prompt {
                 sender,
-                text: prompt,
+                text,
                 images,
             },
             Some(SessionStatus::Running),
         )?;
         state.active.insert(
-            session_id.into(),
+            session_id,
             ActiveRequest {
                 request_id: request_id.clone(),
                 workspace_id: workspace.id,
-                cancellation,
+                control,
+                supports_steer,
+                interrupt_for_steer: false,
+                requeued_steers: 0,
             },
         );
         let _ = start.send(());
         Ok(request_id)
     }
 
+    fn publish_queue(&self, state: &mut RuntimeState, session_id: &str) {
+        let queued = state.queued_prompts(session_id);
+        if queued.is_empty() {
+            state.queues.remove(session_id);
+        }
+        self.inner.bus.publish(RuntimeEvent::QueueUpdated {
+            session_id: session_id.into(),
+            queued,
+        });
+    }
+
+    fn requeue_steers(
+        &self,
+        state: &mut RuntimeState,
+        session_id: &str,
+        steers: impl IntoIterator<Item = RunnerSteer>,
+    ) {
+        let mut steers = steers.into_iter().peekable();
+        if steers.peek().is_none() {
+            return;
+        }
+        let active = state.active.get_mut(session_id).unwrap();
+        let queue = state.queues.entry(session_id.into()).or_default();
+        for steer in steers {
+            queue.insert(
+                active.requeued_steers,
+                QueuedPrompt {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: session_id.into(),
+                    sender: steer.sender,
+                    text: steer.prompt,
+                    images: steer.images,
+                },
+            );
+            active.requeued_steers += 1;
+        }
+        self.publish_queue(state, session_id);
+    }
+
     /// 返回是否找到了运行中请求。子进程清理后广播最终状态。
     pub fn cancel_request(&self, request_id: &str) -> bool {
-        let state = self.inner.state.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap();
         if let Some(request) = state
             .active
-            .values()
+            .values_mut()
             .find(|request| request.request_id == request_id)
         {
-            request.cancellation.cancel();
+            request.stop();
             true
         } else {
             false
@@ -415,9 +645,9 @@ impl TetherRuntime {
     }
 
     pub fn cancel_session(&self, session_id: &str) -> bool {
-        let state = self.inner.state.lock().unwrap();
-        if let Some(request) = state.active.get(session_id) {
-            request.cancellation.cancel();
+        let mut state = self.inner.state.lock().unwrap();
+        if let Some(request) = state.active.get_mut(session_id) {
+            request.stop();
             true
         } else {
             false
@@ -455,15 +685,16 @@ impl TetherRuntime {
         &self,
         runner: &dyn AgentRunner,
         request: RunnerRequest,
-        cancellation: &CancellationToken,
+        control: &RunnerControl,
     ) {
         let session_id = request.session_id.clone();
         let request_id = request.request_id.clone();
+        let cancellation = control.cancellation();
         let result = if cancellation.is_cancelled() {
             Ok(RunnerOutcome::Cancelled)
         } else {
             panic::catch_unwind(AssertUnwindSafe(|| {
-                runner.run(request, cancellation, &mut |event| {
+                runner.run_with_control(request, control, &mut |event| {
                     self.on_runner_event(&session_id, &request_id, event)
                         .map_err(|error| RunnerError::Runtime(error.to_string()))
                 })
@@ -472,6 +703,7 @@ impl TetherRuntime {
         };
 
         let mut state = self.inner.state.lock().unwrap();
+        self.requeue_steers(&mut state, &session_id, control.drain_remaining_steers());
         let (status, kind) = if cancellation.is_cancelled() {
             (SessionStatus::Cancelled, SessionEventKind::Cancelled)
         } else {
@@ -500,7 +732,7 @@ impl TetherRuntime {
         let result = state.session(&session_id).and_then(|session| {
             self.record_event(&mut state.store, session, &request_id, kind, Some(status))
         });
-        state.active.remove(&session_id);
+        let active = state.active.remove(&session_id).unwrap();
         if let Err(error) = result {
             self.inner
                 .bus
@@ -509,6 +741,23 @@ impl TetherRuntime {
                     request_id,
                     message: error.to_string(),
                 });
+            return;
+        }
+        let advance_queue = match status {
+            SessionStatus::Completed => true,
+            SessionStatus::Cancelled => {
+                active.interrupt_for_steer
+                    || (!cancellation.is_cancelled() && active.requeued_steers > 0)
+            }
+            _ => false,
+        };
+        if advance_queue {
+            if let Err(error) = self.start_queued_prompt(&mut state, &session_id) {
+                self.inner.bus.publish(RuntimeEvent::QueueStartFailed {
+                    session_id,
+                    message: error.to_string(),
+                });
+            }
         }
     }
 
@@ -519,9 +768,32 @@ impl TetherRuntime {
         event: RunnerEvent,
     ) -> Result<(), RuntimeError> {
         let mut state = self.inner.state.lock().unwrap();
+        let event = match event {
+            RunnerEvent::SteerRejected(steer) => {
+                self.requeue_steers(&mut state, session_id, [steer]);
+                return Ok(());
+            }
+            event => event,
+        };
         let mut session = state.session(session_id)?;
         // 运行时只回填缺失选项，保留会话已选定的参数。
         match event {
+            RunnerEvent::SteerAccepted(steer) => {
+                let mark_brain =
+                    !session.has_brain_prompt && !is_local_prompt_sender(&steer.sender);
+                session.has_brain_prompt |= mark_brain;
+                return self.record_event(
+                    &mut state.store,
+                    session,
+                    request_id,
+                    SessionEventKind::Prompt {
+                        sender: steer.sender,
+                        text: steer.prompt,
+                        images: steer.images,
+                    },
+                    mark_brain.then_some(SessionStatus::Running),
+                );
+            }
             RunnerEvent::ExternalSessionId(id) if !id.is_empty() => {
                 if session.external_session_id.as_deref() == Some(&id) {
                     return Ok(());
@@ -594,7 +866,23 @@ impl TetherRuntime {
     }
 }
 
+impl ActiveRequest {
+    fn stop(&mut self) {
+        self.interrupt_for_steer = false;
+        self.control.cancellation().cancel();
+    }
+}
+
 impl RuntimeState {
+    fn queued_prompts(&self, session_id: &str) -> Vec<QueuedPrompt> {
+        self.queues
+            .get(session_id)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
     fn session(&self, id: &str) -> Result<Session, RuntimeError> {
         self.store
             .get_session(id)?

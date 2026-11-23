@@ -1,8 +1,9 @@
 pub use crate::process::CancellationToken;
 use crate::{AccessMode, ImageAttachment, SessionEventKind};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -45,6 +46,8 @@ pub struct RunnerInfo {
     pub model_thinking_levels: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub supports_images: bool,
+    #[serde(default)]
+    pub supports_steer: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brand: Option<RunnerBrand>,
 }
@@ -80,9 +83,49 @@ pub struct RunnerRequest {
     pub thinking_level: Option<String>,
 }
 
+#[derive(Debug)]
+pub struct RunnerSteer {
+    pub sender: String,
+    pub prompt: String,
+    pub images: Vec<ImageAttachment>,
+}
+
+#[derive(Default)]
+pub struct RunnerControl {
+    cancellation: CancellationToken,
+    steers: Mutex<VecDeque<RunnerSteer>>,
+}
+
+impl RunnerControl {
+    pub fn new(cancellation: CancellationToken) -> Self {
+        Self {
+            cancellation,
+            ..Self::default()
+        }
+    }
+
+    pub fn cancellation(&self) -> &CancellationToken {
+        &self.cancellation
+    }
+
+    pub fn push_steer(&self, steer: RunnerSteer) {
+        self.steers.lock().unwrap().push_back(steer);
+    }
+
+    pub fn try_pop_steer(&self) -> Option<RunnerSteer> {
+        self.steers.lock().unwrap().pop_front()
+    }
+
+    pub fn drain_remaining_steers(&self) -> Vec<RunnerSteer> {
+        self.steers.lock().unwrap().drain(..).collect()
+    }
+}
+
 /// Runner 在一轮对话中的增量输出。
 #[derive(Debug)]
 pub enum RunnerEvent {
+    SteerAccepted(RunnerSteer),
+    SteerRejected(RunnerSteer),
     ExternalSessionId(String),
     ResolvedOptions {
         model: Option<String>,
@@ -111,6 +154,9 @@ pub trait AgentRunner: Send + Sync {
     fn supports_images(&self) -> bool {
         false
     }
+    fn supports_steer(&self) -> bool {
+        false
+    }
     /// 在后台线程执行一轮对话。收到取消信号或 emit 返回错误时应尽快退出。
     fn run(
         &self,
@@ -118,6 +164,14 @@ pub trait AgentRunner: Send + Sync {
         cancellation: &CancellationToken,
         emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
     ) -> Result<RunnerOutcome, RunnerError>;
+    fn run_with_control(
+        &self,
+        request: RunnerRequest,
+        control: &RunnerControl,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<RunnerOutcome, RunnerError> {
+        self.run(request, control.cancellation(), emit)
+    }
     /// 生成“一键在系统终端接管”命令，不强迫用户在 App 内完成所有重度终端操作。
     fn terminal_handoff_command(&self, external_session_id: &str) -> Option<String>;
 }

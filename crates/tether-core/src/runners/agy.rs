@@ -77,6 +77,7 @@ impl AgentRunner for AgyRunner {
             thinking_levels,
             model_thinking_levels,
             supports_images: self.supports_images(),
+            supports_steer: false,
             brand: self.brand(),
         }
     }

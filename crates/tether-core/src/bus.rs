@@ -1,4 +1,4 @@
-use crate::{RunnerInfo, Session, SessionEvent};
+use crate::{QueuedPrompt, RunnerInfo, Session, SessionEvent};
 use std::sync::{mpsc, Mutex};
 
 #[derive(Debug, Clone)]
@@ -8,6 +8,14 @@ pub enum RuntimeEvent {
     SessionEventAppended(SessionEvent),
     WorkspaceChanged,
     RunnerListUpdated(Vec<RunnerInfo>),
+    QueueUpdated {
+        session_id: String,
+        queued: Vec<QueuedPrompt>,
+    },
+    QueueStartFailed {
+        session_id: String,
+        message: String,
+    },
     RequestPersistenceFailed {
         session_id: String,
         request_id: String,

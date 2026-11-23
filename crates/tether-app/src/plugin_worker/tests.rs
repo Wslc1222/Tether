@@ -162,6 +162,7 @@ impl AgentRunner for TestRunner {
             default_thinking_level: None,
             model_thinking_levels: Default::default(),
             supports_images: false,
+            supports_steer: false,
             brand: None,
         }
     }

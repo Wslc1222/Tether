@@ -9,9 +9,258 @@ use gpui_kit::{
     TestAppContext, TouchPhase, VisualTestContext, Window,
 };
 use tether_core::{
-    is_local_prompt_sender, AccessMode, AgentRunner, ImageAttachment, RuntimeEvent, Session,
-    SessionOrigin, SessionStatus, SqliteStore, TetherRuntime, Workspace,
+    is_local_prompt_sender, AccessMode, AgentRunner, CancellationToken, FollowUpMode,
+    ImageAttachment, RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
+    RunnerRequest, RuntimeEvent, Session, SessionOrigin, SessionStatus, SqliteStore, TetherRuntime,
+    Workspace,
 };
+
+struct FollowUpTestRunner {
+    runner: TestRunner,
+    accepted: mpsc::Sender<String>,
+}
+
+impl AgentRunner for FollowUpTestRunner {
+    fn id(&self) -> &'static str {
+        self.runner.id()
+    }
+
+    fn detect(&self) -> RunnerInfo {
+        RunnerInfo {
+            supports_steer: true,
+            ..self.runner.detect()
+        }
+    }
+
+    fn supports_steer(&self) -> bool {
+        true
+    }
+
+    fn supports_images(&self) -> bool {
+        true
+    }
+
+    fn run(
+        &self,
+        request: RunnerRequest,
+        cancellation: &CancellationToken,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<RunnerOutcome, RunnerError> {
+        self.run_with_control(request, &RunnerControl::new(cancellation.clone()), emit)
+    }
+
+    fn run_with_control(
+        &self,
+        request: RunnerRequest,
+        control: &RunnerControl,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<RunnerOutcome, RunnerError> {
+        self.runner.0.send(request).unwrap();
+        while !control.cancellation().is_cancelled() {
+            if let Some(steer) = control.try_pop_steer() {
+                let prompt = steer.prompt.clone();
+                emit(RunnerEvent::SteerAccepted(steer))?;
+                self.accepted.send(prompt).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(RunnerOutcome::Cancelled)
+    }
+
+    fn terminal_handoff_command(&self, _: &str) -> Option<String> {
+        None
+    }
+}
+
+#[gpui_kit::test]
+fn running_composer_supports_default_and_alternate_actions_and_removes_queue_items(
+    cx: &mut TestAppContext,
+) {
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let (start, calls) = mpsc::channel();
+    let (accepted, steers) = mpsc::channel();
+    let runner = Arc::new(FollowUpTestRunner {
+        runner: TestRunner(start),
+        accepted,
+    });
+    let info = runner.detect();
+    runtime.register_runner(runner);
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            &info.id,
+            SessionOrigin::Local,
+            "运行中的会话",
+            Some("test-a-very-long-model-name-for-the-running-composer-toolbar".into()),
+            Some("high".into()),
+        )
+        .unwrap();
+    let id = &session.id;
+    let events = runtime.subscribe();
+    runtime.send_prompt(id, "你", "开始").unwrap();
+    calls.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, true);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state.runners = vec![RunnerInfo {
+            display_name: "测试一个名称很长的执行器".into(),
+            ..info
+        }];
+        view.runtime = Some(runtime.clone());
+        view.select_session(id, window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw =
+        |visual: &mut VisualTestContext| visual.update(|window, cx| window.draw(cx).clear(cx));
+    let click = |visual: &mut VisualTestContext, selector: &'static str| {
+        draw(visual);
+        let bounds = visual.debug_bounds(selector).unwrap();
+        visual.simulate_click(bounds.center(), Default::default());
+    };
+    let set_draft = |visual: &mut VisualTestContext, text| {
+        handle
+            .update(visual, |view, window, cx| {
+                view.drafts[id].update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.set_value(text, window, cx);
+                });
+            })
+            .unwrap();
+    };
+    let sync = |visual: &mut VisualTestContext| {
+        handle
+            .update(visual, |view, window, cx| {
+                view.sync_events(events.try_iter(), window, cx)
+            })
+            .unwrap();
+        draw(visual);
+    };
+
+    draw(&mut visual);
+    assert!(visual.debug_bounds("composer-queue").is_none());
+    assert!(visual.debug_bounds("composer-alternate").is_none());
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.drafts[id].update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "jiuzheng", Some(8..8), window, cx);
+            });
+        })
+        .unwrap();
+    visual.simulate_keystrokes("enter");
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.drafts[id].update(cx, |input, cx| {
+                assert_eq!(input.value(), "jiuzheng");
+                input.replace_text_in_range(None, "纠正", window, cx);
+            });
+        })
+        .unwrap();
+    set_draft(&mut visual, "纠正");
+    draw(&mut visual);
+    let composer = visual.debug_bounds("composer").unwrap();
+    let model = visual.debug_bounds("模型").unwrap();
+    let thinking = visual.debug_bounds("思考程度").unwrap();
+    let alternate = visual.debug_bounds("composer-alternate").unwrap();
+    let stop = visual.debug_bounds("composer-stop").unwrap();
+    let send = visual.debug_bounds("composer-action").unwrap();
+    assert!(model.right() <= thinking.left() && thinking.right() <= alternate.left());
+    assert!(alternate.right() <= stop.left() && stop.right() <= send.left());
+    assert!(send.right() <= composer.right());
+    visual.simulate_keystrokes("shift-enter");
+    handle
+        .update(&mut visual, |view, _, cx| {
+            assert!(view.drafts[id].read(cx).value().contains('\n'));
+        })
+        .unwrap();
+    assert!(steers.try_recv().is_err());
+    set_draft(&mut visual, "纠正");
+    visual.simulate_keystrokes("enter");
+    assert_eq!(steers.recv_timeout(Duration::from_secs(3)).unwrap(), "纠正");
+    sync(&mut visual);
+    handle
+        .update(&mut visual, |view, _, cx| {
+            assert_eq!(
+                session_turn_starts(view.state.active().unwrap().events()),
+                [0]
+            );
+            assert!(view.drafts[id].read(cx).value().is_empty());
+        })
+        .unwrap();
+
+    set_draft(&mut visual, "临时排队");
+    click(&mut visual, "composer-alternate");
+    sync(&mut visual);
+    let queue = visual.debug_bounds("composer-queue").unwrap();
+    let composer = visual.debug_bounds("composer").unwrap();
+    assert_eq!(
+        (queue.left(), queue.right()),
+        (composer.left(), composer.right())
+    );
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(view.state.active().unwrap().queued[0].text, "临时排队");
+            assert_eq!(view.follow_up_mode, FollowUpMode::Steer);
+        })
+        .unwrap();
+
+    let path = directory.path().join("截图.png");
+    std::fs::write(&path, b"image").unwrap();
+    handle
+        .update(&mut visual, |view, _, cx| {
+            view.follow_up_mode = FollowUpMode::Queue;
+            view.draft_images.insert(
+                id.clone(),
+                vec![ImageAttachment {
+                    path,
+                    mime_type: "image/png".into(),
+                    name: None,
+                }],
+            );
+            cx.notify();
+        })
+        .unwrap();
+    click(&mut visual, "composer-action");
+    sync(&mut visual);
+    let queued = runtime.list_queued_prompts(id);
+    assert_eq!(queued.len(), 2);
+    assert!(queued[1].text.is_empty());
+    assert_eq!(queued[1].images.len(), 1);
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert!(!view.draft_images.contains_key(id));
+        })
+        .unwrap();
+    set_draft(&mut visual, "临时插话");
+    click(&mut visual, "composer-alternate");
+    assert_eq!(
+        steers.recv_timeout(Duration::from_secs(3)).unwrap(),
+        "临时插话"
+    );
+    assert_eq!(runtime.list_queued_prompts(id), queued);
+
+    click(&mut visual, "remove-queued-prompt:0");
+    sync(&mut visual);
+    assert_eq!(runtime.list_queued_prompts(id), queued[1..]);
+    assert!(visual.debug_bounds("remove-queued-prompt:1").is_none());
+    click(&mut visual, "remove-queued-prompt:0");
+    sync(&mut visual);
+    assert!(visual.debug_bounds("composer-queue").is_none());
+    click(&mut visual, "composer-action");
+    assert!(
+        std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(3)).ok()).any(
+            |event| matches!(event,
+                RuntimeEvent::SessionUpserted(session) if session.status == SessionStatus::Cancelled
+            )
+        )
+    );
+}
 
 use super::{
     collapsed_prompt_excerpt,

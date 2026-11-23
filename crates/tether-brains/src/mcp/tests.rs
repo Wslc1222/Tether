@@ -106,6 +106,14 @@ fn session_history_groups_events_and_keeps_each_turn_status() {
         ),
         (
             Some("first"),
+            Prompt {
+                sender: "你".into(),
+                text: "同时核对说明".into(),
+                images: vec![],
+            },
+        ),
+        (
+            Some("first"),
             AssistantDelta {
                 text: "读完".into(),
             },
@@ -164,6 +172,7 @@ fn session_history_groups_events_and_keeps_each_turn_status() {
             "sender": "云端",
             "prompt": "首轮",
             "images": [{"name": "screenshot.png", "mime_type": "image/png"}],
+            "steers": [{"sender": "你", "prompt": "同时核对说明", "images": []}],
             "status": "completed",
             "thinking_summary": "检查项目",
             "assistant_output": "读完了",
@@ -384,6 +393,7 @@ impl AgentRunner for MockRunner {
             default_thinking_level: Some("high".into()),
             model_thinking_levels: [("fixed-model".into(), Vec::new())].into(),
             supports_images: false,
+            supports_steer: false,
             brand: None,
         }
     }

@@ -10,8 +10,6 @@ fn output_from(lines: &str) -> mpsc::Receiver<io::Result<String>> {
 
 #[test]
 fn turn_start_uses_native_local_images_with_or_without_text() {
-    use crate::ImageAttachment;
-
     let mut request = request();
     request.images = vec![
         ImageAttachment {
@@ -70,7 +68,7 @@ fn streams_app_server_events_and_sends_read_only_turn_parameters() {
         &request,
         &mut messages,
         output_from(output),
-        &CancellationToken::default(),
+        &RunnerControl::default(),
         &mut |event| {
             events.push(event);
             Ok(())
@@ -137,7 +135,7 @@ fn resumes_existing_thread_without_history_payload_and_reports_file_changes() {
         &request,
         &mut messages,
         output_from(output),
-        &CancellationToken::default(),
+        &RunnerControl::default(),
         &mut |event| {
             if let RunnerEvent::ResolvedOptions {
                 model,
@@ -174,7 +172,7 @@ fn resumes_existing_thread_without_history_payload_and_reports_file_changes() {
 #[test]
 fn handles_failed_or_interrupted_turns_and_rpc_errors() {
     let request = request();
-    let token = CancellationToken::default();
+    let control = RunnerControl::default();
     let prefix = r#"{"id":"initialize","result":{}}
 {"id":"thread","result":{"thread":{"id":"thread"}}}
 {"id":"turn","result":{"turn":{"id":"t","status":"inProgress"}}}
@@ -186,7 +184,7 @@ fn handles_failed_or_interrupted_turns_and_rpc_errors() {
 "#
     );
     assert!(matches!(
-        run_rpc(&request, Vec::new(), output_from(&fail), &token, &mut |_| Ok(())),
+        run_rpc(&request, Vec::new(), output_from(&fail), &control, &mut |_| Ok(())),
         Err(RunnerError::Runtime(message)) if message == "模型不可用"
     ));
     let interrupted = format!(
@@ -198,7 +196,7 @@ fn handles_failed_or_interrupted_turns_and_rpc_errors() {
             &request,
             Vec::new(),
             output_from(&interrupted),
-            &token,
+            &control,
             &mut |_| Ok(())
         )
         .unwrap(),
@@ -206,45 +204,41 @@ fn handles_failed_or_interrupted_turns_and_rpc_errors() {
     ));
     let rpc_error = r#"{"id":"initialize","error":{"code":-32603,"message":"bad config"}}"#;
     assert!(matches!(
-        run_rpc(&request, Vec::new(), output_from(rpc_error), &token, &mut |_| Ok(())),
+        run_rpc(&request, Vec::new(), output_from(rpc_error), &control, &mut |_| Ok(())),
         Err(RunnerError::Runtime(message)) if message.contains("bad config")
     ));
     assert!(run_rpc(
         &request,
         Vec::new(),
         output_from(prefix),
-        &token,
+        &control,
         &mut |_| Ok(())
     )
     .is_err());
 }
 
-#[test]
-fn interrupts_active_turn_while_server_is_silent() {
-    struct RpcInput(mpsc::Sender<Value>);
-    impl Write for RpcInput {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.send(serde_json::from_slice(bytes).unwrap()).unwrap();
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
+struct RpcInput(mpsc::Sender<Value>);
+impl Write for RpcInput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.send(serde_json::from_slice(bytes).unwrap()).unwrap();
+        Ok(bytes.len())
     }
 
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn interrupts_active_turn_while_server_is_silent() {
     let token = CancellationToken::default();
-    let worker_token = token.clone();
+    let control = RunnerControl::new(token.clone());
     let (incoming, output) = mpsc::channel();
     let (input, outgoing) = mpsc::channel();
     let worker = thread::spawn(move || {
-        run_rpc(
-            &request(),
-            RpcInput(input),
-            output,
-            &worker_token,
-            &mut |_| Ok(()),
-        )
+        run_rpc(&request(), RpcInput(input), output, &control, &mut |_| {
+            Ok(())
+        })
     });
     let next_request = || outgoing.recv_timeout(Duration::from_secs(3)).unwrap();
     let respond = |message: Value| incoming.send(Ok(message.to_string())).unwrap();
@@ -271,6 +265,101 @@ fn interrupts_active_turn_while_server_is_silent() {
         worker.join().unwrap().unwrap(),
         RunnerOutcome::Cancelled
     ));
+}
+
+#[test]
+fn steers_a_silent_active_turn_and_returns_unaccepted_prompts() {
+    let control = std::sync::Arc::new(RunnerControl::default());
+    let worker_control = control.clone();
+    let (incoming, output) = mpsc::channel();
+    let (input, outgoing) = mpsc::channel();
+    let (events, received_events) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        run_rpc(
+            &request(),
+            RpcInput(input),
+            output,
+            &worker_control,
+            &mut |event| {
+                events.send(event).unwrap();
+                Ok(())
+            },
+        )
+    });
+    let next_request = || outgoing.recv_timeout(Duration::from_secs(3)).unwrap();
+    let respond = |message: Value| incoming.send(Ok(message.to_string())).unwrap();
+    assert_eq!(next_request()["method"], "initialize");
+    respond(json!({"id": "initialize", "result": {}}));
+    assert_eq!(next_request()["method"], "initialized");
+    assert_eq!(next_request()["method"], "thread/start");
+    respond(json!({"id": "thread", "result": {"thread": {"id": "native-id"}}}));
+    assert_eq!(next_request()["method"], "turn/start");
+    respond(json!({"id": "turn", "result": {"turn": {"id": "active-turn"}}}));
+    respond(json!({
+        "method": "turn/started",
+        "params": {"threadId": "native-id", "turn": {"id": "active-turn", "status": "inProgress"}}
+    }));
+    let image = ImageAttachment {
+        path: "/tmp/截图.png".into(),
+        mime_type: "image/png".into(),
+        name: None,
+    };
+    for (prompt, images) in [
+        ("按截图纠正", vec![image.clone()]),
+        ("压缩中拒绝", vec![]),
+        ("未收到响应", vec![]),
+        ("尚未发送", vec![]),
+    ] {
+        control.push_steer(RunnerSteer {
+            sender: "你".into(),
+            prompt: prompt.into(),
+            images,
+        });
+    }
+    assert_eq!(
+        next_request(),
+        json!({
+            "id": "steer-1",
+            "method": "turn/steer",
+            "params": {
+                "threadId": "native-id",
+                "expectedTurnId": "active-turn",
+                "input": [
+                    {"type": "text", "text": "按截图纠正", "text_elements": []},
+                    {"type": "localImage", "path": "/tmp/截图.png"}
+                ]
+            }
+        })
+    );
+    assert!(outgoing.try_recv().is_err());
+    respond(json!({"id": "steer-1", "result": {"turnId": "active-turn"}}));
+    assert_eq!(next_request()["id"], "steer-2");
+    respond(json!({"id": "steer-2", "error": {"code": -32600, "message": "当前轮次正在压缩"}}));
+    assert_eq!(next_request()["id"], "steer-3");
+    respond(json!({
+        "method": "item/agentMessage/delta",
+        "params": {"threadId": "native-id", "turnId": "active-turn", "itemId": "reply", "delta": "继续回复"}
+    }));
+    respond(json!({
+        "method": "turn/completed",
+        "params": {"threadId": "native-id", "turn": {"id": "active-turn", "status": "completed"}}
+    }));
+    assert!(matches!(
+        worker.join().unwrap().unwrap(),
+        RunnerOutcome::Completed { .. }
+    ));
+    let events: Vec<_> = received_events.into_iter().collect();
+    assert!(matches!(&events[..], [
+        RunnerEvent::ExternalSessionId(_),
+        RunnerEvent::SteerAccepted(accepted),
+        RunnerEvent::SteerRejected(rejected),
+        RunnerEvent::Progress(SessionEventKind::AssistantDelta { text }),
+        RunnerEvent::SteerRejected(unanswered),
+        RunnerEvent::SteerRejected(pending),
+    ] if accepted.sender == "你" && accepted.prompt == "按截图纠正" && accepted.images == [image]
+        && rejected.prompt == "压缩中拒绝" && text == "继续回复"
+        && unanswered.prompt == "未收到响应" && pending.prompt == "尚未发送"));
+    assert!(outgoing.try_recv().is_err());
 }
 
 #[test]

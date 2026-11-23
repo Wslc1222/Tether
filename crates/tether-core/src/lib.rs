@@ -16,10 +16,10 @@ pub mod workspace;
 pub use bus::{EventBus, RuntimeEvent};
 pub use event::{ImageAttachment, SessionEvent, SessionEventKind};
 pub use runner::{
-    AgentRunner, CancellationToken, RunnerBrand, RunnerError, RunnerEvent, RunnerInfo,
-    RunnerOutcome, RunnerRequest,
+    AgentRunner, CancellationToken, RunnerBrand, RunnerControl, RunnerError, RunnerEvent,
+    RunnerInfo, RunnerOutcome, RunnerRequest, RunnerSteer,
 };
-pub use runtime::{RuntimeError, TetherRuntime};
+pub use runtime::{FollowUpMode, FollowUpOutcome, QueuedPrompt, RuntimeError, TetherRuntime};
 pub use session::{is_local_prompt_sender, Session, SessionOrigin, SessionStatus};
 pub use storage::{SqliteStore, StoreError};
 pub use workspace::{AccessMode, Workspace};

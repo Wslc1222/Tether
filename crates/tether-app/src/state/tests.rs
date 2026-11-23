@@ -35,6 +35,7 @@ impl AgentRunner for TestRunner {
             default_thinking_level: None,
             model_thinking_levels: Default::default(),
             supports_images: self.supports_images(),
+            supports_steer: false,
             brand: Some(RunnerBrand {
                 icon_svg: r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 12h20" stroke="currentColor"/></svg>"#.into(),
                 accent_light: 0x456789,

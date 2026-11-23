@@ -1,13 +1,13 @@
 use super::{find_binary, shell_quote, ModelOptions};
 use crate::{
     process::CliProcess, proxy::child_proxy_environment, AccessMode, AgentRunner,
-    CancellationToken, RunnerBrand, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
-    RunnerRequest, SessionEventKind,
+    CancellationToken, ImageAttachment, RunnerBrand, RunnerControl, RunnerError, RunnerEvent,
+    RunnerInfo, RunnerOutcome, RunnerRequest, RunnerSteer, SessionEventKind,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashSet, VecDeque},
     env, fs,
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -47,6 +47,10 @@ impl AgentRunner for CodexRunner {
         true
     }
 
+    fn supports_steer(&self) -> bool {
+        true
+    }
+
     fn detect(&self) -> RunnerInfo {
         let binary_path = binary_path();
         let directory = env::var_os("CODEX_HOME")
@@ -71,6 +75,7 @@ impl AgentRunner for CodexRunner {
             thinking_levels,
             model_thinking_levels,
             supports_images: self.supports_images(),
+            supports_steer: self.supports_steer(),
             brand: self.brand(),
         }
     }
@@ -81,6 +86,16 @@ impl AgentRunner for CodexRunner {
         cancellation: &CancellationToken,
         emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
     ) -> Result<RunnerOutcome, RunnerError> {
+        self.run_with_control(request, &RunnerControl::new(cancellation.clone()), emit)
+    }
+
+    fn run_with_control(
+        &self,
+        request: RunnerRequest,
+        control: &RunnerControl,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<RunnerOutcome, RunnerError> {
+        let cancellation = control.cancellation();
         let binary = binary_path().ok_or_else(|| RunnerError::BinaryNotFound(self.id().into()))?;
         let mut command = Command::new(binary);
         command
@@ -104,7 +119,7 @@ impl AgentRunner for CodexRunner {
             &request,
             process.stdin.as_mut().expect("已配置 stdin 管道"),
             output,
-            cancellation,
+            control,
             emit,
         );
         // turn/completed 之后关闭 stdin，让 app-server 完成会话收尾。
@@ -208,13 +223,43 @@ fn detect_options(directory: Option<&Path>) -> ModelOptions {
     }
 }
 
+#[derive(Default)]
+struct SteerRequests {
+    pending: VecDeque<RunnerSteer>,
+    in_flight: Option<(String, RunnerSteer)>,
+    next_id: u64,
+}
+
 fn run_rpc(
+    request: &RunnerRequest,
+    input: impl Write,
+    output: mpsc::Receiver<io::Result<String>>,
+    control: &RunnerControl,
+    emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+) -> Result<RunnerOutcome, RunnerError> {
+    let mut steers = SteerRequests::default();
+    let mut result = drive_server(request, input, output, control, &mut steers, emit);
+    for steer in steers
+        .in_flight
+        .into_iter()
+        .map(|(_, steer)| steer)
+        .chain(steers.pending)
+    {
+        let rejected = emit(RunnerEvent::SteerRejected(steer));
+        result = result.and_then(|outcome| rejected.map(|()| outcome));
+    }
+    result
+}
+
+fn drive_server(
     request: &RunnerRequest,
     mut input: impl Write,
     output: mpsc::Receiver<io::Result<String>>,
-    cancellation: &CancellationToken,
+    control: &RunnerControl,
+    steers: &mut SteerRequests,
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
+    let cancellation = control.cancellation();
     let cwd = request
         .workspace_path
         .to_str()
@@ -231,6 +276,9 @@ fn run_rpc(
     let mut cancel_deadline = None;
     let mut interrupt_sent = false;
     loop {
+        while let Some(steer) = control.try_pop_steer() {
+            steers.pending.push_back(steer);
+        }
         if cancellation.is_cancelled() {
             let Some(turn) = &turn else {
                 return Ok(RunnerOutcome::Cancelled);
@@ -249,6 +297,28 @@ fn run_rpc(
                     }),
                 )?;
                 interrupt_sent = true;
+            }
+        } else if steers.in_flight.is_none() {
+            if let Some((turn, turn_id)) = turn
+                .as_ref()
+                .filter(|turn| turn.started)
+                .and_then(|turn| Some((turn, turn.turn_id.as_deref()?)))
+            {
+                if let Some(steer) = steers.pending.pop_front() {
+                    steers.next_id += 1;
+                    let id = format!("steer-{}", steers.next_id);
+                    let message = json!({
+                        "id": id,
+                        "method": "turn/steer",
+                        "params": {
+                            "threadId": turn.thread_id,
+                            "expectedTurnId": turn_id,
+                            "input": user_input(&steer.prompt, &steer.images),
+                        },
+                    });
+                    steers.in_flight = Some((id, steer));
+                    send_rpc(&mut input, message)?;
+                }
             }
         }
         let line = match output.recv_timeout(Duration::from_millis(25)) {
@@ -287,6 +357,20 @@ fn run_rpc(
                 }
             }
             (None, Some(id)) => {
+                if steers
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|(expected, _)| id.as_str() == Some(expected))
+                {
+                    let (_, steer) = steers.in_flight.take().unwrap();
+                    let event = if message.error.is_none() && message.result["turnId"].is_string() {
+                        RunnerEvent::SteerAccepted(steer)
+                    } else {
+                        RunnerEvent::SteerRejected(steer)
+                    };
+                    emit(event)?;
+                    continue;
+                }
                 if let Some(error) = message.error {
                     return Err(RunnerError::Runtime(format!(
                         "Codex {id}: {}",
@@ -373,17 +457,20 @@ fn thread_request(request: &RunnerRequest, cwd: &str) -> Value {
     json!({"id": "thread", "method": method, "params": params})
 }
 
-fn turn_request(request: &RunnerRequest, cwd: &str, thread_id: &str) -> Value {
+fn user_input(prompt: &str, images: &[ImageAttachment]) -> Vec<Value> {
     let mut input = Vec::new();
-    if !request.prompt.trim().is_empty() {
-        input.push(json!({"type": "text", "text": request.prompt, "text_elements": []}));
+    if !prompt.trim().is_empty() {
+        input.push(json!({"type": "text", "text": prompt, "text_elements": []}));
     }
     input.extend(
-        request
-            .images
+        images
             .iter()
             .map(|image| json!({"type": "localImage", "path": image.path})),
     );
+    input
+}
+
+fn turn_request(request: &RunnerRequest, cwd: &str, thread_id: &str) -> Value {
     let sandbox = match request.access_mode {
         AccessMode::ReadOnly => json!({"type": "readOnly", "networkAccess": false}),
         AccessMode::AutoExecute => json!({
@@ -396,7 +483,7 @@ fn turn_request(request: &RunnerRequest, cwd: &str, thread_id: &str) -> Value {
     };
     json!({"id": "turn", "method": "turn/start", "params": {
         "threadId": thread_id,
-        "input": input,
+        "input": user_input(&request.prompt, &request.images),
         "cwd": cwd,
         "approvalPolicy": "never",
         "sandboxPolicy": sandbox,
@@ -514,6 +601,7 @@ struct TurnResult {
 struct CodexTurn {
     thread_id: String,
     turn_id: Option<String>,
+    started: bool,
     streamed_messages: HashSet<String>,
     streamed_summaries: HashSet<String>,
     changed_files: BTreeSet<String>,
@@ -541,6 +629,7 @@ impl CodexTurn {
         let kind = match method {
             "turn/started" => {
                 self.turn_id = turn_id.map(str::to_owned);
+                self.started = true;
                 None
             }
             "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" => {

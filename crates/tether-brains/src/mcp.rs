@@ -387,6 +387,8 @@ struct Turn {
     sender: Option<String>,
     prompt: Option<String>,
     images: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    steers: Vec<Value>,
     status: SessionStatus,
     thinking_summary: String,
     assistant_output: String,
@@ -403,6 +405,7 @@ impl Turn {
             sender: None,
             prompt: None,
             images: Vec::new(),
+            steers: Vec::new(),
             status,
             thinking_summary: String::new(),
             assistant_output: String::new(),
@@ -420,9 +423,7 @@ impl Turn {
                 text,
                 images,
             } => {
-                self.sender = Some(sender);
-                self.prompt = Some(text);
-                self.images = images
+                let images: Vec<_> = images
                     .into_iter()
                     .map(|image| {
                         let name = image.name.or_else(|| {
@@ -434,6 +435,14 @@ impl Turn {
                         json!({ "name": name, "mime_type": image.mime_type })
                     })
                     .collect();
+                if self.prompt.is_none() {
+                    self.sender = Some(sender);
+                    self.prompt = Some(text);
+                    self.images = images;
+                } else {
+                    self.steers
+                        .push(json!({ "sender": sender, "prompt": text, "images": images }));
+                }
             }
             SessionEventKind::ThoughtDelta { text } => self.thinking_summary.push_str(&text),
             SessionEventKind::AssistantDelta { text } => self.assistant_output.push_str(&text),
@@ -488,7 +497,7 @@ fn session_history(session: &Session, events: Vec<SessionEvent>, limit: Option<u
     let limit = limit.unwrap_or(10).clamp(1, 50);
     let mut turns: Vec<Turn> = Vec::new();
     for event in events {
-        if matches!(event.kind, SessionEventKind::Prompt { .. })
+        if (event.request_id.is_none() && matches!(event.kind, SessionEventKind::Prompt { .. }))
             || turns.last().is_none_or(|turn| {
                 event.request_id.is_some() && event.request_id != turn.request_id
             })

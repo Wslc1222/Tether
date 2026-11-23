@@ -27,8 +27,8 @@ use gpui_kit::{
     *,
 };
 use tether_core::{
-    is_local_prompt_sender, ImageAttachment, RunnerInfo, Session, SessionEvent, SessionEventKind,
-    SessionOrigin, SessionStatus,
+    is_local_prompt_sender, FollowUpMode, FollowUpOutcome, ImageAttachment, QueuedPrompt,
+    RunnerInfo, Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus,
 };
 
 use crate::{
@@ -935,7 +935,7 @@ impl TetherWindow {
                 cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
                 cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
                 let id = id.to_owned();
-                cx.subscribe_in(&input, window, move |view, _, event, window, cx| {
+                cx.subscribe_in(&input, window, move |view, input, event, window, cx| {
                     if view.composer_id() != Some(id.as_str()) {
                         return;
                     }
@@ -944,7 +944,14 @@ impl TetherWindow {
                         InputEvent::PressEnter {
                             secondary: false,
                             shift: false,
-                        } => view.submit_prompt(window, cx),
+                        } => {
+                            let composing = input.update(cx, |input, cx| {
+                                input.marked_text_range(window, cx).is_some()
+                            });
+                            if !composing {
+                                view.submit_prompt(window, cx);
+                            }
+                        }
                         _ => {}
                     }
                 })
@@ -1011,11 +1018,13 @@ impl TetherWindow {
             let options = &self.session_draft.as_ref().unwrap().options;
             (options.model.as_deref(), options.thinking_level.as_deref())
         };
-        let missing =
-            missing_composer_requirement(runner, model, thinking_level, session.is_none());
-        let can_send = missing.is_none()
-            && (!input_state.value().trim().is_empty() || !images.is_empty())
-            && (supports_images || images.is_empty());
+        let missing = if running {
+            None
+        } else {
+            missing_composer_requirement(runner, model, thinking_level, session.is_none())
+        };
+        let has_draft = !input_state.value().trim().is_empty() || !images.is_empty();
+        let can_send = missing.is_none() && has_draft && (supports_images || images.is_empty());
         let workspace = session
             .and_then(|session| {
                 self.state
@@ -1047,10 +1056,11 @@ impl TetherWindow {
                 // 连续的思考与工具调用可能合并成一个时间线条目。
                 turn_children.push(items.len() + usize::from(earlier_turns > 0));
             }
-            if index == 0 || events[index - 1].request_id != event.request_id {
-                has_reply = false;
-            }
-            if matches!(event.kind, SessionEventKind::Prompt { .. }) {
+            if index == 0
+                || events[index - 1].request_id != event.request_id
+                || (event.request_id.is_none()
+                    && matches!(event.kind, SessionEventKind::Prompt { .. }))
+            {
                 has_reply = false;
             }
             if matches!(&event.kind, SessionEventKind::AssistantDelta { text } if !text.trim().is_empty())
@@ -1076,27 +1086,55 @@ impl TetherWindow {
             items.push(self.event(event, position, workspace, cx));
             remaining = rest;
         }
-        let send = if running {
+        let stop = || {
             icon_button("stop-prompt", AppIcon::Square, "停止")
                 .disabled(row.is_some_and(|row| row.stopping))
                 .on_click(cx.listener(|view, _, _, cx| view.cancel_session(cx)))
-        } else {
-            icon_button(
-                "send-prompt",
-                AppIcon::ArrowUp,
-                missing.unwrap_or(if !supports_images && !images.is_empty() {
-                    "移除图片后发送"
-                } else {
-                    "发送"
-                }),
-            )
-            .disabled(!can_send)
-            .on_click(cx.listener(|view, _, window, cx| view.submit_prompt(window, cx)))
         };
+        let show_stop_as_primary = running && !has_draft;
+        let supports_steer = runner.is_some_and(|runner| runner.supports_steer);
+        let send = if show_stop_as_primary {
+            stop()
+        } else {
+            let tooltip = missing.unwrap_or(if !supports_images && !images.is_empty() {
+                "移除图片后发送"
+            } else if running {
+                follow_up_tooltip(self.follow_up_mode, supports_steer)
+            } else {
+                "发送"
+            });
+            icon_button("send-prompt", AppIcon::ArrowUp, tooltip)
+                .disabled(!can_send)
+                .on_click(cx.listener(|view, _, window, cx| view.submit_prompt(window, cx)))
+        };
+        let extra_actions = (running && has_draft).then(|| {
+            let (alternate, label) = match self.follow_up_mode {
+                FollowUpMode::Steer => (FollowUpMode::Queue, "排队"),
+                FollowUpMode::Queue => (FollowUpMode::Steer, "插话"),
+            };
+            [
+                Button::new("composer-alternate")
+                    .ghost()
+                    .small()
+                    .h(px(28.))
+                    .px_1p5()
+                    .label(label)
+                    .tooltip(follow_up_tooltip(alternate, supports_steer))
+                    .disabled(!can_send)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.submit_prompt_in_mode(alternate, window, cx);
+                    }))
+                    .debug_selector(|| "composer-alternate".into())
+                    .flex_shrink_0(),
+                stop()
+                    .debug_selector(|| "composer-stop".into())
+                    .flex_shrink_0(),
+            ]
+        });
         let send = quiet_button(
             send,
             "composer-action-hover",
-            if !running && can_send {
+            if can_send {
                 (palette.accent, palette.accent_foreground)
             } else {
                 (palette.inset_bg, palette.text_secondary)
@@ -1251,6 +1289,10 @@ impl TetherWindow {
                     .px_6()
                     .pb(px(28.))
                     .flex_shrink_0()
+                    .children(
+                        row.filter(|row| !row.queued.is_empty())
+                            .map(|row| Self::queued_prompts(id, &row.queued, running, palette, cx)),
+                    )
                     .child(
                         div().relative().child(
                             v_flex()
@@ -1341,6 +1383,7 @@ impl TetherWindow {
                                                 .child(
                                                     self.composer_options(id, session, runner, cx),
                                                 )
+                                                .children(extra_actions.into_iter().flatten())
                                                 .child(
                                                     send.flex_shrink_0().debug_selector(|| {
                                                         "composer-action".into()
@@ -1358,6 +1401,107 @@ impl TetherWindow {
                             .bottom_full()
                             .mb_6()
                             .child(toast)
+                    })),
+            )
+    }
+
+    fn queued_prompts(
+        session_id: &str,
+        queued: &[QueuedPrompt],
+        running: bool,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let session_id = SharedString::from(session_id.to_owned());
+        v_flex()
+            .debug_selector(|| "composer-queue".into())
+            .w_full()
+            .max_w(px(READING_WIDTH))
+            .mx_auto()
+            .mb_2()
+            .px(px(10.))
+            .py_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(palette.hairline)
+            .bg(palette.surface_bg)
+            .child(
+                h_flex()
+                    .h(px(24.))
+                    .justify_between()
+                    .child(
+                        Label::new("待发队列")
+                            .text_xs()
+                            .text_color(palette.text_secondary),
+                    )
+                    .children((!running).then(|| {
+                        let session_id = session_id.clone();
+                        Button::new("resume-queued-prompt")
+                            .ghost()
+                            .small()
+                            .h(px(22.))
+                            .label("发送下一条")
+                            .debug_selector(|| "resume-queued-prompt".into())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if let Some(runtime) = &view.runtime {
+                                    if let Err(error) = runtime.resume_queued_prompt(&session_id) {
+                                        view.toast(
+                                            ToastKind::Warning,
+                                            format!("待发消息发送失败：{error}"),
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }))
+                    })),
+            )
+            .child(
+                v_flex()
+                    .id("composer-queue-items")
+                    .max_h(px(96.))
+                    .overflow_y_scroll()
+                    .children(queued.iter().enumerate().map(|(index, prompt)| {
+                        let summary = prompt
+                            .text
+                            .lines()
+                            .map(str::trim)
+                            .find(|line| !line.is_empty());
+                        let session_id = session_id.clone();
+                        let queued_id = SharedString::from(prompt.id.clone());
+                        h_flex()
+                            .h(px(24.))
+                            .gap_2()
+                            .child(
+                                Label::new(summary.unwrap_or("图片消息").to_owned())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs(),
+                            )
+                            .children((!prompt.images.is_empty()).then(|| {
+                                Label::new(format!("{} 张图片", prompt.images.len()))
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .flex_shrink_0()
+                            }))
+                            .child(
+                                icon_button(
+                                    SharedString::from(format!("remove-queued-prompt/{queued_id}")),
+                                    AppIcon::Close,
+                                    "移除待发消息",
+                                )
+                                .size(px(22.))
+                                .accessibility_label(format!("移除第 {} 条待发消息", index + 1))
+                                .debug_selector(move || format!("remove-queued-prompt:{index}"))
+                                .flex_shrink_0()
+                                .on_click(cx.listener(
+                                    move |view, _, _, _| {
+                                        if let Some(runtime) = &view.runtime {
+                                            runtime.remove_queued_prompt(&session_id, &queued_id);
+                                        }
+                                    },
+                                )),
+                            )
                     })),
             )
     }
@@ -1487,6 +1631,15 @@ impl TetherWindow {
     }
 
     pub(super) fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_prompt_in_mode(self.follow_up_mode, window, cx);
+    }
+
+    fn submit_prompt_in_mode(
+        &mut self,
+        mode: FollowUpMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(runtime), Some(id)) = (&self.runtime, self.composer_id()) else {
             return;
         };
@@ -1497,21 +1650,32 @@ impl TetherWindow {
             self.submit_new_session(&text, window, cx);
             return;
         };
-        if row.session.status == SessionStatus::Running {
+        if row.session.status != SessionStatus::Running {
+            if let Some(reason) = missing_composer_requirement(
+                self.composer_runner(&session_id),
+                row.session.model.as_deref(),
+                row.session.thinking_level.as_deref(),
+                false,
+            ) {
+                self.toast(ToastKind::Warning, reason, cx);
+                return;
+            }
+        }
+        let images = self
+            .draft_images
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_default();
+        if text.trim().is_empty() && images.is_empty() {
             return;
         }
-        if let Some(reason) = missing_composer_requirement(
-            self.composer_runner(&session_id),
-            row.session.model.as_deref(),
-            row.session.thinking_level.as_deref(),
-            false,
-        ) {
-            self.toast(ToastKind::Warning, reason, cx);
-            return;
-        }
-        let images = self.draft_images.entry(session_id.clone()).or_default();
-        match self.state.submit_prompt_with_images(runtime, &text, images) {
-            Ok(true) => {
+        match runtime.submit_follow_up(&session_id, "你", text.as_str(), images, mode) {
+            Ok(outcome) => {
+                if matches!(outcome, FollowUpOutcome::Started { .. }) {
+                    let row = self.state.active_mut().unwrap();
+                    row.session.status = SessionStatus::Running;
+                    row.save_error = None;
+                }
                 self.draft_images.remove(&session_id);
                 input.update(cx, |state, cx| {
                     state.set_value("", window, cx);
@@ -1520,7 +1684,6 @@ impl TetherWindow {
                 self.timeline_scroll.scroll_to_bottom();
                 cx.notify();
             }
-            Ok(false) => {}
             Err(error) => self.toast(ToastKind::Warning, format!("发送失败：{error}"), cx),
         }
     }
@@ -2227,9 +2390,21 @@ fn session_turn_starts(events: &[SessionEvent]) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(index, event)| {
-            (index == 0 || matches!(event.kind, SessionEventKind::Prompt { .. })).then_some(index)
+            (index == 0
+                || (matches!(event.kind, SessionEventKind::Prompt { .. })
+                    && (event.request_id.is_none()
+                        || event.request_id != events[index - 1].request_id)))
+                .then_some(index)
         })
         .collect()
+}
+
+fn follow_up_tooltip(mode: FollowUpMode, supports_steer: bool) -> &'static str {
+    match (mode, supports_steer) {
+        (FollowUpMode::Steer, true) => "插话（实时纠正）",
+        (FollowUpMode::Steer, false) => "插话（打断续聊）",
+        (FollowUpMode::Queue, _) => "排队（本轮完成后发送）",
+    }
 }
 
 fn recent_session_events<'a>(

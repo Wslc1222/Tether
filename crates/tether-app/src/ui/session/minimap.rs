@@ -49,12 +49,14 @@ pub(super) fn turn_minimap_items(
                         text,
                         images,
                     } => {
-                        from_brain = !is_local_prompt_sender(sender);
-                        prompt_preview = text
-                            .lines()
-                            .map(str::trim)
-                            .find(|line| !line.is_empty())
-                            .or_else(|| (!images.is_empty()).then_some("图片消息"));
+                        from_brain |= !is_local_prompt_sender(sender);
+                        if prompt_preview.is_none() {
+                            prompt_preview = text
+                                .lines()
+                                .map(str::trim)
+                                .find(|line| !line.is_empty())
+                                .or_else(|| (!images.is_empty()).then_some("图片消息"));
+                        }
                         continue;
                     }
                     SessionEventKind::ThoughtDelta { text } => (text.as_str(), true),
