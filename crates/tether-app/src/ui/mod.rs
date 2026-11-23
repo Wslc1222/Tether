@@ -1,4 +1,4 @@
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod brain_web;
 mod bridge;
 mod markdown;
@@ -184,7 +184,8 @@ pub(crate) struct TetherWindow {
     plugin_panel_open: bool,
     web_sessions_collapsed: bool,
     notifications: NotificationManager,
-    #[cfg(target_os = "macos")]
+    unread_brain_webs: HashSet<String>,
+    #[cfg(any(target_os = "macos", test))]
     brain_web: brain_web::BrainWebState,
     plugins: PluginsState,
     toast: Option<Toast>,
@@ -228,13 +229,6 @@ impl TetherWindow {
         #[cfg(target_os = "macos")]
         view.subscribe_web_notifications(window, cx);
 
-        cx.observe_window_activation(window, |_, window, cx| {
-            if window.is_window_active() {
-                gpui_kit::base::apply_system_reduce_motion(cx);
-            }
-        })
-        .detach();
-
         let load = cx.background_spawn(async {
             let store = match env::var_os("TETHER_DB_PATH").filter(|path| !path.is_empty()) {
                 Some(path) => SqliteStore::open(path),
@@ -276,8 +270,6 @@ impl TetherWindow {
             while let Ok(action) = notification_actions.recv().await {
                 if view
                     .update_in(cx, |view, window, cx| {
-                        cx.activate(true);
-                        window.activate_window();
                         match action {
                             NotificationAction::OpenSession(id) => {
                                 if view.state.sessions.iter().any(|row| row.session.id == id) {
@@ -291,6 +283,9 @@ impl TetherWindow {
                                 drop(id);
                             }
                         }
+                        // 激活回调按跳转完成后的大脑清除未读。
+                        cx.activate(true);
+                        window.activate_window();
                     })
                     .is_err()
                 {
@@ -324,6 +319,14 @@ impl TetherWindow {
             },
         )
         .detach();
+        cx.observe_window_activation(window, |_view, window, cx| {
+            if window.is_window_active() {
+                gpui_kit::base::apply_system_reduce_motion(cx);
+                #[cfg(any(target_os = "macos", test))]
+                _view.clear_active_brain_web_unread(window, cx);
+            }
+        })
+        .detach();
 
         Self {
             #[cfg(target_os = "macos")]
@@ -353,7 +356,8 @@ impl TetherWindow {
             plugin_panel_open,
             web_sessions_collapsed: false,
             notifications: NotificationManager::default(),
-            #[cfg(target_os = "macos")]
+            unread_brain_webs: HashSet::new(),
+            #[cfg(any(target_os = "macos", test))]
             brain_web: brain_web::BrainWebState::new(),
             plugins: PluginsState::default(),
             toast: None,
@@ -661,6 +665,8 @@ impl TetherWindow {
         self.view = view;
         self.open_overlays.clear();
         self.open_session_menu = None;
+        #[cfg(any(target_os = "macos", test))]
+        self.clear_active_brain_web_unread(_window, cx);
         #[cfg(target_os = "macos")]
         if view != View::BrainWeb {
             self.brain_web.hide(_window, view);
@@ -729,6 +735,7 @@ impl TetherWindow {
         let entry = |view: View, pinned: bool, window: &mut Window, cx: &mut Context<Self>| {
             let title = view.title();
             let active = self.view == view;
+            let unread = view == View::BrainWeb && !self.unread_brain_webs.is_empty();
             let colors = if active {
                 (palette.selection(), palette.accent)
             } else {
@@ -738,8 +745,32 @@ impl TetherWindow {
                 Button::new(title)
                     .size(px(32.))
                     .p_0()
-                    .child(Icon::new(view.icon()).size(px(17.)))
-                    .accessibility_label(title)
+                    .child(
+                        h_flex()
+                            .relative()
+                            .size_full()
+                            .justify_center()
+                            .child(Icon::new(view.icon()).size(px(17.)))
+                            .when(unread, |content| {
+                                content.child(
+                                    div()
+                                        .debug_selector(|| "rail-unread:brain_web".into())
+                                        .absolute()
+                                        .top(px(4.))
+                                        .right(px(4.))
+                                        .size(px(8.))
+                                        .rounded_full()
+                                        .bg(palette.unread_dot)
+                                        .border_1()
+                                        .border_color(palette.rail_bg),
+                                )
+                            }),
+                    )
+                    .accessibility_label(if unread {
+                        "大脑网页（有未读提醒）"
+                    } else {
+                        title
+                    })
                     .when(!compact_tooltips, |button| {
                         button.tooltip(title).tooltip_placement(Placement::Right)
                     })

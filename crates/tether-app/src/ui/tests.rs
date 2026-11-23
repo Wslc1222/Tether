@@ -1,8 +1,14 @@
-use gpui_kit::{point, px, size, MouseButton, TestAppContext, VisualTestContext};
+use gpui_kit::{
+    component::{Theme, ThemeMode},
+    point, px, rgb, size, Hsla, MouseButton, TestAppContext, VisualTestContext,
+};
+use tether_brains::BrainDescriptor;
+
+use crate::notifications::{NotificationManager, WebNotificationEvent};
 
 use super::{
-    parse_rail_order, reorder_rail, serialize_rail_order, TetherWindow, View, CHROME_TOP,
-    DEFAULT_RAIL_ORDER,
+    bridge::BridgeState, parse_rail_order, reorder_rail, serialize_rail_order, TetherWindow, View,
+    CHROME_TOP, DEFAULT_RAIL_ORDER,
 };
 
 #[test]
@@ -173,6 +179,126 @@ fn rail_drag_reorders_fixed_slots_and_preserves_click_navigation(cx: &mut TestAp
         })
         .unwrap();
     assert_slots(&mut visual, reordered);
+}
+
+#[gpui_kit::test]
+fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAppContext) {
+    const FIRST: BrainDescriptor = BrainDescriptor {
+        id: "test-brain-a",
+        display_name: "测试大脑 A",
+        web_url: Some("https://example.invalid/"),
+        web_presentation: None,
+        web_notification: None,
+        fields: &[],
+    };
+    static BRAINS: [BrainDescriptor; 2] = [
+        FIRST,
+        BrainDescriptor {
+            id: "test-brain-b",
+            display_name: "测试大脑 B",
+            ..FIRST
+        },
+    ];
+    const BADGE: &str = "rail-unread:brain_web";
+    const BRAIN_WEB_ITEM: &str = "rail-item:brain_web";
+
+    let [first, second] = BRAINS.each_ref();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.bridge = BridgeState::with_test_brains(&[first, second]);
+        view.notifications = NotificationManager::disabled_for_test();
+        view.subscribe_web_notifications(window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let redraw = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let sender = handle
+        .update(&mut visual, |view, window, _| {
+            window.activate_window();
+            view.brain_web.notifications.as_ref().unwrap().clone()
+        })
+        .unwrap();
+    let notify = |visual: &mut VisualTestContext, brain: &BrainDescriptor| {
+        sender
+            .try_send(WebNotificationEvent {
+                brain_id: brain.id.into(),
+                title: None,
+                body: None,
+            })
+            .unwrap();
+        redraw(visual);
+    };
+    let assert_unread = |visual: &mut VisualTestContext, ids: &[&str]| {
+        assert_eq!(visual.debug_bounds(BADGE).is_some(), !ids.is_empty());
+        handle
+            .update(visual, |view, _, _| {
+                assert_eq!(view.unread_brain_webs.len(), ids.len());
+                assert!(ids.iter().all(|id| view.unread_brain_webs.contains(*id)));
+            })
+            .unwrap();
+    };
+
+    redraw(&mut visual);
+    assert!(visual.update(|window, _| window.is_window_active()));
+    assert_unread(&mut visual, &[]);
+
+    notify(&mut visual, first);
+    let badge = visual.debug_bounds(BADGE).unwrap();
+    let item = visual.debug_bounds(BRAIN_WEB_ITEM).unwrap();
+    assert_eq!(badge.size, size(px(8.), px(8.)));
+    assert_eq!(badge.top() - item.top(), px(4.));
+    assert_eq!(item.right() - badge.right(), px(4.));
+    for (mode, color) in [(ThemeMode::Light, 0xE5484D), (ThemeMode::Dark, 0xFF5C5C)] {
+        visual.update(|window, cx| {
+            Theme::change(mode, None, cx);
+            window.draw(cx).clear(cx);
+            let bounds = badge.scale(window.scale_factor());
+            let color = Hsla::from(rgb(color));
+            assert!(window.painted_quads().iter().any(|quad| {
+                quad.bounds == bounds
+                    && quad.background == color.into()
+                    && quad.content_mask.bounds.contains(&bounds.origin)
+                    && quad.content_mask.bounds.contains(&bounds.bottom_right())
+            }));
+        });
+    }
+    visual.simulate_click(badge.center(), Default::default());
+    redraw(&mut visual);
+    assert_unread(&mut visual, &[]);
+
+    notify(&mut visual, first);
+    assert_unread(&mut visual, &[]);
+    notify(&mut visual, second);
+    assert_unread(&mut visual, &[second.id]);
+
+    let command = visual.debug_bounds("rail-item:command").unwrap();
+    visual.simulate_click(command.center(), Default::default());
+    notify(&mut visual, first);
+    assert_unread(&mut visual, &[first.id, second.id]);
+    let item = visual.debug_bounds(BRAIN_WEB_ITEM).unwrap();
+    visual.simulate_click(item.center(), Default::default());
+    redraw(&mut visual);
+    assert_unread(&mut visual, &[second.id]);
+
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.select_brain_web(second.id, window, cx);
+        })
+        .unwrap();
+    redraw(&mut visual);
+    assert_unread(&mut visual, &[]);
+
+    visual.deactivate_window();
+    notify(&mut visual, first);
+    notify(&mut visual, second);
+    assert_unread(&mut visual, &[first.id, second.id]);
+    visual.update(|window, _| window.activate_window());
+    redraw(&mut visual);
+    assert_unread(&mut visual, &[first.id]);
 }
 
 #[cfg(target_os = "macos")]

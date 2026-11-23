@@ -1,38 +1,52 @@
+#[cfg(target_os = "macos")]
 use std::{collections::HashMap, env, rc::Rc, time::Duration};
 
 use gpui_kit::{
-    base::{
-        async_util::{unbounded, Sender},
-        h_flex, v_flex, Placement,
-    },
-    component::{button::Button, label::Label, Disableable},
+    base::async_util::{unbounded, Sender},
     *,
 };
+#[cfg(target_os = "macos")]
+use gpui_kit::{
+    base::{h_flex, v_flex, Placement},
+    component::{button::Button, label::Label, Disableable},
+};
+#[cfg(all(target_os = "macos", not(test)))]
 use objc2_foundation::{NSString, NSUserDefaults};
 use tether_brains::BrainDescriptor;
 
+use crate::notifications::{
+    format_brain_web_notification, should_notify_brain_web, WebNotificationEvent,
+};
+#[cfg(target_os = "macos")]
 use crate::{
     icons::AppIcon,
-    notifications::{format_brain_web_notification, should_notify_brain_web},
-    webview::{ensure_gpui_first_responder, WebNotificationEvent, WebView},
+    webview::{ensure_gpui_first_responder, WebView},
 };
 
+#[cfg(target_os = "macos")]
 use super::{
     bridge::connection_appearance, icon_button, motion::quiet_button, palette::Palette, status_dot,
-    toast::ToastKind, TetherWindow, View, CHROME_TOP,
+    toast::ToastKind, CHROME_TOP,
 };
+use super::{TetherWindow, View};
 
+#[cfg(all(target_os = "macos", not(test)))]
 const SELECTION_KEY: &str = "SelectedBrainWeb";
+#[cfg(target_os = "macos")]
 const REFRESH_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 
 pub(super) struct BrainWebState {
     selected: Option<String>,
+    #[cfg(target_os = "macos")]
     preview_url: Option<String>,
+    #[cfg(target_os = "macos")]
     pages: HashMap<&'static str, BrainPage>,
+    #[cfg(target_os = "macos")]
     refresh: Option<Task<()>>,
-    notifications: Option<Sender<WebNotificationEvent>>,
+    pub(super) notifications: Option<Sender<WebNotificationEvent>>,
 }
 
+#[cfg(target_os = "macos")]
 struct BrainPage {
     entry_url: String,
     view: Rc<WebView>,
@@ -41,16 +55,23 @@ struct BrainPage {
 impl BrainWebState {
     pub(super) fn new() -> Self {
         Self {
+            #[cfg(not(test))]
             selected: NSUserDefaults::standardUserDefaults()
                 .stringForKey(&NSString::from_str(SELECTION_KEY))
                 .map(|id| id.to_string()),
+            #[cfg(test)]
+            selected: None,
+            #[cfg(target_os = "macos")]
             preview_url: env::var("TETHER_BRAIN_WEB_URL").ok(),
+            #[cfg(target_os = "macos")]
             pages: HashMap::new(),
+            #[cfg(target_os = "macos")]
             refresh: None,
             notifications: None,
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn hide(&mut self, window: &Window, view: View) {
         self.refresh = None;
         for page in self.pages.values() {
@@ -65,6 +86,7 @@ impl BrainWebState {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn page(
         &mut self,
         brain: &BrainDescriptor,
@@ -106,7 +128,8 @@ impl TetherWindow {
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(event) = receive.recv().await {
                 if view
-                    .update_in(cx, |view, window, _| {
+                    .update_in(cx, |view, window, cx| {
+                        view.record_brain_web_notification(&event.brain_id, window, cx);
                         if should_notify_brain_web(
                             view.notifications.enabled(),
                             window.is_window_active(),
@@ -133,6 +156,39 @@ impl TetherWindow {
         .detach();
     }
 
+    fn active_web_brain_id(&self, window: &Window) -> Option<&'static str> {
+        if window.is_window_active() && self.view == View::BrainWeb {
+            self.selected_web_brain().map(|brain| brain.id)
+        } else {
+            None
+        }
+    }
+
+    fn record_brain_web_notification(
+        &mut self,
+        brain_id: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_web_brain_id(window) != Some(brain_id)
+            && self.unread_brain_webs.insert(brain_id.into())
+        {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_active_brain_web_unread(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.active_web_brain_id(window) {
+            if self.unread_brain_webs.remove(id) {
+                cx.notify();
+            }
+        }
+    }
+
     fn selected_web_brain(&self) -> Option<&'static BrainDescriptor> {
         let mut brains = self.bridge.web_brains().map(|(brain, _)| brain);
         let first = brains.next()?;
@@ -154,10 +210,12 @@ impl TetherWindow {
         if !self.bridge.web_brains().any(|(brain, _)| brain.id == id) {
             return;
         }
+        #[cfg(target_os = "macos")]
         if self.selected_web_brain().is_none_or(|brain| brain.id != id) {
             self.brain_web.hide(window, self.view);
         }
         self.brain_web.selected = Some(id.into());
+        #[cfg(all(target_os = "macos", not(test)))]
         // SAFETY: NSString 是 NSUserDefaults 支持的属性列表值。
         unsafe {
             NSUserDefaults::standardUserDefaults().setObject_forKey(
@@ -167,7 +225,10 @@ impl TetherWindow {
         }
         self.show_view(View::BrainWeb, window, cx);
     }
+}
 
+#[cfg(target_os = "macos")]
+impl TetherWindow {
     fn refresh_brain_web(&mut self, cx: &mut Context<Self>) {
         if self.view != View::BrainWeb || self.brain_web.refresh.is_some() {
             return;
@@ -430,6 +491,7 @@ impl TetherWindow {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn web_button(id: &'static str, icon: AppIcon, label: &'static str) -> Button {
     icon_button(id, icon, label)
         .size(px(25.))

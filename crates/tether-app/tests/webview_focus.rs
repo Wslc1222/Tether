@@ -4,6 +4,11 @@
 mod webview;
 
 #[cfg(target_os = "macos")]
+#[path = "../src/notifications.rs"]
+#[allow(dead_code, unused_imports)]
+mod notifications;
+
+#[cfg(target_os = "macos")]
 #[path = "../src/ui/palette.rs"]
 #[allow(dead_code, unused_imports)]
 mod palette;

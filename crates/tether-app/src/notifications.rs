@@ -25,6 +25,13 @@ pub(crate) enum NotificationAction {
     OpenBrainWeb(String),
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct WebNotificationEvent {
+    pub brain_id: String,
+    pub title: Option<String>,
+    pub body: Option<String>,
+}
+
 pub(crate) fn should_notify_session(
     enabled: bool,
     app_active: bool,
@@ -150,6 +157,14 @@ impl Default for NotificationManager {
 }
 
 impl NotificationManager {
+    #[cfg(test)]
+    pub(crate) fn disabled_for_test() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn new() -> (Self, Receiver<NotificationAction>) {
         let (send, receive) = unbounded();
         #[cfg(target_os = "macos")]

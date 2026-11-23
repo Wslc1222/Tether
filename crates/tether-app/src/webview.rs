@@ -35,6 +35,8 @@ use tether_brains::{BrainDescriptor, BrainWebNotification, BrainWebPresentation}
 use tokio::sync::oneshot;
 use url::{Origin, Url};
 
+use crate::notifications::WebNotificationEvent;
+
 const NOTIFICATION_HANDLER: &str = "tetherNotify";
 const PROBE_HANDLER: &str = "tetherProbe";
 const NOTIFICATION_DEDUP_WINDOW: Duration = Duration::from_secs(8);
@@ -59,12 +61,6 @@ impl AutoReloads {
         self.0.push_back(now);
         true
     }
-}
-
-pub(crate) struct WebNotificationEvent {
-    pub brain_id: String,
-    pub title: Option<String>,
-    pub body: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]

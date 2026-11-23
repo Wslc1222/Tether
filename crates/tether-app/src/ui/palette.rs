@@ -33,6 +33,7 @@ pub(crate) struct Palette {
     pub(super) accent: Hsla,
     pub(super) accent_foreground: Hsla,
     pub(super) brain_accent: Hsla,
+    pub(super) unread_dot: Hsla,
     pub(super) status_ok: Hsla,
     pub(crate) is_dark: bool,
 }
@@ -73,6 +74,7 @@ impl Palette {
             accent: color(0x4A5DB5, 0xA3AFF2),
             accent_foreground: color(0xFFFFFF, 0x16171B),
             brain_accent: color(0xD4790A, 0xF5AE52),
+            unread_dot: color(0xE5484D, 0xFF5C5C),
             status_ok: color(0x24734C, 0x7AC8A0),
             is_dark: dark,
         }

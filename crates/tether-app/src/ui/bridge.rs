@@ -99,7 +99,29 @@ impl BridgeState {
             .map(|card| card.descriptor.display_name)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(test)]
+    pub(super) fn with_test_brains(descriptors: &[&'static BrainDescriptor]) -> Self {
+        Self {
+            cards: descriptors
+                .iter()
+                .map(|&descriptor| BrainCard {
+                    descriptor,
+                    status: BrainStatus {
+                        brain_id: descriptor.id.into(),
+                        display_name: descriptor.display_name.into(),
+                        state: BrainConnectionState::Disconnected,
+                        detail: None,
+                    },
+                    fields: None,
+                    operation: None,
+                    problem: None,
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
     pub(super) fn web_brains(
         &self,
     ) -> impl Iterator<Item = (&'static BrainDescriptor, BrainConnectionState)> + '_ {
