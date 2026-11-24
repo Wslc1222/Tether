@@ -79,6 +79,8 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 | `status_bar` | 「插件」页工具栏下方的插件状态区。 |
 | `settings_section` | 「设置」页底部的「插件设置」区。 |
 
+插件能力的 v1 演进草案与机器可读 Schema 见 [PLUGIN_CONTRACT.md](PLUGIN_CONTRACT.md)、[schemas/plugin-manifest-v1.schema.json](schemas/plugin-manifest-v1.schema.json) 和 [schemas/plugin-protocol-v1.schema.json](schemas/plugin-protocol-v1.schema.json)，现已记入 [TODO.md](TODO.md) 暂缓开发。当前代码库仍运行本节所述的 M3 原型。
+
 ### 2.5 桌面宿主原生扩展（`tether-app`）
 
 **大脑网页。** 宿主按 `brain_id` 懒加载原生 `WKWebView`，使用 WebKit 默认网站数据存储。切换大脑或离开页面时隐藏并保留已加载实例。网页持有焦点时，`performKeyEquivalent:` 护栏将按键留给 WebKit 原生编辑，方向键可正常移动光标。离开网页时恢复 GPUI 的 AppKit 第一响应者，以便输入框继续接收 IME 输入。

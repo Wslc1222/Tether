@@ -1,0 +1,6099 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tether.local/schemas/plugin-protocol-v1.schema.json",
+  "title": "Tether Plugin Protocol v1 单帧 Schema",
+  "description": "从 #/$defs/HostToPlugin 或 #/$defs/PluginToHost 进入。语义、权限、引用、唯一性、限流与路径有效性以 PLUGIN_CONTRACT.md 为准。",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/HostToPlugin"
+    },
+    {
+      "$ref": "#/$defs/PluginToHost"
+    }
+  ],
+  "$defs": {
+    "Identifier": {
+      "type": "string",
+      "pattern": "\\S",
+      "maxLength": 256
+    },
+    "LocalName": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]+$",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "PluginId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]+$",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "IconName": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
+      "maxLength": 64
+    },
+    "TimestampMs": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "Slot": {
+      "enum": [
+        "popover",
+        "right_panel",
+        "main_view",
+        "settings_section"
+      ]
+    },
+    "Theme": {
+      "enum": [
+        "light",
+        "dark"
+      ]
+    },
+    "Tone": {
+      "enum": [
+        "default",
+        "info",
+        "success",
+        "warning",
+        "danger"
+      ]
+    },
+    "TextTone": {
+      "enum": [
+        "default",
+        "muted",
+        "info",
+        "success",
+        "warning",
+        "danger"
+      ]
+    },
+    "ActionTone": {
+      "enum": [
+        "default",
+        "primary",
+        "danger",
+        "ghost"
+      ]
+    },
+    "Gap": {
+      "enum": [
+        "none",
+        "xs",
+        "sm",
+        "md",
+        "lg"
+      ]
+    },
+    "Height": {
+      "enum": [
+        "xs",
+        "sm",
+        "md",
+        "lg",
+        "xl"
+      ]
+    },
+    "SettingValue": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "Settings": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-zA-Z0-9_-]+$",
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/SettingValue"
+      }
+    },
+    "FieldOption": {
+      "type": "object",
+      "required": [
+        "value",
+        "label"
+      ],
+      "properties": {
+        "value": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "additionalProperties": false
+    },
+    "FieldSpec": {
+      "type": "object",
+      "required": [
+        "key",
+        "label",
+        "kind"
+      ],
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/LocalName"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "kind": {
+          "enum": [
+            "text",
+            "textarea",
+            "number",
+            "boolean",
+            "select",
+            "multi_select",
+            "path",
+            "workspace",
+            "runner",
+            "brain"
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "group": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "secret": {
+          "type": "boolean"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "default": {
+          "$ref": "#/$defs/SettingValue"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FieldOption"
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "placeholder": {
+          "type": "string"
+        },
+        "min": {
+          "type": "number"
+        },
+        "max": {
+          "type": "number"
+        },
+        "step": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "path_kind": {
+          "enum": [
+            "file",
+            "directory"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "select",
+                  "multi_select"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "options"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "text",
+                  "textarea",
+                  "number",
+                  "boolean",
+                  "path",
+                  "workspace",
+                  "runner",
+                  "brain"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "options"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "text",
+                  "textarea",
+                  "boolean",
+                  "select",
+                  "multi_select",
+                  "path",
+                  "workspace",
+                  "runner",
+                  "brain"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "allOf": [
+              {
+                "not": {
+                  "required": [
+                    "min"
+                  ]
+                }
+              },
+              {
+                "not": {
+                  "required": [
+                    "max"
+                  ]
+                }
+              },
+              {
+                "not": {
+                  "required": [
+                    "step"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "text",
+                  "textarea",
+                  "number",
+                  "boolean",
+                  "select",
+                  "multi_select",
+                  "workspace",
+                  "runner",
+                  "brain"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "path_kind"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "boolean",
+                  "multi_select"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "placeholder"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "text",
+                  "textarea",
+                  "path",
+                  "select"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "number"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "number"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "boolean"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "multi_select"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "workspace",
+                  "runner",
+                  "brain"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "default"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "secret": {
+                "const": true
+              }
+            },
+            "required": [
+              "secret"
+            ]
+          },
+          "then": {
+            "properties": {
+              "kind": {
+                "const": "text"
+              }
+            },
+            "not": {
+              "required": [
+                "default"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "SecretKey": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_.-]+$",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "App": {
+      "type": "object",
+      "required": [
+        "theme",
+        "locale",
+        "focused",
+        "active_view"
+      ],
+      "properties": {
+        "theme": {
+          "$ref": "#/$defs/Theme"
+        },
+        "locale": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 35
+        },
+        "focused": {
+          "type": "boolean"
+        },
+        "active_view": {
+          "enum": [
+            "commander",
+            "brain_web",
+            "plugins",
+            "plugin_view",
+            "settings"
+          ]
+        },
+        "active_workspace_id": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "active_session_id": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Workspace": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "path",
+        "access_mode",
+        "default_runner"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "path": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "access_mode": {
+          "enum": [
+            "read_only",
+            "auto_execute"
+          ]
+        },
+        "default_runner": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RunnerCapabilities": {
+      "type": "object",
+      "required": [
+        "images",
+        "steer",
+        "read_only",
+        "terminal_takeover",
+        "usage",
+        "context_usage",
+        "account_limits",
+        "mcp_injection"
+      ],
+      "properties": {
+        "images": {
+          "type": "boolean"
+        },
+        "steer": {
+          "type": "boolean"
+        },
+        "read_only": {
+          "type": "boolean"
+        },
+        "terminal_takeover": {
+          "type": "boolean"
+        },
+        "usage": {
+          "type": "boolean"
+        },
+        "context_usage": {
+          "type": "boolean"
+        },
+        "account_limits": {
+          "type": "boolean"
+        },
+        "mcp_injection": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RunnerSource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "builtin"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "plugin_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "plugin"
+            },
+            "plugin_id": {
+              "$ref": "#/$defs/PluginId"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Runner": {
+      "type": "object",
+      "required": [
+        "id",
+        "display_name",
+        "source",
+        "available",
+        "detected_models",
+        "thinking_levels",
+        "model_thinking_levels",
+        "capabilities"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "display_name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "source": {
+          "$ref": "#/$defs/RunnerSource"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "unavailable_reason": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "detected_models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "default_model": {
+          "type": "string"
+        },
+        "thinking_levels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "model_thinking_levels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "default_thinking_level": {
+          "type": "string"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/RunnerCapabilities"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Limit": {
+      "type": "object",
+      "required": [
+        "id",
+        "label",
+        "reached"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "used_percent": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "used": {
+          "type": "number",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "number",
+          "minimum": 0
+        },
+        "unit": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "window_minutes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "resets_at_ms": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "reached": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Account": {
+      "type": "object",
+      "required": [
+        "runner_id",
+        "state",
+        "limits",
+        "updated_at_ms"
+      ],
+      "properties": {
+        "runner_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "state": {
+          "enum": [
+            "ok",
+            "signed_out",
+            "unsupported",
+            "error",
+            "unknown"
+          ]
+        },
+        "plan": {
+          "type": "object",
+          "required": [
+            "id",
+            "label"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "label": {
+              "type": "string",
+              "pattern": "\\S"
+            }
+          },
+          "additionalProperties": false
+        },
+        "limits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Limit"
+          }
+        },
+        "credits": {
+          "type": "object",
+          "required": [
+            "unlimited"
+          ],
+          "properties": {
+            "balance": {
+              "type": "number"
+            },
+            "unlimited": {
+              "type": "boolean"
+            },
+            "unit": {
+              "type": "string",
+              "pattern": "\\S"
+            }
+          },
+          "additionalProperties": false
+        },
+        "updated_at_ms": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TimestampMs"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Origin": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "local"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "brain_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "brain"
+            },
+            "brain_id": {
+              "$ref": "#/$defs/Identifier"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "plugin_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "plugin"
+            },
+            "plugin_id": {
+              "$ref": "#/$defs/PluginId"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "TokenBreakdown": {
+      "type": "object",
+      "properties": {
+        "input_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cached_input_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cache_write_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reasoning_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_tokens": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "Usage": {
+      "type": "object",
+      "required": [
+        "updated_at_ms"
+      ],
+      "properties": {
+        "model": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "context": {
+          "type": "object",
+          "required": [
+            "used_tokens"
+          ],
+          "properties": {
+            "used_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "window_tokens": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "last_turn": {
+          "$ref": "#/$defs/TokenBreakdown"
+        },
+        "session_total": {
+          "$ref": "#/$defs/TokenBreakdown"
+        },
+        "cost": {
+          "type": "object",
+          "required": [
+            "amount",
+            "currency"
+          ],
+          "properties": {
+            "amount": {
+              "type": "number",
+              "minimum": 0
+            },
+            "currency": {
+              "type": "string",
+              "pattern": "\\S"
+            }
+          },
+          "additionalProperties": false
+        },
+        "updated_at_ms": {
+          "$ref": "#/$defs/TimestampMs"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Session": {
+      "type": "object",
+      "required": [
+        "id",
+        "title",
+        "workspace_id",
+        "runner_id",
+        "model",
+        "thinking_level",
+        "origin",
+        "has_brain_prompt",
+        "status",
+        "active_request_id",
+        "queued_count",
+        "unread",
+        "takeover_available",
+        "usage",
+        "created_at_ms",
+        "updated_at_ms"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "title": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "runner_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "model": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "thinking_level": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "has_brain_prompt": {
+          "type": "boolean"
+        },
+        "status": {
+          "enum": [
+            "idle",
+            "running",
+            "completed",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "active_request_id": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "queued_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unread": {
+          "type": "boolean"
+        },
+        "takeover_available": {
+          "type": "boolean"
+        },
+        "usage": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at_ms": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "updated_at_ms": {
+          "$ref": "#/$defs/TimestampMs"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ImageMime": {
+      "enum": [
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp"
+      ]
+    },
+    "EventAttachment": {
+      "type": "object",
+      "required": [
+        "path",
+        "mime_type"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "mime_type": {
+          "$ref": "#/$defs/ImageMime"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Attachment": {
+      "type": "object",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "mime_type": {
+          "$ref": "#/$defs/ImageMime"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ToolLocation": {
+      "type": "object",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "PlanEntry": {
+      "type": "object",
+      "required": [
+        "content",
+        "status"
+      ],
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "pending",
+            "in_progress",
+            "completed"
+          ]
+        },
+        "priority": {
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "SessionEventKind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "sender",
+            "origin",
+            "text",
+            "delivery"
+          ],
+          "properties": {
+            "type": {
+              "const": "prompt"
+            },
+            "sender": {
+              "type": "string"
+            },
+            "origin": {
+              "$ref": "#/$defs/Origin"
+            },
+            "text": {
+              "type": "string"
+            },
+            "images": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/EventAttachment"
+              }
+            },
+            "delivery": {
+              "enum": [
+                "turn",
+                "steer"
+              ]
+            },
+            "queued_id": {
+              "$ref": "#/$defs/Identifier"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "model",
+            "thinking_level"
+          ],
+          "properties": {
+            "type": {
+              "const": "turn_started"
+            },
+            "model": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "thinking_level": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "text"
+          ],
+          "properties": {
+            "type": {
+              "const": "thought_delta"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "text"
+          ],
+          "properties": {
+            "type": {
+              "const": "assistant_delta"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "tool_call_id",
+            "tool_name",
+            "title",
+            "summary",
+            "status"
+          ],
+          "properties": {
+            "type": {
+              "const": "tool_call"
+            },
+            "tool_call_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "tool_name": {
+              "type": "string"
+            },
+            "tool_kind": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "title": {
+              "type": "string"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "status": {
+              "enum": [
+                "pending",
+                "in_progress",
+                "completed",
+                "failed"
+              ]
+            },
+            "locations": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ToolLocation"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "path",
+            "change"
+          ],
+          "properties": {
+            "type": {
+              "const": "file_change"
+            },
+            "path": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "change": {
+              "enum": [
+                "added",
+                "modified",
+                "deleted",
+                "renamed"
+              ]
+            },
+            "old_path": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "diff": {
+              "type": "string",
+              "maxLength": 262144
+            },
+            "diff_truncated": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "entries"
+          ],
+          "properties": {
+            "type": {
+              "const": "plan"
+            },
+            "entries": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PlanEntry"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "usage"
+          ],
+          "properties": {
+            "type": {
+              "const": "usage"
+            },
+            "usage": {
+              "$ref": "#/$defs/Usage"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "level",
+            "message"
+          ],
+          "properties": {
+            "type": {
+              "const": "notice"
+            },
+            "level": {
+              "enum": [
+                "info",
+                "warning",
+                "error"
+              ]
+            },
+            "code": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "message": {
+              "type": "string",
+              "pattern": "\\S"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "summary",
+            "changed_files"
+          ],
+          "properties": {
+            "type": {
+              "const": "completed"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "changed_files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "duration_ms": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "message"
+          ],
+          "properties": {
+            "type": {
+              "const": "failed"
+            },
+            "message": {
+              "type": "string"
+            },
+            "code": {
+              "type": "string",
+              "pattern": "\\S"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "cancelled"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "SessionEvent": {
+      "type": "object",
+      "required": [
+        "id",
+        "sequence",
+        "session_id",
+        "request_id",
+        "timestamp_ms",
+        "kind"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "session_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "request_id": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timestamp_ms": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "kind": {
+          "$ref": "#/$defs/SessionEventKind"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Brain": {
+      "type": "object",
+      "required": [
+        "brain_id",
+        "display_name",
+        "state",
+        "web_available",
+        "connected_at_ms"
+      ],
+      "properties": {
+        "brain_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "display_name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "state": {
+          "enum": [
+            "disconnected",
+            "local_ready",
+            "connected",
+            "error"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "web_available": {
+          "type": "boolean"
+        },
+        "connected_at_ms": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TimestampMs"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrainActivity": {
+      "type": "object",
+      "required": [
+        "brain_id",
+        "timestamp_ms",
+        "tool",
+        "ok",
+        "duration_ms"
+      ],
+      "properties": {
+        "brain_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "timestamp_ms": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "tool": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "Snapshot": {
+      "type": "object",
+      "properties": {
+        "workspaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Workspace"
+          }
+        },
+        "runners": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Runner"
+          }
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Account"
+          }
+        },
+        "brains": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Brain"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Error": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 128
+        },
+        "message": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "retry_after_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "RequestError": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "enum": [
+            "invalid_request",
+            "permission_denied",
+            "not_found",
+            "unavailable",
+            "unsupported",
+            "busy",
+            "rate_limited",
+            "timeout",
+            "internal_error"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "retry_after_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpCaller": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "brain_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "brain"
+            },
+            "brain_id": {
+              "$ref": "#/$defs/Identifier"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "session_id",
+            "runner_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "session"
+            },
+            "session_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "runner_id": {
+              "$ref": "#/$defs/Identifier"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "StatusItem": {
+      "type": "object",
+      "required": [
+        "id",
+        "label"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 48
+        },
+        "icon": {
+          "$ref": "#/$defs/IconName"
+        },
+        "tone": {
+          "$ref": "#/$defs/Tone"
+        },
+        "tooltip": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "payload": {}
+      },
+      "additionalProperties": false,
+      "dependentRequired": {
+        "payload": [
+          "action_id"
+        ]
+      }
+    },
+    "IconAction": {
+      "type": "object",
+      "required": [
+        "icon",
+        "label",
+        "action_id"
+      ],
+      "properties": {
+        "icon": {
+          "$ref": "#/$defs/IconName"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "payload": {}
+      },
+      "additionalProperties": false
+    },
+    "ButtonSpec": {
+      "type": "object",
+      "required": [
+        "label",
+        "action_id"
+      ],
+      "properties": {
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "payload": {},
+        "tone": {
+          "$ref": "#/$defs/ActionTone"
+        },
+        "icon": {
+          "$ref": "#/$defs/IconName"
+        }
+      },
+      "additionalProperties": false
+    },
+    "BadgeSpec": {
+      "type": "object",
+      "required": [
+        "label"
+      ],
+      "properties": {
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "tone": {
+          "$ref": "#/$defs/Tone"
+        },
+        "icon": {
+          "$ref": "#/$defs/IconName"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SelectOption": {
+      "type": "object",
+      "required": [
+        "value",
+        "label"
+      ],
+      "properties": {
+        "value": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "description": {
+          "type": "string"
+        },
+        "icon": {
+          "$ref": "#/$defs/IconName"
+        }
+      },
+      "additionalProperties": false
+    },
+    "MenuItem": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "label",
+            "action_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "item"
+            },
+            "label": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "action_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "payload": {},
+            "icon": {
+              "$ref": "#/$defs/IconName"
+            },
+            "tone": {
+              "enum": [
+                "default",
+                "danger"
+              ]
+            },
+            "disabled": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "divider"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ImageSource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "mime_type",
+            "data"
+          ],
+          "properties": {
+            "type": {
+              "const": "data"
+            },
+            "mime_type": {
+              "$ref": "#/$defs/ImageMime"
+            },
+            "data": {
+              "type": "string",
+              "contentEncoding": "base64",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "path"
+          ],
+          "properties": {
+            "type": {
+              "const": "file"
+            },
+            "path": {
+              "type": "string",
+              "pattern": "^/"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "TreeItem": {
+      "type": "object",
+      "required": [
+        "id",
+        "label"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "icon": {
+          "$ref": "#/$defs/IconName"
+        },
+        "subtitle": {
+          "type": "string"
+        },
+        "badge": {
+          "$ref": "#/$defs/BadgeSpec"
+        },
+        "expanded": {
+          "type": "boolean"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TreeItem"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Cell": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "required": [
+            "text"
+          ],
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "tone": {
+              "$ref": "#/$defs/TextTone"
+            },
+            "badge": {
+              "type": "boolean"
+            },
+            "mono": {
+              "type": "boolean"
+            },
+            "sort_value": {
+              "type": [
+                "number",
+                "string"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "UiNode": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/RowNode"
+        },
+        {
+          "$ref": "#/$defs/ColumnNode"
+        },
+        {
+          "$ref": "#/$defs/GridNode"
+        },
+        {
+          "$ref": "#/$defs/CardNode"
+        },
+        {
+          "$ref": "#/$defs/SectionNode"
+        },
+        {
+          "$ref": "#/$defs/TabsNode"
+        },
+        {
+          "$ref": "#/$defs/CollapsibleNode"
+        },
+        {
+          "$ref": "#/$defs/DividerNode"
+        },
+        {
+          "$ref": "#/$defs/SpacerNode"
+        },
+        {
+          "$ref": "#/$defs/TextNode"
+        },
+        {
+          "$ref": "#/$defs/BadgeNode"
+        },
+        {
+          "$ref": "#/$defs/MarkdownNode"
+        },
+        {
+          "$ref": "#/$defs/CodeNode"
+        },
+        {
+          "$ref": "#/$defs/DiffNode"
+        },
+        {
+          "$ref": "#/$defs/ImageNode"
+        },
+        {
+          "$ref": "#/$defs/KeyValueNode"
+        },
+        {
+          "$ref": "#/$defs/StatNode"
+        },
+        {
+          "$ref": "#/$defs/ProgressNode"
+        },
+        {
+          "$ref": "#/$defs/ChartNode"
+        },
+        {
+          "$ref": "#/$defs/TableNode"
+        },
+        {
+          "$ref": "#/$defs/ListItemNode"
+        },
+        {
+          "$ref": "#/$defs/TreeNodeView"
+        },
+        {
+          "$ref": "#/$defs/LogListNode"
+        },
+        {
+          "$ref": "#/$defs/EmptyStateNode"
+        },
+        {
+          "$ref": "#/$defs/SpinnerNode"
+        },
+        {
+          "$ref": "#/$defs/ButtonNode"
+        },
+        {
+          "$ref": "#/$defs/IconButtonNode"
+        },
+        {
+          "$ref": "#/$defs/MenuButtonNode"
+        },
+        {
+          "$ref": "#/$defs/LinkNode"
+        },
+        {
+          "$ref": "#/$defs/InputNode"
+        },
+        {
+          "$ref": "#/$defs/SelectNode"
+        },
+        {
+          "$ref": "#/$defs/SwitchNode"
+        },
+        {
+          "$ref": "#/$defs/SegmentedNode"
+        },
+        {
+          "$ref": "#/$defs/SliderNode"
+        },
+        {
+          "$ref": "#/$defs/FormNode"
+        }
+      ]
+    },
+    "RowNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "children"
+      ],
+      "properties": {
+        "kind": {
+          "const": "row"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UiNode"
+          }
+        },
+        "gap": {
+          "$ref": "#/$defs/Gap"
+        },
+        "align": {
+          "enum": [
+            "start",
+            "center",
+            "end",
+            "stretch",
+            "baseline"
+          ]
+        },
+        "justify": {
+          "enum": [
+            "start",
+            "center",
+            "end",
+            "between"
+          ]
+        },
+        "wrap": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ColumnNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "children"
+      ],
+      "properties": {
+        "kind": {
+          "const": "column"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UiNode"
+          }
+        },
+        "gap": {
+          "$ref": "#/$defs/Gap"
+        },
+        "align": {
+          "enum": [
+            "start",
+            "center",
+            "end",
+            "stretch"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "GridNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "children",
+        "columns"
+      ],
+      "properties": {
+        "kind": {
+          "const": "grid"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UiNode"
+          }
+        },
+        "columns": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 6
+        },
+        "min_column_width": {
+          "enum": [
+            "sm",
+            "md",
+            "lg"
+          ]
+        },
+        "gap": {
+          "$ref": "#/$defs/Gap"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CardNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "children"
+      ],
+      "properties": {
+        "kind": {
+          "const": "card"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UiNode"
+          }
+        },
+        "title": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "subtitle": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "tone": {
+          "$ref": "#/$defs/Tone"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IconAction"
+          },
+          "maxItems": 3
+        }
+      },
+      "additionalProperties": false
+    },
+    "SectionNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "title",
+        "children"
+      ],
+      "properties": {
+        "kind": {
+          "const": "section"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UiNode"
+          }
+        },
+        "action": {
+          "$ref": "#/$defs/IconAction"
+        }
+      },
+      "additionalProperties": false
+    },
+    "TabsNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "tabs"
+      ],
+      "properties": {
+        "kind": {
+          "const": "tabs"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "tabs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "label",
+              "children"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/Identifier"
+              },
+              "label": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "icon": {
+                "$ref": "#/$defs/IconName"
+              },
+              "children": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/UiNode"
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "active_tab": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CollapsibleNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "title",
+        "children"
+      ],
+      "properties": {
+        "kind": {
+          "const": "collapsible"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UiNode"
+          }
+        },
+        "expanded": {
+          "type": "boolean"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DividerNode": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "const": "divider"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SpacerNode": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "const": "spacer"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "size": {
+          "enum": [
+            "xs",
+            "sm",
+            "md",
+            "lg"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "TextNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "value"
+      ],
+      "properties": {
+        "kind": {
+          "const": "text"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "value": {
+          "type": "string"
+        },
+        "style": {
+          "enum": [
+            "body",
+            "caption",
+            "label",
+            "title",
+            "heading",
+            "mono"
+          ]
+        },
+        "tone": {
+          "$ref": "#/$defs/TextTone"
+        },
+        "selectable": {
+          "type": "boolean"
+        },
+        "max_lines": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "additionalProperties": false
+    },
+    "BadgeNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "label"
+      ],
+      "properties": {
+        "kind": {
+          "const": "badge"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "tone": {
+          "$ref": "#/$defs/Tone"
+        },
+        "icon": {
+          "$ref": "#/$defs/IconName"
+        }
+      },
+      "additionalProperties": false
+    },
+    "MarkdownNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "content"
+      ],
+      "properties": {
+        "kind": {
+          "const": "markdown"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "content": {
+          "type": "string"
+        },
+        "selectable": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CodeNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "content"
+      ],
+      "properties": {
+        "kind": {
+          "const": "code"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "content": {
+          "type": "string"
+        },
+        "language": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 64
+        },
+        "wrap": {
+          "type": "boolean"
+        },
+        "line_numbers": {
+          "type": "boolean"
+        },
+        "max_lines": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "copyable": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DiffNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "content"
+      ],
+      "properties": {
+        "kind": {
+          "const": "diff"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "content": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "max_lines": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "ImageNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "source",
+        "alt"
+      ],
+      "properties": {
+        "kind": {
+          "const": "image"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/$defs/ImageSource"
+        },
+        "alt": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "fit": {
+          "enum": [
+            "contain",
+            "cover"
+          ]
+        },
+        "height": {
+          "$ref": "#/$defs/Height"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "payload": {}
+      },
+      "additionalProperties": false,
+      "dependentRequired": {
+        "payload": [
+          "action_id"
+        ]
+      }
+    },
+    "KeyValueNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "items"
+      ],
+      "properties": {
+        "kind": {
+          "const": "key_value"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "key",
+              "value"
+            ],
+            "properties": {
+              "key": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "value": {
+                "type": "string"
+              },
+              "tone": {
+                "$ref": "#/$defs/TextTone"
+              },
+              "mono": {
+                "type": "boolean"
+              },
+              "copyable": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "StatNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "label",
+        "value"
+      ],
+      "properties": {
+        "kind": {
+          "const": "stat"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "value": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "unit": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "delta": {
+          "$ref": "#/$defs/BadgeSpec"
+        },
+        "hint": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "tone": {
+          "$ref": "#/$defs/Tone"
+        },
+        "icon": {
+          "$ref": "#/$defs/IconName"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProgressNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "value"
+      ],
+      "properties": {
+        "kind": {
+          "const": "progress"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "value": {
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "value_label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "tone": {
+          "$ref": "#/$defs/Tone"
+        },
+        "size": {
+          "enum": [
+            "sm",
+            "md"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ChartNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "chart_type",
+        "series"
+      ],
+      "properties": {
+        "kind": {
+          "const": "chart"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "chart_type": {
+          "enum": [
+            "line",
+            "area",
+            "bar",
+            "sparkline"
+          ]
+        },
+        "series": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "label",
+              "points"
+            ],
+            "properties": {
+              "label": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "tone": {
+                "$ref": "#/$defs/Tone"
+              },
+              "points": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "maxItems": 1000
+              }
+            },
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 8
+        },
+        "x_labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 1000
+        },
+        "y_format": {
+          "enum": [
+            "number",
+            "percent",
+            "compact"
+          ]
+        },
+        "height": {
+          "$ref": "#/$defs/Height"
+        },
+        "stacked": {
+          "type": "boolean"
+        },
+        "legend": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "TableNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "columns",
+        "rows"
+      ],
+      "properties": {
+        "kind": {
+          "const": "table"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "label"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/Identifier"
+              },
+              "label": {
+                "type": "string"
+              },
+              "align": {
+                "enum": [
+                  "start",
+                  "center",
+                  "end"
+                ]
+              },
+              "width": {
+                "enum": [
+                  "auto",
+                  "xs",
+                  "sm",
+                  "md",
+                  "lg"
+                ]
+              },
+              "mono": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "minItems": 1
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "cells"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/Identifier"
+              },
+              "cells": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Cell"
+                }
+              },
+              "action_id": {
+                "$ref": "#/$defs/Identifier"
+              },
+              "payload": {}
+            },
+            "additionalProperties": false,
+            "dependentRequired": {
+              "payload": [
+                "action_id"
+              ]
+            }
+          },
+          "maxItems": 2000
+        },
+        "sortable": {
+          "type": "boolean"
+        },
+        "empty_label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "max_height": {
+          "$ref": "#/$defs/Height"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ListItemNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "title"
+      ],
+      "properties": {
+        "kind": {
+          "const": "list_item"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "icon": {
+          "$ref": "#/$defs/IconName"
+        },
+        "subtitle": {
+          "type": "string"
+        },
+        "badge": {
+          "$ref": "#/$defs/BadgeSpec"
+        },
+        "action": {
+          "$ref": "#/$defs/IconAction"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "payload": {},
+        "selected": {
+          "type": "boolean"
+        },
+        "tone": {
+          "$ref": "#/$defs/Tone"
+        }
+      },
+      "additionalProperties": false,
+      "dependentRequired": {
+        "payload": [
+          "action_id"
+        ]
+      }
+    },
+    "TreeNodeView": {
+      "type": "object",
+      "required": [
+        "kind",
+        "nodes"
+      ],
+      "properties": {
+        "kind": {
+          "const": "tree"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TreeItem"
+          }
+        },
+        "selected": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        }
+      },
+      "additionalProperties": false
+    },
+    "LogListNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "entries"
+      ],
+      "properties": {
+        "kind": {
+          "const": "log_list"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "text"
+                ],
+                "properties": {
+                  "text": {
+                    "type": "string"
+                  },
+                  "tone": {
+                    "$ref": "#/$defs/TextTone"
+                  },
+                  "timestamp_ms": {
+                    "$ref": "#/$defs/TimestampMs"
+                  }
+                },
+                "additionalProperties": false
+              }
+            ]
+          },
+          "maxItems": 5000
+        },
+        "follow_tail": {
+          "type": "boolean"
+        },
+        "max_height": {
+          "$ref": "#/$defs/Height"
+        }
+      },
+      "additionalProperties": false
+    },
+    "EmptyStateNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "title"
+      ],
+      "properties": {
+        "kind": {
+          "const": "empty_state"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "icon": {
+          "$ref": "#/$defs/IconName"
+        },
+        "description": {
+          "type": "string"
+        },
+        "action": {
+          "$ref": "#/$defs/ButtonSpec"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SpinnerNode": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "const": "spinner"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ButtonNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "label",
+        "action_id"
+      ],
+      "properties": {
+        "kind": {
+          "const": "button"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "payload": {},
+        "tone": {
+          "$ref": "#/$defs/ActionTone"
+        },
+        "icon": {
+          "$ref": "#/$defs/IconName"
+        },
+        "disabled": {
+          "type": "boolean"
+        },
+        "loading": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "IconButtonNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "icon",
+        "label",
+        "action_id"
+      ],
+      "properties": {
+        "kind": {
+          "const": "icon_button"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "icon": {
+          "$ref": "#/$defs/IconName"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "payload": {},
+        "tone": {
+          "$ref": "#/$defs/ActionTone"
+        },
+        "disabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "MenuButtonNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "label",
+        "items"
+      ],
+      "properties": {
+        "kind": {
+          "const": "menu_button"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MenuItem"
+          },
+          "minItems": 1,
+          "maxItems": 32
+        },
+        "icon": {
+          "$ref": "#/$defs/IconName"
+        },
+        "icon_only": {
+          "type": "boolean"
+        },
+        "tone": {
+          "$ref": "#/$defs/ActionTone"
+        },
+        "disabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "icon_only": {
+            "const": true
+          }
+        },
+        "required": [
+          "icon_only"
+        ]
+      },
+      "then": {
+        "required": [
+          "icon"
+        ]
+      }
+    },
+    "LinkNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "label"
+      ],
+      "properties": {
+        "kind": {
+          "const": "link"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "payload": {},
+        "url": {
+          "type": "string",
+          "pattern": "^https?://\\S+$"
+        }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "action_id"
+          ],
+          "not": {
+            "required": [
+              "url"
+            ]
+          }
+        },
+        {
+          "required": [
+            "url"
+          ],
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "action_id"
+                ]
+              }
+            },
+            {
+              "not": {
+                "required": [
+                  "payload"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "InputNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "value"
+      ],
+      "properties": {
+        "kind": {
+          "const": "input"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "value": {
+          "type": "string"
+        },
+        "name": {
+          "$ref": "#/$defs/LocalName"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "placeholder": {
+          "type": "string"
+        },
+        "input_type": {
+          "enum": [
+            "text",
+            "number",
+            "search",
+            "password"
+          ]
+        },
+        "multiline": {
+          "type": "boolean"
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 20
+        },
+        "submit_on_enter": {
+          "type": "boolean"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "disabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SelectNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "options"
+      ],
+      "properties": {
+        "kind": {
+          "const": "select"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SelectOption"
+          }
+        },
+        "name": {
+          "$ref": "#/$defs/LocalName"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "selected": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          ]
+        },
+        "multiple": {
+          "type": "boolean"
+        },
+        "placeholder": {
+          "type": "string"
+        },
+        "searchable": {
+          "type": "boolean"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "disabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SwitchNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "label",
+        "checked"
+      ],
+      "properties": {
+        "kind": {
+          "const": "switch"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "checked": {
+          "type": "boolean"
+        },
+        "name": {
+          "$ref": "#/$defs/LocalName"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "payload": {},
+        "disabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SegmentedNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "options"
+      ],
+      "properties": {
+        "kind": {
+          "const": "segmented"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SelectOption"
+          },
+          "minItems": 2,
+          "maxItems": 6
+        },
+        "name": {
+          "$ref": "#/$defs/LocalName"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "selected": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "disabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SliderNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "min",
+        "max",
+        "value"
+      ],
+      "properties": {
+        "kind": {
+          "const": "slider"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "min": {
+          "type": "number"
+        },
+        "max": {
+          "type": "number"
+        },
+        "value": {
+          "type": "number"
+        },
+        "step": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "name": {
+          "$ref": "#/$defs/LocalName"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "value_format": {
+          "enum": [
+            "number",
+            "percent"
+          ]
+        },
+        "disabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "FormNode": {
+      "type": "object",
+      "required": [
+        "kind",
+        "children",
+        "submit"
+      ],
+      "properties": {
+        "kind": {
+          "const": "form"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "grow": {
+          "type": "boolean"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UiNode"
+          }
+        },
+        "submit": {
+          "$ref": "#/$defs/ButtonSpec"
+        },
+        "secondary": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ButtonSpec"
+          },
+          "maxItems": 2
+        },
+        "reset_on_submit": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Query": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "get_app"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "list_workspaces"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "list_runners"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "list_accounts"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "list_brains"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "list_sessions"
+            },
+            "workspace_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "runner_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "statuses": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "idle",
+                  "running",
+                  "completed",
+                  "failed",
+                  "cancelled"
+                ]
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "origin_type": {
+              "enum": [
+                "local",
+                "brain",
+                "plugin"
+              ]
+            },
+            "updated_after_ms": {
+              "$ref": "#/$defs/TimestampMs"
+            },
+            "cursor": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "session_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "get_session"
+            },
+            "session_id": {
+              "$ref": "#/$defs/Identifier"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "session_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "list_usage"
+            },
+            "session_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "after_sequence": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "session_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "list_session_events"
+            },
+            "session_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "after_sequence": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "before_sequence": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "kinds": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "prompt",
+                  "turn_started",
+                  "thought_delta",
+                  "assistant_delta",
+                  "tool_call",
+                  "file_change",
+                  "plan",
+                  "usage",
+                  "notice",
+                  "completed",
+                  "failed",
+                  "cancelled"
+                ]
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500
+            }
+          },
+          "additionalProperties": false,
+          "not": {
+            "required": [
+              "after_sequence",
+              "before_sequence"
+            ]
+          }
+        }
+      ]
+    },
+    "RefreshTarget": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "runner_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "account"
+            },
+            "runner_id": {
+              "$ref": "#/$defs/Identifier"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "runners"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "NavigateTarget": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "session_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "session"
+            },
+            "session_id": {
+              "$ref": "#/$defs/Identifier"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "brain_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "brain_web"
+            },
+            "brain_id": {
+              "$ref": "#/$defs/Identifier"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "slot"
+          ],
+          "properties": {
+            "type": {
+              "const": "plugin_view"
+            },
+            "slot": {
+              "enum": [
+                "main_view",
+                "right_panel"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "page"
+          ],
+          "properties": {
+            "type": {
+              "const": "host_page"
+            },
+            "page": {
+              "enum": [
+                "plugin_settings",
+                "workspaces",
+                "runners",
+                "brains",
+                "notifications"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "UiEffect": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "message"
+          ],
+          "properties": {
+            "type": {
+              "const": "toast"
+            },
+            "message": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "tone": {
+              "$ref": "#/$defs/Tone"
+            },
+            "action": {
+              "type": "object",
+              "required": [
+                "label",
+                "action_id"
+              ],
+              "properties": {
+                "label": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "action_id": {
+                  "$ref": "#/$defs/Identifier"
+                },
+                "payload": {}
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "title",
+            "body"
+          ],
+          "properties": {
+            "type": {
+              "const": "notify"
+            },
+            "title": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "body": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "action_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "payload": {}
+          },
+          "additionalProperties": false,
+          "dependentRequired": {
+            "payload": [
+              "action_id"
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "text"
+          ],
+          "properties": {
+            "type": {
+              "const": "copy_text"
+            },
+            "text": {
+              "type": "string",
+              "maxLength": 1048576
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "dismiss_popover"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "gesture_id",
+            "target"
+          ],
+          "properties": {
+            "type": {
+              "const": "navigate"
+            },
+            "gesture_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "target": {
+              "$ref": "#/$defs/NavigateTarget"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "gesture_id",
+            "url"
+          ],
+          "properties": {
+            "type": {
+              "const": "open_external_url"
+            },
+            "gesture_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "url": {
+              "type": "string",
+              "pattern": "^https?://\\S+$"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "gesture_id",
+            "path"
+          ],
+          "properties": {
+            "type": {
+              "const": "open_external_editor"
+            },
+            "gesture_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "path": {
+              "type": "string",
+              "pattern": "^/"
+            },
+            "line": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "column": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "dependentRequired": {
+            "column": [
+              "line"
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "gesture_id",
+            "session_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "open_in_terminal"
+            },
+            "gesture_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "session_id": {
+              "$ref": "#/$defs/Identifier"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "gesture_id",
+            "path"
+          ],
+          "properties": {
+            "type": {
+              "const": "reveal_in_finder"
+            },
+            "gesture_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "path": {
+              "type": "string",
+              "pattern": "^/"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "gesture_id",
+            "text",
+            "mode"
+          ],
+          "properties": {
+            "type": {
+              "const": "compose_draft"
+            },
+            "gesture_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "text": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "mode": {
+              "enum": [
+                "insert",
+                "replace",
+                "append"
+              ]
+            },
+            "session_id": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/Identifier"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Dialog": {
+      "type": "object",
+      "required": [
+        "title"
+      ],
+      "properties": {
+        "title": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "body": {
+          "type": "string"
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FieldSpec"
+          },
+          "maxItems": 16
+        },
+        "confirm_label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "cancel_label": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "tone": {
+          "enum": [
+            "default",
+            "danger"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ToolAnnotations": {
+      "type": "object",
+      "properties": {
+        "read_only": {
+          "type": "boolean"
+        },
+        "destructive": {
+          "type": "boolean"
+        },
+        "idempotent": {
+          "type": "boolean"
+        },
+        "open_world": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ObjectSchema": {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "const": "object"
+        },
+        "$schema": {
+          "const": "https://json-schema.org/draft/2020-12/schema"
+        }
+      }
+    },
+    "Tool": {
+      "type": "object",
+      "required": [
+        "name",
+        "description",
+        "input_schema"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/LocalName"
+        },
+        "title": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "description": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 2048
+        },
+        "input_schema": {
+          "$ref": "#/$defs/ObjectSchema"
+        },
+        "output_schema": {
+          "$ref": "#/$defs/ObjectSchema"
+        },
+        "annotations": {
+          "$ref": "#/$defs/ToolAnnotations"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 600000
+        },
+        "targets": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "brains",
+              "runners"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "Resource": {
+      "type": "object",
+      "required": [
+        "uri",
+        "name"
+      ],
+      "properties": {
+        "uri": {
+          "type": "string",
+          "pattern": "^tether-plugin://[a-zA-Z0-9_-]+/",
+          "maxLength": 2048
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "title": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "description": {
+          "type": "string"
+        },
+        "mime_type": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpAnnotations": {
+      "type": "object",
+      "properties": {
+        "audience": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "user",
+              "assistant"
+            ]
+          }
+        },
+        "priority": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "lastModified": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpIcon": {
+      "type": "object",
+      "required": [
+        "src"
+      ],
+      "properties": {
+        "src": {
+          "type": "string"
+        },
+        "mimeType": {
+          "type": "string"
+        },
+        "sizes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "theme": {
+          "$ref": "#/$defs/Theme"
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpResourceContents": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "uri",
+            "text"
+          ],
+          "properties": {
+            "uri": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "mimeType": {
+              "type": "string"
+            },
+            "_meta": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "uri",
+            "blob"
+          ],
+          "properties": {
+            "uri": {
+              "type": "string"
+            },
+            "blob": {
+              "type": "string",
+              "contentEncoding": "base64"
+            },
+            "mimeType": {
+              "type": "string"
+            },
+            "_meta": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "McpContent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "text"
+          ],
+          "properties": {
+            "type": {
+              "const": "text"
+            },
+            "text": {
+              "type": "string"
+            },
+            "annotations": {
+              "$ref": "#/$defs/McpAnnotations"
+            },
+            "_meta": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "data",
+            "mimeType"
+          ],
+          "properties": {
+            "type": {
+              "const": "image"
+            },
+            "data": {
+              "type": "string",
+              "contentEncoding": "base64"
+            },
+            "mimeType": {
+              "type": "string"
+            },
+            "annotations": {
+              "$ref": "#/$defs/McpAnnotations"
+            },
+            "_meta": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "data",
+            "mimeType"
+          ],
+          "properties": {
+            "type": {
+              "const": "audio"
+            },
+            "data": {
+              "type": "string",
+              "contentEncoding": "base64"
+            },
+            "mimeType": {
+              "type": "string"
+            },
+            "annotations": {
+              "$ref": "#/$defs/McpAnnotations"
+            },
+            "_meta": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "uri",
+            "name"
+          ],
+          "properties": {
+            "type": {
+              "const": "resource_link"
+            },
+            "uri": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "mimeType": {
+              "type": "string"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "icons": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/McpIcon"
+              }
+            },
+            "annotations": {
+              "$ref": "#/$defs/McpAnnotations"
+            },
+            "_meta": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "resource"
+          ],
+          "properties": {
+            "type": {
+              "const": "resource"
+            },
+            "resource": {
+              "$ref": "#/$defs/McpResourceContents"
+            },
+            "annotations": {
+              "$ref": "#/$defs/McpAnnotations"
+            },
+            "_meta": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Init": {
+      "type": "object",
+      "required": [
+        "type",
+        "protocol_version",
+        "plugin_id",
+        "host",
+        "data_dir",
+        "cache_dir",
+        "app",
+        "snapshot",
+        "settings"
+      ],
+      "properties": {
+        "type": {
+          "const": "init"
+        },
+        "protocol_version": {
+          "const": 1
+        },
+        "plugin_id": {
+          "$ref": "#/$defs/PluginId"
+        },
+        "host": {
+          "type": "object",
+          "required": [
+            "version"
+          ],
+          "properties": {
+            "version": {
+              "type": "string",
+              "pattern": "\\S"
+            }
+          },
+          "additionalProperties": false
+        },
+        "data_dir": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "cache_dir": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "app": {
+          "$ref": "#/$defs/App"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/Snapshot"
+        },
+        "settings": {
+          "$ref": "#/$defs/Settings"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AppChanged": {
+      "type": "object",
+      "required": [
+        "type",
+        "app"
+      ],
+      "properties": {
+        "type": {
+          "const": "app_changed"
+        },
+        "app": {
+          "$ref": "#/$defs/App"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ResourceChanged": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "resource",
+            "op",
+            "id",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "const": "resource_changed"
+            },
+            "resource": {
+              "const": "workspace"
+            },
+            "op": {
+              "const": "upsert"
+            },
+            "id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "value": {
+              "$ref": "#/$defs/Workspace"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "resource",
+            "op",
+            "id",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "const": "resource_changed"
+            },
+            "resource": {
+              "const": "runner"
+            },
+            "op": {
+              "const": "upsert"
+            },
+            "id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "value": {
+              "$ref": "#/$defs/Runner"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "resource",
+            "op",
+            "id",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "const": "resource_changed"
+            },
+            "resource": {
+              "const": "account"
+            },
+            "op": {
+              "const": "upsert"
+            },
+            "id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "value": {
+              "$ref": "#/$defs/Account"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "resource",
+            "op",
+            "id",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "const": "resource_changed"
+            },
+            "resource": {
+              "const": "session"
+            },
+            "op": {
+              "const": "upsert"
+            },
+            "id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "value": {
+              "$ref": "#/$defs/Session"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "resource",
+            "op",
+            "id",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "const": "resource_changed"
+            },
+            "resource": {
+              "const": "brain"
+            },
+            "op": {
+              "const": "upsert"
+            },
+            "id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "value": {
+              "$ref": "#/$defs/Brain"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "resource",
+            "op",
+            "id"
+          ],
+          "properties": {
+            "type": {
+              "const": "resource_changed"
+            },
+            "resource": {
+              "enum": [
+                "workspace",
+                "runner",
+                "account",
+                "session",
+                "brain"
+              ]
+            },
+            "op": {
+              "const": "remove"
+            },
+            "id": {
+              "$ref": "#/$defs/Identifier"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "SessionEventMessage": {
+      "type": "object",
+      "required": [
+        "type",
+        "event"
+      ],
+      "properties": {
+        "type": {
+          "const": "session_event"
+        },
+        "event": {
+          "$ref": "#/$defs/SessionEvent"
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrainActivityMessage": {
+      "type": "object",
+      "required": [
+        "type",
+        "activity"
+      ],
+      "properties": {
+        "type": {
+          "const": "brain_activity"
+        },
+        "activity": {
+          "$ref": "#/$defs/BrainActivity"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SettingsUpdated": {
+      "type": "object",
+      "required": [
+        "type",
+        "settings"
+      ],
+      "properties": {
+        "type": {
+          "const": "settings_updated"
+        },
+        "settings": {
+          "$ref": "#/$defs/Settings"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Action": {
+      "type": "object",
+      "required": [
+        "type",
+        "action_id",
+        "payload",
+        "gesture_id",
+        "source"
+      ],
+      "properties": {
+        "type": {
+          "const": "action"
+        },
+        "action_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "payload": {},
+        "gesture_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "source": {
+          "enum": [
+            "slot",
+            "header_action",
+            "status_item",
+            "session_tag",
+            "turn_annotation",
+            "session_menu",
+            "message_menu",
+            "notification",
+            "toast"
+          ]
+        },
+        "slot": {
+          "$ref": "#/$defs/Slot"
+        }
+      },
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "source": {
+            "const": "slot"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "slot"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "slot"
+          ]
+        }
+      }
+    },
+    "SlotState": {
+      "type": "object",
+      "required": [
+        "type",
+        "slot",
+        "visible"
+      ],
+      "properties": {
+        "type": {
+          "const": "slot_state"
+        },
+        "slot": {
+          "$ref": "#/$defs/Slot"
+        },
+        "visible": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RequestResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "request_key",
+            "ok",
+            "data"
+          ],
+          "properties": {
+            "type": {
+              "const": "request_result"
+            },
+            "request_key": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "ok": {
+              "const": true
+            },
+            "data": {}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "request_key",
+            "ok",
+            "error"
+          ],
+          "properties": {
+            "type": {
+              "const": "request_result"
+            },
+            "request_key": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "ok": {
+              "const": false
+            },
+            "error": {
+              "$ref": "#/$defs/RequestError"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "McpToolCall": {
+      "type": "object",
+      "required": [
+        "type",
+        "call_id",
+        "caller",
+        "tool_name",
+        "arguments",
+        "progress_supported"
+      ],
+      "properties": {
+        "type": {
+          "const": "mcp_tool_call"
+        },
+        "call_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "caller": {
+          "$ref": "#/$defs/McpCaller"
+        },
+        "tool_name": {
+          "$ref": "#/$defs/LocalName"
+        },
+        "arguments": {
+          "type": "object"
+        },
+        "progress_supported": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpToolCancel": {
+      "type": "object",
+      "required": [
+        "type",
+        "call_id",
+        "reason"
+      ],
+      "properties": {
+        "type": {
+          "const": "mcp_tool_cancel"
+        },
+        "call_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "reason": {
+          "enum": [
+            "caller_cancelled",
+            "timeout",
+            "shutdown"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpResourceRead": {
+      "type": "object",
+      "required": [
+        "type",
+        "call_id",
+        "caller",
+        "uri"
+      ],
+      "properties": {
+        "type": {
+          "const": "mcp_resource_read"
+        },
+        "call_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "caller": {
+          "$ref": "#/$defs/McpCaller"
+        },
+        "uri": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 2048
+        }
+      },
+      "additionalProperties": false
+    },
+    "Shutdown": {
+      "type": "object",
+      "required": [
+        "type",
+        "reason"
+      ],
+      "properties": {
+        "type": {
+          "const": "shutdown"
+        },
+        "reason": {
+          "enum": [
+            "disable",
+            "reload",
+            "exit"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Render": {
+      "type": "object",
+      "required": [
+        "type",
+        "slot",
+        "root"
+      ],
+      "properties": {
+        "type": {
+          "const": "render"
+        },
+        "slot": {
+          "$ref": "#/$defs/Slot"
+        },
+        "root": {
+          "$ref": "#/$defs/UiNode"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RenderPatch": {
+      "type": "object",
+      "required": [
+        "type",
+        "slot",
+        "key",
+        "node"
+      ],
+      "properties": {
+        "type": {
+          "const": "render_patch"
+        },
+        "slot": {
+          "$ref": "#/$defs/Slot"
+        },
+        "key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "node": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/UiNode"
+            },
+            {
+              "required": [
+                "key"
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "SetBadge": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "target"
+          ],
+          "properties": {
+            "type": {
+              "const": "set_badge"
+            },
+            "target": {
+              "const": "rail"
+            },
+            "dot": {
+              "type": "boolean"
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false,
+          "not": {
+            "required": [
+              "dot",
+              "count"
+            ],
+            "properties": {
+              "dot": {
+                "const": true
+              },
+              "count": {
+                "minimum": 1
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "target",
+            "action_id"
+          ],
+          "properties": {
+            "type": {
+              "const": "set_badge"
+            },
+            "target": {
+              "const": "header"
+            },
+            "action_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "dot": {
+              "type": "boolean"
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false,
+          "not": {
+            "required": [
+              "dot",
+              "count"
+            ],
+            "properties": {
+              "dot": {
+                "const": true
+              },
+              "count": {
+                "minimum": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "SetStatusItems": {
+      "type": "object",
+      "required": [
+        "type",
+        "items"
+      ],
+      "properties": {
+        "type": {
+          "const": "set_status_items"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StatusItem"
+          },
+          "maxItems": 4
+        }
+      },
+      "additionalProperties": false
+    },
+    "SetSessionTags": {
+      "type": "object",
+      "required": [
+        "type",
+        "tags"
+      ],
+      "properties": {
+        "type": {
+          "const": "set_session_tags"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "session_id",
+              "item"
+            ],
+            "properties": {
+              "session_id": {
+                "$ref": "#/$defs/Identifier"
+              },
+              "item": {
+                "$ref": "#/$defs/StatusItem"
+              }
+            },
+            "additionalProperties": false
+          },
+          "maxItems": 1000
+        }
+      },
+      "additionalProperties": false
+    },
+    "SetTurnAnnotations": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_id",
+        "request_id",
+        "items"
+      ],
+      "properties": {
+        "type": {
+          "const": "set_turn_annotations"
+        },
+        "session_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "request_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StatusItem"
+          },
+          "maxItems": 3
+        }
+      },
+      "additionalProperties": false
+    },
+    "QueryMessage": {
+      "type": "object",
+      "required": [
+        "type",
+        "request_key",
+        "query"
+      ],
+      "properties": {
+        "type": {
+          "const": "query"
+        },
+        "request_key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "query": {
+          "$ref": "#/$defs/Query"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Refresh": {
+      "type": "object",
+      "required": [
+        "type",
+        "target"
+      ],
+      "properties": {
+        "type": {
+          "const": "refresh"
+        },
+        "request_key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "target": {
+          "$ref": "#/$defs/RefreshTarget"
+        }
+      },
+      "additionalProperties": false
+    },
+    "StartSession": {
+      "type": "object",
+      "required": [
+        "type",
+        "workspace_id",
+        "runner_id",
+        "prompt"
+      ],
+      "properties": {
+        "type": {
+          "const": "start_session"
+        },
+        "request_key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "workspace_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "runner_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "images": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Attachment"
+          },
+          "minItems": 1,
+          "maxItems": 8
+        },
+        "model": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "thinking_level": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "title": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 120
+        }
+      },
+      "additionalProperties": false
+    },
+    "SendMessage": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_id",
+        "prompt"
+      ],
+      "properties": {
+        "type": {
+          "const": "send_message"
+        },
+        "request_key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "session_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "images": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Attachment"
+          },
+          "minItems": 1,
+          "maxItems": 8
+        },
+        "when_busy": {
+          "enum": [
+            "reject",
+            "queue",
+            "steer"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "CancelSession": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_id"
+      ],
+      "properties": {
+        "type": {
+          "const": "cancel_session"
+        },
+        "request_key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "session_id": {
+          "$ref": "#/$defs/Identifier"
+        }
+      },
+      "additionalProperties": false
+    },
+    "UpdateSession": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_id"
+      ],
+      "properties": {
+        "type": {
+          "const": "update_session"
+        },
+        "request_key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "session_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "title": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 120
+        },
+        "unread": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "title"
+          ]
+        },
+        {
+          "required": [
+            "unread"
+          ]
+        }
+      ]
+    },
+    "UiEffectMessage": {
+      "type": "object",
+      "required": [
+        "type",
+        "effect"
+      ],
+      "properties": {
+        "type": {
+          "const": "ui_effect"
+        },
+        "request_key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "effect": {
+          "$ref": "#/$defs/UiEffect"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ShowDialog": {
+      "type": "object",
+      "required": [
+        "type",
+        "request_key",
+        "gesture_id",
+        "dialog"
+      ],
+      "properties": {
+        "type": {
+          "const": "show_dialog"
+        },
+        "request_key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "gesture_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "dialog": {
+          "$ref": "#/$defs/Dialog"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PickPath": {
+      "type": "object",
+      "required": [
+        "type",
+        "request_key",
+        "gesture_id",
+        "path_kind"
+      ],
+      "properties": {
+        "type": {
+          "const": "pick_path"
+        },
+        "request_key": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "gesture_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "path_kind": {
+          "enum": [
+            "file",
+            "directory"
+          ]
+        },
+        "multiple": {
+          "type": "boolean"
+        },
+        "extensions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_+-]+$"
+          },
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "default_path": {
+          "type": "string",
+          "pattern": "^/"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Secret": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "request_key",
+            "op",
+            "key"
+          ],
+          "properties": {
+            "type": {
+              "const": "secret"
+            },
+            "request_key": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "op": {
+              "enum": [
+                "get",
+                "delete"
+              ]
+            },
+            "key": {
+              "$ref": "#/$defs/SecretKey"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "request_key",
+            "op",
+            "key",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "const": "secret"
+            },
+            "request_key": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "op": {
+              "const": "set"
+            },
+            "key": {
+              "$ref": "#/$defs/SecretKey"
+            },
+            "value": {
+              "type": "string",
+              "maxLength": 16384
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "request_key",
+            "op"
+          ],
+          "properties": {
+            "type": {
+              "const": "secret"
+            },
+            "request_key": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "op": {
+              "const": "list"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RegisterMcpTools": {
+      "type": "object",
+      "required": [
+        "type",
+        "tools"
+      ],
+      "properties": {
+        "type": {
+          "const": "register_mcp_tools"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Tool"
+          },
+          "maxItems": 64
+        }
+      },
+      "additionalProperties": false
+    },
+    "RegisterMcpResources": {
+      "type": "object",
+      "required": [
+        "type",
+        "resources"
+      ],
+      "properties": {
+        "type": {
+          "const": "register_mcp_resources"
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Resource"
+          },
+          "maxItems": 256
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpToolProgress": {
+      "type": "object",
+      "required": [
+        "type",
+        "call_id",
+        "progress"
+      ],
+      "properties": {
+        "type": {
+          "const": "mcp_tool_progress"
+        },
+        "call_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "progress": {
+          "type": "number",
+          "minimum": 0
+        },
+        "total": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "message": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpToolResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "call_id",
+            "ok",
+            "content"
+          ],
+          "properties": {
+            "type": {
+              "const": "mcp_tool_result"
+            },
+            "call_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "ok": {
+              "const": true
+            },
+            "content": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/McpContent"
+              }
+            },
+            "structured_content": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "call_id",
+            "ok",
+            "error"
+          ],
+          "properties": {
+            "type": {
+              "const": "mcp_tool_result"
+            },
+            "call_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "ok": {
+              "const": false
+            },
+            "error": {
+              "$ref": "#/$defs/Error"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "McpResourceResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "call_id",
+            "ok",
+            "contents"
+          ],
+          "properties": {
+            "type": {
+              "const": "mcp_resource_result"
+            },
+            "call_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "ok": {
+              "const": true
+            },
+            "contents": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/McpResourceContents"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "call_id",
+            "ok",
+            "error"
+          ],
+          "properties": {
+            "type": {
+              "const": "mcp_resource_result"
+            },
+            "call_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "ok": {
+              "const": false
+            },
+            "error": {
+              "$ref": "#/$defs/Error"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Log": {
+      "type": "object",
+      "required": [
+        "type",
+        "level",
+        "message"
+      ],
+      "properties": {
+        "type": {
+          "const": "log"
+        },
+        "level": {
+          "enum": [
+            "debug",
+            "info",
+            "warning",
+            "error"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 16384
+        }
+      },
+      "additionalProperties": false
+    },
+    "HostToPlugin": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Init"
+        },
+        {
+          "$ref": "#/$defs/AppChanged"
+        },
+        {
+          "$ref": "#/$defs/ResourceChanged"
+        },
+        {
+          "$ref": "#/$defs/SessionEventMessage"
+        },
+        {
+          "$ref": "#/$defs/BrainActivityMessage"
+        },
+        {
+          "$ref": "#/$defs/SettingsUpdated"
+        },
+        {
+          "$ref": "#/$defs/Action"
+        },
+        {
+          "$ref": "#/$defs/SlotState"
+        },
+        {
+          "$ref": "#/$defs/RequestResult"
+        },
+        {
+          "$ref": "#/$defs/McpToolCall"
+        },
+        {
+          "$ref": "#/$defs/McpToolCancel"
+        },
+        {
+          "$ref": "#/$defs/McpResourceRead"
+        },
+        {
+          "$ref": "#/$defs/Shutdown"
+        }
+      ]
+    },
+    "PluginToHost": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Render"
+        },
+        {
+          "$ref": "#/$defs/RenderPatch"
+        },
+        {
+          "$ref": "#/$defs/SetBadge"
+        },
+        {
+          "$ref": "#/$defs/SetStatusItems"
+        },
+        {
+          "$ref": "#/$defs/SetSessionTags"
+        },
+        {
+          "$ref": "#/$defs/SetTurnAnnotations"
+        },
+        {
+          "$ref": "#/$defs/QueryMessage"
+        },
+        {
+          "$ref": "#/$defs/Refresh"
+        },
+        {
+          "$ref": "#/$defs/StartSession"
+        },
+        {
+          "$ref": "#/$defs/SendMessage"
+        },
+        {
+          "$ref": "#/$defs/CancelSession"
+        },
+        {
+          "$ref": "#/$defs/UpdateSession"
+        },
+        {
+          "$ref": "#/$defs/UiEffectMessage"
+        },
+        {
+          "$ref": "#/$defs/ShowDialog"
+        },
+        {
+          "$ref": "#/$defs/PickPath"
+        },
+        {
+          "$ref": "#/$defs/Secret"
+        },
+        {
+          "$ref": "#/$defs/RegisterMcpTools"
+        },
+        {
+          "$ref": "#/$defs/RegisterMcpResources"
+        },
+        {
+          "$ref": "#/$defs/McpToolProgress"
+        },
+        {
+          "$ref": "#/$defs/McpToolResult"
+        },
+        {
+          "$ref": "#/$defs/McpResourceResult"
+        },
+        {
+          "$ref": "#/$defs/Log"
+        }
+      ]
+    }
+  }
+}
