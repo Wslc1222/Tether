@@ -309,7 +309,9 @@ impl ConsoleState {
                     row.queued = queued;
                 }
             }
-            RuntimeEvent::QueueStartFailed { .. } => {}
+            RuntimeEvent::QueueStartFailed { .. }
+            | RuntimeEvent::UsageUpdated { .. }
+            | RuntimeEvent::AccountUpdated(_) => {}
             RuntimeEvent::QuestionUpdated {
                 session_id,
                 question,

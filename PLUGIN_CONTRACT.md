@@ -1,12 +1,12 @@
 # Tether Plugin Contract v1
 
-> **状态：v1 能力集草案（已记为待办，暂缓开发；开工前需先按 [TODO.md](TODO.md) 复核架构取舍并精简冻结；当前代码库仍运行 M3 原型协议）**
+> **状态**　瘦身冻结版 v1 核心子集已落地于 `tether-plugins` 与 `tether-app`，实现范围见 [ARCHITECTURE.md](ARCHITECTURE.md)。本文保留完整远景参考。
 
-本文规定 Tether 插件的全部能力：清单、权限、界面挂载、双向协议、宿主数据模型、控制能力、声明式 UI、MCP 与 ACP 执行器贡献。v1 一次定全，后续开发插件只消费本文能力，不再为单个插件扩大宿主能力。当前实现范围见 [ARCHITECTURE.md](ARCHITECTURE.md)，迁移旧插件见第 11 节。
+开发当前可运行的插件时，以[清单 Schema](schemas/plugin-manifest-v1.schema.json)、[协议 Schema](schemas/plugin-protocol-v1.schema.json)及 [内置用量面板](plugins/usage-panel/)为准。以下远景包含扩展入口、领域数据、会话控制、MCP 与 ACP 执行器贡献的完整设计。
 
 ## 0. 文档构成与用语
 
-- 契约由本文和两份机器可读 Schema 共同构成：[plugin-manifest-v1.schema.json](schemas/plugin-manifest-v1.schema.json)（`plugin.toml` 解析为 JSON 后的结构）与 [plugin-protocol-v1.schema.json](schemas/plugin-protocol-v1.schema.json)（单帧结构）。Schema 约束字段、类型、枚举和数量上限。语义、权限、引用关系、唯一性、限流及路径有效性以本文为准。
+- 两份机器可读 Schema 描述当前核心子集的清单和单帧结构。以下条款及示例描述完整远景，现行宿主能力与权限边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 - 「必须」「禁止」为强制要求，「应」为强烈建议，「可」为可选能力。
 - 「宿主」指 `tether-app` 与 `tether-plugins` 组成的插件宿主，「内核」指 `tether-core`，「大脑侧」指 `tether-brains`。
 
@@ -841,7 +841,7 @@ TokenBreakdown = {
 
 ## 12. NDJSON 示例
 
-以下各行分别展示帧格式，均已用附带的 Schema 校验。使用前须在清单中声明对应的槽位、入口和权限。
+以下各行分别展示完整远景中的帧格式。当前 v1 核心子集的运行示例见 [内置用量面板](plugins/usage-panel/)。
 
 宿主 → 插件：
 

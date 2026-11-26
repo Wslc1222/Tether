@@ -433,7 +433,12 @@ fn code_cards(
         })
 }
 
-fn code_body(language: &str, code: &SharedString, palette: Palette, cx: &App) -> AnyElement {
+pub(super) fn code_body(
+    language: &str,
+    code: &SharedString,
+    palette: Palette,
+    cx: &App,
+) -> AnyElement {
     div()
         .id("code-text")
         .debug_selector(|| "code-text".into())

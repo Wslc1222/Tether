@@ -1,7 +1,8 @@
 use super::{find_binary, shell_quote, ModelOptions};
 use crate::{
-    process::CliProcess, proxy::child_proxy_environment, AgentRunner, CancellationToken,
-    RunnerBrand, RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest,
+    process::CliProcess, proxy::child_proxy_environment, AccountState, AgentRunner,
+    CancellationToken, RunnerAccountInfo, RunnerBrand, RunnerControl, RunnerError, RunnerEvent,
+    RunnerInfo, RunnerOutcome, RunnerRequest,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -84,6 +85,14 @@ impl AgentRunner for AgyRunner {
             supports_steer: false,
             brand: self.brand(),
         }
+    }
+
+    fn probe_account(&self) -> Option<RunnerAccountInfo> {
+        Some(RunnerAccountInfo {
+            runner_id: self.id().into(),
+            state: AccountState::Unsupported,
+            ..RunnerAccountInfo::default()
+        })
     }
 
     fn run(

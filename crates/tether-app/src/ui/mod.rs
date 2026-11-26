@@ -33,7 +33,7 @@ use gpui_kit::{
         label::Label,
         menu::PopupMenu,
         tooltip::Tooltip,
-        Icon,
+        ActiveTheme, Icon,
     },
     prelude::FluentBuilder as _,
     *,
@@ -791,8 +791,15 @@ impl TetherWindow {
         if view == View::BrainWeb && self.view != View::BrainWeb {
             _window.blur(cx);
         }
+        if view != self.view {
+            self.close_plugin_popover(cx);
+        }
+        if view == View::BrainWeb {
+            self.set_plugin_panel_open(false, cx);
+        }
         self.view = view;
-        self.open_overlays.clear();
+        self.open_overlays
+            .retain(|key| key.as_str() == "plugin-popover");
         self.open_session_menu = None;
         self.open_workspace_menu = None;
         #[cfg(any(target_os = "macos", test))]
@@ -855,12 +862,7 @@ impl TetherWindow {
         }
     }
 
-    fn rail(
-        &self,
-        plugin_rail: Option<Stateful<Div>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn rail(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let compact_tooltips = !self.session_list_visible();
         let entry = |view: View, pinned: bool, window: &mut Window, cx: &mut Context<Self>| {
@@ -997,7 +999,7 @@ impl TetherWindow {
                     .border_r_1()
                     .border_color(palette.hairline)
                     .children(top)
-                    .child(v_flex().flex_1().min_h_0().w_full().children(plugin_rail))
+                    .child(v_flex().flex_1().min_h_0().w_full())
                     .child(settings),
             )
     }
@@ -1038,6 +1040,7 @@ impl TetherWindow {
                         workspace.map(|workspace| pill(workspace.name.clone(), cx).max_w(px(180.))),
                     ),
             )
+            .children(self.plugin_header_actions(cx))
             .children(session.map(|_| {
                 icon_button("terminal", AppIcon::SquareTerminal, "在系统终端打开")
                     .text_color(palette.text_secondary)
@@ -1085,6 +1088,17 @@ impl Render for RailTooltip {
 
 impl Render for TetherWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(worker) = &mut self.plugins.worker {
+            worker.push_app_state(tether_plugins::PluginAppState {
+                theme: if cx.theme().mode.is_dark() {
+                    tether_plugins::PluginTheme::Dark
+                } else {
+                    tether_plugins::PluginTheme::Light
+                },
+                active_session_id: self.state.active().map(|row| row.session.id.clone()),
+            });
+        }
+        self.plugins.popover_triggers.borrow_mut().clear();
         let showing_web = self.view == View::BrainWeb;
         let settings_fit_with_panel = window.viewport_size().width
             >= px(RAIL_WIDTH + SIDEBAR_WIDTH + PLUGIN_PANEL_WIDTH + SETTINGS_NAV_WIDTH + 360.);
@@ -1092,8 +1106,7 @@ impl Render for TetherWindow {
             && !showing_web
             && (self.view != View::Settings || settings_fit_with_panel))
             .then(|| self.plugin_panel(window, cx));
-        let plugin_rail = self.plugin_rail(window, cx);
-        let rail = self.rail(plugin_rail, window, cx);
+        let rail = self.rail(window, cx);
         let sessions = self
             .session_list_visible()
             .then(|| self.session_list(window, cx));
@@ -1112,7 +1125,7 @@ impl Render for TetherWindow {
                 .py_4()
                 .into_any_element(),
             View::Plugins => {
-                let status = self.plugin_status(window, cx);
+                let status = self.plugin_status(cx);
                 self.plugin_management(status, cx).into_any_element()
             }
             View::Settings => {
@@ -1122,7 +1135,13 @@ impl Render for TetherWindow {
             }
         };
 
+        let popover = self.plugin_popover(window, cx);
         let root = h_flex()
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && view.close_plugin_popover(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .items_stretch()
             .size_full()
             .overflow_hidden()
@@ -1165,7 +1184,8 @@ impl Render for TetherWindow {
                         toast.map(|toast| div().absolute().right(px(21.)).bottom_6().child(toast)),
                     ),
             )
-            .children(panel);
+            .children(panel)
+            .children(popover);
         #[cfg(target_os = "macos")]
         let root = root.child({
             let host = self.embed_webviews.clone();

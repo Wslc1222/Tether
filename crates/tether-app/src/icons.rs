@@ -21,6 +21,10 @@ macro_rules! declare_icons {
             Trash2,
         }
 
+        impl AppIcon {
+            pub(crate) const ALL: &[Self] = &[$(Self::$default,)* $(Self::$extra,)* Self::Trash2];
+        }
+
         impl IconNamed for AppIcon {
             fn path(self) -> SharedString {
                 match self {
@@ -29,11 +33,6 @@ macro_rules! declare_icons {
                     Self::Trash2 => TRASH_ICON_PATH.into(),
                 }
             }
-        }
-
-        #[cfg(test)]
-        impl AppIcon {
-            const ALL: &[Self] = &[$(Self::$default,)* $(Self::$extra,)* Self::Trash2];
         }
     };
 }
@@ -69,6 +68,10 @@ declare_icons!(
         Ellipsis,
         EllipsisVertical,
         FileText,
+        Gauge,
+        Clock,
+        Layers,
+        Info,
         FolderPlus,
         Image,
         LockKeyhole,

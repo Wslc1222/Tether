@@ -1,6 +1,6 @@
 # Tether 架构设计
 
-> 实现基线为 `bbc6d52`，对应 Workspace 版本 `0.1.0`。M0–M3 已落地，桌面宿主已接入原生大脑网页、系统提醒和富内容渲染。真实账号验证范围见第 5 节。
+> 实现基线为 Workspace `0.1.0` 的批次 3B。桌面宿主已接入原生大脑网页、统一问答、权限审批、富内容和瘦身冻结版 v1 插件。验证范围见第 5 节。
 
 ## 1. 总体拓扑
 
@@ -31,11 +31,13 @@
 ### 2.1 统一会话模型
 
 - `Session` 记录 `workspace_id`、`runner_id`、`origin`、`has_brain_prompt`、`external_session_id`、`model`、`thinking_level`、状态及时间戳。`origin` 为 `Local` 或 `Brain { brain_id }`，状态为 `Idle`、`Running`、`Completed`、`Failed` 或 `Cancelled`。
-- 侧栏与会话顶栏用执行器提供的 `RunnerBrand` 渲染彩色线条图标。有大脑来源或收到过大脑指令的会话还显示通用大脑图标。会话列表同时提供运行指示及会话未读状态。
+- 侧栏与会话顶栏用执行器提供的 `RunnerBrand` 渲染彩色线条图标。有大脑来源或收到过大脑指令的会话在顶栏显示「来源 → 执行器」，侧栏在悬停或打开会话菜单时显示来源图标。会话列表还显示运行、未读、待回答和待确认状态。
 - Tether 只在本地 SQLite 记录自身会话及 `SessionEvent`，包括指令、图片引用、思考摘要、正文增量、工具步骤和终态结果。CLI 原生会话由各 CLI 管理，Tether 通过 `external_session_id` 续聊，或经「在系统终端打开」交回 CLI。
 - 本地输入框把模型作为显式必选项。所选模型提供思考档位时，思考程度也是必选项。新会话复用最近的有效选择，启动后可从最近的本地会话回填。远程 MCP 发起会话可省略 `model` 和 `thinking_level`，使用探测到的默认值，Runner 报告实际配置时可回填。
-- 侧栏按工作区分组，支持「最近更新」「最近创建」「按名称」「手动排序」。同工作区内拖拽会话自动进入手动排序，排序模式与工作区内的顺序保存在 macOS `NSUserDefaults`。悬停时长标题横向滚动并显示三点入口，右键打开同一菜单，可复制会话 ID、已有的 CLI 原生 ID 或删除会话。删除会级联清除 SQLite 中的会话事件，运行中的会话受内核保护。
+- 侧栏按工作区分组，支持「最近更新」「最近创建」「按名称」「手动排序」。同工作区内拖拽会话自动进入手动排序，排序模式与工作区内的顺序保存在 macOS `NSUserDefaults`。悬停时长标题横向滚动并显示三点入口，右键打开同一菜单，可复制会话 ID、已有的 CLI 原生 ID 或删除会话。删除会级联清除 SQLite 中的会话事件，运行中的会话受内核保护。工作区标题悬停时可新建会话。通过标题的操作菜单或右键可以设置默认执行器、在 Finder 打开目录或移除工作区。
 - `ImageAttachment` 在指令事件中保存本地文件路径与 MIME 类型。桌面输入框支持选择、拖入和粘贴图片，`agy` 与 `codex` 均支持本地图片输入。当前 MCP 发起与续聊工具接收文本指令。
+- 执行器将结构化问答与权限请求分别通过 `RunnerControl` 交给内核，指挥台在输入框上方呈现行内轻卡片。统一问答支持选项和自定义答复，按执行器能力处理多选、跳过与密钥输入。
+- `SessionUsage` 保存执行器实际报告的上下文、本轮用量及累计 Token。流式更新只写内存并发布 `UsageUpdated`，在轮次结束时写入 SQLite。可选字段保留缺失状态。
 
 ### 2.2 可插拔大脑层（`tether-brains`）
 
@@ -61,25 +63,28 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 
 ### 2.3 本地执行器层（`tether-core::runner`）
 
-`AgentRunner` 统一提供探测、品牌、图片能力、流式执行与终端接管命令。内核默认注册 `agy` 和 `codex`。工作区策略随每个请求传给执行器，会话运行中可取消。未来可通过实现并注册 `AgentRunner` 接入 `pi` 等执行器。
+`AgentRunner` 统一提供探测、品牌、图片能力、流式执行、额度探测与终端接管命令。内核默认注册 `agy` 和 `codex`。全局默认权限支持跟随 CLI 原生、只读、自动执行，随新轮次请求传入，运行中可随时取消。桌面偏好存入 macOS `NSUserDefaults`，SQLite 的工作区权限字段保留兼容读写。未来可通过实现并注册 `AgentRunner` 接入 `pi` 等执行器。
 
-- **Antigravity（`agy`）**。用 `agy --output-format json models` 探测模型，按基础模型归并可用思考档位，并从本机 Antigravity CLI 设置读取默认模型。纯文本轮次使用 `agy -p "<prompt>" --output-format stream-json`，续聊追加 `--conversation <id>`。含图片轮次使用 `agy acp --stdio --sandbox`，通过 ACP `session/new` 或 `session/resume` 建立上下文，在 `session/prompt` 中传送图片数据与 MIME 类型。只读和自动执行分别映射为 `plan` 与 `auto`。终端接管使用 `agy --conversation <id>`。
-- **Codex（`codex`）**。从 `CODEX_HOME`（默认 `~/.codex`）下的 `config.toml` 和 `models_cache.json` 探测默认选择、可用模型和思考档位。每轮通过 `codex app-server --listen stdio://` 使用 JSON-RPC，`thread/start` 创建持久线程，`thread/resume` 按线程 ID 续聊，`turn/start` 将图片作为 `localImage` 路径传入。轮次结束后收尾子进程，后续请求沿用持久线程。只读和自动执行分别使用 `read-only` 与 `workspace-write` 沙箱策略，终端接管使用 `codex resume -- <id>`。
+- **Antigravity（`agy`）**。用 `agy --output-format json models` 探测模型，按基础模型归并思考档位，并从本机 CLI 设置读取默认模型。每轮使用 `agy acp --stdio`，由 `session/new` 或 `session/resume` 建立上下文。`session/prompt` 支持文本及含 MIME 类型的图片数据。只读模式使用 `--sandbox` 与 `plan`，自动执行使用 `auto`。从 `usage_update` 与 `result.usage` 采集实际用量。终端接管命令为 `agy --conversation <id>`。
+- **Codex（`codex`）**。从 `CODEX_HOME`（默认 `~/.codex`）下的 `config.toml` 和 `models_cache.json` 探测默认选择、可用模型和思考档位。每轮通过 `codex app-server --listen stdio://` 使用 JSON-RPC，`thread/start` 创建持久线程，`thread/resume` 按线程 ID 续聊，`turn/start` 将图片作为 `localImage` 路径传入。轮次结束后收尾子进程，后续请求沿用持久线程。只读和自动执行分别使用 `read-only` 与 `workspace-write`。从 `thread/tokenUsage/updated` 采集实际用量，从 `account/rateLimits/updated` 与 `account/rateLimits/read` 采集账号套餐和额度。终端接管命令为 `codex resume -- <id>`。
+- **账号额度**。启动时在后台探测执行器与账号额度，由 `RunnerListUpdated` 和 `AccountUpdated` 广播。账号探测复用执行器的会话外查询入口，同一执行器合并并发查询并短时缓存。宿主按执行器返回的账号状态和限额窗口展示结果。
 
 ### 2.4 路线 1 声明式 UI 插件协议（`tether-plugins`）
 
-- **发现**。扫描各根目录下的 `<id>/plugin.toml`。优先级依次为 `~/.config/tether/plugins/`、当前工作目录的 `plugins/`、macOS 应用包的 `Contents/Resources/plugins/`。同 ID 保留首个有效清单。非空的 `TETHER_PLUGINS_DIR` 将扫描范围改为指定的唯一目录。
-- **进程与协议**。每个插件以独立子进程运行，通过 `stdin/stdout` 交换 NDJSON。宿主发送 `init`、`session_event`、`action`、`shutdown`，插件返回 `render`、`start_session`、`log`。清单的 `slots` 限定可渲染的位置，`permissions` 中的 `read_sessions` 与 `start_sessions` 分别授权宿主侧的会话事件订阅与任务发起。隔离边界是进程与宿主协议，子进程仍以当前用户权限运行。
-- **渲染与生命周期**。宿主使用 GPUI 渲染 `Row`、`Column`、`Card`、`Tabs`、`Text`、`Badge`、`Markdown`、`Table`、`LogList`、`Button`、`Input` 和 `Select`，插件视图保持在这套声明式原语内。插件页支持单独启停、热重载、全部热重载和重新发现。热重载重启插件进程并更新视图，插件崩溃由宿主记录为该插件的状态。
+- **发现**。按优先级扫描 `~/.config/tether/plugins/`、工作目录的 `plugins/`、macOS 应用包的 `Contents/Resources/plugins/` 中的 `<id>/plugin.toml`。同 ID 取首个有效清单。非空的 `TETHER_PLUGINS_DIR` 可指定唯一根目录。
+- **进程与协议**。每个插件用独立子进程通过 NDJSON 通信。宿主下发 `init`、`app_changed`、`session_updated`、`session_event`、`account_updated`、`runners_updated`、`settings_updated`、`action` 和 `shutdown`。插件返回 `render`、`set_status_items`、`refresh`、`start_session`、`ui_effect` 或 `log`。宿主按清单校验槽位、状态项和读取／操作权限。子进程以当前用户权限运行，进程和宿主协议构成隔离边界。
+- **托管设置**。宿主从清单生成文本、多行文本、数字、开关、选项、执行器与工作区控件。普通设置保存在 `plugin-settings.json`，密钥按插件和字段存入 Keychain。设置页只接收密钥配置状态。保存或清除后运行中的插件立即收到 `settings_updated`。
+- **渲染与生命周期**。浮卡、抽屉和自定义设置区共用原生 GPUI 的 23 个声明式 UI 原语。插件页支持启停、热重载、全部热重载和重新发现，插件崩溃由宿主记录为单个插件的状态。
 
-| 槽位 | 界面落点 |
+| 入口或槽位 | 界面落点 |
 | --- | --- |
-| `left_rail` | 最左导航栏中，顶部三个入口下方、底部「设置」上方。 |
-| `right_panel` | 窗口右侧的可收起插件面板，可在插件页预览。 |
-| `status_bar` | 「插件」页工具栏下方的插件状态区。 |
-| `settings_section` | 「设置」页底部的「插件设置」区。 |
+| `entries.header_actions` | 指挥台会话顶栏，动作按钮投递 `action`，浮卡按钮控制 `popover`。 |
+| `entries.composer_footer` | 输入框下方的紧凑状态胶囊。空状态无占位，胶囊可触发动作或打开清单中匹配的浮卡。 |
+| `popover` | 会话右上角单浮卡。与右侧抽屉互斥，打开时登记 `open_overlays`，暂时隐藏消息中的原生 HTML 预览。 |
+| `right_panel` | 窗口右侧可收起的插件抽屉。进入大脑网页时收起。 |
+| `settings_section` | 设置页「插件设置」中对应插件的托管表单下方。 |
 
-插件能力的 v1 演进草案与机器可读 Schema 见 [PLUGIN_CONTRACT.md](PLUGIN_CONTRACT.md)、[schemas/plugin-manifest-v1.schema.json](schemas/plugin-manifest-v1.schema.json) 和 [schemas/plugin-protocol-v1.schema.json](schemas/plugin-protocol-v1.schema.json)，现已记入 [TODO.md](TODO.md) 暂缓开发。当前代码库仍运行本节所述的 M3 原型。
+内置 [用量面板](plugins/usage-panel/) 通过标准库 Python 3 消费会话用量和账号额度，上报状态胶囊及两处面板视图。macOS 打包脚本将 `plugins/` 复制进应用资源目录。实际清单和协议见 [两份 v1 Schema](schemas/)，完整远景见 [PLUGIN_CONTRACT.md](PLUGIN_CONTRACT.md)。
 
 ### 2.5 桌面宿主原生扩展（`tether-app`）
 
@@ -89,7 +94,7 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 
 **网页通知和未读。** 宿主同时接收页面世界的 `window.Notification` 桥接事件和隔离内容世界的 DOM 观测事件，校验主框架及入口同源，并在短窗口内抑制同一 URL 的跨通道重复通知。DOM 观测器既监测停止按钮等生成状态由忙转闲，也在 IM 消息区建立初始基线，增量识别底部出现且已稳定的新收到气泡。观测会排除历史气泡、用户自发消息和发送回显。
 
-启用系统提醒后，窗口未激活或用户正在查看其他内容时，`UNUserNotificationCenter` 交付 CLI 完成、失败或网页回复提醒。点击提醒可打开对应的会话或大脑网页。原生通知需要从具有 Bundle ID 的 `.app` 启动并获得系统授权。「设置 → 系统提醒」提供开关和测试入口。网页未读与系统提醒开关独立，宿主按 `brain_id` 记录未读，只要还有未读大脑就在左侧「大脑网页」图标上显示红点。窗口激活并查看对应网页时清除该大脑的未读。
+启用系统提醒后，窗口未激活或用户正在查看其他内容时，`UNUserNotificationCenter` 交付 CLI 等待回答、等待确认、完成、失败及网页回复提醒。点击提醒可打开对应的会话或大脑网页。原生通知需要从具有 Bundle ID 的 `.app` 启动并获得系统授权。「设置 → 通用与对话」提供开关和测试入口，「执行器与权限」提供 macOS 权限检查和系统设置跳转。网页未读与系统提醒开关独立，宿主按 `brain_id` 记录未读，只要还有未读大脑就在左侧「大脑网页」图标上显示红点。窗口激活并查看对应网页时清除该大脑的未读。
 
 **富内容对话。** Markdown 通过 `RichBlockRegistry` 匹配 `RichBlockRenderer`，新增渲染器可注册到同一分派入口。内置 Mermaid 使用原生 GPUI 绘制流程图、状态图、类图、实体关系图和时序图。HTML 渲染器接受本地 HTML 文件的 `<agent-embed>` 引用、含本地路径的 `visualize` 内联指令、`html-widget` 与 `generative-ui` 代码块，以及带文档和交互标记的 `html` / `htm` 代码块。普通 HTML 示例保持代码显示。
 
@@ -121,5 +126,6 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 - `cargo clippy --workspace --all-targets -- -D warnings` 检查所有 Workspace target 的 lint。
 - `cargo test --workspace` 覆盖 SQLite、会话与执行器、MCP 回环及合成隧道、插件协议与子进程、桌面界面状态。
 - `cargo test -p tether-app --test webview_focus` 在 macOS 的 AppKit 主线程上验证真实 WebKit 的方向键、焦点恢复、WebContent 终止与刷新卡死恢复、隐藏网页 IM 增量通知，以及交互 HTML 的沙箱、测高、遮挡与放大窗生命周期。
+- 插件界面与 Python 子进程测试使用本机合成会话、用量和额度数据。账号额度未纳入真实 CLI 账号端到端验证。
 - **OpenAI Dot** 的本机与合成测试通过，另已使用真实账号验证云端桥接、大脑网页和 IM 新消息气泡触发 macOS 系统通知。
 - **Grok Bot** 已完成本机回环与合成测试，真实 Grok 账号的云端端到端验证待完成。

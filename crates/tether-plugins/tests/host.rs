@@ -18,7 +18,8 @@ const WAIT: Duration = Duration::from_secs(5);
 
 #[tokio::test]
 async fn python_example_renders_updates_reloads_and_stops() {
-    let host = PluginHost::discover_in(runtime(), [example_root()]);
+    let directory = tempfile::tempdir().unwrap();
+    let host = discover(runtime(), directory.path(), [example_root()]);
     assert!(host.discovery_issues().is_empty());
     assert!(host
         .list_plugins()
@@ -67,7 +68,7 @@ print('synthetic stderr', file=sys.stderr, flush=True)
 sys.exit(1)
 "#,
     );
-    let host = PluginHost::discover_in(runtime(), [example_root(), root.path().into()]);
+    let host = discover(runtime(), root.path(), [example_root(), root.path().into()]);
     let mut changes = host.subscribe();
     host.start_plugin(HELLO).await.unwrap();
     assert_example_render(&host, &mut changes, 0).await;
@@ -113,30 +114,31 @@ for raw in sys.stdin:
         print('{invalid', flush=True)
         for index in range(105):
             emit(type='log', level='info', message=str(index))
-        print(' ' * (1024 * 1024 + 1) + '{"type":"render","slot":"status_bar","root":{"kind":"text","value":"oversized"}}', flush=True)
+        print(' ' * (1024 * 1024 + 1) + '{"type":"render","slot":"settings_section","root":{"kind":"text","value":"oversized"}}', flush=True)
         emit(type='render', slot='right_panel', root={'kind': 'text', 'value': 'unlisted'})
         emit(type='start_session', workspace_id='WORKSPACE', runner_id='synthetic', prompt='插件指令')
-        emit(type='render', slot='status_bar', root={'kind': 'text', 'value': msg['plugin_id']})
+        emit(type='render', slot='settings_section', root={'kind': 'text', 'value': msg['plugin_id']})
     elif msg['type'] == 'session_event':
         emit(type='log', level='info', message='received event')
     elif msg['type'] == 'action':
-        emit(type='render', slot='status_bar', root={'kind': 'text', 'value': msg['payload']['value']})
+        emit(type='render', slot='settings_section', root={'kind': 'text', 'value': msg['payload']['value']})
     elif msg['type'] == 'shutdown':
         emit(type='log', level='info', message='received shutdown')
         break
 "#.replace("WORKSPACE", &workspace.id);
     let manifest = write_plugin(root.path(), "guarded", &script);
-    let host = PluginHost::discover_in(runtime.clone(), [root.path()]);
+    let host = discover(runtime.clone(), root.path(), [root.path()]);
     let mut changes = host.subscribe();
     host.start_plugin("guarded").await.unwrap();
     wait_render(&mut changes, "guarded").await;
     let first = host.snapshot("guarded").unwrap();
     assert_eq!(first.views.len(), 1);
     assert_eq!(
-        first.views[&PluginSlot::StatusBar],
+        first.views[&PluginSlot::SettingsSection],
         UiNode::Text {
             value: "guarded".into(),
-            muted: false
+            style: None,
+            tone: None,
         }
     );
     assert_eq!(first.logs.len(), 100);
@@ -144,7 +146,7 @@ for raw in sys.stdin:
     assert!(first
         .logs
         .iter()
-        .any(|log| log.message.contains("start_sessions")));
+        .any(|log| log.message.contains("drive_sessions")));
     assert!(first
         .logs
         .iter()
@@ -158,16 +160,17 @@ for raw in sys.stdin:
     wait_render(&mut changes, "guarded").await;
     let acted = host.snapshot("guarded").unwrap();
     assert_eq!(
-        acted.views[&PluginSlot::StatusBar],
+        acted.views[&PluginSlot::SettingsSection],
         UiNode::Text {
             value: "收到操作参数".into(),
-            muted: false
+            style: None,
+            tone: None,
         }
     );
     assert!(!acted.logs.iter().any(|log| log.message == "received event"));
 
     let updated = fs::read_to_string(&manifest).unwrap()
-        + "permissions = ['start_sessions', 'read_sessions']\n";
+        + "permissions = ['drive_sessions', 'read_sessions']\n";
     fs::write(&manifest, updated).unwrap();
     assert!(host.reload_all().await.is_empty());
     wait_render(&mut changes, "guarded").await;
@@ -205,16 +208,16 @@ import subprocess
 import sys
 import time
 child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(90)'])
-print(json.dumps({'type': 'render', 'slot': 'status_bar', 'root': {'kind': 'text', 'value': str(child.pid)}}), flush=True)
+print(json.dumps({'type': 'render', 'slot': 'settings_section', 'root': {'kind': 'text', 'value': str(child.pid)}}), flush=True)
 time.sleep(90)
 "#,
     );
-    let host = PluginHost::discover_in(runtime(), [root.path()]);
+    let host = discover(runtime(), root.path(), [root.path()]);
     let mut changes = host.subscribe();
     host.start_plugin("blocked").await.unwrap();
     wait_render(&mut changes, "blocked").await;
     let running = host.snapshot("blocked").unwrap();
-    let UiNode::Text { value, .. } = &running.views[&PluginSlot::StatusBar] else {
+    let UiNode::Text { value, .. } = &running.views[&PluginSlot::SettingsSection] else {
         panic!("测试插件未报告后代进程 ID");
     };
     let descendant = value.parse().unwrap();
@@ -224,6 +227,22 @@ time.sleep(90)
     assert_gone(running.pid.unwrap()).await;
     assert_gone(descendant).await;
     assert!(host.stop_all().await.is_empty());
+}
+
+fn discover(
+    runtime: Arc<TetherRuntime>,
+    data: &Path,
+    roots: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> PluginHost {
+    use tether_plugins::settings::{MemorySecretStore, PluginSettingsStore};
+    PluginHost::discover_in_with_settings(
+        runtime,
+        roots,
+        PluginSettingsStore::new(
+            data.join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    )
 }
 
 fn example_root() -> PathBuf {
@@ -255,11 +274,12 @@ fn write_plugin(root: &Path, id: &str, source: &str) -> PathBuf {
         &manifest,
         format!(
             r#"
+protocol_version = 1
 id = "{id}"
 name = "{id}"
 version = "0.1.0"
 entry = 'python3 "main script.py"'
-slots = ["status_bar"]
+slots = ["settings_section"]
 "#
         ),
     )
@@ -272,27 +292,27 @@ async fn assert_example_render(
     changes: &mut broadcast::Receiver<PluginHostEvent>,
     count: usize,
 ) {
-    wait_render(changes, HELLO).await;
+    wait_change(changes, HELLO, |change| {
+        *change == PluginChange::StatusItems
+    })
+    .await;
     let rendered = host.snapshot(HELLO).unwrap();
     assert!(
         matches!(&rendered.views[&PluginSlot::RightPanel], UiNode::Card { children, .. }
-        if children == &[
-            UiNode::Text { value: format!("已收到会话事件：{count} 条"), muted: false },
-            UiNode::Button { label: "刷新状态".into(), action_id: "refresh".into() },
-        ])
+        if matches!(&children[..],
+            [UiNode::Text { value, .. }, UiNode::Button { action_id, .. }]
+            if value == &format!("已收到会话事件：{count} 条") && action_id == "refresh"))
     );
+    assert_eq!(rendered.status_items.len(), 1);
     assert_eq!(
-        rendered.views[&PluginSlot::StatusBar],
-        UiNode::Badge {
-            label: format!("{count} 条会话事件"),
-            tone: None,
-        }
+        rendered.status_items[0].label,
+        format!("{count} 条会话事件")
     );
 }
 
 async fn wait_render(changes: &mut broadcast::Receiver<PluginHostEvent>, id: &str) {
     wait_change(changes, id, |change| {
-        *change == PluginChange::Render(PluginSlot::StatusBar)
+        *change == PluginChange::Render(PluginSlot::SettingsSection)
     })
     .await;
 }
@@ -364,4 +384,94 @@ impl AgentRunner for SyntheticRunner {
     fn terminal_handoff_command(&self, _: &str) -> Option<String> {
         None
     }
+}
+
+#[tokio::test]
+async fn settings_reach_the_plugin_and_keep_secrets_out_of_the_file_snapshot_and_logs() {
+    use tether_plugins::settings::{MemorySecretStore, PluginSecretStore, PluginSettingsStore};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let script = r#"
+import json
+import sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["type"] in ("init", "settings_updated"):
+        settings = msg["settings"]
+        print(json.dumps({"type": "log", "level": "info", "message": settings.get("token", "")}), flush=True)
+        value = settings["title"] + (":yes" if "token" in settings else ":no")
+        print(json.dumps({"type": "render", "slot": "settings_section", "root": {"kind":"text", "value":value}}), flush=True)
+    if msg["type"] == "shutdown":
+        break
+"#;
+    let manifest = write_plugin(root, "configured", script);
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest).unwrap()
+            + r#"
+[[settings]]
+key = "title"
+label = "标题"
+kind = "text"
+default = "默认"
+[[settings]]
+key = "token"
+label = "密钥"
+kind = "text"
+secret = true
+"#,
+    )
+    .unwrap();
+
+    let path = root.join("plugin-settings.json");
+    let secrets = Arc::new(MemorySecretStore::default());
+    let host = PluginHost::discover_in_with_settings(
+        runtime(),
+        [root],
+        PluginSettingsStore::new(&path, secrets.clone()),
+    );
+    let mut changes = host.subscribe();
+    host.start_plugin("configured").await.unwrap();
+    wait_render(&mut changes, "configured").await;
+    host.save_plugin_settings(
+        "configured",
+        [
+            ("title".into(), json!("已保存")),
+            ("token".into(), json!("synthetic-secret")),
+        ]
+        .into(),
+    )
+    .unwrap();
+    wait_render(&mut changes, "configured").await;
+    let snapshot = host.snapshot("configured").unwrap();
+    assert!(
+        matches!(&snapshot.views[&PluginSlot::SettingsSection], UiNode::Text { value, .. } if value == "已保存:yes")
+    );
+    assert_eq!(snapshot.settings_values["token"], true);
+    assert!(!snapshot
+        .logs
+        .iter()
+        .any(|log| log.message.contains("synthetic-secret")));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap(),
+        json!({"configured":{"title":"已保存"}})
+    );
+    assert_eq!(
+        secrets.get("plugin:configured:token").unwrap().as_deref(),
+        Some("synthetic-secret")
+    );
+
+    host.reload_plugin("configured").await.unwrap();
+    wait_render(&mut changes, "configured").await;
+    assert!(
+        matches!(&host.snapshot("configured").unwrap().views[&PluginSlot::SettingsSection], UiNode::Text { value, .. } if value == "已保存:yes")
+    );
+    host.clear_plugin_setting("configured", "token").unwrap();
+    wait_render(&mut changes, "configured").await;
+    assert_eq!(
+        host.snapshot("configured").unwrap().settings_values["token"],
+        false
+    );
+    assert!(secrets.get("plugin:configured:token").unwrap().is_none());
+    assert!(host.stop_all().await.is_empty());
 }

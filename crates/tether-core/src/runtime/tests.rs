@@ -11,6 +11,7 @@ enum Finish {
     Success,
     Fail,
     Panic,
+    Usage(Box<SessionUsage>),
     AcceptSteer,
     RejectSteer,
     Ask(mpsc::Sender<mpsc::Receiver<UserQuestionResponse>>),
@@ -101,6 +102,7 @@ impl AgentRunner for MockRunner {
                 }
                 Ok(Finish::Fail) => return Err(RunnerError::Runtime("测试失败".into())),
                 Ok(Finish::Panic) => panic!("测试 Runner 异常退出"),
+                Ok(Finish::Usage(usage)) => emit(RunnerEvent::UsageUpdated(*usage))?,
                 Ok(Finish::AcceptSteer) => {
                     emit(RunnerEvent::SteerAccepted(control.try_pop_steer().unwrap()))?;
                 }
@@ -1348,4 +1350,59 @@ fn updates_a_workspace_default_runner_without_rewriting_its_legacy_access_mode()
     assert!(runtime.list_workspaces().unwrap()[0]
         .default_runner
         .is_none());
+}
+
+#[test]
+fn usage_is_readable_while_streaming_and_persists_with_terminal_event() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("tether.db");
+    let runtime = TetherRuntime::new(SqliteStore::open(&db).unwrap()).unwrap();
+    let (started, calls) = mpsc::channel();
+    runtime.register_runner(Arc::new(MockRunner(started, false, false)));
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            "mock",
+            SessionOrigin::Local,
+            "用量测试",
+            None,
+            None,
+        )
+        .unwrap();
+    let events = runtime.subscribe();
+    runtime
+        .send_prompt(&session.id, "本地", "检查用量")
+        .unwrap();
+    let call = calls.recv_timeout(WAIT).unwrap();
+    let usage = SessionUsage {
+        context: Some(crate::ContextUsage {
+            used_tokens: 75,
+            window_tokens: None,
+        }),
+        updated_at_ms: 1234,
+        ..SessionUsage::default()
+    };
+    call.finish
+        .send(Finish::Usage(Box::new(usage.clone())))
+        .unwrap();
+    next_event(&events, |event| {
+        matches!(event,
+            RuntimeEvent::UsageUpdated { session_id, usage: update } if session_id == &session.id && update == &usage
+        )
+    });
+    assert_eq!(runtime.session_usage(&session.id), Some(usage.clone()));
+    assert!(SqliteStore::open(&db)
+        .unwrap()
+        .session_usages()
+        .unwrap()
+        .is_empty());
+    call.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &session.id, SessionStatus::Completed);
+    let reopened = TetherRuntime::new(SqliteStore::open(&db).unwrap()).unwrap();
+    assert_eq!(reopened.session_usage(&session.id), Some(usage));
+    reopened.delete_session(&session.id).unwrap();
+    assert!(reopened.all_session_usages().is_empty());
 }

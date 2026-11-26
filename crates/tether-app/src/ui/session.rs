@@ -1508,6 +1508,7 @@ impl TetherWindow {
                                 ),
                         ),
                     )
+                    .children(self.composer_footer(cx))
                     .relative()
                     .children(toast.map(|toast| {
                         div()

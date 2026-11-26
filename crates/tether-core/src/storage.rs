@@ -1,7 +1,10 @@
-use crate::{AccessMode, Session, SessionEvent, SessionOrigin, SessionStatus, Workspace};
+use crate::{
+    AccessMode, Session, SessionEvent, SessionOrigin, SessionStatus, SessionUsage, Workspace,
+};
 use rusqlite::{params, types::Type, Connection, OptionalExtension, Row};
 use serde::de::{value::StrDeserializer, DeserializeOwned};
 use std::{
+    collections::HashMap,
     env, fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -50,7 +53,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     thinking_level TEXT,
     unread INTEGER NOT NULL,
     created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL
+    updated_at_ms INTEGER NOT NULL,
+    usage_json TEXT
 );
 CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at_ms DESC, id);
 CREATE INDEX IF NOT EXISTS sessions_workspace_updated
@@ -113,6 +117,17 @@ impl SqliteStore {
     fn initialize(db: Connection) -> Result<Self, StoreError> {
         db.pragma_update(None, "foreign_keys", true)?;
         db.execute_batch(SCHEMA)?;
+        let transaction = db.unchecked_transaction()?;
+        let has_usage: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'usage_json')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_usage {
+            transaction.execute("ALTER TABLE sessions ADD COLUMN usage_json TEXT", [])?;
+        }
+        transaction.commit()?;
+
         Ok(Self { db })
     }
 
@@ -274,14 +289,29 @@ impl SqliteStore {
         )?)
     }
 
+    pub(crate) fn session_usages(&self) -> Result<HashMap<String, SessionUsage>, StoreError> {
+        let mut query = self
+            .db
+            .prepare("SELECT id, usage_json FROM sessions WHERE usage_json IS NOT NULL")?;
+        let usages = query.query_map([], |row| Ok((row.get(0)?, read_json(row, 1)?)))?;
+        Ok(usages.collect::<Result<_, _>>()?)
+    }
+
     pub(crate) fn record_event(
         &mut self,
         session: &Session,
         event: &SessionEvent,
+        usage: Option<&SessionUsage>,
     ) -> Result<(), StoreError> {
         let transaction = self.db.transaction()?;
         write_session_update(&transaction, session)?;
         insert_event(&transaction, event)?;
+        if let Some(usage) = usage {
+            transaction.execute(
+                "UPDATE sessions SET usage_json = ?2 WHERE id = ?1",
+                params![session.id, serde_json::to_string(usage)?],
+            )?;
+        }
         transaction.commit()?;
         Ok(())
     }

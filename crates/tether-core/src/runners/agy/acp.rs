@@ -1,9 +1,10 @@
 use super::{resolve_model, split_model_effort};
 use crate::runners::ApprovalReplies;
 use crate::{
-    process::CliProcess, proxy::child_proxy_environment, ApprovalDecision, ApprovalOption,
-    PermissionMode, RunnerApprovalRequest, RunnerControl, RunnerError, RunnerEvent, RunnerOutcome,
-    RunnerQuestionRequest, RunnerRequest, SessionEventKind, UserQuestion, UserQuestionOption,
+    process::CliProcess, proxy::child_proxy_environment, storage::now_ms, ApprovalDecision,
+    ApprovalOption, ContextUsage, PermissionMode, RunnerApprovalRequest, RunnerControl,
+    RunnerError, RunnerEvent, RunnerOutcome, RunnerQuestionRequest, RunnerRequest,
+    SessionEventKind, SessionUsage, TokenBreakdown, UserQuestion, UserQuestionOption,
     UserQuestionResponse,
 };
 use serde::Deserialize;
@@ -391,7 +392,12 @@ fn drive_session(
     )?;
 
     let mut session_id = request.external_session_id.clone();
-    let mut turn = Turn::default();
+    let mut turn = Turn {
+        usage: control.previous_usage.clone().unwrap_or_default(),
+        ..Turn::default()
+    };
+    turn.usage.model = None;
+    turn.usage.context = None;
     let mut cancel_deadline = None;
     loop {
         let cancelled = cancellation.is_cancelled();
@@ -542,14 +548,20 @@ fn drive_session(
                     }}),
                 )?;
             }
-            (Some("session/update"), None)
-                if pending == Request::Prompt && cancel_deadline.is_none() =>
-            {
-                turn.update(&message.params["update"], emit)?;
+            (Some("session/update"), None) if pending == Request::Prompt => {
+                let update = &message.params["update"];
+                let is_usage = update["sessionUpdate"] == "usage_update";
+                let belongs_to_session = message.params["sessionId"]
+                    .as_str()
+                    .is_none_or(|id| Some(id) == session_id.as_deref());
+                if belongs_to_session && (cancel_deadline.is_none() || is_usage) {
+                    turn.update(update, emit)?;
+                }
             }
             (None, Some(id)) if id.as_u64() == Some(pending as u64) => {
                 if cancel_deadline.is_some() {
                     if pending == Request::Prompt {
+                        turn.finish_usage(&message.result["usage"], emit)?;
                         return Ok(RunnerOutcome::Cancelled);
                     }
                     continue;
@@ -615,6 +627,7 @@ fn drive_session(
                             emit(RunnerEvent::ExternalSessionId(sid.into()))?;
                             let (resolved_model, mut thinking_level) =
                                 resolved_options(&message.result, model_thinking_levels);
+                            turn.usage.model = resolved_model.clone();
                             if model.is_some_and(|requested| {
                                 resolved_model.as_deref() != Some(requested)
                             }) {
@@ -643,12 +656,11 @@ fn drive_session(
                                 continue;
                             }
                         }
-                        if matches!(pending, Request::Model | Request::LegacyModel)
-                            && request.thinking_level.is_none()
-                        {
+                        if matches!(pending, Request::Model | Request::LegacyModel) {
                             let (model, thinking_level) =
                                 resolved_options(&message.result, model_thinking_levels);
-                            if thinking_level.is_some() {
+                            turn.usage.model = model.clone().or_else(|| request.model.clone());
+                            if request.thinking_level.is_none() && thinking_level.is_some() {
                                 emit(RunnerEvent::ResolvedOptions {
                                     model,
                                     thinking_level,
@@ -702,6 +714,7 @@ fn drive_session(
                         }
                     }
                     Request::Prompt => {
+                        turn.finish_usage(&message.result["usage"], emit)?;
                         return if message.result["stopReason"] == "cancelled" {
                             Ok(RunnerOutcome::Cancelled)
                         } else {
@@ -779,6 +792,7 @@ fn send_rpc(mut input: impl Write, message: Value) -> Result<(), RunnerError> {
 
 #[derive(Default)]
 struct Turn {
+    usage: SessionUsage,
     summary: String,
     tools: HashMap<String, ToolCall>,
     changed_files: BTreeSet<String>,
@@ -794,12 +808,55 @@ struct ToolCall {
 }
 
 impl Turn {
+    fn publish_usage(
+        &mut self,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<(), RunnerError> {
+        self.usage.updated_at_ms = now_ms();
+        emit(RunnerEvent::UsageUpdated(self.usage.clone()))
+    }
+
+    fn finish_usage(
+        &mut self,
+        usage: &Value,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<(), RunnerError> {
+        // agy 的 inputTokens 已包含缓存读取，cachedReadTokens 是其中的命中量。
+        let last = TokenBreakdown {
+            input_tokens: usage["inputTokens"].as_u64(),
+            cached_input_tokens: usage["cachedReadTokens"].as_u64(),
+            cache_write_tokens: usage["cachedWriteTokens"].as_u64(),
+            output_tokens: usage["outputTokens"].as_u64(),
+            reasoning_tokens: usage["thoughtTokens"].as_u64(),
+            total_tokens: usage["totalTokens"].as_u64(),
+        };
+        if last != TokenBreakdown::default() {
+            self.usage.session_total = Some(match self.usage.session_total.take() {
+                Some(total) => total.checked_sum(&last),
+                None => last.clone(),
+            });
+            self.usage.last_turn = Some(last);
+            self.publish_usage(emit)?;
+        }
+        Ok(())
+    }
+
     fn update(
         &mut self,
         update: &Value,
         emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
     ) -> Result<(), RunnerError> {
         let kind = match update["sessionUpdate"].as_str() {
+            Some("usage_update") => {
+                if let Some(used_tokens) = update["used"].as_u64() {
+                    self.usage.context = Some(ContextUsage {
+                        used_tokens,
+                        window_tokens: update["size"].as_u64(),
+                    });
+                    self.publish_usage(emit)?;
+                }
+                return Ok(());
+            }
             Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
                 let Some(text) = update["content"]["text"].as_str() else {
                     return Ok(());

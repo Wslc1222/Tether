@@ -1,0 +1,324 @@
+//! 插件设置由宿主托管，普通值和密钥使用独立存储。
+
+use crate::{PluginManifest, SettingKind};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    env, fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use tether_core::TetherRuntime;
+use thiserror::Error;
+
+pub(crate) type Settings = BTreeMap<String, Value>;
+type SettingsFile = BTreeMap<String, Settings>;
+
+#[derive(Debug, Error)]
+pub enum PluginSettingsError {
+    #[error("无法读写插件设置（{0}）")]
+    Io(#[from] io::Error),
+    #[error("插件设置文件 JSON 无效")]
+    Json(#[from] serde_json::Error),
+    #[error("无法访问插件 Keychain（{0}）")]
+    Keychain(String),
+    #[error("未知的插件设置 {0}")]
+    UnknownField(String),
+    #[error("插件设置 {0} 的值无效或缺失")]
+    InvalidValue(String),
+}
+
+pub trait PluginSecretStore: Send + Sync {
+    fn get(&self, account: &str) -> Result<Option<String>, PluginSettingsError>;
+    fn set(&self, account: &str, value: &str) -> Result<(), PluginSettingsError>;
+    fn delete(&self, account: &str) -> Result<(), PluginSettingsError>;
+}
+
+#[derive(Default)]
+pub struct MemorySecretStore(Mutex<BTreeMap<String, String>>);
+
+impl PluginSecretStore for MemorySecretStore {
+    fn get(&self, account: &str) -> Result<Option<String>, PluginSettingsError> {
+        Ok(self.0.lock().unwrap().get(account).cloned())
+    }
+
+    fn set(&self, account: &str, value: &str) -> Result<(), PluginSettingsError> {
+        self.0.lock().unwrap().insert(account.into(), value.into());
+        Ok(())
+    }
+
+    fn delete(&self, account: &str) -> Result<(), PluginSettingsError> {
+        self.0.lock().unwrap().remove(account);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct MacOsKeychainStore;
+
+#[cfg(target_os = "macos")]
+const SERVICE: &str = "dev.tether.plugins";
+#[cfg(target_os = "macos")]
+const ITEM_NOT_FOUND: i32 = -25300;
+
+#[cfg(target_os = "macos")]
+impl PluginSecretStore for MacOsKeychainStore {
+    fn get(&self, account: &str) -> Result<Option<String>, PluginSettingsError> {
+        match security_framework::passwords::get_generic_password(SERVICE, account) {
+            Ok(value) => String::from_utf8(value)
+                .map(Some)
+                .map_err(|_| PluginSettingsError::Keychain("凭据不是 UTF-8 文本".into())),
+            Err(error) if error.code() == ITEM_NOT_FOUND => Ok(None),
+            Err(error) => Err(keychain_error(error)),
+        }
+    }
+
+    fn set(&self, account: &str, value: &str) -> Result<(), PluginSettingsError> {
+        security_framework::passwords::set_generic_password(SERVICE, account, value.as_bytes())
+            .map_err(keychain_error)
+    }
+
+    fn delete(&self, account: &str) -> Result<(), PluginSettingsError> {
+        match security_framework::passwords::delete_generic_password(SERVICE, account) {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == ITEM_NOT_FOUND => Ok(()),
+            Err(error) => Err(keychain_error(error)),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_error(error: security_framework::base::Error) -> PluginSettingsError {
+    PluginSettingsError::Keychain(format!("OSStatus {}", error.code()))
+}
+
+#[cfg(not(target_os = "macos"))]
+impl PluginSecretStore for MacOsKeychainStore {
+    fn get(&self, _: &str) -> Result<Option<String>, PluginSettingsError> {
+        Ok(None)
+    }
+
+    fn set(&self, _: &str, _: &str) -> Result<(), PluginSettingsError> {
+        Err(PluginSettingsError::Keychain(
+            "当前平台没有 macOS Keychain".into(),
+        ))
+    }
+
+    fn delete(&self, _: &str) -> Result<(), PluginSettingsError> {
+        Ok(())
+    }
+}
+
+pub struct PluginSettingsStore {
+    path: PathBuf,
+    secrets: Arc<dyn PluginSecretStore>,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) cache_dir: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl Default for PluginSettingsStore {
+    fn default() -> Self {
+        let secrets = Arc::new(MacOsKeychainStore);
+        if let Some(path) =
+            env::var_os("TETHER_PLUGIN_SETTINGS_PATH").filter(|path| !path.is_empty())
+        {
+            return Self::new(PathBuf::from(path), secrets);
+        }
+        let data_dir = data_root();
+        Self {
+            path: data_dir.join("plugin-settings.json"),
+            secrets,
+            data_dir: data_dir.join("plugins"),
+            cache_dir: cache_root().join("plugins"),
+            lock: Mutex::new(()),
+        }
+    }
+}
+
+pub(crate) fn data_root() -> PathBuf {
+    env::home_dir()
+        .unwrap_or_else(env::temp_dir)
+        .join(".local/share/tether")
+}
+
+pub(crate) fn cache_root() -> PathBuf {
+    env::home_dir()
+        .unwrap_or_else(env::temp_dir)
+        .join(".cache/tether")
+}
+
+impl PluginSettingsStore {
+    pub fn new(path: impl Into<PathBuf>, secrets: Arc<dyn PluginSecretStore>) -> Self {
+        let path = path.into();
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        Self {
+            data_dir: parent.join("plugin-data"),
+            cache_dir: parent.join("plugin-cache"),
+            path,
+            secrets,
+            lock: Mutex::new(()),
+        }
+    }
+
+    fn read(&self) -> Result<SettingsFile, PluginSettingsError> {
+        match fs::read(&self.path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SettingsFile::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn write(&self, file: &SettingsFile) -> Result<(), PluginSettingsError> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut output = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(output.as_file_mut(), file)?;
+        output.persist(&self.path).map_err(|error| error.error)?;
+        Ok(())
+    }
+
+    pub(crate) fn load(&self, manifest: &PluginManifest) -> Result<Settings, PluginSettingsError> {
+        let _lock = self.lock.lock().unwrap();
+        self.effective(manifest, self.read()?.get(&manifest.id))
+    }
+
+    fn effective(
+        &self,
+        manifest: &PluginManifest,
+        saved: Option<&Settings>,
+    ) -> Result<Settings, PluginSettingsError> {
+        let mut settings = Settings::new();
+        for field in &manifest.settings {
+            let value = if field.secret {
+                self.secrets
+                    .get(&format!("plugin:{}:{}", manifest.id, field.key))?
+                    .map(Value::String)
+            } else {
+                saved
+                    .and_then(|values| values.get(&field.key))
+                    .filter(|value| field.accepts(value))
+                    .cloned()
+                    .or_else(|| field.default.clone())
+            };
+            if let Some(value) = value {
+                settings.insert(field.key.clone(), value);
+            }
+        }
+        Ok(settings)
+    }
+
+    pub(crate) fn update(
+        &self,
+        manifest: &PluginManifest,
+        runtime: &TetherRuntime,
+        updates: Settings,
+        clear: Option<&str>,
+    ) -> Result<Settings, PluginSettingsError> {
+        let _lock = self.lock.lock().unwrap();
+        let mut file = self.read()?;
+        let saved = file.entry(manifest.id.clone()).or_default();
+        let mut effective = self.effective(manifest, Some(saved))?;
+        let mut secret_changes = Vec::new();
+        let mut file_changed = false;
+        for (key, value) in updates
+            .into_iter()
+            .chain(clear.map(|key| (key.into(), Value::Null)))
+        {
+            let field = manifest
+                .settings
+                .iter()
+                .find(|field| field.key == key)
+                .ok_or_else(|| PluginSettingsError::UnknownField(key.clone()))?;
+            if clear.is_none()
+                && (!field.accepts(&value)
+                    || match field.kind {
+                        SettingKind::Runner => !runtime
+                            .runners()
+                            .iter()
+                            .any(|runner| value.as_str() == Some(&runner.id)),
+                        SettingKind::Workspace => !runtime
+                            .list_workspaces()
+                            .map_err(io::Error::other)?
+                            .iter()
+                            .any(|workspace| value.as_str() == Some(&workspace.id)),
+                        _ => false,
+                    })
+            {
+                return Err(PluginSettingsError::InvalidValue(key));
+            }
+            if field.secret {
+                secret_changes.push((
+                    format!("plugin:{}:{key}", manifest.id),
+                    effective
+                        .get(&key)
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    value.as_str().map(str::to_owned),
+                ));
+                file_changed |= saved.remove(&key).is_some();
+            } else if clear.is_some() {
+                file_changed |= saved.remove(&key).is_some();
+            } else {
+                file_changed |= saved.insert(key.clone(), value.clone()).as_ref() != Some(&value);
+            }
+            if clear.is_some() {
+                effective.remove(&key);
+                if let Some(default) = &field.default {
+                    effective.insert(key, default.clone());
+                }
+            } else {
+                effective.insert(key, value);
+            }
+        }
+        if clear.is_none() {
+            for field in &manifest.settings {
+                if field.required
+                    && !effective
+                        .get(&field.key)
+                        .is_some_and(|value| field.accepts(value))
+                {
+                    return Err(PluginSettingsError::InvalidValue(field.key.clone()));
+                }
+            }
+        }
+
+        let write_secret = |account: &str, value: Option<&str>| match value {
+            Some(value) => self.secrets.set(account, value),
+            None => self.secrets.delete(account),
+        };
+        let mut applied = 0;
+        let result = (|| {
+            for (account, _, value) in &secret_changes {
+                write_secret(account, value.as_deref())?;
+                applied += 1;
+            }
+            if file_changed {
+                self.write(&file)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            for (account, original, _) in secret_changes[..applied].iter().rev() {
+                write_secret(account, original.as_deref())?;
+            }
+            return Err(error);
+        }
+        Ok(effective)
+    }
+}
+
+pub(crate) fn visible_settings(manifest: &PluginManifest, effective: &Settings) -> Settings {
+    let mut visible = effective.clone();
+    for field in manifest.settings.iter().filter(|field| field.secret) {
+        visible.insert(
+            field.key.clone(),
+            Value::Bool(effective.contains_key(&field.key)),
+        );
+    }
+    visible
+}

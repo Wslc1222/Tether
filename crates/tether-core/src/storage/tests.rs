@@ -203,7 +203,7 @@ fn preserves_append_order_and_rolls_back_session_update_on_event_conflict() {
     );
 
     session.status = SessionStatus::Running;
-    assert!(store.record_event(&session, &events[0]).is_err());
+    assert!(store.record_event(&session, &events[0], None).is_err());
     assert_eq!(
         store.get_session(&session.id).unwrap().unwrap().status,
         SessionStatus::Idle
@@ -243,4 +243,14 @@ fn reopens_wal_database_and_recovers_only_running_sessions() {
     let completed = runtime.get_session("done").unwrap().unwrap();
     assert_eq!(completed.status, SessionStatus::Completed);
     assert_eq!(completed.updated_at_ms, 10);
+}
+
+#[test]
+fn opens_a_database_created_before_session_usage() {
+    let database = Connection::open_in_memory().unwrap();
+    database
+        .execute_batch(&SCHEMA.replace(",\n    usage_json TEXT", ""))
+        .unwrap();
+    let store = SqliteStore::initialize(database).unwrap();
+    assert!(store.session_usages().unwrap().is_empty());
 }

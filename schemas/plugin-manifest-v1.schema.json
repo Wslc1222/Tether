@@ -1,24 +1,17 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tether.local/schemas/plugin-manifest-v1.schema.json",
-  "title": "Tether plugin.toml v1（解析为 JSON 后）",
-  "description": "跨字段引用（槽位与入口关联、入口 ID 全局唯一、设置键唯一等）以 PLUGIN_CONTRACT.md 第 2.4 节为准。",
+  "title": "Tether 插件清单 v1",
+  "description": "plugin.toml 转为 JSON 后的核心子集。启动命令、设置范围、引用和 ID 唯一性由宿主校验。",
   "type": "object",
-  "required": [
-    "id",
-    "name",
-    "version",
-    "protocol_version",
-    "slots"
-  ],
   "properties": {
     "id": {
-      "$ref": "#/$defs/PluginId"
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]+$"
     },
     "name": {
       "type": "string",
-      "pattern": "\\S",
-      "maxLength": 64
+      "pattern": "\\S"
     },
     "version": {
       "type": "string",
@@ -31,37 +24,18 @@
       "type": "string",
       "pattern": "\\S"
     },
-    "description": {
-      "type": "string",
-      "maxLength": 280
-    },
-    "author": {
-      "type": "string",
-      "pattern": "\\S"
-    },
-    "homepage": {
-      "type": "string",
-      "pattern": "^https?://\\S+$"
-    },
-    "icon": {
-      "$ref": "#/$defs/IconName"
-    },
-    "min_host_version": {
-      "type": "string",
-      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
-    },
-    "activation": {
-      "enum": [
-        "startup",
-        "on_demand"
-      ]
-    },
     "slots": {
       "type": "array",
       "items": {
         "$ref": "#/$defs/Slot"
       },
       "uniqueItems": true
+    },
+    "description": {
+      "type": "string"
+    },
+    "icon": {
+      "type": "string"
     },
     "popover_size": {
       "enum": [
@@ -73,228 +47,54 @@
     "permissions": {
       "type": "array",
       "items": {
-        "$ref": "#/$defs/Permission"
+        "enum": [
+          "read_sessions",
+          "read_session_content",
+          "read_runners",
+          "read_accounts",
+          "read_workspaces",
+          "drive_sessions",
+          "ui_effects"
+        ]
       },
       "uniqueItems": true
     },
     "entries": {
-      "$ref": "#/$defs/Entries"
-    },
-    "menus": {
-      "$ref": "#/$defs/Menus"
+      "type": "object",
+      "properties": {
+        "composer_footer": {
+          "type": "boolean"
+        },
+        "header_actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HeaderAction"
+          },
+          "maxItems": 2
+        }
+      },
+      "additionalProperties": false
     },
     "settings": {
       "type": "array",
       "items": {
-        "$ref": "#/$defs/FieldSpec"
+        "$ref": "#/$defs/SettingField"
       },
       "maxItems": 32
-    },
-    "mcp": {
-      "$ref": "#/$defs/Mcp"
-    },
-    "runners": {
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/RunnerContribution"
-      },
-      "minItems": 1,
-      "maxItems": 4
     }
   },
   "additionalProperties": false,
+  "required": [
+    "id",
+    "name",
+    "version",
+    "protocol_version",
+    "entry",
+    "slots"
+  ],
   "allOf": [
     {
       "if": {
-        "not": {
-          "required": [
-            "entry"
-          ]
-        }
-      },
-      "then": {
-        "properties": {
-          "slots": {
-            "maxItems": 0
-          }
-        },
-        "required": [
-          "runners"
-        ],
-        "allOf": [
-          {
-            "not": {
-              "required": [
-                "entries"
-              ]
-            }
-          },
-          {
-            "not": {
-              "required": [
-                "menus"
-              ]
-            }
-          },
-          {
-            "not": {
-              "required": [
-                "permissions"
-              ]
-            }
-          },
-          {
-            "not": {
-              "required": [
-                "settings"
-              ]
-            }
-          },
-          {
-            "not": {
-              "required": [
-                "mcp"
-              ]
-            }
-          },
-          {
-            "not": {
-              "required": [
-                "popover_size"
-              ]
-            }
-          },
-          {
-            "not": {
-              "required": [
-                "activation"
-              ]
-            }
-          }
-        ]
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "permissions": {
-            "contains": {
-              "const": "serve_mcp"
-            }
-          }
-        },
-        "required": [
-          "permissions"
-        ]
-      },
-      "then": {
-        "required": [
-          "mcp"
-        ]
-      },
-      "else": {
-        "not": {
-          "required": [
-            "mcp"
-          ]
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "permissions": {
-            "contains": {
-              "const": "read_session_content"
-            }
-          }
-        },
-        "required": [
-          "permissions"
-        ]
-      },
-      "then": {
-        "properties": {
-          "permissions": {
-            "contains": {
-              "const": "read_sessions"
-            }
-          }
-        },
-        "required": [
-          "permissions"
-        ]
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "entries": {
-            "properties": {
-              "session_tags": {
-                "const": true
-              }
-            },
-            "required": [
-              "session_tags"
-            ]
-          }
-        },
-        "required": [
-          "entries"
-        ]
-      },
-      "then": {
-        "properties": {
-          "permissions": {
-            "contains": {
-              "const": "read_sessions"
-            }
-          }
-        },
-        "required": [
-          "permissions"
-        ]
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "entries": {
-            "properties": {
-              "turn_annotations": {
-                "const": true
-              }
-            },
-            "required": [
-              "turn_annotations"
-            ]
-          }
-        },
-        "required": [
-          "entries"
-        ]
-      },
-      "then": {
-        "properties": {
-          "permissions": {
-            "contains": {
-              "const": "read_sessions"
-            }
-          }
-        },
-        "required": [
-          "permissions"
-        ]
-      }
-    },
-    {
-      "if": {
-        "required": [
-          "popover_size"
-        ]
-      },
-      "then": {
         "properties": {
           "slots": {
             "contains": {
@@ -302,628 +102,106 @@
             }
           }
         }
+      },
+      "then": {
+        "required": [
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "required": [
+              "header_actions"
+            ],
+            "properties": {
+              "header_actions": {
+                "contains": {
+                  "type": "object",
+                  "required": [
+                    "mode"
+                  ],
+                  "properties": {
+                    "mode": {
+                      "const": "popover"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "not": {
+          "required": [
+            "entries"
+          ],
+          "properties": {
+            "entries": {
+              "required": [
+                "header_actions"
+              ],
+              "properties": {
+                "header_actions": {
+                  "contains": {
+                    "type": "object",
+                    "required": [
+                      "mode"
+                    ],
+                    "properties": {
+                      "mode": {
+                        "const": "popover"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     {
       "if": {
-        "properties": {
-          "activation": {
-            "const": "on_demand"
-          }
-        },
         "required": [
-          "activation"
-        ]
+          "permissions"
+        ],
+        "properties": {
+          "permissions": {
+            "contains": {
+              "const": "read_session_content"
+            }
+          }
+        }
       },
       "then": {
-        "allOf": [
-          {
-            "not": {
-              "properties": {
-                "permissions": {
-                  "contains": {
-                    "const": "serve_mcp"
-                  }
-                }
-              },
-              "required": [
-                "permissions"
-              ]
-            }
-          },
-          {
-            "not": {
-              "properties": {
-                "entries": {
-                  "anyOf": [
-                    {
-                      "properties": {
-                        "composer_footer": {
-                          "const": true
-                        }
-                      },
-                      "required": [
-                        "composer_footer"
-                      ]
-                    },
-                    {
-                      "properties": {
-                        "session_tags": {
-                          "const": true
-                        }
-                      },
-                      "required": [
-                        "session_tags"
-                      ]
-                    },
-                    {
-                      "properties": {
-                        "turn_annotations": {
-                          "const": true
-                        }
-                      },
-                      "required": [
-                        "turn_annotations"
-                      ]
-                    }
-                  ]
-                }
-              },
-              "required": [
-                "entries"
-              ]
+        "properties": {
+          "permissions": {
+            "contains": {
+              "const": "read_sessions"
             }
           }
-        ]
+        }
       }
     }
   ],
   "$defs": {
-    "Identifier": {
-      "type": "string",
-      "pattern": "\\S",
-      "maxLength": 256
-    },
-    "LocalName": {
-      "type": "string",
-      "pattern": "^[a-zA-Z0-9_-]+$",
-      "minLength": 1,
-      "maxLength": 64
-    },
-    "PluginId": {
-      "type": "string",
-      "pattern": "^[a-zA-Z0-9_-]+$",
-      "minLength": 1,
-      "maxLength": 64
-    },
-    "IconName": {
-      "type": "string",
-      "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$",
-      "maxLength": 64
-    },
-    "TimestampMs": {
-      "type": "integer",
-      "minimum": 0
-    },
     "Slot": {
       "enum": [
         "popover",
         "right_panel",
-        "main_view",
         "settings_section"
       ]
     },
-    "Theme": {
-      "enum": [
-        "light",
-        "dark"
-      ]
-    },
-    "Tone": {
-      "enum": [
-        "default",
-        "info",
-        "success",
-        "warning",
-        "danger"
-      ]
-    },
-    "TextTone": {
-      "enum": [
-        "default",
-        "muted",
-        "info",
-        "success",
-        "warning",
-        "danger"
-      ]
-    },
-    "ActionTone": {
-      "enum": [
-        "default",
-        "primary",
-        "danger",
-        "ghost"
-      ]
-    },
-    "Gap": {
-      "enum": [
-        "none",
-        "xs",
-        "sm",
-        "md",
-        "lg"
-      ]
-    },
-    "Height": {
-      "enum": [
-        "xs",
-        "sm",
-        "md",
-        "lg",
-        "xl"
-      ]
-    },
-    "SettingValue": {
-      "oneOf": [
-        {
-          "type": "string"
-        },
-        {
-          "type": "number"
-        },
-        {
-          "type": "boolean"
-        },
-        {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      ]
-    },
-    "Settings": {
-      "type": "object",
-      "propertyNames": {
-        "pattern": "^[a-zA-Z0-9_-]+$",
-        "minLength": 1
-      },
-      "additionalProperties": {
-        "$ref": "#/$defs/SettingValue"
-      }
-    },
-    "FieldOption": {
-      "type": "object",
-      "required": [
-        "value",
-        "label"
-      ],
-      "properties": {
-        "value": {
-          "type": "string",
-          "pattern": "\\S"
-        },
-        "label": {
-          "type": "string",
-          "pattern": "\\S"
-        }
-      },
-      "additionalProperties": false
-    },
-    "FieldSpec": {
-      "type": "object",
-      "required": [
-        "key",
-        "label",
-        "kind"
-      ],
-      "properties": {
-        "key": {
-          "$ref": "#/$defs/LocalName"
-        },
-        "label": {
-          "type": "string",
-          "pattern": "\\S"
-        },
-        "kind": {
-          "enum": [
-            "text",
-            "textarea",
-            "number",
-            "boolean",
-            "select",
-            "multi_select",
-            "path",
-            "workspace",
-            "runner",
-            "brain"
-          ]
-        },
-        "description": {
-          "type": "string"
-        },
-        "group": {
-          "type": "string",
-          "pattern": "\\S"
-        },
-        "secret": {
-          "type": "boolean"
-        },
-        "required": {
-          "type": "boolean"
-        },
-        "default": {
-          "$ref": "#/$defs/SettingValue"
-        },
-        "options": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/FieldOption"
-          },
-          "minItems": 1,
-          "maxItems": 64
-        },
-        "placeholder": {
-          "type": "string"
-        },
-        "min": {
-          "type": "number"
-        },
-        "max": {
-          "type": "number"
-        },
-        "step": {
-          "type": "number",
-          "exclusiveMinimum": 0
-        },
-        "path_kind": {
-          "enum": [
-            "file",
-            "directory"
-          ]
-        }
-      },
-      "additionalProperties": false,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "select",
-                  "multi_select"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          "then": {
-            "required": [
-              "options"
-            ]
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "text",
-                  "textarea",
-                  "number",
-                  "boolean",
-                  "path",
-                  "workspace",
-                  "runner",
-                  "brain"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          "then": {
-            "not": {
-              "required": [
-                "options"
-              ]
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "text",
-                  "textarea",
-                  "boolean",
-                  "select",
-                  "multi_select",
-                  "path",
-                  "workspace",
-                  "runner",
-                  "brain"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          "then": {
-            "allOf": [
-              {
-                "not": {
-                  "required": [
-                    "min"
-                  ]
-                }
-              },
-              {
-                "not": {
-                  "required": [
-                    "max"
-                  ]
-                }
-              },
-              {
-                "not": {
-                  "required": [
-                    "step"
-                  ]
-                }
-              }
-            ]
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "text",
-                  "textarea",
-                  "number",
-                  "boolean",
-                  "select",
-                  "multi_select",
-                  "workspace",
-                  "runner",
-                  "brain"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          "then": {
-            "not": {
-              "required": [
-                "path_kind"
-              ]
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "boolean",
-                  "multi_select"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          "then": {
-            "not": {
-              "required": [
-                "placeholder"
-              ]
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "text",
-                  "textarea",
-                  "path",
-                  "select"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          "then": {
-            "properties": {
-              "default": {
-                "type": "string"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "number"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          "then": {
-            "properties": {
-              "default": {
-                "type": "number"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "boolean"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          "then": {
-            "properties": {
-              "default": {
-                "type": "boolean"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "multi_select"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          "then": {
-            "properties": {
-              "default": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "workspace",
-                  "runner",
-                  "brain"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          "then": {
-            "not": {
-              "required": [
-                "default"
-              ]
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "secret": {
-                "const": true
-              }
-            },
-            "required": [
-              "secret"
-            ]
-          },
-          "then": {
-            "properties": {
-              "kind": {
-                "const": "text"
-              }
-            },
-            "not": {
-              "required": [
-                "default"
-              ]
-            }
-          }
-        }
-      ]
-    },
-    "Permission": {
-      "enum": [
-        "read_workspaces",
-        "read_runners",
-        "read_accounts",
-        "read_sessions",
-        "read_session_content",
-        "read_brains",
-        "drive_sessions",
-        "ui_effects",
-        "compose_draft",
-        "serve_mcp",
-        "store_secrets"
-      ]
-    },
-    "Rail": {
-      "type": "object",
-      "required": [
-        "icon",
-        "label",
-        "target"
-      ],
-      "properties": {
-        "icon": {
-          "$ref": "#/$defs/IconName"
-        },
-        "label": {
-          "type": "string",
-          "pattern": "\\S"
-        },
-        "target": {
-          "enum": [
-            "main_view",
-            "right_panel"
-          ]
-        }
-      },
-      "additionalProperties": false
-    },
     "HeaderAction": {
       "type": "object",
-      "required": [
-        "id",
-        "icon",
-        "label",
-        "mode"
-      ],
       "properties": {
         "id": {
-          "$ref": "#/$defs/LocalName"
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$"
         },
         "icon": {
-          "$ref": "#/$defs/IconName"
+          "type": "string",
+          "pattern": "\\S"
         },
         "label": {
           "type": "string",
@@ -936,184 +214,215 @@
           ]
         }
       },
-      "additionalProperties": false
-    },
-    "Entries": {
-      "type": "object",
-      "properties": {
-        "rail": {
-          "$ref": "#/$defs/Rail"
-        },
-        "header_actions": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/HeaderAction"
-          },
-          "maxItems": 2
-        },
-        "composer_footer": {
-          "type": "boolean"
-        },
-        "session_tags": {
-          "type": "boolean"
-        },
-        "turn_annotations": {
-          "type": "boolean"
-        }
-      },
-      "additionalProperties": false
-    },
-    "SessionMenuItem": {
-      "type": "object",
+      "additionalProperties": false,
       "required": [
         "id",
-        "label"
-      ],
+        "icon",
+        "label",
+        "mode"
+      ]
+    },
+    "SelectOption": {
+      "type": "object",
       "properties": {
-        "id": {
-          "$ref": "#/$defs/LocalName"
+        "value": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "value",
+        "label"
+      ]
+    },
+    "SettingField": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$"
         },
         "label": {
           "type": "string",
           "pattern": "\\S"
         },
-        "icon": {
-          "$ref": "#/$defs/IconName"
-        }
-      },
-      "additionalProperties": false
-    },
-    "MessageMenuItem": {
-      "type": "object",
-      "required": [
-        "id",
-        "label"
-      ],
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/LocalName"
+        "kind": {
+          "enum": [
+            "text",
+            "textarea",
+            "number",
+            "boolean",
+            "select",
+            "runner",
+            "workspace"
+          ]
         },
-        "label": {
-          "type": "string",
-          "pattern": "\\S"
+        "description": {
+          "type": "string"
         },
-        "icon": {
-          "$ref": "#/$defs/IconName"
-        },
-        "requires_selection": {
+        "secret": {
           "type": "boolean"
-        }
-      },
-      "additionalProperties": false
-    },
-    "Menus": {
-      "type": "object",
-      "properties": {
-        "session": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/SessionMenuItem"
-          },
-          "maxItems": 3
         },
-        "message": {
+        "required": {
+          "type": "boolean"
+        },
+        "default": {},
+        "options": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/MessageMenuItem"
-          },
-          "maxItems": 3
-        }
-      },
-      "additionalProperties": false
-    },
-    "Mcp": {
-      "type": "object",
-      "required": [
-        "targets"
-      ],
-      "properties": {
-        "targets": {
-          "type": "array",
-          "items": {
-            "enum": [
-              "brains",
-              "runners"
-            ]
+            "$ref": "#/$defs/SelectOption"
           },
           "minItems": 1,
-          "uniqueItems": true
+          "maxItems": 64
+        },
+        "min": {
+          "type": "number"
+        },
+        "max": {
+          "type": "number"
+        },
+        "step": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "placeholder": {
+          "type": "string"
         }
       },
-      "additionalProperties": false
-    },
-    "RunnerContribution": {
-      "type": "object",
+      "additionalProperties": false,
       "required": [
-        "id",
-        "display_name",
-        "protocol",
-        "command"
+        "key",
+        "label",
+        "kind"
       ],
-      "properties": {
-        "id": {
-          "type": "string",
-          "pattern": "^[a-zA-Z0-9_-]+$",
-          "minLength": 1,
-          "maxLength": 32
-        },
-        "display_name": {
-          "type": "string",
-          "pattern": "\\S",
-          "maxLength": 48
-        },
-        "protocol": {
-          "const": "acp"
-        },
-        "command": {
-          "type": "string",
-          "pattern": "\\S"
-        },
-        "icon": {
-          "$ref": "#/$defs/IconName"
-        },
-        "accent_light": {
-          "type": "string",
-          "pattern": "^#[0-9A-Fa-f]{6}$"
-        },
-        "accent_dark": {
-          "type": "string",
-          "pattern": "^#[0-9A-Fa-f]{6}$"
-        },
-        "read_only_mode": {
-          "type": "string",
-          "pattern": "\\S"
-        },
-        "auto_execute_mode": {
-          "type": "string",
-          "pattern": "\\S"
-        },
-        "default_model": {
-          "type": "string",
-          "pattern": "\\S"
-        },
-        "fallback_models": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "\\S"
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "secret"
+            ],
+            "properties": {
+              "secret": {
+                "const": true
+              }
+            }
           },
-          "minItems": 1,
-          "uniqueItems": true
+          "then": {
+            "properties": {
+              "kind": {
+                "const": "text"
+              },
+              "default": false
+            }
+          }
         },
-        "resume_command": {
-          "type": "array",
-          "items": {
-            "type": "string"
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "number"
+              }
+            }
           },
-          "minItems": 1
+          "then": {
+            "properties": {
+              "default": {
+                "type": "number"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "min": false,
+              "max": false,
+              "step": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "select"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "options"
+            ],
+            "properties": {
+              "default": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "options": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "runner",
+                  "workspace"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "default": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "boolean"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "boolean"
+              },
+              "placeholder": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "text",
+                  "textarea"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "default": {
+                "type": "string"
+              }
+            }
+          }
         }
-      },
-      "additionalProperties": false
+      ]
     }
   }
 }

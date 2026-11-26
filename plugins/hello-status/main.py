@@ -34,9 +34,8 @@ def render(event_count: int) -> None:
     )
     emit(
         {
-            "type": "render",
-            "slot": "status_bar",
-            "root": {"kind": "badge", "label": f"{event_count} 条会话事件"},
+            "type": "set_status_items",
+            "items": [{"id": "event-count", "label": f"{event_count} 条会话事件"}],
         }
     )
 
@@ -50,6 +49,8 @@ def main() -> None:
         msg = json.loads(raw)
         msg_type = msg.get("type")
         if msg_type == "init":
+            if msg.get("protocol_version") != 1:
+                sys.exit("需要 Tether 插件协议 v1")
             render(event_count)
         elif msg_type == "session_event":
             event_count += 1

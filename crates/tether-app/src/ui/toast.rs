@@ -20,6 +20,7 @@ const EXIT: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy)]
 pub(super) enum ToastKind {
+    Info,
     Success,
     Warning,
 }
@@ -27,7 +28,7 @@ pub(super) enum ToastKind {
 impl ToastKind {
     fn hold(self) -> Duration {
         Duration::from_millis(match self {
-            Self::Success => 2500,
+            Self::Info | Self::Success => 2500,
             Self::Warning => 5500,
         })
     }
@@ -106,6 +107,7 @@ impl TetherWindow {
         let toast = self.toast.as_ref()?;
         let palette = Palette::current(cx);
         let (icon, color) = match toast.kind {
+            ToastKind::Info => (AppIcon::Info, palette.accent),
             ToastKind::Success => (AppIcon::CircleCheck, palette.status_ok),
             ToastKind::Warning => (AppIcon::CircleAlert, cx.theme().warning),
         };

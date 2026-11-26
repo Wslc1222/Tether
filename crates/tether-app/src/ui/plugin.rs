@@ -1,23 +1,29 @@
 mod management;
+mod settings;
+mod surfaces;
 
 #[cfg(test)]
 mod tests;
 
 use std::{
+    cell::RefCell,
     collections::{btree_map::Entry, BTreeMap, HashMap},
     io,
+    rc::Rc,
     sync::Arc,
 };
 
 use gpui_kit::{
     base::{h_flex, v_flex, StyledExt},
     component::{
-        button::Button,
+        button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
         label::Label,
         menu::{DropdownMenu, PopupMenuItem},
+        progress::Progress,
+        switch::Switch,
         tab::{Tab, TabBar},
-        text::TextView,
+        text::{MarkdownExtensions, TextView},
         tooltip::Tooltip,
         ActiveTheme, Disableable, Icon, Sizable,
     },
@@ -26,7 +32,8 @@ use gpui_kit::{
 };
 use serde_json::{json, Value};
 use tether_plugins::{
-    PluginDiscoveryIssue, PluginSlot, PluginSnapshot, PluginState, SelectOption, TabItem, UiNode,
+    PluginDiscoveryIssue, PluginSlot, PluginSnapshot, PluginState, PluginUiEffect, SelectOption,
+    TabItem, UiNode,
 };
 
 use crate::{
@@ -35,7 +42,7 @@ use crate::{
 };
 
 use super::{
-    icon_button, palette::Palette, pill, settings_card, toast::ToastKind, TetherWindow, CHROME_TOP,
+    icon_button, palette::Palette, pill, toast::ToastKind, TetherWindow, CHROME_TOP,
     PLUGIN_PANEL_WIDTH,
 };
 
@@ -47,12 +54,15 @@ pub(super) struct PluginsState {
     scan: u64,
     error: Option<SharedString>,
     pending: Option<PluginOperation>,
+    popover: Option<(String, String)>,
+    pub(super) popover_triggers: Rc<RefCell<Vec<Bounds<Pixels>>>>,
 }
 
 struct PluginCard {
     snapshot: Arc<PluginSnapshot>,
     widgets: BTreeMap<PluginSlot, PluginWidgets>,
     logs_open: bool,
+    settings: settings::PluginSettingsForm,
 }
 
 #[derive(Default)]
@@ -60,6 +70,7 @@ struct PluginWidgets {
     inputs: HashMap<SharedString, PluginInput>,
     tabs: HashMap<SharedString, String>,
     selects: HashMap<SharedString, SelectChoice>,
+    switches: HashMap<SharedString, (String, bool, bool)>,
 }
 
 struct PluginInput {
@@ -91,6 +102,7 @@ impl TetherWindow {
         let PluginStartup {
             worker,
             mut updates,
+            effects,
             stopped,
         } = match startup {
             Ok(startup) => startup,
@@ -101,13 +113,42 @@ impl TetherWindow {
         };
         worker.observe_app_quit(stopped, cx);
         self.plugins.worker = Some(worker);
+        cx.spawn(async move |view, cx| {
+            while let Ok((plugin, effect)) = effects.recv().await {
+                if view
+                    .update(cx, |view, cx| match effect {
+                        PluginUiEffect::Toast { message, tone } => {
+                            let kind = match tone.as_deref() {
+                                Some("success") => ToastKind::Success,
+                                Some("warning" | "danger" | "error") => ToastKind::Warning,
+                                _ => ToastKind::Info,
+                            };
+                            view.toast(kind, message, cx);
+                        }
+                        PluginUiEffect::DismissPopover => {
+                            if view
+                                .plugins
+                                .popover
+                                .as_ref()
+                                .is_some_and(|(id, _)| id == &plugin)
+                            {
+                                view.close_plugin_popover(cx);
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |view, cx| {
             while updates.changed().await.is_ok() {
                 let catalog = updates.borrow_and_update().clone();
                 if view
                     .update_in(cx, |view, _, cx| {
-                        view.plugins.sync(catalog);
-                        cx.notify();
+                        view.sync_plugin_catalog(catalog, cx);
                     })
                     .is_err()
                 {
@@ -115,6 +156,7 @@ impl TetherWindow {
                 }
             }
             let _ = view.update_in(cx, |view, _, cx| {
+                view.close_plugin_popover(cx);
                 view.plugins = PluginsState {
                     error: Some("插件后台已停止".into()),
                     ..Default::default()
@@ -125,8 +167,57 @@ impl TetherWindow {
         .detach();
     }
 
+    fn sync_plugin_catalog(&mut self, catalog: PluginCatalog, cx: &mut Context<Self>) {
+        self.plugins.sync(catalog);
+        if self
+            .plugins
+            .popover
+            .as_ref()
+            .is_some_and(|(id, _)| !self.plugins.cards.get(id).is_some_and(PluginCard::running))
+        {
+            self.close_plugin_popover(cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn plugin_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let content = self.plugin_contents(PluginSlot::RightPanel, window, cx);
+        let pending = self.plugins.pending.as_ref();
+        let content: Vec<_> = self
+            .plugins
+            .cards
+            .values_mut()
+            .filter_map(|card| {
+                let tree = card.render_slot(PluginSlot::RightPanel, window, cx)?;
+                let manifest = &card.snapshot.manifest;
+                let theme = cx.theme();
+                Some(
+                    v_flex()
+                        .id(SharedString::from(manifest.id.clone()))
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .gap_3()
+                        .p_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.sidebar_border)
+                        .bg(theme.background)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Label::new(manifest.name.clone())
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_medium(),
+                                )
+                                .child(management::reload_button(&manifest.id, true, pending, cx)),
+                        )
+                        .child(tree),
+                )
+            })
+            .collect();
         let empty = content.is_empty();
         let theme = cx.theme();
         let palette = Palette::current(cx);
@@ -150,8 +241,7 @@ impl TetherWindow {
                         icon_button("close-plugin-panel", AppIcon::Close, "关闭插件面板")
                             .text_color(palette.text_secondary)
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.plugin_panel_open = false;
-                                cx.notify();
+                                view.set_plugin_panel_open(false, cx);
                             })),
                     ),
             )
@@ -183,33 +273,13 @@ impl TetherWindow {
             )
     }
 
-    pub(super) fn plugin_rail(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        let content = self.plugin_contents(PluginSlot::LeftRail, window, cx);
-        (!content.is_empty()).then(|| {
-            v_flex()
-                .id("plugin-rail")
-                .w_full()
-                .min_h_0()
-                .gap_2()
-                .px_1()
-                .pt_2()
-                .border_t_1()
-                .border_color(cx.theme().sidebar_border)
-                .overflow_y_scroll()
-                .children(content)
-        })
-    }
-
-    pub(super) fn plugin_status(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        let content = self.plugin_contents(PluginSlot::StatusBar, window, cx);
+    pub(super) fn plugin_status(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let items = self
+            .plugins
+            .cards
+            .values()
+            .flat_map(|card| &card.snapshot.status_items);
+        let content: Vec<_> = items.map(|item| pill(item.label.clone(), cx)).collect();
         (!content.is_empty()).then(|| {
             h_flex()
                 .id("plugin-status")
@@ -220,98 +290,23 @@ impl TetherWindow {
         })
     }
 
-    pub(super) fn plugin_settings(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let content = self.plugin_contents(PluginSlot::SettingsSection, window, cx);
-        (!content.is_empty()).then(|| {
-            settings_card(Palette::current(cx))
-                .child(Label::new("插件设置").text_size(px(18.)).font_semibold())
-                .children(content)
-        })
-    }
-
-    fn plugin_contents(
-        &mut self,
-        slot: PluginSlot,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<Stateful<Div>> {
-        let pending = self.plugins.pending.as_ref();
-        self.plugins
-            .cards
-            .values_mut()
-            .filter_map(|card| {
-                let snapshot = &card.snapshot;
-                let root = snapshot.views.get(&slot)?;
-                let id = &snapshot.manifest.id;
-                let path: SharedString = format!("plugin/{slot:?}/{id}").into();
-                let tree = PluginRenderer {
-                    plugin: id,
-                    slot,
-                    widgets: card.widgets.entry(slot).or_default(),
-                    window,
-                    cx,
-                }
-                .node(root, "root".into());
-                let theme = cx.theme();
-                let content = v_flex().id(path).min_w_0();
-                let content = match slot {
-                    PluginSlot::RightPanel => content
-                        .gap_3()
-                        .p_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(theme.sidebar_border)
-                        .bg(theme.background)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Label::new(snapshot.manifest.name.clone())
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_medium(),
-                                )
-                                .child(management::reload_button(id, true, pending, cx)),
-                        ),
-                    PluginSlot::SettingsSection => content
-                        .gap_2()
-                        .pt_3()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .child(
-                            Label::new(snapshot.manifest.name.clone())
-                                .text_sm()
-                                .font_medium(),
-                        ),
-                    PluginSlot::LeftRail => content.w_full().overflow_hidden(),
-                    PluginSlot::StatusBar => content
-                        .max_w(px(176.))
-                        .h_full()
-                        .flex_shrink_0()
-                        .justify_center()
-                        .overflow_hidden(),
-                };
-                Some(content.child(tree))
-            })
-            .collect()
-    }
-
     fn plugin_action(
         &mut self,
         plugin: &str,
         action: &str,
         payload: Value,
+        origin: (&'static str, Option<PluginSlot>),
         on_sent: impl FnOnce(&mut Self) + 'static,
         cx: &mut Context<Self>,
     ) {
         let Some(result) = self.plugins.worker.as_ref().and_then(|worker| {
-            worker.dispatch_action(plugin.to_owned(), action.to_owned(), payload)
+            worker.dispatch_action(
+                plugin.to_owned(),
+                action.to_owned(),
+                payload,
+                origin.0,
+                origin.1,
+            )
         }) else {
             self.toast(ToastKind::Warning, "插件后台不可用", cx);
             return;
@@ -321,7 +316,7 @@ impl TetherWindow {
             let _ = view.update(cx, |view, cx| match result {
                 Ok(Ok(())) => {
                     on_sent(view);
-                    view.toast(ToastKind::Success, "已发送插件操作", cx);
+                    cx.notify();
                 }
                 Ok(Err(error)) => {
                     view.toast(ToastKind::Warning, format!("发送插件操作失败：{error}"), cx)
@@ -330,6 +325,34 @@ impl TetherWindow {
             });
         })
         .detach();
+    }
+}
+
+impl PluginCard {
+    fn running(&self) -> bool {
+        self.snapshot.state == PluginState::Running
+    }
+
+    fn render_slot(
+        &mut self,
+        slot: PluginSlot,
+        window: &mut Window,
+        cx: &mut Context<TetherWindow>,
+    ) -> Option<AnyElement> {
+        if !self.running() {
+            return None;
+        }
+        let root = self.snapshot.views.get(&slot)?;
+        Some(
+            PluginRenderer {
+                plugin: &self.snapshot.manifest.id,
+                slot,
+                widgets: self.widgets.entry(slot).or_default(),
+                window,
+                cx,
+            }
+            .node(root, "root".into()),
+        )
     }
 }
 
@@ -357,6 +380,7 @@ impl PluginsState {
                         snapshot,
                         widgets: BTreeMap::new(),
                         logs_open: false,
+                        settings: settings::PluginSettingsForm::default(),
                     });
                 }
             }
@@ -378,39 +402,48 @@ struct PluginRenderer<'a, 'cx> {
 
 impl PluginRenderer<'_, '_> {
     fn node(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
-        let compact = matches!(self.slot, PluginSlot::StatusBar | PluginSlot::LeftRail);
+        let compact = self.slot == PluginSlot::Popover;
         let theme = self.cx.theme();
         match node {
             UiNode::Row { children }
             | UiNode::Column { children }
-            | UiNode::Card { children, .. } => {
+            | UiNode::Card { children, .. }
+            | UiNode::Section { children, .. } => {
                 let container = match node {
-                    UiNode::Row { .. } => {
-                        h_flex().when(self.slot != PluginSlot::StatusBar, |row| row.flex_wrap())
-                    }
-                    UiNode::Card { title, .. } => v_flex()
-                        .when(
-                            self.slot != PluginSlot::RightPanel || path.as_str() != "root",
-                            |card| {
-                                card.p(if compact { px(3.) } else { px(12.) })
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .bg(theme.background)
-                            },
+                    UiNode::Row { .. } => h_flex().flex_wrap(),
+                    UiNode::Card {
+                        title,
+                        subtitle,
+                        tone,
+                        ..
+                    } => v_flex()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(
+                            tone_color(tone.as_deref(), self.cx)
+                                .map_or(theme.border, |color| color.opacity(0.38)),
                         )
                         .children(
                             title
                                 .as_ref()
                                 .map(|title| Label::new(title.clone()).text_sm().font_semibold()),
-                        ),
+                        )
+                        .children(subtitle.as_ref().map(|subtitle| {
+                            Label::new(subtitle.clone())
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                        })),
+                    UiNode::Section { title, .. } => v_flex()
+                        .pt_1()
+                        .child(Label::new(title.clone()).text_sm().font_semibold()),
                     _ => v_flex(),
                 };
                 container
                     .id(path.clone())
                     .min_w_0()
                     .max_w_full()
-                    .gap(if compact { px(4.) } else { px(8.) })
+                    .gap(if compact { px(6.) } else { px(8.) })
                     .children(
                         children.iter().enumerate().map(|(index, child)| {
                             self.node(child, format!("{path}/{index}").into())
@@ -418,36 +451,253 @@ impl PluginRenderer<'_, '_> {
                     )
                     .into_any_element()
             }
-            UiNode::Text { value, muted } => Label::new(value.clone())
-                .id(path)
-                .min_w_0()
-                .max_w_full()
-                .when(compact, |text| text.text_xs().truncate())
-                .when(!compact, |text| text.text_sm())
-                .when(*muted, |text| text.text_color(theme.muted_foreground))
-                .into_any_element(),
-            UiNode::Badge { label, tone } => {
-                let tint = match tone.as_deref() {
-                    Some("info") => Some(theme.info),
-                    Some("success") => Some(theme.success),
-                    Some("warning") => Some(theme.warning),
-                    Some("danger") => Some(theme.danger),
-                    _ => None,
-                };
-                pill(label.clone(), self.cx)
-                    .id(path)
-                    .max_w_full()
-                    .self_start()
-                    .when_some(tint, |badge, tint| badge.bg(tint.opacity(0.15)))
+            UiNode::Grid { columns, children } => {
+                let columns = usize::from(*columns);
+                v_flex()
+                    .id(path.clone())
+                    .debug_selector(|| "plugin-node:grid".into())
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .children(children.chunks(columns).enumerate().map(|(row, children)| {
+                        h_flex()
+                            .id(row)
+                            .items_stretch()
+                            .flex_wrap()
+                            .w_full()
+                            .gap_2()
+                            .children(children.iter().enumerate().map(|(index, child)| {
+                                div().flex_1().min_w(px(84.)).max_w_full().child(self.node(
+                                    child,
+                                    format!("{path}/{}", row * columns + index).into(),
+                                ))
+                            }))
+                    }))
                     .into_any_element()
             }
+            UiNode::Divider => div()
+                .id(path)
+                .w_full()
+                .h(px(1.))
+                .bg(theme.border)
+                .into_any_element(),
+            UiNode::Spacer { size } => div()
+                .id(path)
+                .flex_shrink_0()
+                .size(px(match size.as_deref() {
+                    Some("xs") => 4.,
+                    Some("md") => 12.,
+                    Some("lg") => 20.,
+                    _ => 8.,
+                }))
+                .into_any_element(),
+            UiNode::Text { value, tone, style } => {
+                let text = Label::new(value.clone())
+                    .id(path)
+                    .min_w_0()
+                    .max_w_full()
+                    .when_some(tone_color(tone.as_deref(), self.cx), |text, color| {
+                        text.text_color(color)
+                    });
+                match style.as_deref() {
+                    Some("heading") => text.text_size(px(18.)).font_semibold(),
+                    Some("title") => text.text_base().font_semibold(),
+                    Some("label") => text.text_sm().font_medium(),
+                    Some("caption") => text.text_xs(),
+                    Some("mono") => text.text_xs().font_family(theme.mono_font_family.clone()),
+                    _ => text.text_sm(),
+                }
+                .into_any_element()
+            }
+            UiNode::Badge { label, tone, icon } => h_flex()
+                .id(path)
+                .max_w_full()
+                .min_w_0()
+                .self_start()
+                .gap_1()
+                .px_2()
+                .h(px(22.))
+                .rounded(px(6.))
+                .bg(tone_color(tone.as_deref(), self.cx)
+                    .unwrap_or(theme.muted_foreground)
+                    .opacity(0.12))
+                .children(
+                    icon.as_deref()
+                        .and_then(surfaces::plugin_icon)
+                        .map(|icon| Icon::new(icon).size(px(12.)).flex_shrink_0()),
+                )
+                .child(Label::new(label.clone()).text_xs().min_w_0().truncate())
+                .into_any_element(),
+            UiNode::Stat {
+                label,
+                value,
+                unit,
+                hint,
+                tone,
+            } => {
+                let color = tone_color(tone.as_deref(), self.cx).unwrap_or(theme.foreground);
+                v_flex()
+                    .id(path)
+                    .debug_selector(|| "plugin-node:stat".into())
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(theme.muted.opacity(0.5))
+                    .child(
+                        Label::new(label.clone())
+                            .text_xs()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        h_flex()
+                            .items_end()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(
+                                Label::new(value.clone())
+                                    .text_size(px(18.))
+                                    .font_semibold()
+                                    .text_color(color),
+                            )
+                            .children(unit.as_ref().map(|unit| {
+                                Label::new(unit.clone())
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                            })),
+                    )
+                    .children(hint.as_ref().map(|hint| {
+                        Label::new(hint.clone())
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                    }))
+                    .into_any_element()
+            }
+            UiNode::Progress {
+                value,
+                label,
+                value_label,
+                tone,
+            } => {
+                let bar = Progress::new("progress-bar")
+                    .accessibility_label(label.clone().unwrap_or_else(|| "进度".into()))
+                    .w_full()
+                    .xsmall()
+                    .loading(value.is_none())
+                    .value((value.unwrap_or_default() * 100.) as f32)
+                    .color(tone_color(tone.as_deref(), self.cx).unwrap_or(theme.primary));
+                v_flex()
+                    .id(path)
+                    .debug_selector(|| "plugin-node:progress".into())
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_2()
+                            .children(
+                                label
+                                    .as_ref()
+                                    .map(|label| Label::new(label.clone()).text_xs().font_medium()),
+                            )
+                            .children(value_label.as_ref().map(|value| {
+                                Label::new(value.clone())
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                            })),
+                    )
+                    .child(bar)
+                    .into_any_element()
+            }
+            UiNode::KeyValue { items } => v_flex()
+                .id(path)
+                .debug_selector(|| "plugin-node:key-value".into())
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .children(items.iter().enumerate().map(|(index, item)| {
+                    h_flex()
+                        .id(index)
+                        .justify_between()
+                        .gap_3()
+                        .text_xs()
+                        .child(
+                            Label::new(item.key.clone())
+                                .min_w_0()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            Label::new(item.value.clone())
+                                .min_w_0()
+                                .when(item.mono == Some(true), |text| {
+                                    text.font_family(theme.mono_font_family.clone())
+                                })
+                                .when_some(
+                                    tone_color(item.tone.as_deref(), self.cx),
+                                    |text, color| text.text_color(color),
+                                ),
+                        )
+                }))
+                .into_any_element(),
+            UiNode::Code { content, language } => v_flex()
+                .id(path)
+                .w_full()
+                .min_w_0()
+                .gap_1p5()
+                .p_2()
+                .rounded_md()
+                .bg(theme.muted)
+                .children(language.as_ref().map(|language| {
+                    Label::new(language.clone())
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                }))
+                .child(super::markdown::code_body(
+                    language.as_deref().unwrap_or_default(),
+                    &content.clone().into(),
+                    Palette::current(self.cx),
+                    self.cx,
+                ))
+                .into_any_element(),
+            UiNode::EmptyState { title, description } => v_flex()
+                .id(path)
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .py_2()
+                .child(Label::new(title.clone()).text_sm().font_medium())
+                .children(description.as_ref().map(|description| {
+                    Label::new(description.clone())
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                }))
+                .into_any_element(),
             UiNode::Markdown { content } => div()
                 .min_w_0()
                 .max_w_full()
                 .text_sm()
-                .child(TextView::markdown(path, content.clone()))
+                .child(
+                    TextView::markdown(path, content.clone())
+                        .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+                        .link(|link, _| {
+                            url::Url::parse(link.url.as_str())
+                                .ok()
+                                .filter(|url| matches!(url.scheme(), "http" | "https"))
+                                .map(|_| link.clone())
+                        }),
+                )
                 .into_any_element(),
-            UiNode::Button { label, action_id } => {
+            UiNode::Button {
+                label,
+                action_id,
+                payload,
+                disabled,
+                tone,
+            } => {
+                let slot = self.slot;
+                let payload = payload.clone().unwrap_or(Value::Null);
                 let plugin = self.plugin.to_owned();
                 let action_id = action_id.clone();
                 Button::new(path)
@@ -457,11 +707,24 @@ impl PluginRenderer<'_, '_> {
                     .max_w_full()
                     .self_start()
                     .when(compact, |button| button.xsmall())
+                    .when(tone.as_deref() == Some("primary"), |button| {
+                        button.primary()
+                    })
+                    .when(tone.as_deref() == Some("danger"), |button| button.danger())
+                    .when(tone.as_deref() == Some("ghost"), |button| button.ghost())
+                    .disabled(disabled.unwrap_or(false))
                     .tooltip(label.clone())
                     .accessibility_label(label.clone())
                     .child(Label::new(label.clone()).min_w_0().truncate())
                     .on_click(self.cx.listener(move |view, _, _, cx| {
-                        view.plugin_action(&plugin, &action_id, Value::Null, |_| {}, cx);
+                        view.plugin_action(
+                            &plugin,
+                            &action_id,
+                            payload.clone(),
+                            ("slot", Some(slot)),
+                            |_| {},
+                            cx,
+                        );
                     }))
                     .into_any_element()
             }
@@ -469,7 +732,10 @@ impl PluginRenderer<'_, '_> {
                 placeholder,
                 action_id,
                 value,
+                label,
             } => {
+                let placeholder = placeholder.as_deref().unwrap_or_default();
+                let slot = self.slot;
                 if self
                     .widgets
                     .inputs
@@ -481,7 +747,7 @@ impl PluginRenderer<'_, '_> {
                 let input = self.widgets.inputs.entry(path).or_insert_with(|| {
                     let state = self.cx.new(|cx| {
                         InputState::new(self.window, cx)
-                            .placeholder(placeholder.clone())
+                            .placeholder(placeholder.to_owned())
                             .default_value(value.clone())
                     });
                     let plugin = self.plugin.to_owned();
@@ -502,6 +768,7 @@ impl PluginRenderer<'_, '_> {
                                     &plugin,
                                     &action,
                                     json!({ "value": value.as_str() }),
+                                    ("slot", Some(slot)),
                                     |_| {},
                                     cx,
                                 );
@@ -511,7 +778,7 @@ impl PluginRenderer<'_, '_> {
                     PluginInput {
                         action_id: action_id.clone(),
                         declared: value.clone(),
-                        placeholder: placeholder.clone(),
+                        placeholder: placeholder.into(),
                         state,
                         _subscription: subscription,
                     }
@@ -524,21 +791,24 @@ impl PluginRenderer<'_, '_> {
                     }
                     input.declared.clone_from(value);
                 }
-                if input.placeholder != *placeholder {
+                if input.placeholder != placeholder {
                     input.state.update(self.cx, |input, cx| {
-                        input.set_placeholder(placeholder.clone(), self.window, cx)
+                        input.set_placeholder(placeholder.to_owned(), self.window, cx)
                     });
-                    input.placeholder.clone_from(placeholder);
+                    input.placeholder = placeholder.into();
                 }
                 Input::new(&input.state)
                     .small()
                     .min_w_0()
                     .w_full()
-                    .aria_label(if placeholder.is_empty() {
-                        "插件输入".into()
-                    } else {
-                        SharedString::from(placeholder.clone())
-                    })
+                    .aria_label(SharedString::from(
+                        label
+                            .as_deref()
+                            .filter(|label| !label.is_empty())
+                            .or_else(|| (!placeholder.is_empty()).then_some(placeholder))
+                            .unwrap_or("插件输入")
+                            .to_owned(),
+                    ))
                     .into_any_element()
             }
             UiNode::Tabs { tabs, active_tab } => self.tabs(path, tabs, active_tab.as_deref()),
@@ -561,6 +831,81 @@ impl PluginRenderer<'_, '_> {
                 selected.as_deref(),
                 placeholder.as_deref(),
             ),
+            UiNode::Switch {
+                label,
+                checked,
+                action_id,
+            } => {
+                let declared = *checked;
+                let local = self
+                    .widgets
+                    .switches
+                    .get(&path)
+                    .filter(|(action, previous, _)| action == action_id && *previous == declared)
+                    .map(|(_, _, value)| *value);
+                if local.is_none() {
+                    self.widgets.switches.remove(&path);
+                }
+                let plugin = self.plugin.to_owned();
+                let action = action_id.clone();
+                let slot = self.slot;
+                div()
+                    .id(path.clone())
+                    .debug_selector(|| "plugin-node:switch".into())
+                    .child(
+                        Switch::new("switch")
+                            .small()
+                            .label(label.clone())
+                            .checked(local.unwrap_or(declared))
+                            .on_change(self.cx.listener(move |view, next: &bool, _, cx| {
+                                let choice = (action.clone(), declared, *next);
+                                let owner = plugin.clone();
+                                let path = path.clone();
+                                view.plugin_action(
+                                    &plugin,
+                                    &action,
+                                    json!({ "checked": next }),
+                                    ("slot", Some(slot)),
+                                    move |view| {
+                                        if let Some(widgets) =
+                                            view.plugins.widgets_mut(&owner, slot)
+                                        {
+                                            widgets.switches.insert(path, choice);
+                                        }
+                                    },
+                                    cx,
+                                );
+                            })),
+                    )
+                    .into_any_element()
+            }
+            UiNode::Segmented {
+                options,
+                selected,
+                action_id,
+            } => {
+                let (selected, choose) =
+                    self.selection(&path, options, selected.as_deref(), action_id);
+                let bar = TabBar::new("segmented")
+                    .segmented()
+                    .small()
+                    .min_w_0()
+                    .children(options.iter().map(|option| Tab::from(option.label.clone())))
+                    .when_some(
+                        options
+                            .iter()
+                            .position(|option| Some(&option.value) == selected.as_ref()),
+                        |bar, index| bar.selected_index(index),
+                    );
+                let options = options.to_vec();
+                div()
+                    .id(path)
+                    .debug_selector(|| "plugin-node:segmented".into())
+                    .w_full()
+                    .min_w_0()
+                    .child(bar.on_click(move |index, _, cx| choose(&options[*index].value, cx)))
+                    .into_any_element()
+            }
         }
     }
 
@@ -578,11 +923,7 @@ impl PluginRenderer<'_, '_> {
             .small()
             .w_full()
             .min_w_0()
-            .max_width(px(if slot == PluginSlot::LeftRail {
-                38.
-            } else {
-                132.
-            }))
+            .max_width(px(132.))
             .children(tabs.iter().map(|tab| Tab::from(tab.label.clone())))
             .selected_index(active)
             .on_click(self.cx.listener(move |view, index: &usize, _, cx| {
@@ -616,107 +957,146 @@ impl PluginRenderer<'_, '_> {
         declared: Option<&str>,
         placeholder: Option<&str>,
     ) -> AnyElement {
-        let (selected, keep_choice) = selected_option(
-            options,
-            action_id,
-            declared,
-            self.widgets.selects.get(&path),
-        );
-        if !keep_choice {
-            self.widgets.selects.remove(&path);
-        }
-        let title: SharedString = selected
+        let (selected, choose) = self.selection(&path, options, declared, action_id);
+        let title: SharedString = options
+            .iter()
+            .find(|option| Some(&option.value) == selected.as_ref())
             .map_or_else(
                 || placeholder.unwrap_or("请选择").to_owned(),
                 |option| option.label.clone(),
             )
             .into();
+        let menu = format!("plugin/{:?}/{}/{path}", self.slot, self.plugin);
+        plugin_dropdown(
+            Button::new(path)
+                .outline()
+                .small()
+                .w_full()
+                .min_w_0()
+                .max_w_full()
+                .when(self.slot == PluginSlot::Popover, |button| button.xsmall())
+                .disabled(options.is_empty())
+                .accessibility_label(title.clone())
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .justify_between()
+                        .gap_1()
+                        .child(Label::new(title).min_w_0().truncate())
+                        .child(
+                            Icon::new(AppIcon::ChevronDown)
+                                .size(px(14.))
+                                .flex_shrink_0(),
+                        ),
+                ),
+            options.to_vec(),
+            selected,
+            menu.into(),
+            self.cx.weak_entity(),
+            choose,
+        )
+        .into_any_element()
+    }
+
+    fn selection(
+        &mut self,
+        path: &SharedString,
+        options: &[SelectOption],
+        declared: Option<&str>,
+        action_id: &str,
+    ) -> (Option<String>, impl Fn(&str, &mut App) + use<>) {
+        let (selected, keep_choice) =
+            selected_option(options, action_id, declared, self.widgets.selects.get(path));
+        if !keep_choice {
+            self.widgets.selects.remove(path);
+        }
         let selected = selected.map(|option| option.value.clone());
+        let current = selected.clone();
         let plugin = self.plugin.to_owned();
-        let action_id = action_id.to_owned();
+        let action = action_id.to_owned();
         let slot = self.slot;
         let declared = declared.map(str::to_owned);
-        let options = options.to_vec();
+        let path = path.clone();
         let view = self.cx.weak_entity();
-        let overlay_view = view.clone();
-        let overlay_key = SharedString::from(format!("plugin/{slot:?}/{plugin}/{path}"));
-        let menu_key = overlay_key.clone();
-        let compact = matches!(slot, PluginSlot::LeftRail | PluginSlot::StatusBar);
-        Button::new(path.clone())
-            .outline()
-            .small()
-            .min_w_0()
-            .max_w_full()
-            .when(!compact, |button| button.w_full())
-            .when(compact, |button| button.xsmall())
-            .when(slot == PluginSlot::LeftRail, |button| button.px_1())
-            .disabled(options.is_empty())
-            .accessibility_label(title.clone())
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .justify_between()
-                    .gap_1()
-                    .child(Label::new(title).min_w_0().truncate())
-                    .child(
-                        Icon::new(AppIcon::ChevronDown)
-                            .size(px(14.))
-                            .flex_shrink_0(),
-                    ),
-            )
-            .dropdown_menu(move |menu, _, cx| {
-                TetherWindow::clear_overlay_on_menu_release(view.clone(), menu_key.clone(), cx);
-                options.iter().fold(
-                    menu.min_w(px(144.)).max_w(px(320.)).scrollable(true),
-                    |menu, option| {
-                        let change = selection_payload(selected.as_deref(), &option.value);
-                        let choice = SelectChoice {
-                            action_id: action_id.clone(),
-                            declared: declared.clone(),
-                            value: option.value.clone(),
-                        };
-                        let view = view.clone();
-                        let plugin = plugin.clone();
-                        let path = path.clone();
-                        menu.item(
-                            PopupMenuItem::new(option.label.clone())
-                                .when(change.is_none(), |item| {
-                                    item.icon(Icon::new(AppIcon::Check))
-                                })
-                                .on_click(move |_, _, cx| {
-                                    if let Some(payload) = &change {
-                                        let _ = view.update(cx, |view, cx| {
-                                            let selected_plugin = plugin.clone();
-                                            let path = path.clone();
-                                            let selected = choice.clone();
-                                            view.plugin_action(
-                                                &plugin,
-                                                &choice.action_id,
-                                                payload.clone(),
-                                                move |view| {
-                                                    if let Some(widgets) = view
-                                                        .plugins
-                                                        .widgets_mut(&selected_plugin, slot)
-                                                    {
-                                                        widgets.selects.insert(path, selected);
-                                                    }
-                                                },
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                }),
-                        )
-                    },
-                )
-            })
-            .on_open_change(move |open, _, cx| {
-                let _ = overlay_view.update(cx, |view, cx| {
-                    view.set_overlay_open(overlay_key.clone(), *open, cx);
+        (selected, move |value: &str, cx: &mut App| {
+            if let Some(payload) = selection_payload(current.as_deref(), value) {
+                let _ = view.update(cx, |view, cx| {
+                    let selected_plugin = plugin.clone();
+                    let path = path.clone();
+                    let selected = SelectChoice {
+                        action_id: action.clone(),
+                        declared: declared.clone(),
+                        value: value.to_owned(),
+                    };
+                    view.plugin_action(
+                        &plugin,
+                        &action,
+                        payload,
+                        ("slot", Some(slot)),
+                        move |view| {
+                            if let Some(widgets) = view.plugins.widgets_mut(&selected_plugin, slot)
+                            {
+                                widgets.selects.insert(path, selected);
+                            }
+                        },
+                        cx,
+                    );
                 });
-            })
-            .into_any_element()
+            }
+        })
+    }
+}
+
+fn plugin_dropdown(
+    button: Button,
+    options: Vec<SelectOption>,
+    selected: Option<String>,
+    overlay_key: SharedString,
+    view: WeakEntity<TetherWindow>,
+    choose: impl Fn(&str, &mut App) + 'static,
+) -> impl IntoElement {
+    let choose = Rc::new(choose);
+    let overlay_view = view.clone();
+    let menu_key = overlay_key.clone();
+    button
+        .dropdown_menu(move |menu, _, cx| {
+            TetherWindow::clear_overlay_on_menu_release(view.clone(), menu_key.clone(), cx);
+            options.iter().fold(
+                menu.min_w(px(144.)).max_w(px(320.)).scrollable(true),
+                |menu, option| {
+                    let current = selected.as_ref() == Some(&option.value);
+                    let value = option.value.clone();
+                    let choose = choose.clone();
+                    menu.item(
+                        PopupMenuItem::new(option.label.clone())
+                            .when(current, |item| item.icon(Icon::new(AppIcon::Check)))
+                            .on_click(move |_, _, cx| {
+                                if !current {
+                                    choose(&value, cx);
+                                }
+                            }),
+                    )
+                },
+            )
+        })
+        .on_open_change(move |open, _, cx| {
+            let _ = overlay_view.update(cx, |view, cx| {
+                view.set_overlay_open(overlay_key.clone(), *open, cx);
+            });
+        })
+}
+
+fn tone_color(tone: Option<&str>, cx: &App) -> Option<Hsla> {
+    let palette = Palette::current(cx);
+    match tone {
+        Some("accent") => Some(palette.accent),
+        Some("info") => Some(palette.tool_verb),
+        Some("muted") => Some(palette.text_secondary),
+        Some("success") => Some(palette.status_ok),
+        Some("warning") => Some(palette.syntax_constant),
+        Some("danger") => Some(palette.md_strong),
+        _ => None,
     }
 }
 

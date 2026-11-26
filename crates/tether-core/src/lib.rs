@@ -11,6 +11,7 @@ pub mod runners;
 pub mod runtime;
 pub mod session;
 pub mod storage;
+mod usage;
 pub mod workspace;
 
 pub use bus::{EventBus, RuntimeEvent};
@@ -24,4 +25,8 @@ pub use runner::{
 pub use runtime::{FollowUpMode, FollowUpOutcome, QueuedPrompt, RuntimeError, TetherRuntime};
 pub use session::{is_local_prompt_sender, Session, SessionOrigin, SessionStatus};
 pub use storage::{SqliteStore, StoreError};
+pub use usage::{
+    AccountLimit, AccountPlan, AccountState, ContextUsage, RunnerAccountInfo, SessionUsage,
+    TokenBreakdown,
+};
 pub use workspace::{AccessMode, Workspace};

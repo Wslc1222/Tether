@@ -1,0 +1,34 @@
+id = "usage-panel"
+name = "用量面板"
+version = "1.0.0"
+protocol_version = 1
+entry = "python3 main.py"
+description = "显示当前会话的上下文占用、缓存命中率与执行器套餐额度。"
+icon = "gauge"
+slots = ["popover", "right_panel"]
+popover_size = "md"
+permissions = ["read_sessions", "read_runners", "read_accounts", "ui_effects"]
+
+[entries]
+composer_footer = true
+
+[[entries.header_actions]]
+id = "usage_summary"
+icon = "gauge"
+label = "用量面板"
+mode = "popover"
+
+[[settings]]
+key = "warn_context_percent"
+kind = "number"
+label = "上下文告警阈值（%）"
+default = 80
+min = 10
+max = 100
+step = 5
+
+[[settings]]
+key = "show_footer"
+kind = "boolean"
+label = "在输入框下方显示状态条"
+default = true

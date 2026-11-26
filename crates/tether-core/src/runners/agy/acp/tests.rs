@@ -692,3 +692,69 @@ fn cli_default_preserves_the_session_mode_and_waits_for_permission_choices() {
         RunnerOutcome::Cancelled
     ));
 }
+
+#[test]
+fn uses_live_context_and_accumulates_only_reported_prompt_usage() {
+    let previous = SessionUsage {
+        last_turn: Some(TokenBreakdown {
+            input_tokens: Some(100),
+            total_tokens: Some(105),
+            ..Default::default()
+        }),
+        session_total: Some(TokenBreakdown {
+            input_tokens: Some(100),
+            total_tokens: Some(105),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let control = RunnerControl::with_previous_usage(Some(previous));
+    let mut request = request();
+    request.permission_mode = PermissionMode::CliDefault;
+    request.model = None;
+    request.thinking_level = None;
+    let (send, output) = mpsc::channel();
+    for line in [
+        r#"{"id":1,"result":{}}"#,
+        r#"{"id":2,"result":{"sessionId":"agy-session"}}"#,
+        r#"{"method":"session/update","params":{"sessionId":"agy-session","update":{"sessionUpdate":"usage_update","used":344,"size":131072}}}"#,
+        r#"{"id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"cachedReadTokens":80,"outputTokens":8,"totalTokens":129}}}"#,
+    ] {
+        send.send(Ok(line.into())).unwrap();
+    }
+    drop(send);
+    let mut updates = Vec::new();
+    run_rpc(
+        &request,
+        &BTreeMap::new(),
+        Vec::new(),
+        output,
+        &control,
+        &mut |event| {
+            if let RunnerEvent::UsageUpdated(usage) = event {
+                updates.push(usage);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    let [live, completed] = &updates[..] else {
+        panic!("应上报上下文和本轮用量");
+    };
+    assert_eq!(
+        live.context,
+        Some(ContextUsage {
+            used_tokens: 344,
+            window_tokens: Some(131072)
+        })
+    );
+    assert_eq!(live.context, completed.context);
+    let last = completed.last_turn.as_ref().unwrap();
+    assert_eq!(last.input_tokens, Some(120));
+    assert_eq!(last.cached_input_tokens, Some(80));
+    assert_eq!(last.reasoning_tokens, None);
+    let total = completed.session_total.as_ref().unwrap();
+    assert_eq!(total.cached_input_tokens, None);
+    assert_eq!(total.input_tokens, Some(220));
+    assert_eq!(total.total_tokens, Some(234));
+}

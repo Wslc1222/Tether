@@ -854,3 +854,60 @@ fn cli_default_resume_and_fork_inherit_native_configuration() {
         true
     );
 }
+
+#[test]
+fn maps_thread_usage_and_account_notifications_before_thread_start() {
+    let output = r#"
+{"id":"initialize","result":{}}
+{"method":"account/rateLimits/updated","params":{"rateLimits":{"planType":"plus","primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":1800000000},"secondary":{"usedPercent":9,"windowDurationMins":10080}}}}
+{"id":"thread","result":{"thread":{"id":"t"},"model":"actual-model"}}
+{"id":"turn","result":{"turn":{"id":"active"}}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"active","tokenUsage":{"modelContextWindow":128000,"last":{"inputTokens":110,"cachedInputTokens":80,"outputTokens":12,"reasoningOutputTokens":4,"totalTokens":122},"total":{"inputTokens":400,"cachedInputTokens":90,"cacheWriteInputTokens":3,"outputTokens":20,"reasoningOutputTokens":6,"totalTokens":420}}}}
+{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"active","status":"completed"}}}
+"#.trim();
+    let mut events = Vec::new();
+    run_rpc(
+        &request(),
+        Vec::new(),
+        output_from(output),
+        &RunnerControl::default(),
+        &mut |event| {
+            events.push(event);
+            Ok(())
+        },
+    )
+    .unwrap();
+    let RunnerEvent::AccountUpdated(account) = &events[0] else {
+        panic!("会话未建立时也应收到额度通知");
+    };
+    assert_eq!(account.plan.as_ref().unwrap().id, "plus");
+    assert_eq!(account.limits[0].used_percent, Some(100.0));
+    assert_eq!(account.limits[0].window_minutes, Some(300));
+    assert_eq!(account.limits[0].resets_at_ms, Some(1_800_000_000_000));
+    assert!(account.limits[0].reached);
+    assert_eq!(account.limits[1].id, "secondary");
+    assert!(!account.limits[1].reached);
+    let RunnerEvent::UsageUpdated(usage) = events.last().unwrap() else {
+        panic!("应收到线程用量");
+    };
+    assert_eq!(usage.model.as_deref(), Some("actual-model"));
+    assert_eq!(
+        usage.context,
+        Some(ContextUsage {
+            used_tokens: 122,
+            window_tokens: Some(128000)
+        })
+    );
+    let last = usage.last_turn.as_ref().unwrap();
+    assert_eq!(last.input_tokens, Some(110));
+    assert_eq!(last.cached_input_tokens, Some(80));
+    assert_eq!(last.cache_write_tokens, None);
+    assert_eq!(
+        usage.session_total.as_ref().unwrap().total_tokens,
+        Some(420)
+    );
+    assert_eq!(
+        usage.session_total.as_ref().unwrap().cache_write_tokens,
+        Some(3)
+    );
+}

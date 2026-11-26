@@ -20,37 +20,12 @@
 
 ### 批次 3 · 插件里程碑
 
-- [ ] **冻结插件 v1 并交付首个插件**。按下文瘦身定稿冻结协议和 Schema，落实宿主，首个插件展示「上下文占用 / 缓存命中 / 套餐额度」。
+- [x] **冻结插件 v1 并交付首个插件**。内置「用量面板」，展示当前会话的上下文占用、缓存命中率与执行器套餐额度。
 
-## 插件能力 v1 升级（暂缓开发）
+### v1 核心子集交付
 
-### 现状与参考文档
-
-当前代码库仍运行 M3 原型插件宿主。v1 草案和 Schema 将按下文决议精简，随后实施。现有两份草案 Schema 已通过 JSON Schema Draft 2020-12 校验，35 条协议消息示例均已通过校验。见 [PLUGIN_CONTRACT.md](PLUGIN_CONTRACT.md)、[schemas/plugin-manifest-v1.schema.json](schemas/plugin-manifest-v1.schema.json) 和 [schemas/plugin-protocol-v1.schema.json](schemas/plugin-protocol-v1.schema.json)。
-
-### 目标能力摘要
-
-- 宿主统绘微位，包括左栏、顶栏、输入框下方状态条、会话标签、轮次末尾注释和会话／消息菜单。
-- 展示区包括 `popover`、`right_panel`、`main_view`、`settings_section`、模态表单和文件选择。
-- 支持声明式 UI 与托管设置，密钥由 macOS Keychain 托管。
-- 开放领域数据，包括 `Account` 套餐额度、`Usage` 上下文用量与缓存命中数据，以及 `SessionEvent` 会话事件。
-- 提供会话控制，并对需要用户手势触发的交互施加约束。
-- 支持面向大脑的 MCP 工具与资源扩展。
-
-### v1 瘦身定稿
-
-- **精简 UI 原语**。v1 保留约 20 个高频 UI 原语，省去 `render_patch`、`tree` 和 `diff`。
-- **MCP 首期仅对大脑开放**。复用 `tether-brains` 现有 `/mcp`。执行器之间的本机 MCP 调用另列在批次 2 的后续子项中。
-- **`[[runners]]` 归回内核**。外部 ACP 执行器由 `tether-core` 管理独立声明配置。
-- **实施前需定稿的 3 处内核语义**。
-  - 拆分 `Session` 的完成排序时间戳 `completed_at_ms` 与增量变更时间戳 `updated_at_ms`，保留「仅完成时置顶」的排序语义。
-  - 确定 `refresh account` 在没有运行中会话时查询 Codex 额度所用的 `codex app-server` 生命周期策略。
-  - 约定流式 `usage` 仅通过内存推送，并在轮次进入终态时写入 SQLite，避免高频写入和大体积 `diff` 导致本地数据库膨胀。
-
-### 建议实施顺序
-
-- [ ] 按上述边界精简修订并冻结 [PLUGIN_CONTRACT.md](PLUGIN_CONTRACT.md) 和 [`schemas/`](schemas/) 下的两份 v1 Schema。
-- [ ] 在 `tether-core` 补齐 `Usage` / `Account` 上报与事件 `sequence`，并拆分时间戳。
-- [ ] 在 `tether-plugins` 升级 v1 清单校验、托管设置与 Keychain 集成，以及协议分发。
-- [ ] 在 `tether-app` 落地微位、`popover`（含 `open_overlays` 联动）、精简后的声明式原语与插件页运维项。
-- [ ] 实现首个标杆插件，展示当前会话上下文占用、缓存命中率与套餐额度，并迁移 `plugins/hello-status`。
+- [x] 冻结清单与 NDJSON 单帧 [Schema](schemas/)，完整远景参见 [PLUGIN_CONTRACT.md](PLUGIN_CONTRACT.md)。
+- [x] 在 `tether-core` 上报实际用量和套餐额度，实时广播流式用量，并在轮次结束时持久化。
+- [x] 在 `tether-plugins` 落地清单校验、托管设置、Keychain 与按权限分发的子进程协议。
+- [x] 在 `tether-app` 落地顶栏与输入框下方的插件入口、浮卡与原生网页遮挡联动、右侧抽屉、插件设置和 23 个 UI 原语。
+- [x] 内置 `plugins/usage-panel`，并将 `plugins/hello-status` 迁移至当前协议。

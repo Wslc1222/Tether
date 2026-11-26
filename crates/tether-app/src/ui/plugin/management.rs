@@ -9,7 +9,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tether_plugins::{PluginDiscoveryIssue, PluginSlot, PluginState};
+use tether_plugins::{PluginDiscoveryIssue, PluginPermission, PluginSlot, PluginState};
 
 use crate::{icons::AppIcon, plugin_worker::PluginOperation};
 
@@ -49,8 +49,7 @@ impl TetherWindow {
                     })
                     .toggled(self.plugin_panel_open)
                     .on_click(cx.listener(|view, _, _, cx| {
-                        view.plugin_panel_open = !view.plugin_panel_open;
-                        cx.notify();
+                        view.set_plugin_panel_open(!view.plugin_panel_open, cx);
                     })),
             )
             .child(
@@ -278,9 +277,8 @@ impl TetherWindow {
                     )
                     .children(manifest.slots.iter().enumerate().map(|(index, slot)| {
                         let label = match slot {
-                            PluginSlot::LeftRail => "左侧栏",
+                            PluginSlot::Popover => "浮卡",
                             PluginSlot::RightPanel => "右侧面板",
-                            PluginSlot::StatusBar => "插件状态",
                             PluginSlot::SettingsSection => "设置",
                         };
                         pill(label, cx).id(("slot", index))
@@ -300,10 +298,14 @@ impl TetherWindow {
                     })
                     .children(manifest.permissions.iter().enumerate().map(
                         |(index, permission)| {
-                            let label = match permission.as_str() {
-                                "read_sessions" => "读取会话",
-                                "start_sessions" => "发起会话",
-                                other => other,
+                            let label = match permission {
+                                PluginPermission::ReadSessions => "读取会话",
+                                PluginPermission::ReadSessionContent => "读取会话内容",
+                                PluginPermission::ReadRunners => "读取执行器",
+                                PluginPermission::ReadAccounts => "读取账号额度",
+                                PluginPermission::ReadWorkspaces => "读取工作区",
+                                PluginPermission::DriveSessions => "发起会话",
+                                PluginPermission::UiEffects => "界面操作",
                             };
                             pill(label.to_owned(), cx).id(("permission", index))
                         },

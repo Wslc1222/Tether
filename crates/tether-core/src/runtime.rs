@@ -2,11 +2,11 @@ use crate::{
     is_local_prompt_sender,
     runners::{shell_quote, AgyRunner, CodexRunner},
     storage::now_ms,
-    AccessMode, AgentRunner, ApprovalDecision, EventBus, ImageAttachment, PendingApproval,
-    PendingUserQuestion, PermissionMode, RunnerBrand, RunnerControl, RunnerError, RunnerEvent,
-    RunnerInfo, RunnerOutcome, RunnerRequest, RunnerSteer, RuntimeEvent, Session, SessionEvent,
-    SessionEventKind, SessionOrigin, SessionStatus, SqliteStore, StoreError, UserQuestionResponse,
-    Workspace,
+    AccessMode, AccountState, AgentRunner, ApprovalDecision, EventBus, ImageAttachment,
+    PendingApproval, PendingUserQuestion, PermissionMode, RunnerAccountInfo, RunnerBrand,
+    RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest, RunnerSteer,
+    RuntimeEvent, Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus,
+    SessionUsage, SqliteStore, StoreError, UserQuestionResponse, Workspace,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,6 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
     thread,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -109,9 +110,19 @@ struct RuntimeInner {
     state: Mutex<RuntimeState>,
     runners: Mutex<BTreeMap<&'static str, Arc<dyn AgentRunner>>>,
     bus: EventBus,
+    runner_info: Mutex<Vec<RunnerInfo>>,
+    accounts: Mutex<BTreeMap<String, AccountCache>>,
+}
+
+#[derive(Default)]
+struct AccountCache {
+    info: RunnerAccountInfo,
+    last_probe: Option<Instant>,
+    probing: bool,
 }
 
 struct RuntimeState {
+    usages: HashMap<String, SessionUsage>,
     store: SqliteStore,
     permission_mode: PermissionMode,
     active: HashMap<String, ActiveRequest>,
@@ -127,22 +138,27 @@ struct ActiveRequest {
     supports_steer: bool,
     interrupt_for_steer: bool,
     requeued_steers: usize,
+    usage_updated: bool,
 }
 
 impl TetherRuntime {
     /// 从数据库恢复会话，启动时将遗留的运行会话标记为已取消。
     pub fn new(store: SqliteStore) -> Result<Self, RuntimeError> {
         store.recover_interrupted_sessions()?;
+        let usages = store.session_usages()?;
         Ok(Self {
             inner: Arc::new(RuntimeInner {
                 state: Mutex::new(RuntimeState {
                     store,
+                    usages,
                     permission_mode: PermissionMode::default(),
                     active: HashMap::new(),
                     queues: HashMap::new(),
                 }),
                 runners: Mutex::default(),
                 bus: EventBus::default(),
+                runner_info: Mutex::default(),
+                accounts: Mutex::default(),
             }),
         })
     }
@@ -163,6 +179,18 @@ impl TetherRuntime {
 
     pub fn register_runner(&self, runner: Arc<dyn AgentRunner>) {
         let id = runner.id();
+        self.inner
+            .accounts
+            .lock()
+            .unwrap()
+            .entry(id.into())
+            .or_insert_with(|| AccountCache {
+                info: RunnerAccountInfo {
+                    runner_id: id.into(),
+                    ..RunnerAccountInfo::default()
+                },
+                ..AccountCache::default()
+            });
         self.inner.runners.lock().unwrap().insert(id, runner);
     }
 
@@ -193,10 +221,91 @@ impl TetherRuntime {
             .cloned()
             .collect();
         let info: Vec<_> = runners.iter().map(|runner| runner.detect()).collect();
+        *self.inner.runner_info.lock().unwrap() = info.clone();
         self.inner
             .bus
             .publish(RuntimeEvent::RunnerListUpdated(info.clone()));
+        for runner in info.iter().filter(|runner| runner.available) {
+            let runtime = self.clone();
+            let id = runner.id.clone();
+            thread::spawn(move || runtime.refresh_account(&id));
+        }
         info
+    }
+
+    pub fn runners(&self) -> Vec<RunnerInfo> {
+        self.inner.runner_info.lock().unwrap().clone()
+    }
+
+    pub fn session_usage(&self, session_id: &str) -> Option<SessionUsage> {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .usages
+            .get(session_id)
+            .cloned()
+    }
+
+    pub fn all_session_usages(&self) -> HashMap<String, SessionUsage> {
+        self.inner.state.lock().unwrap().usages.clone()
+    }
+
+    pub fn accounts(&self) -> Vec<RunnerAccountInfo> {
+        self.inner
+            .accounts
+            .lock()
+            .unwrap()
+            .values()
+            .map(|entry| entry.info.clone())
+            .collect()
+    }
+
+    pub fn refresh_account(&self, runner_id: &str) -> RunnerAccountInfo {
+        let Ok(runner) = self.runner(runner_id) else {
+            return RunnerAccountInfo {
+                runner_id: runner_id.into(),
+                state: AccountState::Error,
+                message: Some("执行器未注册".into()),
+                ..RunnerAccountInfo::default()
+            };
+        };
+        let initial = {
+            let mut accounts = self.inner.accounts.lock().unwrap();
+            let entry = accounts.get_mut(runner_id).expect("执行器已有账号缓存");
+            if entry.probing
+                || entry
+                    .last_probe
+                    .is_some_and(|time| time.elapsed() < Duration::from_secs(60))
+            {
+                return entry.info.clone();
+            }
+            entry.probing = true;
+            entry.info.updated_at_ms
+        };
+        let probed = panic::catch_unwind(AssertUnwindSafe(|| runner.probe_account()));
+        let state = match &probed {
+            Ok(_) => AccountState::Unsupported,
+            Err(_) => AccountState::Error,
+        };
+        let info = probed.ok().flatten().unwrap_or_else(|| RunnerAccountInfo {
+            runner_id: runner_id.into(),
+            state,
+            updated_at_ms: Some(now_ms()),
+            ..RunnerAccountInfo::default()
+        });
+
+        let mut accounts = self.inner.accounts.lock().unwrap();
+        let entry = accounts.get_mut(runner_id).expect("执行器已有账号缓存");
+        entry.last_probe = Some(Instant::now());
+        entry.probing = false;
+        if entry.info.updated_at_ms == initial || entry.info.state != AccountState::Ok {
+            entry.info = info;
+            self.inner
+                .bus
+                .publish(RuntimeEvent::AccountUpdated(entry.info.clone()));
+        }
+        entry.info.clone()
     }
 
     pub fn permission_mode(&self) -> PermissionMode {
@@ -281,6 +390,7 @@ impl TetherRuntime {
         }
         for session in sessions {
             state.queues.remove(&session.id);
+            state.usages.remove(&session.id);
         }
         self.inner.bus.publish(RuntimeEvent::WorkspaceChanged);
         Ok(())
@@ -340,6 +450,7 @@ impl TetherRuntime {
             return Err(RuntimeError::SessionNotFound(session_id.into()));
         }
         state.queues.remove(session_id);
+        state.usages.remove(session_id);
         self.inner
             .bus
             .publish(RuntimeEvent::SessionDeleted(session_id.into()));
@@ -708,7 +819,9 @@ impl TetherRuntime {
             images: images.clone(),
         };
         let supports_steer = runner.supports_steer();
-        let control = Arc::new(RunnerControl::default());
+        let control = Arc::new(RunnerControl::with_previous_usage(
+            state.usages.get(&session_id).cloned(),
+        ));
         let worker_control = control.clone();
         let runtime = self.clone();
         let (start, ready) = mpsc::channel();
@@ -732,6 +845,7 @@ impl TetherRuntime {
                 images,
             },
             Some(SessionStatus::Running),
+            None,
         )?;
         state.active.insert(
             session_id,
@@ -744,6 +858,7 @@ impl TetherRuntime {
                 supports_steer,
                 interrupt_for_steer: false,
                 requeued_steers: 0,
+                usage_updated: false,
             },
         );
         let _ = start.send(());
@@ -894,8 +1009,18 @@ impl TetherRuntime {
                 ),
             }
         };
+        let usage = active
+            .usage_updated
+            .then(|| state.usages[&session_id].clone());
         let result = state.session(&session_id).and_then(|session| {
-            self.record_event(&mut state.store, session, &request_id, kind, Some(status))
+            self.record_event(
+                &mut state.store,
+                session,
+                &request_id,
+                kind,
+                Some(status),
+                usage.as_ref(),
+            )
         });
         let active = state.active.remove(&session_id).unwrap();
         if let Err(error) = result {
@@ -934,6 +1059,42 @@ impl TetherRuntime {
     ) -> Result<(), RuntimeError> {
         let mut state = self.inner.state.lock().unwrap();
         let event = match event {
+            RunnerEvent::UsageUpdated(usage) => {
+                state.active.get_mut(session_id).unwrap().usage_updated = true;
+                state.usages.insert(session_id.into(), usage.clone());
+                self.inner.bus.publish(RuntimeEvent::UsageUpdated {
+                    session_id: session_id.into(),
+                    usage,
+                });
+                return Ok(());
+            }
+            RunnerEvent::AccountUpdated(mut account) => {
+                let mut accounts = self.inner.accounts.lock().unwrap();
+                if let Some(entry) = accounts.get_mut(&account.runner_id) {
+                    if account.state == AccountState::Ok && entry.info.state == AccountState::Ok {
+                        account.plan = account.plan.or_else(|| entry.info.plan.clone());
+                        for previous in &entry.info.limits {
+                            if let Some(current) = account
+                                .limits
+                                .iter_mut()
+                                .find(|limit| limit.id == previous.id)
+                            {
+                                current.window_minutes =
+                                    current.window_minutes.or(previous.window_minutes);
+                                current.resets_at_ms =
+                                    current.resets_at_ms.or(previous.resets_at_ms);
+                            } else {
+                                account.limits.push(previous.clone());
+                            }
+                        }
+                    }
+                    entry.info = account.clone();
+                    self.inner
+                        .bus
+                        .publish(RuntimeEvent::AccountUpdated(account));
+                }
+                return Ok(());
+            }
             RunnerEvent::SteerRejected(steer) => {
                 self.requeue_steers(&mut state, session_id, [steer]);
                 return Ok(());
@@ -1006,6 +1167,7 @@ impl TetherRuntime {
                         images: steer.images,
                     },
                     mark_brain.then_some(SessionStatus::Running),
+                    None,
                 );
             }
             RunnerEvent::ExternalSessionId(id) if !id.is_empty() => {
@@ -1030,7 +1192,7 @@ impl TetherRuntime {
                 kind @ (SessionEventKind::ThoughtDelta { .. }
                 | SessionEventKind::AssistantDelta { .. }
                 | SessionEventKind::ToolCall { .. }),
-            ) => return self.record_event(&mut state.store, session, request_id, kind, None),
+            ) => return self.record_event(&mut state.store, session, request_id, kind, None, None),
             _ => return Err(RuntimeError::InvalidRunnerEvent),
         }
         state.store.update_session(&session)?;
@@ -1088,6 +1250,7 @@ impl TetherRuntime {
         request_id: &str,
         kind: SessionEventKind,
         status: Option<SessionStatus>,
+        usage: Option<&SessionUsage>,
     ) -> Result<(), RuntimeError> {
         let timestamp_ms = now_ms();
         let event = SessionEvent {
@@ -1105,7 +1268,7 @@ impl TetherRuntime {
                 session.updated_at_ms = timestamp_ms.max(session.updated_at_ms);
             }
             session.status = status;
-            store.record_event(&session, &event)?;
+            store.record_event(&session, &event, usage)?;
         } else {
             store.append_event(&event)?;
         }

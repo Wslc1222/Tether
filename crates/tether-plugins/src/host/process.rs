@@ -1,5 +1,6 @@
 use super::{PluginChange, PluginState, PluginView, LOG_MESSAGE_BYTES};
-use crate::{HostToPlugin, PluginManifest, PluginToHost};
+use crate::{HostToPlugin, PluginManifest, PluginPermission, PluginToHost, RefreshTarget};
+use std::collections::BTreeSet;
 use std::{future::Future, io, path::Path, process::Stdio, sync::Arc, time::Duration};
 use tether_core::{RuntimeError, SessionOrigin, TetherRuntime};
 use tokio::{
@@ -57,7 +58,7 @@ impl PluginChild {
         manifest: PluginManifest,
         view: Arc<PluginView>,
         runtime: Arc<TetherRuntime>,
-        inbox: mpsc::Receiver<HostToPlugin>,
+        (init, inbox): (HostToPlugin, mpsc::Receiver<HostToPlugin>),
         stop: CancellationToken,
     ) {
         let stdin = self.child.stdin.take().expect("已配置 stdin 管道");
@@ -66,7 +67,7 @@ impl PluginChild {
         let exited = CancellationToken::new();
         let mut tail = Vec::new();
         let lifecycle = async {
-            let writer = write_messages(stdin, inbox, &manifest.id, &stop);
+            let writer = write_messages(stdin, inbox, init, &stop);
             tokio::pin!(writer);
             let (exit, write_error) = tokio::select! {
                 biased;
@@ -111,7 +112,7 @@ impl PluginChild {
         match failure.filter(|_| !stop.is_cancelled()) {
             Some(mut message) => {
                 let stderr = String::from_utf8_lossy(&tail);
-                if !stderr.trim().is_empty() {
+                if !view.data.lock().unwrap().received_secrets && !stderr.trim().is_empty() {
                     message.push_str(" · stderr：");
                     message.push_str(stderr.trim());
                 }
@@ -139,16 +140,10 @@ impl Drop for PluginChild {
 async fn write_messages(
     mut stdin: ChildStdin,
     mut inbox: mpsc::Receiver<HostToPlugin>,
-    plugin_id: &str,
+    init: HostToPlugin,
     stop: &CancellationToken,
 ) -> io::Result<()> {
-    write_message(
-        &mut stdin,
-        HostToPlugin::Init {
-            plugin_id: plugin_id.into(),
-        },
-    )
-    .await?;
+    write_message(&mut stdin, init).await?;
     loop {
         let message = tokio::select! {
             biased;
@@ -194,7 +189,7 @@ async fn read_stderr(mut stderr: ChildStderr, tail: &mut Vec<u8>) {
 async fn read_stdout(
     stdout: ChildStdout,
     manifest: &PluginManifest,
-    view: &PluginView,
+    view: &Arc<PluginView>,
     runtime: &Arc<TetherRuntime>,
     stop: &CancellationToken,
 ) -> io::Result<()> {
@@ -217,6 +212,9 @@ async fn read_stdout(
             discarding = !line.ends_with(b"\n");
             continue;
         }
+        if !line.ends_with(b"\n") {
+            return Ok(());
+        }
         match serde_json::from_slice(&line) {
             Ok(PluginToHost::Render { slot, root }) => {
                 if manifest.slots.contains(&slot) {
@@ -227,14 +225,74 @@ async fn read_stdout(
                     view.log("warning", format!("插件请求渲染未声明的槽位 {slot:?}"));
                 }
             }
-            Ok(PluginToHost::Log { level, message }) => view.log(level, message),
+            Ok(PluginToHost::SetStatusItems { items }) => {
+                let mut ids = BTreeSet::new();
+                if !manifest.entries.composer_footer {
+                    view.log(
+                        "warning",
+                        "set_status_items 需要启用 entries.composer_footer",
+                    );
+                } else if items.len() > 4
+                    || items
+                        .iter()
+                        .any(|item| item.id.trim().is_empty() || !ids.insert(&item.id))
+                {
+                    view.log("warning", "状态项最多 4 个，id 必须非空且唯一");
+                } else {
+                    view.update(PluginChange::StatusItems, |data| {
+                        data.snapshot.status_items = items
+                    });
+                }
+            }
+            Ok(PluginToHost::UiEffect { effect }) => {
+                if manifest.permits(PluginPermission::UiEffects) && !stop.is_cancelled() {
+                    view.update(PluginChange::UiEffect(effect), |_| {});
+                } else if !manifest.permits(PluginPermission::UiEffects) {
+                    view.log("warning", "插件缺少 ui_effects 权限");
+                }
+            }
+            Ok(PluginToHost::Refresh { target }) => {
+                let permission = match &target {
+                    RefreshTarget::Account { .. } => PluginPermission::ReadAccounts,
+                    RefreshTarget::Runners => PluginPermission::ReadRunners,
+                };
+                if !manifest.permits(permission) {
+                    view.log("warning", "插件缺少刷新目标的读取权限");
+                    continue;
+                }
+                if !stop.is_cancelled() {
+                    let runtime = runtime.clone();
+                    let sender = view.data.lock().unwrap().sender.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let update = match target {
+                            RefreshTarget::Account { runner_id } => HostToPlugin::AccountUpdated {
+                                account: runtime.refresh_account(&runner_id),
+                            },
+                            RefreshTarget::Runners => HostToPlugin::RunnersUpdated {
+                                runners: runtime.detect_runners(),
+                            },
+                        };
+                        if let Some(sender) = sender {
+                            let _ = sender.try_send(update);
+                        }
+                    });
+                }
+            }
+            Ok(PluginToHost::Log { level, message }) => {
+                // 子进程持有密钥时，它提供的日志与 stderr 可能包含凭据。
+                if !view.data.lock().unwrap().received_secrets {
+                    view.log(level, message);
+                }
+            }
             Ok(PluginToHost::StartSession {
                 workspace_id,
                 runner_id,
                 prompt,
+                model,
+                thinking_level,
             }) => {
-                if !manifest.permits("start_sessions") {
-                    view.log("warning", "插件缺少 start_sessions 权限");
+                if !manifest.permits(PluginPermission::DriveSessions) {
+                    view.log("warning", "插件缺少 drive_sessions 权限");
                     continue;
                 }
                 if stop.is_cancelled() {
@@ -242,6 +300,7 @@ async fn read_stdout(
                 }
                 let runtime = runtime.clone();
                 let sender = format!("plugin:{}", manifest.id);
+                let plugin_view = view.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     let title: String = prompt
                         .trim()
@@ -256,19 +315,28 @@ async fn read_stdout(
                         &runner_id,
                         SessionOrigin::Local,
                         title,
-                        None,
-                        None,
+                        model,
+                        thinking_level,
                     )?;
-                    runtime.send_prompt(&session.id, sender, prompt)
+                    let mut data = plugin_view.data.lock().unwrap();
+                    let request_id = runtime.send_prompt(&session.id, sender, prompt)?;
+                    data.owned_requests.insert(request_id);
+                    Ok::<(), RuntimeError>(())
                 })
                 .await;
                 match result {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => view.log("error", format!("插件请求启动会话失败（{error}）")),
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        if view.data.lock().unwrap().received_secrets {
+                            view.log("error", "插件请求启动会话失败");
+                        } else {
+                            view.log("error", format!("插件请求启动会话失败（{error}）"));
+                        }
+                    }
                     Err(_) => view.log("error", "插件的会话启动任务异常退出"),
                 }
             }
-            Err(error) => view.log("error", format!("无效的插件 NDJSON（{error}）")),
+            Err(_) => view.log("error", "无效的插件 NDJSON"),
         }
     }
 }

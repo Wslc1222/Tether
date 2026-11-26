@@ -1,6 +1,10 @@
+protocol_version = 1
 id = "hello-status"
 name = "示例状态面板"
 version = "0.1.0"
 entry = "python3 main.py"
-slots = ["right_panel", "status_bar"]
-permissions = ["read_sessions"]
+slots = ["right_panel"]
+permissions = ["read_sessions", "read_session_content"]
+
+[entries]
+composer_footer = true

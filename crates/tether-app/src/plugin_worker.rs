@@ -7,13 +7,14 @@ use std::{
 };
 
 use gpui_kit::{
-    base::async_util::{unbounded, Sender},
+    base::async_util::{unbounded, Receiver, Sender},
     App,
 };
 use serde_json::Value;
-use tether_core::{RuntimeEvent, SessionEvent, TetherRuntime};
+use tether_core::{RuntimeEvent, TetherRuntime};
 use tether_plugins::{
-    PluginDiscoveryIssue, PluginHost, PluginHostError, PluginHostEvent, PluginSnapshot,
+    PluginAppState, PluginChange, PluginDiscoveryIssue, PluginHost, PluginHostError,
+    PluginHostEvent, PluginSlot, PluginSnapshot, PluginUiEffect,
 };
 use tokio::{
     runtime::Builder,
@@ -49,19 +50,30 @@ enum Request {
         plugin_id: String,
         action_id: String,
         payload: Value,
+        source: &'static str,
+        slot: Option<PluginSlot>,
         reply: oneshot::Sender<RequestResult>,
     },
-    Session(SessionEvent),
+    SaveSettings(
+        String,
+        BTreeMap<String, Value>,
+        oneshot::Sender<RequestResult>,
+    ),
+    ClearSetting(String, String, oneshot::Sender<RequestResult>),
+    Runtime(RuntimeEvent),
+    App(PluginAppState),
 }
 
 pub(crate) struct PluginStartup {
     pub(crate) worker: PluginWorker,
     pub(crate) updates: watch::Receiver<PluginCatalog>,
+    pub(crate) effects: Receiver<(String, PluginUiEffect)>,
     pub(crate) stopped: mpsc::Receiver<()>,
 }
 
 pub(crate) struct PluginWorker {
     requests: Sender<Request>,
+    app: PluginAppState,
 }
 
 impl PluginWorker {
@@ -72,6 +84,7 @@ impl PluginWorker {
         let executor = Builder::new_current_thread().enable_all().build()?;
         let (requests, receive) = unbounded();
         let (send, updates) = watch::channel(PluginCatalog::default());
+        let (effect_send, effects) = unbounded();
         let (finished, stopped) = mpsc::channel();
         let discover = Arc::new(discover);
         thread::Builder::new()
@@ -89,6 +102,7 @@ impl PluginWorker {
                         }
                     };
                     let mut operations = JoinSet::new();
+                    let mut app = PluginAppState::default();
                     loop {
                         tokio::select! {
                             request = receive.recv() => {
@@ -107,16 +121,38 @@ impl PluginWorker {
                                             (replacement, result, reply)
                                         });
                                     }
-                                    Request::Action { plugin_id, action_id, payload, reply } => {
+                                    Request::Action { plugin_id, action_id, payload, source, slot, reply } => {
                                         let result = host.as_ref().ok_or_else(|| "插件宿主尚未就绪".into())
-                                            .and_then(|host| host.dispatch_action(&plugin_id, action_id, payload)
+                                            .and_then(|host| host.dispatch_action_from(&plugin_id, action_id, payload, source, slot)
                                                 .map_err(|error| error.to_string()));
                                         let _ = reply.send(result);
                                     }
-                                    Request::Session(event) => {
+                                    Request::SaveSettings(plugin, values, reply) => {
+                                        let host = host.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            let result = host.ok_or_else(|| "插件宿主尚未就绪".into())
+                                                .and_then(|host| host.save_plugin_settings(&plugin, values).map_err(|error| error.to_string()));
+                                            let _ = reply.send(result);
+                                        });
+                                    }
+                                    Request::ClearSetting(plugin, key, reply) => {
+                                        let host = host.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            let result = host.ok_or_else(|| "插件宿主尚未就绪".into())
+                                                .and_then(|host| host.clear_plugin_setting(&plugin, &key).map_err(|error| error.to_string()));
+                                            let _ = reply.send(result);
+                                        });
+                                    }
+                                    Request::Runtime(event) => {
                                         if let Some(host) = &host {
-                                            host.broadcast_session_event(event);
+                                            host.push_runtime_event(event);
                                         }
+                                    }
+                                    Request::App(state) => {
+                                        if let Some(host) = &host {
+                                            host.push_app_state(state.clone());
+                                        }
+                                        app = state;
                                     }
                                 }
                             }
@@ -129,7 +165,9 @@ impl PluginWorker {
                                 let active = host.as_ref().expect("订阅来自当前插件宿主");
                                 match change {
                                     Ok(change) => {
-                                        if let Some(snapshot) = active.snapshot(&change.plugin_id) {
+                                        if let PluginChange::UiEffect(effect) = change.change {
+                                            let _ = effect_send.try_send((change.plugin_id, effect));
+                                        } else if let Some(snapshot) = active.snapshot(&change.plugin_id) {
                                             send.send_modify(|catalog| {
                                                 catalog.plugins.insert(change.plugin_id, Arc::new(snapshot));
                                             });
@@ -145,6 +183,7 @@ impl PluginWorker {
                             Some(operation) = operations.join_next() => {
                                 if let Ok((replacement, result, reply)) = operation {
                                     if let Some(replacement) = replacement {
+                                        replacement.push_app_state(app.clone());
                                         changes = Some(publish_discovery(&replacement, &send).await);
                                         host = Some(Arc::new(replacement));
                                     }
@@ -161,8 +200,12 @@ impl PluginWorker {
                 let _ = finished.send(());
             })?;
         Ok(PluginStartup {
-            worker: Self { requests },
+            worker: Self {
+                requests,
+                app: PluginAppState::default(),
+            },
             updates,
+            effects,
             stopped,
         })
     }
@@ -179,13 +222,33 @@ impl PluginWorker {
         plugin_id: String,
         action_id: String,
         payload: Value,
+        source: &'static str,
+        slot: Option<PluginSlot>,
     ) -> Option<oneshot::Receiver<RequestResult>> {
         self.request(|reply| Request::Action {
             plugin_id,
             action_id,
             payload,
+            source,
+            slot,
             reply,
         })
+    }
+
+    pub(crate) fn save_plugin_settings(
+        &self,
+        plugin: String,
+        values: BTreeMap<String, Value>,
+    ) -> Option<oneshot::Receiver<RequestResult>> {
+        self.request(|reply| Request::SaveSettings(plugin, values, reply))
+    }
+
+    pub(crate) fn clear_plugin_setting(
+        &self,
+        plugin: String,
+        key: String,
+    ) -> Option<oneshot::Receiver<RequestResult>> {
+        self.request(|reply| Request::ClearSetting(plugin, key, reply))
     }
 
     fn request(
@@ -200,9 +263,23 @@ impl PluginWorker {
     pub(crate) fn relay_runtime_events(&self) -> impl Fn(&RuntimeEvent) + Send + 'static + use<> {
         let requests = self.requests.clone();
         move |event| {
-            if let RuntimeEvent::SessionEventAppended(event) = event {
-                let _ = requests.try_send(Request::Session(event.clone()));
+            if matches!(
+                event,
+                RuntimeEvent::SessionEventAppended(_)
+                    | RuntimeEvent::SessionUpserted(_)
+                    | RuntimeEvent::UsageUpdated { .. }
+                    | RuntimeEvent::RunnerListUpdated(_)
+                    | RuntimeEvent::AccountUpdated(_)
+            ) {
+                let _ = requests.try_send(Request::Runtime(event.clone()));
             }
+        }
+    }
+
+    pub(crate) fn push_app_state(&mut self, app: PluginAppState) {
+        if self.app != app {
+            self.app = app.clone();
+            let _ = self.requests.try_send(Request::App(app));
         }
     }
 

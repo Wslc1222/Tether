@@ -1,10 +1,11 @@
 use super::{find_binary, shell_quote, ApprovalReplies, ModelOptions};
 use crate::{
-    process::CliProcess, proxy::child_proxy_environment, AgentRunner, ApprovalDecision,
-    ApprovalOption, CancellationToken, ImageAttachment, PermissionMode, RunnerApprovalRequest,
+    process::CliProcess, proxy::child_proxy_environment, storage::now_ms, AccountLimit,
+    AccountPlan, AccountState, AgentRunner, ApprovalDecision, ApprovalOption, CancellationToken,
+    ContextUsage, ImageAttachment, PermissionMode, RunnerAccountInfo, RunnerApprovalRequest,
     RunnerBrand, RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
-    RunnerQuestionRequest, RunnerRequest, RunnerSteer, SessionEventKind, UserQuestion,
-    UserQuestionOption, UserQuestionResponse,
+    RunnerQuestionRequest, RunnerRequest, RunnerSteer, SessionEventKind, SessionUsage,
+    TokenBreakdown, UserQuestion, UserQuestionOption, UserQuestionResponse,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -81,6 +82,37 @@ impl AgentRunner for CodexRunner {
             supports_steer: self.supports_steer(),
             brand: self.brand(),
         }
+    }
+
+    fn probe_account(&self) -> Option<RunnerAccountInfo> {
+        let cancellation = CancellationToken::default();
+        let worker_cancellation = cancellation.clone();
+        let (send, result) = mpsc::channel();
+        let worker = thread::Builder::new().spawn(move || {
+            let _ = send.send(read_account_limits(&worker_cancellation));
+        });
+        let failure = |state, message: &str| RunnerAccountInfo {
+            runner_id: self.id().into(),
+            state,
+            updated_at_ms: Some(now_ms()),
+            message: Some(message.into()),
+            ..RunnerAccountInfo::default()
+        };
+        let Ok(worker) = worker else {
+            return Some(failure(AccountState::Error, "无法启动 Codex 额度探测"));
+        };
+        let info = match result.recv_timeout(Duration::from_secs(8)) {
+            Ok(Ok(info)) => info,
+            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                failure(AccountState::Error, "Codex 额度读取失败")
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                cancellation.cancel();
+                failure(AccountState::Unknown, "Codex 额度读取超时")
+            }
+        };
+        let _ = worker.join();
+        Some(info)
     }
 
     fn run(
@@ -538,17 +570,7 @@ fn drive_server(
         .workspace_path
         .to_str()
         .ok_or_else(|| RunnerError::Runtime("Codex 工作区路径必须是 UTF-8".into()))?;
-    send_rpc(
-        &mut input,
-        json!({
-            "id": "initialize",
-            "method": "initialize",
-            "params": {
-                "clientInfo": {"name": "tether", "title": "Tether", "version": env!("CARGO_PKG_VERSION")},
-                "capabilities": {"experimentalApi": true}
-            }
-        }),
-    )?;
+    initialize(&mut input)?;
     let mut turn: Option<CodexTurn> = None;
     let mut cancel_deadline = None;
     let mut interrupt_sent = false;
@@ -706,6 +728,19 @@ fn drive_server(
                     emit(RunnerEvent::ApprovalResolved { approval_id })?;
                 }
             }
+            (Some("account/rateLimits/updated"), None) => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct RateLimitsUpdated {
+                    rate_limits: RateLimitSnapshot,
+                }
+                if let Ok(update) = serde_json::from_value::<RateLimitsUpdated>(message.params) {
+                    emit(RunnerEvent::AccountUpdated(account_info(
+                        update.rate_limits,
+                        None,
+                    )))?;
+                }
+            }
             (Some(method), None) => {
                 if let Some(turn) = &mut turn {
                     if let Some(outcome) = turn.on_notification(method, message.params, emit)? {
@@ -769,7 +804,7 @@ fn drive_server(
                             .filter(|value| !value.trim().is_empty());
                         if model.is_some() || thinking_level.is_some() {
                             emit(RunnerEvent::ResolvedOptions {
-                                model,
+                                model: model.clone(),
                                 thinking_level,
                             })?;
                         }
@@ -779,6 +814,7 @@ fn drive_server(
                         send_rpc(&mut input, turn_request(request, cwd, &thread_id))?;
                         turn = Some(CodexTurn {
                             thread_id,
+                            model,
                             ..Default::default()
                         });
                     }
@@ -801,6 +837,179 @@ fn drive_server(
         Err(RunnerError::Runtime(error.unwrap_or_else(|| {
             "Codex app-server 在收到 turn/completed 前结束输出".into()
         })))
+    }
+}
+
+fn initialize(input: &mut impl Write) -> Result<(), RunnerError> {
+    send_rpc(
+        input,
+        json!({
+            "id": "initialize",
+            "method": "initialize",
+            "params": {
+                "clientInfo": {"name": "tether", "title": "Tether", "version": env!("CARGO_PKG_VERSION")},
+                "capabilities": {"experimentalApi": true}
+            }
+        }),
+    )
+}
+
+fn read_account_limits(cancellation: &CancellationToken) -> Result<RunnerAccountInfo, RunnerError> {
+    let binary = binary_path().ok_or_else(|| RunnerError::BinaryNotFound("codex".into()))?;
+    let mut command = Command::new(binary);
+    command
+        .args(["app-server", "--listen", "stdio://"])
+        .envs(child_proxy_environment())
+        .stdin(Stdio::piped());
+    let mut process = CliProcess::spawn(command, cancellation, Duration::ZERO)?
+        .ok_or_else(|| RunnerError::Runtime("Codex 额度探测已取消".into()))?;
+    let stdout = process.stdout.take().expect("已配置 stdout 管道");
+    let input = process.stdin.as_mut().expect("已配置 stdin 管道");
+    initialize(input)?;
+    for line in BufReader::new(stdout).lines() {
+        let msg: RpcMessage = serde_json::from_str(&line?)?;
+        match msg.id.as_ref().and_then(Value::as_str) {
+            Some("initialize") if msg.error.is_none() => {
+                send_rpc(input, json!({"method": "initialized"}))?;
+                send_rpc(
+                    input,
+                    json!({"id": "limits", "method": "account/rateLimits/read"}),
+                )?;
+            }
+            Some("limits") if msg.error.is_none() => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct RateLimitsResponse {
+                    rate_limits: RateLimitSnapshot,
+                    rate_limits_by_limit_id: Option<BTreeMap<String, RateLimitSnapshot>>,
+                }
+                let response: RateLimitsResponse = serde_json::from_value(msg.result)?;
+                return Ok(account_info(
+                    response.rate_limits,
+                    response.rate_limits_by_limit_id,
+                ));
+            }
+            Some("limits" | "initialize") => break,
+            _ => {}
+        }
+    }
+    Err(RunnerError::Runtime("Codex 未返回额度数据".into()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RateLimitSnapshot {
+    limit_id: Option<String>,
+    limit_name: Option<String>,
+    plan_type: Option<String>,
+    primary: Option<RateLimitWindow>,
+    secondary: Option<RateLimitWindow>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RateLimitWindow {
+    used_percent: f64,
+    window_duration_mins: Option<u64>,
+    resets_at: Option<i64>,
+}
+
+fn account_info(
+    snapshot: RateLimitSnapshot,
+    buckets: Option<BTreeMap<String, RateLimitSnapshot>>,
+) -> RunnerAccountInfo {
+    let id = snapshot.limit_id.as_deref().unwrap_or("codex").to_owned();
+    let plan = snapshot.plan_type.as_ref().map(|id| AccountPlan {
+        id: id.clone(),
+        label: match id.as_str() {
+            "free" => "Free",
+            "go" => "Go",
+            "plus" => "Plus",
+            "pro" => "Pro",
+            "team" => "Team",
+            "business" => "Business",
+            "enterprise" => "Enterprise",
+            "edu" => "Edu",
+            _ => id,
+        }
+        .into(),
+    });
+    let mut buckets = buckets.unwrap_or_default();
+    buckets.entry(id).or_insert(snapshot);
+    let mut limits = Vec::new();
+    for (bucket, snapshot) in buckets {
+        for (id, label, window) in [
+            ("primary", "主要额度", snapshot.primary),
+            ("secondary", "次要额度", snapshot.secondary),
+        ] {
+            if let Some(window) = window {
+                limits.push(AccountLimit {
+                    id: if bucket == "codex" {
+                        id.into()
+                    } else {
+                        format!("{bucket}:{id}")
+                    },
+                    label: snapshot
+                        .limit_name
+                        .as_deref()
+                        .filter(|_| bucket != "codex")
+                        .map_or_else(|| label.into(), |name| format!("{name} · {label}")),
+                    used_percent: Some(window.used_percent),
+                    used: None,
+                    limit: None,
+                    unit: None,
+                    window_minutes: window.window_duration_mins,
+                    resets_at_ms: window
+                        .resets_at
+                        .and_then(|seconds| seconds.checked_mul(1000)),
+                    reached: window.used_percent >= 100.0,
+                });
+            }
+        }
+    }
+    RunnerAccountInfo {
+        runner_id: "codex".into(),
+        state: if plan.is_none() && limits.is_empty() {
+            AccountState::Unknown
+        } else {
+            AccountState::Ok
+        },
+        plan,
+        limits,
+        updated_at_ms: Some(now_ms()),
+        message: None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexTokenUsage {
+    last: CodexTokenBreakdown,
+    total: CodexTokenBreakdown,
+    model_context_window: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexTokenBreakdown {
+    input_tokens: u64,
+    cached_input_tokens: u64,
+    cache_write_input_tokens: Option<u64>,
+    output_tokens: u64,
+    reasoning_output_tokens: u64,
+    total_tokens: u64,
+}
+
+impl From<CodexTokenBreakdown> for TokenBreakdown {
+    fn from(value: CodexTokenBreakdown) -> Self {
+        Self {
+            input_tokens: Some(value.input_tokens),
+            cached_input_tokens: Some(value.cached_input_tokens),
+            cache_write_tokens: value.cache_write_input_tokens,
+            output_tokens: Some(value.output_tokens),
+            reasoning_tokens: Some(value.reasoning_output_tokens),
+            total_tokens: Some(value.total_tokens),
+        }
     }
 }
 
@@ -987,6 +1196,7 @@ struct TurnResult {
 #[derive(Default)]
 struct CodexTurn {
     thread_id: String,
+    model: Option<String>,
     turn_id: Option<String>,
     started: bool,
     streamed_messages: HashSet<String>,
@@ -1015,6 +1225,27 @@ impl CodexTurn {
             }
         }
         let kind = match method {
+            "thread/tokenUsage/updated" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct TokenUsageUpdated {
+                    token_usage: CodexTokenUsage,
+                }
+                if let Ok(update) = serde_json::from_value::<TokenUsageUpdated>(params) {
+                    let usage = update.token_usage;
+                    emit(RunnerEvent::UsageUpdated(SessionUsage {
+                        model: self.model.clone(),
+                        context: Some(ContextUsage {
+                            used_tokens: usage.last.total_tokens,
+                            window_tokens: usage.model_context_window,
+                        }),
+                        last_turn: Some(usage.last.into()),
+                        session_total: Some(usage.total.into()),
+                        updated_at_ms: now_ms(),
+                    }))?;
+                }
+                None
+            }
             "turn/started" => {
                 self.turn_id = turn_id.map(str::to_owned);
                 self.started = true;

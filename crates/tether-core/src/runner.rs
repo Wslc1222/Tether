@@ -192,6 +192,7 @@ pub enum ApprovalDecision {
 
 #[derive(Default)]
 pub struct RunnerControl {
+    pub(crate) previous_usage: Option<crate::SessionUsage>,
     cancellation: CancellationToken,
     steers: Mutex<VecDeque<RunnerSteer>>,
     question: Mutex<Option<(String, mpsc::Sender<UserQuestionResponse>)>>,
@@ -199,6 +200,13 @@ pub struct RunnerControl {
 }
 
 impl RunnerControl {
+    pub(crate) fn with_previous_usage(previous_usage: Option<crate::SessionUsage>) -> Self {
+        Self {
+            previous_usage,
+            ..Self::default()
+        }
+    }
+
     pub fn new(cancellation: CancellationToken) -> Self {
         Self {
             cancellation,
@@ -271,6 +279,8 @@ impl RunnerControl {
 /// Runner 在一轮对话中的增量输出。
 #[derive(Debug)]
 pub enum RunnerEvent {
+    UsageUpdated(crate::SessionUsage),
+    AccountUpdated(crate::RunnerAccountInfo),
     SteerAccepted(RunnerSteer),
     SteerRejected(RunnerSteer),
     QuestionRequested(RunnerQuestionRequest),
@@ -303,6 +313,9 @@ pub enum RunnerOutcome {
 pub trait AgentRunner: Send + Sync {
     fn id(&self) -> &'static str;
     fn detect(&self) -> RunnerInfo;
+    fn probe_account(&self) -> Option<crate::RunnerAccountInfo> {
+        None
+    }
     fn brand(&self) -> Option<RunnerBrand> {
         None
     }

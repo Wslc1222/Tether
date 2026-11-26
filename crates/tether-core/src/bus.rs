@@ -6,6 +6,11 @@ use std::sync::{mpsc, Mutex};
 #[derive(Debug, Clone)]
 pub enum RuntimeEvent {
     SessionUpserted(Session),
+    UsageUpdated {
+        session_id: String,
+        usage: crate::SessionUsage,
+    },
+    AccountUpdated(crate::RunnerAccountInfo),
     SessionDeleted(String),
     SessionEventAppended(SessionEvent),
     WorkspaceChanged,

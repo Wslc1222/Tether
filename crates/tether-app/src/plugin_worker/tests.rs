@@ -23,12 +23,15 @@ async fn worker_bridges_real_slot_renders_actions_and_session_events_and_cleans_
     fs::write(
         plugin_dir.join("plugin.toml"),
         r#"
+protocol_version = 1
 id = "bridge-test"
 name = "桥接测试"
 version = "1.0"
 entry = "python3 main.py"
-slots = ["right_panel", "status_bar"]
-permissions = ["read_sessions"]
+slots = ["right_panel"]
+permissions = ["read_sessions", "read_session_content", "ui_effects"]
+[entries]
+composer_footer = true
 "#,
     )
     .unwrap();
@@ -43,8 +46,8 @@ from pathlib import Path
 def render(text):
     print(json.dumps({'type': 'render', 'slot': 'right_panel',
                       'root': {'kind': 'text', 'value': text}}), flush=True)
-    print(json.dumps({'type': 'render', 'slot': 'status_bar',
-                      'root': {'kind': 'badge', 'label': text}}), flush=True)
+    print(json.dumps({'type': 'set_status_items',
+                      'items': [{'id': 'count', 'label': text}]}), flush=True)
 
 for raw in sys.stdin:
     msg = json.loads(raw)
@@ -52,6 +55,8 @@ for raw in sys.stdin:
         render(Path('version.txt').read_text())
     elif msg['type'] == 'action':
         render(msg['action_id'] + ': ' + msg['payload']['value'])
+        print(json.dumps({'type': 'ui_effect', 'effect': {'type': 'toast',
+                          'message': msg['source'] + ':' + msg['slot'], 'tone': 'info'}}), flush=True)
     elif msg['type'] == 'session_event' and msg['event']['kind']['type'] == 'prompt':
         render(msg['event']['kind']['text'])
     elif msg['type'] == 'shutdown':
@@ -66,12 +71,21 @@ for raw in sys.stdin:
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let subscription = runtime.subscribe();
     let root = directory.path().to_owned();
+    let settings = || tether_plugins::settings::MemorySecretStore::default();
     let PluginStartup {
         worker,
         mut updates,
         stopped,
+        effects,
     } = PluginWorker::start(runtime.clone(), move |runtime| {
-        Ok(PluginHost::discover_in(runtime, [&root]))
+        Ok(PluginHost::discover_in_with_settings(
+            runtime,
+            [&root],
+            tether_plugins::settings::PluginSettingsStore::new(
+                root.join("settings.json"),
+                Arc::new(settings()),
+            ),
+        ))
     })
     .unwrap();
     let _runtime_updates =
@@ -81,10 +95,21 @@ for raw in sys.stdin:
     assert_eq!(initial.restart_count, 0);
 
     let reply = worker
-        .dispatch_action(ID.into(), "echo".into(), json!({ "value": "操作文本" }))
+        .dispatch_action(
+            ID.into(),
+            "echo".into(),
+            json!({ "value": "操作文本" }),
+            "status_item",
+            Some(PluginSlot::RightPanel),
+        )
         .unwrap();
     timeout(WAIT, reply).await.unwrap().unwrap().unwrap();
     wait_for_render(&mut updates, "echo: 操作文本").await;
+    let (plugin_id, effect) = timeout(WAIT, effects.recv()).await.unwrap().unwrap();
+    assert_eq!(plugin_id, ID);
+    assert!(
+        matches!(effect, PluginUiEffect::Toast { message, .. } if message == "status_item:right_panel")
+    );
 
     runtime.register_runner(Arc::new(TestRunner));
     let workspace = runtime
@@ -133,7 +158,7 @@ async fn wait_for_render(
         loop {
             if let Some(snapshot) = updates.borrow_and_update().plugins.get(ID) {
                 let matches_right = matches!(snapshot.views.get(&PluginSlot::RightPanel), Some(UiNode::Text { value, .. }) if value == text);
-                let matches_status = matches!(snapshot.views.get(&PluginSlot::StatusBar), Some(UiNode::Badge { label, .. }) if label == text);
+                let matches_status = snapshot.status_items.first().is_some_and(|item| item.label == text);
                 if matches_right && matches_status {
                     return snapshot.clone();
                 }
