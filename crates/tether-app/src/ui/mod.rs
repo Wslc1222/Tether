@@ -191,6 +191,7 @@ pub(crate) struct TetherWindow {
     question_drafts: HashMap<String, SessionQuestionDraft>,
     expanded_events: HashSet<String>,
     timeline_scroll: ScrollHandle,
+    timeline_focus: FocusHandle,
     turn_minimap: TurnMinimap,
     plugin_panel_open: bool,
     web_sessions_collapsed: bool,
@@ -239,6 +240,7 @@ impl TetherWindow {
             }
         }
         view.notifications = notifications;
+        view.notifications.ensure_delegate();
         view.notifications.request_authorization_if_enabled();
         #[cfg(target_os = "macos")]
         view.subscribe_web_notifications(window, cx);
@@ -272,6 +274,8 @@ impl TetherWindow {
                         } else if view.view == View::Command {
                             view.begin_session(window, cx);
                         }
+                        #[cfg(target_os = "macos")]
+                        view.preload_brain_web(window);
                         view.detect_runners(cx);
                     }
                     Err(error) => {
@@ -284,22 +288,7 @@ impl TetherWindow {
             while let Ok(action) = notification_actions.recv().await {
                 if view
                     .update_in(cx, |view, window, cx| {
-                        match action {
-                            NotificationAction::OpenSession(id) => {
-                                if view.state.sessions.iter().any(|row| row.session.id == id) {
-                                    view.select_session(&id, window, cx);
-                                }
-                            }
-                            NotificationAction::OpenBrainWeb(id) => {
-                                #[cfg(target_os = "macos")]
-                                view.select_brain_web(&id, window, cx);
-                                #[cfg(not(target_os = "macos"))]
-                                drop(id);
-                            }
-                        }
-                        // 激活回调按跳转完成后的大脑清除未读。
-                        cx.activate(true);
-                        window.activate_window();
+                        view.open_notification(action, window, cx);
                     })
                     .is_err()
                 {
@@ -309,6 +298,38 @@ impl TetherWindow {
         })
         .detach();
         view
+    }
+
+    fn open_notification(
+        &mut self,
+        action: NotificationAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            NotificationAction::OpenSession(id) => self.select_session(&id, window, cx),
+            NotificationAction::OpenBrainWeb(id) => {
+                #[cfg(any(target_os = "macos", test))]
+                {
+                    self.select_brain_web(&id, window, cx);
+                    self.unread_brain_webs.remove(&id);
+                }
+                #[cfg(not(any(target_os = "macos", test)))]
+                drop(id);
+            }
+        }
+        // 通知通道唤醒 GPUI 主线程，在这里完成 AppKit 激活和窗口恢复。
+        cx.activate(true);
+        #[cfg(target_os = "macos")]
+        if let Some(native) =
+            crate::webview::gpui_native_view(window).and_then(|view| view.window())
+        {
+            if native.isMiniaturized() {
+                native.deminiaturize(None);
+            }
+        }
+        window.activate_window();
+        cx.notify();
     }
 
     fn loading(
@@ -368,6 +389,7 @@ impl TetherWindow {
             question_drafts: HashMap::new(),
             expanded_events: HashSet::new(),
             timeline_scroll: ScrollHandle::new(),
+            timeline_focus: cx.focus_handle(),
             turn_minimap: TurnMinimap::default(),
             plugin_panel_open,
             web_sessions_collapsed: false,

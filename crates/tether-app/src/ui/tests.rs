@@ -5,7 +5,7 @@ use gpui_kit::{
 use tether_brains::BrainDescriptor;
 use tether_core::FollowUpMode;
 
-use crate::notifications::{NotificationManager, WebNotificationEvent};
+use crate::notifications::{NotificationAction, NotificationManager, WebNotificationEvent};
 
 use super::{
     bridge::BridgeState,
@@ -354,6 +354,21 @@ fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAp
     notify(&mut visual, second);
     assert_unread(&mut visual, &[first.id, second.id]);
     visual.update(|window, _| window.activate_window());
+    redraw(&mut visual);
+    assert_unread(&mut visual, &[first.id]);
+
+    visual.deactivate_window();
+    notify(&mut visual, second);
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.open_notification(
+                NotificationAction::OpenBrainWeb(second.id.into()),
+                window,
+                cx,
+            );
+            assert_eq!(view.view, View::BrainWeb);
+        })
+        .unwrap();
     redraw(&mut visual);
     assert_unread(&mut visual, &[first.id]);
 }

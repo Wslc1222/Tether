@@ -20,9 +20,27 @@ pub(crate) struct NotificationPayload {
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NotificationAction {
     OpenSession(String),
     OpenBrainWeb(String),
+}
+
+#[cfg(any(target_os = "macos", test))]
+const SESSION_KIND: &str = "session";
+#[cfg(any(target_os = "macos", test))]
+const BRAIN_WEB_KIND: &str = "brain_web";
+
+#[cfg(any(target_os = "macos", test))]
+impl NotificationAction {
+    fn from_user_info(kind: Option<&str>, id: Option<String>) -> Option<Self> {
+        let id = id.filter(|id| !id.trim().is_empty())?;
+        match kind? {
+            SESSION_KIND => Some(Self::OpenSession(id)),
+            BRAIN_WEB_KIND => Some(Self::OpenBrainWeb(id)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -202,6 +220,13 @@ impl NotificationManager {
         self.enabled
     }
 
+    pub(crate) fn ensure_delegate(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(native) = &self.native {
+            native.ensure_delegate();
+        }
+    }
+
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
         if self.enabled != enabled {
             self.enabled = enabled;
@@ -264,11 +289,11 @@ mod macos {
     };
     use tokio::sync::watch;
 
-    use super::{NotificationAction, NotificationError, NotificationTarget};
+    use super::{
+        NotificationAction, NotificationError, NotificationTarget, BRAIN_WEB_KIND, SESSION_KIND,
+    };
 
     const ENABLED_KEY: &str = "SystemNotificationsEnabled";
-    const SESSION_KIND: &str = "session";
-    const BRAIN_WEB_KIND: &str = "brain_web";
 
     pub(super) fn enabled() -> bool {
         let defaults = NSUserDefaults::standardUserDefaults();
@@ -309,7 +334,9 @@ mod macos {
                 completion: &DynBlock<dyn Fn()>,
             ) {
                 // SAFETY: 系统提供的静态标识符在框架生命周期内有效。
-                if *response.actionIdentifier() == *unsafe { UNNotificationDefaultActionIdentifier } {
+                if response.actionIdentifier().isEqualToString(unsafe {
+                    UNNotificationDefaultActionIdentifier
+                }) {
                     let info = response.notification().request().content().userInfo();
                     let string = |key| {
                         info.objectForKey(&NSString::from_str(key))?
@@ -317,12 +344,10 @@ mod macos {
                             .ok()
                             .map(|value| value.to_string())
                     };
-                    let action = match (string("kind").as_deref(), string("id")) {
-                        (Some(SESSION_KIND), Some(id)) => Some(NotificationAction::OpenSession(id)),
-                        (Some(BRAIN_WEB_KIND), Some(id)) => Some(NotificationAction::OpenBrainWeb(id)),
-                        _ => None,
-                    };
-                    if let Some(action) = action {
+                    if let Some(action) =
+                        NotificationAction::from_user_info(string("kind").as_deref(), string("id"))
+                    {
+                        // 直接唤醒等待中的 GPUI 任务。冷启动期间由同一通道保留动作。
                         let _ = self.ivars().try_send(action);
                     }
                 }
@@ -334,7 +359,7 @@ mod macos {
     pub(super) struct SystemNotifications {
         center: Retained<UNUserNotificationCenter>,
         // 通知中心弱引用委托，窗口持有它直至退出。
-        _delegate: Retained<TetherNotificationDelegate>,
+        delegate: Retained<TetherNotificationDelegate>,
         authorization: watch::Sender<Option<Result<(), NotificationError>>>,
     }
 
@@ -357,12 +382,24 @@ mod macos {
                     init
                 ]
             };
-            center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-            Some(Self {
+            let notifications = Self {
                 center,
-                _delegate: delegate,
+                delegate,
                 authorization: watch::Sender::new(None),
-            })
+            };
+            notifications.ensure_delegate();
+            Some(notifications)
+        }
+
+        pub(super) fn ensure_delegate(&self) {
+            let delegate = ProtocolObject::from_ref(&*self.delegate);
+            if !self
+                .center
+                .delegate()
+                .is_some_and(|bound| std::ptr::eq(&*bound, delegate))
+            {
+                self.center.setDelegate(Some(delegate));
+            }
         }
 
         pub(super) fn request_authorization(
@@ -479,6 +516,31 @@ mod macos {
 mod tests {
     use super::*;
     use tether_core::UserQuestion;
+
+    #[test]
+    fn notification_user_info_accepts_only_known_targets_with_nonblank_ids() {
+        for (kind, id, expected) in [
+            (
+                Some("session"),
+                Some("one"),
+                Some(NotificationAction::OpenSession("one".into())),
+            ),
+            (
+                Some("brain_web"),
+                Some("web"),
+                Some(NotificationAction::OpenBrainWeb("web".into())),
+            ),
+            (Some("Brain_Web"), Some("web"), None),
+            (Some("session"), Some(" \n"), None),
+            (Some("session"), None, None),
+            (None, Some("one"), None),
+        ] {
+            assert_eq!(
+                NotificationAction::from_user_info(kind, id.map(str::to_owned)),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn question_notification_uses_first_prompt_and_opens_the_target_session() {

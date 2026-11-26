@@ -1303,6 +1303,7 @@ pub(crate) mod tests {
 
     fn mock_gpui_webview(
         notifications: Option<WebNotifications>,
+        visible: bool,
     ) -> (Retained<NSWindow>, Retained<MockGpuiView>, WebView) {
         let mtm = MainThreadMarker::new().expect("AppKit 测试必须在主线程运行");
         let window = native_test_window(mtm);
@@ -1317,16 +1318,21 @@ pub(crate) mod tests {
             (view, WKWebsiteDataStore::nonPersistentDataStore(mtm))
         };
         content.addSubview(&gpui_view);
+        assert!(window.makeFirstResponder(Some(&gpui_view)));
         let web = WebView::from_native_view(
             gpui_view.clone().into_super().into_super().into_super(),
             &data_store,
             notifications,
         )
         .unwrap();
-        web.show(Bounds::new(
-            gpui_kit::point(px(0.), px(0.)),
-            gpui_kit::size(px(frame.size.width as f32), px(frame.size.height as f32)),
-        ));
+        let responder: &objc2_app_kit::NSResponder = &gpui_view;
+        assert_eq!(window.firstResponder().as_deref(), Some(responder));
+        if visible {
+            web.show(Bounds::new(
+                gpui_kit::point(px(0.), px(0.)),
+                gpui_kit::size(px(frame.size.width as f32), px(frame.size.height as f32)),
+            ));
+        }
         (window, gpui_view, web)
     }
 
@@ -1393,7 +1399,7 @@ pub(crate) mod tests {
 
     #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
     pub(crate) fn webview_focus_bypasses_gpui_key_equivalents() {
-        let (window, gpui_view, web) = mock_gpui_webview(None);
+        let (window, gpui_view, web) = mock_gpui_webview(None, true);
         let native = web.native.borrow();
         let native = native.as_ref().unwrap();
         assert!(window.makeFirstResponder(Some(&native.view)));
@@ -1426,7 +1432,7 @@ pub(crate) mod tests {
 
     #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
     pub(crate) fn webview_arrows_move_caret_without_inserting_text() {
-        let (window, gpui_view, web) = mock_gpui_webview(None);
+        let (window, gpui_view, web) = mock_gpui_webview(None, true);
         let native = web.native.borrow();
         let native = native.as_ref().unwrap();
         window.makeKeyAndOrderFront(None);
@@ -1668,7 +1674,7 @@ pub(crate) mod tests {
 
     #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
     pub(crate) fn webview_process_termination_reloads_with_limit() {
-        let (_window, _gpui_view, web) = mock_gpui_webview(None);
+        let (_window, _gpui_view, web) = mock_gpui_webview(None, true);
         assert!(web.navigate(RECOVERY_TEST_URL, None, RECOVERY_TEST_URL));
         let native = web.native.borrow();
         let native = native.as_ref().unwrap();
@@ -1744,19 +1750,21 @@ pub(crate) mod tests {
             .unwrap();
         });
         let (send, receive) = unbounded();
-        let (window, _gpui_view, web) = mock_gpui_webview(Some(WebNotifications {
-            brain_id: "im-test",
-            rule: Some(BrainWebNotification {
-                busy_selectors: &[],
-                latest_message_selectors: &[],
-                incoming_message_selectors: &[],
-                outgoing_message_selectors: &[],
-                message_container_selectors: &["main.thread"],
+        let (window, gpui_view, web) = mock_gpui_webview(
+            Some(WebNotifications {
+                brain_id: "im-test",
+                rule: Some(BrainWebNotification {
+                    busy_selectors: &[],
+                    latest_message_selectors: &[],
+                    incoming_message_selectors: &[],
+                    outgoing_message_selectors: &[],
+                    message_container_selectors: &["main.thread"],
+                }),
+                send,
+                page: RefCell::new(None),
             }),
-            send,
-            page: RefCell::new(None),
-        }));
-        web.hide();
+            false,
+        );
         window.makeKeyAndOrderFront(None);
         assert!(web.navigate(&url, None, &url));
         let native = web.native.borrow();
@@ -1764,6 +1772,8 @@ pub(crate) mod tests {
         let view = &*native.view;
         assert!(view.isHidden());
         wait_for_webview_title(view, "im-ready");
+        let responder: &objc2_app_kit::NSResponder = &gpui_view;
+        assert_eq!(window.firstResponder().as_deref(), Some(responder));
         server.join().unwrap();
 
         let assert_quiet_for = |duration| {

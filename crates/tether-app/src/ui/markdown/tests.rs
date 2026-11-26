@@ -5,11 +5,10 @@ use std::{
 
 use gpui_kit::{
     base::text::{MarkdownExtensions, TextView},
-    component::{Theme, ThemeMode},
-    div, px, size, Context, FontWeight, ParentElement, Render, TestAppContext, Window,
+    div, px, size, Context, ParentElement, Render, TestAppContext, Window,
 };
 
-use super::{link_target, normalize_embeds, parse_code_block, CodeBlock, Palette, Strong};
+use super::{link_target, normalize_embeds, parse_code_block, CodeBlock};
 
 struct MarkdownSample(Arc<Mutex<Vec<(String, String)>>>);
 
@@ -21,7 +20,6 @@ impl Render for MarkdownSample {
             "# 一级\n\n## 二级\n\n### 三级\n\n#### 四级\n\n**Rust + GPUI** 和 *斜体*。\n\n| 模块 | 职责 |\n| --- | --- |\n| `core` | [架构][doc] |\n\n> ~~~bash extra\n> printf '你好'\n> ~~~\n\n- 无序\n\n1. 有序\n\n[doc]: https://example.com\n\n````rust\nlet fence = \"```\";",
         )
         .markdown_extensions(MarkdownExtensions::default()
-            .plugin(Strong)
             .block_parser(parse_code_block)
             .block_renderer("code-card", move |node, _, _| {
                 let block = node.data::<CodeBlock>().unwrap();
@@ -34,20 +32,6 @@ impl Render for MarkdownSample {
             div()
         })
     }
-}
-
-#[gpui_kit::test]
-fn strong_uses_semantic_color_and_semibold_in_both_appearances(cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            Theme::change(mode, None, cx);
-            let palette = Palette::current(cx);
-            let style = Strong::style(palette, palette.text_body);
-            assert_eq!(style.color, Some(palette.md_strong));
-            assert_eq!(style.font_weight, Some(FontWeight::SEMIBOLD));
-        }
-    });
 }
 
 #[gpui_kit::test]
@@ -65,6 +49,105 @@ fn native_markdown_parses_gfm_and_hands_fenced_blocks_to_code_cards(cx: &mut Tes
     assert!(blocks
         .iter()
         .any(|block| block.0 == "rust" && block.1.contains("let fence = \"```\";")));
+}
+
+#[gpui_kit::test]
+fn markdown_tables_wrap_long_chinese_and_inline_code_and_scroll_to_the_last_column(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{
+        base::test_support::{begin_frame, texts},
+        component::{Theme, ThemeMode},
+        point, AppContext, Entity, ScrollDelta, ScrollEvent, VisualTestContext,
+    };
+
+    struct TableSample {
+        view: Entity<super::TetherWindow>,
+        source: String,
+    }
+
+    impl Render for TableSample {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+            self.view.update(cx, |view, cx| {
+                view.markdown("table-sample", &self.source, None, cx)
+            })
+        }
+    }
+
+    let chinese = "中文内容，完整保留。".repeat(9);
+    let code = "long_module::".repeat(17) + "final_symbol";
+    let headers = (0..12)
+        .map(|i| format!("字段 {i:02}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let delimiter = ["---"; 12].join(" | ");
+    let width = px(520.);
+    let height = px(520.);
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(width, height), |window, cx| TableSample {
+        view: cx.new(|cx| super::TetherWindow::loading(window, cx, super::super::View::Command, false)),
+        source: format!(
+            "| 说明 |\n| --- |\n| **{chinese}** |\n\n| 代码 |\n| --- |\n| `{code}` |\n\n| {headers} |\n| {delimiter} |"
+        ),
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            begin_frame(window);
+            window.draw(cx).clear(cx);
+            texts(window)
+        })
+    };
+    let mut scroll_at = None;
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        visual.update(|_, cx| Theme::change(mode, None, cx));
+        let drawn = draw(&mut visual);
+        let description = drawn
+            .iter()
+            .find(|text| text.text() == chinese && text.visible())
+            .unwrap();
+        assert!(description.bounds().size.height > px(20.));
+        assert!(description.bounds().right() <= width);
+        let code_lines: Vec<_> = drawn
+            .iter()
+            .filter(|text| {
+                text.text().contains("long_module") || text.text().ends_with("final_symbol")
+            })
+            .collect();
+        assert!(code_lines.len() > 1);
+        assert!(
+            code_lines
+                .iter()
+                .all(|line| line.visible() && line.bounds().right() <= width),
+            "{code_lines:?}"
+        );
+        assert_eq!(
+            code_lines
+                .iter()
+                .map(|line| line.text())
+                .collect::<String>(),
+            code
+        );
+        assert!(!drawn
+            .iter()
+            .any(|text| text.text() == "字段 11" && text.visible()));
+        let first = drawn
+            .iter()
+            .find(|text| text.text() == "字段 00" && text.visible())
+            .unwrap();
+        scroll_at = Some(first.bounds().center());
+    }
+    visual.simulate_event(ScrollEvent {
+        position: scroll_at.unwrap(),
+        delta: ScrollDelta::Pixels(point(px(-1200.), px(0.))),
+        ..Default::default()
+    });
+    let drawn = draw(&mut visual);
+    let last = drawn
+        .iter()
+        .find(|text| text.text() == "字段 11" && text.visible())
+        .unwrap();
+    assert!(last.bounds().right() <= width);
 }
 
 #[test]

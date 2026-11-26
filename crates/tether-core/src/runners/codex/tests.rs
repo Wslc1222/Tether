@@ -189,6 +189,68 @@ fn resumes_existing_thread_without_history_payload_and_reports_file_changes() {
 }
 
 #[test]
+fn forks_a_thread_held_by_the_terminal_and_starts_the_turn_on_the_new_thread() {
+    let mut request = request();
+    request.external_session_id = Some("terminal-thread".into());
+    request.access_mode = AccessMode::AutoExecute;
+    let initialize = r#"{"id":"initialize","result":{}}
+{"id":"thread","error":{"code":-32603,"message":"Thread terminal-thread ALREADY HAS AN ACTIVE WRITER"}}
+"#;
+    let complete = r#"{"id":"thread","result":{"thread":{"id":"forked-thread"}}}
+{"id":"turn","result":{"turn":{"id":"next","status":"inProgress"}}}
+{"method":"turn/completed","params":{"threadId":"forked-thread","turn":{"id":"next","status":"completed","error":null}}}
+"#;
+    let fail =
+        r#"{"id":"thread","error":{"code":-32603,"message":"already has an active writer"}}"#;
+
+    for (reply, expected_count) in [(complete, 5), (fail, 4)] {
+        let mut messages = Vec::new();
+        let mut events = Vec::new();
+        let result = run_rpc(
+            &request,
+            &mut messages,
+            output_from(&format!("{initialize}{reply}")),
+            &RunnerControl::default(),
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+        );
+        let rpc: Vec<Value> = messages
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert_eq!(rpc.len(), expected_count);
+        assert_eq!(rpc[2]["method"], "thread/resume");
+        assert_eq!(
+            rpc[3],
+            json!({"id": "thread", "method": "thread/fork", "params": {
+                "threadId": "terminal-thread",
+                "cwd": request.workspace_path,
+                "model": request.model,
+                "approvalPolicy": "never",
+                "sandbox": "workspace-write",
+                "config": {"features": {"default_mode_request_user_input": true}},
+                "excludeTurns": true,
+            }})
+        );
+        assert_eq!(rpc[3]["params"], rpc[2]["params"]);
+        if reply == complete {
+            assert!(matches!(result, Ok(RunnerOutcome::Completed { .. })));
+            assert!(
+                matches!(&events[..], [RunnerEvent::ExternalSessionId(id)] if id == "forked-thread")
+            );
+            assert_eq!(rpc[4]["method"], "turn/start");
+            assert_eq!(rpc[4]["params"]["threadId"], "forked-thread");
+        } else {
+            assert!(matches!(result, Err(RunnerError::Runtime(message))
+                if message.contains("请先退出终端中的 Codex 会话后重试")));
+            assert!(events.is_empty());
+        }
+    }
+}
+
+#[test]
 fn handles_failed_or_interrupted_turns_and_rpc_errors() {
     let request = request();
     let control = RunnerControl::default();

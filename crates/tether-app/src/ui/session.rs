@@ -18,7 +18,7 @@ use gpui_kit::{
         h_flex,
         input::Paste,
         motion::{transition, MotionReveal, Transition},
-        v_flex, ElementExt, StyledExt,
+        v_flex, ElementExt, SelectableText, StyledExt,
     },
     component::{
         button::{Button, ButtonCustomVariant, ButtonVariants},
@@ -1351,6 +1351,7 @@ impl TetherWindow {
                     .child(
                         div()
                             .id("timeline")
+                            .track_focus(&self.timeline_focus)
                             .debug_selector(|| "timeline".into())
                             .flex_1()
                             .min_h_0()
@@ -1925,7 +1926,19 @@ impl TetherWindow {
                     .bg(palette.soft_bg)
                     .px(px(13.))
                     .py(px(12.))
-                    .when(has_text, |el| el.child(text.to_owned()))
+                    .when(has_text, |el| {
+                        el.child(
+                            div()
+                                .debug_selector(|| "local-prompt-text".into())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, window, cx| {
+                                        view.timeline_focus.focus(window, cx);
+                                    }),
+                                )
+                                .child(SelectableText::new("local-prompt-text", text.to_owned())),
+                        )
+                    })
             })
             .when(!local, |el| {
                 let key = format!("prompt:{id}");
@@ -2021,7 +2034,36 @@ impl TetherWindow {
                 )
             });
         if local {
-            h_flex().w_full().justify_end().mb(px(6.)).child(content)
+            h_flex().w_full().justify_end().mb(px(6.)).child(
+                h_flex()
+                    .id("local-prompt")
+                    .group("local-prompt")
+                    .items_end()
+                    .min_w_0()
+                    .when(has_text, |row| {
+                        let text = text.to_owned();
+                        row.child(
+                            div()
+                                .id("local-prompt-actions")
+                                .flex_shrink_0()
+                                .mr_1()
+                                .invisible()
+                                .group_hover("local-prompt", |style| style.visible())
+                                .child(
+                                    icon_button("copy-local-prompt", AppIcon::Copy, "复制消息")
+                                        .size(px(22.))
+                                        .text_color(palette.text_secondary)
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                text.clone(),
+                                            ));
+                                            view.toast(ToastKind::Success, "已复制消息", cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(content),
+            )
         } else {
             content
         }

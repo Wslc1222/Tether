@@ -35,6 +35,28 @@ const SELECTION_KEY: &str = "SelectedBrainWeb";
 #[cfg(target_os = "macos")]
 const REFRESH_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::BrainWebState;
+
+    #[test]
+    fn startup_preloads_auto_connected_and_last_selected_brains() {
+        let mut state = BrainWebState {
+            preview_url: None,
+            ..BrainWebState::new()
+        };
+        assert!(state.should_preload("auto", true));
+        assert!(!state.should_preload("last", false));
+        state.selected = Some("last".into());
+        assert!(state.should_preload("auto", true));
+        assert!(state.should_preload("last", false));
+        assert!(state.should_preload("last", true));
+        assert!(!state.should_preload("other", false));
+        state.preview_url = Some("https://example.com".into());
+        assert!(!state.should_preload("last", true));
+    }
+}
+
 pub(super) struct BrainWebState {
     selected: Option<String>,
     #[cfg(target_os = "macos")]
@@ -118,6 +140,12 @@ impl BrainWebState {
             },
         );
         Some(view)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn should_preload(&self, id: &str, auto_connect: bool) -> bool {
+        // 开发预览依然由用户最先打开的网页取得。
+        self.preview_url.is_none() && (self.selected.as_deref() == Some(id) || auto_connect)
     }
 }
 
@@ -229,6 +257,23 @@ impl TetherWindow {
 
 #[cfg(target_os = "macos")]
 impl TetherWindow {
+    pub(super) fn preload_brain_web(&mut self, window: &Window) {
+        let Some(manager) = self.bridge.manager() else {
+            return;
+        };
+        for (brain, _) in self.bridge.web_brains() {
+            if let Some(url) = self
+                .brain_web
+                .should_preload(brain.id, manager.auto_connect(brain.id))
+                .then(|| manager.web_url(brain.id))
+                .flatten()
+            {
+                // page 只创建和导航，布局网页分栏时才调用 show。
+                self.brain_web.page(brain, url, window);
+            }
+        }
+    }
+
     fn refresh_brain_web(&mut self, cx: &mut Context<Self>) {
         if self.view != View::BrainWeb || self.brain_web.refresh.is_some() {
             return;

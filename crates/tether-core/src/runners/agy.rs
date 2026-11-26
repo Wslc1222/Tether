@@ -26,7 +26,8 @@ pub struct AgyRunner {
     model_thinking_levels: Mutex<BTreeMap<String, Vec<String>>>,
 }
 
-const MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const MODEL_PROBE_RETRY_DELAY: Duration = Duration::from_millis(300);
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 impl AgentRunner for AgyRunner {
@@ -51,10 +52,14 @@ impl AgentRunner for AgyRunner {
 
     fn detect(&self) -> RunnerInfo {
         let binary_path = binary_path();
-        let ids = binary_path
-            .as_deref()
-            .and_then(|path| probe_models(path, MODEL_PROBE_TIMEOUT))
-            .unwrap_or_default();
+        let cache = env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| env::home_dir().map(|home| home.join(".cache")))
+            .map(|root| root.join("tether/agy-models.json"));
+        let ids = detect_model_ids(binary_path.as_deref(), cache.as_deref(), |path| {
+            probe_models(path, MODEL_PROBE_TIMEOUT)
+        });
         let settings =
             env::home_dir().map(|home| home.join(".gemini/antigravity-cli/settings.json"));
         let ModelOptions {
@@ -194,6 +199,38 @@ fn model_options(ids: &[String], settings_path: Option<&Path>) -> ModelOptions {
     }
 }
 
+fn detect_model_ids(
+    binary: Option<&Path>,
+    cache: Option<&Path>,
+    mut probe: impl FnMut(&Path) -> Option<Vec<String>>,
+) -> Vec<String> {
+    let Some(binary) = binary else {
+        return Vec::new();
+    };
+    let nonempty = |ids: &Vec<String>| !ids.is_empty();
+    let models = probe(binary).filter(nonempty).or_else(|| {
+        thread::sleep(MODEL_PROBE_RETRY_DELAY);
+        probe(binary).filter(nonempty)
+    });
+    if let Some(models) = models {
+        if let Some((path, parent)) = cache.and_then(|path| Some((path, path.parent()?))) {
+            let _ = (|| -> Option<()> {
+                fs::create_dir_all(parent).ok()?;
+                let mut file = tempfile::NamedTempFile::new_in(parent).ok()?;
+                serde_json::to_writer(file.as_file_mut(), &models).ok()?;
+                file.persist(path).ok()?;
+                Some(())
+            })();
+        }
+        models
+    } else {
+        cache
+            .and_then(|path| fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+}
+
 fn probe_models(binary: &Path, timeout: Duration) -> Option<Vec<String>> {
     let mut command = Command::new(binary);
     command
@@ -227,9 +264,19 @@ fn probe_models(binary: &Path, timeout: Duration) -> Option<Vec<String>> {
 }
 
 fn parse_model_output(output: &[u8]) -> Option<Vec<String>> {
-    std::iter::once(output)
-        .chain(output.split(|byte| *byte == b'\n'))
-        .filter_map(|candidate| serde_json::from_slice::<Value>(candidate).ok())
+    let starts = std::iter::once(0).chain(
+        output
+            .iter()
+            .enumerate()
+            .filter_map(|(index, byte)| (*byte == b'\n').then_some(index + 1)),
+    );
+    starts
+        .filter_map(|start| {
+            serde_json::Deserializer::from_slice(&output[start..])
+                .into_iter::<Value>()
+                .next()?
+                .ok()
+        })
         .find_map(|result| {
             if let Some(models) = result.pointer("/command/data/models") {
                 return Some(

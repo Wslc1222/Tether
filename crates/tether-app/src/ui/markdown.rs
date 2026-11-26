@@ -9,8 +9,8 @@ use gpui_kit::{
     base::{
         h_flex,
         text::{
-            markdown_ast, InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode,
-            MarkdownParseContext, MarkdownPlugin, TextView, TextViewStyle,
+            markdown_ast, MarkdownExtensions, MarkdownNode, MarkdownParseContext, TextView,
+            TextViewStyle,
         },
         v_flex, StyledExt,
     },
@@ -34,64 +34,6 @@ mod rich_block;
 
 use highlight::highlight_code;
 use rich_block::{RichBlockInput, RichBlockRegistry};
-
-struct Strong;
-
-impl Strong {
-    fn style(palette: Palette, inherited: Hsla) -> TextStyleRefinement {
-        TextStyleRefinement {
-            color: Some(if inherited == palette.md_link {
-                inherited
-            } else {
-                palette.md_strong
-            }),
-            font_weight: Some(FontWeight::SEMIBOLD),
-            ..Default::default()
-        }
-    }
-}
-
-impl MarkdownPlugin for Strong {
-    fn name(&self) -> &str {
-        "strong"
-    }
-
-    fn parse(
-        &self,
-        node: &markdown_ast::Node,
-        cx: &MarkdownParseContext<'_>,
-    ) -> Option<MarkdownNode> {
-        let markdown_ast::Node::Strong(strong) = node else {
-            return None;
-        };
-        // 自定义内联元素是原子对象。复合标记继续交给原生渲染，以保留链接、代码胶囊和图片。
-        let [markdown_ast::Node::Text(text)] = strong.children.as_slice() else {
-            return None;
-        };
-        Some(
-            MarkdownNode::new(self.name(), ())
-                .text(
-                    text.value
-                        .split_ascii_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                )
-                .markdown(cx.node_source(node)?),
-        )
-    }
-
-    fn render_inline(
-        &self,
-        node: &MarkdownNode,
-        context: &InlineRenderContext,
-        _: &mut Window,
-        cx: &mut App,
-    ) -> Option<InlineElement> {
-        let mut text = div();
-        text.style().text = Self::style(Palette::current(cx), context.text_style().color);
-        Some(InlineElement::new(text.child(node.as_text().to_owned())))
-    }
-}
 
 #[derive(Clone)]
 struct CodeBlock {
@@ -269,6 +211,7 @@ impl TetherWindow {
         let style = TextViewStyle::from_theme(&gpui_kit::base::Theme::global(cx))
             .with_foreground(palette.text_body)
             .with_link(palette.md_link)
+            .with_border(palette.hairline)
             .with_paragraph_gap(rems(0.45))
             .with_heading(move |level| {
                 let (size, height, gap) = match level {
@@ -304,9 +247,10 @@ impl TetherWindow {
             .with_table_cell(
                 StyleRefinement::default()
                     .text_size(px(12.5))
-                    .line_height(px(18.))
+                    .line_height(px(20.))
+                    .whitespace_normal()
                     .px(px(11.))
-                    .py(px(5.)),
+                    .py(px(7.)),
             );
         let extensions = code_cards(
             RichBlockRegistry::default_registry(),
@@ -317,8 +261,9 @@ impl TetherWindow {
                 });
             },
         )
-        .raw_html(false)
-        .plugin(Strong);
+        // 原生粗体仍是可分行、可选择的文字。自定义内联块是不可拆分的，
+        // 长粗体在窄列中会溢出，并被表格单元格的内容遮罩裁掉。
+        .raw_html(false);
 
         div()
             .w_full()

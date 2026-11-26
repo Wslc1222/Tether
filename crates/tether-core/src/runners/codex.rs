@@ -386,6 +386,7 @@ fn drive_server(
     let mut turn: Option<CodexTurn> = None;
     let mut cancel_deadline = None;
     let mut interrupt_sent = false;
+    let mut fork_attempted = false;
     loop {
         while let Some(steer) = control.try_pop_steer() {
             steers.pending.push_back(steer);
@@ -526,6 +527,26 @@ fn drive_server(
                     continue;
                 }
                 if let Some(error) = message.error {
+                    if id.as_str() == Some("thread") {
+                        if fork_attempted {
+                            return Err(RunnerError::Runtime(format!(
+                                "该 Codex 会话正在系统终端中使用，自动分叉失败。请先退出终端中的 Codex 会话后重试。Codex: {}",
+                                error.message
+                            )));
+                        }
+                        if request.external_session_id.is_some()
+                            && error
+                                .message
+                                .to_ascii_lowercase()
+                                .contains("already has an active writer")
+                        {
+                            let mut fork = thread_request(request, cwd);
+                            fork["method"] = json!("thread/fork");
+                            send_rpc(&mut input, fork)?;
+                            fork_attempted = true;
+                            continue;
+                        }
+                    }
                     return Err(RunnerError::Runtime(format!(
                         "Codex {id}: {}",
                         error.message

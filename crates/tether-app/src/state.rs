@@ -175,11 +175,31 @@ impl ConsoleState {
     }
 
     pub(crate) fn select(&mut self, runtime: &TetherRuntime, id: &str) -> Result<(), RuntimeError> {
-        let row = self
-            .sessions
-            .iter_mut()
-            .find(|row| row.session.id == id)
-            .ok_or_else(|| RuntimeError::SessionNotFound(id.into()))?;
+        let index = if let Some(index) = self.sessions.iter().position(|row| row.session.id == id) {
+            index
+        } else {
+            // 通知可能先于运行时事件到达，直接补齐目标会话及其工作区。
+            let session = runtime
+                .get_session(id)?
+                .ok_or_else(|| RuntimeError::SessionNotFound(id.into()))?;
+            if !self
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.id == session.workspace_id)
+            {
+                self.workspaces = runtime.list_workspaces()?;
+            }
+            self.sessions.insert(
+                0,
+                SessionTimeline {
+                    queued: runtime.list_queued_prompts(id),
+                    pending_question: runtime.pending_question(id),
+                    ..SessionTimeline::new(session)
+                },
+            );
+            0
+        };
+        let row = &mut self.sessions[index];
         if row.timeline.is_none() {
             let mut timeline = Timeline::default();
             for event in runtime.list_session_events(id)? {

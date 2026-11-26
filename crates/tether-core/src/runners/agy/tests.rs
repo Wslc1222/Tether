@@ -1,6 +1,57 @@
 use super::*;
 
 #[test]
+fn model_probe_retries_and_atomically_replaces_the_previous_cache() {
+    let directory = tempfile::tempdir().unwrap();
+    let binary = directory.path().join("agy");
+    let cache = directory.path().join("agy-models.json");
+    fs::write(&cache, r#"["old"]"#).unwrap();
+
+    for first in [None, Some(Vec::new())] {
+        let mut replies = [first, Some(vec!["flash".into(), "pro".into()])].into_iter();
+        let ids = detect_model_ids(Some(&binary), Some(&cache), |path| {
+            assert_eq!(path, binary);
+            replies.next().expect("最多探测两次")
+        });
+        assert!(replies.next().is_none());
+        assert_eq!(ids, ["flash", "pro"]);
+        assert_eq!(fs::read_to_string(&cache).unwrap(), r#"["flash","pro"]"#);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn model_probe_uses_cache_only_when_the_binary_is_available_and_both_attempts_fail() {
+    let directory = tempfile::tempdir().unwrap();
+    let binary = directory.path().join("agy");
+    let cache = directory.path().join("agy-models.json");
+    fs::write(&cache, r#"["cached"]"#).unwrap();
+    let mut calls = 0;
+    let ids = detect_model_ids(Some(&binary), Some(&cache), |_| {
+        calls += 1;
+        None
+    });
+    assert_eq!(calls, 2);
+    assert_eq!(ids, ["cached"]);
+    assert_eq!(fs::read_to_string(&cache).unwrap(), r#"["cached"]"#);
+
+    let ids = detect_model_ids(None, Some(&cache), |_| panic!("没有 CLI 时不得探测"));
+    assert!(ids.is_empty());
+}
+
+#[test]
+fn model_output_accepts_a_pretty_printed_json_payload_after_prologue() {
+    let output = br#"Fetching available models...
+{
+  "command": {
+    "data": { "models": [{ "id": "flash" }, { "id": "pro" }] }
+  }
+}
+Done."#;
+    assert_eq!(parse_model_output(output).unwrap(), ["flash", "pro"]);
+}
+
+#[test]
 fn falls_back_to_default_efforts_only_when_no_models_were_detected() {
     let options = model_options(&[], None);
     assert!(options.detected_models.is_empty());

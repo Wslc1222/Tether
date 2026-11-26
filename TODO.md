@@ -1,12 +1,31 @@
 # Tether 待办清单
 
-记录暂缓排期的演进项与开工前需确认的架构决策。
+## 路线图（已确认）
+
+### 批次 1 · 高频修复与体验增强
+
+1. [x] **静默预加载大脑网页**。启动后在后台加载已启用自动连接的大脑网页和上次选中的网页，按大脑去重。隐藏的 WKWebView 保留通知桥和 DOM 观察器，指挥台继续持有输入焦点。
+2. [x] **修复 AGY 首次模型探测失败**。单次探测放宽至 15 秒，失败或空结果时自动重试一次。成功结果原子写入本地缓存，安装了 CLI 且两次探测均失败时使用最近一次缓存。
+3. [x] **修复系统通知跳转**。保留冷启动点击，恢复并激活窗口。会话通知补查缺失目标，展开工作区并按需扩展分页。网页通知切换到对应大脑并清除未读。
+4. [x] **改善 Markdown 表格可读性**。单元格正文及行内格式自然换行，超宽表格可横向滚动，并用主题色区分边框、表头及行列。
+5. [x] **复制自己发出的消息**。保持文本气泡原有空白和换行，可划选复制。悬停时显示复制按钮，一键复制原文并提示成功。
+6. [x] **系统终端接管后继续 Codex 会话**。遇到活动写入者时按同一配置自动分叉一次，将新线程 ID 写回当前 Tether 会话后继续执行。分叉失败时提示先退出终端里的会话。
+
+### 批次 2 · 工作区、权限与设置
+
+7. [ ] **理清会话与工作区**。工作区管理移到侧栏，悬停用 `+` 新建会话，工作区操作走 `···` 或右键菜单。去掉竖线、横线和双图标，缩小「展开更多」，大脑和来源图标改为悬停显示，顶栏「来源」改为「执行器」。后续子项为本机 MCP，供 `agy` 调用 `codex`。
+8. [ ] **统一 CLI 权限设置**。移除工作区的「只读 / 自动执行」开关，设置页提供全局默认权限并尊重 CLI 原生配置。CLI 发起审批时用输入框上方的轻量卡片确认，设置页提供 macOS 权限一键检测和设置跳转。实施时同步修订 [AGENTS.md](AGENTS.md) 铁律 3。
+9. [ ] **重做设置页**。保留单页大卡片风格，移走工作区管理，加入左侧分类锚点导航。
+
+### 批次 3 · 插件里程碑
+
+- [ ] **冻结插件 v1 并交付首个插件**。按下文瘦身定稿冻结协议和 Schema，落实宿主，首个插件展示「上下文占用 / 缓存命中 / 套餐额度」。
 
 ## 插件能力 v1 升级（暂缓开发）
 
 ### 现状与参考文档
 
-当前代码库仍运行 M3 原型插件宿主。v1 完整能力草案与机器可读 Schema 待精简定稿后再实施。两份 Schema 已通过 JSON Schema Draft 2020-12 校验，35 条协议消息示例均通过 Schema 校验（35/35）。见 [PLUGIN_CONTRACT.md](PLUGIN_CONTRACT.md)、[schemas/plugin-manifest-v1.schema.json](schemas/plugin-manifest-v1.schema.json) 和 [schemas/plugin-protocol-v1.schema.json](schemas/plugin-protocol-v1.schema.json)。
+当前代码库仍运行 M3 原型插件宿主。v1 草案和 Schema 将按下文决议精简，随后实施。现有两份草案 Schema 已通过 JSON Schema Draft 2020-12 校验，35 条协议消息示例均已通过校验。见 [PLUGIN_CONTRACT.md](PLUGIN_CONTRACT.md)、[schemas/plugin-manifest-v1.schema.json](schemas/plugin-manifest-v1.schema.json) 和 [schemas/plugin-protocol-v1.schema.json](schemas/plugin-protocol-v1.schema.json)。
 
 ### 目标能力摘要
 
@@ -15,21 +34,21 @@
 - 支持声明式 UI 与托管设置，密钥由 macOS Keychain 托管。
 - 开放领域数据，包括 `Account` 套餐额度、`Usage` 上下文用量与缓存命中数据，以及 `SessionEvent` 会话事件。
 - 提供会话控制，并对需要用户手势触发的交互施加约束。
-- 支持扩展 MCP 工具与资源，以及 ACP 执行器。
+- 支持面向大脑的 MCP 工具与资源扩展。
 
-### 开工前需先拍板的 4 项架构取舍
+### v1 瘦身定稿
 
-- [ ] **精简 UI 原语边界**。评估将 35 个 UI 原语压缩至约 20 个高频原语，并决定是否延后或移除 `render_patch`、`tree`、`diff`、`slider` 和复杂多系列 `chart`，避免宿主演变为重型前端框架。
-- [ ] **理顺 MCP 暴露与回环服务归属**。决定 `serve_mcp` 首期是仅面向 `brains` 并复用 `tether-brains` 现有 `/mcp`，还是独立拆分公共本机回环 MCP 服务，避免 `tether-core`、`tether-brains` 与 `tether-plugins` 之间的反向耦合。同时评估 `agy` 纯文本模式接入 MCP、`codex` 无需修改配置即可注入 MCP 的可行性。
-- [ ] **明确 `[[runners]]` 归属**。决定外部 ACP 执行器是作为无进程的纯声明插件保留在 `plugin.toml`，还是归回 `tether-core` 作为独立声明式执行器配置（如 `~/.config/tether/runners/*.toml`）。
-- [ ] **消解 3 处内核语义冲突**。
+- **精简 UI 原语**。v1 保留约 20 个高频 UI 原语，省去 `render_patch`、`tree` 和 `diff`。
+- **MCP 首期仅对大脑开放**。复用 `tether-brains` 现有 `/mcp`。执行器之间的本机 MCP 调用另列在批次 2 的后续子项中。
+- **`[[runners]]` 归回内核**。外部 ACP 执行器由 `tether-core` 管理独立声明配置。
+- **实施前需定稿的 3 处内核语义**。
   - 拆分 `Session` 的完成排序时间戳 `completed_at_ms` 与增量变更时间戳 `updated_at_ms`，保留「仅完成时置顶」的排序语义。
   - 确定 `refresh account` 在没有运行中会话时查询 Codex 额度所用的 `codex app-server` 生命周期策略。
   - 约定流式 `usage` 仅通过内存推送，并在轮次进入终态时写入 SQLite，避免高频写入和大体积 `diff` 导致本地数据库膨胀。
 
 ### 建议实施顺序
 
-- [ ] 按上述 4 项取舍精简修订并冻结 [PLUGIN_CONTRACT.md](PLUGIN_CONTRACT.md) 和 [`schemas/`](schemas/) 下的两份 v1 Schema。
+- [ ] 按上述边界精简修订并冻结 [PLUGIN_CONTRACT.md](PLUGIN_CONTRACT.md) 和 [`schemas/`](schemas/) 下的两份 v1 Schema。
 - [ ] 在 `tether-core` 补齐 `Usage` / `Account` 上报与事件 `sequence`，并拆分时间戳。
 - [ ] 在 `tether-plugins` 升级 v1 清单校验、托管设置与 Keychain 集成，以及协议分发。
 - [ ] 在 `tether-app` 落地微位、`popover`（含 `open_overlays` 联动）、精简后的声明式原语与插件页运维项。

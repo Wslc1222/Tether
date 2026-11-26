@@ -276,6 +276,7 @@ use super::{
 };
 use crate::{
     icons::{has_runner_icon, AppIcon},
+    notifications::NotificationAction,
     state::ConsoleState,
     ui::new_session::tests::TestRunner,
 };
@@ -1081,6 +1082,174 @@ fn collapsing_a_workspace_resets_its_session_page(cx: &mut TestAppContext) {
             assert_eq!(view.workspace_session_limits["b"], 10);
         })
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn session_notification_opens_a_collapsed_workspace_and_reveals_the_target_page(
+    cx: &mut TestAppContext,
+) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace(&Workspace {
+            id: "work".into(),
+            name: "工作区".into(),
+            path: std::env::temp_dir(),
+            access_mode: AccessMode::ReadOnly,
+            default_runner: None,
+        })
+        .unwrap();
+    for index in 0..=6 {
+        let id = format!("session-{index}");
+        store
+            .create_session(&sidebar_session(&id, "work", &id))
+            .unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(920.), px(680.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Settings, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.session_sort_mode = SessionSortMode::Title;
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    for (source, stale) in [(View::Settings, false), (View::BrainWeb, true)] {
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.set_view(source, window, cx);
+                view.toggle_workspace("work");
+                if stale {
+                    view.state
+                        .sessions
+                        .retain(|row| row.session.id != "session-6");
+                }
+                view.open_notification(
+                    NotificationAction::OpenSession("session-6".into()),
+                    window,
+                    cx,
+                );
+                assert_eq!(view.view, View::Command);
+                assert_eq!(view.state.active().unwrap().session.id, "session-6");
+                assert!(!view.collapsed_workspaces.contains("work"));
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("session-row:session-6").is_some());
+        handle
+            .update(&mut visual, |view, _, _| {
+                assert_eq!(view.workspace_session_limits["work"], 10);
+            })
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn local_message_supports_drag_selection_and_copies_its_original_text_on_hover(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::base::TextSelection;
+
+    let original = "第一行  保留空白\n第二行 **原文**  ";
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace(&Workspace {
+            id: "work".into(),
+            name: "工作区".into(),
+            path: std::env::temp_dir(),
+            access_mode: AccessMode::ReadOnly,
+            default_runner: None,
+        })
+        .unwrap();
+    let session = sidebar_session("session", "work", "会话");
+    store.create_session(&session).unwrap();
+    store
+        .append_event(&SessionEvent {
+            id: "local".into(),
+            session_id: session.id.clone(),
+            request_id: Some("request".into()),
+            timestamp_ms: 0,
+            kind: SessionEventKind::Prompt {
+                sender: "你".into(),
+                text: original.into(),
+                images: Vec::new(),
+            },
+        })
+        .unwrap();
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    let handle = cx.update(|cx| {
+        use gpui_kit::{AppContext, Bounds, WindowBounds, WindowOptions};
+        gpui_kit::init(cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(920.), px(680.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                cx.new(|cx| {
+                    let mut view = TetherWindow::loading(window, cx, View::Command, false);
+                    view.state = ConsoleState::load(&runtime).unwrap();
+                    view.runtime = Some(runtime);
+                    view.focus_composer(window, cx);
+                    view
+                })
+            },
+        )
+        .unwrap()
+        .0
+    });
+    let mut visual = VisualTestContext::from_window(handle, cx);
+    let draw =
+        |visual: &mut VisualTestContext| visual.update(|window, cx| window.draw(cx).clear(cx));
+    let copy = |visual: &mut VisualTestContext| {
+        visual.update(|window, _| {
+            snapshots(window)
+                .into_iter()
+                .find(|button| button.visible() && button.label() == Some("复制消息"))
+                .map(|button| button.bounds())
+        })
+    };
+    draw(&mut visual);
+    assert!(copy(&mut visual).is_none());
+    let text = visual.debug_bounds("local-prompt-text").unwrap();
+    assert_eq!(text.size.height, px(38.));
+    let from = point(text.left() + px(1.), text.top() + px(9.));
+    let to = point(text.left() + px(65.), from.y);
+    visual.simulate_mouse_move(from, None, Default::default());
+    draw(&mut visual);
+    assert_eq!(visual.debug_bounds("local-prompt-text"), Some(text));
+    let button = copy(&mut visual).unwrap();
+    assert!(button.right() < text.left());
+
+    visual.simulate_mouse_down(from, MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(to, MouseButton::Left, Default::default());
+    visual.simulate_mouse_up(to, MouseButton::Left, Default::default());
+    let selection = visual.update(TextSelection::selected_text);
+    assert!(!selection.is_empty() && original.starts_with(&selection));
+    let copy_keys = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    visual.simulate_keystrokes(copy_keys);
+    assert_eq!(
+        visual.read_from_clipboard().unwrap().text().as_deref(),
+        Some(selection.trim())
+    );
+
+    visual.simulate_mouse_move(button.center(), None, Default::default());
+    visual.simulate_click(button.center(), Default::default());
+    assert_eq!(
+        visual.read_from_clipboard().unwrap().text().as_deref(),
+        Some(original)
+    );
+    draw(&mut visual);
+    visual
+        .update(|window, _| assert!(texts(window).iter().any(|text| text.text() == "已复制消息")));
 }
 
 #[test]
