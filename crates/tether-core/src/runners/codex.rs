@@ -2,10 +2,11 @@ use super::{find_binary, shell_quote, ModelOptions};
 use crate::{
     process::CliProcess, proxy::child_proxy_environment, AccessMode, AgentRunner,
     CancellationToken, ImageAttachment, RunnerBrand, RunnerControl, RunnerError, RunnerEvent,
-    RunnerInfo, RunnerOutcome, RunnerRequest, RunnerSteer, SessionEventKind,
+    RunnerInfo, RunnerOutcome, RunnerQuestionRequest, RunnerRequest, RunnerSteer, SessionEventKind,
+    UserQuestion, UserQuestionOption, UserQuestionResponse,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet, HashSet, VecDeque},
     env, fs,
@@ -16,6 +17,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
@@ -230,6 +232,98 @@ struct SteerRequests {
     next_id: u64,
 }
 
+struct PendingCodexQuestion {
+    rpc_id: Value,
+    question_id: String,
+    question_ids: HashSet<String>,
+    rx: mpsc::Receiver<UserQuestionResponse>,
+}
+
+impl PendingCodexQuestion {
+    fn reply(
+        self,
+        input: &mut impl Write,
+        response: UserQuestionResponse,
+        control: &RunnerControl,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<(), RunnerError> {
+        let mut answers = Map::new();
+        if let UserQuestionResponse::Submitted(submitted) = response {
+            for answer in submitted {
+                if !self.question_ids.contains(&answer.id) {
+                    continue;
+                }
+                let mut values = Vec::new();
+                for value in answer.selected.into_iter().chain(
+                    answer
+                        .custom_text
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_owned),
+                ) {
+                    if !value.trim().is_empty() && !values.contains(&value) {
+                        values.push(value);
+                    }
+                }
+                answers.insert(answer.id, json!({"answers": values}));
+            }
+        }
+        let sent = send_rpc(
+            input,
+            json!({"id": self.rpc_id, "result": {"answers": answers}}),
+        );
+        sent.and(self.resolve(control, emit))
+    }
+
+    fn resolve(
+        self,
+        control: &RunnerControl,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<(), RunnerError> {
+        control.clear_question(&self.question_id);
+        emit(RunnerEvent::QuestionResolved {
+            question_id: self.question_id,
+        })
+    }
+}
+
+fn parse_questions(params: &Value) -> Vec<UserQuestion> {
+    let nonblank = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+    };
+    params["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|question| {
+            Some(UserQuestion {
+                id: nonblank(&question["id"])?,
+                header: nonblank(&question["header"]),
+                prompt: nonblank(&question["question"])?,
+                options: question["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|option| {
+                        let label = nonblank(&option["label"])?;
+                        Some(UserQuestionOption {
+                            value: label.clone(),
+                            label,
+                            description: option["description"].as_str().map(str::to_owned),
+                        })
+                    })
+                    .collect(),
+                multi_select: false,
+                allow_custom: true,
+                secret: question["isSecret"].as_bool().unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
 fn run_rpc(
     request: &RunnerRequest,
     input: impl Write,
@@ -238,7 +332,20 @@ fn run_rpc(
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
     let mut steers = SteerRequests::default();
-    let mut result = drive_server(request, input, output, control, &mut steers, emit);
+    let mut pending_question = None;
+    let mut result = drive_server(
+        request,
+        input,
+        output,
+        control,
+        &mut steers,
+        &mut pending_question,
+        emit,
+    );
+    if let Some(pending) = pending_question {
+        let resolved = pending.resolve(control, emit);
+        result = result.and_then(|outcome| resolved.map(|()| outcome));
+    }
     for steer in steers
         .in_flight
         .into_iter()
@@ -257,6 +364,7 @@ fn drive_server(
     output: mpsc::Receiver<io::Result<String>>,
     control: &RunnerControl,
     steers: &mut SteerRequests,
+    pending_question: &mut Option<PendingCodexQuestion>,
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
     let cancellation = control.cancellation();
@@ -269,7 +377,10 @@ fn drive_server(
         json!({
             "id": "initialize",
             "method": "initialize",
-            "params": {"clientInfo": {"name": "tether", "title": "Tether", "version": env!("CARGO_PKG_VERSION")}}
+            "params": {
+                "clientInfo": {"name": "tether", "title": "Tether", "version": env!("CARGO_PKG_VERSION")},
+                "capabilities": {"experimentalApi": true}
+            }
         }),
     )?;
     let mut turn: Option<CodexTurn> = None;
@@ -279,7 +390,25 @@ fn drive_server(
         while let Some(steer) = control.try_pop_steer() {
             steers.pending.push_back(steer);
         }
-        if cancellation.is_cancelled() {
+        let cancelled = cancellation.is_cancelled();
+        if let Some(pending) = pending_question.as_ref() {
+            let response = if cancelled {
+                Some(UserQuestionResponse::Dismissed)
+            } else {
+                match pending.rx.try_recv() {
+                    Ok(response) => Some(response),
+                    Err(mpsc::TryRecvError::Disconnected) => Some(UserQuestionResponse::Dismissed),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                }
+            };
+            if let Some(response) = response {
+                pending_question
+                    .take()
+                    .unwrap()
+                    .reply(&mut input, response, control, emit)?;
+            }
+        }
+        if cancelled {
             let Some(turn) = &turn else {
                 return Ok(RunnerOutcome::Cancelled);
             };
@@ -331,6 +460,32 @@ fn drive_server(
         }
         let message: RpcMessage = serde_json::from_str(&line)?;
         match (message.method.as_deref(), message.id) {
+            (Some("item/tool/requestUserInput"), Some(id)) => {
+                let questions = parse_questions(&message.params);
+                if questions.is_empty() || cancellation.is_cancelled() {
+                    send_rpc(&mut input, json!({"id": id, "result": {"answers": {}}}))?;
+                    continue;
+                }
+                if let Some(previous) = pending_question.take() {
+                    previous.reply(&mut input, UserQuestionResponse::Dismissed, control, emit)?;
+                }
+                let question_id = Uuid::new_v4().to_string();
+                let rx = control.register_question(&question_id);
+                *pending_question = Some(PendingCodexQuestion {
+                    rpc_id: id,
+                    question_id: question_id.clone(),
+                    question_ids: questions
+                        .iter()
+                        .map(|question| question.id.clone())
+                        .collect(),
+                    rx,
+                });
+                emit(RunnerEvent::QuestionRequested(RunnerQuestionRequest {
+                    question_id,
+                    message: None,
+                    questions,
+                }))?;
+            }
             (Some(method), Some(id)) => {
                 let response = match method {
                     "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
@@ -342,9 +497,8 @@ fn drive_server(
                     "mcpServer/elicitation/request" => {
                         json!({"id": id, "result": {"action": "decline", "content": null, "_meta": null}})
                     }
-                    "item/tool/requestUserInput" => json!({"id": id, "result": {"answers": {}}}),
                     _ => {
-                        json!({"id": id, "error": {"code": -32601, "message": "Unsupported request"}})
+                        json!({"id": id, "error": {"code": -32601, "message": format!("不支持的 Codex 请求：{method}")}})
                     }
                 };
                 send_rpc(&mut input, response)?;
@@ -445,6 +599,7 @@ fn thread_request(request: &RunnerRequest, cwd: &str) -> Value {
         "model": request.model,
         "approvalPolicy": "never",
         "sandbox": sandbox,
+        "config": {"features": {"default_mode_request_user_input": true}},
     });
     let method = if let Some(id) = &request.external_session_id {
         params["threadId"] = json!(id);
@@ -476,7 +631,7 @@ fn turn_request(request: &RunnerRequest, cwd: &str, thread_id: &str) -> Value {
         AccessMode::AutoExecute => json!({
             "type": "workspaceWrite",
             "writableRoots": [],
-            "networkAccess": false,
+            "networkAccess": true,
             "excludeTmpdirEnvVar": false,
             "excludeSlashTmp": false
         }),

@@ -59,6 +59,36 @@ fn request() -> crate::RunnerRequest {
     }
 }
 
+#[cfg(test)]
+struct RpcInput {
+    sender: std::sync::mpsc::Sender<serde_json::Value>,
+    buffer: Vec<u8>,
+}
+
+#[cfg(test)]
+impl RpcInput {
+    fn new(sender: std::sync::mpsc::Sender<serde_json::Value>) -> Self {
+        Self {
+            sender,
+            buffer: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::io::Write for RpcInput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.buffer.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let message = serde_json::from_slice(&self.buffer).unwrap();
+        self.buffer.clear();
+        self.sender.send(message).map_err(std::io::Error::other)
+    }
+}
+
 #[cfg(all(test, unix))]
 fn executable(directory: &Path, name: &str, script: &str) -> PathBuf {
     use std::{fs, os::unix::fs::PermissionsExt};

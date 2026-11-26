@@ -1,4 +1,8 @@
-use super::{super::request, *};
+use super::{
+    super::{request, RpcInput},
+    *,
+};
+use crate::UserQuestionAnswer;
 
 fn output_from(lines: &str) -> mpsc::Receiver<io::Result<String>> {
     let (send, output) = mpsc::channel();
@@ -95,13 +99,15 @@ fn streams_app_server_events_and_sends_read_only_turn_parameters() {
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
         .collect();
     assert_eq!(rpc[0]["method"], "initialize");
+    assert_eq!(rpc[0]["params"]["capabilities"]["experimentalApi"], true);
     assert_eq!(rpc[1], json!({"method": "initialized"}));
     assert_eq!(rpc[2]["method"], "thread/start");
     let cwd = request.workspace_path.to_str().unwrap();
     assert_eq!(
         rpc[2]["params"],
         json!({
-            "cwd": cwd, "sandbox": "read-only", "model": "test-model", "approvalPolicy": "never", "ephemeral": false
+            "cwd": cwd, "sandbox": "read-only", "model": "test-model", "approvalPolicy": "never", "ephemeral": false,
+            "config": {"features": {"default_mode_request_user_input": true}}
         })
     );
     assert_eq!(rpc[3]["method"], "turn/start");
@@ -161,7 +167,20 @@ fn resumes_existing_thread_without_history_payload_and_reports_file_changes() {
     assert_eq!(rpc[2]["params"]["threadId"], "existing");
     assert_eq!(rpc[2]["params"]["excludeTurns"], true);
     assert_eq!(rpc[2]["params"]["sandbox"], "workspace-write");
-    assert_eq!(rpc[3]["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+    assert_eq!(
+        rpc[2]["params"]["config"]["features"]["default_mode_request_user_input"],
+        true
+    );
+    assert_eq!(
+        rpc[3]["params"]["sandboxPolicy"],
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": true,
+            "excludeTmpdirEnvVar": false,
+            "excludeSlashTmp": false
+        })
+    );
     assert_eq!(rpc[4], json!({"id": 7, "result": {"decision": "decline"}}));
     assert_eq!(
         CodexRunner.terminal_handoff_command("thread'1").unwrap(),
@@ -217,18 +236,6 @@ fn handles_failed_or_interrupted_turns_and_rpc_errors() {
     .is_err());
 }
 
-struct RpcInput(mpsc::Sender<Value>);
-impl Write for RpcInput {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.send(serde_json::from_slice(bytes).unwrap()).unwrap();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 #[test]
 fn interrupts_active_turn_while_server_is_silent() {
     let token = CancellationToken::default();
@@ -236,9 +243,13 @@ fn interrupts_active_turn_while_server_is_silent() {
     let (incoming, output) = mpsc::channel();
     let (input, outgoing) = mpsc::channel();
     let worker = thread::spawn(move || {
-        run_rpc(&request(), RpcInput(input), output, &control, &mut |_| {
-            Ok(())
-        })
+        run_rpc(
+            &request(),
+            RpcInput::new(input),
+            output,
+            &control,
+            &mut |_| Ok(()),
+        )
     });
     let next_request = || outgoing.recv_timeout(Duration::from_secs(3)).unwrap();
     let respond = |message: Value| incoming.send(Ok(message.to_string())).unwrap();
@@ -277,7 +288,7 @@ fn steers_a_silent_active_turn_and_returns_unaccepted_prompts() {
     let worker = thread::spawn(move || {
         run_rpc(
             &request(),
-            RpcInput(input),
+            RpcInput::new(input),
             output,
             &worker_control,
             &mut |event| {
@@ -360,6 +371,152 @@ fn steers_a_silent_active_turn_and_returns_unaccepted_prompts() {
         && rejected.prompt == "压缩中拒绝" && text == "继续回复"
         && unanswered.prompt == "未收到响应" && pending.prompt == "尚未发送"));
     assert!(outgoing.try_recv().is_err());
+}
+
+#[test]
+fn exchanges_user_input_without_blocking_output_and_replies_before_interrupt() {
+    let control = std::sync::Arc::new(RunnerControl::default());
+    let worker_control = control.clone();
+    let (incoming, output) = mpsc::channel();
+    let (input, outgoing) = mpsc::channel();
+    let (events, received_events) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        run_rpc(
+            &request(),
+            RpcInput::new(input),
+            output,
+            &worker_control,
+            &mut |event| {
+                events.send(event).unwrap();
+                Ok(())
+            },
+        )
+    });
+    let next_rpc = || outgoing.recv_timeout(Duration::from_secs(3)).unwrap();
+    let next_event = || {
+        received_events
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+    };
+    let respond = |message: Value| incoming.send(Ok(message.to_string())).unwrap();
+    assert_eq!(next_rpc()["method"], "initialize");
+    respond(json!({"id": "initialize", "result": {}}));
+    assert_eq!(next_rpc()["method"], "initialized");
+    assert_eq!(next_rpc()["method"], "thread/start");
+    respond(json!({"id": "thread", "result": {"thread": {"id": "native-id"}}}));
+    assert!(matches!(next_event(), RunnerEvent::ExternalSessionId(_)));
+    assert_eq!(next_rpc()["method"], "turn/start");
+    respond(json!({"id": "turn", "result": {"turn": {"id": "active-turn"}}}));
+
+    respond(json!({
+        "id": 10, "method": "item/tool/requestUserInput",
+        "params": {"questions": [{"id": " ", "question": "缺少标识"}, {"id": "empty", "question": ""}]}
+    }));
+    assert_eq!(next_rpc(), json!({"id": 10, "result": {"answers": {}}}));
+    let ask = |id| {
+        respond(json!({
+            "id": id, "method": "item/tool/requestUserInput",
+            "params": {"questions": [
+                {"id": "mode", "header": "执行模式", "question": "选择执行模式", "options": [
+                    {"label": "预览", "description": "仅预览改动"}, {"label": ""}
+                ]},
+                {"id": "note", "header": " ", "question": "补充说明", "isSecret": true}
+            ]}
+        }));
+        let RunnerEvent::QuestionRequested(request) = next_event() else {
+            panic!("未收到问答请求");
+        };
+        assert!(Uuid::parse_str(&request.question_id).is_ok());
+        request
+    };
+    let first = ask(11);
+    assert_eq!(
+        first.questions,
+        [
+            UserQuestion {
+                id: "mode".into(),
+                header: Some("执行模式".into()),
+                prompt: "选择执行模式".into(),
+                options: vec![UserQuestionOption {
+                    value: "预览".into(),
+                    label: "预览".into(),
+                    description: Some("仅预览改动".into()),
+                }],
+                multi_select: false,
+                allow_custom: true,
+                secret: false,
+            },
+            UserQuestion {
+                id: "note".into(),
+                header: None,
+                prompt: "补充说明".into(),
+                options: vec![],
+                multi_select: false,
+                allow_custom: true,
+                secret: true,
+            }
+        ]
+    );
+    respond(json!({
+        "method": "item/agentMessage/delta",
+        "params": {"threadId": "native-id", "turnId": "active-turn", "itemId": "reply", "delta": "等待选择"}
+    }));
+    assert!(matches!(
+        next_event(),
+        RunnerEvent::Progress(SessionEventKind::AssistantDelta { text }) if text == "等待选择"
+    ));
+    assert!(control.resolve_question(
+        &first.question_id,
+        UserQuestionResponse::Submitted(vec![
+            UserQuestionAnswer {
+                id: "mode".into(),
+                selected: vec!["预览".into(), "".into(), "预览".into()],
+                custom_text: Some(" 预览 ".into()),
+            },
+            UserQuestionAnswer {
+                id: "note".into(),
+                selected: vec![],
+                custom_text: Some(" 自行补充 \n".into()),
+            },
+        ]),
+    ));
+    assert_eq!(
+        next_rpc(),
+        json!({"id": 11, "result": {"answers": {
+            "mode": {"answers": ["预览"]}, "note": {"answers": ["自行补充"]}
+        }}})
+    );
+    let expect_resolved = |id| {
+        assert!(matches!(
+            next_event(),
+            RunnerEvent::QuestionResolved { question_id } if question_id == id
+        ));
+    };
+    expect_resolved(first.question_id);
+
+    let skipped = ask(12);
+    assert!(control.resolve_question(&skipped.question_id, UserQuestionResponse::Dismissed));
+    assert_eq!(next_rpc(), json!({"id": 12, "result": {"answers": {}}}));
+    expect_resolved(skipped.question_id);
+
+    let cancelled = ask(13);
+    control.cancellation().cancel();
+    assert_eq!(next_rpc(), json!({"id": 13, "result": {"answers": {}}}));
+    expect_resolved(cancelled.question_id.clone());
+    assert!(!control.resolve_question(&cancelled.question_id, UserQuestionResponse::Dismissed));
+    assert_eq!(
+        next_rpc(),
+        json!({"id": "interrupt", "method": "turn/interrupt",
+            "params": {"threadId": "native-id", "turnId": "active-turn"}})
+    );
+    respond(json!({
+        "method": "turn/completed",
+        "params": {"threadId": "native-id", "turn": {"id": "active-turn", "status": "interrupted"}}
+    }));
+    assert!(matches!(
+        worker.join().unwrap().unwrap(),
+        RunnerOutcome::Cancelled
+    ));
 }
 
 #[test]

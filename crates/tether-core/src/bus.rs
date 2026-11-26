@@ -1,4 +1,4 @@
-use crate::{QueuedPrompt, RunnerInfo, Session, SessionEvent};
+use crate::{PendingUserQuestion, QueuedPrompt, RunnerInfo, Session, SessionEvent};
 use std::sync::{mpsc, Mutex};
 
 #[derive(Debug, Clone)]
@@ -15,6 +15,10 @@ pub enum RuntimeEvent {
     QueueStartFailed {
         session_id: String,
         message: String,
+    },
+    QuestionUpdated {
+        session_id: String,
+        question: Option<PendingUserQuestion>,
     },
     RequestPersistenceFailed {
         session_id: String,

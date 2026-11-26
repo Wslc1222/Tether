@@ -1,5 +1,8 @@
 use super::*;
-use crate::{runners::request, ImageAttachment};
+use crate::{
+    runners::{request, RpcInput},
+    ImageAttachment, UserQuestionAnswer,
+};
 
 fn image_request(directory: &Path) -> RunnerRequest {
     let mut request = request();
@@ -34,7 +37,7 @@ fn scripted_rpc(
         &BTreeMap::new(),
         &mut input,
         output,
-        &CancellationToken::default(),
+        &RunnerControl::default(),
         &mut |event| {
             events.push(event);
             Ok(())
@@ -91,7 +94,7 @@ fn new_session_sends_native_image_and_streams_text_thoughts_and_tool_results() {
         messages,
         [
             json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
-                "protocolVersion":1, "clientCapabilities":{},
+                "protocolVersion":1, "clientCapabilities":{"elicitation":{"form":{}}},
                 "clientInfo":{"name":"tether","version":env!("CARGO_PKG_VERSION")}
             }}),
             json!({"jsonrpc":"2.0", "id":2, "method":"session/new", "params":{
@@ -117,6 +120,183 @@ fn new_session_sends_native_image_and_streams_text_thoughts_and_tool_results() {
             }}}),
         ]
     );
+}
+
+#[test]
+fn text_session_handles_elicitation_answers_dismissal_and_cancellation() {
+    let control = std::sync::Arc::new(RunnerControl::default());
+    let worker_control = control.clone();
+    let (incoming, output) = mpsc::channel();
+    let (input, outgoing) = mpsc::channel();
+    let (events, received_events) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let mut request = request();
+        request.model = None;
+        request.thinking_level = None;
+        run_rpc(
+            &request,
+            &BTreeMap::new(),
+            RpcInput::new(input),
+            output,
+            &worker_control,
+            &mut |event| {
+                events.send(event).unwrap();
+                Ok(())
+            },
+        )
+    });
+    let next_rpc = || outgoing.recv_timeout(Duration::from_secs(3)).unwrap();
+    let next_event = || {
+        received_events
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+    };
+    let respond = |message: Value| incoming.send(Ok(message.to_string())).unwrap();
+    assert_eq!(
+        next_rpc()["params"]["clientCapabilities"],
+        json!({"elicitation":{"form":{}}})
+    );
+    respond(json!({"id": 1, "result": {}}));
+    assert_eq!(next_rpc()["method"], "session/new");
+    respond(json!({"id": 2, "result": {"sessionId": "native-acp"}}));
+    assert!(matches!(next_event(), RunnerEvent::ExternalSessionId(_)));
+    assert_eq!(next_rpc()["params"]["modeId"], "plan");
+    respond(json!({"id": 3, "result": {}}));
+    assert_eq!(
+        next_rpc(),
+        json!({"jsonrpc": "2.0", "id": 6, "method": "session/prompt", "params": {
+            "sessionId": "native-acp", "prompt": [{"type": "text", "text": request().prompt}]
+        }})
+    );
+
+    respond(json!({
+        "id": 10, "method": "elicitation/create",
+        "params": {"requestedSchema": {"properties": {"orphan_other": {"type": "string"}, "unsupported": {"type": "boolean"}}}}
+    }));
+    assert_eq!(
+        next_rpc(),
+        json!({"jsonrpc": "2.0", "id": 10, "result": {"action": "decline"}})
+    );
+
+    let ask = |id| {
+        respond(json!({"id": id, "method": "elicitation/create", "params": {
+            "message": "请确认发布参数",
+            "requestedSchema": {"properties": {
+                "q10": {"type": "string", "enum": ["自动", "手动"]},
+                "note": {"type": "string", "description": "发布备注"},
+                "q2_other": {"type": "string"},
+                "q2": {"type": "array", "title": "发布目标", "items": {"anyOf": [
+                    {"const": "us", "title": "美国"}, {"const": "cn"}
+                ]}},
+                "q1_other": {"type": "string"},
+                "q1": {"type": "string", "title": "发布模式", "oneOf": [
+                    {"const": "1", "title": "预览"}
+                ]}
+            }}
+        }}));
+        let RunnerEvent::QuestionRequested(request) = next_event() else {
+            panic!("未收到 ACP 问答请求");
+        };
+        request
+    };
+    let first = ask(11);
+    assert_eq!(first.message.as_deref(), Some("请确认发布参数"));
+    assert_eq!(
+        first
+            .questions
+            .iter()
+            .map(|question| question.id.as_str())
+            .collect::<Vec<_>>(),
+        ["q1", "q2", "q10", "note"]
+    );
+    let [single, multi, enumeration, free_text] = first.questions.as_slice() else {
+        panic!("问答题数错误");
+    };
+    assert!(!single.multi_select && single.allow_custom);
+    assert_eq!(single.prompt, "发布模式");
+    assert_eq!(
+        single.options,
+        [UserQuestionOption {
+            value: "1".into(),
+            label: "预览".into(),
+            description: None,
+        }]
+    );
+    assert!(multi.multi_select && multi.allow_custom);
+    assert_eq!(
+        multi
+            .options
+            .iter()
+            .map(|option| (option.value.as_str(), option.label.as_str()))
+            .collect::<Vec<_>>(),
+        [("us", "美国"), ("cn", "cn")]
+    );
+    assert!(!enumeration.multi_select && !enumeration.allow_custom);
+    assert_eq!(enumeration.prompt, "q10");
+    assert_eq!(enumeration.options[0].value, "自动");
+    assert!(free_text.allow_custom && free_text.options.is_empty());
+    assert_eq!(free_text.prompt, "发布备注");
+
+    respond(json!({"method": "session/update", "params": {"update": {
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "等待确认"}
+    }}}));
+    assert!(matches!(
+        next_event(), RunnerEvent::Progress(SessionEventKind::AssistantDelta { text }) if text == "等待确认"
+    ));
+    let answers = [
+        ("q1", vec!["1", "2"], Some(" 只发布预览 ")),
+        ("q2", vec!["cn", "us"], None),
+        ("q10", vec!["自动"], None),
+        ("note", vec![], Some(" 备注 \n")),
+    ]
+    .map(|(id, selected, custom_text)| UserQuestionAnswer {
+        id: id.into(),
+        selected: selected.into_iter().map(str::to_owned).collect(),
+        custom_text: custom_text.map(str::to_owned),
+    });
+    assert!(control.resolve_question(
+        &first.question_id,
+        UserQuestionResponse::Submitted(answers.into())
+    ));
+    assert_eq!(
+        next_rpc(),
+        json!({"jsonrpc": "2.0", "id": 11, "result": {"action": "accept", "content": {
+            "q1": "1", "q1_other": "只发布预览", "q2": ["cn", "us"], "q2_other": "", "q10": "自动", "note": "备注"
+        }}})
+    );
+    let expect_resolved = |id| {
+        assert!(matches!(
+            next_event(),
+            RunnerEvent::QuestionResolved { question_id } if question_id == id
+        ));
+    };
+    expect_resolved(first.question_id);
+
+    let skipped = ask(12);
+    assert!(control.resolve_question(&skipped.question_id, UserQuestionResponse::Dismissed));
+    assert_eq!(
+        next_rpc(),
+        json!({"jsonrpc": "2.0", "id": 12, "result": {"action": "decline"}})
+    );
+    expect_resolved(skipped.question_id);
+
+    let cancelled = ask(13);
+    control.cancellation().cancel();
+    assert_eq!(
+        next_rpc(),
+        json!({"jsonrpc": "2.0", "id": 13, "result": {"action": "cancel"}})
+    );
+    expect_resolved(cancelled.question_id.clone());
+    assert!(!control.resolve_question(&cancelled.question_id, UserQuestionResponse::Dismissed));
+    assert_eq!(
+        next_rpc(),
+        json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "native-acp"}})
+    );
+    respond(json!({"id": 6, "result": {"stopReason": "cancelled"}}));
+    assert!(matches!(
+        worker.join().unwrap().unwrap(),
+        RunnerOutcome::Cancelled
+    ));
 }
 
 #[test]
@@ -295,6 +475,51 @@ fn resumes_existing_session_with_an_image_only_prompt_and_read_only_permissions(
 
 #[cfg(unix)]
 #[test]
+fn launches_with_sandbox_only_in_read_only_mode() {
+    use crate::runners::executable;
+
+    let directory = tempfile::tempdir().unwrap();
+    let binary = executable(
+        directory.path(),
+        "agy-acp-test",
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > launch-args.txt
+read -r initialize
+printf '%s\n' '{"id":1,"result":{}}'
+read -r session
+printf '%s\n' '{"id":2,"result":{"sessionId":"native-acp"}}'
+read -r mode
+printf '%s\n' '{"id":3,"result":{}}'
+read -r prompt
+printf '%s\n' '{"id":6,"result":{"stopReason":"end_turn"}}'
+"#,
+    );
+    let mut request = request();
+    request.workspace_path = directory.path().into();
+    request.model = None;
+    request.thinking_level = None;
+    for (access_mode, expected_args) in [
+        (AccessMode::ReadOnly, "acp\n--stdio\n--sandbox\n"),
+        (AccessMode::AutoExecute, "acp\n--stdio\n"),
+    ] {
+        request.access_mode = access_mode;
+        let outcome = run_with_control(
+            &binary,
+            &request,
+            &BTreeMap::new(),
+            &RunnerControl::default(),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert!(matches!(outcome, RunnerOutcome::Completed { .. }));
+        let args = fs::read_to_string(directory.path().join("launch-args.txt")).unwrap();
+        assert_eq!(args, expected_args, "{access_mode:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn sends_cancel_notification_and_waits_for_the_cli_to_finish() {
     use crate::runners::executable;
 
@@ -307,7 +532,6 @@ fn sends_cancel_notification_and_waits_for_the_cli_to_finish() {
         "agy-acp-test",
         r#"#!/bin/sh
 set -eu
-[ "$*" = 'acp --stdio --sandbox' ]
 read -r initialize
 printf '%s\n' '{"id":1,"result":{}}'
 read -r session
@@ -324,16 +548,22 @@ esac
 printf '%s\n' '{"id":6,"result":{"stopReason":"cancelled"}}'
 "#,
     );
-    let token = CancellationToken::default();
-    let result = run(&binary, &request, &BTreeMap::new(), &token, &mut |event| {
-        if matches!(
-            event,
-            RunnerEvent::Progress(SessionEventKind::ThoughtDelta { .. })
-        ) {
-            token.cancel();
-        }
-        Ok(())
-    })
+    let control = RunnerControl::default();
+    let result = run_with_control(
+        &binary,
+        &request,
+        &BTreeMap::new(),
+        &control,
+        &mut |event| {
+            if matches!(
+                event,
+                RunnerEvent::Progress(SessionEventKind::ThoughtDelta { .. })
+            ) {
+                control.cancellation().cancel();
+            }
+            Ok(())
+        },
+    )
     .unwrap();
     assert!(matches!(result, RunnerOutcome::Cancelled));
     let notification: Value =

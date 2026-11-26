@@ -10,9 +10,9 @@ use gpui_kit::{
 };
 use tether_core::{
     is_local_prompt_sender, AccessMode, AgentRunner, CancellationToken, FollowUpMode,
-    ImageAttachment, RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
-    RunnerRequest, RuntimeEvent, Session, SessionOrigin, SessionStatus, SqliteStore, TetherRuntime,
-    Workspace,
+    ImageAttachment, PendingUserQuestion, RunnerControl, RunnerError, RunnerEvent, RunnerInfo,
+    RunnerOutcome, RunnerRequest, RuntimeEvent, Session, SessionOrigin, SessionStatus, SqliteStore,
+    TetherRuntime, UserQuestion, Workspace,
 };
 
 struct FollowUpTestRunner {
@@ -405,14 +405,20 @@ fn session_badges_show_brain_activity_and_only_display_the_explicit_model(cx: &m
     });
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     let sidebar_icons: &'static str = format!("session-icons:{}", session.id).leak();
-    let widths = |visual: &mut VisualTestContext| {
+    let sidebar_title: &'static str = format!("session-title:{}", session.id).leak();
+    let sidebar_brain: &'static str = format!("session-brain-badge:{}", session.id).leak();
+    let bounds = |visual: &mut VisualTestContext| {
         visual.update(|window, cx| window.draw(cx).clear(cx));
         (
-            visual.debug_bounds(sidebar_icons).unwrap().size.width,
+            visual.debug_bounds(sidebar_icons).unwrap(),
+            visual.debug_bounds(sidebar_title).unwrap(),
             visual.debug_bounds("session-metadata").unwrap().size.width,
         )
     };
-    assert_eq!(widths(&mut visual), (px(13.5), px(29.5)));
+    let (icons, title, metadata_width) = bounds(&mut visual);
+    assert_eq!(icons.size.width, px(13.5));
+    assert_eq!(metadata_width, px(29.5));
+    assert!(visual.debug_bounds(sidebar_brain).is_none());
 
     handle
         .update(&mut visual, |view, _, cx| {
@@ -437,7 +443,15 @@ fn session_badges_show_brain_activity_and_only_display_the_explicit_model(cx: &m
             cx.notify();
         })
         .unwrap();
-    assert_eq!(widths(&mut visual), (px(33.), px(49.)));
+    let (brain_icons, brain_title, metadata_width) = bounds(&mut visual);
+    let brain = visual.debug_bounds(sidebar_brain).unwrap();
+    assert_eq!(brain_icons, icons);
+    assert_eq!(brain_title.left(), title.left());
+    assert_eq!(brain.center().y, brain_title.center().y);
+    assert_eq!(brain.left() - brain_title.right(), px(5.));
+    assert_eq!(brain.size.width, px(13.));
+    assert_eq!(title.size.width - brain_title.size.width, px(19.));
+    assert_eq!(metadata_width, px(49.));
 
     handle
         .update(&mut visual, |view, _, cx| {
@@ -445,8 +459,8 @@ fn session_badges_show_brain_activity_and_only_display_the_explicit_model(cx: &m
             cx.notify();
         })
         .unwrap();
-    let (sidebar_width, metadata_width) = widths(&mut visual);
-    assert_eq!(sidebar_width, px(33.));
+    let (sidebar_bounds, _, metadata_width) = bounds(&mut visual);
+    assert_eq!(sidebar_bounds, icons);
     assert!(metadata_width > px(49.) && metadata_width <= px(220.));
 }
 
@@ -497,39 +511,49 @@ fn sidebar_workspace_spacing_and_session_content_are_consistent(cx: &mut TestApp
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     visual.update(|window, cx| window.draw(cx).clear(cx));
 
-    for (header_selector, row_selector, content_selector, icons_selector) in [
+    for (header_selector, row_selector, content_selector, icons_selector, title_selector) in [
         (
             "workspace-header:first",
             "session-row:selected",
             "session-content:selected",
             "session-icons:selected",
+            "session-title:selected",
         ),
         (
             "workspace-header:second",
             "session-row:unselected",
             "session-content:unselected",
             "session-icons:unselected",
+            "session-title:unselected",
         ),
     ] {
         let header = visual.debug_bounds(header_selector).unwrap();
         let row = visual.debug_bounds(row_selector).unwrap();
         let content = visual.debug_bounds(content_selector).unwrap();
         let icons = visual.debug_bounds(icons_selector).unwrap();
-        assert_eq!(header.size.height, px(26.), "{header_selector}");
-        assert_eq!(row.size.height, px(46.), "{row_selector}");
+        let title = visual.debug_bounds(title_selector).unwrap();
+        assert_eq!(header.size.height, px(24.), "{header_selector}");
+        assert_eq!(row.size.height, px(32.), "{row_selector}");
         assert_eq!(row.top() - header.bottom(), px(2.), "{row_selector}");
-        assert_eq!(content.size.height, px(34.), "{content_selector}");
-        assert_eq!(content.top() - row.top(), px(6.), "{content_selector}");
-        assert_eq!(
-            row.bottom() - content.bottom(),
-            px(6.),
-            "{content_selector}"
+        assert_eq!(row.left() - header.left(), px(14.), "{row_selector}");
+        assert_eq!(row.right(), header.right(), "{row_selector}");
+        assert_eq!(content.size.height, px(17.), "{content_selector}");
+        assert_eq!(content.center().y, row.center().y, "{content_selector}");
+        assert_eq!(icons.left() - row.left(), px(6.), "{icons_selector}");
+        assert_eq!(icons.size, size(px(13.5), px(13.5)), "{icons_selector}");
+        // GPUI 将半像素图标的边缘对齐到物理像素。
+        assert!(
+            (icons.center().y - title.center().y).abs() <= px(0.5),
+            "{icons_selector}"
         );
-        assert_eq!(icons.size.height, px(14.), "{icons_selector}");
+        assert_eq!(title.left() - icons.right(), px(6.), "{title_selector}");
+        assert_eq!(row.right() - title.right(), px(6.), "{title_selector}");
+        // 同样宽度的侧栏中，旧版普通会话的标题可用宽度为 176px。
+        assert!(title.size.width >= px(176.), "{title_selector}");
     }
     let first_row = visual.debug_bounds("session-row:selected").unwrap();
     let second_header = visual.debug_bounds("workspace-header:second").unwrap();
-    assert_eq!(second_header.top() - first_row.bottom(), px(12.));
+    assert_eq!(second_header.top() - first_row.bottom(), px(15.));
 }
 
 #[gpui_kit::test]
@@ -591,8 +615,13 @@ fn sidebar_session_actions_copy_ids_and_restore_composer(cx: &mut TestAppContext
     let actions = "session-actions:other";
     assert!(visual.debug_bounds(actions).is_none());
     let other_label = format!("{} · test-runner · 已完成，未读", "侧栏会话标题".repeat(6));
+    assert!(visual.update(|window, _| find(window, &other_label).is_some()));
     let title_width = |visual: &mut VisualTestContext| {
-        visual.update(|window, _| find(window, &other_label).unwrap().bounds().size.width)
+        visual
+            .debug_bounds("session-title:other")
+            .unwrap()
+            .size
+            .width
     };
     let full_width = title_width(&mut visual);
 
@@ -606,6 +635,8 @@ fn sidebar_session_actions_copy_ids_and_restore_composer(cx: &mut TestAppContext
     ] {
         visual.simulate_mouse_move(other.center(), None, Default::default());
         let trigger = visual.debug_bounds(actions).unwrap();
+        assert_eq!(trigger.size, size(px(22.), px(22.)));
+        assert_eq!(trigger.center().y, other.center().y);
         assert!(full_width - title_width(&mut visual) >= trigger.size.width);
         visual.simulate_click(trigger.center(), Default::default());
         let item = visual.update(|window, _| {
@@ -1122,6 +1153,123 @@ fn timeline_groups_events_at_prompts_and_shows_the_latest_five_turns() {
     let (visible, remaining) = recent_session_events(&[], &[], SESSION_TURN_PAGE);
     assert!(visible.is_empty());
     assert_eq!(remaining, 0);
+}
+
+#[gpui_kit::test]
+fn timeline_shows_thinking_until_progress_question_or_completion(cx: &mut TestAppContext) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace(&Workspace {
+            id: "work".into(),
+            name: "工作区".into(),
+            path: std::env::temp_dir(),
+            access_mode: AccessMode::ReadOnly,
+            default_runner: None,
+        })
+        .unwrap();
+    let mut session = sidebar_session("session", "work", "会话");
+    store.create_session(&session).unwrap();
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.draft(&session.id, window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let update = |visual: &mut VisualTestContext, event| {
+        handle
+            .update(visual, |view, window, cx| {
+                view.sync_events(std::iter::once(event), window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let prompt = || SessionEventKind::Prompt {
+        sender: "你".into(),
+        text: "继续".into(),
+        images: Vec::new(),
+    };
+    let append = |visual: &mut VisualTestContext, request_id: &str, id, kind| {
+        update(
+            visual,
+            RuntimeEvent::SessionEventAppended(SessionEvent {
+                id: format!("{request_id}-{id}"),
+                session_id: "session".into(),
+                request_id: Some(request_id.into()),
+                timestamp_ms: 0,
+                kind,
+            }),
+        );
+    };
+    let thinking = "timeline-thinking";
+
+    session.status = SessionStatus::Running;
+    update(&mut visual, RuntimeEvent::SessionUpserted(session.clone()));
+    assert!(visual.debug_bounds(thinking).is_some());
+
+    for (request_id, progress) in [
+        (
+            "reply",
+            SessionEventKind::AssistantDelta {
+                text: "回复".into(),
+            },
+        ),
+        (
+            "thought",
+            SessionEventKind::ThoughtDelta {
+                text: "思考".into(),
+            },
+        ),
+        (
+            "tool",
+            SessionEventKind::ToolCall {
+                tool_name: "读取".into(),
+                summary: "README.md".into(),
+                ok: None,
+            },
+        ),
+    ] {
+        append(&mut visual, request_id, "prompt", prompt());
+        assert!(visual.debug_bounds(thinking).is_some(), "{request_id}");
+        append(&mut visual, request_id, "progress", progress);
+        assert!(visual.debug_bounds(thinking).is_none(), "{request_id}");
+    }
+
+    append(&mut visual, "question", "prompt", prompt());
+    assert!(visual.debug_bounds(thinking).is_some());
+    let question_updated = |question| RuntimeEvent::QuestionUpdated {
+        session_id: session.id.clone(),
+        question,
+    };
+    update(
+        &mut visual,
+        question_updated(Some(PendingUserQuestion {
+            question_id: "question".into(),
+            session_id: session.id.clone(),
+            request_id: "question".into(),
+            message: None,
+            questions: vec![UserQuestion {
+                id: "details".into(),
+                header: None,
+                prompt: "还需要检查哪些内容？".into(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_custom: true,
+                secret: false,
+            }],
+        })),
+    );
+    assert!(visual.debug_bounds("composer-question").is_some());
+    assert!(visual.debug_bounds(thinking).is_none());
+    update(&mut visual, question_updated(None));
+    assert!(visual.debug_bounds(thinking).is_some());
+
+    session.status = SessionStatus::Completed;
+    update(&mut visual, RuntimeEvent::SessionUpserted(session));
+    assert!(visual.debug_bounds(thinking).is_none());
 }
 
 #[test]

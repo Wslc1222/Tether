@@ -1,10 +1,11 @@
 use super::{resolve_model, split_model_effort};
 use crate::{
-    process::CliProcess, proxy::child_proxy_environment, AccessMode, CancellationToken,
-    RunnerError, RunnerEvent, RunnerOutcome, RunnerRequest, SessionEventKind,
+    process::CliProcess, proxy::child_proxy_environment, AccessMode, RunnerControl, RunnerError,
+    RunnerEvent, RunnerOutcome, RunnerQuestionRequest, RunnerRequest, SessionEventKind,
+    UserQuestion, UserQuestionOption, UserQuestionResponse,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
@@ -15,23 +16,29 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
 
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 
-pub(super) fn run(
+pub(super) fn run_with_control(
     binary: &Path,
     request: &RunnerRequest,
     model_thinking_levels: &BTreeMap<String, Vec<String>>,
-    cancellation: &CancellationToken,
+    control: &RunnerControl,
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
+    let cancellation = control.cancellation();
+    let args: &[&str] = match request.access_mode {
+        AccessMode::ReadOnly => &["acp", "--stdio", "--sandbox"],
+        AccessMode::AutoExecute => &["acp", "--stdio"],
+    };
     let mut command = Command::new(binary);
     command
         .current_dir(&request.workspace_path)
-        .args(["acp", "--stdio", "--sandbox"])
+        .args(args)
         .envs(child_proxy_environment())
         .stdin(Stdio::piped());
     let Some(mut process) = CliProcess::spawn(command, cancellation, CANCEL_GRACE)? else {
@@ -51,7 +58,7 @@ pub(super) fn run(
         model_thinking_levels,
         BufWriter::new(process.stdin.as_mut().expect("已配置 stdin 管道")),
         output,
-        cancellation,
+        control,
         emit,
     );
     let exit = process.wait_for_exit(CANCEL_GRACE);
@@ -91,14 +98,216 @@ struct RpcError {
     message: String,
 }
 
+struct QuestionField {
+    key: String,
+    other_key: Option<String>,
+    multi_select: bool,
+    free_text: bool,
+}
+
+struct PendingElicitation {
+    rpc_id: Value,
+    question_id: String,
+    fields: Vec<QuestionField>,
+    rx: mpsc::Receiver<UserQuestionResponse>,
+}
+
+impl PendingElicitation {
+    fn poll(&self, cancelled: bool) -> Option<Value> {
+        if cancelled {
+            return Some(json!({"action": "cancel"}));
+        }
+        match self.rx.try_recv() {
+            Ok(UserQuestionResponse::Submitted(answers)) => {
+                let mut content = Map::new();
+                for answer in answers {
+                    let Some(field) = self.fields.iter().find(|field| field.key == answer.id)
+                    else {
+                        continue;
+                    };
+                    let custom = answer.custom_text.as_deref().unwrap_or_default().trim();
+                    if field.free_text {
+                        content.insert(field.key.clone(), json!(custom));
+                    } else if let Some(first) = answer.selected.first() {
+                        let selected = if field.multi_select {
+                            json!(answer.selected)
+                        } else {
+                            json!(first)
+                        };
+                        content.insert(field.key.clone(), selected);
+                    }
+                    if let Some(other_key) = &field.other_key {
+                        content.insert(other_key.clone(), json!(custom));
+                    }
+                }
+                Some(json!({"action": "accept", "content": content}))
+            }
+            Ok(UserQuestionResponse::Dismissed) | Err(mpsc::TryRecvError::Disconnected) => {
+                Some(json!({"action": "decline"}))
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+        }
+    }
+
+    fn reply(
+        self,
+        input: &mut impl Write,
+        result: Value,
+        control: &RunnerControl,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<(), RunnerError> {
+        let sent = send_rpc(
+            input,
+            json!({"jsonrpc": "2.0", "id": self.rpc_id, "result": result}),
+        );
+        sent.and(self.resolve(control, emit))
+    }
+
+    fn resolve(
+        self,
+        control: &RunnerControl,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<(), RunnerError> {
+        control.clear_question(&self.question_id);
+        emit(RunnerEvent::QuestionResolved {
+            question_id: self.question_id,
+        })
+    }
+}
+
+fn parse_questions(params: &Value) -> (Vec<UserQuestion>, Vec<QuestionField>) {
+    let Some(properties) = params["requestedSchema"]["properties"].as_object() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut keys: Vec<&str> = properties
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !key.ends_with("_other"))
+        .collect();
+    keys.sort_by_cached_key(|&key| {
+        let number = key.strip_prefix('q').filter(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        });
+        match number {
+            Some(number) => {
+                let digits = number.trim_start_matches('0');
+                (false, digits.len(), digits, key)
+            }
+            None => (true, 0, "", key),
+        }
+    });
+    keys.into_iter()
+        .filter_map(|key| {
+            let property = &properties[key];
+            let (multi_select, variants, enumeration) = match property["type"].as_str()? {
+                "string" => (
+                    false,
+                    property["oneOf"].as_array(),
+                    property["enum"].as_array(),
+                ),
+                "array" => {
+                    let items = &property["items"];
+                    let variants = items["anyOf"].as_array();
+                    let enumeration = items["enum"].as_array();
+                    if variants.is_none() && enumeration.is_none() {
+                        return None;
+                    }
+                    (true, variants, enumeration)
+                }
+                _ => return None,
+            };
+            let options: Vec<_> = if let Some(variants) = variants {
+                variants
+                    .iter()
+                    .filter_map(|variant| {
+                        let value = variant["const"].as_str()?;
+                        let label = variant["title"].as_str().unwrap_or(value);
+                        Some(UserQuestionOption {
+                            value: value.into(),
+                            label: label.into(),
+                            description: None,
+                        })
+                    })
+                    .collect()
+            } else {
+                enumeration
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| {
+                        let value = value.as_str()?;
+                        Some(UserQuestionOption {
+                            value: value.into(),
+                            label: value.into(),
+                            description: None,
+                        })
+                    })
+                    .collect()
+            };
+            let other_key = format!("{key}_other");
+            let other_key = properties.contains_key(&other_key).then_some(other_key);
+            let prompt = ["title", "description"]
+                .into_iter()
+                .find_map(|name| {
+                    property[name]
+                        .as_str()
+                        .filter(|text| !text.trim().is_empty())
+                })
+                .unwrap_or(key);
+            let field = QuestionField {
+                key: key.into(),
+                free_text: !multi_select && options.is_empty() && other_key.is_none(),
+                other_key,
+                multi_select,
+            };
+            let question = UserQuestion {
+                id: key.into(),
+                header: None,
+                prompt: prompt.into(),
+                multi_select,
+                allow_custom: field.other_key.is_some() || options.is_empty(),
+                options,
+                secret: false,
+            };
+            Some((question, field))
+        })
+        .unzip()
+}
+
 fn run_rpc(
+    request: &RunnerRequest,
+    model_thinking_levels: &BTreeMap<String, Vec<String>>,
+    input: impl Write,
+    output: mpsc::Receiver<io::Result<String>>,
+    control: &RunnerControl,
+    emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+) -> Result<RunnerOutcome, RunnerError> {
+    let mut pending_question = None;
+    let result = drive_session(
+        request,
+        model_thinking_levels,
+        input,
+        output,
+        control,
+        &mut pending_question,
+        emit,
+    );
+    if let Some(pending) = pending_question {
+        let resolved = pending.resolve(control, emit);
+        return result.and_then(|outcome| resolved.map(|()| outcome));
+    }
+    result
+}
+
+fn drive_session(
     request: &RunnerRequest,
     model_thinking_levels: &BTreeMap<String, Vec<String>>,
     mut input: impl Write,
     output: mpsc::Receiver<io::Result<String>>,
-    cancellation: &CancellationToken,
+    control: &RunnerControl,
+    pending_question: &mut Option<PendingElicitation>,
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
+    let cancellation = control.cancellation();
     let cwd = request
         .workspace_path
         .to_str()
@@ -111,7 +320,7 @@ fn run_rpc(
         "initialize",
         json!({
             "protocolVersion": 1,
-            "clientCapabilities": {},
+            "clientCapabilities": {"elicitation": {"form": {}}},
             "clientInfo": {"name": "tether", "version": env!("CARGO_PKG_VERSION")}
         }),
     )?;
@@ -120,7 +329,17 @@ fn run_rpc(
     let mut turn = Turn::default();
     let mut cancel_deadline = None;
     loop {
-        if cancellation.is_cancelled() {
+        let cancelled = cancellation.is_cancelled();
+        if let Some(result) = pending_question
+            .as_ref()
+            .and_then(|pending| pending.poll(cancelled))
+        {
+            pending_question
+                .take()
+                .unwrap()
+                .reply(&mut input, result, control, emit)?;
+        }
+        if cancelled {
             let Some(sid) = &session_id else {
                 return Ok(RunnerOutcome::Cancelled);
             };
@@ -149,6 +368,35 @@ fn run_rpc(
         }
         let message: RpcMessage = serde_json::from_str(&line)?;
         match (message.method.as_deref(), message.id) {
+            (Some("elicitation/create"), Some(id)) => {
+                let (questions, fields) = parse_questions(&message.params);
+                if questions.is_empty() || cancellation.is_cancelled() {
+                    send_rpc(
+                        &mut input,
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"action": "decline"}}),
+                    )?;
+                    continue;
+                }
+                if let Some(previous) = pending_question.take() {
+                    previous.reply(&mut input, json!({"action": "decline"}), control, emit)?;
+                }
+                let question_id = Uuid::new_v4().to_string();
+                let rx = control.register_question(&question_id);
+                *pending_question = Some(PendingElicitation {
+                    rpc_id: id,
+                    question_id: question_id.clone(),
+                    fields,
+                    rx,
+                });
+                emit(RunnerEvent::QuestionRequested(RunnerQuestionRequest {
+                    question_id,
+                    message: message.params["message"]
+                        .as_str()
+                        .filter(|message| !message.trim().is_empty())
+                        .map(str::to_owned),
+                    questions,
+                }))?;
+            }
             (Some("session/request_permission"), Some(id)) => {
                 let option = message.params["options"].as_array().and_then(|options| {
                     options.iter().find_map(|option| {

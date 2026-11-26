@@ -1,5 +1,5 @@
 use super::*;
-use crate::CancellationToken;
+use crate::{CancellationToken, RunnerQuestionRequest, UserQuestion, UserQuestionAnswer};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -10,6 +10,8 @@ enum Finish {
     Panic,
     AcceptSteer,
     RejectSteer,
+    Ask(mpsc::Sender<mpsc::Receiver<UserQuestionResponse>>),
+    ResolveQuestion(String, mpsc::Sender<()>),
 }
 
 struct Call {
@@ -100,6 +102,29 @@ impl AgentRunner for MockRunner {
                 }
                 Ok(Finish::RejectSteer) => {
                     emit(RunnerEvent::SteerRejected(control.try_pop_steer().unwrap()))?;
+                }
+                Ok(Finish::Ask(registered)) => {
+                    let question_id = Uuid::new_v4().to_string();
+                    let answers = control.register_question(&question_id);
+                    emit(RunnerEvent::QuestionRequested(RunnerQuestionRequest {
+                        question_id,
+                        message: Some("确认参数".into()),
+                        questions: vec![UserQuestion {
+                            id: "note".into(),
+                            header: None,
+                            prompt: "补充说明".into(),
+                            options: Vec::new(),
+                            multi_select: false,
+                            allow_custom: true,
+                            secret: false,
+                        }],
+                    }))?;
+                    registered.send(answers).unwrap();
+                }
+                Ok(Finish::ResolveQuestion(question_id, resolved)) => {
+                    control.clear_question(&question_id);
+                    emit(RunnerEvent::QuestionResolved { question_id })?;
+                    resolved.send(()).unwrap();
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -385,6 +410,153 @@ fn wait_status(events: &mpsc::Receiver<RuntimeEvent>, id: &str, status: SessionS
             RuntimeEvent::SessionUpserted(session) if session.id == id && session.status == status
         )
     });
+}
+
+fn ask_question(
+    call: &Call,
+    events: &mpsc::Receiver<RuntimeEvent>,
+) -> (PendingUserQuestion, mpsc::Receiver<UserQuestionResponse>) {
+    let (registered, answers) = mpsc::channel();
+    call.finish.send(Finish::Ask(registered)).unwrap();
+    let RuntimeEvent::QuestionUpdated {
+        session_id,
+        question: Some(question),
+    } = next_event(events, |event| {
+        matches!(event, RuntimeEvent::QuestionUpdated { .. })
+    })
+    else {
+        panic!("未广播挂起问答");
+    };
+    assert_eq!(session_id, call.request.session_id);
+    assert_eq!(question.session_id, session_id);
+    assert_eq!(question.request_id, call.request.request_id);
+    (question, answers.recv_timeout(WAIT).unwrap())
+}
+
+#[test]
+fn queries_pending_questions_and_delivers_one_matching_answer() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let reply = UserQuestionResponse::Dismissed;
+    assert!(matches!(
+        runtime.answer_question("missing", "question", reply.clone()),
+        Err(RuntimeError::SessionNotFound(id)) if id == "missing"
+    ));
+    assert!(matches!(
+        runtime.answer_question(&session.id, "question", reply.clone()),
+        Err(RuntimeError::SessionNotRunning(id)) if id == session.id
+    ));
+    let events = runtime.subscribe();
+    runtime.send_prompt(&session.id, "你", "继续").unwrap();
+    let call = calls.recv_timeout(WAIT).unwrap();
+    let (question, answers) = ask_question(&call, &events);
+    assert_eq!(question.message.as_deref(), Some("确认参数"));
+    assert_eq!(question.questions[0].prompt, "补充说明");
+    assert_eq!(
+        runtime.pending_question(&session.id),
+        Some(question.clone())
+    );
+    assert_eq!(
+        runtime.pending_questions(),
+        HashMap::from([(session.id.clone(), question.clone())])
+    );
+    assert!(matches!(
+        runtime.answer_question(&session.id, "wrong", reply.clone()),
+        Err(RuntimeError::QuestionNotPending { session_id, question_id })
+            if session_id == session.id && question_id == "wrong"
+    ));
+    assert_eq!(
+        runtime.pending_question(&session.id),
+        Some(question.clone())
+    );
+
+    let response = UserQuestionResponse::Submitted(vec![UserQuestionAnswer {
+        id: "note".into(),
+        selected: Vec::new(),
+        custom_text: Some("继续执行".into()),
+    }]);
+    runtime
+        .answer_question(&session.id, &question.question_id, response.clone())
+        .unwrap();
+    assert_eq!(answers.recv_timeout(WAIT).unwrap(), response);
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        RuntimeEvent::QuestionUpdated { session_id, question: None } if session_id == session.id
+    ));
+    assert!(runtime.pending_questions().is_empty());
+    assert!(matches!(
+        runtime.answer_question(&session.id, &question.question_id, reply),
+        Err(RuntimeError::QuestionNotPending { session_id, question_id })
+            if session_id == session.id && question_id == question.question_id
+    ));
+
+    let (next_question, next_answers) = ask_question(&call, &events);
+    let (resolved, observed) = mpsc::channel();
+    call.finish
+        .send(Finish::ResolveQuestion(question.question_id, resolved.clone()))
+        .unwrap();
+    observed.recv_timeout(WAIT).unwrap();
+    assert_eq!(
+        runtime.pending_question(&session.id),
+        Some(next_question.clone())
+    );
+    assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    call.finish
+        .send(Finish::ResolveQuestion(next_question.question_id, resolved))
+        .unwrap();
+    observed.recv_timeout(WAIT).unwrap();
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        RuntimeEvent::QuestionUpdated { session_id, question: None } if session_id == session.id
+    ));
+    assert!(runtime.pending_questions().is_empty());
+    assert!(matches!(
+        next_answers.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+    call.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &session.id, SessionStatus::Completed);
+}
+
+#[test]
+fn clears_unanswered_questions_on_completion_failure_panic_and_cancellation() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+    for (finish, status) in [
+        (Some(Finish::Success), SessionStatus::Completed),
+        (Some(Finish::Fail), SessionStatus::Failed),
+        (Some(Finish::Panic), SessionStatus::Failed),
+        (None, SessionStatus::Cancelled),
+    ] {
+        runtime.send_prompt(&session.id, "你", "继续").unwrap();
+        let call = calls.recv_timeout(WAIT).unwrap();
+        let (_, answers) = ask_question(&call, &events);
+        if let Some(finish) = finish {
+            call.finish.send(finish).unwrap();
+        } else {
+            assert!(runtime.cancel_request(&call.request.request_id));
+        }
+        assert!(matches!(
+            events.recv_timeout(WAIT).unwrap(),
+            RuntimeEvent::QuestionUpdated { session_id, question: None } if session_id == session.id
+        ));
+        wait_status(&events, &session.id, status);
+        assert!(runtime.pending_question(&session.id).is_none());
+        assert!(runtime.pending_questions().is_empty());
+        assert!(matches!(
+            answers.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
 }
 
 fn create_session(runtime: &TetherRuntime, workspace_id: &str, origin: SessionOrigin) -> Session {

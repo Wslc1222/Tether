@@ -768,3 +768,85 @@ fn image_only_submission_clears_the_draft_only_after_acceptance() {
     assert_eq!(request.images, [image]);
     release.send(()).unwrap();
 }
+
+#[test]
+fn load_and_question_updates_track_pending_questions_and_visibility() {
+    use crate::test_support::QuestionFixture;
+    use tether_core::{UserQuestion, UserQuestionResponse};
+
+    let fixture = QuestionFixture::start(vec![UserQuestion {
+        id: "detail".into(),
+        header: None,
+        prompt: "请补充信息".into(),
+        options: Vec::new(),
+        multi_select: false,
+        allow_custom: true,
+        secret: false,
+    }]);
+    let runtime = &fixture.runtime;
+    let session = &fixture.session;
+    let other = runtime
+        .create_session(
+            &session.workspace_id,
+            &session.runner_id,
+            SessionOrigin::Local,
+            "另一会话",
+            None,
+            None,
+        )
+        .unwrap();
+    let mut state = ConsoleState::load(runtime).unwrap();
+    let index = state
+        .sessions
+        .iter()
+        .position(|row| row.session.id == session.id)
+        .unwrap();
+    assert_eq!(
+        state.sessions[index].pending_question.as_ref(),
+        Some(&fixture.pending)
+    );
+    assert!(state
+        .sessions
+        .iter()
+        .find(|row| row.session.id == other.id)
+        .unwrap()
+        .pending_question
+        .is_none());
+
+    for (selected_id, conversation_visible, unread) in [
+        (session.id.as_str(), true, false),
+        (session.id.as_str(), false, true),
+        (other.id.as_str(), true, true),
+    ] {
+        state.select(runtime, &session.id).unwrap();
+        state.select(runtime, selected_id).unwrap();
+        let update = |question| RuntimeEvent::QuestionUpdated {
+            session_id: session.id.clone(),
+            question,
+        };
+        state
+            .apply_event(
+                runtime,
+                update(Some(fixture.pending.clone())),
+                conversation_visible,
+            )
+            .unwrap();
+        assert_eq!(
+            state.sessions[index].pending_question.as_ref(),
+            Some(&fixture.pending)
+        );
+        assert_eq!(state.sessions[index].session.unread, unread);
+        state
+            .apply_event(runtime, update(None), conversation_visible)
+            .unwrap();
+        assert!(state.sessions[index].pending_question.is_none());
+        assert_eq!(state.sessions[index].session.unread, unread);
+    }
+    runtime
+        .answer_question(
+            &session.id,
+            &fixture.pending.question_id,
+            UserQuestionResponse::Dismissed,
+        )
+        .unwrap();
+}

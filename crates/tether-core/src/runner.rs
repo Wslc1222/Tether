@@ -3,7 +3,7 @@ use crate::{AccessMode, ImageAttachment, SessionEventKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -90,10 +90,68 @@ pub struct RunnerSteer {
     pub images: Vec<ImageAttachment>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserQuestionOption {
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserQuestion {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub options: Vec<UserQuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default)]
+    pub allow_custom: bool,
+    #[serde(default)]
+    pub secret: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerQuestionRequest {
+    pub question_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub questions: Vec<UserQuestion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingUserQuestion {
+    pub question_id: String,
+    pub session_id: String,
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub questions: Vec<UserQuestion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserQuestionAnswer {
+    pub id: String,
+    #[serde(default)]
+    pub selected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UserQuestionResponse {
+    Submitted(Vec<UserQuestionAnswer>),
+    Dismissed,
+}
+
 #[derive(Default)]
 pub struct RunnerControl {
     cancellation: CancellationToken,
     steers: Mutex<VecDeque<RunnerSteer>>,
+    question: Mutex<Option<(String, mpsc::Sender<UserQuestionResponse>)>>,
 }
 
 impl RunnerControl {
@@ -119,6 +177,33 @@ impl RunnerControl {
     pub fn drain_remaining_steers(&self) -> Vec<RunnerSteer> {
         self.steers.lock().unwrap().drain(..).collect()
     }
+
+    pub fn register_question(
+        &self,
+        question_id: impl Into<String>,
+    ) -> mpsc::Receiver<UserQuestionResponse> {
+        let (sender, receiver) = mpsc::channel();
+        *self.question.lock().unwrap() = Some((question_id.into(), sender));
+        receiver
+    }
+
+    pub fn resolve_question(&self, question_id: &str, response: UserQuestionResponse) -> bool {
+        let mut question = self.question.lock().unwrap();
+        if question.as_ref().is_some_and(|(id, _)| id == question_id) {
+            let (_, sender) = question.take().unwrap();
+            let _ = sender.send(response);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_question(&self, question_id: &str) {
+        let mut question = self.question.lock().unwrap();
+        if question.as_ref().is_some_and(|(id, _)| id == question_id) {
+            *question = None;
+        }
+    }
 }
 
 /// Runner 在一轮对话中的增量输出。
@@ -126,6 +211,10 @@ impl RunnerControl {
 pub enum RunnerEvent {
     SteerAccepted(RunnerSteer),
     SteerRejected(RunnerSteer),
+    QuestionRequested(RunnerQuestionRequest),
+    QuestionResolved {
+        question_id: String,
+    },
     ExternalSessionId(String),
     ResolvedOptions {
         model: Option<String>,

@@ -3,7 +3,7 @@
 use std::future::Future;
 
 use gpui_kit::base::async_util::{unbounded, Receiver};
-use tether_core::SessionEventKind;
+use tether_core::{PendingUserQuestion, SessionEventKind};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NotificationTarget {
@@ -92,6 +92,24 @@ pub(crate) fn format_session_notification(
         body,
         target: NotificationTarget::Session(session_id.into()),
     })
+}
+
+pub(crate) fn format_question_notification(
+    session_id: &str,
+    runner_display_name: &str,
+    session_title: &str,
+    question: &PendingUserQuestion,
+) -> NotificationPayload {
+    NotificationPayload {
+        title: format!("{runner_display_name} 等待回答"),
+        subtitle: Some(session_title.into()),
+        body: question
+            .questions
+            .first()
+            .and_then(|first| snippet(&first.prompt))
+            .unwrap_or_else(|| "模型向你提出了问题，点击查看".into()),
+        target: NotificationTarget::Session(session_id.into()),
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -460,6 +478,49 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tether_core::UserQuestion;
+
+    #[test]
+    fn question_notification_uses_first_prompt_and_opens_the_target_session() {
+        let first = UserQuestion {
+            id: "first".into(),
+            header: None,
+            prompt: format!("\n  {}\n第二行", "问".repeat(125)),
+            options: Vec::new(),
+            multi_select: false,
+            allow_custom: true,
+            secret: false,
+        };
+        let mut question = PendingUserQuestion {
+            question_id: "question".into(),
+            session_id: "session-1".into(),
+            request_id: "request".into(),
+            message: Some("请求说明".into()),
+            questions: vec![
+                first.clone(),
+                UserQuestion {
+                    prompt: "第二题".into(),
+                    ..first
+                },
+            ],
+        };
+        let format = |question: &PendingUserQuestion| {
+            format_question_notification("session-1", "测试执行器", "调整配置", question)
+        };
+        assert_eq!(
+            format(&question),
+            NotificationPayload {
+                title: "测试执行器 等待回答".into(),
+                subtitle: Some("调整配置".into()),
+                body: "问".repeat(120),
+                target: NotificationTarget::Session("session-1".into()),
+            }
+        );
+        question.questions[0].prompt = " \n  ".into();
+        assert_eq!(format(&question).body, "模型向你提出了问题，点击查看");
+        question.questions.clear();
+        assert_eq!(format(&question).body, "模型向你提出了问题，点击查看");
+    }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]

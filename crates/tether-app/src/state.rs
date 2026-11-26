@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 
 use tether_core::{
-    is_local_prompt_sender, ImageAttachment, QueuedPrompt, RunnerBrand, RunnerInfo, RuntimeError,
-    RuntimeEvent, Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus,
-    TetherRuntime, Workspace,
+    is_local_prompt_sender, ImageAttachment, PendingUserQuestion, QueuedPrompt, RunnerBrand,
+    RunnerInfo, RuntimeError, RuntimeEvent, Session, SessionEvent, SessionEventKind, SessionOrigin,
+    SessionStatus, TetherRuntime, Workspace,
 };
 
 use crate::icons::register_runner_icon;
@@ -78,6 +78,7 @@ impl Timeline {
 pub(crate) struct SessionTimeline {
     pub(crate) session: Session,
     pub(crate) queued: Vec<QueuedPrompt>,
+    pub(crate) pending_question: Option<PendingUserQuestion>,
     pub(crate) stopping: bool,
     pub(crate) save_error: Option<String>,
     timeline: Option<Timeline>,
@@ -88,6 +89,7 @@ impl SessionTimeline {
         Self {
             session,
             queued: Vec::new(),
+            pending_question: None,
             stopping: false,
             save_error: None,
             timeline: None,
@@ -113,6 +115,7 @@ pub(crate) struct ConsoleState {
 
 impl ConsoleState {
     pub(crate) fn load(runtime: &TetherRuntime) -> Result<Self, RuntimeError> {
+        let mut pending_questions = runtime.pending_questions();
         let mut state = Self {
             workspaces: runtime.list_workspaces()?,
             sessions: runtime
@@ -122,6 +125,7 @@ impl ConsoleState {
                     let queued = runtime.list_queued_prompts(&session.id);
                     SessionTimeline {
                         queued,
+                        pending_question: pending_questions.remove(&session.id),
                         ..SessionTimeline::new(session)
                     }
                 })
@@ -282,6 +286,21 @@ impl ConsoleState {
                 }
             }
             RuntimeEvent::QueueStartFailed { .. } => {}
+            RuntimeEvent::QuestionUpdated {
+                session_id,
+                question,
+            } => {
+                let visible =
+                    conversation_visible && self.selected_session.as_deref() == Some(&session_id);
+                if let Some(row) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|row| row.session.id == session_id)
+                {
+                    row.session.unread |= question.is_some() && !visible;
+                    row.pending_question = question;
+                }
+            }
             RuntimeEvent::SessionEventAppended(event) => {
                 let visible = conversation_visible
                     && self.selected_session.as_deref() == Some(&event.session_id);

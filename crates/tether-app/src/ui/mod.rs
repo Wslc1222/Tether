@@ -40,14 +40,16 @@ use gpui_kit::{
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSString, NSUserDefaults};
 use tether_core::{
-    FollowUpMode, ImageAttachment, RuntimeError, RuntimeEvent, SqliteStore, TetherRuntime,
+    FollowUpMode, ImageAttachment, RuntimeError, RuntimeEvent, SessionEventKind, SqliteStore,
+    TetherRuntime,
 };
 use tether_plugins::PluginHost;
 
 use crate::{
     icons::AppIcon,
     notifications::{
-        format_session_notification, should_notify_session, NotificationAction, NotificationManager,
+        format_question_notification, format_session_notification, should_notify_session,
+        NotificationAction, NotificationManager,
     },
     plugin_worker::PluginWorker,
     state::ConsoleState,
@@ -59,7 +61,10 @@ use self::{
     new_session::{DraftOptions, SessionDraft},
     palette::Palette,
     plugin::PluginsState,
-    session::{minimap::TurnMinimap, SessionSortMode, WorkspaceSessionOrder},
+    session::{
+        minimap::TurnMinimap, question::SessionQuestionDraft, SessionSortMode,
+        WorkspaceSessionOrder,
+    },
     toast::{Toast, ToastKind},
 };
 
@@ -183,6 +188,7 @@ pub(crate) struct TetherWindow {
     session_turn_limits: HashMap<String, usize>,
     drafts: HashMap<String, Entity<TextareaState>>,
     draft_images: HashMap<String, Vec<ImageAttachment>>,
+    question_drafts: HashMap<String, SessionQuestionDraft>,
     expanded_events: HashSet<String>,
     timeline_scroll: ScrollHandle,
     turn_minimap: TurnMinimap,
@@ -359,6 +365,7 @@ impl TetherWindow {
             session_turn_limits: HashMap::new(),
             drafts: HashMap::new(),
             draft_images: HashMap::new(),
+            question_drafts: HashMap::new(),
             expanded_events: HashSet::new(),
             timeline_scroll: ScrollHandle::new(),
             turn_minimap: TurnMinimap::default(),
@@ -441,6 +448,7 @@ impl TetherWindow {
                 }
                 self.drafts.remove(id);
                 self.draft_images.remove(id);
+                self.question_drafts.remove(id);
                 self.session_turn_limits.remove(id);
                 self.turn_minimap.forget_session(id);
                 if self.open_session_menu.as_ref() == Some(id) {
@@ -454,32 +462,61 @@ impl TetherWindow {
                     !order.is_empty()
                 });
             }
-            if let RuntimeEvent::SessionEventAppended(event) = &event {
-                if matches!(
-                    event.kind,
-                    tether_core::SessionEventKind::Completed { .. }
-                        | tether_core::SessionEventKind::Failed { .. }
-                ) && should_notify_session(
+            let notification_session = match &event {
+                RuntimeEvent::SessionEventAppended(event)
+                    if matches!(
+                        event.kind,
+                        SessionEventKind::Completed { .. } | SessionEventKind::Failed { .. }
+                    ) =>
+                {
+                    Some(&event.session_id)
+                }
+                RuntimeEvent::QuestionUpdated {
+                    session_id,
+                    question,
+                } => {
+                    if self.question_drafts.get(session_id).is_some_and(|draft| {
+                        question
+                            .as_ref()
+                            .is_none_or(|question| draft.question_id != question.question_id)
+                    }) {
+                        self.question_drafts.remove(session_id);
+                    }
+                    question.as_ref().map(|_| session_id)
+                }
+                _ => None,
+            };
+            if let Some(session_id) = notification_session.filter(|session_id| {
+                should_notify_session(
                     self.notifications.enabled(),
                     app_active,
                     conversation_visible,
                     self.state.active().map(|row| row.session.id.as_str()),
-                    &event.session_id,
-                ) {
-                    if let Some(row) = self
-                        .state
-                        .sessions
-                        .iter()
-                        .find(|row| row.session.id == event.session_id)
-                    {
-                        if let Some(payload) = format_session_notification(
-                            &event.session_id,
-                            self.state.runner_display_name(&row.session.runner_id),
-                            &row.session.title,
-                            &event.kind,
-                        ) {
-                            self.notifications.send(payload);
+                    session_id,
+                )
+            }) {
+                if let Some(row) = self
+                    .state
+                    .sessions
+                    .iter()
+                    .find(|row| &row.session.id == session_id)
+                {
+                    let runner = self.state.runner_display_name(&row.session.runner_id);
+                    let title = &row.session.title;
+                    let payload = match &event {
+                        RuntimeEvent::SessionEventAppended(event) => {
+                            format_session_notification(session_id, runner, title, &event.kind)
                         }
+                        RuntimeEvent::QuestionUpdated {
+                            question: Some(question),
+                            ..
+                        } => Some(format_question_notification(
+                            session_id, runner, title, question,
+                        )),
+                        _ => None,
+                    };
+                    if let Some(payload) = payload {
+                        self.notifications.send(payload);
                     }
                 }
             }
@@ -584,6 +621,7 @@ impl TetherWindow {
             self.session_turn_limits.retain(|id, _| session_exists(id));
             self.drafts.retain(|id, _| draft_exists(id));
             self.draft_images.retain(|id, _| draft_exists(id));
+            self.question_drafts.retain(|id, _| session_exists(id));
             if self
                 .open_session_menu
                 .as_ref()

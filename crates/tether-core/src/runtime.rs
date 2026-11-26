@@ -2,10 +2,10 @@ use crate::{
     is_local_prompt_sender,
     runners::{shell_quote, AgyRunner, CodexRunner},
     storage::now_ms,
-    AccessMode, AgentRunner, EventBus, ImageAttachment, RunnerBrand, RunnerControl, RunnerError,
-    RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest, RunnerSteer, RuntimeEvent, Session,
-    SessionEvent, SessionEventKind, SessionOrigin, SessionStatus, SqliteStore, StoreError,
-    Workspace,
+    AccessMode, AgentRunner, EventBus, ImageAttachment, PendingUserQuestion, RunnerBrand,
+    RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest, RunnerSteer,
+    RuntimeEvent, Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus,
+    SqliteStore, StoreError, UserQuestionResponse, Workspace,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -72,6 +72,13 @@ pub enum RuntimeError {
     SessionNotFound(String),
     #[error("会话已有运行中的请求: {0}")]
     SessionBusy(String),
+    #[error("会话没有运行中的请求: {0}")]
+    SessionNotRunning(String),
+    #[error("会话 {session_id} 没有待回答的问题: {question_id}")]
+    QuestionNotPending {
+        session_id: String,
+        question_id: String,
+    },
     #[error("提示词不能为空")]
     EmptyPrompt,
     #[error("Runner 不支持图片: {0}")]
@@ -106,6 +113,7 @@ struct ActiveRequest {
     request_id: String,
     workspace_id: String,
     control: Arc<RunnerControl>,
+    pending_question: Option<PendingUserQuestion>,
     supports_steer: bool,
     interrupt_for_steer: bool,
     requeued_steers: usize,
@@ -448,6 +456,62 @@ impl TetherRuntime {
         self.inner.state.lock().unwrap().queued_prompts(session_id)
     }
 
+    pub fn pending_question(&self, session_id: &str) -> Option<PendingUserQuestion> {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .active
+            .get(session_id)?
+            .pending_question
+            .clone()
+    }
+
+    pub fn pending_questions(&self) -> HashMap<String, PendingUserQuestion> {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .active
+            .values()
+            .filter_map(|active| {
+                let question = active.pending_question.as_ref()?;
+                Some((question.session_id.clone(), question.clone()))
+            })
+            .collect()
+    }
+
+    pub fn answer_question(
+        &self,
+        session_id: &str,
+        question_id: &str,
+        response: UserQuestionResponse,
+    ) -> Result<(), RuntimeError> {
+        let mut state = self.inner.state.lock().unwrap();
+        let Some(active) = state.active.get_mut(session_id) else {
+            state.session(session_id)?;
+            return Err(RuntimeError::SessionNotRunning(session_id.into()));
+        };
+        let not_pending = || RuntimeError::QuestionNotPending {
+            session_id: session_id.into(),
+            question_id: question_id.into(),
+        };
+        if !active.has_pending_question(question_id) {
+            return Err(not_pending());
+        }
+        active.pending_question = None;
+        let resolved = active.control.resolve_question(question_id, response);
+        self.inner.bus.publish(RuntimeEvent::QuestionUpdated {
+            session_id: session_id.into(),
+            question: None,
+        });
+        if resolved {
+            Ok(())
+        } else {
+            Err(not_pending())
+        }
+    }
+
     pub fn remove_queued_prompt(&self, session_id: &str, queued_id: &str) -> bool {
         let mut state = self.inner.state.lock().unwrap();
         let Some(queue) = state.queues.get_mut(session_id) else {
@@ -581,6 +645,7 @@ impl TetherRuntime {
                 request_id: request_id.clone(),
                 workspace_id: workspace.id,
                 control,
+                pending_question: None,
                 supports_steer,
                 interrupt_for_steer: false,
                 requeued_steers: 0,
@@ -704,6 +769,8 @@ impl TetherRuntime {
 
         let mut state = self.inner.state.lock().unwrap();
         self.requeue_steers(&mut state, &session_id, control.drain_remaining_steers());
+        let active = state.active.get_mut(&session_id).unwrap();
+        self.clear_pending_question(active);
         let (status, kind) = if cancellation.is_cancelled() {
             (SessionStatus::Cancelled, SessionEventKind::Cancelled)
         } else {
@@ -773,6 +840,29 @@ impl TetherRuntime {
                 self.requeue_steers(&mut state, session_id, [steer]);
                 return Ok(());
             }
+            RunnerEvent::QuestionRequested(request) => {
+                let active = state.active.get_mut(session_id).unwrap();
+                let question = PendingUserQuestion {
+                    question_id: request.question_id,
+                    session_id: session_id.into(),
+                    request_id: request_id.into(),
+                    message: request.message,
+                    questions: request.questions,
+                };
+                active.pending_question = Some(question.clone());
+                self.inner.bus.publish(RuntimeEvent::QuestionUpdated {
+                    session_id: session_id.into(),
+                    question: Some(question),
+                });
+                return Ok(());
+            }
+            RunnerEvent::QuestionResolved { question_id } => {
+                let active = state.active.get_mut(session_id).unwrap();
+                if active.has_pending_question(&question_id) {
+                    self.clear_pending_question(active);
+                }
+                return Ok(());
+            }
             event => event,
         };
         let mut session = state.session(session_id)?;
@@ -826,6 +916,16 @@ impl TetherRuntime {
         Ok(())
     }
 
+    fn clear_pending_question(&self, active: &mut ActiveRequest) {
+        if let Some(question) = active.pending_question.take() {
+            active.control.clear_question(&question.question_id);
+            self.inner.bus.publish(RuntimeEvent::QuestionUpdated {
+                session_id: question.session_id,
+                question: None,
+            });
+        }
+    }
+
     fn record_event(
         &self,
         store: &mut SqliteStore,
@@ -867,6 +967,12 @@ impl TetherRuntime {
 }
 
 impl ActiveRequest {
+    fn has_pending_question(&self, question_id: &str) -> bool {
+        self.pending_question
+            .as_ref()
+            .is_some_and(|question| question.question_id == question_id)
+    }
+
     fn stop(&mut self) {
         self.interrupt_for_steer = false;
         self.control.cancellation().cancel();

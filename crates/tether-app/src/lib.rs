@@ -8,6 +8,8 @@ mod notifications;
 mod plugin_worker;
 mod state;
 mod terminal;
+#[cfg(test)]
+mod test_support;
 mod ui;
 #[cfg(target_os = "macos")]
 mod webview;
