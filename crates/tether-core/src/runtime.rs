@@ -2,10 +2,11 @@ use crate::{
     is_local_prompt_sender,
     runners::{shell_quote, AgyRunner, CodexRunner},
     storage::now_ms,
-    AccessMode, AgentRunner, EventBus, ImageAttachment, PendingUserQuestion, RunnerBrand,
-    RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest, RunnerSteer,
-    RuntimeEvent, Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus,
-    SqliteStore, StoreError, UserQuestionResponse, Workspace,
+    AccessMode, AgentRunner, ApprovalDecision, EventBus, ImageAttachment, PendingApproval,
+    PendingUserQuestion, PermissionMode, RunnerBrand, RunnerControl, RunnerError, RunnerEvent,
+    RunnerInfo, RunnerOutcome, RunnerRequest, RunnerSteer, RuntimeEvent, Session, SessionEvent,
+    SessionEventKind, SessionOrigin, SessionStatus, SqliteStore, StoreError, UserQuestionResponse,
+    Workspace,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -79,6 +80,13 @@ pub enum RuntimeError {
         session_id: String,
         question_id: String,
     },
+    #[error("会话 {session_id} 没有待确认的审批: {approval_id}")]
+    ApprovalNotPending {
+        session_id: String,
+        approval_id: String,
+    },
+    #[error("审批选项不可用: {0}")]
+    InvalidApprovalOption(String),
     #[error("提示词不能为空")]
     EmptyPrompt,
     #[error("Runner 不支持图片: {0}")]
@@ -105,6 +113,7 @@ struct RuntimeInner {
 
 struct RuntimeState {
     store: SqliteStore,
+    permission_mode: PermissionMode,
     active: HashMap<String, ActiveRequest>,
     queues: HashMap<String, VecDeque<QueuedPrompt>>,
 }
@@ -114,6 +123,7 @@ struct ActiveRequest {
     workspace_id: String,
     control: Arc<RunnerControl>,
     pending_question: Option<PendingUserQuestion>,
+    approvals: VecDeque<PendingApproval>,
     supports_steer: bool,
     interrupt_for_steer: bool,
     requeued_steers: usize,
@@ -127,6 +137,7 @@ impl TetherRuntime {
             inner: Arc::new(RuntimeInner {
                 state: Mutex::new(RuntimeState {
                     store,
+                    permission_mode: PermissionMode::default(),
                     active: HashMap::new(),
                     queues: HashMap::new(),
                 }),
@@ -188,6 +199,14 @@ impl TetherRuntime {
         info
     }
 
+    pub fn permission_mode(&self) -> PermissionMode {
+        self.inner.state.lock().unwrap().permission_mode
+    }
+
+    pub fn set_permission_mode(&self, mode: PermissionMode) {
+        self.inner.state.lock().unwrap().permission_mode = mode;
+    }
+
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>, RuntimeError> {
         Ok(self.inner.state.lock().unwrap().store.list_workspaces()?)
     }
@@ -228,6 +247,24 @@ impl TetherRuntime {
         if workspace.access_mode != access_mode {
             state.ensure_workspace_idle(id)?;
             workspace.access_mode = access_mode;
+            state.store.update_workspace(&workspace)?;
+            self.inner.bus.publish(RuntimeEvent::WorkspaceChanged);
+        }
+        Ok(())
+    }
+
+    pub fn update_workspace_default_runner(
+        &self,
+        id: &str,
+        runner_id: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        if let Some(runner_id) = runner_id {
+            self.runner(runner_id)?;
+        }
+        let state = self.inner.state.lock().unwrap();
+        let mut workspace = state.workspace(id)?;
+        if workspace.default_runner.as_deref() != runner_id {
+            workspace.default_runner = runner_id.map(str::to_owned);
             state.store.update_workspace(&workspace)?;
             self.inner.bus.publish(RuntimeEvent::WorkspaceChanged);
         }
@@ -512,6 +549,62 @@ impl TetherRuntime {
         }
     }
 
+    pub fn pending_approval(&self, session_id: &str) -> Option<PendingApproval> {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .active
+            .get(session_id)?
+            .approvals
+            .front()
+            .cloned()
+    }
+
+    pub fn pending_approvals(&self) -> HashMap<String, PendingApproval> {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .active
+            .iter()
+            .filter_map(|(id, active)| Some((id.clone(), active.approvals.front()?.clone())))
+            .collect()
+    }
+
+    pub fn respond_approval(
+        &self,
+        session_id: &str,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), RuntimeError> {
+        let mut state = self.inner.state.lock().unwrap();
+        let not_pending = || RuntimeError::ApprovalNotPending {
+            session_id: session_id.into(),
+            approval_id: approval_id.into(),
+        };
+        let active = state.active.get_mut(session_id).ok_or_else(not_pending)?;
+        let approval = active
+            .approvals
+            .front()
+            .filter(|approval| {
+                approval.approval_id == approval_id && !active.control.cancellation().is_cancelled()
+            })
+            .ok_or_else(not_pending)?;
+        if let ApprovalDecision::Selected(id) = &decision {
+            if !approval.options.iter().any(|option| option.id == *id) {
+                return Err(RuntimeError::InvalidApprovalOption(id.clone()));
+            }
+        }
+        let resolved = active.control.resolve_approval(approval_id, decision);
+        self.remove_approval(active, session_id, approval_id);
+        if resolved {
+            Ok(())
+        } else {
+            Err(not_pending())
+        }
+    }
+
     pub fn remove_queued_prompt(&self, session_id: &str, queued_id: &str) -> bool {
         let mut state = self.inner.state.lock().unwrap();
         let Some(queue) = state.queues.get_mut(session_id) else {
@@ -608,6 +701,7 @@ impl TetherRuntime {
             external_session_id: session.external_session_id.clone(),
             workspace_path: workspace.path,
             access_mode: workspace.access_mode,
+            permission_mode: state.permission_mode,
             model: session.model.clone(),
             thinking_level: session.thinking_level.clone(),
             prompt: text.clone(),
@@ -646,6 +740,7 @@ impl TetherRuntime {
                 workspace_id: workspace.id,
                 control,
                 pending_question: None,
+                approvals: VecDeque::new(),
                 supports_steer,
                 interrupt_for_steer: false,
                 requeued_steers: 0,
@@ -703,6 +798,7 @@ impl TetherRuntime {
             .find(|request| request.request_id == request_id)
         {
             request.stop();
+            self.clear_pending_approvals(request);
             true
         } else {
             false
@@ -713,6 +809,7 @@ impl TetherRuntime {
         let mut state = self.inner.state.lock().unwrap();
         if let Some(request) = state.active.get_mut(session_id) {
             request.stop();
+            self.clear_pending_approvals(request);
             true
         } else {
             false
@@ -771,6 +868,7 @@ impl TetherRuntime {
         self.requeue_steers(&mut state, &session_id, control.drain_remaining_steers());
         let active = state.active.get_mut(&session_id).unwrap();
         self.clear_pending_question(active);
+        self.clear_pending_approvals(active);
         let (status, kind) = if cancellation.is_cancelled() {
             (SessionStatus::Cancelled, SessionEventKind::Cancelled)
         } else {
@@ -863,6 +961,32 @@ impl TetherRuntime {
                 }
                 return Ok(());
             }
+            RunnerEvent::ApprovalRequested(request) => {
+                let active = state.active.get_mut(session_id).unwrap();
+                if !active.control.cancellation().is_cancelled() {
+                    let approval = PendingApproval {
+                        approval_id: request.approval_id,
+                        session_id: session_id.into(),
+                        request_id: request_id.into(),
+                        title: request.title,
+                        detail: request.detail,
+                        options: request.options,
+                    };
+                    if active.approvals.is_empty() {
+                        self.inner.bus.publish(RuntimeEvent::ApprovalUpdated {
+                            session_id: session_id.into(),
+                            approval: Some(approval.clone()),
+                        });
+                    }
+                    active.approvals.push_back(approval);
+                }
+                return Ok(());
+            }
+            RunnerEvent::ApprovalResolved { approval_id } => {
+                let active = state.active.get_mut(session_id).unwrap();
+                self.remove_approval(active, session_id, &approval_id);
+                return Ok(());
+            }
             event => event,
         };
         let mut session = state.session(session_id)?;
@@ -922,6 +1046,37 @@ impl TetherRuntime {
             self.inner.bus.publish(RuntimeEvent::QuestionUpdated {
                 session_id: question.session_id,
                 question: None,
+            });
+        }
+    }
+
+    fn remove_approval(&self, active: &mut ActiveRequest, session_id: &str, approval_id: &str) {
+        let Some(index) = active
+            .approvals
+            .iter()
+            .position(|approval| approval.approval_id == approval_id)
+        else {
+            return;
+        };
+        active.approvals.remove(index);
+        active.control.clear_approval(approval_id);
+        if index == 0 {
+            self.inner.bus.publish(RuntimeEvent::ApprovalUpdated {
+                session_id: session_id.into(),
+                approval: active.approvals.front().cloned(),
+            });
+        }
+    }
+
+    fn clear_pending_approvals(&self, active: &mut ActiveRequest) {
+        if let Some(first) = active.approvals.pop_front() {
+            active.control.clear_approval(&first.approval_id);
+            for approval in active.approvals.drain(..) {
+                active.control.clear_approval(&approval.approval_id);
+            }
+            self.inner.bus.publish(RuntimeEvent::ApprovalUpdated {
+                session_id: first.session_id,
+                approval: None,
             });
         }
     }

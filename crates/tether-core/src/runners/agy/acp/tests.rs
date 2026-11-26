@@ -54,7 +54,7 @@ fn scripted_rpc(
 fn new_session_sends_native_image_and_streams_text_thoughts_and_tool_results() {
     let directory = tempfile::tempdir().unwrap();
     let mut request = image_request(directory.path());
-    request.access_mode = AccessMode::AutoExecute;
+    request.permission_mode = PermissionMode::AutoExecute;
     let (outcome, messages, events) = scripted_rpc(
         &request,
         r#"
@@ -489,9 +489,13 @@ read -r initialize
 printf '%s\n' '{"id":1,"result":{}}'
 read -r session
 printf '%s\n' '{"id":2,"result":{"sessionId":"native-acp"}}'
-read -r mode
-printf '%s\n' '{"id":3,"result":{}}'
-read -r prompt
+read -r next
+case "$next" in
+    *'"method":"session/set_mode"'*) printf '%s\n' '{"id":3,"result":{}}'; read -r prompt ;;
+    *'"method":"session/prompt"'*) ;;
+    *) exit 1 ;;
+esac
+printf '%s' "$next" > first-after-session.json
 printf '%s\n' '{"id":6,"result":{"stopReason":"end_turn"}}'
 "#,
     );
@@ -499,11 +503,27 @@ printf '%s\n' '{"id":6,"result":{"stopReason":"end_turn"}}'
     request.workspace_path = directory.path().into();
     request.model = None;
     request.thinking_level = None;
-    for (access_mode, expected_args) in [
-        (AccessMode::ReadOnly, "acp\n--stdio\n--sandbox\n"),
-        (AccessMode::AutoExecute, "acp\n--stdio\n"),
+    for (mode, expected_args, method, mode_id) in [
+        (
+            PermissionMode::ReadOnly,
+            "acp\n--stdio\n--sandbox\n",
+            "session/set_mode",
+            Some("plan"),
+        ),
+        (
+            PermissionMode::AutoExecute,
+            "acp\n--stdio\n",
+            "session/set_mode",
+            Some("auto"),
+        ),
+        (
+            PermissionMode::CliDefault,
+            "acp\n--stdio\n",
+            "session/prompt",
+            None,
+        ),
     ] {
-        request.access_mode = access_mode;
+        request.permission_mode = mode;
         let outcome = run_with_control(
             &binary,
             &request,
@@ -514,7 +534,13 @@ printf '%s\n' '{"id":6,"result":{"stopReason":"end_turn"}}'
         .unwrap();
         assert!(matches!(outcome, RunnerOutcome::Completed { .. }));
         let args = fs::read_to_string(directory.path().join("launch-args.txt")).unwrap();
-        assert_eq!(args, expected_args, "{access_mode:?}");
+        assert_eq!(args, expected_args, "{mode:?}");
+        let rpc: Value = serde_json::from_slice(
+            &fs::read(directory.path().join("first-after-session.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rpc["method"], method);
+        assert_eq!(rpc["params"]["modeId"].as_str(), mode_id);
     }
 }
 
@@ -575,4 +601,94 @@ printf '%s\n' '{"id":6,"result":{"stopReason":"cancelled"}}'
             "jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"native-acp"}
         })
     );
+}
+
+#[test]
+fn cli_default_preserves_the_session_mode_and_waits_for_permission_choices() {
+    let mut request = request();
+    request.permission_mode = PermissionMode::CliDefault;
+    let control = std::sync::Arc::new(RunnerControl::default());
+    let worker_control = control.clone();
+    let (incoming, output) = mpsc::channel();
+    let (input, outgoing) = mpsc::channel();
+    let (events, received) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        run_rpc(
+            &request,
+            &BTreeMap::new(),
+            RpcInput::new(input),
+            output,
+            &worker_control,
+            &mut |event| {
+                events.send(event).unwrap();
+                Ok(())
+            },
+        )
+    });
+    let next_rpc = || outgoing.recv_timeout(Duration::from_secs(3)).unwrap();
+    let next_event = || received.recv_timeout(Duration::from_secs(3)).unwrap();
+    let respond = |message: Value| incoming.send(Ok(message.to_string())).unwrap();
+    assert_eq!(next_rpc()["method"], "initialize");
+    respond(json!({"id": 1, "result": {}}));
+    assert_eq!(next_rpc()["method"], "session/new");
+    respond(json!({"id": 2, "result": {"sessionId": "native-acp"}}));
+    assert!(matches!(next_event(), RunnerEvent::ExternalSessionId(_)));
+    assert_eq!(next_rpc()["params"]["configId"], "model");
+    respond(json!({"id": 4, "result": {}}));
+    assert_eq!(next_rpc()["params"]["configId"], "thought_level");
+    respond(json!({"id": 5, "result": {}}));
+    assert_eq!(next_rpc()["method"], "session/prompt");
+
+    let ask = |id| {
+        respond(
+            json!({"id": id, "method": "session/request_permission", "params": {
+                "toolCall": {"title": "修改文件", "locations": [{"path": "/work/readme"}]},
+                "options": [
+                    {"optionId": "choice-39", "kind": "allow_once", "name": "Allow once"},
+                    {"optionId": "choice-40", "kind": "reject_once", "name": "Deny"}
+                ]
+            }}),
+        );
+        let RunnerEvent::ApprovalRequested(approval) = next_event() else {
+            panic!("未收到 ACP 审批");
+        };
+        assert_eq!(approval.title, "修改文件");
+        assert_eq!(approval.detail.as_deref(), Some("/work/readme"));
+        assert!(approval.options[0].allow);
+        assert!(!approval.options[1].allow);
+        assert!(matches!(
+            outgoing.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        approval.approval_id
+    };
+    let first = ask(21);
+    assert!(control.resolve_approval(&first, ApprovalDecision::Selected("choice-39".into())));
+    assert_eq!(
+        next_rpc(),
+        json!({"jsonrpc": "2.0", "id": 21, "result": {
+            "outcome": {"outcome": "selected", "optionId": "choice-39"}
+        }})
+    );
+    assert!(
+        matches!(next_event(), RunnerEvent::ApprovalResolved { approval_id } if approval_id == first)
+    );
+
+    let second = ask(22);
+    control.cancellation().cancel();
+    assert_eq!(
+        next_rpc(),
+        json!({"jsonrpc": "2.0", "id": 22, "result": {
+            "outcome": {"outcome": "cancelled"}
+        }})
+    );
+    assert!(
+        matches!(next_event(), RunnerEvent::ApprovalResolved { approval_id } if approval_id == second)
+    );
+    assert_eq!(next_rpc()["method"], "session/cancel");
+    respond(json!({"id": 6, "result": {"stopReason": "cancelled"}}));
+    assert!(matches!(
+        worker.join().unwrap().unwrap(),
+        RunnerOutcome::Cancelled
+    ));
 }

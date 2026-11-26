@@ -69,22 +69,38 @@ enum SessionOption {
 
 impl TetherWindow {
     pub(super) fn begin_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_session_in_workspace(None, window, cx);
+    }
+
+    pub(super) fn begin_session_in_workspace(
+        &mut self,
+        workspace_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.runtime.is_none() {
             return;
         }
         let new_draft = self.session_draft.is_none();
         if new_draft {
-            let Some(workspace_id) = self
-                .state
-                .active()
-                .map(|row| &row.session.workspace_id)
-                .or_else(|| self.state.workspaces.first().map(|workspace| &workspace.id))
+            let Some(workspace_id) = workspace_id
+                .or_else(|| {
+                    self.state
+                        .active()
+                        .map(|row| row.session.workspace_id.as_str())
+                })
+                .or_else(|| {
+                    self.state
+                        .workspaces
+                        .first()
+                        .map(|workspace| workspace.id.as_str())
+                })
             else {
                 return;
             };
             self.session_draft = Some(SessionDraft {
                 id: Uuid::new_v4().to_string(),
-                workspace_id: workspace_id.clone(),
+                workspace_id: workspace_id.into(),
                 options: DraftOptions::default(),
             });
         }
@@ -102,6 +118,24 @@ impl TetherWindow {
                     .unwrap_or_default()
             });
             self.session_draft.as_mut().unwrap().options = options.clone();
+        }
+        if let Some(workspace_id) = workspace_id {
+            self.session_draft.as_mut().unwrap().workspace_id = workspace_id.into();
+        }
+        if new_draft || workspace_id.is_some() {
+            let runner = self
+                .draft_workspace()
+                .and_then(|workspace| workspace.default_runner.as_ref())
+                .filter(|id| {
+                    self.state
+                        .runners
+                        .iter()
+                        .any(|runner| runner.available && runner.id == **id)
+                })
+                .cloned();
+            if let Some(runner) = runner {
+                self.session_draft.as_mut().unwrap().options.runner_id = Some(runner);
+            }
         }
         self.validate_draft_options();
         self.state.clear_selection();

@@ -9,10 +9,11 @@ use gpui_kit::{
     TestAppContext, TouchPhase, VisualTestContext, Window,
 };
 use tether_core::{
-    is_local_prompt_sender, AccessMode, AgentRunner, CancellationToken, FollowUpMode,
-    ImageAttachment, PendingUserQuestion, RunnerControl, RunnerError, RunnerEvent, RunnerInfo,
-    RunnerOutcome, RunnerRequest, RuntimeEvent, Session, SessionOrigin, SessionStatus, SqliteStore,
-    TetherRuntime, UserQuestion, Workspace,
+    is_local_prompt_sender, AccessMode, AgentRunner, ApprovalDecision, ApprovalOption,
+    CancellationToken, FollowUpMode, ImageAttachment, PendingUserQuestion, RunnerApprovalRequest,
+    RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest,
+    RuntimeEvent, Session, SessionOrigin, SessionStatus, SqliteStore, TetherRuntime, UserQuestion,
+    Workspace,
 };
 
 struct FollowUpTestRunner {
@@ -276,7 +277,7 @@ use super::{
 };
 use crate::{
     icons::{has_runner_icon, AppIcon},
-    notifications::NotificationAction,
+    notifications::{NotificationAction, NotificationManager, NotificationTarget},
     state::ConsoleState,
     ui::new_session::tests::TestRunner,
 };
@@ -360,7 +361,9 @@ fn sorts_sessions_and_recovers_from_invalid_preferences() {
 }
 
 #[gpui_kit::test]
-fn session_badges_show_brain_activity_and_only_display_the_explicit_model(cx: &mut TestAppContext) {
+fn session_badges_keep_the_brain_to_runner_chain_in_the_header_and_reveal_sidebar_source_on_hover(
+    cx: &mut TestAppContext,
+) {
     let store = SqliteStore::open_in_memory().unwrap();
     let workspace = Workspace {
         id: "work".into(),
@@ -420,6 +423,7 @@ fn session_badges_show_brain_activity_and_only_display_the_explicit_model(cx: &m
     assert_eq!(icons.size.width, px(13.5));
     assert_eq!(metadata_width, px(29.5));
     assert!(visual.debug_bounds(sidebar_brain).is_none());
+    assert!(visual.debug_bounds("session-source-arrow").is_none());
 
     handle
         .update(&mut visual, |view, _, cx| {
@@ -439,30 +443,57 @@ fn session_badges_show_brain_activity_and_only_display_the_explicit_model(cx: &m
                 .unwrap();
             assert_eq!(
                 view.session_badge_label(&view.state.active().unwrap().session),
-                "包含大脑指令 · 测试执行器"
+                "大脑指令 → 测试执行器"
             );
             cx.notify();
         })
         .unwrap();
     let (brain_icons, brain_title, metadata_width) = bounds(&mut visual);
-    let brain = visual.debug_bounds(sidebar_brain).unwrap();
     assert_eq!(brain_icons, icons);
-    assert_eq!(brain_title.left(), title.left());
-    assert_eq!(brain.center().y, brain_title.center().y);
-    assert_eq!(brain.left() - brain_title.right(), px(5.));
+    assert_eq!(brain_title, title);
+    assert!(visual.debug_bounds(sidebar_brain).is_none());
+    assert!(visual.debug_bounds("session-source-arrow").is_some());
+    assert!(metadata_width > px(49.));
+    visual.simulate_mouse_move(brain_title.center(), None, Default::default());
+    let (_, hovered_title, _) = bounds(&mut visual);
+    let brain = visual.debug_bounds(sidebar_brain).unwrap();
+    assert_eq!(hovered_title.left(), title.left());
+    assert_eq!(brain.center().y, hovered_title.center().y);
+    assert!(brain.left() > hovered_title.right());
     assert_eq!(brain.size.width, px(13.));
-    assert_eq!(title.size.width - brain_title.size.width, px(19.));
-    assert_eq!(metadata_width, px(49.));
+    assert!(hovered_title.size.width < brain_title.size.width);
+    visual.simulate_mouse_down(
+        hovered_title.center(),
+        MouseButton::Right,
+        Default::default(),
+    );
+    visual.simulate_mouse_up(
+        hovered_title.center(),
+        MouseButton::Right,
+        Default::default(),
+    );
+    visual.simulate_mouse_move(point(px(710.), px(260.)), None, Default::default());
+    bounds(&mut visual);
+    assert!(visual.debug_bounds(sidebar_brain).is_some());
+    visual.simulate_keystrokes("escape");
+    bounds(&mut visual);
+    assert!(visual.debug_bounds(sidebar_brain).is_none());
 
     handle
         .update(&mut visual, |view, _, cx| {
-            view.state.active_mut().unwrap().session.model = Some("long-model-".repeat(20));
+            let session = &mut view.state.active_mut().unwrap().session;
+            session.model = Some("long-model-".repeat(20));
+            session.origin = SessionOrigin::Brain {
+                brain_id: "remote".into(),
+            };
+            session.has_brain_prompt = false;
             cx.notify();
         })
         .unwrap();
     let (sidebar_bounds, _, metadata_width) = bounds(&mut visual);
     assert_eq!(sidebar_bounds, icons);
     assert!(metadata_width > px(49.) && metadata_width <= px(220.));
+    assert!(visual.debug_bounds("session-source-arrow").is_some());
 }
 
 #[gpui_kit::test]
@@ -536,7 +567,7 @@ fn sidebar_workspace_spacing_and_session_content_are_consistent(cx: &mut TestApp
         assert_eq!(header.size.height, px(24.), "{header_selector}");
         assert_eq!(row.size.height, px(32.), "{row_selector}");
         assert_eq!(row.top() - header.bottom(), px(2.), "{row_selector}");
-        assert_eq!(row.left() - header.left(), px(14.), "{row_selector}");
+        assert_eq!(row.left() - header.left(), px(10.), "{row_selector}");
         assert_eq!(row.right(), header.right(), "{row_selector}");
         assert_eq!(content.size.height, px(17.), "{content_selector}");
         assert_eq!(content.center().y, row.center().y, "{content_selector}");
@@ -554,7 +585,7 @@ fn sidebar_workspace_spacing_and_session_content_are_consistent(cx: &mut TestApp
     }
     let first_row = visual.debug_bounds("session-row:selected").unwrap();
     let second_header = visual.debug_bounds("workspace-header:second").unwrap();
-    assert_eq!(second_header.top() - first_row.bottom(), px(15.));
+    assert_eq!(second_header.top() - first_row.bottom(), px(16.));
 }
 
 #[gpui_kit::test]
@@ -2150,4 +2181,300 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
         .unwrap();
     draw(&mut visual);
     assert!(visual.debug_bounds("turn-minimap").is_none());
+}
+
+#[gpui_kit::test]
+fn workspace_hover_actions_and_context_menu_use_the_same_workspace(cx: &mut TestAppContext) {
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let root = tempfile::tempdir().unwrap();
+    for name in ["A", "B"] {
+        let folder = root.path().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        runtime.add_workspace(folder, AccessMode::ReadOnly).unwrap();
+    }
+    let [first, second]: [Workspace; 2] = runtime.list_workspaces().unwrap().try_into().unwrap();
+    let (sender, _) = mpsc::channel();
+    let runner = Arc::new(TestRunner(sender));
+    let info = runner.detect();
+    runtime.register_runner(runner);
+    let events = runtime.subscribe();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state.runners = vec![info.clone()];
+        view.runtime = Some(runtime.clone());
+        view.begin_session_in_workspace(Some(&first.id), window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw =
+        |visual: &mut VisualTestContext| visual.update(|window, cx| window.draw(cx).clear(cx));
+    let header_selector = format!("workspace-header:{}", second.id).leak();
+    let action_selector = format!("workspace-actions:{}", second.id).leak();
+    let plus_selector = format!("workspace-new-session:{}", second.id).leak();
+    let outside = point(px(700.), px(280.));
+    let menu_item = |visual: &mut VisualTestContext, label| {
+        visual.update(|window, _| {
+            snapshots(window)
+                .into_iter()
+                .find(|item| item.visible() && item.label() == Some(label))
+                .map(|item| item.bounds())
+        })
+    };
+    draw(&mut visual);
+    assert!(visual.debug_bounds(plus_selector).is_none());
+    assert!(visual.debug_bounds(action_selector).is_none());
+    let header = visual.debug_bounds(header_selector).unwrap().center();
+    visual.simulate_mouse_move(header, None, Default::default());
+    draw(&mut visual);
+    assert!(visual.debug_bounds(plus_selector).is_some());
+    let actions = visual.debug_bounds(action_selector).unwrap().center();
+    visual.simulate_click(actions, Default::default());
+    draw(&mut visual);
+    assert!(menu_item(&mut visual, "在 Finder 中打开").is_some());
+    assert!(menu_item(&mut visual, "移除工作区").is_some());
+    let runner_choice = menu_item(&mut visual, "测试执行器").unwrap().center();
+    visual.simulate_click(runner_choice, Default::default());
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.sync_events(events.try_iter(), window, cx)
+        })
+        .unwrap();
+    assert_eq!(
+        runtime.list_workspaces().unwrap()[1]
+            .default_runner
+            .as_deref(),
+        Some(info.id.as_str())
+    );
+
+    visual.simulate_mouse_move(outside, None, Default::default());
+    draw(&mut visual);
+    assert!(visual.debug_bounds(action_selector).is_none());
+    visual.simulate_mouse_down(header, MouseButton::Right, Default::default());
+    visual.simulate_mouse_up(header, MouseButton::Right, Default::default());
+    draw(&mut visual);
+    assert!(menu_item(&mut visual, "不指定").is_some());
+    assert!(menu_item(&mut visual, "移除工作区").is_some());
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(
+                view.open_workspace_menu.as_deref(),
+                Some(second.id.as_str())
+            );
+            assert!(!view.collapsed_workspaces.contains(&second.id));
+        })
+        .unwrap();
+    visual.simulate_keystrokes("escape");
+    visual.simulate_mouse_move(header, None, Default::default());
+    draw(&mut visual);
+    let plus = visual.debug_bounds(plus_selector).unwrap().center();
+    visual.simulate_click(plus, Default::default());
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(view.draft_workspace().unwrap().id, second.id);
+            let draft = view.session_draft.as_ref().unwrap();
+            assert_eq!(view.draft_runner(draft).unwrap().id, info.id);
+            assert!(view.open_workspace_menu.is_none());
+        })
+        .unwrap();
+}
+
+struct ApprovalTestRunner {
+    runner: TestRunner,
+    decisions: mpsc::Sender<ApprovalDecision>,
+}
+
+impl AgentRunner for ApprovalTestRunner {
+    fn id(&self) -> &'static str {
+        self.runner.id()
+    }
+
+    fn detect(&self) -> RunnerInfo {
+        self.runner.detect()
+    }
+
+    fn run(
+        &self,
+        request: RunnerRequest,
+        cancellation: &CancellationToken,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<RunnerOutcome, RunnerError> {
+        self.run_with_control(request, &RunnerControl::new(cancellation.clone()), emit)
+    }
+
+    fn run_with_control(
+        &self,
+        _: RunnerRequest,
+        control: &RunnerControl,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<RunnerOutcome, RunnerError> {
+        let reply = control.register_approval("edit");
+        emit(RunnerEvent::ApprovalRequested(RunnerApprovalRequest {
+            approval_id: "edit".into(),
+            title: "需要修改 README".into(),
+            detail: Some("项目/README.md\n".repeat(18)),
+            options: [("once", "允许一次", true), ("reject", "拒绝", false)]
+                .map(|(id, label, allow)| ApprovalOption {
+                    id: id.into(),
+                    label: label.into(),
+                    allow,
+                })
+                .into(),
+        }))?;
+        if let Ok(decision) = reply.recv_timeout(crate::test_support::WAIT) {
+            let _ = self.decisions.send(decision);
+        }
+        Ok(RunnerOutcome::Cancelled)
+    }
+
+    fn terminal_handoff_command(&self, _: &str) -> Option<String> {
+        None
+    }
+}
+
+#[gpui_kit::test]
+fn approval_card_replies_to_runner_and_background_notification_opens_the_session(
+    cx: &mut TestAppContext,
+) {
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let folder = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(folder.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let (sent, decisions) = mpsc::channel();
+    let (started, _) = mpsc::channel();
+    let runner = Arc::new(ApprovalTestRunner {
+        runner: TestRunner(started),
+        decisions: sent,
+    });
+    let info = runner.detect();
+    runtime.register_runner(runner);
+    let create = |name| {
+        runtime
+            .create_session(
+                &workspace.id,
+                &info.id,
+                SessionOrigin::Local,
+                name,
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    let visible = create("当前会话");
+    let pending = create("后台会话");
+    let (notifications, notified) = NotificationManager::capturing_for_test();
+    let events = runtime.subscribe();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state.runners = vec![info];
+        view.notifications = notifications;
+        view.runtime = Some(runtime.clone());
+        view.select_session(&visible.id, window, cx);
+        window.activate_window();
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let update_until_approval = |visual: &mut VisualTestContext| {
+        let mut batch = Vec::new();
+        loop {
+            let event = events.recv_timeout(crate::test_support::WAIT).unwrap();
+            let approval_arrived = matches!(
+                event,
+                RuntimeEvent::ApprovalUpdated {
+                    approval: Some(_),
+                    ..
+                }
+            );
+            batch.push(event);
+            if approval_arrived {
+                break;
+            }
+        }
+        handle
+            .update(visual, |view, window, cx| {
+                view.sync_events(batch.into_iter(), window, cx)
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+
+    runtime.send_prompt(&pending.id, "你", "更新文件").unwrap();
+    update_until_approval(&mut visual);
+    assert!(visual.debug_bounds("composer-approval").is_none());
+    assert!(visual.debug_bounds("session-pending-approval").is_some());
+    assert!(visual.debug_bounds("session-unread-dot").is_some());
+    let payload = notified.try_recv().unwrap();
+    assert_eq!(payload.title, "测试执行器 等待确认");
+    assert_eq!(payload.subtitle.as_deref(), Some("后台会话"));
+    assert_eq!(payload.body, "需要修改 README");
+    assert_eq!(
+        payload.target,
+        NotificationTarget::Session(pending.id.clone())
+    );
+
+    let activity_selector = format!("workspace-activity:{}", workspace.id).leak();
+    handle
+        .update(&mut visual, |view, _, cx| {
+            view.toggle_workspace(&workspace.id);
+            cx.notify();
+        })
+        .unwrap();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds(activity_selector).is_some());
+
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.open_notification(
+                NotificationAction::OpenSession(pending.id.clone()),
+                window,
+                cx,
+            );
+            assert!(!view.state.active().unwrap().session.unread);
+            assert!(!view.collapsed_workspaces.contains(&workspace.id));
+        })
+        .unwrap();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let card = visual.debug_bounds("composer-approval").unwrap();
+    assert!(card.bottom() <= visual.debug_bounds("composer").unwrap().top());
+    assert_eq!(
+        visual.debug_bounds("approval-detail").unwrap().size.height,
+        px(88.)
+    );
+    let allow = visual.debug_bounds("approval-option:0").unwrap().center();
+    visual.simulate_click(allow, Default::default());
+    assert_eq!(
+        decisions.recv_timeout(crate::test_support::WAIT).unwrap(),
+        ApprovalDecision::Selected("once".into())
+    );
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.sync_events(events.try_iter(), window, cx)
+        })
+        .unwrap();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("composer-approval").is_none());
+    assert!(runtime.pending_approval(&pending.id).is_none());
+
+    loop {
+        if runtime.get_session(&pending.id).unwrap().unwrap().status != SessionStatus::Running {
+            break;
+        }
+        events.recv_timeout(crate::test_support::WAIT).unwrap();
+    }
+    runtime.send_prompt(&pending.id, "你", "再次更新").unwrap();
+    update_until_approval(&mut visual);
+    assert!(matches!(
+        notified.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    let reject = visual.debug_bounds("approval-option:1").unwrap().center();
+    visual.simulate_click(reject, Default::default());
+    assert_eq!(
+        decisions.recv_timeout(crate::test_support::WAIT).unwrap(),
+        ApprovalDecision::Selected("reject".into())
+    );
 }

@@ -1,3 +1,4 @@
+mod approval;
 pub(super) mod minimap;
 pub(super) mod question;
 
@@ -226,6 +227,13 @@ impl TetherWindow {
             .filter(|row| row.pending_question.is_some())
             .map(|row| row.session.id.as_str())
             .collect();
+        let pending_approvals: HashSet<_> = self
+            .state
+            .sessions
+            .iter()
+            .filter(|row| row.pending_approval.is_some())
+            .map(|row| row.session.id.as_str())
+            .collect();
         let sessions_by_workspace = grouped_workspace_sessions(
             self.state.sessions.iter().map(|row| &row.session),
             self.session_sort_mode,
@@ -260,68 +268,31 @@ impl TetherWindow {
                     .get(id.as_str())
                     .map_or(&[][..], Vec::as_slice);
                 let collapsed = self.collapsed_workspaces.contains(id);
-                let activity = if collapsed
-                    && sessions
+                let activity = if collapsed {
+                    if sessions
+                        .iter()
+                        .any(|session| pending_approvals.contains(session.id.as_str()))
+                    {
+                        Some(("有会话待确认", palette.syntax_constant))
+                    } else if sessions
                         .iter()
                         .any(|session| session.status == SessionStatus::Running)
-                {
-                    Some(("有会话运行中", palette.status_ok))
-                } else if collapsed && sessions.iter().any(|session| session.unread) {
-                    Some(("有未读会话", palette.accent))
+                    {
+                        Some(("有会话运行中", palette.status_ok))
+                    } else if sessions.iter().any(|session| session.unread) {
+                        Some(("有未读会话", palette.accent))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
-                let (state, chevron, folder) = if collapsed {
-                    ("已折叠", AppIcon::ChevronRight, AppIcon::FolderClosed)
-                } else {
-                    ("已展开", AppIcon::ChevronDown, AppIcon::FolderOpen)
-                };
-                let title = Button::new("workspace-toggle")
-                    .debug_selector(|| format!("workspace-header:{id}"))
-                    .ghost()
-                    .w_full()
-                    .h(px(24.))
-                    .px(px(6.))
-                    .text_color(palette.text_secondary)
-                    .accessibility_label(match activity {
-                        Some((status, _)) => format!("{}，{state}，{status}", workspace.name),
-                        None => format!("{}，{state}", workspace.name),
-                    })
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .gap(px(6.))
-                            .child(Icon::new(chevron).size(px(11.)).flex_shrink_0())
-                            .child(Icon::new(folder).size(px(13.)).flex_shrink_0())
-                            .child(
-                                Label::new(workspace.name.clone())
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .line_height(px(16.))
-                                    .font_semibold(),
-                            )
-                            .children(activity.map(|(_, color)| status_dot(color))),
-                    )
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |view, _, _, cx| {
-                            view.toggle_workspace(&id);
-                            cx.notify();
-                        }
-                    }));
                 let group = v_flex()
                     .id(SharedString::from(id.clone()))
+                    .debug_selector(|| format!("workspace-group:{id}"))
                     .gap(px(2.))
-                    .when(index > 0, |group| {
-                        group
-                            .pt(px(8.))
-                            .border_t_1()
-                            .border_color(palette.hairline.opacity(0.75))
-                    })
-                    .child(title);
+                    .when(index > 0, |group| group.pt(px(10.)))
+                    .child(self.workspace_header(workspace, collapsed, activity, window, cx));
                 if collapsed || sessions.is_empty() {
                     return group;
                 }
@@ -331,16 +302,15 @@ impl TetherWindow {
                     .copied()
                     .unwrap_or(WORKSPACE_SESSION_PAGE);
                 let session_list = v_flex()
-                    .ml(px(9.))
-                    .pl(px(4.))
-                    .border_l_1()
-                    .border_color(palette.hairline)
+                    .debug_selector(|| format!("workspace-sessions:{id}"))
+                    .pl(px(10.))
                     .gap(px(2.))
                     .children(sessions.iter().take(visible_count).map(|session| {
                         self.session_row(
                             session,
                             highlight_selection && selected_id == Some(session.id.as_str()),
                             pending_sessions.contains(session.id.as_str()),
+                            pending_approvals.contains(session.id.as_str()),
                             window,
                             cx,
                         )
@@ -355,7 +325,12 @@ impl TetherWindow {
                                 .self_start()
                                 .ml(px(4.))
                                 .text_color(palette.text_secondary)
-                                .label(format!("展开更多（剩余 {remaining} 条）"))
+                                .accessibility_label(format!("展开更多（剩余 {remaining} 条）"))
+                                .child(
+                                    Label::new(format!("展开更多（剩余 {remaining} 条）"))
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_secondary),
+                                )
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.workspace_session_limits
                                         .insert(id.clone(), visible_count + WORKSPACE_SESSION_PAGE);
@@ -403,6 +378,10 @@ impl TetherWindow {
                                     })),
                             ),
                     ),
+            )
+            .children(
+                self.show_workspace_path
+                    .then(|| self.workspace_path_input(cx)),
             )
             .child(
                 v_flex()
@@ -461,7 +440,7 @@ impl TetherWindow {
             )
     }
 
-    fn toggle_workspace(&mut self, id: &str) {
+    pub(super) fn toggle_workspace(&mut self, id: &str) {
         if !self.collapsed_workspaces.remove(id) {
             self.collapsed_workspaces.insert(id.into());
             self.workspace_session_limits.remove(id);
@@ -548,6 +527,7 @@ impl TetherWindow {
         session: &Session,
         selected: bool,
         pending_question: bool,
+        pending_approval: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -561,8 +541,9 @@ impl TetherWindow {
         };
         let unread = if session.unread { "，未读" } else { "" };
         let pending = if pending_question { "，待回答" } else { "" };
+        let approval = if pending_approval { "，待确认" } else { "" };
         let label = format!(
-            "{} · {} · {status}{unread}{pending}",
+            "{} · {} · {status}{unread}{pending}{approval}",
             session.title,
             self.session_badge_label(session)
         );
@@ -647,15 +628,14 @@ impl TetherWindow {
                     .into_any_element(),
                 None => title.w_full().truncate().into_any_element(),
             });
-        let dot = if session.status == SessionStatus::Running {
-            Some(running_dot(palette.status_ok, cx))
-        } else if session.unread {
-            Some(status_dot(palette.accent).into_any_element())
-        } else {
-            None
-        };
-        let actions =
-            (*hovered.read(cx) || menu_open).then(|| self.session_actions(session, menu_open, cx));
+        let running =
+            (session.status == SessionStatus::Running).then(|| running_dot(palette.status_ok, cx));
+        let unread_dot = session
+            .unread
+            .then(|| status_dot(palette.md_link).debug_selector(|| "session-unread-dot".into()));
+        let show_actions = *hovered.read(cx) || menu_open;
+        let show_brain = show_actions && Self::has_brain_source(session);
+        let actions = show_actions.then(|| self.session_actions(session, menu_open, cx));
         let select_session = || {
             let id = id.clone();
             cx.listener(move |view, _: &ClickEvent, window, cx| {
@@ -749,7 +729,11 @@ impl TetherWindow {
             }))
             .child(select)
             .when(
-                session.has_brain_prompt || pending_question || dot.is_some() || actions.is_some(),
+                pending_approval
+                    || pending_question
+                    || running.is_some()
+                    || session.unread
+                    || show_actions,
                 |row| {
                     row.child(
                         h_flex()
@@ -757,7 +741,7 @@ impl TetherWindow {
                             .items_center()
                             .gap(px(5.))
                             .pr(px(6.))
-                            .when(session.has_brain_prompt, |tail| {
+                            .when(show_brain, |tail| {
                                 tail.child(
                                     h_flex()
                                         .id("brain-badge")
@@ -783,7 +767,25 @@ impl TetherWindow {
                                         .on_click(select_session()),
                                 )
                             })
-                            .children(dot)
+                            .when(pending_approval, |tail| {
+                                tail.child(
+                                    div()
+                                        .id("pending-approval")
+                                        .debug_selector(|| "session-pending-approval".into())
+                                        .px(px(5.))
+                                        .rounded_full()
+                                        .bg(palette.syntax_constant.opacity(0.11))
+                                        .child(
+                                            Label::new("待确认")
+                                                .text_color(palette.syntax_constant)
+                                                .text_size(px(10.))
+                                                .line_height(px(14.)),
+                                        )
+                                        .on_click(select_session()),
+                                )
+                            })
+                            .children(running)
+                            .children(unread_dot)
                             .children(actions),
                     )
                 },
@@ -898,7 +900,7 @@ impl TetherWindow {
         let view = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             let _ = view.update(cx, |view, cx| {
-                if view.open_session_menu.is_none() {
+                if view.open_session_menu.is_none() && view.open_workspace_menu.is_none() {
                     view.focus_composer(window, cx);
                 }
             });
@@ -934,10 +936,18 @@ impl TetherWindow {
             .into_any_element()
     }
 
+    fn has_brain_source(session: &Session) -> bool {
+        session.has_brain_prompt || matches!(session.origin, SessionOrigin::Brain { .. })
+    }
+
     fn session_badge_label(&self, session: &Session) -> String {
         let runner_name = self.state.runner_display_name(&session.runner_id);
-        if session.has_brain_prompt {
-            format!("包含大脑指令 · {runner_name}")
+        if Self::has_brain_source(session) {
+            let source = match &session.origin {
+                origin @ SessionOrigin::Brain { .. } => origin_label(origin),
+                SessionOrigin::Local => "大脑指令".into(),
+            };
+            format!("{source} → {runner_name}")
         } else {
             runner_name.to_owned()
         }
@@ -963,19 +973,29 @@ impl TetherWindow {
             .gap(px(6.))
             .rounded(px(6.))
             .bg(palette.soft_bg)
-            .children(
-                session
-                    .has_brain_prompt
-                    .then(|| Self::brain_badge_icon(px(13.5), cx)),
-            )
+            .when(Self::has_brain_source(session), |row| {
+                row.child(Self::brain_badge_icon(px(13.5), cx)).child(
+                    div()
+                        .debug_selector(|| "session-source-arrow".into())
+                        .flex_shrink_0()
+                        .child(
+                            Icon::new(AppIcon::ArrowRight)
+                                .size(px(11.))
+                                .text_color(palette.text_secondary),
+                        ),
+                )
+            })
             .child(self.runner_icon(&session.runner_id, px(13.5), cx))
-            .children(session.model.as_ref().map(|model| {
-                Label::new(model.clone())
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.5))
-                    .text_color(palette.text_secondary)
-            }))
+            .when_some(session.model.clone(), |row, model| {
+                row.child(Label::new("·").text_color(palette.text_secondary))
+                    .child(
+                        Label::new(model)
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_secondary),
+                    )
+            })
     }
 
     pub(super) fn draft(
@@ -1103,7 +1123,9 @@ impl TetherWindow {
             .unwrap_or(SESSION_TURN_PAGE);
         let all_events = row.map_or(&[][..], |row| row.events());
         let show_thinking = running
-            && row.is_some_and(|row| row.pending_question.is_none())
+            && row.is_some_and(|row| {
+                row.pending_question.is_none() && row.pending_approval.is_none()
+            })
             && all_events
                 .last()
                 .is_none_or(|event| matches!(event.kind, SessionEventKind::Prompt { .. }));
@@ -1381,6 +1403,10 @@ impl TetherWindow {
                     .children(
                         row.filter(|row| !row.queued.is_empty())
                             .map(|row| Self::queued_prompts(id, &row.queued, running, palette, cx)),
+                    )
+                    .children(
+                        row.and_then(|row| row.pending_approval.as_ref())
+                            .map(|approval| self.approval_card(approval, palette, cx)),
                     )
                     .child(
                         div().relative().w_full().flex_shrink_0().child(

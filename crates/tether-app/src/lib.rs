@@ -5,6 +5,7 @@ mod attachments;
 mod embed_webview;
 mod icons;
 mod notifications;
+mod permissions;
 mod plugin_worker;
 mod state;
 mod terminal;

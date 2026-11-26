@@ -4,11 +4,69 @@ pub mod codex;
 pub use agy::AgyRunner;
 pub use codex::CodexRunner;
 
+use crate::{ApprovalDecision, RunnerApprovalRequest, RunnerControl, RunnerError, RunnerEvent};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     env,
     path::{Path, PathBuf},
+    sync::mpsc,
 };
+
+struct ApprovalReplies<T>(VecDeque<(String, mpsc::Receiver<ApprovalDecision>, T)>);
+
+impl<T> Default for ApprovalReplies<T> {
+    fn default() -> Self {
+        Self(VecDeque::new())
+    }
+}
+
+impl<T> ApprovalReplies<T> {
+    fn push(
+        &mut self,
+        control: &RunnerControl,
+        request: RunnerApprovalRequest,
+        reply: T,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<(), RunnerError> {
+        let id = request.approval_id.clone();
+        let receiver = control.register_approval(&id);
+        self.0.push_back((id, receiver, reply));
+        emit(RunnerEvent::ApprovalRequested(request))
+    }
+
+    fn pop_ready(&mut self, cancelled: bool) -> Option<(String, ApprovalDecision, T)> {
+        let (_, receiver, _) = self.0.front()?;
+        let decision = if cancelled {
+            ApprovalDecision::Denied
+        } else {
+            match receiver.try_recv() {
+                Ok(decision) => decision,
+                Err(mpsc::TryRecvError::Disconnected) => ApprovalDecision::Denied,
+                Err(mpsc::TryRecvError::Empty) => return None,
+            }
+        };
+        let (id, _, reply) = self.0.pop_front().unwrap();
+        Some((id, decision, reply))
+    }
+
+    fn remove(&mut self, matches: impl Fn(&T) -> bool) -> Option<String> {
+        let index = self.0.iter().position(|(_, _, reply)| matches(reply))?;
+        self.0.remove(index).map(|(id, _, _)| id)
+    }
+
+    fn clear(
+        self,
+        control: &RunnerControl,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<(), RunnerError> {
+        let mut result = Ok(());
+        for (approval_id, _, _) in self.0.into_iter().rev() {
+            control.clear_approval(&approval_id);
+            result = result.and(emit(RunnerEvent::ApprovalResolved { approval_id }));
+        }
+        result
+    }
+}
 
 struct ModelOptions {
     detected_models: Vec<String>,
@@ -52,6 +110,7 @@ fn request() -> crate::RunnerRequest {
         external_session_id: None,
         workspace_path: "/work/测试目录".into(),
         access_mode: crate::AccessMode::ReadOnly,
+        permission_mode: crate::PermissionMode::ReadOnly,
         prompt: "核对 README\n列出测试".into(),
         images: Vec::new(),
         model: Some("test-model".into()),

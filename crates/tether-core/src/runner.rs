@@ -1,7 +1,7 @@
 pub use crate::process::CancellationToken;
 use crate::{AccessMode, ImageAttachment, SessionEventKind};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{mpsc, Mutex};
 use thiserror::Error;
@@ -68,6 +68,15 @@ impl RunnerInfo {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    #[default]
+    CliDefault,
+    ReadOnly,
+    AutoExecute,
+}
+
 /// 发起或续接一次本地 CLI 执行的统一请求。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerRequest {
@@ -75,7 +84,10 @@ pub struct RunnerRequest {
     pub session_id: String,
     pub external_session_id: Option<String>,
     pub workspace_path: PathBuf,
+    /// 工作区的旧权限字段，保留给使用既有请求结构的调用方。
     pub access_mode: AccessMode,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
     pub prompt: String,
     #[serde(default)]
     pub images: Vec<ImageAttachment>,
@@ -147,11 +159,43 @@ pub enum UserQuestionResponse {
     Dismissed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalOption {
+    pub id: String,
+    pub label: String,
+    pub allow: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerApprovalRequest {
+    pub approval_id: String,
+    pub title: String,
+    pub detail: Option<String>,
+    pub options: Vec<ApprovalOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApproval {
+    pub approval_id: String,
+    pub session_id: String,
+    pub request_id: String,
+    pub title: String,
+    pub detail: Option<String>,
+    pub options: Vec<ApprovalOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalDecision {
+    Selected(String),
+    Denied,
+}
+
 #[derive(Default)]
 pub struct RunnerControl {
     cancellation: CancellationToken,
     steers: Mutex<VecDeque<RunnerSteer>>,
     question: Mutex<Option<(String, mpsc::Sender<UserQuestionResponse>)>>,
+    approvals: Mutex<HashMap<String, mpsc::Sender<ApprovalDecision>>>,
 }
 
 impl RunnerControl {
@@ -176,6 +220,24 @@ impl RunnerControl {
 
     pub fn drain_remaining_steers(&self) -> Vec<RunnerSteer> {
         self.steers.lock().unwrap().drain(..).collect()
+    }
+
+    pub fn register_approval(&self, id: impl Into<String>) -> mpsc::Receiver<ApprovalDecision> {
+        let (sender, receiver) = mpsc::channel();
+        self.approvals.lock().unwrap().insert(id.into(), sender);
+        receiver
+    }
+
+    pub fn resolve_approval(&self, id: &str, decision: ApprovalDecision) -> bool {
+        self.approvals
+            .lock()
+            .unwrap()
+            .remove(id)
+            .is_some_and(|sender| sender.send(decision).is_ok())
+    }
+
+    pub fn clear_approval(&self, id: &str) {
+        self.approvals.lock().unwrap().remove(id);
     }
 
     pub fn register_question(
@@ -214,6 +276,10 @@ pub enum RunnerEvent {
     QuestionRequested(RunnerQuestionRequest),
     QuestionResolved {
         question_id: String,
+    },
+    ApprovalRequested(RunnerApprovalRequest),
+    ApprovalResolved {
+        approval_id: String,
     },
     ExternalSessionId(String),
     ResolvedOptions {

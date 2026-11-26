@@ -9,6 +9,7 @@ mod plugin;
 mod session;
 mod settings;
 mod toast;
+mod workspace;
 
 #[cfg(test)]
 mod tests;
@@ -40,17 +41,18 @@ use gpui_kit::{
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSString, NSUserDefaults};
 use tether_core::{
-    FollowUpMode, ImageAttachment, RuntimeError, RuntimeEvent, SessionEventKind, SqliteStore,
-    TetherRuntime,
+    FollowUpMode, ImageAttachment, PermissionMode, RuntimeError, RuntimeEvent, SessionEventKind,
+    SqliteStore, TetherRuntime,
 };
 use tether_plugins::PluginHost;
 
 use crate::{
     icons::AppIcon,
     notifications::{
-        format_question_notification, format_session_notification, should_notify_session,
-        NotificationAction, NotificationManager,
+        format_approval_notification, format_question_notification, format_session_notification,
+        should_notify_session, NotificationAction, NotificationManager,
     },
+    permissions::SystemPermissions,
     plugin_worker::PluginWorker,
     state::ConsoleState,
 };
@@ -65,6 +67,7 @@ use self::{
         minimap::TurnMinimap, question::SessionQuestionDraft, SessionSortMode,
         WorkspaceSessionOrder,
     },
+    settings::{SettingsSection, SETTINGS_NAV_WIDTH},
     toast::{Toast, ToastKind},
 };
 
@@ -82,6 +85,8 @@ const SESSION_SORT_MODE_KEY: &str = "SessionSortMode";
 const WORKSPACE_SESSION_ORDER_KEY: &str = "WorkspaceSessionOrder";
 #[cfg(target_os = "macos")]
 const FOLLOW_UP_MODE_KEY: &str = "FollowUpMode";
+#[cfg(target_os = "macos")]
+const PERMISSION_MODE_KEY: &str = "PermissionMode";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
@@ -178,13 +183,20 @@ pub(crate) struct TetherWindow {
     session_draft: Option<SessionDraft>,
     last_draft_options: Option<DraftOptions>,
     workspace_path: Entity<InputState>,
+    show_workspace_path: bool,
     collapsed_workspaces: HashSet<String>,
     workspace_session_limits: HashMap<String, usize>,
     session_sort_mode: SessionSortMode,
     follow_up_mode: FollowUpMode,
+    permission_mode: PermissionMode,
+    system_permissions: Option<SystemPermissions>,
+    checking_permissions: bool,
+    settings_section: SettingsSection,
+    settings_scroll: ScrollHandle,
     workspace_session_order: WorkspaceSessionOrder,
     open_overlays: HashSet<SharedString>,
     open_session_menu: Option<String>,
+    open_workspace_menu: Option<String>,
     session_turn_limits: HashMap<String, usize>,
     drafts: HashMap<String, Entity<TextareaState>>,
     draft_images: HashMap<String, Vec<ImageAttachment>>,
@@ -232,6 +244,9 @@ impl TetherWindow {
             if let Some(mode) = defaults.stringForKey(&NSString::from_str(FOLLOW_UP_MODE_KEY)) {
                 view.follow_up_mode = settings::parse_follow_up_mode(&mode.to_string());
             }
+            if let Some(mode) = defaults.stringForKey(&NSString::from_str(PERMISSION_MODE_KEY)) {
+                view.permission_mode = settings::parse_permission_mode(&mode.to_string());
+            }
             if let Some(order) =
                 defaults.stringForKey(&NSString::from_str(WORKSPACE_SESSION_ORDER_KEY))
             {
@@ -245,12 +260,17 @@ impl TetherWindow {
         #[cfg(target_os = "macos")]
         view.subscribe_web_notifications(window, cx);
 
-        let load = cx.background_spawn(async {
+        if view.view == View::Settings {
+            view.refresh_system_permissions(cx);
+        }
+        let permission_mode = view.permission_mode;
+        let load = cx.background_spawn(async move {
             let store = match env::var_os("TETHER_DB_PATH").filter(|path| !path.is_empty()) {
                 Some(path) => SqliteStore::open(path),
                 None => SqliteStore::open_default(),
             }?;
             let runtime = Arc::new(TetherRuntime::with_default_runners(store)?);
+            runtime.set_permission_mode(permission_mode);
             let subscription = runtime.subscribe();
             let state = ConsoleState::load(&runtime)?;
             let bridge = BridgeState::open(runtime.clone());
@@ -347,18 +367,24 @@ impl TetherWindow {
                 InputEvent::PressEnter {
                     secondary: false,
                     shift: false,
-                } if view.view == View::Settings => {
+                } if view.show_workspace_path => {
                     view.add_typed_workspace(window, cx);
                 }
                 _ => {}
             },
         )
         .detach();
-        cx.observe_window_activation(window, |_view, window, cx| {
+        cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
                 gpui_kit::base::apply_system_reduce_motion(cx);
                 #[cfg(any(target_os = "macos", test))]
-                _view.clear_active_brain_web_unread(window, cx);
+                view.clear_active_brain_web_unread(window, cx);
+                if view.conversation_visible() {
+                    if let Some(row) = view.state.active_mut().filter(|row| row.session.unread) {
+                        row.session.unread = false;
+                        cx.notify();
+                    }
+                }
             }
         })
         .detach();
@@ -376,13 +402,20 @@ impl TetherWindow {
             session_draft: None,
             last_draft_options: None,
             workspace_path,
+            show_workspace_path: false,
             collapsed_workspaces: HashSet::new(),
             workspace_session_limits: HashMap::new(),
             session_sort_mode: SessionSortMode::default(),
             follow_up_mode: FollowUpMode::default(),
+            permission_mode: PermissionMode::default(),
+            system_permissions: None,
+            checking_permissions: false,
+            settings_section: SettingsSection::default(),
+            settings_scroll: ScrollHandle::new(),
             workspace_session_order: WorkspaceSessionOrder::new(),
             open_overlays: HashSet::new(),
             open_session_menu: None,
+            open_workspace_menu: None,
             session_turn_limits: HashMap::new(),
             drafts: HashMap::new(),
             draft_images: HashMap::new(),
@@ -426,6 +459,7 @@ impl TetherWindow {
                 return;
             }
         };
+        runtime.set_permission_mode(self.permission_mode);
         self.runtime = Some(runtime);
         self._runtime_events = Some(cx.spawn_in(window, async move |view, cx| {
             while let Ok(first) = receive.recv().await {
@@ -506,6 +540,10 @@ impl TetherWindow {
                     }
                     question.as_ref().map(|_| session_id)
                 }
+                RuntimeEvent::ApprovalUpdated {
+                    session_id,
+                    approval,
+                } => approval.as_ref().map(|_| session_id),
                 _ => None,
             };
             if let Some(session_id) = notification_session.filter(|session_id| {
@@ -535,6 +573,10 @@ impl TetherWindow {
                         } => Some(format_question_notification(
                             session_id, runner, title, question,
                         )),
+                        RuntimeEvent::ApprovalUpdated {
+                            approval: Some(approval),
+                            ..
+                        } => Some(format_approval_notification(runner, title, approval)),
                         _ => None,
                     };
                     if let Some(payload) = payload {
@@ -583,7 +625,7 @@ impl TetherWindow {
             };
             match self
                 .state
-                .apply_event(&runtime, event, conversation_visible)
+                .apply_event(&runtime, event, conversation_visible && app_active)
             {
                 Ok(changed) => timeline_changed |= changed,
                 Err(error) => {
@@ -637,6 +679,13 @@ impl TetherWindow {
                     .is_some_and(|draft| draft.id == *id)
                     || session_exists(id)
             };
+            if self
+                .open_workspace_menu
+                .as_ref()
+                .is_some_and(|id| !workspace_exists(id))
+            {
+                self.open_workspace_menu = None;
+            }
             self.collapsed_workspaces.retain(workspace_exists);
             self.workspace_session_limits
                 .retain(|id, _| workspace_exists(id));
@@ -745,6 +794,7 @@ impl TetherWindow {
         self.view = view;
         self.open_overlays.clear();
         self.open_session_menu = None;
+        self.open_workspace_menu = None;
         #[cfg(any(target_os = "macos", test))]
         self.clear_active_brain_web_unread(_window, cx);
         #[cfg(target_os = "macos")]
@@ -766,6 +816,7 @@ impl TetherWindow {
         }
         if view == View::Settings {
             self.ensure_bridge_loaded(window, cx);
+            self.refresh_system_permissions(cx);
         }
     }
 
@@ -1035,7 +1086,12 @@ impl Render for RailTooltip {
 impl Render for TetherWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let showing_web = self.view == View::BrainWeb;
-        let panel = (self.plugin_panel_open && !showing_web).then(|| self.plugin_panel(window, cx));
+        let settings_fit_with_panel = window.viewport_size().width
+            >= px(RAIL_WIDTH + SIDEBAR_WIDTH + PLUGIN_PANEL_WIDTH + SETTINGS_NAV_WIDTH + 360.);
+        let panel = (self.plugin_panel_open
+            && !showing_web
+            && (self.view != View::Settings || settings_fit_with_panel))
+            .then(|| self.plugin_panel(window, cx));
         let plugin_rail = self.plugin_rail(window, cx);
         let rail = self.rail(plugin_rail, window, cx);
         let sessions = self
@@ -1076,7 +1132,9 @@ impl Render for TetherWindow {
         #[cfg(target_os = "macos")]
         let root = root.child({
             let host = self.embed_webviews.clone();
-            let overlay_open = !self.open_overlays.is_empty() || self.open_session_menu.is_some();
+            let overlay_open = !self.open_overlays.is_empty()
+                || self.open_session_menu.is_some()
+                || self.open_workspace_menu.is_some();
             canvas(
                 |_, _, _| (),
                 move |_, (), _, _| host.borrow_mut().begin_frame(overlay_open),
@@ -1159,20 +1217,6 @@ fn settings_card(palette: Palette) -> Div {
         .border_1()
         .border_color(palette.hairline)
         .bg(palette.surface_bg)
-}
-
-fn settings_columns(window: &Window, plugin_panel_open: bool) -> Div {
-    let panel = if plugin_panel_open {
-        PLUGIN_PANEL_WIDTH
-    } else {
-        0.
-    };
-    let available = window.viewport_size().width - px(RAIL_WIDTH + SIDEBAR_WIDTH + panel + 48.);
-    if available >= px(628.) {
-        h_flex().items_start().gap_6()
-    } else {
-        v_flex().gap_4()
-    }
 }
 
 fn icon_button(id: impl Into<ElementId>, icon: AppIcon, label: &'static str) -> Button {

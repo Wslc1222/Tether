@@ -1,5 +1,8 @@
 use super::*;
-use crate::{CancellationToken, RunnerQuestionRequest, UserQuestion, UserQuestionAnswer};
+use crate::{
+    ApprovalOption, CancellationToken, RunnerApprovalRequest, RunnerQuestionRequest, UserQuestion,
+    UserQuestionAnswer,
+};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -12,6 +15,7 @@ enum Finish {
     RejectSteer,
     Ask(mpsc::Sender<mpsc::Receiver<UserQuestionResponse>>),
     ResolveQuestion(String, mpsc::Sender<()>),
+    Approve(String, mpsc::Sender<mpsc::Receiver<ApprovalDecision>>),
 }
 
 struct Call {
@@ -125,6 +129,20 @@ impl AgentRunner for MockRunner {
                     control.clear_question(&question_id);
                     emit(RunnerEvent::QuestionResolved { question_id })?;
                     resolved.send(()).unwrap();
+                }
+                Ok(Finish::Approve(approval_id, registered)) => {
+                    let decisions = control.register_approval(&approval_id);
+                    emit(RunnerEvent::ApprovalRequested(RunnerApprovalRequest {
+                        approval_id,
+                        title: "需要写入".into(),
+                        detail: Some("README.md".into()),
+                        options: vec![ApprovalOption {
+                            id: "allow".into(),
+                            label: "允许一次".into(),
+                            allow: true,
+                        }],
+                    }))?;
+                    registered.send(decisions).unwrap();
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -497,7 +515,10 @@ fn queries_pending_questions_and_delivers_one_matching_answer() {
     let (next_question, next_answers) = ask_question(&call, &events);
     let (resolved, observed) = mpsc::channel();
     call.finish
-        .send(Finish::ResolveQuestion(question.question_id, resolved.clone()))
+        .send(Finish::ResolveQuestion(
+            question.question_id,
+            resolved.clone(),
+        ))
         .unwrap();
     observed.recv_timeout(WAIT).unwrap();
     assert_eq!(
@@ -1150,4 +1171,181 @@ fn validates_workspace_paths_and_requires_registered_runners() {
         Err(RuntimeError::WorkspacePath { .. })
     ));
     assert!(runtime.list_session_events(&session.id).unwrap().is_empty());
+}
+
+#[test]
+fn validates_approval_decisions_and_surfaces_the_next_pending_request() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::AutoExecute)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+    let request_id = runtime.send_prompt(&session.id, "你", "继续").unwrap();
+    let call = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(call.request.permission_mode, PermissionMode::CliDefault);
+    assert_eq!(call.request.access_mode, AccessMode::AutoExecute);
+    let (registered, answers) = mpsc::channel();
+    call.finish
+        .send(Finish::Approve("first".into(), registered.clone()))
+        .unwrap();
+    call.finish
+        .send(Finish::Approve("second".into(), registered))
+        .unwrap();
+    let (first, second) = (
+        answers.recv_timeout(WAIT).unwrap(),
+        answers.recv_timeout(WAIT).unwrap(),
+    );
+    let RuntimeEvent::ApprovalUpdated {
+        session_id,
+        approval: Some(approval),
+    } = next_event(&events, |event| {
+        matches!(event, RuntimeEvent::ApprovalUpdated { .. })
+    })
+    else {
+        panic!("未广播挂起审批");
+    };
+    assert_eq!(session_id, session.id);
+    assert_eq!(approval.approval_id, "first");
+    assert_eq!(approval.request_id, request_id);
+    assert_eq!(
+        runtime.pending_approvals(),
+        HashMap::from([(session.id.clone(), approval.clone())])
+    );
+    assert!(matches!(
+        runtime.respond_approval(&session.id, "second", ApprovalDecision::Denied),
+        Err(RuntimeError::ApprovalNotPending { .. })
+    ));
+    assert!(matches!(
+        runtime.respond_approval(&session.id, "first", ApprovalDecision::Selected("bad".into())),
+        Err(RuntimeError::InvalidApprovalOption(id)) if id == "bad"
+    ));
+    assert_eq!(runtime.pending_approval(&session.id), Some(approval));
+    assert!(matches!(first.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    let response = ApprovalDecision::Selected("allow".into());
+    runtime
+        .respond_approval(&session.id, "first", response.clone())
+        .unwrap();
+    assert_eq!(first.recv_timeout(WAIT).unwrap(), response);
+    assert!(matches!(events.recv_timeout(WAIT).unwrap(),
+        RuntimeEvent::ApprovalUpdated { approval: Some(approval), .. } if approval.approval_id == "second"
+    ));
+    assert!(runtime
+        .respond_approval(&session.id, "first", ApprovalDecision::Denied)
+        .is_err());
+    runtime
+        .respond_approval(&session.id, "second", ApprovalDecision::Denied)
+        .unwrap();
+    assert_eq!(second.recv_timeout(WAIT).unwrap(), ApprovalDecision::Denied);
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        RuntimeEvent::ApprovalUpdated { approval: None, .. }
+    ));
+    assert!(runtime.pending_approvals().is_empty());
+    call.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &session.id, SessionStatus::Completed);
+    runtime.set_permission_mode(PermissionMode::ReadOnly);
+    assert_eq!(runtime.permission_mode(), PermissionMode::ReadOnly);
+    runtime.send_prompt(&session.id, "你", "继续").unwrap();
+    let call = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(call.request.permission_mode, PermissionMode::ReadOnly);
+    call.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &session.id, SessionStatus::Completed);
+}
+
+#[test]
+fn clears_all_pending_approvals_on_completion_failure_panic_and_cancellation() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+    for (finish, status) in [
+        (Some(Finish::Success), SessionStatus::Completed),
+        (Some(Finish::Fail), SessionStatus::Failed),
+        (Some(Finish::Panic), SessionStatus::Failed),
+        (None, SessionStatus::Cancelled),
+    ] {
+        runtime.send_prompt(&session.id, "你", "继续").unwrap();
+        let call = calls.recv_timeout(WAIT).unwrap();
+        let (registered, answers) = mpsc::channel();
+        call.finish
+            .send(Finish::Approve("first".into(), registered.clone()))
+            .unwrap();
+        call.finish
+            .send(Finish::Approve("second".into(), registered))
+            .unwrap();
+        let (first, second) = (
+            answers.recv_timeout(WAIT).unwrap(),
+            answers.recv_timeout(WAIT).unwrap(),
+        );
+        next_event(&events, |event| {
+            matches!(
+                event,
+                RuntimeEvent::ApprovalUpdated {
+                    approval: Some(_),
+                    ..
+                }
+            )
+        });
+        if let Some(finish) = finish {
+            call.finish.send(finish).unwrap();
+        } else {
+            assert!(runtime.cancel_session(&session.id));
+        }
+        assert!(matches!(events.recv_timeout(WAIT).unwrap(),
+            RuntimeEvent::ApprovalUpdated { session_id, approval: None } if session_id == session.id
+        ));
+        wait_status(&events, &session.id, status);
+        assert!(runtime.pending_approval(&session.id).is_none());
+        assert!(runtime.pending_approvals().is_empty());
+        for answers in [first, second] {
+            assert!(matches!(
+                answers.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
+        }
+    }
+}
+
+#[test]
+fn updates_a_workspace_default_runner_without_rewriting_its_legacy_access_mode() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tether.db");
+    let runtime = TetherRuntime::new(SqliteStore::open(&path).unwrap()).unwrap();
+    let (started, _calls) = mpsc::channel();
+    runtime.register_runner(Arc::new(MockRunner(started, false, false)));
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::AutoExecute)
+        .unwrap();
+    let events = runtime.subscribe();
+    assert!(matches!(
+        runtime.update_workspace_default_runner(&workspace.id, Some("unknown")),
+        Err(RuntimeError::RunnerNotRegistered(_))
+    ));
+    runtime
+        .update_workspace_default_runner(&workspace.id, Some("mock"))
+        .unwrap();
+    assert!(matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        RuntimeEvent::WorkspaceChanged
+    ));
+    let stored = SqliteStore::open(&path)
+        .unwrap()
+        .get_workspace(&workspace.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.default_runner.as_deref(), Some("mock"));
+    assert_eq!(stored.access_mode, AccessMode::AutoExecute);
+    runtime
+        .update_workspace_default_runner(&workspace.id, None)
+        .unwrap();
+    assert!(runtime.list_workspaces().unwrap()[0]
+        .default_runner
+        .is_none());
 }

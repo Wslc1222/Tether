@@ -16,9 +16,10 @@ pub mod workspace;
 pub use bus::{EventBus, RuntimeEvent};
 pub use event::{ImageAttachment, SessionEvent, SessionEventKind};
 pub use runner::{
-    AgentRunner, CancellationToken, PendingUserQuestion, RunnerBrand, RunnerControl, RunnerError,
-    RunnerEvent, RunnerInfo, RunnerOutcome, RunnerQuestionRequest, RunnerRequest, RunnerSteer,
-    UserQuestion, UserQuestionAnswer, UserQuestionOption, UserQuestionResponse,
+    AgentRunner, ApprovalDecision, ApprovalOption, CancellationToken, PendingApproval,
+    PendingUserQuestion, PermissionMode, RunnerApprovalRequest, RunnerBrand, RunnerControl,
+    RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerQuestionRequest, RunnerRequest,
+    RunnerSteer, UserQuestion, UserQuestionAnswer, UserQuestionOption, UserQuestionResponse,
 };
 pub use runtime::{FollowUpMode, FollowUpOutcome, QueuedPrompt, RuntimeError, TetherRuntime};
 pub use session::{is_local_prompt_sender, Session, SessionOrigin, SessionStatus};

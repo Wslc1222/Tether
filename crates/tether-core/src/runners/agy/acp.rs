@@ -1,8 +1,10 @@
 use super::{resolve_model, split_model_effort};
+use crate::runners::ApprovalReplies;
 use crate::{
-    process::CliProcess, proxy::child_proxy_environment, AccessMode, RunnerControl, RunnerError,
-    RunnerEvent, RunnerOutcome, RunnerQuestionRequest, RunnerRequest, SessionEventKind,
-    UserQuestion, UserQuestionOption, UserQuestionResponse,
+    process::CliProcess, proxy::child_proxy_environment, ApprovalDecision, ApprovalOption,
+    PermissionMode, RunnerApprovalRequest, RunnerControl, RunnerError, RunnerEvent, RunnerOutcome,
+    RunnerQuestionRequest, RunnerRequest, SessionEventKind, UserQuestion, UserQuestionOption,
+    UserQuestionResponse,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -31,9 +33,9 @@ pub(super) fn run_with_control(
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
     let cancellation = control.cancellation();
-    let args: &[&str] = match request.access_mode {
-        AccessMode::ReadOnly => &["acp", "--stdio", "--sandbox"],
-        AccessMode::AutoExecute => &["acp", "--stdio"],
+    let args: &[&str] = match request.permission_mode {
+        PermissionMode::ReadOnly => &["acp", "--stdio", "--sandbox"],
+        PermissionMode::CliDefault | PermissionMode::AutoExecute => &["acp", "--stdio"],
     };
     let mut command = Command::new(binary);
     command
@@ -96,6 +98,69 @@ struct RpcMessage {
 struct RpcError {
     code: i64,
     message: String,
+}
+
+#[derive(Default)]
+struct ServerRequests {
+    question: Option<PendingElicitation>,
+    approvals: ApprovalReplies<AcpApproval>,
+}
+
+struct AcpApproval {
+    rpc_id: Value,
+    options: Vec<AcpApprovalOption>,
+}
+
+struct AcpApprovalOption {
+    choice: ApprovalOption,
+    rejects: bool,
+}
+
+impl AcpApproval {
+    fn reply(self, input: &mut impl Write, decision: ApprovalDecision) -> Result<(), RunnerError> {
+        let option = match decision {
+            ApprovalDecision::Selected(id) => {
+                self.options.iter().find(|option| option.choice.id == id)
+            }
+            ApprovalDecision::Denied => None,
+        };
+        let outcome = match option {
+            Some(option) => json!({"outcome": "selected", "optionId": option.choice.id}),
+            None => json!({"outcome": "cancelled"}),
+        };
+        send_rpc(
+            input,
+            json!({"jsonrpc": "2.0", "id": self.rpc_id, "result": {"outcome": outcome}}),
+        )
+    }
+}
+
+fn approval_options(params: &Value) -> Vec<AcpApprovalOption> {
+    params["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|option| {
+            let id = option["optionId"].as_str()?;
+            let fallback_kind = id.replace('-', "_");
+            let kind = option["kind"].as_str().unwrap_or(&fallback_kind);
+            let (label, allow, rejects) = match kind {
+                "allow_once" => ("允许一次", true, false),
+                "allow_always" => ("始终允许", true, false),
+                "reject_once" | "deny_once" => ("拒绝", false, true),
+                "reject_always" | "deny_always" => ("始终拒绝", false, true),
+                _ => (option["name"].as_str()?, false, false),
+            };
+            Some(AcpApprovalOption {
+                choice: ApprovalOption {
+                    id: id.into(),
+                    label: label.into(),
+                    allow,
+                },
+                rejects,
+            })
+        })
+        .collect()
 }
 
 struct QuestionField {
@@ -281,21 +346,21 @@ fn run_rpc(
     control: &RunnerControl,
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
-    let mut pending_question = None;
+    let mut requests = ServerRequests::default();
     let result = drive_session(
         request,
         model_thinking_levels,
         input,
         output,
         control,
-        &mut pending_question,
+        &mut requests,
         emit,
     );
-    if let Some(pending) = pending_question {
-        let resolved = pending.resolve(control, emit);
-        return result.and_then(|outcome| resolved.map(|()| outcome));
-    }
-    result
+    let question = requests
+        .question
+        .map_or(Ok(()), |pending| pending.resolve(control, emit));
+    let approvals = requests.approvals.clear(control, emit);
+    result.and_then(|outcome| question.and(approvals).map(|()| outcome))
 }
 
 fn drive_session(
@@ -304,7 +369,7 @@ fn drive_session(
     mut input: impl Write,
     output: mpsc::Receiver<io::Result<String>>,
     control: &RunnerControl,
-    pending_question: &mut Option<PendingElicitation>,
+    requests: &mut ServerRequests,
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
     let cancellation = control.cancellation();
@@ -330,14 +395,21 @@ fn drive_session(
     let mut cancel_deadline = None;
     loop {
         let cancelled = cancellation.is_cancelled();
-        if let Some(result) = pending_question
+        if let Some(result) = requests
+            .question
             .as_ref()
             .and_then(|pending| pending.poll(cancelled))
         {
-            pending_question
+            requests
+                .question
                 .take()
                 .unwrap()
                 .reply(&mut input, result, control, emit)?;
+        }
+        while let Some((approval_id, decision, reply)) = requests.approvals.pop_ready(cancelled) {
+            let sent = reply.reply(&mut input, decision);
+            control.clear_approval(&approval_id);
+            sent.and(emit(RunnerEvent::ApprovalResolved { approval_id }))?;
         }
         if cancelled {
             let Some(sid) = &session_id else {
@@ -377,12 +449,12 @@ fn drive_session(
                     )?;
                     continue;
                 }
-                if let Some(previous) = pending_question.take() {
+                if let Some(previous) = requests.question.take() {
                     previous.reply(&mut input, json!({"action": "decline"}), control, emit)?;
                 }
                 let question_id = Uuid::new_v4().to_string();
                 let rx = control.register_question(&question_id);
-                *pending_question = Some(PendingElicitation {
+                requests.question = Some(PendingElicitation {
                     rpc_id: id,
                     question_id: question_id.clone(),
                     fields,
@@ -398,25 +470,69 @@ fn drive_session(
                 }))?;
             }
             (Some("session/request_permission"), Some(id)) => {
-                let option = message.params["options"].as_array().and_then(|options| {
-                    options.iter().find_map(|option| {
-                        let id = option["optionId"].as_str()?;
-                        let key = id.to_ascii_lowercase();
-                        let allowed = match request.access_mode {
-                            AccessMode::AutoExecute => key.contains("allow"),
-                            AccessMode::ReadOnly => key.contains("reject") || key.contains("deny"),
-                        };
-                        (allowed && !cancellation.is_cancelled()).then_some(id)
-                    })
-                });
-                let outcome = match option {
-                    Some(option) => json!({"outcome": "selected", "optionId": option}),
-                    None => json!({"outcome": "cancelled"}),
+                let params = &message.params;
+                let options = approval_options(params);
+                let reply = AcpApproval {
+                    rpc_id: id,
+                    options,
                 };
-                send_rpc(
-                    &mut input,
-                    json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}),
-                )?;
+                if request.permission_mode == PermissionMode::CliDefault
+                    && !cancellation.is_cancelled()
+                    && !reply.options.is_empty()
+                {
+                    let tool = &params["toolCall"];
+                    let title = tool["title"]
+                        .as_str()
+                        .filter(|title| !title.trim().is_empty())
+                        .unwrap_or("需要执行权限");
+                    let raw_input =
+                        tool.get("rawInput")
+                            .filter(|value| !value.is_null())
+                            .map(|value| {
+                                value
+                                    .as_str()
+                                    .map_or_else(|| value.to_string(), str::to_owned)
+                            });
+                    let detail = tool["locations"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|location| location["path"].as_str())
+                        .chain(raw_input.as_deref())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    requests.approvals.push(
+                        control,
+                        RunnerApprovalRequest {
+                            approval_id: Uuid::new_v4().to_string(),
+                            title: title.into(),
+                            detail: (!detail.is_empty()).then_some(detail),
+                            options: reply
+                                .options
+                                .iter()
+                                .map(|option| option.choice.clone())
+                                .collect(),
+                        },
+                        reply,
+                        emit,
+                    )?;
+                } else {
+                    let decision = reply
+                        .options
+                        .iter()
+                        .find(|option| {
+                            !cancellation.is_cancelled()
+                                && match request.permission_mode {
+                                    PermissionMode::CliDefault => false,
+                                    PermissionMode::AutoExecute => option.choice.allow,
+                                    PermissionMode::ReadOnly => option.rejects,
+                                }
+                        })
+                        .map_or(ApprovalDecision::Denied, |option| {
+                            ApprovalDecision::Selected(option.choice.id.clone())
+                        });
+                    reply.reply(&mut input, decision)?;
+                }
             }
             (Some(method), Some(id)) => {
                 send_rpc(
@@ -483,44 +599,50 @@ fn drive_session(
                         };
                         send_request(&mut input, pending, method, params)?;
                     }
-                    Request::Session => {
-                        if session_id.is_none() {
-                            session_id = message.result["sessionId"].as_str().map(str::to_owned);
-                        }
-                        let sid = session_id.as_deref().ok_or_else(|| {
-                            RunnerError::Runtime("Antigravity ACP 未返回会话 ID".into())
-                        })?;
-                        emit(RunnerEvent::ExternalSessionId(sid.into()))?;
-                        let (resolved_model, mut thinking_level) =
-                            resolved_options(&message.result, model_thinking_levels);
-                        if model
-                            .is_some_and(|requested| resolved_model.as_deref() != Some(requested))
-                        {
-                            // 模型切换前的档位可能属于另一个模型。
-                            thinking_level = None;
-                        }
-                        if resolved_model.is_some() || thinking_level.is_some() {
-                            emit(RunnerEvent::ResolvedOptions {
-                                model: resolved_model,
-                                thinking_level,
-                            })?;
-                        }
-                        let mode = match request.access_mode {
-                            AccessMode::ReadOnly => "plan",
-                            AccessMode::AutoExecute => "auto",
-                        };
-                        pending = Request::Mode;
-                        send_request(
-                            &mut input,
-                            pending,
-                            "session/set_mode",
-                            json!({"sessionId": sid, "modeId": mode}),
-                        )?;
-                    }
-                    Request::Mode
+                    Request::Session
+                    | Request::Mode
                     | Request::Model
                     | Request::LegacyModel
                     | Request::ThoughtLevel => {
+                        if pending == Request::Session {
+                            if session_id.is_none() {
+                                session_id =
+                                    message.result["sessionId"].as_str().map(str::to_owned);
+                            }
+                            let sid = session_id.as_deref().ok_or_else(|| {
+                                RunnerError::Runtime("Antigravity ACP 未返回会话 ID".into())
+                            })?;
+                            emit(RunnerEvent::ExternalSessionId(sid.into()))?;
+                            let (resolved_model, mut thinking_level) =
+                                resolved_options(&message.result, model_thinking_levels);
+                            if model.is_some_and(|requested| {
+                                resolved_model.as_deref() != Some(requested)
+                            }) {
+                                // 模型切换前的档位可能属于另一个模型。
+                                thinking_level = None;
+                            }
+                            if resolved_model.is_some() || thinking_level.is_some() {
+                                emit(RunnerEvent::ResolvedOptions {
+                                    model: resolved_model,
+                                    thinking_level,
+                                })?;
+                            }
+                            let mode = match request.permission_mode {
+                                PermissionMode::CliDefault => None,
+                                PermissionMode::ReadOnly => Some("plan"),
+                                PermissionMode::AutoExecute => Some("auto"),
+                            };
+                            if let Some(mode) = mode {
+                                pending = Request::Mode;
+                                send_request(
+                                    &mut input,
+                                    pending,
+                                    "session/set_mode",
+                                    json!({"sessionId": sid, "modeId": mode}),
+                                )?;
+                                continue;
+                            }
+                        }
                         if matches!(pending, Request::Model | Request::LegacyModel)
                             && request.thinking_level.is_none()
                         {
@@ -536,7 +658,7 @@ fn drive_session(
                         let sid = session_id.as_deref().expect("已建立 ACP 会话");
                         let has_embedded_effort = pending == Request::LegacyModel
                             && model.and_then(split_model_effort).is_some();
-                        if let (Request::Mode, Some(model)) = (pending, model) {
+                        if let (Request::Session | Request::Mode, Some(model)) = (pending, model) {
                             pending = Request::Model;
                             send_request(
                                 &mut input,

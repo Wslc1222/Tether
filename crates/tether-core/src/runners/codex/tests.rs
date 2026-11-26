@@ -125,7 +125,7 @@ fn streams_app_server_events_and_sends_read_only_turn_parameters() {
 fn resumes_existing_thread_without_history_payload_and_reports_file_changes() {
     let mut request = request();
     request.external_session_id = Some("existing".into());
-    request.access_mode = AccessMode::AutoExecute;
+    request.permission_mode = PermissionMode::AutoExecute;
     let output = r#"
 {"id":"initialize","result":{}}
 {"id":"thread","result":{"thread":{"id":"existing","turns":[]},"model":" ","reasoningEffort":"medium"}}
@@ -192,7 +192,7 @@ fn resumes_existing_thread_without_history_payload_and_reports_file_changes() {
 fn forks_a_thread_held_by_the_terminal_and_starts_the_turn_on_the_new_thread() {
     let mut request = request();
     request.external_session_id = Some("terminal-thread".into());
-    request.access_mode = AccessMode::AutoExecute;
+    request.permission_mode = PermissionMode::AutoExecute;
     let initialize = r#"{"id":"initialize","result":{}}
 {"id":"thread","error":{"code":-32603,"message":"Thread terminal-thread ALREADY HAS AN ACTIVE WRITER"}}
 "#;
@@ -663,4 +663,194 @@ fn detects_configured_defaults_and_falls_back_to_the_matching_cached_model() {
     let options = detect_options(path);
     assert_eq!(options.default_model.as_deref(), Some("second"));
     assert_eq!(options.default_thinking_level.as_deref(), Some("xhigh"));
+}
+
+#[test]
+fn cli_default_waits_for_native_approvals_and_declines_before_interrupting() {
+    let mut request = request();
+    request.permission_mode = PermissionMode::CliDefault;
+    let control = std::sync::Arc::new(RunnerControl::default());
+    let worker_control = control.clone();
+    let (incoming, output) = mpsc::channel();
+    let (input, outgoing) = mpsc::channel();
+    let (events, received) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        run_rpc(
+            &request,
+            RpcInput::new(input),
+            output,
+            &worker_control,
+            &mut |event| {
+                events.send(event).unwrap();
+                Ok(())
+            },
+        )
+    });
+    let next_rpc = || outgoing.recv_timeout(Duration::from_secs(3)).unwrap();
+    let next_event = || received.recv_timeout(Duration::from_secs(3)).unwrap();
+    let respond = |message: Value| incoming.send(Ok(message.to_string())).unwrap();
+    assert_eq!(next_rpc()["method"], "initialize");
+    respond(json!({"id": "initialize", "result": {}}));
+    assert_eq!(next_rpc()["method"], "initialized");
+    let thread = next_rpc();
+    assert_eq!(thread["method"], "thread/start");
+    assert!(thread["params"].get("approvalPolicy").is_none());
+    assert!(thread["params"].get("sandbox").is_none());
+    assert_eq!(
+        thread["params"]["config"]["features"]["default_mode_request_user_input"],
+        true
+    );
+    respond(json!({"id": "thread", "result": {"thread": {"id": "native"}}}));
+    assert!(matches!(next_event(), RunnerEvent::ExternalSessionId(_)));
+    let turn = next_rpc();
+    assert_eq!(turn["method"], "turn/start");
+    assert!(turn["params"].get("approvalPolicy").is_none());
+    assert!(turn["params"].get("sandboxPolicy").is_none());
+    respond(json!({"id": "turn", "result": {"turn": {"id": "active"}}}));
+
+    let ask = |id, method, params| {
+        respond(json!({"id": id, "method": method, "params": params}));
+        let RunnerEvent::ApprovalRequested(approval) = next_event() else {
+            panic!("未收到 Codex 审批");
+        };
+        assert!(matches!(
+            outgoing.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        approval
+    };
+    let command = ask(
+        11,
+        "item/commandExecution/requestApproval",
+        json!({
+            "command": "touch example.txt", "cwd": "/work", "availableDecisions": ["acceptForSession", "decline"]
+        }),
+    );
+    assert!(command.detail.unwrap().contains("touch example.txt"));
+    assert_eq!(
+        command
+            .options
+            .iter()
+            .map(|option| option.id.as_str())
+            .collect::<Vec<_>>(),
+        ["acceptForSession", "decline"]
+    );
+    assert!(control.resolve_approval(
+        &command.approval_id,
+        ApprovalDecision::Selected("acceptForSession".into())
+    ));
+    assert_eq!(
+        next_rpc(),
+        json!({"id": 11, "result": {"decision": "acceptForSession"}})
+    );
+    let expect_resolved = |id| {
+        assert!(matches!(next_event(),
+        RunnerEvent::ApprovalResolved { approval_id } if approval_id == id))
+    };
+
+    expect_resolved(command.approval_id);
+    respond(json!({"method": "item/started", "params": {
+        "threadId": "native", "turnId": "active", "item": {
+            "id": "edit", "type": "fileChange", "status": "inProgress",
+            "changes": [{"path": "src/main.rs"}]
+        }
+    }}));
+    assert!(matches!(
+        next_event(),
+        RunnerEvent::Progress(SessionEventKind::ToolCall { .. })
+    ));
+    let files = ask(
+        12,
+        "item/fileChange/requestApproval",
+        json!({"itemId": "edit"}),
+    );
+    assert_eq!(files.detail.as_deref(), Some("src/main.rs"));
+    assert!(control.resolve_approval(&files.approval_id, ApprovalDecision::Denied));
+    assert_eq!(
+        next_rpc(),
+        json!({"id": 12, "result": {"decision": "decline"}})
+    );
+    expect_resolved(files.approval_id);
+
+    let requested = json!({"fileSystem": {"read": ["/work/docs"]}, "network": {"enabled": true}});
+    let permissions = ask(
+        13,
+        "item/permissions/requestApproval",
+        json!({"permissions": requested}),
+    );
+    assert!(permissions.detail.unwrap().contains("/work/docs"));
+    assert!(control.resolve_approval(
+        &permissions.approval_id,
+        ApprovalDecision::Selected("session".into())
+    ));
+    assert_eq!(
+        next_rpc(),
+        json!({"id": 13, "result": {"permissions": requested, "scope": "session"}})
+    );
+    expect_resolved(permissions.approval_id);
+
+    let withdrawn = ask(
+        14,
+        "item/fileChange/requestApproval",
+        json!({"grantRoot": "/work"}),
+    );
+    respond(
+        json!({"method": "serverRequest/resolved", "params": {"threadId": "native", "requestId": 14}}),
+    );
+    expect_resolved(withdrawn.approval_id.clone());
+    assert!(!control.resolve_approval(&withdrawn.approval_id, ApprovalDecision::Denied));
+    assert!(outgoing.try_recv().is_err());
+
+    let cancelled = ask(
+        15,
+        "item/permissions/requestApproval",
+        json!({"permissions": requested}),
+    );
+    control.cancellation().cancel();
+    assert_eq!(
+        next_rpc(),
+        json!({"id": 15, "result": {"permissions": {}, "scope": "turn"}})
+    );
+    expect_resolved(cancelled.approval_id);
+    assert_eq!(next_rpc()["method"], "turn/interrupt");
+    respond(json!({"method": "turn/completed", "params": {
+        "threadId": "native", "turn": {"id": "active", "status": "interrupted"}
+    }}));
+    assert!(matches!(
+        worker.join().unwrap().unwrap(),
+        RunnerOutcome::Cancelled
+    ));
+}
+
+#[test]
+fn cli_default_resume_and_fork_inherit_native_configuration() {
+    let mut request = request();
+    request.permission_mode = PermissionMode::CliDefault;
+    request.external_session_id = Some("terminal-thread".into());
+    let output = r#"{"id":"initialize","result":{}}
+{"id":"thread","error":{"code":-32603,"message":"already has an active writer"}}
+{"id":"thread","result":{"thread":{"id":"forked-thread"}}}
+{"method":"turn/completed","params":{"threadId":"forked-thread","turn":{"id":"next","status":"completed"}}}"#;
+    let mut messages = Vec::new();
+    run_rpc(
+        &request,
+        &mut messages,
+        output_from(output),
+        &RunnerControl::default(),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    let rpc: Vec<Value> = messages
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert_eq!(rpc[2]["method"], "thread/resume");
+    assert_eq!(rpc[3]["method"], "thread/fork");
+    assert_eq!(rpc[2]["params"], rpc[3]["params"]);
+    assert!(rpc[3]["params"].get("approvalPolicy").is_none());
+    assert!(rpc[3]["params"].get("sandbox").is_none());
+    assert_eq!(
+        rpc[3]["params"]["config"]["features"]["default_mode_request_user_input"],
+        true
+    );
 }

@@ -459,3 +459,130 @@ mod macos {
             .unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn settings_anchors_align_cards_and_permission_segments_update_the_runtime(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::Arc;
+
+    use gpui_kit::{ScrollDelta, ScrollEvent, TouchPhase};
+
+    use tether_core::{PermissionMode, SqliteStore, TetherRuntime};
+
+    use super::settings::{parse_permission_mode, serialize_permission_mode, SettingsSection};
+
+    #[cfg(target_os = "macos")]
+    let (defaults, key, previous) = {
+        let defaults = super::NSUserDefaults::standardUserDefaults();
+        let key = super::NSString::from_str(super::PERMISSION_MODE_KEY);
+        let previous = defaults.objectForKey(&key);
+        (defaults, key, previous)
+    };
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Settings, true);
+        view.runtime = Some(runtime.clone());
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw =
+        |visual: &mut VisualTestContext| visual.update(|window, cx| window.draw(cx).clear(cx));
+    draw(&mut visual);
+    let nav = visual.debug_bounds("settings-nav-general").unwrap();
+    let scroll = visual.debug_bounds("settings-sections").unwrap();
+    assert!(scroll.size.width > px(350.));
+    for (nav_selector, card_selector, expected) in [
+        (
+            "settings-nav-brains",
+            "settings-card-brains",
+            SettingsSection::Brains,
+        ),
+        (
+            "settings-nav-plugins",
+            "settings-card-plugins",
+            SettingsSection::Plugins,
+        ),
+        (
+            "settings-nav-general",
+            "settings-card-general",
+            SettingsSection::General,
+        ),
+        (
+            "settings-nav-runners",
+            "settings-card-runners",
+            SettingsSection::Runners,
+        ),
+    ] {
+        let target = visual.debug_bounds(nav_selector).unwrap().center();
+        visual.simulate_click(target, Default::default());
+        draw(&mut visual);
+        handle
+            .update(&mut visual, |view, _, _| {
+                assert_eq!(view.settings_section, expected)
+            })
+            .unwrap();
+        assert_eq!(visual.debug_bounds("settings-nav-general").unwrap(), nav);
+        assert_eq!(
+            visual.debug_bounds(card_selector).unwrap().top(),
+            scroll.top()
+        );
+    }
+    for (selector, mode) in [
+        ("permission-mode-read_only", PermissionMode::ReadOnly),
+        ("permission-mode-auto_execute", PermissionMode::AutoExecute),
+        ("permission-mode-cli_default", PermissionMode::CliDefault),
+    ] {
+        let target = visual.debug_bounds(selector).unwrap().center();
+        visual.simulate_click(target, Default::default());
+        assert_eq!(runtime.permission_mode(), mode);
+        assert_eq!(parse_permission_mode(serialize_permission_mode(mode)), mode);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            parse_permission_mode(&defaults.stringForKey(&key).unwrap().to_string()),
+            mode
+        );
+    }
+    assert_eq!(parse_permission_mode("unknown"), PermissionMode::CliDefault);
+    assert!(visual.debug_bounds("settings-system-permissions").is_some());
+    let refresh = visual
+        .debug_bounds("refresh-system-permissions")
+        .unwrap()
+        .center();
+    visual.simulate_click(refresh, Default::default());
+    visual.run_until_parked();
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert!(!view.checking_permissions);
+            assert_eq!(
+                view.system_permissions
+                    .as_ref()
+                    .unwrap()
+                    .notifications
+                    .label(),
+                "仅打包应用可用"
+            );
+        })
+        .unwrap();
+    visual.simulate_event(ScrollEvent {
+        position: scroll.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(10_000.))),
+        modifiers: Default::default(),
+        touch_phase: TouchPhase::Moved,
+        source: Default::default(),
+    });
+    visual.update(|window, cx| window.simulate_next_frame(cx));
+    draw(&mut visual);
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(view.settings_section, SettingsSection::General)
+        })
+        .unwrap();
+
+    #[cfg(target_os = "macos")]
+    // SAFETY: 将测试前的属性列表值写回原键。
+    unsafe {
+        defaults.setObject_forKey(previous.as_deref(), &key);
+    }
+}

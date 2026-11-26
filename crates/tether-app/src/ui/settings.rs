@@ -7,22 +7,56 @@ use gpui_kit::{
     base::{h_flex, v_flex, StyledExt},
     component::{
         button::{Button, ButtonVariants},
-        input::Input,
         label::Label,
-        tooltip::Tooltip,
-        ActiveTheme, Disableable, Icon, Sizable,
+        Disableable, Icon, Sizable,
     },
     prelude::FluentBuilder as _,
     *,
 };
-use tether_core::{AccessMode, FollowUpMode, Workspace};
+use tether_core::{FollowUpMode, PermissionMode};
 
-use crate::icons::AppIcon;
+use crate::{
+    icons::AppIcon,
+    permissions::{DiskAccess, SystemPermissions},
+};
 
 use super::{
-    details, icon_button, motion::quiet_button, palette::Palette, settings_card, settings_columns,
-    status_dot, toast::ToastKind, TetherWindow, View, READING_WIDTH,
+    motion::quiet_button, palette::Palette, settings_card, status_dot, toast::ToastKind,
+    TetherWindow, CHROME_TOP, READING_WIDTH,
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SettingsSection {
+    #[default]
+    General,
+    Runners,
+    Brains,
+    Plugins,
+}
+
+pub(super) const SETTINGS_NAV_WIDTH: f32 = 152.;
+
+impl SettingsSection {
+    const ALL: [Self; 4] = [Self::General, Self::Runners, Self::Brains, Self::Plugins];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Runners => "runners",
+            Self::Brains => "brains",
+            Self::Plugins => "plugins",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::General => "通用与对话",
+            Self::Runners => "执行器与权限",
+            Self::Brains => "大脑桥接",
+            Self::Plugins => "插件设置",
+        }
+    }
+}
 
 impl TetherWindow {
     pub(super) fn settings(
@@ -30,155 +64,218 @@ impl TetherWindow {
         plugin_settings: Option<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Div {
         let palette = Palette::current(cx);
-        let ready = self.runtime.is_some();
-        let workspace_count = self.state.workspaces.len();
-        let workspace_rows = self.state.workspaces.iter().map(|workspace| {
-            let id = workspace.id.clone();
-            let name = workspace.name.clone();
-            let full_path = SharedString::from(workspace.path.display().to_string());
-            let mono_font = cx.theme().mono_font_family.clone();
-            h_flex()
-                .id(SharedString::from(id.clone()))
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .flex_shrink_0()
-                .py(px(8.))
-                .border_b_1()
-                .border_color(palette.hairline)
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(
-                            Label::new(name.clone())
-                                .text_size(px(13.))
-                                .line_height(px(16.))
-                                .font_medium()
-                                .truncate(),
+        let top = px(CHROME_TOP + 28.);
+        let viewport_height = window.viewport_size().height - top;
+        let nav = v_flex()
+            .w(px(SETTINGS_NAV_WIDTH))
+            .flex_shrink_0()
+            .px_3()
+            .gap_1()
+            .children(
+                SettingsSection::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, section)| {
+                        let id = section.id();
+                        let selected = self.settings_section == section;
+                        let button = Button::new(id)
+                            .w_full()
+                            .h(px(32.))
+                            .px_3()
+                            .toggled(selected)
+                            .accessibility_label(section.title())
+                            .child(
+                                Label::new(section.title())
+                                    .w_full()
+                                    .text_left()
+                                    .text_size(px(12.5))
+                                    .font_medium(),
+                            )
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.settings_scroll.scroll_to_top_of_item(index);
+                                view.settings_section = section;
+                                cx.notify();
+                            }));
+                        quiet_button(
+                            button,
+                            ("settings-nav", index),
+                            if selected {
+                                (palette.selection(), palette.accent)
+                            } else {
+                                (transparent_black(), palette.text_secondary)
+                            },
+                            window,
+                            cx,
                         )
-                        .child(
-                            div()
-                                .id("workspace-path")
-                                .min_w_0()
-                                .tooltip({
-                                    let mono_font = mono_font.clone();
-                                    move |window, cx| {
-                                        Tooltip::new(full_path.clone())
-                                            .max_w(px(440.))
-                                            .font_family(mono_font.clone())
-                                            .build(window, cx)
-                                    }
-                                })
-                                .child(
-                                    Label::new(display_path(&workspace.path))
-                                        .text_size(px(11.))
-                                        .line_height(px(14.))
-                                        .font_family(mono_font)
-                                        .text_color(palette.text_secondary)
-                                        .truncate(),
-                                ),
-                        ),
+                        .debug_selector(move || format!("settings-nav-{id}"))
+                    }),
+            );
+        let divider = || div().w_full().h(px(1.)).bg(palette.hairline);
+        let general = settings_card(palette)
+            .child(
+                Label::new(SettingsSection::General.title())
+                    .text_size(px(18.))
+                    .font_semibold(),
+            )
+            .child(self.follow_up_settings(window, cx))
+            .child(divider())
+            .child(self.notification_settings(window, cx));
+        let runners = settings_card(palette)
+            .child(
+                Label::new(SettingsSection::Runners.title())
+                    .text_size(px(18.))
+                    .font_semibold(),
+            )
+            .child(self.permission_settings(window, cx))
+            .child(divider())
+            .child(self.local_runners(cx))
+            .child(divider())
+            .child(self.system_permission_settings(cx));
+        let plugins = plugin_settings.unwrap_or_else(|| {
+            settings_card(palette)
+                .child(
+                    Label::new(SettingsSection::Plugins.title())
+                        .text_size(px(18.))
+                        .font_semibold(),
                 )
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .flex_shrink_0()
-                        .child(self.workspace_access(workspace, window, cx))
-                        .child(
-                            Button::new("remove-workspace")
-                                .ghost()
-                                .small()
-                                .label("移除")
-                                .accessibility_label(format!("移除工作区 {name}"))
-                                .disabled(!ready)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.confirm_remove_workspace(id.clone(), &name, window, cx);
-                                })),
-                        ),
+                    Label::new("暂无插件设置")
+                        .text_sm()
+                        .text_color(palette.text_secondary),
                 )
         });
-        let workspaces = settings_card(palette)
+
+        let sections = v_flex()
+            .id("settings-sections")
+            .debug_selector(|| "settings-sections".into())
             .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .pr_6()
+            .pl_2()
+            .gap_5()
+            .overflow_y_scroll()
+            .track_scroll(&self.settings_scroll)
+            .on_scroll(cx.listener(|_, _, window, cx| {
+                let view = cx.weak_entity();
+                window.on_next_frame(move |_, cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        let section = SettingsSection::ALL[view.settings_scroll.top_item()];
+                        if view.settings_section != section {
+                            view.settings_section = section;
+                            cx.notify();
+                        }
+                    });
+                });
+            }))
+            .children(
+                SettingsSection::ALL
+                    .into_iter()
+                    .zip([general, runners, self.bridge_section(cx), plugins])
+                    .map(|(section, card)| {
+                        let id = section.id();
+                        v_flex()
+                            .w_full()
+                            .max_w(px(READING_WIDTH))
+                            .mx_auto()
+                            .flex_shrink_0()
+                            .when(section == SettingsSection::Plugins, |section| {
+                                section.min_h(viewport_height)
+                            })
+                            .child(
+                                card.id(id)
+                                    .debug_selector(move || format!("settings-card-{id}")),
+                            )
+                    }),
+            );
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .items_stretch()
+            .pt(top)
+            .child(nav)
+            .child(sections)
+    }
+
+    fn permission_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let palette = Palette::current(cx);
+        let segments = [
+            (PermissionMode::CliDefault, "跟随 CLI 原生"),
+            (PermissionMode::ReadOnly, "只读"),
+            (PermissionMode::AutoExecute, "自动执行"),
+        ]
+        .map(|(mode, label)| {
+            let selected = mode == self.permission_mode;
+            let id = serialize_permission_mode(mode);
+            quiet_button(
+                Button::new(id)
+                    .small()
+                    .h(px(22.))
+                    .rounded(px(11.))
+                    .label(label)
+                    .toggled(selected)
+                    .accessibility_label(label)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.permission_mode = mode;
+                        if let Some(runtime) = &view.runtime {
+                            runtime.set_permission_mode(mode);
+                        }
+                        #[cfg(target_os = "macos")]
+                        // SAFETY: NSString 是 NSUserDefaults 支持的属性列表值。
+                        unsafe {
+                            super::NSUserDefaults::standardUserDefaults().setObject_forKey(
+                                Some(&super::NSString::from_str(id)),
+                                &super::NSString::from_str(super::PERMISSION_MODE_KEY),
+                            );
+                        }
+                        cx.notify();
+                    })),
+                SharedString::from(format!("permission-mode-{id}")),
+                if selected {
+                    (palette.selection(), palette.accent)
+                } else {
+                    (transparent_black(), palette.text_primary)
+                },
+                window,
+                cx,
+            )
+            .debug_selector(move || format!("permission-mode-{id}"))
+        });
+        let description = match self.permission_mode {
+            PermissionMode::CliDefault => "沿用执行器配置。CLI 请求审批时可在会话中确认。",
+            PermissionMode::ReadOnly => "限制文件写入和出站网络，自动拒绝权限请求。",
+            PermissionMode::AutoExecute => "可在工作区写入和访问网络，执行时免审批。",
+        };
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_2()
+                    .child(Label::new("全局默认权限").text_sm().font_semibold())
+                    .child(segmented_control(palette, segments)),
+            )
+            .child(
+                Label::new(description)
+                    .text_xs()
+                    .text_color(palette.text_secondary),
+            )
+    }
+
+    fn local_runners(&self, cx: &Context<Self>) -> Div {
+        let palette = Palette::current(cx);
+        let ready = self.runtime.is_some();
+        v_flex()
             .gap_3()
             .child(
                 h_flex()
                     .justify_between()
                     .gap_2()
-                    .child(Label::new("工作区").text_size(px(18.)).font_semibold())
-                    .when(workspace_count > 0, |el| {
-                        el.child(
-                            Label::new(format!("{workspace_count} 个"))
-                                .text_xs()
-                                .text_color(palette.text_secondary),
-                        )
-                    }),
-            )
-            .when(workspace_count > 0, |el| {
-                el.child(
-                    v_flex()
-                        .id("settings-workspaces-list")
-                        .max_h(px(220.))
-                        .overflow_y_scroll()
-                        .children(workspace_rows),
-                )
-            })
-            .when(ready && workspace_count == 0, |el| {
-                el.child(
-                    Label::new("尚未添加工作区")
-                        .text_sm()
-                        .text_color(palette.text_secondary),
-                )
-            })
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Styled::h(Input::new(&self.workspace_path), px(36.))
-                            .flex_1()
-                            .min_w_0()
-                            .bg(palette.canvas_bg)
-                            .disabled(!ready)
-                            .aria_label("工作区目录路径"),
-                    )
-                    .child(
-                        icon_button(
-                            "choose-workspace-directory",
-                            AppIcon::FolderOpen,
-                            "选择目录…",
-                        )
-                        .outline()
-                        .size(px(36.))
-                        .disabled(!ready)
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.choose_workspace_directory(window, cx);
-                        })),
-                    )
-                    .child(
-                        Button::new("add-workspace-path")
-                            .primary()
-                            .h(px(36.))
-                            .label("添加")
-                            .disabled(
-                                !ready || self.workspace_path.read(cx).value().trim().is_empty(),
-                            )
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.add_typed_workspace(window, cx)
-                            })),
-                    ),
-            );
-        let runners = settings_card(palette)
-            .flex_1()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .gap_2()
-                    .child(Label::new("本地执行器").text_size(px(18.)).font_semibold())
+                    .child(Label::new("本机执行器").text_sm().font_semibold())
                     .child(
                         Button::new("detect-runners")
                             .ghost()
@@ -242,24 +339,123 @@ impl TetherWindow {
                                 .text_color(palette.text_secondary),
                         )
                     })
-            }));
-        details().child(
-            v_flex()
-                .w_full()
-                .max_w(px(READING_WIDTH))
-                .mx_auto()
-                .gap_6()
-                .child(
-                    settings_columns(window, self.plugin_panel_open)
-                        .w_full()
-                        .child(workspaces)
-                        .child(runners),
-                )
-                .child(self.notification_settings(window, cx))
-                .child(self.follow_up_settings(window, cx))
-                .child(self.bridge_section(cx))
-                .children(plugin_settings),
-        )
+            }))
+    }
+
+    fn system_permission_settings(&self, cx: &Context<Self>) -> Div {
+        let palette = Palette::current(cx);
+        let permissions = self
+            .system_permissions
+            .as_ref()
+            .filter(|_| !self.checking_permissions);
+        let status_placeholder = if self.checking_permissions {
+            "检测中…"
+        } else {
+            "等待检测"
+        };
+        let rows = [
+            (
+                "完全磁盘访问权限",
+                permissions.map(|permissions| permissions.disk.label()),
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+            ),
+            (
+                "系统通知权限",
+                permissions.map(|permissions| permissions.notifications.label()),
+                "x-apple.systempreferences:com.apple.preference.notifications",
+            ),
+        ];
+        v_flex()
+            .debug_selector(|| "settings-system-permissions".into())
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(Label::new("macOS 系统权限").text_sm().font_semibold())
+                    .child(
+                        Button::new("refresh-system-permissions")
+                            .debug_selector(|| "refresh-system-permissions".into())
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(AppIcon::RefreshCw))
+                            .label(if self.checking_permissions {
+                                "正在检测…"
+                            } else {
+                                "重新检测"
+                            })
+                            .disabled(self.checking_permissions)
+                            .on_click(
+                                cx.listener(|view, _, _, cx| view.refresh_system_permissions(cx)),
+                            ),
+                    ),
+            )
+            .children(rows.into_iter().map(|(label, status, url)| {
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        v_flex().min_w_0().child(Label::new(label).text_sm()).child(
+                            Label::new(status.unwrap_or(status_placeholder))
+                                .text_xs()
+                                .text_color(palette.text_secondary),
+                        ),
+                    )
+                    .child(
+                        Button::new(url)
+                            .ghost()
+                            .small()
+                            .label("前往设置")
+                            .accessibility_label(format!("前往系统设置管理{label}"))
+                            .disabled(!cfg!(target_os = "macos"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                Self::open_macos_location(url.into(), cx)
+                            })),
+                    )
+            }))
+    }
+
+    pub(super) fn open_macos_location(location: PathBuf, cx: &mut Context<Self>) {
+        let opened = cx.background_spawn(async move {
+            let status = std::process::Command::new("/usr/bin/open")
+                .arg(location)
+                .status()?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(status.to_string()))
+            }
+        });
+        cx.spawn(async move |view, cx| {
+            if let Err(error) = opened.await {
+                let _ = view.update(cx, |view, cx| {
+                    view.toast(ToastKind::Warning, format!("无法打开：{error}"), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_system_permissions(&mut self, cx: &mut Context<Self>) {
+        if self.checking_permissions {
+            return;
+        }
+        self.checking_permissions = true;
+        let disk = cx.background_spawn(async { DiskAccess::detect() });
+        let notifications = self.notifications.permission_status();
+        cx.spawn(async move |view, cx| {
+            let permissions = SystemPermissions {
+                disk: disk.await,
+                notifications: notifications.await,
+            };
+            let _ = view.update(cx, |view, cx| {
+                view.system_permissions = Some(permissions);
+                view.checking_permissions = false;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn follow_up_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -302,24 +498,23 @@ impl TetherWindow {
             )
             .debug_selector(move || selector.into())
         });
-        settings_card(palette).py(px(12.)).child(
-            h_flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(3.))
-                        .child(Label::new("运行中发消息").text_sm().font_semibold())
-                        .child(
-                            Label::new("会话执行期间按 Enter 或点击发送的默认行为；支持实时纠正的执行器直接注入当前轮次，其余自动打断并续聊")
-                                .text_xs()
-                                .text_color(palette.text_secondary),
-                        ),
-                )
-                .child(segmented_control(palette, segments).flex_shrink_0()),
-        )
+        h_flex()
+            .items_center()
+            .flex_wrap()
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(160.))
+                    .gap(px(3.))
+                    .child(Label::new("运行中发消息").text_sm().font_semibold())
+                    .child(
+                        Label::new("插话会即时发送，排队会等待本轮结束。执行器不支持实时插话时，会中断后续聊。")
+                            .text_xs()
+                            .text_color(palette.text_secondary),
+                    ),
+            )
+            .child(segmented_control(palette, segments).flex_shrink_0())
     }
 
     fn notification_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -349,230 +544,62 @@ impl TetherWindow {
                 cx,
             )
         });
-        settings_card(palette).py(px(12.)).child(
-            h_flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(3.))
-                        .child(Label::new("系统提醒").text_sm().font_semibold())
-                        .child(
-                            Label::new("本地 CLI 完成、失败或大脑网页回复完成后发送 macOS 通知")
-                                .text_xs()
-                                .text_color(palette.text_secondary),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .flex_shrink_0()
-                        .child(segmented_control(palette, segments))
-                        .child(
-                            Button::new("test-system-notification")
-                                .ghost()
-                                .small()
-                                .label("测试提醒")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    let test = view.notifications.test();
-                                    cx.spawn(async move |view, cx| {
-                                        if let Err(error) = test.await {
-                                            let _ = view.update(cx, |view, cx| {
-                                                view.toast(ToastKind::Warning, error.message(), cx);
-                                            });
-                                        }
-                                    })
-                                    .detach();
-                                })),
-                        ),
-                ),
-        )
-    }
-
-    fn workspace_access(
-        &self,
-        workspace: &Workspace,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let palette = Palette::current(cx);
-        let ready = self.runtime.is_some();
-        let buttons = [
-            (AccessMode::ReadOnly, "只读"),
-            (AccessMode::AutoExecute, "自动执行"),
-        ]
-        .map(|(mode, title)| {
-            let selected = workspace.access_mode == mode;
-            let id = workspace.id.clone();
-            let button = Button::new(title)
-                .small()
-                .h(px(22.))
-                .rounded(px(11.))
-                .label(title)
-                .toggled(selected)
-                .accessibility_label(format!("{} · {title}", workspace.name))
-                .disabled(!ready)
-                .on_click(cx.listener({
-                    let id = id.clone();
-                    move |view, _, _, cx| view.set_workspace_mode(&id, mode, cx)
-                }));
-            quiet_button(
-                button,
-                SharedString::from(format!("workspace-mode/{id}/{title}")),
-                if selected {
-                    (palette.selection(), palette.accent)
-                } else {
-                    (transparent_black(), palette.text_primary)
-                },
-                window,
-                cx,
+        h_flex()
+            .items_center()
+            .flex_wrap()
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(160.))
+                    .gap(px(3.))
+                    .child(Label::new("系统提醒").text_sm().font_semibold())
+                    .child(
+                        Label::new("在等待回答或确认、执行结束或网页回复完成时提醒。")
+                            .text_xs()
+                            .text_color(palette.text_secondary),
+                    ),
             )
-        });
-        segmented_control(palette, buttons)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(segmented_control(palette, segments))
+                    .child(
+                        Button::new("test-system-notification")
+                            .ghost()
+                            .small()
+                            .label("测试提醒")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                let test = view.notifications.test();
+                                cx.spawn(async move |view, cx| {
+                                    if let Err(error) = test.await {
+                                        let _ = view.update(cx, |view, cx| {
+                                            view.toast(ToastKind::Warning, error.message(), cx);
+                                        });
+                                    }
+                                })
+                                .detach();
+                            })),
+                    ),
+            )
     }
+}
 
-    pub(super) fn choose_directory_button(
-        &self,
-        id: &'static str,
-        primary: bool,
-        cx: &Context<Self>,
-    ) -> Button {
-        let button = Button::new(id)
-            .icon(Icon::new(AppIcon::FolderOpen))
-            .label("选择目录…")
-            .disabled(self.runtime.is_none())
-            .on_click(
-                cx.listener(|view, _, window, cx| view.choose_workspace_directory(window, cx)),
-            );
-        if primary {
-            button.primary()
-        } else {
-            button.outline().small()
-        }
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn parse_permission_mode(raw: &str) -> PermissionMode {
+    match raw {
+        "read_only" => PermissionMode::ReadOnly,
+        "auto_execute" => PermissionMode::AutoExecute,
+        _ => PermissionMode::CliDefault,
     }
+}
 
-    pub(super) fn choose_workspace_directory(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("添加工作区".into()),
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = picker
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|paths| paths.map_err(|error| error.to_string()));
-            let _ = view.update_in(cx, |view, window, cx| match result {
-                Ok(Some(paths)) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        view.add_workspace(path, cx);
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    view.focus_workspace_path(window, cx);
-                    view.toast(
-                        ToastKind::Warning,
-                        format!("无法打开目录选择器：{error}"),
-                        cx,
-                    );
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn focus_workspace_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_view(View::Settings, window, cx);
-        self.workspace_path
-            .update(cx, |input, cx| input.focus(window, cx));
-    }
-
-    pub(super) fn add_typed_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let value = self.workspace_path.read(cx).value();
-        let text = value.trim();
-        if text.is_empty() {
-            return;
-        }
-        let relative = if text == "~" {
-            Some("")
-        } else {
-            text.strip_prefix("~/")
-        };
-        let path = relative
-            .and_then(|relative| {
-                env::home_dir().map(|home| home.join(relative.trim_start_matches('/')))
-            })
-            .unwrap_or_else(|| PathBuf::from(text));
-        if self.add_workspace(path, cx) {
-            self.workspace_path
-                .update(cx, |input, cx| input.set_value("", window, cx));
-        }
-    }
-
-    fn add_workspace(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
-        let Some(runtime) = &self.runtime else {
-            return false;
-        };
-        match runtime.add_workspace(path, AccessMode::ReadOnly) {
-            Ok(workspace) => {
-                self.toast(
-                    ToastKind::Success,
-                    format!("已添加工作区 {}", workspace.name),
-                    cx,
-                );
-                true
-            }
-            Err(error) => {
-                self.toast(ToastKind::Warning, format!("添加工作区失败：{error}"), cx);
-                false
-            }
-        }
-    }
-
-    fn set_workspace_mode(&mut self, id: &str, mode: AccessMode, cx: &mut Context<Self>) {
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
-        if let Err(error) = runtime.set_workspace_access_mode(id, mode) {
-            self.toast(ToastKind::Warning, format!("切换执行权限失败：{error}"), cx);
-        }
-    }
-
-    fn confirm_remove_workspace(
-        &mut self,
-        id: String,
-        name: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let decision = window.prompt(
-            PromptLevel::Warning,
-            &format!("移除工作区「{name}」？"),
-            Some("此工作区在 Tether 中的会话和记录将被删除。"),
-            &[PromptButton::cancel("取消"), PromptButton::new("移除")],
-            cx,
-        );
-        cx.spawn_in(window, async move |view, cx| {
-            if decision.await == Ok(1) {
-                let _ = view.update_in(cx, |view, _, cx| {
-                    if let Some(runtime) = &view.runtime {
-                        match runtime.remove_workspace(&id) {
-                            Ok(()) => view.toast(ToastKind::Success, "已移除工作区", cx),
-                            Err(error) => view.toast(
-                                ToastKind::Warning,
-                                format!("移除工作区失败：{error}"),
-                                cx,
-                            ),
-                        }
-                    }
-                });
-            }
-        })
-        .detach();
+pub(super) fn serialize_permission_mode(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::CliDefault => "cli_default",
+        PermissionMode::ReadOnly => "read_only",
+        PermissionMode::AutoExecute => "auto_execute",
     }
 }
 
@@ -592,7 +619,7 @@ pub(super) fn serialize_follow_up_mode(mode: FollowUpMode) -> &'static str {
     }
 }
 
-fn segmented_control(palette: Palette, buttons: [Stateful<Div>; 2]) -> Div {
+fn segmented_control(palette: Palette, buttons: impl IntoIterator<Item = Stateful<Div>>) -> Div {
     h_flex()
         .gap_0p5()
         .p(px(1.))

@@ -3,7 +3,7 @@
 use std::future::Future;
 
 use gpui_kit::base::async_util::{unbounded, Receiver};
-use tether_core::{PendingUserQuestion, SessionEventKind};
+use tether_core::{PendingApproval, PendingUserQuestion, SessionEventKind};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NotificationTarget {
@@ -130,6 +130,19 @@ pub(crate) fn format_question_notification(
     }
 }
 
+pub(crate) fn format_approval_notification(
+    runner_display_name: &str,
+    session_title: &str,
+    approval: &PendingApproval,
+) -> NotificationPayload {
+    NotificationPayload {
+        title: format!("{runner_display_name} 等待确认"),
+        subtitle: Some(session_title.into()),
+        body: approval.title.clone(),
+        target: NotificationTarget::Session(approval.session_id.clone()),
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn format_brain_web_notification(
     brain_id: &str,
@@ -151,6 +164,31 @@ pub(crate) fn format_brain_web_notification(
             .map(|body| body.chars().take(120).collect())
             .unwrap_or_else(|| "大脑会话已完成，点击查看".into()),
         target: NotificationTarget::BrainWeb(brain_id.into()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotificationAccess {
+    #[cfg(target_os = "macos")]
+    Authorized,
+    #[cfg(target_os = "macos")]
+    Denied,
+    #[cfg(target_os = "macos")]
+    Undetermined,
+    Unavailable,
+}
+
+impl NotificationAccess {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Authorized => "已授权",
+            #[cfg(target_os = "macos")]
+            Self::Denied => "未授权",
+            #[cfg(target_os = "macos")]
+            Self::Undetermined => "未决定",
+            Self::Unavailable => "仅打包应用可用",
+        }
     }
 }
 
@@ -178,6 +216,8 @@ impl NotificationError {
 
 pub(crate) struct NotificationManager {
     enabled: bool,
+    #[cfg(test)]
+    captured: Option<std::sync::mpsc::Sender<NotificationPayload>>,
     #[cfg(target_os = "macos")]
     native: Option<std::rc::Rc<macos::SystemNotifications>>,
 }
@@ -186,6 +226,8 @@ impl Default for NotificationManager {
     fn default() -> Self {
         Self {
             enabled: true,
+            #[cfg(test)]
+            captured: None,
             #[cfg(target_os = "macos")]
             native: None,
         }
@@ -201,11 +243,25 @@ impl NotificationManager {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn capturing_for_test() -> (Self, std::sync::mpsc::Receiver<NotificationPayload>) {
+        let (send, receive) = std::sync::mpsc::channel();
+        (
+            Self {
+                captured: Some(send),
+                ..Self::default()
+            },
+            receive,
+        )
+    }
+
     pub(crate) fn new() -> (Self, Receiver<NotificationAction>) {
         let (send, receive) = unbounded();
         #[cfg(target_os = "macos")]
         let manager = Self {
             enabled: macos::enabled(),
+            #[cfg(test)]
+            captured: None,
             native: macos::SystemNotifications::new(send).map(std::rc::Rc::new),
         };
         #[cfg(not(target_os = "macos"))]
@@ -254,6 +310,24 @@ impl NotificationManager {
                 None,
             );
         }
+        #[cfg(test)]
+        if let Some(captured) = &self.captured {
+            let _ = captured.send(_payload);
+        }
+    }
+
+    pub(crate) fn permission_status(&self) -> impl Future<Output = NotificationAccess> + 'static {
+        #[cfg(target_os = "macos")]
+        let native = self.native.clone();
+        async move {
+            #[cfg(target_os = "macos")]
+            if let Some(native) = native {
+                if let Some(status) = native.authorization_status().await {
+                    return macos::notification_access(status);
+                }
+            }
+            NotificationAccess::Unavailable
+        }
     }
 
     pub(crate) fn test(&self) -> impl Future<Output = Result<(), NotificationError>> + 'static {
@@ -290,7 +364,8 @@ mod macos {
     use tokio::sync::watch;
 
     use super::{
-        NotificationAction, NotificationError, NotificationTarget, BRAIN_WEB_KIND, SESSION_KIND,
+        NotificationAccess, NotificationAction, NotificationError, NotificationTarget,
+        BRAIN_WEB_KIND, SESSION_KIND,
     };
 
     const ENABLED_KEY: &str = "SystemNotificationsEnabled";
@@ -304,6 +379,17 @@ mod macos {
     pub(super) fn set_enabled(enabled: bool) {
         NSUserDefaults::standardUserDefaults()
             .setBool_forKey(enabled, &NSString::from_str(ENABLED_KEY));
+    }
+
+    pub(super) fn notification_access(status: UNAuthorizationStatus) -> NotificationAccess {
+        match status {
+            UNAuthorizationStatus::NotDetermined => NotificationAccess::Undetermined,
+            UNAuthorizationStatus::Denied => NotificationAccess::Denied,
+            UNAuthorizationStatus::Authorized
+            | UNAuthorizationStatus::Provisional
+            | UNAuthorizationStatus::Ephemeral => NotificationAccess::Authorized,
+            _ => NotificationAccess::Unavailable,
+        }
     }
 
     define_class!(
@@ -426,6 +512,19 @@ mod macos {
             receive
         }
 
+        pub(super) async fn authorization_status(&self) -> Option<UNAuthorizationStatus> {
+            let (send, receive) = unbounded();
+            self.center
+                .getNotificationSettingsWithCompletionHandler(&RcBlock::new(
+                    move |settings: NonNull<UNNotificationSettings>| {
+                        // SAFETY: 通知中心保证 settings 在回调期间有效。
+                        let status = unsafe { settings.as_ref() }.authorizationStatus();
+                        let _ = send.try_send(status);
+                    },
+                ));
+            receive.recv().await.ok()
+        }
+
         pub(super) async fn test(&self) -> Result<(), NotificationError> {
             let mut permission = self.request_authorization();
             permission
@@ -434,27 +533,15 @@ mod macos {
                 .map_err(|_| NotificationError::DeliveryFailed)?;
             (*permission.borrow_and_update()).expect("授权回调返回结果")?;
 
-            // 读取系统当前设置，覆盖运行期间从系统设置撤销权限的情况。
-            let (send, receive) = unbounded();
-            let authorization = self.authorization.clone();
-            self.center
-                .getNotificationSettingsWithCompletionHandler(&RcBlock::new(
-                    move |settings: NonNull<UNNotificationSettings>| {
-                        // SAFETY: 通知中心保证 settings 在回调期间有效。
-                        let status = unsafe { settings.as_ref() }.authorizationStatus();
-                        let result = if status == UNAuthorizationStatus::Denied {
-                            Err(NotificationError::Denied)
-                        } else {
-                            Ok(())
-                        };
-                        authorization.send_replace(Some(result));
-                        let _ = send.try_send(result);
-                    },
-                ));
-            receive
-                .recv()
+            let status = self
+                .authorization_status()
                 .await
-                .map_err(|_| NotificationError::DeliveryFailed)??;
+                .ok_or(NotificationError::DeliveryFailed)?;
+            if status == UNAuthorizationStatus::Denied {
+                self.authorization
+                    .send_replace(Some(Err(NotificationError::Denied)));
+                return Err(NotificationError::Denied);
+            }
 
             let (send, receive) = unbounded();
             let completion = RcBlock::new(move |error: *mut NSError| {
@@ -516,6 +603,24 @@ mod macos {
 mod tests {
     use super::*;
     use tether_core::UserQuestion;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_notification_authorization_maps_to_the_settings_states() {
+        use objc2_user_notifications::UNAuthorizationStatus as NativeStatus;
+        for (native, expected) in [
+            (
+                NativeStatus::NotDetermined,
+                NotificationAccess::Undetermined,
+            ),
+            (NativeStatus::Denied, NotificationAccess::Denied),
+            (NativeStatus::Authorized, NotificationAccess::Authorized),
+            (NativeStatus::Provisional, NotificationAccess::Authorized),
+            (NativeStatus::Ephemeral, NotificationAccess::Authorized),
+        ] {
+            assert_eq!(macos::notification_access(native), expected);
+        }
+    }
 
     #[test]
     fn notification_user_info_accepts_only_known_targets_with_nonblank_ids() {

@@ -1,9 +1,10 @@
-use super::{find_binary, shell_quote, ModelOptions};
+use super::{find_binary, shell_quote, ApprovalReplies, ModelOptions};
 use crate::{
-    process::CliProcess, proxy::child_proxy_environment, AccessMode, AgentRunner,
-    CancellationToken, ImageAttachment, RunnerBrand, RunnerControl, RunnerError, RunnerEvent,
-    RunnerInfo, RunnerOutcome, RunnerQuestionRequest, RunnerRequest, RunnerSteer, SessionEventKind,
-    UserQuestion, UserQuestionOption, UserQuestionResponse,
+    process::CliProcess, proxy::child_proxy_environment, AgentRunner, ApprovalDecision,
+    ApprovalOption, CancellationToken, ImageAttachment, PermissionMode, RunnerApprovalRequest,
+    RunnerBrand, RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
+    RunnerQuestionRequest, RunnerRequest, RunnerSteer, SessionEventKind, UserQuestion,
+    UserQuestionOption, UserQuestionResponse,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -232,6 +233,169 @@ struct SteerRequests {
     next_id: u64,
 }
 
+#[derive(Default)]
+struct ServerRequests {
+    question: Option<PendingCodexQuestion>,
+    approvals: ApprovalReplies<CodexApproval>,
+}
+
+struct CodexApproval {
+    rpc_id: Value,
+    permissions: Option<Value>,
+    decisions: BTreeMap<String, Value>,
+    deny: Value,
+}
+
+impl CodexApproval {
+    fn reply(self, input: &mut impl Write, decision: ApprovalDecision) -> Result<(), RunnerError> {
+        let selected = match decision {
+            ApprovalDecision::Selected(id) => self.decisions.get(&id),
+            ApprovalDecision::Denied => None,
+        };
+        let result = if let Some(permissions) = self.permissions {
+            match selected.and_then(Value::as_str) {
+                Some(scope @ ("turn" | "session")) => {
+                    json!({"permissions": permissions, "scope": scope})
+                }
+                _ => json!({"permissions": {}, "scope": "turn"}),
+            }
+        } else {
+            json!({"decision": selected.unwrap_or(&self.deny)})
+        };
+        send_rpc(input, json!({"id": self.rpc_id, "result": result}))
+    }
+}
+
+fn approval_request(
+    method: &str,
+    id: Value,
+    params: &Value,
+    file_paths: Option<&str>,
+) -> (RunnerApprovalRequest, CodexApproval) {
+    let (title, permissions, choices) = match method {
+        "item/permissions/requestApproval" => (
+            "需要额外权限",
+            Some(
+                params["permissions"]
+                    .as_object()
+                    .map_or_else(|| json!({}), |permissions| json!(permissions)),
+            ),
+            vec![json!("turn"), json!("session"), json!("decline")],
+        ),
+        "item/fileChange/requestApproval" => (
+            "需要修改文件",
+            None,
+            vec![json!("accept"), json!("acceptForSession"), json!("decline")],
+        ),
+        _ => (
+            match params["kind"].as_str() {
+                Some("writeStdin") => "需要写入命令输入",
+                _ if params["networkApprovalContext"].is_object() => "需要访问网络",
+                _ => "需要执行命令",
+            },
+            None,
+            params["availableDecisions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_else(|| {
+                    vec![json!("accept"), json!("acceptForSession"), json!("decline")]
+                }),
+        ),
+    };
+    let deny = if !choices.contains(&json!("decline")) && choices.contains(&json!("cancel")) {
+        json!("cancel")
+    } else {
+        json!("decline")
+    };
+    let mut decisions = BTreeMap::new();
+    let mut options = Vec::new();
+    for choice in choices {
+        let (key, label, allow) = match choice.as_str() {
+            Some("accept") => ("accept", "允许一次", true),
+            Some("turn") => ("turn", "本轮允许", true),
+            Some("acceptForSession") => ("acceptForSession", "本会话始终允许", true),
+            Some("session") => ("session", "本会话始终允许", true),
+            Some("decline") => ("decline", "拒绝", false),
+            Some("cancel") => ("cancel", "拒绝并中断本轮", false),
+            _ if choice.get("acceptWithExecpolicyAmendment").is_some() => {
+                ("execpolicy", "允许并记住命令规则", true)
+            }
+            _ if let Some(amendment) =
+                choice.pointer("/applyNetworkPolicyAmendment/network_policy_amendment") =>
+            {
+                match amendment["action"].as_str() {
+                    Some("allow") => ("network-allow", "允许并记住网络规则", true),
+                    Some("deny") => ("network-deny", "拒绝并记住网络规则", false),
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        if decisions.insert(key.into(), choice).is_none() {
+            options.push(ApprovalOption {
+                id: key.into(),
+                label: label.into(),
+                allow,
+            });
+        }
+    }
+    if !options
+        .iter()
+        .any(|option| !option.allow && option.id != "network-deny")
+    {
+        options.push(ApprovalOption {
+            id: "decline".into(),
+            label: "拒绝".into(),
+            allow: false,
+        });
+        decisions.insert("decline".into(), deny.clone());
+    }
+    let permission_summary = permissions
+        .as_ref()
+        .filter(|value| !value.is_null())
+        .or_else(|| {
+            params
+                .get("additionalPermissions")
+                .filter(|value| !value.is_null())
+        })
+        .map(|value| value.to_string());
+    let policy_summary = params["proposedExecpolicyAmendment"]
+        .as_array()
+        .filter(|_| decisions.contains_key("execpolicy"))
+        .map(|rule| format!("命令规则：{}", json!(rule)));
+    let detail = [
+        params["command"].as_str(),
+        file_paths,
+        params["grantRoot"].as_str(),
+        params
+            .pointer("/networkApprovalContext/host")
+            .and_then(Value::as_str),
+        params["cwd"].as_str(),
+        params["reason"].as_str(),
+        permission_summary.as_deref(),
+        policy_summary.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|text| !text.trim().is_empty())
+    .collect::<Vec<_>>()
+    .join("\n");
+    (
+        RunnerApprovalRequest {
+            approval_id: Uuid::new_v4().to_string(),
+            title: title.into(),
+            detail: (!detail.is_empty()).then_some(detail),
+            options,
+        },
+        CodexApproval {
+            rpc_id: id,
+            permissions,
+            decisions,
+            deny,
+        },
+    )
+}
+
 struct PendingCodexQuestion {
     rpc_id: Value,
     question_id: String,
@@ -332,20 +496,22 @@ fn run_rpc(
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
     let mut steers = SteerRequests::default();
-    let mut pending_question = None;
+    let mut requests = ServerRequests::default();
     let mut result = drive_server(
         request,
         input,
         output,
         control,
         &mut steers,
-        &mut pending_question,
+        &mut requests,
         emit,
     );
-    if let Some(pending) = pending_question {
+    if let Some(pending) = requests.question {
         let resolved = pending.resolve(control, emit);
         result = result.and_then(|outcome| resolved.map(|()| outcome));
     }
+    let cleared = requests.approvals.clear(control, emit);
+    result = result.and_then(|outcome| cleared.map(|()| outcome));
     for steer in steers
         .in_flight
         .into_iter()
@@ -364,7 +530,7 @@ fn drive_server(
     output: mpsc::Receiver<io::Result<String>>,
     control: &RunnerControl,
     steers: &mut SteerRequests,
-    pending_question: &mut Option<PendingCodexQuestion>,
+    requests: &mut ServerRequests,
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
     let cancellation = control.cancellation();
@@ -392,7 +558,7 @@ fn drive_server(
             steers.pending.push_back(steer);
         }
         let cancelled = cancellation.is_cancelled();
-        if let Some(pending) = pending_question.as_ref() {
+        if let Some(pending) = requests.question.as_ref() {
             let response = if cancelled {
                 Some(UserQuestionResponse::Dismissed)
             } else {
@@ -403,11 +569,17 @@ fn drive_server(
                 }
             };
             if let Some(response) = response {
-                pending_question
+                requests
+                    .question
                     .take()
                     .unwrap()
                     .reply(&mut input, response, control, emit)?;
             }
+        }
+        while let Some((approval_id, decision, reply)) = requests.approvals.pop_ready(cancelled) {
+            let sent = reply.reply(&mut input, decision);
+            control.clear_approval(&approval_id);
+            sent.and(emit(RunnerEvent::ApprovalResolved { approval_id }))?;
         }
         if cancelled {
             let Some(turn) = &turn else {
@@ -467,12 +639,12 @@ fn drive_server(
                     send_rpc(&mut input, json!({"id": id, "result": {"answers": {}}}))?;
                     continue;
                 }
-                if let Some(previous) = pending_question.take() {
+                if let Some(previous) = requests.question.take() {
                     previous.reply(&mut input, UserQuestionResponse::Dismissed, control, emit)?;
                 }
                 let question_id = Uuid::new_v4().to_string();
                 let rx = control.register_question(&question_id);
-                *pending_question = Some(PendingCodexQuestion {
+                requests.question = Some(PendingCodexQuestion {
                     rpc_id: id,
                     question_id: question_id.clone(),
                     question_ids: questions
@@ -487,14 +659,35 @@ fn drive_server(
                     questions,
                 }))?;
             }
+            (
+                Some(
+                    method @ ("item/commandExecution/requestApproval"
+                    | "item/fileChange/requestApproval"
+                    | "item/permissions/requestApproval"),
+                ),
+                Some(id),
+            ) => {
+                let paths = turn
+                    .as_ref()
+                    .and_then(|turn| turn.file_changes.get(message.params["itemId"].as_str()?))
+                    .map(String::as_str);
+                let paths = paths.or_else(|| {
+                    (method == "item/fileChange/requestApproval"
+                        && message.params["grantRoot"].is_null())
+                    .then_some(cwd)
+                });
+                let (approval, reply) = approval_request(method, id, &message.params, paths);
+                if request.permission_mode == PermissionMode::CliDefault
+                    && !cancellation.is_cancelled()
+                {
+                    requests.approvals.push(control, approval, reply, emit)?;
+                } else {
+                    // 两种显式沙箱模式均不通过回调提升沙箱权限。
+                    reply.reply(&mut input, ApprovalDecision::Denied)?;
+                }
+            }
             (Some(method), Some(id)) => {
                 let response = match method {
-                    "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                        json!({"id": id, "result": {"decision": "decline"}})
-                    }
-                    "item/permissions/requestApproval" => {
-                        json!({"id": id, "result": {"permissions": {}, "scope": "turn"}})
-                    }
                     "mcpServer/elicitation/request" => {
                         json!({"id": id, "result": {"action": "decline", "content": null, "_meta": null}})
                     }
@@ -503,6 +696,15 @@ fn drive_server(
                     }
                 };
                 send_rpc(&mut input, response)?;
+            }
+            (Some("serverRequest/resolved"), None) => {
+                if let Some(approval_id) = requests
+                    .approvals
+                    .remove(|reply| reply.rpc_id == message.params["requestId"])
+                {
+                    control.clear_approval(&approval_id);
+                    emit(RunnerEvent::ApprovalResolved { approval_id })?;
+                }
             }
             (Some(method), None) => {
                 if let Some(turn) = &mut turn {
@@ -611,17 +813,20 @@ fn send_rpc(input: &mut impl Write, message: Value) -> Result<(), RunnerError> {
 }
 
 fn thread_request(request: &RunnerRequest, cwd: &str) -> Value {
-    let sandbox = match request.access_mode {
-        AccessMode::ReadOnly => "read-only",
-        AccessMode::AutoExecute => "workspace-write",
+    let sandbox = match request.permission_mode {
+        PermissionMode::CliDefault => None,
+        PermissionMode::ReadOnly => Some("read-only"),
+        PermissionMode::AutoExecute => Some("workspace-write"),
     };
     let mut params = json!({
         "cwd": cwd,
         "model": request.model,
-        "approvalPolicy": "never",
-        "sandbox": sandbox,
         "config": {"features": {"default_mode_request_user_input": true}},
     });
+    if let Some(sandbox) = sandbox {
+        params["approvalPolicy"] = json!("never");
+        params["sandbox"] = json!(sandbox);
+    }
     let method = if let Some(id) = &request.external_session_id {
         params["threadId"] = json!(id);
         params["excludeTurns"] = json!(true);
@@ -647,24 +852,28 @@ fn user_input(prompt: &str, images: &[ImageAttachment]) -> Vec<Value> {
 }
 
 fn turn_request(request: &RunnerRequest, cwd: &str, thread_id: &str) -> Value {
-    let sandbox = match request.access_mode {
-        AccessMode::ReadOnly => json!({"type": "readOnly", "networkAccess": false}),
-        AccessMode::AutoExecute => json!({
+    let sandbox = match request.permission_mode {
+        PermissionMode::CliDefault => None,
+        PermissionMode::ReadOnly => Some(json!({"type": "readOnly", "networkAccess": false})),
+        PermissionMode::AutoExecute => Some(json!({
             "type": "workspaceWrite",
             "writableRoots": [],
             "networkAccess": true,
             "excludeTmpdirEnvVar": false,
             "excludeSlashTmp": false
-        }),
+        })),
     };
-    json!({"id": "turn", "method": "turn/start", "params": {
+    let mut params = json!({
         "threadId": thread_id,
         "input": user_input(&request.prompt, &request.images),
         "cwd": cwd,
-        "approvalPolicy": "never",
-        "sandboxPolicy": sandbox,
         "effort": request.thinking_level,
-    }})
+    });
+    if let Some(sandbox) = sandbox {
+        params["approvalPolicy"] = json!("never");
+        params["sandboxPolicy"] = sandbox;
+    }
+    json!({"id": "turn", "method": "turn/start", "params": params})
 }
 
 #[derive(Deserialize)]
@@ -734,6 +943,8 @@ enum Item {
         exit_code: Option<i64>,
     },
     FileChange {
+        #[serde(default)]
+        id: String,
         changes: Vec<FileChange>,
         status: String,
     },
@@ -781,6 +992,7 @@ struct CodexTurn {
     streamed_messages: HashSet<String>,
     streamed_summaries: HashSet<String>,
     changed_files: BTreeSet<String>,
+    file_changes: BTreeMap<String, String>,
     error: Option<String>,
 }
 
@@ -880,13 +1092,23 @@ impl CodexTurn {
                 command,
                 completed.then(|| status == "completed" && exit_code.unwrap_or_default() == 0),
             ),
-            Item::FileChange { changes, status } => {
+            Item::FileChange {
+                id,
+                changes,
+                status,
+            } => {
                 let paths: Vec<_> = changes.into_iter().map(|change| change.path).collect();
                 let ok = completed.then(|| status == "completed");
                 if ok == Some(true) {
                     self.changed_files.extend(paths.iter().cloned());
                 }
-                ("fileChange".into(), paths.join("\n"), ok)
+                let summary = paths.join("\n");
+                if completed {
+                    self.file_changes.remove(&id);
+                } else if !id.is_empty() {
+                    self.file_changes.insert(id, summary.clone());
+                }
+                ("fileChange".into(), summary, ok)
             }
             Item::McpToolCall {
                 server,
