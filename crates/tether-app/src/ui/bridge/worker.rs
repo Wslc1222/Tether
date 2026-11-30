@@ -17,28 +17,22 @@ pub(super) enum ConnectionAction {
 }
 
 pub(super) enum BridgeUpdate {
+    Registry,
     Status(BrainStatus),
     Finished(BrainStatus, ConnectionAction, Result<(), BrainError>),
 }
 
 pub(super) struct BrainWorker {
     pub(super) manager: Arc<BrainManager>,
-    requests: Sender<(&'static str, ConnectionAction)>,
+    requests: Sender<(String, ConnectionAction)>,
 }
 
 impl BrainWorker {
     pub(super) fn start(manager: BrainManager) -> io::Result<BridgeStartup> {
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let manager = Arc::new(manager);
-        let (requests, receive) = unbounded::<(&'static str, ConnectionAction)>();
-        let descriptors = manager.descriptors();
-        for descriptor in &descriptors {
-            if manager.auto_connect(descriptor.id) {
-                requests
-                    .try_send((descriptor.id, ConnectionAction::Reconnect))
-                    .expect("大脑桥接接收端仍然打开");
-            }
-        }
+        let (requests, receive) = unbounded::<(String, ConnectionAction)>();
+        let reconnect = requests.clone();
         let (send, updates) = unbounded();
         let (finished, stopped) = oneshot::channel();
         let background = manager.clone();
@@ -46,26 +40,29 @@ impl BrainWorker {
             .name("tether-brains".into())
             .spawn(move || {
                 runtime.block_on(async move {
-                    for descriptor in descriptors {
-                        let mut status = background
-                            .subscribe_status(descriptor.id)
-                            .expect("已注册的大脑可以订阅状态");
-                        let send = send.clone();
-                        tokio::spawn(async move {
-                            loop {
-                                let snapshot = status.borrow_and_update().clone();
-                                if send.try_send(BridgeUpdate::Status(snapshot)).is_err()
-                                    || status.changed().await.is_err()
-                                {
-                                    break;
-                                }
-                            }
-                        });
-                    }
-
+                    let mut statuses = background.status_events();
+                    let mut adapters = background.subscribe_adapters();
+                    adapters.mark_changed();
+                    let mut known = std::collections::HashSet::new();
                     let mut transitions = JoinSet::new();
                     loop {
                         tokio::select! {
+                            Ok(()) = adapters.changed() => {
+                                for descriptor in background.descriptors() {
+                                    let id = descriptor.id.into_owned();
+                                    if known.insert(id.clone()) && background.auto_connect(&id) {
+                                        let _ = reconnect.try_send((id,ConnectionAction::Reconnect));
+                                    }
+                                }
+                                let _ = send.try_send(BridgeUpdate::Registry);
+                            }
+                            result = statuses.recv() => {
+                                match result {
+                                    Ok(status) => { let _ = send.try_send(BridgeUpdate::Status(status)); }
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => { let _ = send.try_send(BridgeUpdate::Registry); }
+                                    Err(_) => break,
+                                }
+                            }
                             request = receive.recv() => {
                                 let Ok((id, action)) = request else { break };
                                 if receive.is_closed() {
@@ -76,11 +73,11 @@ impl BrainWorker {
                                 transitions.spawn(async move {
                                     let result = match action {
                                         ConnectionAction::Connect | ConnectionAction::Reconnect => {
-                                            manager.connect(id).await
+                                            manager.connect(&id).await
                                         }
-                                        ConnectionAction::Disconnect => manager.disconnect(id).await,
+                                        ConnectionAction::Disconnect => manager.disconnect(&id).await,
                                     };
-                                    let status = manager.subscribe_status(id)
+                                    let status = manager.subscribe_status(&id)
                                         .expect("已注册的大脑可以订阅状态");
                                     let snapshot = status.borrow().clone();
                                     let _ = send.try_send(BridgeUpdate::Finished(
@@ -105,8 +102,8 @@ impl BrainWorker {
         })
     }
 
-    pub(super) fn request(&self, id: &'static str, action: ConnectionAction) -> bool {
-        self.requests.try_send((id, action)).is_ok()
+    pub(super) fn request(&self, id: &str, action: ConnectionAction) -> bool {
+        self.requests.try_send((id.to_owned(), action)).is_ok()
     }
 
     pub(super) fn observe_app_quit(&self, stopped: oneshot::Receiver<()>, cx: &App) {

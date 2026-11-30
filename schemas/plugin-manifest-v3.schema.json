@@ -1,0 +1,318 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tether.local/schemas/plugin-manifest-v3.schema.json",
+  "title": "Tether 插件清单 v3",
+  "description": "plugin.toml 转为 JSON 后的核心子集。启动命令、设置范围、引用和 ID 唯一性由宿主校验。",
+  "type": "object",
+  "properties": {
+    "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
+    "name": {"type": "string", "pattern": "\\S"},
+    "version": {"type": "string", "pattern": "\\S"},
+    "protocol_version": {"const": 3},
+    "entry": {"type": "string", "pattern": "\\S"},
+    "slots": {"type": "array", "items": {"$ref": "#/$defs/Slot"}, "uniqueItems": true},
+    "description": {"type": "string"},
+    "icon": {"type": "string"},
+    "popover_size": {"enum": ["sm", "md", "lg"]},
+    "entries": {
+      "type": "object",
+      "properties": {
+        "composer_footer": {"type": "boolean"},
+        "header_actions": {"type": "array", "items": {"$ref": "#/$defs/HeaderAction"}, "maxItems": 2},
+        "rail": {
+          "type": "object",
+          "properties": {
+            "icon": {"type": "string", "pattern": "\\S"},
+            "label": {"type": "string", "pattern": "\\S"},
+            "target": {"enum": ["main_view", "right_panel"]},
+            "sidebar_mode": {"enum": ["plugin", "sessions", "none"]}
+          },
+          "additionalProperties": false,
+          "required": ["icon", "label", "target"]
+        },
+        "session_tags": {"type": "boolean"},
+        "turn_annotations": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    },
+    "settings": {"type": "array", "items": {"$ref": "#/$defs/SettingField"}, "maxItems": 32},
+    "runners": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
+          "display_name": {"type": "string", "pattern": "\\S"},
+          "models": {"type": "array", "items": {"type": "string", "pattern": "\\S"}, "uniqueItems": true},
+          "default_model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "supports_images": {"type": "boolean"},
+          "supports_account": {"type": "boolean"},
+          "supports_steer": {"type": "boolean"}
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    "mcp": {
+      "type": "object",
+      "properties": {
+        "targets": {
+          "type": "array",
+          "items": {"enum": ["brains", "runners"]},
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "activation": {"enum": ["startup", "on_demand"]},
+    "subscribe": {"type": "array", "items": {"type": "string"}},
+    "rich_blocks": {"type": "array", "items": {"type": "string", "pattern": "\\S"}},
+    "menus": {
+      "type": "object",
+      "properties": {
+        "session": {"type": "array", "items": {"$ref": "#/$defs/MenuItem"}, "maxItems": 8},
+        "message": {"type": "array", "items": {"$ref": "#/$defs/MenuItem"}, "maxItems": 8}
+      },
+      "additionalProperties": false
+    },
+    "brains": {"type": "array", "items": {"$ref": "#/$defs/Brain"}}
+  },
+  "additionalProperties": false,
+  "required": ["id", "name", "version", "protocol_version"],
+  "allOf": [
+    {
+      "if": {"properties": {"slots": {"contains": {"const": "popover"}}}, "required": ["slots"]},
+      "then": {
+        "required": ["entries"],
+        "properties": {
+          "entries": {
+            "required": ["header_actions"],
+            "properties": {
+              "header_actions": {
+                "contains": {
+                  "type": "object",
+                  "required": ["mode"],
+                  "properties": {"mode": {"const": "popover"}}
+                }
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "not": {
+          "required": ["entries"],
+          "properties": {
+            "entries": {
+              "required": ["header_actions"],
+              "properties": {
+                "header_actions": {
+                  "contains": {
+                    "type": "object",
+                    "required": ["mode"],
+                    "properties": {"mode": {"const": "popover"}}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["entries"],
+        "properties": {
+          "entries": {
+            "required": ["rail"],
+            "properties": {"rail": {"required": ["target"], "properties": {"target": {"const": "main_view"}}}}
+          }
+        }
+      },
+      "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "main_view"}}}}
+    },
+    {
+      "if": {
+        "required": ["entries"],
+        "properties": {
+          "entries": {
+            "required": ["rail"],
+            "properties": {"rail": {"required": ["target"], "properties": {"target": {"const": "right_panel"}}}}
+          }
+        }
+      },
+      "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "right_panel"}}}}
+    },
+    {
+      "if": {
+        "required": ["entries"],
+        "properties": {
+          "entries": {
+            "required": ["rail"],
+            "properties": {
+              "rail": {"required": ["sidebar_mode"], "properties": {"sidebar_mode": {"const": "plugin"}}}
+            }
+          }
+        }
+      },
+      "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "left_sidebar"}}}}
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["slots"], "properties": {"slots": {"contains": {"const": "main_view"}}}},
+          {"required": ["slots"], "properties": {"slots": {"contains": {"const": "left_sidebar"}}}}
+        ]
+      },
+      "then": {
+        "required": ["entries"],
+        "properties": {"entries": {"required": ["rail"], "properties": {"rail": {}}}}
+      }
+    },
+    {
+      "if": {"not": {"required": ["entry"]}},
+      "then": {
+        "required": ["brains"],
+        "properties": {
+          "brains": {"minItems": 1, "items": {"properties": {"managed": {"const": false}}}},
+          "slots": {"maxItems": 0},
+          "runners": {"maxItems": 0},
+          "mcp": false
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "Slot": {"enum": ["left_sidebar", "main_view", "popover", "right_panel", "settings_section"]},
+    "HeaderAction": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
+        "icon": {"type": "string", "pattern": "\\S"},
+        "label": {"type": "string", "pattern": "\\S"},
+        "mode": {"enum": ["action", "popover"]}
+      },
+      "additionalProperties": false,
+      "required": ["id", "icon", "label", "mode"]
+    },
+    "SelectOption": {
+      "type": "object",
+      "properties": {"value": {"type": "string", "pattern": "\\S"}, "label": {"type": "string", "pattern": "\\S"}},
+      "additionalProperties": false,
+      "required": ["value", "label"]
+    },
+    "SettingField": {
+      "type": "object",
+      "properties": {
+        "key": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
+        "label": {"type": "string", "pattern": "\\S"},
+        "kind": {
+          "enum": ["text", "textarea", "number", "boolean", "select", "runner", "workspace", "brain"]
+        },
+        "description": {"type": "string"},
+        "secret": {"type": "boolean"},
+        "required": {"type": "boolean"},
+        "default": {},
+        "options": {"type": "array", "items": {"$ref": "#/$defs/SelectOption"}, "minItems": 1, "maxItems": 64},
+        "min": {"type": "number"},
+        "max": {"type": "number"},
+        "step": {"type": "number", "exclusiveMinimum": 0},
+        "placeholder": {"type": "string"}
+      },
+      "additionalProperties": false,
+      "required": ["key", "label", "kind"],
+      "allOf": [
+        {
+          "if": {"required": ["secret"], "properties": {"secret": {"const": true}}},
+          "then": {"properties": {"kind": {"const": "text"}, "default": false}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "number"}}},
+          "then": {"properties": {"default": {"type": "number"}}},
+          "else": {"properties": {"min": false, "max": false, "step": false}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "select"}}},
+          "then": {"required": ["options"], "properties": {"default": {"type": "string", "pattern": "\\S"}}},
+          "else": {"properties": {"options": false}}
+        },
+        {
+          "if": {"properties": {"kind": {"enum": ["runner", "workspace", "brain"]}}},
+          "then": {"properties": {"default": false}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "boolean"}}},
+          "then": {"properties": {"default": {"type": "boolean"}, "placeholder": false}}
+        },
+        {
+          "if": {"properties": {"kind": {"enum": ["text", "textarea"]}}},
+          "then": {"properties": {"default": {"type": "string"}}}
+        }
+      ]
+    },
+    "MenuItem": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
+        "label": {"type": "string", "pattern": "\\S"},
+        "icon": {"type": "string"},
+        "requires_selection": {"type": "boolean"}
+      },
+      "additionalProperties": false,
+      "required": ["id", "label"]
+    },
+    "BrainField": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "label": {"type": "string"},
+        "kind": {"type": "string"},
+        "secret": {"type": "boolean"},
+        "required": {"type": "boolean"},
+        "default": {"type": "string"}
+      },
+      "additionalProperties": false,
+      "required": ["id", "label"]
+    },
+    "WebPresentation": {
+      "type": "object",
+      "properties": {
+        "route_prefix": {"type": "string"},
+        "excluded_routes": {"type": "array", "items": {"type": "string"}},
+        "target": {"type": "string"},
+        "content": {"type": "string"},
+        "required": {"type": "array", "items": {"type": "string"}},
+        "flush_overlay": {"type": "string"},
+        "collapse_variable": {"type": "string"}
+      },
+      "additionalProperties": false,
+      "required": ["target", "content"]
+    },
+    "WebNotification": {
+      "type": "object",
+      "properties": {
+        "busy_selectors": {"type": "array", "items": {"type": "string"}},
+        "latest_message_selectors": {"type": "array", "items": {"type": "string"}},
+        "incoming_message_selectors": {"type": "array", "items": {"type": "string"}},
+        "outgoing_message_selectors": {"type": "array", "items": {"type": "string"}},
+        "message_container_selectors": {"type": "array", "items": {"type": "string"}}
+      },
+      "additionalProperties": false
+    },
+    "Brain": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
+        "display_name": {"type": "string", "pattern": "\\S"},
+        "web_url": {"type": "string"},
+        "fields": {"type": "array", "items": {"$ref": "#/$defs/BrainField"}},
+        "web_presentation": {"$ref": "#/$defs/WebPresentation"},
+        "web_notification": {"$ref": "#/$defs/WebNotification"},
+        "managed": {"type": "boolean"}
+      },
+      "additionalProperties": false,
+      "required": ["id", "display_name"]
+    }
+  }
+}

@@ -12,7 +12,7 @@ fn dot_web_defaults_to_home_with_a_presentation() {
     let adapter = DotBrainAdapter::new(runtime);
     let descriptor = adapter.descriptor();
     let home = "https://chatgpt.com/dots/home";
-    assert_eq!(descriptor.web_url, Some(home));
+    assert_eq!(descriptor.web_url.as_deref(), Some(home));
     assert_eq!(
         descriptor
             .fields
@@ -24,19 +24,24 @@ fn dot_web_defaults_to_home_with_a_presentation() {
     assert_eq!(
         descriptor.web_presentation,
         Some(BrainWebPresentation {
-            route_prefix: Some("/dots/"),
-            excluded_routes: &["/login", "/settings", "/dots/login", "/dots/settings"],
-            target: "aside.app-shell-left-panel",
-            content: "main.thread-pane",
-            required: &[
-                "#app-shell-sidebar > div > nav",
-                "#app-shell-sidebar > div > .sidebar-navigation",
-            ],
-            flush_overlay: Some(concat!(
+            route_prefix: Some(Cow::Borrowed("/dots/")),
+            excluded_routes: Cow::Borrowed(&[
+                Cow::Borrowed("/login"),
+                Cow::Borrowed("/settings"),
+                Cow::Borrowed("/dots/login"),
+                Cow::Borrowed("/dots/settings"),
+            ]),
+            target: Cow::Borrowed("aside.app-shell-left-panel"),
+            content: Cow::Borrowed("main.thread-pane"),
+            required: Cow::Borrowed(&[
+                Cow::Borrowed("#app-shell-sidebar > div > nav"),
+                Cow::Borrowed("#app-shell-sidebar > div > .sidebar-navigation"),
+            ]),
+            flush_overlay: Some(Cow::Borrowed(concat!(
                 "aside.app-shell-left-panel ~ div[aria-hidden=true]",
                 "[class*='PageSurface-'][class*='FullHeightPageSurface-']",
-            )),
-            collapse_variable: Some("--app-shell-navigation-rail-width"),
+            ))),
+            collapse_variable: Some(Cow::Borrowed("--app-shell-navigation-rail-width")),
         })
     );
 }

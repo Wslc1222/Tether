@@ -1,0 +1,2214 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Tether v3 双向 NDJSON 帧",
+  "description": "每行一个 v3 帧。双方使用相同的请求 ID 和响应格式。已列出的操作校验各自的参数，开放方法名支持 HostBridge 转发。",
+  "oneOf": [{"$ref": "#/$defs/Request"}, {"$ref": "#/$defs/Response"}, {"$ref": "#/$defs/Event"}],
+  "allOf": [
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "ui.render"}}},
+          {"required": ["event"], "properties": {"event": {"const": "ui.render"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"slot": {"$ref": "#/$defs/Slot"}, "root": {"$ref": "#/$defs/UiNode"}},
+            "required": ["slot", "root"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "ui.render_patch"}}},
+          {"required": ["event"], "properties": {"event": {"const": "ui.render_patch"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "slot": {"$ref": "#/$defs/Slot"},
+              "key": {"type": "string"},
+              "node": {"$ref": "#/$defs/UiNode"}
+            },
+            "required": ["slot", "key", "node"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "ui.set_status_items"}}},
+          {"required": ["event"], "properties": {"event": {"const": "ui.set_status_items"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"items": {"type": "array", "items": {"$ref": "#/$defs/StatusItem"}, "maxItems": 6}},
+            "required": ["items"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "ui.slot_state"}}},
+          {"required": ["event"], "properties": {"event": {"const": "ui.slot_state"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"slot": {"$ref": "#/$defs/Slot"}, "visible": {"type": "boolean"}},
+            "required": ["slot", "visible"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "events.subscribe"}}},
+          {"required": ["event"], "properties": {"event": {"const": "events.subscribe"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"topics": {"type": "array", "items": {"type": "string"}}},
+            "required": ["topics"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "ui.set_session_tags"}}},
+          {"required": ["event"], "properties": {"event": {"const": "ui.set_session_tags"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {"session_id": {"type": "string"}, "item": {"$ref": "#/$defs/StatusItem"}},
+                  "additionalProperties": false,
+                  "required": ["session_id", "item"]
+                }
+              }
+            },
+            "required": ["tags"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "ui.set_turn_annotations"}}},
+          {"required": ["event"], "properties": {"event": {"const": "ui.set_turn_annotations"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "session_id": {"type": "string"},
+              "request_id": {"type": "string"},
+              "items": {"type": "array", "items": {"$ref": "#/$defs/StatusItem"}, "maxItems": 4}
+            },
+            "required": ["session_id", "request_id", "items"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "app.secrets_get"}}},
+          {"required": ["event"], "properties": {"event": {"const": "app.secrets_get"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "app.secrets_set"}}},
+          {"required": ["event"], "properties": {"event": {"const": "app.secrets_set"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"key": {"type": "string"}, "value": {"type": "string"}},
+            "required": ["key", "value"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "app.secrets_delete"}}},
+          {"required": ["event"], "properties": {"event": {"const": "app.secrets_delete"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "host.init"}}},
+          {"required": ["event"], "properties": {"event": {"const": "host.init"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "protocol_version": {"const": 3},
+              "plugin_id": {"type": "string"},
+              "host_version": {"type": "string"},
+              "data_dir": {"type": "string"},
+              "cache_dir": {"type": "string"},
+              "app": {"$ref": "#/$defs/AppState"},
+              "snapshot": {"$ref": "#/$defs/Snapshot"},
+              "settings": {"type": "object"}
+            },
+            "required": [
+              "protocol_version",
+              "plugin_id",
+              "host_version",
+              "data_dir",
+              "cache_dir",
+              "app",
+              "snapshot",
+              "settings"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "app.changed"}}},
+          {"required": ["event"], "properties": {"event": {"const": "app.changed"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"app": {"$ref": "#/$defs/AppState"}},
+            "required": ["app"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "settings.updated"}}},
+          {"required": ["event"], "properties": {"event": {"const": "settings.updated"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"settings": {"type": "object"}},
+            "required": ["settings"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.add_workspace"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.add_workspace"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "access_mode": {"enum": ["read_only", "auto_execute"]}},
+            "required": ["path"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.remove_workspace"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.remove_workspace"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"workspace_id": {"type": "string"}},
+            "required": ["workspace_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["method"],
+            "properties": {"method": {"const": "core.set_workspace_access_mode"}}
+          },
+          {
+            "required": ["event"],
+            "properties": {"event": {"const": "core.set_workspace_access_mode"}}
+          }
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "workspace_id": {"type": "string"},
+              "access_mode": {"enum": ["read_only", "auto_execute"]}
+            },
+            "required": ["workspace_id", "access_mode"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["method"],
+            "properties": {"method": {"const": "core.set_workspace_default_runner"}}
+          },
+          {
+            "required": ["event"],
+            "properties": {"event": {"const": "core.set_workspace_default_runner"}}
+          }
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"workspace_id": {"type": "string"}, "runner_id": {"type": ["string", "null"]}},
+            "required": ["workspace_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.get_session"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.get_session"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}},
+            "required": ["session_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.create_session"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.create_session"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "workspace_id": {"type": "string"},
+              "runner_id": {"type": "string"},
+              "origin": {"$ref": "#/$defs/Origin"},
+              "title": {"type": "string"},
+              "external_session_id": {"type": ["string", "null"]},
+              "model": {"type": ["string", "null"]},
+              "thinking_level": {"type": ["string", "null"]}
+            },
+            "required": ["workspace_id", "runner_id", "title"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.update_session"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.update_session"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "session_id": {"type": "string"},
+              "title": {"type": ["string", "null"]},
+              "model": {"type": ["string", "null"]},
+              "thinking_level": {"type": ["string", "null"]},
+              "unread": {"type": ["null", "boolean"]}
+            },
+            "required": ["session_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.delete_session"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.delete_session"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}},
+            "required": ["session_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.list_session_events"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.list_session_events"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}},
+            "required": ["session_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.session_timeline"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.session_timeline"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}},
+            "required": ["session_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.session_usage"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.session_usage"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}},
+            "required": ["session_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.send_prompt"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.send_prompt"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "session_id": {"type": "string"},
+              "prompt": {"type": "string"},
+              "sender": {"type": ["string", "null"]},
+              "images": {"type": "array", "items": {"$ref": "#/$defs/ImageAttachment"}}
+            },
+            "required": ["session_id", "prompt"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.submit_follow_up"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.submit_follow_up"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "session_id": {"type": "string"},
+              "prompt": {"type": "string"},
+              "sender": {"type": ["string", "null"]},
+              "images": {"type": "array", "items": {"$ref": "#/$defs/ImageAttachment"}},
+              "mode": {"enum": ["steer", "queue"]}
+            },
+            "required": ["session_id", "prompt"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.list_queue"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.list_queue"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}},
+            "required": ["session_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.remove_queued"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.remove_queued"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}, "queued_id": {"type": "string"}},
+            "required": ["session_id", "queued_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.resume_queue"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.resume_queue"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}},
+            "required": ["session_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.cancel_session"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.cancel_session"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}},
+            "required": ["session_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.cancel_request"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.cancel_request"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"request_id": {"type": "string"}},
+            "required": ["request_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.answer_question"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.answer_question"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "session_id": {"type": "string"},
+              "question_id": {"type": "string"},
+              "answers": {
+                "anyOf": [{"type": "null"}, {"type": "array", "items": {"$ref": "#/$defs/QuestionAnswer"}}]
+              }
+            },
+            "required": ["session_id", "question_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.respond_approval"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.respond_approval"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "session_id": {"type": "string"},
+              "approval_id": {"type": "string"},
+              "option_id": {"type": ["string", "null"]}
+            },
+            "required": ["session_id", "approval_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.set_permission_mode"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.set_permission_mode"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"mode": {"enum": ["read_only", "auto_execute", "cli_default"]}},
+            "required": ["mode"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["method"],
+            "properties": {"method": {"const": "core.terminal_handoff_command"}}
+          },
+          {
+            "required": ["event"],
+            "properties": {"event": {"const": "core.terminal_handoff_command"}}
+          }
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}},
+            "required": ["session_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.refresh_account"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.refresh_account"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"runner_id": {"type": "string"}},
+            "required": ["runner_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "runner.detect"}}},
+          {"required": ["event"], "properties": {"event": {"const": "runner.detect"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"runner_id": {"type": "string"}},
+            "required": ["runner_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "runner.probe_account"}}},
+          {"required": ["event"], "properties": {"event": {"const": "runner.probe_account"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"runner_id": {"type": "string"}},
+            "required": ["runner_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "runner.terminal_handoff"}}},
+          {"required": ["event"], "properties": {"event": {"const": "runner.terminal_handoff"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"runner_id": {"type": "string"}, "external_session_id": {"type": "string"}},
+            "required": ["runner_id", "external_session_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "runner.run_turn"}}},
+          {"required": ["event"], "properties": {"event": {"const": "runner.run_turn"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"runner_id": {"type": "string"}, "request": {"$ref": "#/$defs/RunnerRequest"}},
+            "required": ["runner_id", "request"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "runner.cancel_turn"}}},
+          {"required": ["event"], "properties": {"event": {"const": "runner.cancel_turn"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "runner_id": {"type": "string"},
+              "session_id": {"type": "string"},
+              "request_id": {"type": "string"}
+            },
+            "required": ["runner_id", "session_id", "request_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "runner.steer"}}},
+          {"required": ["event"], "properties": {"event": {"const": "runner.steer"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "runner_id": {"type": "string"},
+              "session_id": {"type": "string"},
+              "request_id": {"type": "string"},
+              "steer": {
+                "type": "object",
+                "properties": {
+                  "sender": {"type": "string"},
+                  "prompt": {"type": "string"},
+                  "images": {"type": "array", "items": {"$ref": "#/$defs/ImageAttachment"}}
+                },
+                "additionalProperties": false,
+                "required": ["sender", "prompt"]
+              }
+            },
+            "required": ["runner_id", "session_id", "request_id", "steer"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "runner.turn_event"}}},
+          {"required": ["event"], "properties": {"event": {"const": "runner.turn_event"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "runner_id": {"type": "string"},
+              "session_id": {"type": "string"},
+              "request_id": {"type": "string"},
+              "event": {"$ref": "#/$defs/PluginRunnerEvent"}
+            },
+            "required": ["runner_id", "session_id", "request_id", "event"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "runner.control_response"}}},
+          {"required": ["event"], "properties": {"event": {"const": "runner.control_response"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "runner_id": {"type": "string"},
+              "session_id": {"type": "string"},
+              "request_id": {"type": "string"},
+              "response": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "type": {"const": "question"},
+                      "question_id": {"type": "string"},
+                      "answers": {
+                        "anyOf": [
+                          {"type": "null"},
+                          {"type": "array", "items": {"$ref": "#/$defs/QuestionAnswer"}}
+                        ]
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": ["type", "question_id"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "type": {"const": "approval"},
+                      "approval_id": {"type": "string"},
+                      "option_id": {"type": ["string", "null"]}
+                    },
+                    "additionalProperties": false,
+                    "required": ["type", "approval_id"]
+                  }
+                ]
+              }
+            },
+            "required": ["runner_id", "session_id", "request_id", "response"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "ui.render_block"}}},
+          {"required": ["event"], "properties": {"event": {"const": "ui.render_block"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"language": {"type": "string"}, "code": {"type": "string"}},
+            "required": ["language", "code"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "ui.action"}}},
+          {"required": ["event"], "properties": {"event": {"const": "ui.action"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "action_id": {"type": "string"},
+              "payload": {},
+              "source": {"type": "string"},
+              "slot": {"anyOf": [{"$ref": "#/$defs/Slot"}, {"type": "null"}]}
+            },
+            "required": ["action_id", "payload", "source", "slot"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "mcp.call_tool"}}},
+          {"required": ["event"], "properties": {"event": {"const": "mcp.call_tool"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "call_id": {"type": "string"},
+              "caller": {"type": "string"},
+              "tool_name": {"type": "string"},
+              "arguments": {"type": "object"}
+            },
+            "required": ["call_id", "caller", "tool_name", "arguments"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "mcp.cancel_tool"}}},
+          {"required": ["event"], "properties": {"event": {"const": "mcp.cancel_tool"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {"type": "object", "properties": {"call_id": {"type": "string"}}, "required": ["call_id"]}
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "mcp.read_resource"}}},
+          {"required": ["event"], "properties": {"event": {"const": "mcp.read_resource"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"caller": {"type": "string"}, "uri": {"type": "string"}},
+            "required": ["caller", "uri"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "mcp.register_tools"}}},
+          {"required": ["event"], "properties": {"event": {"const": "mcp.register_tools"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "tools": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+                    "description": {"type": "string", "pattern": "\\S", "maxLength": 2048},
+                    "input_schema": {
+                      "required": ["type"],
+                      "properties": {"type": {"const": "object"}},
+                      "type": "object"
+                    },
+                    "timeout_ms": {"type": ["integer", "null"], "minimum": 1000, "maximum": 600000},
+                    "targets": {
+                      "anyOf": [
+                        {"type": "array", "items": {"enum": ["brains", "runners"]}},
+                        {"type": "null"}
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": ["name", "description", "input_schema"]
+                }
+              }
+            },
+            "required": ["tools"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "mcp.register_resources"}}},
+          {"required": ["event"], "properties": {"event": {"const": "mcp.register_resources"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "resources": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "uri": {"type": "string", "pattern": "\\S"},
+                    "name": {"type": "string", "pattern": "\\S"},
+                    "description": {"type": ["string", "null"]},
+                    "mime_type": {"type": ["string", "null"]},
+                    "targets": {
+                      "anyOf": [
+                        {"type": "array", "items": {"enum": ["brains", "runners"]}},
+                        {"type": "null"}
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": ["uri", "name"]
+                }
+              }
+            },
+            "required": ["resources"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "mcp.tool_progress"}}},
+          {"required": ["event"], "properties": {"event": {"const": "mcp.tool_progress"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "call_id": {"type": "string"},
+              "progress": {"type": "number"},
+              "total": {"type": ["null", "number"]},
+              "message": {"type": ["string", "null"]}
+            },
+            "required": ["call_id", "progress"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.session_updated"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.session_updated"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session": {"$ref": "#/$defs/SessionSummary"}},
+            "required": ["session"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.session_deleted"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.session_deleted"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}},
+            "required": ["session_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.usage_updated"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.usage_updated"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}, "usage": {"$ref": "#/$defs/SessionUsage"}},
+            "required": ["session_id", "usage"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.runners_updated"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.runners_updated"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"runners": {"type": "array", "items": {"$ref": "#/$defs/Runner"}}},
+            "required": ["runners"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.account_updated"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.account_updated"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"account": {"$ref": "#/$defs/Account"}},
+            "required": ["account"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.workspace_changed"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.workspace_changed"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"workspaces": {"type": "array", "items": {"$ref": "#/$defs/Workspace"}}},
+            "required": ["workspaces"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["method"],
+            "properties": {"method": {"const": "core.request_persistence_failed"}}
+          },
+          {
+            "required": ["event"],
+            "properties": {"event": {"const": "core.request_persistence_failed"}}
+          }
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "session_id": {"type": "string"},
+              "request_id": {"type": "string"},
+              "message": {"type": "string"}
+            },
+            "required": ["session_id", "request_id", "message"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.queue_start_failed"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.queue_start_failed"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}, "message": {"type": "string"}},
+            "required": ["session_id", "message"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.queue_updated"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.queue_updated"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "session_id": {"type": "string"},
+              "queued": {"type": "array", "items": {"type": "object"}}
+            },
+            "required": ["session_id", "queued"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.question_updated"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.question_updated"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}, "question": {"type": ["object", "null"]}},
+            "required": ["session_id", "question"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.approval_updated"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.approval_updated"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}, "approval": {"type": ["object", "null"]}},
+            "required": ["session_id", "approval"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.session_event"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.session_event"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"event": {"type": "object", "required": ["id", "session_id", "timestamp_ms", "kind"]}},
+            "required": ["event"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "app.log"}}},
+          {"required": ["event"], "properties": {"event": {"const": "app.log"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"level": {"type": "string"}, "message": {"type": "string"}},
+            "required": ["level", "message"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "ui.set_badge"}}},
+          {"required": ["event"], "properties": {"event": {"const": "ui.set_badge"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "target": {"enum": ["rail", "header"]},
+              "action_id": {"type": ["null", "string"]},
+              "dot": {"type": "boolean"},
+              "count": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+            },
+            "required": ["target"],
+            "if": {"properties": {"target": {"const": "header"}}},
+            "then": {"required": ["action_id"], "properties": {"action_id": {"type": "string"}}}
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "UiNode": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "row"},
+            "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "children"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "column"},
+            "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "children"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "grid"},
+            "columns": {"type": "integer", "minimum": 1, "maximum": 4},
+            "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "columns", "children"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "card"},
+            "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+            "title": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "subtitle": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "children"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "section"},
+            "title": {"type": "string"},
+            "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "title", "children"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "tabs"},
+            "tabs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {"type": "string"},
+                  "label": {"type": "string"},
+                  "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}}
+                },
+                "additionalProperties": false,
+                "required": ["id", "label", "children"]
+              }
+            },
+            "active_tab": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "tabs"]
+        },
+        {
+          "type": "object",
+          "properties": {"kind": {"const": "divider"}, "key": {"type": ["string", "null"]}},
+          "additionalProperties": false,
+          "required": ["kind"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "spacer"},
+            "size": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "text"},
+            "value": {"type": "string"},
+            "style": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "value"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "badge"},
+            "label": {"type": "string"},
+            "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "icon": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "label"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "stat"},
+            "label": {"type": "string"},
+            "value": {"type": "string"},
+            "unit": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "hint": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "label", "value"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "progress"},
+            "value": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"type": "null"}]},
+            "label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "value_label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "key_value"},
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "key": {"type": "string"},
+                  "value": {"type": "string"},
+                  "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                  "mono": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}
+                },
+                "additionalProperties": false,
+                "required": ["key", "value"]
+              }
+            },
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "items"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "markdown"},
+            "content": {"type": "string"},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "content"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "code"},
+            "content": {"type": "string"},
+            "language": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "content"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "table"},
+            "columns": {"type": "array", "items": {"type": "string"}},
+            "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "columns", "rows"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "log_list"},
+            "entries": {"type": "array", "items": {"type": "string"}},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "entries"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "empty_state"},
+            "title": {"type": "string"},
+            "description": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "title"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "button"},
+            "label": {"type": "string"},
+            "action_id": {"type": "string"},
+            "payload": {},
+            "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "disabled": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "label", "action_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "input"},
+            "value": {"type": "string"},
+            "action_id": {"type": "string"},
+            "placeholder": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "value", "action_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "select"},
+            "action_id": {"type": "string"},
+            "options": {"type": "array", "items": {"$ref": "#/$defs/SelectOption"}},
+            "selected": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "placeholder": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "action_id", "options"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "switch"},
+            "label": {"type": "string"},
+            "checked": {"type": "boolean"},
+            "action_id": {"type": "string"},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "label", "checked", "action_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "segmented"},
+            "options": {"type": "array", "items": {"$ref": "#/$defs/SelectOption"}},
+            "action_id": {"type": "string"},
+            "selected": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "options", "action_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "scroll"},
+            "key": {"type": ["string", "null"]},
+            "direction": {"type": ["string", "null"]},
+            "max_height": {"type": ["null", "number"]},
+            "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "children"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "collapsible"},
+            "key": {"type": ["string", "null"]},
+            "title": {"type": "string"},
+            "default_open": {"type": "boolean"},
+            "badge": {"type": ["string", "null"]},
+            "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "title", "children"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "list"},
+            "key": {"type": ["string", "null"]},
+            "items": {"type": "array", "items": {"$ref": "#/$defs/ListItem"}}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "items"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "textarea"},
+            "key": {"type": ["string", "null"]},
+            "value": {"type": "string"},
+            "action_id": {"type": "string"},
+            "placeholder": {"type": ["string", "null"]},
+            "label": {"type": ["string", "null"]},
+            "rows": {"type": ["integer", "null"], "minimum": 0, "maximum": 255}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "value", "action_id"]
+        }
+      ]
+    },
+    "SelectOption": {
+      "type": "object",
+      "properties": {"value": {"type": "string"}, "label": {"type": "string"}},
+      "additionalProperties": false,
+      "required": ["value", "label"]
+    },
+    "StatusItem": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "label": {"type": "string"},
+        "icon": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "tooltip": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "action_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "payload": {}
+      },
+      "additionalProperties": false,
+      "required": ["id", "label"]
+    },
+    "Slot": {"enum": ["left_sidebar", "main_view", "popover", "right_panel", "settings_section"]},
+    "ListItem": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "title": {"type": "string"},
+        "subtitle": {"type": ["string", "null"]},
+        "icon": {"type": ["string", "null"]},
+        "badge": {"type": ["string", "null"]},
+        "tone": {"type": ["string", "null"]},
+        "selected": {"type": "boolean"},
+        "action_id": {"type": ["string", "null"]},
+        "payload": {}
+      },
+      "additionalProperties": false,
+      "required": ["id", "title"]
+    },
+    "RpcId": {
+      "oneOf": [
+        {"type": "string"},
+        {"type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807}
+      ]
+    },
+    "RpcError": {
+      "type": "object",
+      "properties": {"code": {"type": "string"}, "message": {"type": "string"}},
+      "additionalProperties": false,
+      "required": ["code", "message"]
+    },
+    "Request": {
+      "type": "object",
+      "properties": {"id": {"$ref": "#/$defs/RpcId"}, "method": {"type": "string"}, "params": {}},
+      "additionalProperties": false,
+      "required": ["id", "method"]
+    },
+    "Response": {
+      "type": "object",
+      "properties": {
+        "id": {"$ref": "#/$defs/RpcId"},
+        "ok": {"type": "boolean"},
+        "result": {},
+        "error": {"anyOf": [{"$ref": "#/$defs/RpcError"}, {"type": "null"}]}
+      },
+      "additionalProperties": false,
+      "required": ["id", "ok"]
+    },
+    "Event": {
+      "type": "object",
+      "properties": {"event": {"type": "string"}, "params": {}},
+      "additionalProperties": false,
+      "required": ["event"]
+    },
+    "AppState": {
+      "type": "object",
+      "properties": {
+        "theme": {"enum": ["light", "dark"]},
+        "active_session_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "active_view": {"type": ["string", "null"]},
+        "active_workspace_id": {"type": ["string", "null"]}
+      },
+      "additionalProperties": false,
+      "required": ["theme"]
+    },
+    "SessionSummary": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "title": {"type": "string"},
+        "workspace_id": {"type": "string"},
+        "runner_id": {"type": "string"},
+        "origin": {"$ref": "#/$defs/Origin"},
+        "has_brain_prompt": {"type": "boolean"},
+        "status": {"enum": ["idle", "running", "completed", "failed", "cancelled"]},
+        "unread": {"type": "boolean"},
+        "created_at_ms": {"type": "integer"},
+        "updated_at_ms": {"type": "integer"},
+        "model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "thinking_level": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "usage": {"anyOf": [{"$ref": "#/$defs/SessionUsage"}, {"type": "null"}]},
+        "external_session_id": {"type": ["string", "null"]}
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "workspace_id",
+        "runner_id",
+        "origin",
+        "has_brain_prompt",
+        "status",
+        "unread",
+        "created_at_ms",
+        "updated_at_ms"
+      ]
+    },
+    "Runner": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "display_name": {"type": "string"},
+        "available": {"type": "boolean"},
+        "detected_models": {"type": "array", "items": {"type": "string"}},
+        "binary_path": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "default_model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "default_thinking_level": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "thinking_levels": {"type": "array", "items": {"type": "string"}},
+        "model_thinking_levels": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
+        "supports_images": {"type": "boolean"},
+        "supports_steer": {"type": "boolean"},
+        "brand": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "icon_svg": {"type": "string"},
+                "accent_light": {"type": "integer", "minimum": 0},
+                "accent_dark": {"type": "integer", "minimum": 0}
+              },
+              "additionalProperties": false,
+              "required": ["icon_svg", "accent_light", "accent_dark"]
+            },
+            {"type": "null"}
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": ["id", "display_name", "available", "detected_models"]
+    },
+    "Account": {
+      "type": "object",
+      "properties": {
+        "runner_id": {"type": "string"},
+        "state": {"enum": ["ok", "signed_out", "unsupported", "error", "unknown"]},
+        "limits": {"type": "array", "items": {"$ref": "#/$defs/AccountLimit"}},
+        "plan": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {"id": {"type": "string"}, "label": {"type": "string"}},
+              "additionalProperties": false,
+              "required": ["id", "label"]
+            },
+            {"type": "null"}
+          ]
+        },
+        "updated_at_ms": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+        "message": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+      },
+      "additionalProperties": false,
+      "required": ["runner_id", "state", "limits"]
+    },
+    "Workspace": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "name": {"type": "string"},
+        "path": {"type": "string"},
+        "access_mode": {"enum": ["read_only", "auto_execute"]},
+        "default_runner": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+      },
+      "additionalProperties": false,
+      "required": ["id", "name", "path", "access_mode"]
+    },
+    "Origin": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {"type": {"const": "local"}},
+          "additionalProperties": false,
+          "required": ["type"]
+        },
+        {
+          "type": "object",
+          "properties": {"type": {"const": "brain"}, "brain_id": {"type": "string"}},
+          "additionalProperties": false,
+          "required": ["type", "brain_id"]
+        }
+      ]
+    },
+    "TokenBreakdown": {
+      "type": "object",
+      "properties": {
+        "input_tokens": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+        "cached_input_tokens": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+        "cache_write_tokens": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+        "output_tokens": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+        "reasoning_tokens": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+        "total_tokens": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]}
+      },
+      "additionalProperties": false
+    },
+    "AccountLimit": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "label": {"type": "string"},
+        "reached": {"type": "boolean"},
+        "used_percent": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+        "used": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+        "limit": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+        "unit": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "window_minutes": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+        "resets_at_ms": {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+      },
+      "additionalProperties": false,
+      "required": ["id", "label", "reached"]
+    },
+    "ContextUsage": {
+      "type": "object",
+      "properties": {
+        "used_tokens": {"type": "integer", "minimum": 0},
+        "window_tokens": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]}
+      },
+      "additionalProperties": false,
+      "required": ["used_tokens"]
+    },
+    "SessionUsage": {
+      "type": "object",
+      "properties": {
+        "updated_at_ms": {"type": "integer"},
+        "model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "context": {"anyOf": [{"$ref": "#/$defs/ContextUsage"}, {"type": "null"}]},
+        "last_turn": {"anyOf": [{"$ref": "#/$defs/TokenBreakdown"}, {"type": "null"}]},
+        "session_total": {"anyOf": [{"$ref": "#/$defs/TokenBreakdown"}, {"type": "null"}]}
+      },
+      "additionalProperties": false,
+      "required": ["updated_at_ms"]
+    },
+    "ImageAttachment": {
+      "type": "object",
+      "properties": {
+        "path": {"type": "string"},
+        "mime_type": {"type": "string"},
+        "name": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+      },
+      "additionalProperties": false,
+      "required": ["path", "mime_type"]
+    },
+    "RunnerRequest": {
+      "type": "object",
+      "properties": {
+        "request_id": {"type": "string"},
+        "session_id": {"type": "string"},
+        "external_session_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "workspace_path": {"type": "string"},
+        "access_mode": {"enum": ["read_only", "auto_execute"]},
+        "permission_mode": {"enum": ["cli_default", "read_only", "auto_execute"]},
+        "prompt": {"type": "string"},
+        "images": {"type": "array", "items": {"$ref": "#/$defs/ImageAttachment"}},
+        "model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "thinking_level": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+      },
+      "required": ["session_id", "request_id", "workspace_path", "access_mode", "prompt"],
+      "additionalProperties": false
+    },
+    "QuestionAnswer": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "selected": {"type": "array", "items": {"type": "string"}},
+        "custom_text": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+      },
+      "required": ["id"],
+      "additionalProperties": false
+    },
+    "QuestionRequest": {
+      "type": "object",
+      "properties": {
+        "question_id": {"type": "string"},
+        "message": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "questions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {"type": "string"},
+              "header": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+              "prompt": {"type": "string"},
+              "options": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "value": {"type": "string"},
+                    "label": {"type": "string"},
+                    "description": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+                  },
+                  "required": ["value", "label"],
+                  "additionalProperties": false
+                }
+              },
+              "multi_select": {"type": "boolean"},
+              "allow_custom": {"type": "boolean"},
+              "secret": {"type": "boolean"}
+            },
+            "required": ["id", "prompt"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["question_id", "questions"],
+      "additionalProperties": false
+    },
+    "ApprovalRequest": {
+      "type": "object",
+      "properties": {
+        "approval_id": {"type": "string"},
+        "title": {"type": "string"},
+        "detail": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}, "label": {"type": "string"}, "allow": {"type": "boolean"}},
+            "required": ["id", "label", "allow"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["approval_id", "title", "options"],
+      "additionalProperties": false
+    },
+    "PluginRunnerEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {"type": {"const": "external_session_id"}, "external_session_id": {"type": "string"}},
+          "required": ["type", "external_session_id"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {"type": {"const": "thought_delta"}, "text": {"type": "string"}},
+          "required": ["type", "text"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {"type": {"const": "assistant_delta"}, "text": {"type": "string"}},
+          "required": ["type", "text"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {"const": "tool_call"},
+            "tool_name": {"type": "string"},
+            "summary": {"type": "string"},
+            "ok": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}
+          },
+          "required": ["type", "tool_name", "summary"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {"const": "resolved_options"},
+            "model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "thinking_level": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+          },
+          "required": ["type"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {"type": {"const": "usage_updated"}, "usage": {"$ref": "#/$defs/SessionUsage"}},
+          "required": ["type", "usage"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {"type": {"const": "account_updated"}, "account": {"$ref": "#/$defs/Account"}},
+          "required": ["type", "account"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {"type": {"const": "question_requested"}, "question": {"$ref": "#/$defs/QuestionRequest"}},
+          "required": ["type", "question"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {"type": {"const": "approval_requested"}, "approval": {"$ref": "#/$defs/ApprovalRequest"}},
+          "required": ["type", "approval"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {"const": "completed"},
+            "summary": {"type": "string"},
+            "changed_files": {"type": "array", "items": {"type": "string"}}
+          },
+          "required": ["type", "summary"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {"type": {"const": "failed"}, "message": {"type": "string"}},
+          "required": ["type", "message"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {"type": {"const": "cancelled"}},
+          "required": ["type"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {"const": "steer_accepted"},
+            "steer": {
+              "type": "object",
+              "properties": {
+                "sender": {"type": "string"},
+                "prompt": {"type": "string"},
+                "images": {"type": "array", "items": {"$ref": "#/$defs/ImageAttachment"}}
+              },
+              "additionalProperties": false,
+              "required": ["sender", "prompt"]
+            }
+          },
+          "additionalProperties": false,
+          "required": ["type", "steer"]
+        }
+      ]
+    },
+    "Snapshot": {
+      "type": "object",
+      "properties": {
+        "sessions": {"type": "array", "items": {"$ref": "#/$defs/SessionSummary"}},
+        "accounts": {"type": "array", "items": {"$ref": "#/$defs/Account"}},
+        "workspaces": {"type": "array", "items": {"$ref": "#/$defs/Workspace"}},
+        "runners": {"type": "array", "items": {"$ref": "#/$defs/Runner"}}
+      },
+      "additionalProperties": false,
+      "required": ["sessions", "accounts", "workspaces", "runners"]
+    }
+  },
+  "$id": "https://tether.local/schemas/plugin-protocol-v3.schema.json"
+}

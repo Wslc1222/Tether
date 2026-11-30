@@ -1,6 +1,6 @@
 use crate::{
-    is_local_prompt_sender,
     runners::{shell_quote, AgyRunner, CodexRunner},
+    session::is_brain_prompt_sender,
     storage::now_ms,
     AccessMode, AccountState, AgentRunner, ApprovalDecision, EventBus, ImageAttachment,
     PendingApproval, PendingUserQuestion, PermissionMode, RunnerAccountInfo, RunnerBrand,
@@ -24,6 +24,18 @@ use uuid::Uuid;
 #[cfg(test)]
 mod tests;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionUpdate {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub model: Option<Option<String>>,
+    #[serde(default)]
+    pub thinking_level: Option<Option<String>>,
+    #[serde(default)]
+    pub unread: Option<bool>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FollowUpMode {
@@ -42,7 +54,8 @@ pub struct QueuedPrompt {
     pub images: Vec<ImageAttachment>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum FollowUpOutcome {
     Started { request_id: String },
     Steered { request_id: String },
@@ -104,14 +117,19 @@ pub enum RuntimeError {
 #[derive(Clone)]
 pub struct TetherRuntime {
     inner: Arc<RuntimeInner>,
+    pub brain_tools: Arc<crate::brain_tools::BrainTools>,
 }
 
 struct RuntimeInner {
     state: Mutex<RuntimeState>,
-    runners: Mutex<BTreeMap<&'static str, Arc<dyn AgentRunner>>>,
+    runners: Mutex<BTreeMap<String, RegisteredRunner>>,
     bus: EventBus,
-    runner_info: Mutex<Vec<RunnerInfo>>,
-    accounts: Mutex<BTreeMap<String, AccountCache>>,
+}
+
+struct RegisteredRunner {
+    runner: Arc<dyn AgentRunner>,
+    info: Option<RunnerInfo>,
+    account: AccountCache,
 }
 
 #[derive(Default)]
@@ -147,6 +165,7 @@ impl TetherRuntime {
         store.recover_interrupted_sessions()?;
         let usages = store.session_usages()?;
         Ok(Self {
+            brain_tools: Arc::default(),
             inner: Arc::new(RuntimeInner {
                 state: Mutex::new(RuntimeState {
                     store,
@@ -157,8 +176,6 @@ impl TetherRuntime {
                 }),
                 runners: Mutex::default(),
                 bus: EventBus::default(),
-                runner_info: Mutex::default(),
-                accounts: Mutex::default(),
             }),
         })
     }
@@ -178,20 +195,70 @@ impl TetherRuntime {
     }
 
     pub fn register_runner(&self, runner: Arc<dyn AgentRunner>) {
-        let id = runner.id();
-        self.inner
-            .accounts
-            .lock()
-            .unwrap()
-            .entry(id.into())
-            .or_insert_with(|| AccountCache {
-                info: RunnerAccountInfo {
-                    runner_id: id.into(),
-                    ..RunnerAccountInfo::default()
+        self.install_runner(runner, None);
+    }
+
+    /// 描述符已探测的执行器可立即在宿主中使用。
+    pub fn register_available_runner(&self, runner: Arc<dyn AgentRunner>, info: RunnerInfo) {
+        let id = info.id.clone();
+        let available = info.available;
+        self.install_runner(runner, Some(info));
+        if available {
+            let runtime = self.clone();
+            thread::spawn(move || runtime.refresh_account(&id));
+        }
+    }
+
+    fn install_runner(&self, runner: Arc<dyn AgentRunner>, info: Option<RunnerInfo>) {
+        let id = runner.id().to_owned();
+        let mut runners = self.inner.runners.lock().unwrap();
+        let publish_added = info.is_some();
+        let previous = runners.insert(
+            id.clone(),
+            RegisteredRunner {
+                runner,
+                info,
+                account: AccountCache {
+                    info: RunnerAccountInfo {
+                        runner_id: id,
+                        ..RunnerAccountInfo::default()
+                    },
+                    ..AccountCache::default()
                 },
-                ..AccountCache::default()
-            });
-        self.inner.runners.lock().unwrap().insert(id, runner);
+            },
+        );
+        if publish_added || previous.is_some_and(|entry| entry.info.is_some()) {
+            self.inner
+                .bus
+                .publish(RuntimeEvent::RunnerListUpdated(Self::runner_infos(
+                    &runners,
+                )));
+        }
+    }
+
+    /// 旧进程清理时只移除自己登记的实例。已开始的请求持有其独立 Arc。
+    pub fn unregister_runner(&self, runner: &Arc<dyn AgentRunner>) -> bool {
+        let mut runners = self.inner.runners.lock().unwrap();
+        if !runners
+            .get(runner.id())
+            .is_some_and(|entry| Arc::ptr_eq(&entry.runner, runner))
+        {
+            return false;
+        }
+        runners.remove(runner.id());
+        self.inner
+            .bus
+            .publish(RuntimeEvent::RunnerListUpdated(Self::runner_infos(
+                &runners,
+            )));
+        true
+    }
+
+    fn runner_infos(runners: &BTreeMap<String, RegisteredRunner>) -> Vec<RunnerInfo> {
+        runners
+            .values()
+            .filter_map(|entry| entry.info.clone())
+            .collect()
     }
 
     pub fn register_default_runners(&self) {
@@ -206,7 +273,7 @@ impl TetherRuntime {
             .lock()
             .unwrap()
             .iter()
-            .filter_map(|(&id, runner)| runner.brand().map(|brand| (id.into(), brand)))
+            .filter_map(|(id, entry)| entry.runner.brand().map(|brand| (id.clone(), brand)))
             .collect()
     }
 
@@ -218,13 +285,31 @@ impl TetherRuntime {
             .lock()
             .unwrap()
             .values()
-            .cloned()
+            .map(|entry| entry.runner.clone())
             .collect();
-        let info: Vec<_> = runners.iter().map(|runner| runner.detect()).collect();
-        *self.inner.runner_info.lock().unwrap() = info.clone();
-        self.inner
-            .bus
-            .publish(RuntimeEvent::RunnerListUpdated(info.clone()));
+        let detected = runners
+            .into_iter()
+            .map(|runner| {
+                let info = runner.detect();
+                (runner, info)
+            })
+            .collect::<Vec<_>>();
+        let info = {
+            let mut registry = self.inner.runners.lock().unwrap();
+            for (runner, info) in detected {
+                if let Some(entry) = registry
+                    .get_mut(runner.id())
+                    .filter(|entry| Arc::ptr_eq(&entry.runner, &runner))
+                {
+                    entry.info = Some(info);
+                }
+            }
+            let info = Self::runner_infos(&registry);
+            self.inner
+                .bus
+                .publish(RuntimeEvent::RunnerListUpdated(info.clone()));
+            info
+        };
         for runner in info.iter().filter(|runner| runner.available) {
             let runtime = self.clone();
             let id = runner.id.clone();
@@ -234,7 +319,7 @@ impl TetherRuntime {
     }
 
     pub fn runners(&self) -> Vec<RunnerInfo> {
-        self.inner.runner_info.lock().unwrap().clone()
+        Self::runner_infos(&self.inner.runners.lock().unwrap())
     }
 
     pub fn session_usage(&self, session_id: &str) -> Option<SessionUsage> {
@@ -253,26 +338,26 @@ impl TetherRuntime {
 
     pub fn accounts(&self) -> Vec<RunnerAccountInfo> {
         self.inner
-            .accounts
+            .runners
             .lock()
             .unwrap()
             .values()
-            .map(|entry| entry.info.clone())
+            .map(|entry| entry.account.info.clone())
             .collect()
     }
 
     pub fn refresh_account(&self, runner_id: &str) -> RunnerAccountInfo {
-        let Ok(runner) = self.runner(runner_id) else {
-            return RunnerAccountInfo {
-                runner_id: runner_id.into(),
-                state: AccountState::Error,
-                message: Some("执行器未注册".into()),
-                ..RunnerAccountInfo::default()
+        let (runner, initial) = {
+            let mut registry = self.inner.runners.lock().unwrap();
+            let Some(registered) = registry.get_mut(runner_id) else {
+                return RunnerAccountInfo {
+                    runner_id: runner_id.into(),
+                    state: AccountState::Error,
+                    message: Some("执行器未注册".into()),
+                    ..RunnerAccountInfo::default()
+                };
             };
-        };
-        let initial = {
-            let mut accounts = self.inner.accounts.lock().unwrap();
-            let entry = accounts.get_mut(runner_id).expect("执行器已有账号缓存");
+            let entry = &mut registered.account;
             if entry.probing
                 || entry
                     .last_probe
@@ -281,7 +366,7 @@ impl TetherRuntime {
                 return entry.info.clone();
             }
             entry.probing = true;
-            entry.info.updated_at_ms
+            (registered.runner.clone(), entry.info.updated_at_ms)
         };
         let probed = panic::catch_unwind(AssertUnwindSafe(|| runner.probe_account()));
         let state = match &probed {
@@ -295,8 +380,14 @@ impl TetherRuntime {
             ..RunnerAccountInfo::default()
         });
 
-        let mut accounts = self.inner.accounts.lock().unwrap();
-        let entry = accounts.get_mut(runner_id).expect("执行器已有账号缓存");
+        let mut registry = self.inner.runners.lock().unwrap();
+        let Some(registered) = registry.get_mut(runner_id) else {
+            return info;
+        };
+        if !Arc::ptr_eq(&registered.runner, &runner) {
+            return registered.account.info.clone();
+        }
+        let entry = &mut registered.account;
         entry.last_probe = Some(Instant::now());
         entry.probing = false;
         if entry.info.updated_at_ms == initial || entry.info.state != AccountState::Ok {
@@ -405,25 +496,40 @@ impl TetherRuntime {
         model: Option<String>,
         thinking_level: Option<String>,
     ) -> Result<Session, RuntimeError> {
+        self.create_session_with_external_id(
+            workspace_id,
+            runner_id,
+            origin,
+            title,
+            None,
+            model,
+            thinking_level,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_with_external_id(
+        &self,
+        workspace_id: &str,
+        runner_id: &str,
+        origin: SessionOrigin,
+        title: impl Into<String>,
+        external_session_id: Option<String>,
+        model: Option<String>,
+        thinking_level: Option<String>,
+    ) -> Result<Session, RuntimeError> {
         self.runner(runner_id)?;
         let state = self.inner.state.lock().unwrap();
         state.workspace(workspace_id)?;
-        let now = now_ms();
-        let session = Session {
-            id: Uuid::new_v4().to_string(),
-            title: title.into(),
-            workspace_id: workspace_id.into(),
-            runner_id: runner_id.into(),
-            has_brain_prompt: matches!(origin, SessionOrigin::Brain { .. }),
+        let mut session = Session::new(
+            workspace_id,
+            runner_id,
             origin,
-            status: SessionStatus::Idle,
-            external_session_id: None,
+            title.into(),
             model,
             thinking_level,
-            unread: false,
-            created_at_ms: now,
-            updated_at_ms: now,
-        };
+        );
+        session.external_session_id = external_session_id.filter(|id| !id.trim().is_empty());
         state.store.create_session(&session)?;
         self.inner
             .bus
@@ -463,13 +569,45 @@ impl TetherRuntime {
         model: Option<String>,
         thinking_level: Option<String>,
     ) -> Result<Session, RuntimeError> {
+        self.update_session(
+            session_id,
+            SessionUpdate {
+                title: None,
+                model: Some(model),
+                thinking_level: Some(thinking_level),
+                unread: None,
+            },
+        )
+    }
+
+    pub fn update_session(
+        &self,
+        session_id: &str,
+        update: SessionUpdate,
+    ) -> Result<Session, RuntimeError> {
         let state = self.inner.state.lock().unwrap();
         let mut session = state.session(session_id)?;
-        if state.active.contains_key(session_id) || session.status == SessionStatus::Running {
+        let changing_options = update.model.is_some() || update.thinking_level.is_some();
+        if changing_options
+            && (state.active.contains_key(session_id) || session.status == SessionStatus::Running)
+        {
             return Err(RuntimeError::SessionBusy(session_id.into()));
         }
-        session.model = model.filter(|value| !value.trim().is_empty());
-        session.thinking_level = thinking_level.filter(|value| !value.trim().is_empty());
+        if let Some(title) = update.title {
+            let trimmed = title.trim();
+            if !trimmed.is_empty() {
+                session.title = trimmed.to_owned();
+            }
+        }
+        if let Some(model) = update.model {
+            session.model = model.filter(|value| !value.trim().is_empty());
+        }
+        if let Some(thinking_level) = update.thinking_level {
+            session.thinking_level = thinking_level.filter(|value| !value.trim().is_empty());
+        }
+        if let Some(unread) = update.unread {
+            session.unread = unread;
+        }
         state.store.update_session(&session)?;
         self.inner
             .bus
@@ -829,12 +967,12 @@ impl TetherRuntime {
             .name("tether-runner".into())
             .spawn(move || {
                 if ready.recv().is_ok() {
-                    runtime.run_request(runner.as_ref(), request, &worker_control);
+                    runtime.run_request(&runner, request, &worker_control);
                 }
             })
             .map_err(RuntimeError::Worker)?;
 
-        session.has_brain_prompt |= !is_local_prompt_sender(&sender);
+        session.has_brain_prompt |= is_brain_prompt_sender(&sender);
         self.record_event(
             &mut state.store,
             session,
@@ -954,13 +1092,13 @@ impl TetherRuntime {
             .lock()
             .unwrap()
             .get(id)
-            .cloned()
+            .map(|entry| entry.runner.clone())
             .ok_or_else(|| RuntimeError::RunnerNotRegistered(id.into()))
     }
 
     fn run_request(
         &self,
-        runner: &dyn AgentRunner,
+        runner: &Arc<dyn AgentRunner>,
         request: RunnerRequest,
         control: &RunnerControl,
     ) {
@@ -972,7 +1110,7 @@ impl TetherRuntime {
         } else {
             panic::catch_unwind(AssertUnwindSafe(|| {
                 runner.run_with_control(request, control, &mut |event| {
-                    self.on_runner_event(&session_id, &request_id, event)
+                    self.on_runner_event(runner, &session_id, &request_id, event)
                         .map_err(|error| RunnerError::Runtime(error.to_string()))
                 })
             }))
@@ -1053,6 +1191,7 @@ impl TetherRuntime {
 
     fn on_runner_event(
         &self,
+        runner: &Arc<dyn AgentRunner>,
         session_id: &str,
         request_id: &str,
         event: RunnerEvent,
@@ -1069,8 +1208,12 @@ impl TetherRuntime {
                 return Ok(());
             }
             RunnerEvent::AccountUpdated(mut account) => {
-                let mut accounts = self.inner.accounts.lock().unwrap();
-                if let Some(entry) = accounts.get_mut(&account.runner_id) {
+                let mut registry = self.inner.runners.lock().unwrap();
+                if let Some(entry) = registry
+                    .get_mut(&account.runner_id)
+                    .filter(|entry| Arc::ptr_eq(&entry.runner, runner))
+                    .map(|entry| &mut entry.account)
+                {
                     if account.state == AccountState::Ok && entry.info.state == AccountState::Ok {
                         account.plan = account.plan.or_else(|| entry.info.plan.clone());
                         for previous in &entry.info.limits {
@@ -1154,8 +1297,7 @@ impl TetherRuntime {
         // 运行时只回填缺失选项，保留会话已选定的参数。
         match event {
             RunnerEvent::SteerAccepted(steer) => {
-                let mark_brain =
-                    !session.has_brain_prompt && !is_local_prompt_sender(&steer.sender);
+                let mark_brain = !session.has_brain_prompt && is_brain_prompt_sender(&steer.sender);
                 session.has_brain_prompt |= mark_brain;
                 return self.record_event(
                     &mut state.store,

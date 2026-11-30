@@ -24,7 +24,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct PluginSettingsForm {
     pub(super) inputs: HashMap<String, (Option<Value>, SettingsInput)>,
-    choices: BTreeMap<String, Value>,
+    pub(super) choices: BTreeMap<String, Value>,
     pending: bool,
 }
 
@@ -38,6 +38,42 @@ enum SettingsOperation {
     Clear(String),
 }
 
+pub(super) fn field_options(
+    field: &SettingFieldSpec,
+    state: &crate::state::ConsoleState,
+    brains: Option<&tether_brains::BrainManager>,
+) -> Vec<SelectOption> {
+    match field.kind {
+        SettingKind::Brain => brains
+            .map(|m| {
+                m.descriptors()
+                    .into_iter()
+                    .map(|d| SelectOption {
+                        value: d.id.into_owned(),
+                        label: d.display_name.into_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        SettingKind::Runner => state
+            .runners
+            .iter()
+            .map(|runner| SelectOption {
+                value: runner.id.clone(),
+                label: runner.display_name.clone(),
+            })
+            .collect(),
+        SettingKind::Workspace => state
+            .workspaces
+            .iter()
+            .map(|workspace| SelectOption {
+                value: workspace.id.clone(),
+                label: workspace.name.clone(),
+            })
+            .collect(),
+        _ => field.options.clone().unwrap_or_default(),
+    }
+}
 impl TetherWindow {
     pub(in crate::ui) fn plugin_settings(
         &mut self,
@@ -61,29 +97,9 @@ impl TetherWindow {
                     .settings
                     .iter()
                     .map(|field| {
-                        let options = match field.kind {
-                            SettingKind::Runner => self
-                                .state
-                                .runners
-                                .iter()
-                                .map(|runner| SelectOption {
-                                    value: runner.id.clone(),
-                                    label: runner.display_name.clone(),
-                                })
-                                .collect(),
-                            SettingKind::Workspace => self
-                                .state
-                                .workspaces
-                                .iter()
-                                .map(|workspace| SelectOption {
-                                    value: workspace.id.clone(),
-                                    label: workspace.name.clone(),
-                                })
-                                .collect(),
-                            _ => field.options.clone().unwrap_or_default(),
-                        };
+                        let options = field_options(field, &self.state, self.bridge.manager());
                         card.settings.field(
-                            id,
+                            Some(id),
                             field,
                             snapshot.settings_values.get(&field.key),
                             options,
@@ -254,9 +270,9 @@ impl TetherWindow {
 }
 
 impl PluginSettingsForm {
-    fn field(
+    pub(super) fn field(
         &mut self,
-        plugin: &str,
+        plugin: Option<&str>,
         field: &SettingFieldSpec,
         saved: Option<&Value>,
         options: Vec<SelectOption>,
@@ -270,16 +286,24 @@ impl PluginSettingsForm {
         } else {
             field.label.clone()
         };
-        let selector = format!("plugin-setting:{plugin}:{key}");
+        let selector = format!("plugin-setting:{}:{key}", plugin.unwrap_or("dialog"));
         let value = self.choices.get(key).or(saved);
         let disabled = self.pending;
-        let owner = plugin.to_owned();
+        let owner = plugin.map(str::to_owned);
         let changed_key = key.clone();
         let view = cx.weak_entity();
         let change = move |value: Value, cx: &mut App| {
             let _ = view.update(cx, |view, cx| {
-                if let Some(card) = view.plugins.cards.get_mut(&owner) {
-                    card.settings.choices.insert(changed_key.clone(), value);
+                let form = match &owner {
+                    Some(id) => view
+                        .plugins
+                        .cards
+                        .get_mut(id)
+                        .map(|card| &mut card.settings),
+                    None => view.plugins.dialog.as_mut().map(|dialog| &mut dialog.form),
+                };
+                if let Some(form) = form {
+                    form.choices.insert(changed_key.clone(), value);
                     cx.notify();
                 }
             });
@@ -292,7 +316,10 @@ impl PluginSettingsForm {
                 .checked(value.and_then(Value::as_bool).unwrap_or(false))
                 .on_change(move |checked, _, cx| change(Value::Bool(*checked), cx))
                 .into_any_element(),
-            SettingKind::Select | SettingKind::Runner | SettingKind::Workspace => {
+            SettingKind::Select
+            | SettingKind::Brain
+            | SettingKind::Runner
+            | SettingKind::Workspace => {
                 let selected = value.and_then(Value::as_str);
                 let title = options
                     .iter()
@@ -384,9 +411,10 @@ impl PluginSettingsForm {
                 }
             }
         };
-        let configured = field.secret && saved.and_then(Value::as_bool) == Some(true);
-        let (owner, clear_key) = (plugin.to_owned(), key.clone());
-        let clear_selector = format!("plugin-setting-clear:{plugin}:{key}");
+        let configured =
+            plugin.is_some() && field.secret && saved.and_then(Value::as_bool) == Some(true);
+        let (owner, clear_key) = (plugin.unwrap_or_default().to_owned(), key.clone());
+        let clear_selector = format!("plugin-setting-clear:{owner}:{key}");
         v_flex()
             .id(SharedString::from(key.clone()))
             .debug_selector(move || selector.clone())

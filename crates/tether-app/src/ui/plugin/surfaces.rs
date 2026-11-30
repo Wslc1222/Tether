@@ -1,6 +1,6 @@
 use gpui_kit::{
     assets::IconNamed,
-    base::{h_flex, v_flex},
+    base::{h_flex, v_flex, StyledExt},
     component::{
         button::{Button, ButtonVariants},
         label::Label,
@@ -33,7 +33,12 @@ impl TetherWindow {
             .plugins
             .cards
             .values()
-            .filter(|card| card.running())
+            .filter(|card| {
+                card.running()
+                    || (card.startup_enabled
+                        && card.snapshot.manifest.activation
+                            == tether_plugins::ActivationMode::OnDemand)
+            })
             .flat_map(|card| {
                 let plugin = &card.snapshot.manifest.id;
                 card.snapshot
@@ -51,6 +56,7 @@ impl TetherWindow {
                             .popover
                             .as_ref()
                             .is_some_and(|(owner, trigger)| owner == &plugin && trigger == &id);
+                        let header_badge = badge(card.snapshot.header_badges.get(&id), cx);
                         let button = Button::new(SharedString::from(selector.clone()))
                             .debug_selector(move || selector.clone())
                             .ghost()
@@ -79,6 +85,7 @@ impl TetherWindow {
                         div()
                             .relative()
                             .child(button)
+                            .children(header_badge)
                             .children(popover.then(|| self.plugin_popover_trigger()))
                     })
             })
@@ -314,4 +321,317 @@ impl TetherWindow {
                 ),
         ))
     }
+}
+
+use crate::ui::{View, SIDEBAR_WIDTH};
+use gpui_kit::prelude::FluentBuilder as _;
+use tether_plugins::{BadgeState, RailTarget, SidebarMode};
+
+fn badge(state: Option<&BadgeState>, cx: &App) -> Option<Div> {
+    let state = state.filter(|state| !state.is_empty())?;
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .rounded_full()
+            .bg(Palette::current(cx).unread_dot)
+            .text_color(gpui_kit::white())
+            .when(state.count == 0, |el| el.size(px(7.)))
+            .when(state.count > 0, |el| {
+                el.px_1()
+                    .text_size(px(9.))
+                    .line_height(px(12.))
+                    .child(state.count.to_string())
+            }),
+    )
+}
+
+impl super::PluginsState {
+    pub(in crate::ui) fn sidebar_mode(&self, plugin: &str) -> SidebarMode {
+        self.cards
+            .get(plugin)
+            .and_then(|card| {
+                let manifest = &card.snapshot.manifest;
+                manifest.entries.rail.as_ref().map(|entry| {
+                    entry.effective_sidebar_mode(manifest.slots.contains(&PluginSlot::LeftSidebar))
+                })
+            })
+            .unwrap_or(SidebarMode::Sessions)
+    }
+}
+
+impl TetherWindow {
+    pub(in crate::ui) fn plugin_rail(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let mut entries = Vec::new();
+        for (id, card) in self.plugins.cards.iter().filter(|(_, c)| c.startup_enabled) {
+            let Some(rail) = &card.snapshot.manifest.entries.rail else {
+                continue;
+            };
+            if entries.is_empty() {
+                entries.push(
+                    div()
+                        .flex_shrink_0()
+                        .h(px(1.))
+                        .w(px(24.))
+                        .bg(Palette::current(cx).hairline)
+                        .into_any_element(),
+                );
+            }
+            let target = rail.target;
+            let selected = match target {
+                RailTarget::MainView => matches!(&self.view,View::Plugin(current) if current == id),
+                RailTarget::RightPanel => {
+                    self.plugin_panel_open && self.plugins.panel_plugin.as_ref() == Some(id)
+                }
+            };
+            let selector = format!("plugin-rail:{id}");
+            let id = id.clone();
+            entries.push(
+                div()
+                    .flex_shrink_0()
+                    .relative()
+                    .child(
+                        Button::new(SharedString::from(selector.clone()))
+                            .debug_selector(move || selector.clone())
+                            .ghost()
+                            .size(px(32.))
+                            .p_0()
+                            .toggled(selected)
+                            .icon(
+                                Icon::new(plugin_icon(&rail.icon).unwrap_or(AppIcon::Blocks))
+                                    .size(px(17.)),
+                            )
+                            .tooltip(rail.label.clone())
+                            .accessibility_label(rail.label.clone())
+                            .on_click(cx.listener(move |view, _, window, cx| match target {
+                                RailTarget::MainView => {
+                                    view.show_view(View::Plugin(id.clone()), window, cx)
+                                }
+                                RailTarget::RightPanel => {
+                                    if view.view == View::BrainWeb {
+                                        view.show_view(View::Plugins, window, cx);
+                                    }
+                                    view.plugins.panel_plugin = Some(id.clone());
+                                    view.set_plugin_panel_open(true, cx);
+                                }
+                            })),
+                    )
+                    .children(badge(card.snapshot.rail_badge.as_ref(), cx))
+                    .into_any_element(),
+            );
+        }
+        entries
+    }
+
+    pub(in crate::ui) fn plugin_surface(
+        &mut self,
+        id: &str,
+        slot: PluginSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let palette = Palette::current(cx);
+        let sidebar = slot == PluginSlot::LeftSidebar;
+        let card = self.plugins.cards.get_mut(id);
+        let title = card
+            .as_ref()
+            .map(|c| c.snapshot.manifest.name.clone())
+            .unwrap_or_default();
+        let content = card.and_then(|card| card.render_slot(slot, window, cx));
+        v_flex()
+            .debug_selector(move || {
+                if sidebar {
+                    "plugin-left-sidebar".into()
+                } else {
+                    "plugin-main-view".into()
+                }
+            })
+            .min_h_0()
+            .when(sidebar, |el| {
+                el.w(px(SIDEBAR_WIDTH))
+                    .flex_shrink_0()
+                    .bg(palette.sidebar_bg)
+                    .border_r_1()
+                    .border_color(palette.hairline)
+            })
+            .when(!sidebar, |el| el.flex_1().min_w_0())
+            .child(
+                h_flex()
+                    .h(px(CHROME_TOP))
+                    .px_4()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(palette.hairline)
+                    .child(Label::new(title).text_sm().font_medium()),
+            )
+            .child(
+                v_flex()
+                    .id(if sidebar {
+                        "plugin-sidebar-scroll"
+                    } else {
+                        "plugin-main-scroll"
+                    })
+                    .min_h_0()
+                    .flex_1()
+                    .p_3()
+                    .overflow_y_scroll()
+                    .children(content),
+            )
+    }
+
+    pub(in crate::ui) fn sync_plugin_visibility(&mut self, panel: bool) {
+        let Some(worker) = &self.plugins.worker else {
+            return;
+        };
+        let mut visible = std::collections::BTreeSet::new();
+        for (id, card) in self.plugins.cards.iter().filter(|(_, c)| c.startup_enabled) {
+            for &slot in &card.snapshot.manifest.slots {
+                let show = match slot {
+                    PluginSlot::RightPanel => {
+                        panel
+                            && self
+                                .plugins
+                                .panel_plugin
+                                .as_ref()
+                                .is_none_or(|selected| selected == id)
+                    }
+                    PluginSlot::Popover => self
+                        .plugins
+                        .popover
+                        .as_ref()
+                        .is_some_and(|(owner, _)| owner == id),
+                    PluginSlot::SettingsSection => self.view == View::Settings,
+                    PluginSlot::MainView | PluginSlot::LeftSidebar => {
+                        matches!(&self.view, View::Plugin(selected) if selected == id)
+                            && (slot == PluginSlot::MainView
+                                || self.plugins.sidebar_mode(id) == SidebarMode::Plugin)
+                    }
+                };
+                if show {
+                    visible.insert((id.clone(), slot));
+                }
+            }
+        }
+        for (id, slot) in self.plugins.visible.difference(&visible) {
+            worker.set_visible(id, *slot, false);
+        }
+        for (id, slot) in visible.difference(&self.plugins.visible) {
+            worker.set_visible(id, *slot, true);
+        }
+        self.plugins.visible = visible;
+    }
+}
+
+impl TetherWindow {
+    pub(in crate::ui) fn plugin_tags(
+        &self,
+        session: &str,
+        request: Option<&str>,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let turn = request.map(|r| (session.to_owned(), r.to_owned()));
+        let source = if turn.is_some() {
+            "turn_annotation"
+        } else {
+            "session_tag"
+        };
+        self.plugins
+            .cards
+            .iter()
+            .filter(|(_, card)| card.running())
+            .flat_map(|(owner, card)| {
+                let items = match &turn {
+                    Some(key) => card.snapshot.turn_annotations.get(key).map(Vec::as_slice),
+                    None => card
+                        .snapshot
+                        .session_tags
+                        .get(session)
+                        .map(std::slice::from_ref),
+                };
+                items.into_iter().flatten().map(move |item| {
+                    let chip = crate::ui::pill(item.label.clone(), cx);
+                    let Some(action) = item.action_id.clone() else {
+                        return chip.into_any_element();
+                    };
+                    let owner = owner.clone();
+                    let payload = item.payload.clone().unwrap_or(Value::Null);
+                    chip.id(SharedString::from(format!("{source}/{owner}/{}", item.id)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            view.plugin_action(
+                                &owner,
+                                &action,
+                                payload.clone(),
+                                (source, None),
+                                |_| {},
+                                cx,
+                            );
+                        }))
+                        .into_any_element()
+                })
+            })
+            .collect()
+    }
+
+    pub(in crate::ui) fn plugin_menu_entries(
+        &self,
+        message: bool,
+    ) -> Vec<(String, tether_plugins::MenuItemSpec)> {
+        self.plugins
+            .cards
+            .iter()
+            .filter(|(_, card)| card.startup_enabled)
+            .flat_map(|(owner, card)| {
+                let menus = &card.snapshot.manifest.menus;
+                (if message {
+                    &menus.message
+                } else {
+                    &menus.session
+                })
+                .iter()
+                .map(|item| (owner.clone(), item.clone()))
+            })
+            .collect()
+    }
+}
+
+pub(in crate::ui) fn append_plugin_menu(
+    mut menu: gpui_kit::component::menu::PopupMenu,
+    entries: &[(String, tether_plugins::MenuItemSpec)],
+    payload: Value,
+    source: &'static str,
+    view: &WeakEntity<TetherWindow>,
+) -> gpui_kit::component::menu::PopupMenu {
+    use gpui_kit::component::menu::PopupMenuItem;
+    for (owner, item) in entries {
+        let view = view.clone();
+        let payload = payload.clone();
+        let owner = owner.clone();
+        let action = item.id.clone();
+        menu = menu.item(
+            PopupMenuItem::new(item.label.clone())
+                .when_some(item.icon.as_deref().and_then(plugin_icon), |i, icon| {
+                    i.icon(Icon::new(icon))
+                })
+                .disabled(
+                    item.requires_selection
+                        && payload["selected_text"].as_str().is_none_or(str::is_empty),
+                )
+                .on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        view.plugin_action(
+                            &owner,
+                            &action,
+                            payload.clone(),
+                            (source, None),
+                            |_| {},
+                            cx,
+                        )
+                    });
+                }),
+        );
+    }
+    menu
 }

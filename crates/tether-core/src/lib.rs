@@ -2,6 +2,7 @@
 //!
 //! 约束：零 UI、特定云端大脑与 HTTP 框架依赖。
 
+pub mod brain_tools;
 pub mod bus;
 pub mod event;
 mod process;
@@ -22,8 +23,12 @@ pub use runner::{
     RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerQuestionRequest, RunnerRequest,
     RunnerSteer, UserQuestion, UserQuestionAnswer, UserQuestionOption, UserQuestionResponse,
 };
-pub use runtime::{FollowUpMode, FollowUpOutcome, QueuedPrompt, RuntimeError, TetherRuntime};
-pub use session::{is_local_prompt_sender, Session, SessionOrigin, SessionStatus};
+pub use runtime::{
+    FollowUpMode, FollowUpOutcome, QueuedPrompt, RuntimeError, SessionUpdate, TetherRuntime,
+};
+pub use session::{
+    is_brain_prompt_sender, is_local_prompt_sender, Session, SessionOrigin, SessionStatus,
+};
 pub use storage::{SqliteStore, StoreError};
 pub use usage::{
     AccountLimit, AccountPlan, AccountState, ContextUsage, RunnerAccountInfo, SessionUsage,

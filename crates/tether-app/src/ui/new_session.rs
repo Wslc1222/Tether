@@ -252,7 +252,6 @@ impl TetherWindow {
             self.draft_images.insert(id, images);
             self.toast(ToastKind::Warning, format!("发送失败：{error}"), cx);
         }
-        self.timeline_scroll.scroll_to_bottom();
         cx.notify();
     }
 

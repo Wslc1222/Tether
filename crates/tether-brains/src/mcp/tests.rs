@@ -15,6 +15,356 @@ use tokio::sync::mpsc as async_mpsc;
 const WAIT: Duration = Duration::from_secs(5);
 const VERSION: &str = "2025-11-25";
 
+fn probe_plugin(runtime: Arc<TetherRuntime>) -> (tempfile::TempDir, tether_plugins::PluginHost) {
+    use tether_plugins::{
+        settings::{MemorySecretStore as PluginSecrets, PluginSettingsStore},
+        PluginHost,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("probe");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "probe"
+name = "回环测试"
+version = "1"
+entry = "python3 -u plugin.py"
+slots = []
+[mcp]
+targets = ["brains"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("plugin.py"), r#"
+import json, sys
+from pathlib import Path
+def send(**fields):
+    print(json.dumps(fields), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    params = msg.get('params', {})
+    if msg.get('event') == 'host.init':
+        assert params['protocol_version'] == 3
+        schema = {'type':'object','properties':{'mode':{'type':'string'}},'required':['mode']}
+        tools = [dict(name=name, description='测试', input_schema=schema, timeout_ms=1000, targets=[target])
+                 for name, target in [('echo', 'brains'), ('local', 'runners')]]
+        resources = [dict(uri='probe://'+target, name=target, mime_type='text/plain', targets=[target])
+                     for target in ['brains', 'runners']]
+        send(id='tools', method='mcp.register_tools', params=dict(tools=tools))
+        send(id='resources', method='mcp.register_resources', params=dict(resources=resources))
+    elif msg.get('method') == 'mcp.call_tool':
+        mode = params['arguments']['mode']
+        if mode in ['timeout','restart']:
+            Path(mode).touch()
+            continue
+        content = [dict(type='text', text=mode), dict(type='image', data='YQ==', mime_type='image/png'),
+                   dict(type='resource', uri='probe://text', mime_type='text/plain', text=mode),
+                   dict(type='resource', uri='probe://link')]
+        send(id=msg['id'], ok=True, result=dict(content=content,
+             structured_content=dict(caller=params['caller'], name=params['tool_name'])))
+    elif msg.get('method') == 'mcp.read_resource':
+        uri = params['uri']
+        send(id=msg['id'], ok=True, result=dict(contents=[
+            dict(uri=uri, mime_type='text/plain', text=params['caller']),
+            dict(uri=uri, mime_type='application/octet-stream', blob='YQ==')]))
+    elif msg.get('event') == 'mcp.cancel_tool':
+        Path('cancelled').touch()
+    elif msg.get('event') == 'host.shutdown':
+        break
+"#).unwrap();
+    let host = PluginHost::discover_in_with_settings(
+        runtime.clone(),
+        [root.path()],
+        PluginSettingsStore::new(
+            root.path().join("settings.json"),
+            Arc::new(PluginSecrets::default()),
+        ),
+    );
+    (root, host)
+}
+
+#[tokio::test]
+async fn plugin_tools_follow_the_process_across_live_mcp_sessions() {
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let (root, host) = probe_plugin(runtime.clone());
+    let dir = root.path().join("probe");
+    let mut options = McpServerOptions::new("synthetic-brain", 0);
+    options.bearer_token = Some("test-credential".into());
+    let server = McpServer::start(runtime.clone(), options).await.unwrap();
+    let mut client = TestClient::new(server.endpoint(), Some("test-credential"));
+    client.initialize().await;
+    let notifications = client.request(Method::GET).send().await.unwrap();
+    let modern = client
+        .http
+        .post(server.endpoint())
+        .bearer_auth("test-credential")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("Mcp-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "subscriptions/listen")
+        .json(
+            &json!({"jsonrpc":"2.0","id":2,"method":"subscriptions/listen","params":{
+                "notifications":{"toolsListChanged":true},
+                "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                    "io.modelcontextprotocol/clientInfo":{"name":"probe","version":"1"},
+                    "io.modelcontextprotocol/clientCapabilities":{}}
+            }}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(modern.status(), StatusCode::OK);
+    let mut changed = runtime.brain_tools.subscribe();
+    host.start_plugin("probe").await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while runtime.brain_tools.get("probe.echo").is_none()
+            || runtime
+                .brain_tools
+                .list_resources_for(ToolTarget::Runners)
+                .is_empty()
+        {
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    for mut stream in [notifications, modern] {
+        tokio::time::timeout(WAIT, async {
+            let mut body = Vec::new();
+            while let Some(chunk) = stream.chunk().await.unwrap() {
+                body.extend_from_slice(&chunk);
+                if String::from_utf8_lossy(&body).contains("notifications/tools/list_changed") {
+                    return;
+                }
+            }
+            panic!("已连接的大脑没有收到工具变化通知");
+        })
+        .await
+        .unwrap();
+    }
+    let list = client.rpc("tools/list", json!({})).await;
+    assert!(list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "probe.echo" && t["inputSchema"]["required"] == json!(["mode"])));
+    let call = |mode: &'static str| {
+        client.rpc(
+            "tools/call",
+            json!({"name":"probe.echo","arguments":{"mode":mode}}),
+        )
+    };
+    let invalid = client
+        .rpc_envelope(
+            "tools/call",
+            json!({"name":"probe.echo","arguments":{"mode":123}}),
+        )
+        .await;
+    assert_eq!(invalid["error"]["code"], -32602);
+    let expired = call("timeout").await;
+    assert_eq!(expired["isError"], true);
+    assert_eq!(expired["content"][0]["text"], "插件调用超时");
+    let wait_file = |name| {
+        let path = dir.join(name);
+        async move {
+            tokio::time::timeout(WAIT, async {
+                while !path.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    wait_file("cancelled").await;
+    let (interrupted, ()) = tokio::join!(call("restart"), async {
+        wait_file("restart").await;
+        host.stop_plugin("probe").await.unwrap();
+        host.start_plugin("probe").await.unwrap();
+    });
+    assert_eq!(interrupted["isError"], true);
+    tokio::time::timeout(WAIT, async {
+        while runtime.brain_tools.get("probe.echo").is_none() {
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        call("after-restart").await["content"][0]["text"],
+        "after-restart"
+    );
+    host.stop_plugin("probe").await.unwrap();
+    let list = client.rpc("tools/list", json!({})).await;
+    assert!(!list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "probe.echo"));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn plugin_content_resources_and_audit_respect_the_endpoint_target() {
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let (_root, host) = probe_plugin(runtime.clone());
+    let mut changed = runtime.brain_tools.subscribe();
+    let mut audit = runtime.brain_tools.subscribe_audit();
+    host.start_plugin("probe").await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while runtime.brain_tools.get("probe.echo").is_none()
+            || runtime
+                .brain_tools
+                .list_resources_for(ToolTarget::Runners)
+                .is_empty()
+        {
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    let request = |caller: &'static str, target, method: &'static str, params: Value| {
+        let handler = TetherMcp::new_for_target(runtime.clone(), caller, target);
+        async move {
+            let message = serde_json::from_value(
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+            )
+            .unwrap();
+            let (transport, mut responses) = rmcp::transport::OneshotTransport::new(message);
+            let _service = rmcp::service::serve_directly(
+                handler,
+                transport,
+                Some(rmcp::model::ClientConfig::default()),
+            );
+            serde_json::to_value(
+                tokio::time::timeout(WAIT, responses.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+        }
+    };
+    let list = request(
+        "synthetic-brain",
+        ToolTarget::Brains,
+        "tools/list",
+        json!({}),
+    )
+    .await["result"]
+        .clone();
+    assert!(!list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "probe.local"));
+    let runner_tools = request("local-runner", ToolTarget::Runners, "tools/list", json!({})).await
+        ["result"]
+        .clone();
+    let tools = runner_tools["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "probe.local");
+    assert_eq!(
+        request(
+            "local-runner",
+            ToolTarget::Runners,
+            "tools/call",
+            json!({"name":"probe.local","arguments":{"mode":"runner"}})
+        )
+        .await["result"]["structuredContent"],
+        json!({"caller":"local-runner","name":"local"})
+    );
+    let event = audit.try_recv().unwrap();
+    assert!(event.ok && event.brain_id == "local-runner" && event.tool_name == "probe.local");
+
+    for (endpoint, target, other, caller, hidden_tool) in [
+        (
+            ToolTarget::Brains,
+            "brains",
+            "runners",
+            "synthetic-brain",
+            "probe.local",
+        ),
+        (
+            ToolTarget::Runners,
+            "runners",
+            "brains",
+            "local-runner",
+            "probe.echo",
+        ),
+    ] {
+        let uri = format!("probe://{target}");
+        let listed = request(caller, endpoint, "resources/list", json!({})).await["result"].clone();
+        let resources = listed["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0]["uri"], uri);
+        assert_eq!(resources[0]["name"], target);
+        assert_eq!(resources[0]["mimeType"], "text/plain");
+        let read =
+            request(caller, endpoint, "resources/read", json!({"uri":uri})).await["result"].clone();
+        assert_eq!(
+            read["contents"],
+            json!([
+                {"uri":uri,"mimeType":"text/plain","text":caller},
+                {"uri":uri,"mimeType":"application/octet-stream","blob":"YQ=="}
+            ])
+        );
+        let denied = request(
+            caller,
+            endpoint,
+            "resources/read",
+            json!({"uri":format!("probe://{other}")}),
+        )
+        .await;
+        assert_eq!(
+            denied["error"]["message"],
+            format!("未找到资源: probe://{other}")
+        );
+        let denied = request(
+            caller,
+            endpoint,
+            "tools/call",
+            json!({"name":hidden_tool,"arguments":{"mode":"hidden"}}),
+        )
+        .await;
+        assert!(denied["error"].is_object(), "{denied}");
+        let event = audit.try_recv().unwrap();
+        assert!(!event.ok && event.brain_id == caller && event.tool_name == hidden_tool);
+    }
+    let echoed = request(
+        "synthetic-brain",
+        ToolTarget::Brains,
+        "tools/call",
+        json!({"name":"probe.echo","arguments":{"mode":"echo"}}),
+    )
+    .await["result"]
+        .clone();
+    let content = echoed["content"].as_array().unwrap();
+    assert_eq!(content.len(), 4);
+    assert_eq!(content[0], json!({"type":"text","text":"echo"}));
+    assert_eq!(
+        content[1],
+        json!({"type":"image","data":"YQ==","mimeType":"image/png"})
+    );
+    assert_eq!(
+        content[2],
+        json!({"type":"resource","resource":{"uri":"probe://text","mimeType":"text/plain","text":"echo"}})
+    );
+    assert_eq!(content[3]["type"], "resource_link");
+    assert_eq!(content[3]["uri"], "probe://link");
+    let event = audit.try_recv().unwrap();
+    assert!(event.ok && event.brain_id == "synthetic-brain" && event.tool_name == "probe.echo");
+    assert_eq!(event.summary, "echo");
+    assert!(event.timestamp_ms > 0);
+    assert_eq!(
+        echoed["structuredContent"],
+        json!({"caller":"synthetic-brain","name":"echo"})
+    );
+    host.stop_plugin("probe").await.unwrap();
+}
+
 fn test_session(id: &str, workspace_id: &str) -> Session {
     Session {
         id: id.into(),
@@ -302,7 +652,13 @@ impl TestClient {
     }
 
     async fn rpc(&self, method: &str, params: Value) -> Value {
-        rpc_result(
+        let message = self.rpc_envelope(method, params).await;
+        assert!(message.get("error").is_none(), "{message}");
+        message["result"].clone()
+    }
+
+    async fn rpc_envelope(&self, method: &str, params: Value) -> Value {
+        rpc_message(
             self.request(Method::POST)
                 .json(&json!({
                     "jsonrpc": "2.0",
@@ -330,9 +686,15 @@ impl TestClient {
 }
 
 async fn rpc_result(response: reqwest::Response) -> Value {
+    let message = rpc_message(response).await;
+    assert!(message.get("error").is_none(), "{message}");
+    message["result"].clone()
+}
+
+async fn rpc_message(response: reqwest::Response) -> Value {
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.unwrap();
-    let message = if body.trim_start().starts_with('{') {
+    if body.trim_start().starts_with('{') {
         serde_json::from_str::<Value>(&body).unwrap()
     } else {
         body.lines()
@@ -340,9 +702,7 @@ async fn rpc_result(response: reqwest::Response) -> Value {
             .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
             .find(|value| value.get("id").is_some())
             .unwrap_or_else(|| panic!("缺少 JSON-RPC 响应: {body}"))
-    };
-    assert!(message.get("error").is_none(), "{message}");
-    message["result"].clone()
+    }
 }
 
 async fn terminal_notification(response: &mut reqwest::Response) -> Value {
@@ -465,17 +825,7 @@ async fn start_session_prefills_defaults_only_when_compatible_with_the_selected_
         id: "synthetic",
         started,
     }));
-    let handler = TetherMcp {
-        state: Arc::new(McpState {
-            runtime: runtime.clone(),
-            brain_id: "synthetic-brain".into(),
-            notifications: McpNotifications::default(),
-            recent: Mutex::default(),
-        }),
-        tool_router: TetherMcp::tool_router(),
-        notification_task: OnceLock::new(),
-        notify_info: Arc::new(AtomicBool::new(false)),
-    };
+    let handler = TetherMcp::new(runtime.clone(), "synthetic-brain");
     for (requested_model, requested_level, expected_model, expected_level) in [
         (None, None, "mock-model", Some("high")),
         (Some("fixed-model"), None, "fixed-model", None),

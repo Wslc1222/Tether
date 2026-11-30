@@ -10,6 +10,7 @@ use crate::{
 use async_trait::async_trait;
 use serde::Deserialize;
 use std::{
+    borrow::Cow,
     env, io,
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
@@ -30,78 +31,87 @@ mod tests;
 const DOT_WEB_URL: &str = "https://chatgpt.com/dots/home";
 
 static DOT: LazyLock<BrainDescriptor> = LazyLock::new(|| BrainDescriptor {
-    id: "dot",
-    display_name: "OpenAI Dot",
-    web_url: Some(DOT_WEB_URL),
+    id: Cow::Borrowed("dot"),
+    display_name: Cow::Borrowed("OpenAI Dot"),
+    web_url: Some(Cow::Borrowed(DOT_WEB_URL)),
     web_presentation: Some(BrainWebPresentation {
-        route_prefix: Some("/dots/"),
-        excluded_routes: &["/login", "/settings", "/dots/login", "/dots/settings"],
-        target: "aside.app-shell-left-panel",
-        content: "main.thread-pane",
-        required: &[
-            "#app-shell-sidebar > div > nav",
-            "#app-shell-sidebar > div > .sidebar-navigation",
-        ],
-        flush_overlay: Some(concat!(
+        route_prefix: Some(Cow::Borrowed("/dots/")),
+        excluded_routes: Cow::Borrowed(&[
+            Cow::Borrowed("/login"),
+            Cow::Borrowed("/settings"),
+            Cow::Borrowed("/dots/login"),
+            Cow::Borrowed("/dots/settings"),
+        ]),
+        target: Cow::Borrowed("aside.app-shell-left-panel"),
+        content: Cow::Borrowed("main.thread-pane"),
+        required: Cow::Borrowed(&[
+            Cow::Borrowed("#app-shell-sidebar > div > nav"),
+            Cow::Borrowed("#app-shell-sidebar > div > .sidebar-navigation"),
+        ]),
+        flush_overlay: Some(Cow::Borrowed(concat!(
             "aside.app-shell-left-panel ~ div[aria-hidden=true]",
             "[class*='PageSurface-'][class*='FullHeightPageSurface-']",
-        )),
-        collapse_variable: Some("--app-shell-navigation-rail-width"),
+        ))),
+        collapse_variable: Some(Cow::Borrowed("--app-shell-navigation-rail-width")),
     }),
     web_notification: Some(BrainWebNotification {
-        busy_selectors: &[
-            "button[data-testid='stop-button']",
-            "button[aria-label*='Stop' i]",
-            "button[aria-label*='停止']",
-        ],
-        latest_message_selectors: &[
-            "[data-message-author-role='assistant']",
-            "article[data-testid^='conversation-turn-']",
-        ],
-        incoming_message_selectors: &[
-            "[data-message-author-role='assistant']",
-            "[data-role='assistant']",
-            "[data-author-role='assistant']",
-        ],
-        outgoing_message_selectors: &[
-            "[data-message-author-role='user']",
-            "[data-role='user']",
-            "[data-author-role='user']",
-        ],
-        message_container_selectors: &["main.thread-pane", "main [role='log']", "main"],
+        busy_selectors: Cow::Borrowed(&[
+            Cow::Borrowed("button[data-testid='stop-button']"),
+            Cow::Borrowed("button[aria-label*='Stop' i]"),
+            Cow::Borrowed("button[aria-label*='停止']"),
+        ]),
+        latest_message_selectors: Cow::Borrowed(&[
+            Cow::Borrowed("[data-message-author-role='assistant']"),
+            Cow::Borrowed("article[data-testid^='conversation-turn-']"),
+        ]),
+        incoming_message_selectors: Cow::Borrowed(&[
+            Cow::Borrowed("[data-message-author-role='assistant']"),
+            Cow::Borrowed("[data-role='assistant']"),
+            Cow::Borrowed("[data-author-role='assistant']"),
+        ]),
+        outgoing_message_selectors: Cow::Borrowed(&[
+            Cow::Borrowed("[data-message-author-role='user']"),
+            Cow::Borrowed("[data-role='user']"),
+            Cow::Borrowed("[data-author-role='user']"),
+        ]),
+        message_container_selectors: Cow::Borrowed(&[
+            Cow::Borrowed("main.thread-pane"),
+            Cow::Borrowed("main [role='log']"),
+            Cow::Borrowed("main"),
+        ]),
     }),
-    fields: DOT_FIELDS.as_slice(),
+    fields: Cow::Borrowed(DOT_FIELDS.as_slice()),
 });
 
 static DOT_FIELDS: LazyLock<[BrainConfigField; 5]> = LazyLock::new(|| {
     [
         BrainConfigField {
-            id: "tunnel_id",
-            label: "隧道 ID",
+            id: Cow::Borrowed("tunnel_id"),
+            label: Cow::Borrowed("隧道 ID"),
             kind: BrainConfigFieldKind::Text,
             secret: true,
             required: true,
             default: None,
         },
         BrainConfigField {
-            id: "runtime_key",
-            label: "隧道运行密钥",
+            id: Cow::Borrowed("runtime_key"),
+            label: Cow::Borrowed("隧道运行密钥"),
             kind: BrainConfigFieldKind::Text,
             secret: true,
             required: true,
             default: None,
         },
         BrainConfigField {
-            id: "local_port",
-            label: "本地 MCP 端口（0 为自动）",
+            id: Cow::Borrowed("local_port"),
+            label: Cow::Borrowed("本地 MCP 端口（0 为自动）"),
             kind: BrainConfigFieldKind::Port,
             secret: false,
             required: false,
             default: Some(BrainConfigValue::Port(0)),
         },
         BrainConfigField {
-            id: "bearer_token",
-            label: "本地 MCP Bearer Token",
+            id: Cow::Borrowed("bearer_token"),
+            label: Cow::Borrowed("本地 MCP Bearer Token"),
             kind: BrainConfigFieldKind::Text,
             secret: true,
             required: false,
@@ -144,8 +154,8 @@ impl DotBrainAdapter {
             runtime,
             binary: binary.into(),
             status: watch::channel(BrainStatus {
-                brain_id: DOT.id.into(),
-                display_name: DOT.display_name.into(),
+                brain_id: DOT.id.as_ref().into(),
+                display_name: DOT.display_name.as_ref().into(),
                 state: BrainConnectionState::Disconnected,
                 detail: None,
             })
@@ -158,7 +168,7 @@ impl DotBrainAdapter {
 
 #[async_trait]
 impl BrainAdapter for DotBrainAdapter {
-    fn descriptor(&self) -> &'static BrainDescriptor {
+    fn descriptor(&self) -> &BrainDescriptor {
         &DOT
     }
 
@@ -205,7 +215,10 @@ impl BrainAdapter for DotBrainAdapter {
                 .map_err(tunnel_io)?;
 
             let adapter = Arc::downgrade(&self);
-            let mut options = McpServerOptions::new(DOT.id, config.port("local_port").unwrap_or(0));
+            let mut options = McpServerOptions::new(
+                DOT.id.as_ref(),
+                config.port("local_port").unwrap_or(0),
+            );
             options.bearer_token = config.secret("bearer_token").map(str::to_owned);
             options.notifications = self.notifications.clone();
             options.on_event = Some(Arc::new(move |event| {

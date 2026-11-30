@@ -6,6 +6,7 @@ mod motion;
 mod new_session;
 pub(crate) mod palette;
 mod plugin;
+mod reading_position;
 mod session;
 mod settings;
 mod toast;
@@ -31,9 +32,9 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         input::{InputEvent, InputState, TextareaState},
         label::Label,
-        menu::PopupMenu,
+        menu::{DropdownMenu, PopupMenu},
         tooltip::Tooltip,
-        ActiveTheme, Icon,
+        Icon,
     },
     prelude::FluentBuilder as _,
     *,
@@ -63,11 +64,12 @@ use self::{
     new_session::{DraftOptions, SessionDraft},
     palette::Palette,
     plugin::PluginsState,
+    reading_position::{ReadingAnchor, SessionReadingAnchors},
     session::{
-        minimap::TurnMinimap, question::SessionQuestionDraft, SessionSortMode,
+        minimap::SessionViewport, question::SessionQuestionDraft, SessionSortMode,
         WorkspaceSessionOrder,
     },
-    settings::{SettingsSection, SETTINGS_NAV_WIDTH},
+    settings::SettingsSection,
     toast::{Toast, ToastKind},
 };
 
@@ -76,7 +78,11 @@ const CHROME_TOP: f32 = 40.;
 const RAIL_WIDTH: f32 = 52.;
 const SIDEBAR_WIDTH: f32 = 236.;
 const PLUGIN_PANEL_WIDTH: f32 = 252.;
-const DEFAULT_RAIL_ORDER: [View; 3] = [View::Command, View::BrainWeb, View::Plugins];
+const DEFAULT_RAIL_ORDER: [BuiltInRailView; 3] = [
+    BuiltInRailView::Command,
+    BuiltInRailView::BrainWeb,
+    BuiltInRailView::Plugins,
+];
 #[cfg(target_os = "macos")]
 const RAIL_ORDER_KEY: &str = "LeftRailOrder";
 #[cfg(target_os = "macos")]
@@ -89,14 +95,14 @@ const FOLLOW_UP_MODE_KEY: &str = "FollowUpMode";
 const PERMISSION_MODE_KEY: &str = "PermissionMode";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum View {
+enum BuiltInRailView {
     Command,
     BrainWeb,
     Plugins,
     Settings,
 }
 
-impl View {
+impl BuiltInRailView {
     fn key(self) -> &'static str {
         match self {
             Self::Command => "command",
@@ -115,6 +121,43 @@ impl View {
         }
     }
 
+    fn title(self) -> &'static str {
+        match self {
+            Self::Command => "指挥台",
+            Self::BrainWeb => "大脑网页",
+            Self::Plugins => "插件",
+            Self::Settings => "设置",
+        }
+    }
+    fn view(self) -> View {
+        match self {
+            Self::Command => View::Command,
+            Self::BrainWeb => View::BrainWeb,
+            Self::Plugins => View::Plugins,
+            Self::Settings => View::Settings,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum View {
+    Command,
+    BrainWeb,
+    Plugins,
+    Settings,
+    Plugin(String),
+}
+impl View {
+    fn key(&self) -> &str {
+        match self {
+            Self::Plugin(id) => id,
+            Self::Command => "command",
+            Self::BrainWeb => "brain_web",
+            Self::Plugins => "plugins",
+            Self::Settings => "settings",
+        }
+    }
+
     fn initial(value: Option<&str>, open_brain_web: bool) -> Self {
         match value {
             Some("command") => Self::Command,
@@ -126,8 +169,9 @@ impl View {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn title(&self) -> &'static str {
         match self {
+            Self::Plugin(_) => "插件",
             Self::Command => "指挥台",
             Self::BrainWeb => "大脑网页",
             Self::Plugins => "插件",
@@ -136,7 +180,11 @@ impl View {
     }
 }
 
-fn reorder_rail(mut order: [View; 3], dragged: View, target_slot: usize) -> [View; 3] {
+fn reorder_rail(
+    mut order: [BuiltInRailView; 3],
+    dragged: BuiltInRailView,
+    target_slot: usize,
+) -> [BuiltInRailView; 3] {
     if target_slot >= order.len() {
         return order;
     }
@@ -152,12 +200,12 @@ fn reorder_rail(mut order: [View; 3], dragged: View, target_slot: usize) -> [Vie
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn serialize_rail_order(order: [View; 3]) -> String {
-    order.map(View::key).join(",")
+fn serialize_rail_order(order: [BuiltInRailView; 3]) -> String {
+    order.map(BuiltInRailView::key).join(",")
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_rail_order(raw: &str) -> [View; 3] {
+fn parse_rail_order(raw: &str) -> [BuiltInRailView; 3] {
     let mut order = DEFAULT_RAIL_ORDER;
     let mut next_slot = 0;
     for key in raw.split(',').map(str::trim) {
@@ -179,7 +227,7 @@ pub(crate) struct TetherWindow {
     state: ConsoleState,
     bridge: BridgeState,
     view: View,
-    rail_order: [View; 3],
+    rail_order: [BuiltInRailView; 3],
     session_draft: Option<SessionDraft>,
     last_draft_options: Option<DraftOptions>,
     workspace_path: Entity<InputState>,
@@ -202,9 +250,9 @@ pub(crate) struct TetherWindow {
     draft_images: HashMap<String, Vec<ImageAttachment>>,
     question_drafts: HashMap<String, SessionQuestionDraft>,
     expanded_events: HashSet<String>,
-    timeline_scroll: ScrollHandle,
+    session_viewports: HashMap<String, SessionViewport>,
+    session_reading_anchors: SessionReadingAnchors,
     timeline_focus: FocusHandle,
-    turn_minimap: TurnMinimap,
     plugin_panel_open: bool,
     web_sessions_collapsed: bool,
     notifications: NotificationManager,
@@ -254,6 +302,7 @@ impl TetherWindow {
                     session::parse_workspace_session_order(&order.to_string());
             }
         }
+        view.session_reading_anchors = reading_position::load();
         view.notifications = notifications;
         view.notifications.ensure_delegate();
         view.notifications.request_authorization_if_enabled();
@@ -274,7 +323,11 @@ impl TetherWindow {
             let subscription = runtime.subscribe();
             let state = ConsoleState::load(&runtime)?;
             let bridge = BridgeState::open(runtime.clone());
-            let plugins = PluginWorker::start(runtime.clone(), PluginHost::discover);
+            let plugins = PluginWorker::start(
+                runtime.clone(),
+                bridge.as_ref().ok().map(|startup| startup.manager()),
+                PluginHost::discover_with_bridge,
+            );
             Ok::<_, RuntimeError>((runtime, subscription, state, bridge, plugins))
         });
         cx.spawn_in(window, async move |view, cx| {
@@ -289,8 +342,10 @@ impl TetherWindow {
                             view.attach_bridge(bridge, window, cx);
                         }
                         if let Some(id) = view.state.active().map(|row| row.session.id.clone()) {
+                            if view.view == View::Command {
+                                view.open_unread_session();
+                            }
                             view.draft(&id, window, cx);
-                            view.timeline_scroll.scroll_to_bottom();
                         } else if view.view == View::Command {
                             view.begin_session(window, cx);
                         }
@@ -327,6 +382,14 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) {
         match action {
+            NotificationAction::Plugin(plugin, action, payload) => self.plugin_action(
+                &plugin,
+                &action,
+                payload,
+                ("notification", None),
+                |_| {},
+                cx,
+            ),
             NotificationAction::OpenSession(id) => self.select_session(&id, window, cx),
             NotificationAction::OpenBrainWeb(id) => {
                 #[cfg(any(target_os = "macos", test))]
@@ -379,11 +442,8 @@ impl TetherWindow {
                 gpui_kit::base::apply_system_reduce_motion(cx);
                 #[cfg(any(target_os = "macos", test))]
                 view.clear_active_brain_web_unread(window, cx);
-                if view.conversation_visible() {
-                    if let Some(row) = view.state.active_mut().filter(|row| row.session.unread) {
-                        row.session.unread = false;
-                        cx.notify();
-                    }
+                if view.conversation_visible() && view.open_unread_session() {
+                    cx.notify();
                 }
             }
         })
@@ -421,9 +481,9 @@ impl TetherWindow {
             draft_images: HashMap::new(),
             question_drafts: HashMap::new(),
             expanded_events: HashSet::new(),
-            timeline_scroll: ScrollHandle::new(),
+            session_viewports: HashMap::new(),
+            session_reading_anchors: SessionReadingAnchors::new(),
             timeline_focus: cx.focus_handle(),
-            turn_minimap: TurnMinimap::default(),
             plugin_panel_open,
             web_sessions_collapsed: false,
             notifications: NotificationManager::default(),
@@ -483,9 +543,7 @@ impl TetherWindow {
         let runtime = self.runtime.clone().expect("已订阅运行时");
         let conversation_visible = self.conversation_visible();
         let app_active = window.is_window_active();
-        let follow =
-            self.timeline_scroll.max_offset().y + self.timeline_scroll.offset().y <= px(24.);
-        let mut timeline_changed = false;
+        let mut reading_anchors_changed = false;
         let mut workspaces_changed = false;
         let mut runners_changed = false;
         let mut order_changed = false;
@@ -506,7 +564,8 @@ impl TetherWindow {
                 self.draft_images.remove(id);
                 self.question_drafts.remove(id);
                 self.session_turn_limits.remove(id);
-                self.turn_minimap.forget_session(id);
+                self.session_viewports.remove(id);
+                reading_anchors_changed |= self.session_reading_anchors.remove(id).is_some();
                 if self.open_session_menu.as_ref() == Some(id) {
                     self.open_session_menu = None;
                     Self::restore_session_menu_focus(window, cx);
@@ -623,17 +682,23 @@ impl TetherWindow {
                 }
                 _ => None,
             };
-            match self
-                .state
-                .apply_event(&runtime, event, conversation_visible && app_active)
+            if let Err(error) =
+                self.state
+                    .apply_event(&runtime, event, conversation_visible && app_active)
             {
-                Ok(changed) => timeline_changed |= changed,
-                Err(error) => {
-                    self.toast(ToastKind::Warning, format!("更新工作区失败：{error}"), cx)
-                }
+                self.toast(ToastKind::Warning, format!("更新工作区失败：{error}"), cx);
             }
             if let Some(message) = visible_failure {
                 self.toast(ToastKind::Warning, message, cx);
+            }
+        }
+        // 未读状态主要由桌面维护。应用即使在重新打开该会话前退出，也应跳到最新。
+        for row in self.state.sessions.iter().filter(|row| row.session.unread) {
+            if let Some(anchor @ ReadingAnchor::Turn(_)) =
+                self.session_reading_anchors.get_mut(&row.session.id)
+            {
+                *anchor = ReadingAnchor::Latest;
+                reading_anchors_changed = true;
             }
         }
         if runners_changed {
@@ -690,6 +755,11 @@ impl TetherWindow {
             self.workspace_session_limits
                 .retain(|id, _| workspace_exists(id));
             self.session_turn_limits.retain(|id, _| session_exists(id));
+            self.session_viewports.retain(|id, _| session_exists(id));
+            let anchor_count = self.session_reading_anchors.len();
+            self.session_reading_anchors
+                .retain(|id, _| session_exists(id));
+            reading_anchors_changed |= anchor_count != self.session_reading_anchors.len();
             self.drafts.retain(|id, _| draft_exists(id));
             self.draft_images.retain(|id, _| draft_exists(id));
             self.question_drafts.retain(|id, _| session_exists(id));
@@ -715,8 +785,8 @@ impl TetherWindow {
         if order_changed {
             self.persist_session_order();
         }
-        if timeline_changed && follow {
-            self.timeline_scroll.scroll_to_bottom();
+        if reading_anchors_changed {
+            reading_position::save(&self.session_reading_anchors);
         }
         cx.notify();
     }
@@ -747,7 +817,14 @@ impl TetherWindow {
     }
 
     fn session_list_visible(&self) -> bool {
-        self.view != View::BrainWeb || !self.web_sessions_collapsed
+        match &self.view {
+            View::Settings => false,
+            View::Plugin(id) => {
+                self.plugins.sidebar_mode(id) == tether_plugins::SidebarMode::Sessions
+            }
+            View::BrainWeb => !self.web_sessions_collapsed,
+            View::Command | View::Plugins => true,
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -797,9 +874,9 @@ impl TetherWindow {
         if view == View::BrainWeb {
             self.set_plugin_panel_open(false, cx);
         }
-        self.view = view;
+        self.view = view.clone();
         self.open_overlays
-            .retain(|key| key.as_str() == "plugin-popover");
+            .retain(|key| matches!(key.as_str(), "plugin-popover" | "plugin-dialog"));
         self.open_session_menu = None;
         self.open_workspace_menu = None;
         #[cfg(any(target_os = "macos", test))]
@@ -812,10 +889,14 @@ impl TetherWindow {
     }
 
     fn show_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_view(view, window, cx);
+        let returning = view != self.view;
+        self.set_view(view.clone(), window, cx);
         if view == View::Command {
-            if let Some(row) = self.state.active_mut() {
-                row.session.unread = false;
+            if let Some(id) = self.state.active().map(|row| row.session.id.clone()) {
+                self.open_unread_session();
+                if returning {
+                    self.session_viewports.remove(&id);
+                }
                 self.focus_composer(window, cx);
             } else {
                 self.begin_session(window, cx);
@@ -827,7 +908,30 @@ impl TetherWindow {
         }
     }
 
-    fn reorder_rail_item(&mut self, dragged: View, target_slot: usize, cx: &mut Context<Self>) {
+    fn open_unread_session(&mut self) -> bool {
+        let Some(row) = self.state.active_mut().filter(|row| row.session.unread) else {
+            return false;
+        };
+        row.session.unread = false;
+        let id = row.session.id.clone();
+        self.session_viewports.remove(&id);
+        self.record_session_reading_anchor(&id, ReadingAnchor::Latest);
+        true
+    }
+
+    fn record_session_reading_anchor(&mut self, id: &str, anchor: ReadingAnchor) {
+        if self.session_reading_anchors.get(id) != Some(&anchor) {
+            self.session_reading_anchors.insert(id.to_owned(), anchor);
+            reading_position::save(&self.session_reading_anchors);
+        }
+    }
+
+    fn reorder_rail_item(
+        &mut self,
+        dragged: BuiltInRailView,
+        target_slot: usize,
+        cx: &mut Context<Self>,
+    ) {
         let order = reorder_rail(self.rail_order, dragged, target_slot);
         if order == self.rail_order {
             return;
@@ -864,80 +968,82 @@ impl TetherWindow {
 
     fn rail(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
-        let compact_tooltips = !self.session_list_visible();
-        let entry = |view: View, pinned: bool, window: &mut Window, cx: &mut Context<Self>| {
-            let title = view.title();
-            let active = self.view == view;
-            let unread = view == View::BrainWeb && !self.unread_brain_webs.is_empty();
-            let colors = if active {
-                (palette.selection(), palette.accent)
-            } else {
-                (gpui_kit::transparent_black(), palette.text_secondary)
+        let compact_tooltips = self.view == View::BrainWeb && self.web_sessions_collapsed;
+        let entry =
+            |view: BuiltInRailView, pinned: bool, window: &mut Window, cx: &mut Context<Self>| {
+                let title = view.title();
+                let active = self.view == view.view();
+                let unread =
+                    view == BuiltInRailView::BrainWeb && !self.unread_brain_webs.is_empty();
+                let colors = if active {
+                    (palette.selection(), palette.accent)
+                } else {
+                    (gpui_kit::transparent_black(), palette.text_secondary)
+                };
+                let button = quiet_button(
+                    Button::new(title)
+                        .size(px(32.))
+                        .p_0()
+                        .child(
+                            h_flex()
+                                .relative()
+                                .size_full()
+                                .justify_center()
+                                .child(Icon::new(view.icon()).size(px(17.)))
+                                .when(unread, |content| {
+                                    content.child(
+                                        div()
+                                            .debug_selector(|| "rail-unread:brain_web".into())
+                                            .absolute()
+                                            .top(px(4.))
+                                            .right(px(4.))
+                                            .size(px(8.))
+                                            .rounded_full()
+                                            .bg(palette.unread_dot)
+                                            .border_1()
+                                            .border_color(palette.rail_bg),
+                                    )
+                                }),
+                        )
+                        .accessibility_label(if unread {
+                            "大脑网页（有未读提醒）"
+                        } else {
+                            title
+                        })
+                        .when(!compact_tooltips, |button| {
+                            button.tooltip(title).tooltip_placement(Placement::Right)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            // 拖拽由外层槽位接管，鼠标回到原按钮时仍在拖拽中。
+                            if !cx.has_active_drag() {
+                                this.show_view(view.view(), window, cx);
+                            }
+                        })),
+                    ("rail", view as usize),
+                    colors,
+                    window,
+                    cx,
+                );
+                div()
+                    .id(title)
+                    .debug_selector(|| format!("rail-item:{}", view.key()))
+                    .when(compact_tooltips, |this| {
+                        this.tooltip(move |window, cx| {
+                            // 原生网页覆盖主区，收起会话栏时提示留在图标条内。
+                            let y = window.mouse_position().y + px(if pinned { -38. } else { 14. });
+                            let origin = point(px(2.), y);
+                            let tooltip = Tooltip::new(title)
+                                .m_0()
+                                .w(px(50.))
+                                .px_0p5()
+                                .text_size(px(10.))
+                                .build(window, cx);
+                            cx.new(|_| RailTooltip { origin, tooltip }).into()
+                        })
+                    })
+                    .child(button)
             };
-            let button = quiet_button(
-                Button::new(title)
-                    .size(px(32.))
-                    .p_0()
-                    .child(
-                        h_flex()
-                            .relative()
-                            .size_full()
-                            .justify_center()
-                            .child(Icon::new(view.icon()).size(px(17.)))
-                            .when(unread, |content| {
-                                content.child(
-                                    div()
-                                        .debug_selector(|| "rail-unread:brain_web".into())
-                                        .absolute()
-                                        .top(px(4.))
-                                        .right(px(4.))
-                                        .size(px(8.))
-                                        .rounded_full()
-                                        .bg(palette.unread_dot)
-                                        .border_1()
-                                        .border_color(palette.rail_bg),
-                                )
-                            }),
-                    )
-                    .accessibility_label(if unread {
-                        "大脑网页（有未读提醒）"
-                    } else {
-                        title
-                    })
-                    .when(!compact_tooltips, |button| {
-                        button.tooltip(title).tooltip_placement(Placement::Right)
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        // 拖拽由外层槽位接管，鼠标回到原按钮时仍在拖拽中。
-                        if !cx.has_active_drag() {
-                            this.show_view(view, window, cx);
-                        }
-                    })),
-                ("rail", view as usize),
-                colors,
-                window,
-                cx,
-            );
-            div()
-                .id(title)
-                .debug_selector(|| format!("rail-item:{}", view.key()))
-                .when(compact_tooltips, |this| {
-                    this.tooltip(move |window, cx| {
-                        // 原生网页覆盖主区，收起会话栏时提示留在图标条内。
-                        let y = window.mouse_position().y + px(if pinned { -38. } else { 14. });
-                        let origin = point(px(2.), y);
-                        let tooltip = Tooltip::new(title)
-                            .m_0()
-                            .w(px(50.))
-                            .px_0p5()
-                            .text_size(px(10.))
-                            .build(window, cx);
-                        cx.new(|_| RailTooltip { origin, tooltip }).into()
-                    })
-                })
-                .child(button)
-        };
-        let settings = entry(View::Settings, true, window, cx);
+        let settings = entry(BuiltInRailView::Settings, true, window, cx);
         let top = self
             .rail_order
             .iter()
@@ -999,7 +1105,17 @@ impl TetherWindow {
                     .border_r_1()
                     .border_color(palette.hairline)
                     .children(top)
-                    .child(v_flex().flex_1().min_h_0().w_full())
+                    .child(
+                        v_flex()
+                            .id("plugin-rail-items")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .items_center()
+                            .gap(px(11.))
+                            .overflow_y_scroll()
+                            .children(self.plugin_rail(cx)),
+                    )
                     .child(settings),
             )
     }
@@ -1040,6 +1156,34 @@ impl TetherWindow {
                         workspace.map(|workspace| pill(workspace.name.clone(), cx).max_w(px(180.))),
                     ),
             )
+            .children(session.and_then(|row| {
+                let entries = self.plugin_menu_entries(false);
+                let id = row.session.id.clone();
+                let view = cx.weak_entity();
+                let overlay = view.clone();
+                (!entries.is_empty()).then(|| {
+                    icon_button("header-session-menu", AppIcon::Ellipsis, "更多会话操作")
+                        .dropdown_menu(move |menu, _, cx| {
+                            Self::clear_overlay_on_menu_release(
+                                view.clone(),
+                                "header-session-menu",
+                                cx,
+                            );
+                            plugin::append_plugin_menu(
+                                menu,
+                                &entries,
+                                serde_json::json!({"session_id":id}),
+                                "session_menu",
+                                &view,
+                            )
+                        })
+                        .on_open_change(move |open, _, cx| {
+                            let _ = overlay.update(cx, |v, cx| {
+                                v.set_overlay_open("header-session-menu", *open, cx)
+                            });
+                        })
+                })
+            }))
             .children(self.plugin_header_actions(cx))
             .children(session.map(|_| {
                 icon_button("terminal", AppIcon::SquareTerminal, "在系统终端打开")
@@ -1051,7 +1195,7 @@ impl TetherWindow {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RailDrag {
-    view: View,
+    view: BuiltInRailView,
     icon: AppIcon,
 }
 
@@ -1088,28 +1232,43 @@ impl Render for RailTooltip {
 
 impl Render for TetherWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let app_state = self.plugin_app_state(cx);
         if let Some(worker) = &mut self.plugins.worker {
-            worker.push_app_state(tether_plugins::PluginAppState {
-                theme: if cx.theme().mode.is_dark() {
-                    tether_plugins::PluginTheme::Dark
-                } else {
-                    tether_plugins::PluginTheme::Light
-                },
-                active_session_id: self.state.active().map(|row| row.session.id.clone()),
-            });
+            worker.push_app_state(app_state);
         }
         self.plugins.popover_triggers.borrow_mut().clear();
         let showing_web = self.view == View::BrainWeb;
         let settings_fit_with_panel = window.viewport_size().width
-            >= px(RAIL_WIDTH + SIDEBAR_WIDTH + PLUGIN_PANEL_WIDTH + SETTINGS_NAV_WIDTH + 360.);
-        let panel = (self.plugin_panel_open
+            >= px(RAIL_WIDTH + SIDEBAR_WIDTH + PLUGIN_PANEL_WIDTH + 360.);
+        let show_panel = self.plugin_panel_open
             && !showing_web
-            && (self.view != View::Settings || settings_fit_with_panel))
-            .then(|| self.plugin_panel(window, cx));
+            && (self.view != View::Settings
+                || settings_fit_with_panel
+                || self.plugins.panel_plugin.is_some());
+        self.sync_plugin_visibility(show_panel);
+        let panel = show_panel.then(|| self.plugin_panel(window, cx));
         let rail = self.rail(window, cx);
-        let sessions = self
-            .session_list_visible()
-            .then(|| self.session_list(window, cx));
+        let sessions = match &self.view {
+            View::Settings => Some(self.settings_sidebar(window, cx).into_any_element()),
+            View::Plugin(id) => match self.plugins.sidebar_mode(id) {
+                tether_plugins::SidebarMode::None => None,
+                tether_plugins::SidebarMode::Plugin => Some(
+                    self.plugin_surface(
+                        &id.clone(),
+                        tether_plugins::PluginSlot::LeftSidebar,
+                        window,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+                tether_plugins::SidebarMode::Sessions => {
+                    Some(self.session_list(window, cx).into_any_element())
+                }
+            },
+            _ => self
+                .session_list_visible()
+                .then(|| self.session_list(window, cx).into_any_element()),
+        };
         let palette = Palette::current(cx);
         let has_composer = self.composer_id().is_some() && self.runtime.is_some();
         let toast = (!has_composer && !showing_web)
@@ -1118,11 +1277,24 @@ impl Render for TetherWindow {
         let body = match self.view {
             View::Command => self.conversation(window, cx).into_any_element(),
             #[cfg(target_os = "macos")]
+            View::BrainWeb if self.plugins.dialog.is_some() => {
+                self.brain_web.hide(window, View::BrainWeb);
+                div().into_any_element()
+            }
+            #[cfg(target_os = "macos")]
             View::BrainWeb => self.brain_web_view(window, cx).into_any_element(),
             #[cfg(not(target_os = "macos"))]
             View::BrainWeb => Label::new("大脑网页仅在 macOS 上可用")
                 .px_6()
                 .py_4()
+                .into_any_element(),
+            View::Plugin(ref id) => self
+                .plugin_surface(
+                    &id.clone(),
+                    tether_plugins::PluginSlot::MainView,
+                    window,
+                    cx,
+                )
                 .into_any_element(),
             View::Plugins => {
                 let status = self.plugin_status(cx);
@@ -1137,8 +1309,11 @@ impl Render for TetherWindow {
 
         let popover = self.plugin_popover(window, cx);
         let root = h_flex()
-            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && view.close_plugin_popover(cx) {
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && (view.finish_plugin_dialog(false, window, cx)
+                        || view.close_plugin_popover(cx))
+                {
                     cx.stop_propagation();
                 }
             }))
@@ -1174,7 +1349,7 @@ impl Render for TetherWindow {
                     })
                     .child(
                         v_flex().flex_1().min_h_0().child(body).with_animation(
-                            ("view", self.view as usize),
+                            SharedString::from(format!("view/{}", self.view.key())),
                             Animation::new(Duration::from_millis(120))
                                 .with_easing(gpui_kit::base::animation::ease_out_cubic),
                             |body, progress| body.opacity(0.94 + 0.06 * progress),
@@ -1185,7 +1360,8 @@ impl Render for TetherWindow {
                     ),
             )
             .children(panel)
-            .children(popover);
+            .children(popover)
+            .children(self.plugin_dialog(window, cx));
         #[cfg(target_os = "macos")]
         let root = root.child({
             let host = self.embed_webviews.clone();

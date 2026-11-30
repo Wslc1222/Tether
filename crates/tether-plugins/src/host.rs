@@ -1,22 +1,26 @@
+mod install;
 mod process;
 
 use crate::{
+    bridge::{HostBridge, NoopHostBridge, PluginBrainHook},
     manifest,
+    rpc::{RpcClient, RpcError, RpcFrame},
     settings::{visible_settings, PluginSettingsError, PluginSettingsStore, Settings},
-    HostToPlugin, PluginAppState, PluginDiscoveryIssue, PluginManifest, PluginPermission,
-    PluginSessionSummary, PluginSlot, PluginSnapshotData, PluginUiEffect, StatusItem, UiNode,
+    ui::{BadgeState, PluginSlot, RichBlockOutput, StatusItem, UiNode},
+    ActivationMode, PluginAppState, PluginDiscoveryIssue, PluginManifest, PluginSessionSummary,
     PROTOCOL_VERSION,
 };
 use process::PluginChild;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     env, fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
 };
 use tether_core::{
-    RunnerAccountInfo, RunnerInfo, RuntimeEvent, SessionEvent, SessionEventKind, TetherRuntime,
+    brain_tools::BrainAuditEvent, RunnerAccountInfo, RunnerInfo, RuntimeEvent, TetherRuntime,
 };
 use thiserror::Error;
 use tokio::{
@@ -25,9 +29,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const OUTGOING_CAPACITY: usize = 256;
-const LOG_CAPACITY: usize = 100;
-const LOG_MESSAGE_BYTES: usize = 2048;
+const OUTGOING_CAPACITY: usize = 512;
+const LOG_CAPACITY: usize = 200;
+const LOG_MESSAGE_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginState {
@@ -46,13 +50,18 @@ pub struct PluginLog {
 pub struct PluginSnapshot {
     pub manifest: PluginManifest,
     pub manifest_path: PathBuf,
+    /// 用户选择的启用状态（重启生效，不热重载）。
+    pub enabled: bool,
     pub state: PluginState,
     pub views: BTreeMap<PluginSlot, UiNode>,
     pub status_items: Vec<StatusItem>,
+    pub session_tags: BTreeMap<String, StatusItem>,
+    pub turn_annotations: BTreeMap<(String, String), Vec<StatusItem>>,
+    pub rail_badge: Option<BadgeState>,
+    pub header_badges: BTreeMap<String, BadgeState>,
     pub settings_values: BTreeMap<String, Value>,
     pub logs: VecDeque<PluginLog>,
     pub pid: Option<u32>,
-    /// 首次启动为 0，之后每次成功创建进程递增。
     pub restart_count: u64,
 }
 
@@ -64,11 +73,14 @@ pub struct PluginHostEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginChange {
+    Enabled(bool),
     State(PluginState),
     Render(PluginSlot),
     StatusItems,
+    SessionTags,
+    TurnAnnotations,
+    Badge,
     Settings,
-    UiEffect(PluginUiEffect),
     Logs,
 }
 
@@ -78,6 +90,8 @@ pub enum PluginHostError {
     Settings(#[from] PluginSettingsError),
     #[error("未发现插件 {0}")]
     NotFound(String),
+    #[error("插件 {0} 已停用")]
+    Disabled(String),
     #[error("插件 {0} 当前未运行")]
     NotRunning(String),
     #[error("插件 {0} 的消息队列已满")]
@@ -88,36 +102,58 @@ pub enum PluginHostError {
     SupervisorFailed(String),
 }
 
-/// 管理本次扫描发现的插件。生命周期操作在 Tokio 运行时上调用。
+/// 管理启动期发现的插件。不做热重载，变更后重启 Tether 生效。
 pub struct PluginHost {
     runtime: Arc<TetherRuntime>,
-    plugins: BTreeMap<String, Plugin>,
+    bridge: Arc<dyn HostBridge>,
+    install_root: Option<PathBuf>,
+    plugins: RwLock<BTreeMap<String, Arc<Plugin>>>,
     issues: Vec<PluginDiscoveryIssue>,
-    settings: PluginSettingsStore,
+    settings: Arc<PluginSettingsStore>,
     app: Mutex<PluginAppState>,
     events: broadcast::Sender<PluginHostEvent>,
 }
 
 impl PluginHost {
-    /// 依次扫描用户配置、工作目录和应用包。`TETHER_PLUGINS_DIR` 可指定唯一目录。
     pub fn discover(runtime: Arc<TetherRuntime>) -> io::Result<Self> {
+        Self::discover_with_bridge(runtime, Arc::new(NoopHostBridge))
+    }
+
+    pub fn discover_with_bridge(
+        runtime: Arc<TetherRuntime>,
+        bridge: Arc<dyn HostBridge>,
+    ) -> io::Result<Self> {
         if let Some(root) = env::var_os("TETHER_PLUGINS_DIR").filter(|root| !root.is_empty()) {
-            return Ok(Self::discover_in(runtime, [PathBuf::from(root)]));
+            return Ok(Self::discover_in_with_settings_and_bridge(
+                runtime,
+                [PathBuf::from(root)],
+                PluginSettingsStore::default(),
+                bridge,
+            ));
         }
         let roots = manifest::default_roots(
             env::home_dir().as_deref(),
             &env::current_dir()?,
             env::current_exe().ok().as_deref(),
         );
-        Ok(Self::discover_in(runtime, roots))
+        Ok(Self::discover_in_with_settings_and_bridge(
+            runtime,
+            roots,
+            PluginSettingsStore::default(),
+            bridge,
+        ))
     }
 
-    /// 同一 ID 保留最先发现的有效清单。同一目录按路径顺序扫描。
     pub fn discover_in(
         runtime: Arc<TetherRuntime>,
         roots: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> Self {
-        Self::discover_in_with_settings(runtime, roots, PluginSettingsStore::default())
+        Self::discover_in_with_settings_and_bridge(
+            runtime,
+            roots,
+            PluginSettingsStore::default(),
+            Arc::new(NoopHostBridge),
+        )
     }
 
     pub fn discover_in_with_settings(
@@ -125,80 +161,214 @@ impl PluginHost {
         roots: impl IntoIterator<Item = impl AsRef<Path>>,
         settings: PluginSettingsStore,
     ) -> Self {
+        Self::discover_in_with_settings_and_bridge(
+            runtime,
+            roots,
+            settings,
+            Arc::new(NoopHostBridge),
+        )
+    }
+
+    pub fn discover_in_with_settings_and_bridge(
+        runtime: Arc<TetherRuntime>,
+        roots: impl IntoIterator<Item = impl AsRef<Path>>,
+        settings: PluginSettingsStore,
+        bridge: Arc<dyn HostBridge>,
+    ) -> Self {
+        let mut roots = roots.into_iter().peekable();
+        let install_root = roots.peek().map(|root| root.as_ref().to_path_buf());
         let (discovered, mut issues) = manifest::scan(roots);
-        let (events, _) = broadcast::channel(256);
+        let (events, _) = broadcast::channel(512);
         let plugins = discovered
             .into_iter()
             .map(|(id, (manifest_path, manifest))| {
-                let settings_values = match settings.load(&manifest) {
-                    Ok(effective) => visible_settings(&manifest, &effective),
+                let (enabled, effective) = match settings.load(&manifest) {
+                    Ok(loaded) => loaded,
                     Err(error) => {
                         issues.push(PluginDiscoveryIssue::Unavailable {
                             path: manifest_path.clone(),
                             message: error.to_string(),
                         });
-                        visible_settings(&manifest, &Settings::new())
+                        (false, Settings::new())
                     }
                 };
-                let plugin = Plugin {
-                    process: AsyncMutex::new(None),
-                    view: Arc::new(PluginView {
-                        events: events.clone(),
-                        data: Mutex::new(PluginData {
-                            snapshot: PluginSnapshot {
-                                manifest,
-                                manifest_path,
-                                state: PluginState::Stopped,
-                                views: BTreeMap::new(),
-                                status_items: Vec::new(),
-                                settings_values,
-                                logs: VecDeque::new(),
-                                pid: None,
-                                restart_count: 0,
-                            },
-                            sender: None,
-                            started: false,
-                            owned_requests: BTreeSet::new(),
-                            received_secrets: false,
-                        }),
-                    }),
-                };
-                (id, plugin)
+                let plugin = Plugin::new(manifest_path, manifest, enabled, &effective, &events);
+                (id, Arc::new(plugin))
             })
             .collect();
         Self {
             runtime,
-            plugins,
+            bridge,
+            install_root,
+            plugins: RwLock::new(plugins),
             issues,
-            settings,
+            settings: Arc::new(settings),
             app: Mutex::default(),
             events,
         }
+    }
+
+    pub fn install_root(&self) -> Option<&Path> {
+        self.install_root.as_deref()
     }
 
     pub fn discovery_issues(&self) -> &[PluginDiscoveryIssue] {
         &self.issues
     }
 
+    fn register_installed_plugin(
+        &self,
+        manifest_path: PathBuf,
+        manifest: PluginManifest,
+        effective: &Settings,
+    ) {
+        let id = manifest.id.clone();
+        let plugin = Plugin::new(manifest_path, manifest, false, effective, &self.events);
+        self.plugins
+            .write()
+            .unwrap()
+            .insert(id.clone(), Arc::new(plugin));
+        let _ = self.events.send(PluginHostEvent {
+            plugin_id: id,
+            change: PluginChange::State(PluginState::Stopped),
+        });
+    }
+
     pub fn list_plugins(&self) -> Vec<PluginSnapshot> {
         self.plugins
+            .read()
+            .unwrap()
             .values()
             .map(|plugin| plugin.view.snapshot())
             .collect()
     }
 
     pub fn snapshot(&self, plugin_id: &str) -> Option<PluginSnapshot> {
-        Some(self.plugins.get(plugin_id)?.view.snapshot())
+        Some(self.plugins.read().unwrap().get(plugin_id)?.view.snapshot())
     }
 
-    /// 收到变更后可读取快照，订阅落后时可用 `list_plugins` 重新同步。
     pub fn subscribe(&self) -> broadcast::Receiver<PluginHostEvent> {
         self.events.subscribe()
+    }
+
+    /// 启动期一次性拉起所有已启用的 startup 插件，并注册所有已启用插件声明的大脑。
+    pub async fn start_enabled_plugins(&self) {
+        let plugins: Vec<(String, Arc<Plugin>)> = self
+            .plugins
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(id, plugin)| (id.clone(), plugin.clone()))
+            .collect();
+        for (id, plugin) in plugins {
+            let (enabled, activation, has_entry, brains) = {
+                let data = plugin.view.data.lock().unwrap();
+                (
+                    data.snapshot.enabled,
+                    data.snapshot.manifest.activation,
+                    data.snapshot.manifest.entry.is_some(),
+                    data.snapshot.manifest.brains.clone(),
+                )
+            };
+            if !enabled {
+                continue;
+            }
+            if has_entry && activation == ActivationMode::Startup {
+                let _ = self.start_plugin(&id).await;
+            }
+            for brain in brains {
+                let (on_connect, on_disconnect) = if brain.managed {
+                    let plugin_connect = plugin.clone();
+                    let brain_id_c = brain.id.clone();
+                    let connect: PluginBrainHook = Arc::new(move || {
+                        let plugin = plugin_connect.clone();
+                        let brain_id = brain_id_c.clone();
+                        Box::pin(async move {
+                            let rpc = plugin
+                                .view
+                                .data
+                                .lock()
+                                .unwrap()
+                                .rpc
+                                .clone()
+                                .ok_or_else(|| RpcError::unavailable("大脑插件未运行"))?;
+                            rpc.call(
+                                "brains.connect",
+                                json!({ "brain_id": brain_id }),
+                                Duration::from_secs(15),
+                            )
+                            .await
+                        })
+                    });
+                    let plugin_disconnect = plugin.clone();
+                    let brain_id_d = brain.id.clone();
+                    let disconnect: PluginBrainHook = Arc::new(move || {
+                        let plugin = plugin_disconnect.clone();
+                        let brain_id = brain_id_d.clone();
+                        Box::pin(async move {
+                            let rpc = plugin
+                                .view
+                                .data
+                                .lock()
+                                .unwrap()
+                                .rpc
+                                .clone()
+                                .ok_or_else(|| RpcError::unavailable("大脑插件未运行"))?;
+                            rpc.call(
+                                "brains.disconnect",
+                                json!({ "brain_id": brain_id }),
+                                Duration::from_secs(15),
+                            )
+                            .await
+                        })
+                    });
+                    (Some(connect), Some(disconnect))
+                } else {
+                    (None, None)
+                };
+                if let Err(error) =
+                    self.bridge
+                        .register_plugin_brain(&id, brain, on_connect, on_disconnect)
+                {
+                    plugin
+                        .view
+                        .log("warning", format!("注册插件大脑失败：{error}"));
+                }
+            }
+        }
+    }
+
+    /// 持久化启停偏好（不热重载，重启 Tether 后生效）。
+    pub fn set_plugin_enabled(&self, plugin_id: &str, enabled: bool) -> Result<(), PluginHostError> {
+        let plugin = self.plugin(plugin_id)?;
+        plugin.set_enabled(&self.settings, enabled)?;
+        Ok(())
+    }
+
+    /// 按需确保已启用插件处于运行态（用于 on_demand 激活）。
+    pub async fn ensure_started(&self, plugin_id: &str) -> Result<(), PluginHostError> {
+        let plugin = self.plugin(plugin_id)?;
+        let (enabled, running, has_entry) = {
+            let data = plugin.view.data.lock().unwrap();
+            (
+                data.snapshot.enabled,
+                data.snapshot.state == PluginState::Running,
+                data.snapshot.manifest.entry.is_some(),
+            )
+        };
+        if running || !has_entry {
+            return Ok(());
+        }
+        if !enabled {
+            return Err(PluginHostError::Disabled(plugin_id.into()));
+        }
+        self.start_plugin(plugin_id).await
     }
 
     pub async fn start_plugin(&self, plugin_id: &str) -> Result<(), PluginHostError> {
         let plugin = self.plugin(plugin_id)?;
         let mut process = plugin.process.lock().await;
+        plugin.set_enabled(&self.settings, true)?;
         if let Some(running) = process.as_mut() {
             if !running.task.is_finished()
                 && !running.stop.is_cancelled()
@@ -209,40 +379,26 @@ impl PluginHost {
             let _ = (&mut running.task).await;
             *process = None;
         }
-        *process = Some(plugin.launch(plugin_id, self)?);
+        if let Some(running) = plugin.launch(plugin_id, self)? {
+            *process = Some(running);
+        }
         Ok(())
     }
 
     pub async fn stop_plugin(&self, plugin_id: &str) -> Result<(), PluginHostError> {
         let plugin = self.plugin(plugin_id)?;
         let mut process = plugin.process.lock().await;
+        plugin.set_enabled(&self.settings, false)?;
         plugin.stop(plugin_id, &mut process).await
-    }
-
-    pub async fn reload_plugin(&self, plugin_id: &str) -> Result<(), PluginHostError> {
-        let plugin = self.plugin(plugin_id)?;
-        let mut process = plugin.process.lock().await;
-        plugin.stop(plugin_id, &mut process).await?;
-        *process = Some(plugin.launch(plugin_id, self)?);
-        Ok(())
-    }
-
-    /// 重载当前目录中的已发现插件，返回各个失败项。
-    pub async fn reload_all(&self) -> BTreeMap<String, PluginHostError> {
-        let mut errors = BTreeMap::new();
-        for id in self.plugins.keys() {
-            if let Err(error) = self.reload_plugin(id).await {
-                errors.insert(id.clone(), error);
-            }
-        }
-        errors
     }
 
     pub async fn stop_all(&self) -> BTreeMap<String, PluginHostError> {
         let mut errors = BTreeMap::new();
-        for id in self.plugins.keys() {
-            if let Err(error) = self.stop_plugin(id).await {
-                errors.insert(id.clone(), error);
+        let plugins = self.plugins.read().unwrap().clone();
+        for (id, plugin) in plugins {
+            let mut process = plugin.process.lock().await;
+            if let Err(error) = plugin.stop(&id, &mut process).await {
+                errors.insert(id, error);
             }
         }
         errors
@@ -251,43 +407,60 @@ impl PluginHost {
     pub fn push_app_state(&self, app: PluginAppState) {
         let mut previous = self.app.lock().unwrap();
         if *previous != app {
-            for plugin in self.plugins.values() {
+            let payload = json!({ "app": app });
+            for plugin in self.plugins.read().unwrap().values() {
                 let data = plugin.view.data.lock().unwrap();
-                let app = visible_app(&data.snapshot.manifest, &app);
-                if app != visible_app(&data.snapshot.manifest, &previous) {
-                    PluginView::send(&data, HostToPlugin::AppChanged { app });
-                }
+                PluginView::notify(&data, "app.changed", payload.clone());
             }
             *previous = app;
         }
     }
 
     pub fn push_session_updated(&self, session: PluginSessionSummary) {
-        self.broadcast(
-            PluginPermission::ReadSessions,
-            HostToPlugin::SessionUpdated { session },
+        self.broadcast_topic(
+            &["sessions"],
+            "core.session_updated",
+            json!({ "session": session }),
         );
     }
 
     pub fn push_account_updated(&self, account: RunnerAccountInfo) {
-        self.broadcast(
-            PluginPermission::ReadAccounts,
-            HostToPlugin::AccountUpdated { account },
+        self.broadcast_topic(
+            &["accounts"],
+            "core.account_updated",
+            json!({ "account": account }),
         );
     }
 
     pub fn push_runners_updated(&self, runners: Vec<RunnerInfo>) {
-        self.broadcast(
-            PluginPermission::ReadRunners,
-            HostToPlugin::RunnersUpdated { runners },
+        self.broadcast_topic(
+            &["runners"],
+            "core.runners_updated",
+            json!({ "runners": runners }),
         );
     }
 
-    fn broadcast(&self, permission: PluginPermission, message: HostToPlugin) {
-        for plugin in self.plugins.values() {
+    pub fn push_brain_status(&self, status: Value) {
+        self.broadcast_topic(
+            &["brains"],
+            "brains.status_changed",
+            json!({ "status": status }),
+        );
+    }
+
+    pub fn push_brain_audit(&self, audit: BrainAuditEvent) {
+        self.broadcast_topic(
+            &["mcp_audit"],
+            "brains.mcp_audit",
+            json!({ "audit": audit }),
+        );
+    }
+
+    fn broadcast_topic(&self, topics: &[&str], event: &str, params: Value) {
+        for plugin in self.plugins.read().unwrap().values() {
             let data = plugin.view.data.lock().unwrap();
-            if data.snapshot.manifest.permits(permission) {
-                PluginView::send(&data, message.clone());
+            if data.subscribes_any(topics) {
+                PluginView::notify(&data, event, params.clone());
             }
         }
     }
@@ -298,49 +471,143 @@ impl PluginHost {
                 let usage = self.runtime.session_usage(&session.id);
                 self.push_session_updated(PluginSessionSummary::new(session, usage));
             }
+            RuntimeEvent::SessionDeleted(session_id) => {
+                self.broadcast_topic(
+                    &["sessions"],
+                    "core.session_deleted",
+                    json!({ "session_id": session_id }),
+                );
+            }
             RuntimeEvent::UsageUpdated { session_id, usage } => {
+                self.broadcast_topic(
+                    &["usage"],
+                    "core.usage_updated",
+                    json!({ "session_id": session_id, "usage": usage }),
+                );
                 if let Ok(Some(session)) = self.runtime.get_session(&session_id) {
                     self.push_session_updated(PluginSessionSummary::new(session, Some(usage)));
                 }
             }
             RuntimeEvent::AccountUpdated(account) => self.push_account_updated(account),
             RuntimeEvent::RunnerListUpdated(runners) => self.push_runners_updated(runners),
-            RuntimeEvent::SessionEventAppended(event) => self.broadcast_session_event(event),
-            _ => {}
-        }
-    }
-
-    /// 排队后由各插件的监督任务异步写入。
-    pub fn broadcast_session_event(&self, event: SessionEvent) {
-        let terminal = matches!(
-            event.kind,
-            SessionEventKind::Completed { .. }
-                | SessionEventKind::Failed { .. }
-                | SessionEventKind::Cancelled
-        );
-        for plugin in self.plugins.values() {
-            let mut data = plugin.view.data.lock().unwrap();
-            let owned = event.request_id.as_ref().is_some_and(|id| {
-                if terminal {
-                    data.owned_requests.remove(id)
-                } else {
-                    data.owned_requests.contains(id)
-                }
-            });
-            if owned
-                || data
-                    .snapshot
-                    .manifest
-                    .permits(PluginPermission::ReadSessionContent)
-            {
-                PluginView::send(
-                    &data,
-                    HostToPlugin::SessionEvent {
-                        event: event.clone(),
-                    },
+            RuntimeEvent::WorkspaceChanged => {
+                let workspaces = self.runtime.list_workspaces().unwrap_or_default();
+                self.broadcast_topic(
+                    &["workspaces"],
+                    "core.workspace_changed",
+                    json!({ "workspaces": workspaces }),
+                );
+            }
+            RuntimeEvent::SessionEventAppended(event) => {
+                self.broadcast_topic(
+                    &["session_events"],
+                    "core.session_event",
+                    json!({ "event": event }),
+                );
+            }
+            RuntimeEvent::QueueUpdated { session_id, queued } => {
+                self.broadcast_topic(
+                    &["queues"],
+                    "core.queue_updated",
+                    json!({ "session_id": session_id, "queued": queued }),
+                );
+            }
+            RuntimeEvent::QueueStartFailed {
+                session_id,
+                message,
+            } => {
+                self.broadcast_topic(
+                    &["queues"],
+                    "core.queue_start_failed",
+                    json!({ "session_id": session_id, "message": message }),
+                );
+            }
+            RuntimeEvent::QuestionUpdated {
+                session_id,
+                question,
+            } => {
+                self.broadcast_topic(
+                    &["controls"],
+                    "core.question_updated",
+                    json!({ "session_id": session_id, "question": question }),
+                );
+            }
+            RuntimeEvent::ApprovalUpdated {
+                session_id,
+                approval,
+            } => {
+                self.broadcast_topic(
+                    &["controls"],
+                    "core.approval_updated",
+                    json!({ "session_id": session_id, "approval": approval }),
+                );
+            }
+            RuntimeEvent::RequestPersistenceFailed {
+                session_id,
+                request_id,
+                message,
+            } => {
+                self.broadcast_topic(
+                    &["sessions"],
+                    "core.request_persistence_failed",
+                    json!({
+                        "session_id": session_id,
+                        "request_id": request_id,
+                        "message": message,
+                    }),
                 );
             }
         }
+    }
+
+    pub fn set_slot_visible(
+        &self,
+        plugin_id: &str,
+        slot: PluginSlot,
+        visible: bool,
+    ) -> Result<(), PluginHostError> {
+        let plugin = self.plugin(plugin_id)?;
+        let mut data = plugin.view.data.lock().unwrap();
+        let previous = data.slot_visibility.get(&slot).copied().unwrap_or(false);
+        if previous == visible {
+            return Ok(());
+        }
+        data.slot_visibility.insert(slot, visible);
+        PluginView::notify(
+            &data,
+            "ui.slot_state",
+            json!({ "slot": slot, "visible": visible }),
+        );
+        Ok(())
+    }
+
+    pub async fn render_rich_block(
+        &self,
+        plugin_id: &str,
+        language: &str,
+        code: &str,
+    ) -> Result<RichBlockOutput, String> {
+        self.ensure_started(plugin_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let plugin = self.plugin(plugin_id).map_err(|error| error.to_string())?;
+        let rpc = plugin
+            .view
+            .data
+            .lock()
+            .unwrap()
+            .rpc
+            .clone()
+            .ok_or_else(|| format!("插件 {plugin_id} 未运行"))?;
+        let value = rpc
+            .call(
+                "ui.render_block",
+                json!({ "language": language, "code": code }),
+                Duration::from_secs(3),
+            )
+            .await
+            .map_err(|error| error.message)?;
+        serde_json::from_value(value).map_err(|error| format!("插件返回的富内容块无效：{error}"))
     }
 
     pub fn save_plugin_settings(
@@ -363,24 +630,12 @@ impl PluginHost {
     ) -> Result<(), PluginHostError> {
         let plugin = self.plugin(plugin_id)?;
         let mut data = plugin.view.data.lock().unwrap();
-        let sender = data.sender.clone();
-        let permit = match sender.as_ref().map(mpsc::Sender::try_reserve) {
-            Some(Ok(permit)) => Some(permit),
-            Some(Err(mpsc::error::TrySendError::Full(()))) => {
-                return Err(PluginHostError::QueueFull(plugin_id.into()));
-            }
-            _ => None,
-        };
         let manifest = &data.snapshot.manifest;
         let settings = self
             .settings
             .update(manifest, &self.runtime, values, clear)?;
         let visible = visible_settings(manifest, &settings);
-        let received_secrets = permit.is_some() && has_secrets(manifest, &settings);
-        if let Some(permit) = permit {
-            permit.send(HostToPlugin::SettingsUpdated { settings });
-        }
-        data.received_secrets |= received_secrets;
+        PluginView::notify(&data, "settings.updated", json!({ "settings": settings }));
         data.snapshot.settings_values = visible;
         let _ = self.events.send(PluginHostEvent {
             plugin_id: plugin_id.into(),
@@ -389,17 +644,7 @@ impl PluginHost {
         Ok(())
     }
 
-    /// 返回排队结果，投递时的管道故障通过状态事件报告。
-    pub fn dispatch_action(
-        &self,
-        plugin_id: &str,
-        action_id: impl Into<String>,
-        payload: Value,
-    ) -> Result<(), PluginHostError> {
-        self.dispatch_action_from(plugin_id, action_id, payload, "action", None)
-    }
-
-    pub fn dispatch_action_from(
+    pub async fn dispatch_action_from(
         &self,
         plugin_id: &str,
         action_id: impl Into<String>,
@@ -407,29 +652,33 @@ impl PluginHost {
         source: impl Into<String>,
         slot: Option<PluginSlot>,
     ) -> Result<(), PluginHostError> {
-        let data = self.plugin(plugin_id)?.view.data.lock().unwrap();
-        let sender = data
-            .sender
+        self.ensure_started(plugin_id).await?;
+        let plugin = self.plugin(plugin_id)?;
+        let data = plugin.view.data.lock().unwrap();
+        let rpc = data
+            .rpc
             .as_ref()
             .ok_or_else(|| PluginHostError::NotRunning(plugin_id.into()))?;
-        sender
-            .try_send(HostToPlugin::Action {
-                action_id: action_id.into(),
-                payload,
-                source: source.into(),
-                slot,
-            })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => PluginHostError::QueueFull(plugin_id.into()),
-                mpsc::error::TrySendError::Closed(_) => {
-                    PluginHostError::NotRunning(plugin_id.into())
-                }
-            })
+        if !rpc.try_notify(
+            "ui.action",
+            json!({
+                "action_id": action_id.into(),
+                "payload": payload,
+                "source": source.into(),
+                "slot": slot,
+            }),
+        ) {
+            return Err(PluginHostError::QueueFull(plugin_id.into()));
+        }
+        Ok(())
     }
 
-    fn plugin(&self, plugin_id: &str) -> Result<&Plugin, PluginHostError> {
+    fn plugin(&self, plugin_id: &str) -> Result<Arc<Plugin>, PluginHostError> {
         self.plugins
+            .read()
+            .unwrap()
             .get(plugin_id)
+            .cloned()
             .ok_or_else(|| PluginHostError::NotFound(plugin_id.into()))
     }
 }
@@ -440,7 +689,67 @@ struct Plugin {
 }
 
 impl Plugin {
-    fn launch(&self, plugin_id: &str, host: &PluginHost) -> Result<RunningPlugin, PluginHostError> {
+    fn new(
+        manifest_path: PathBuf,
+        manifest: PluginManifest,
+        enabled: bool,
+        effective: &Settings,
+        events: &broadcast::Sender<PluginHostEvent>,
+    ) -> Self {
+        let settings_values = visible_settings(&manifest, effective);
+        let topics: BTreeSet<String> = manifest.subscribe.iter().cloned().collect();
+        Self {
+            process: AsyncMutex::new(None),
+            view: Arc::new(PluginView {
+                events: events.clone(),
+                data: Mutex::new(PluginData {
+                    snapshot: PluginSnapshot {
+                        manifest,
+                        manifest_path,
+                        enabled,
+                        state: PluginState::Stopped,
+                        views: BTreeMap::new(),
+                        status_items: Vec::new(),
+                        session_tags: BTreeMap::new(),
+                        turn_annotations: BTreeMap::new(),
+                        rail_badge: None,
+                        header_badges: BTreeMap::new(),
+                        settings_values,
+                        logs: VecDeque::new(),
+                        pid: None,
+                        restart_count: 0,
+                    },
+                    rpc: None,
+                    started: false,
+                    topics,
+                    slot_visibility: BTreeMap::new(),
+                }),
+            }),
+        }
+    }
+
+    fn set_enabled(
+        &self,
+        settings: &PluginSettingsStore,
+        enabled: bool,
+    ) -> Result<(), PluginSettingsError> {
+        let mut data = self.view.data.lock().unwrap();
+        if data.snapshot.enabled != enabled {
+            settings.set_enabled(&data.snapshot.manifest.id, enabled)?;
+            data.snapshot.enabled = enabled;
+            let _ = self.view.events.send(PluginHostEvent {
+                plugin_id: data.snapshot.manifest.id.clone(),
+                change: PluginChange::Enabled(enabled),
+            });
+        }
+        Ok(())
+    }
+
+    fn launch(
+        &self,
+        plugin_id: &str,
+        host: &PluginHost,
+    ) -> Result<Option<RunningPlugin>, PluginHostError> {
         let app = host.app.lock().unwrap();
         let mut data = self.view.data.lock().unwrap();
         let path = &data.snapshot.manifest_path;
@@ -448,9 +757,12 @@ impl Plugin {
             let (manifest, argv) =
                 manifest::read_manifest(path).map_err(|error| error.to_string())?;
             if manifest.id != plugin_id {
-                return Err("清单 id 已变更，请重新发现插件".into());
+                return Err("清单 id 已变更".into());
             }
-            let settings = host
+            let Some(argv) = argv else {
+                return Ok(None);
+            };
+            let (_, settings) = host
                 .settings
                 .load(&manifest)
                 .map_err(|error| error.to_string())?;
@@ -461,51 +773,45 @@ impl Plugin {
                     .map_err(|error| format!("无法创建插件数据目录（{error}）"))?;
             }
             let runtime = &host.runtime;
-            let snapshot = PluginSnapshotData {
-                sessions: manifest
-                    .permits(PluginPermission::ReadSessions)
-                    .then(|| {
-                        let usages = runtime.all_session_usages();
-                        runtime.list_sessions().map(|sessions| {
-                            sessions
-                                .into_iter()
-                                .map(|session| {
-                                    let usage = usages.get(&session.id).cloned();
-                                    PluginSessionSummary::new(session, usage)
-                                })
-                                .collect()
-                        })
-                    })
-                    .transpose()
-                    .map_err(|error| error.to_string())?,
-                accounts: manifest
-                    .permits(PluginPermission::ReadAccounts)
-                    .then(|| runtime.accounts()),
-                runners: manifest
-                    .permits(PluginPermission::ReadRunners)
-                    .then(|| runtime.runners()),
-                workspaces: manifest
-                    .permits(PluginPermission::ReadWorkspaces)
-                    .then(|| runtime.list_workspaces())
-                    .transpose()
-                    .map_err(|error| error.to_string())?,
+            let usages = runtime.all_session_usages();
+            let sessions = runtime
+                .list_sessions()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .map(|session| {
+                    let usage = usages.get(&session.id).cloned();
+                    PluginSessionSummary::new(session, usage)
+                })
+                .collect::<Vec<_>>();
+            let workspaces = runtime
+                .list_workspaces()
+                .map_err(|error| error.to_string())?;
+            let snapshot = crate::PluginSnapshotData {
+                sessions,
+                accounts: runtime.accounts(),
+                runners: runtime.runners(),
+                workspaces,
             };
-            let init = HostToPlugin::Init {
-                protocol_version: PROTOCOL_VERSION,
-                plugin_id: plugin_id.into(),
-                host_version: env!("CARGO_PKG_VERSION").into(),
-                data_dir: data_dir.to_string_lossy().into_owned(),
-                cache_dir: cache_dir.to_string_lossy().into_owned(),
-                app: visible_app(&manifest, &app),
-                snapshot,
-                settings: settings.clone(),
-            };
+            let init = RpcFrame::event(
+                "host.init",
+                json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "plugin_id": plugin_id,
+                    "host_version": env!("CARGO_PKG_VERSION"),
+                    "data_dir": data_dir.to_string_lossy(),
+                    "cache_dir": cache_dir.to_string_lossy(),
+                    "app": *app,
+                    "snapshot": snapshot,
+                    "settings": settings,
+                }),
+            );
             let child = PluginChild::spawn(path, &argv)
                 .map_err(|error| format!("无法创建子进程（{error}）"))?;
-            Ok((manifest, init, settings, child))
+            Ok(Some((manifest, init, settings, child)))
         };
-        let (manifest, init, settings, child) = match launch() {
-            Ok(launch) => launch,
+        let launched = match launch() {
+            Ok(Some(launched)) => launched,
+            Ok(None) => return Ok(None),
             Err(message) => {
                 let message = format!("{}：{message}", path.display());
                 drop(data);
@@ -518,33 +824,65 @@ impl Plugin {
                 });
             }
         };
+        let (manifest, mut init, settings, child) = launched;
         let (sender, receiver) = mpsc::channel(OUTGOING_CAPACITY);
         let stop = CancellationToken::new();
+        let rpc = Arc::new(RpcClient::new(sender, &stop));
         if data.started {
             data.snapshot.restart_count += 1;
         }
         data.started = true;
-        data.sender = Some(sender);
-        data.received_secrets = has_secrets(&manifest, &settings);
+        data.rpc = Some(rpc.clone());
+        data.topics = manifest.subscribe.iter().cloned().collect();
         data.snapshot.settings_values = visible_settings(&manifest, &settings);
         data.snapshot.manifest = manifest.clone();
         data.snapshot.state = PluginState::Running;
         data.snapshot.pid = Some(child.pid());
         data.snapshot.views.clear();
         data.snapshot.status_items.clear();
+        data.snapshot.session_tags.clear();
+        data.snapshot.turn_annotations.clear();
+        data.snapshot.rail_badge = None;
+        data.snapshot.header_badges.clear();
         drop(data);
         let _ = self.view.events.send(PluginHostEvent {
             plugin_id: plugin_id.into(),
             change: PluginChange::State(PluginState::Running),
         });
+        let runners = Arc::new(crate::runner::RegisteredRunners::new(
+            host.runtime.clone(),
+            &manifest,
+            rpc.clone(),
+        ));
+        if !manifest.runners.is_empty() {
+            if let RpcFrame::Event { params, .. } = &mut init {
+                if let Some(snapshot) = params.get_mut("snapshot") {
+                    snapshot["runners"] = serde_json::to_value(host.runtime.runners()).unwrap_or(Value::Null);
+                    snapshot["accounts"] = serde_json::to_value(host.runtime.accounts()).unwrap_or(Value::Null);
+                }
+            }
+        }
+        let default_targets = manifest
+            .mcp
+            .as_ref()
+            .map(|mcp| mcp.targets.clone())
+            .unwrap_or_default();
+        let mcp = Arc::new(crate::mcp::RegisteredMcp::new(
+            manifest.id.clone(),
+            default_targets,
+            host.runtime.brain_tools.clone(),
+            rpc.clone(),
+        ));
         let task = tokio::spawn(child.supervise(
             manifest,
             self.view.clone(),
             host.runtime.clone(),
-            (init, receiver),
+            host.bridge.clone(),
+            host.settings.clone(),
+            (init, receiver, rpc, runners, mcp),
             stop.clone(),
         ));
-        Ok(RunningPlugin { stop, task })
+        Ok(Some(RunningPlugin { stop, task }))
     }
 
     async fn stop(
@@ -582,40 +920,32 @@ impl Drop for RunningPlugin {
     }
 }
 
-struct PluginView {
-    data: Mutex<PluginData>,
+pub(super) struct PluginView {
+    pub(super) data: Mutex<PluginData>,
     events: broadcast::Sender<PluginHostEvent>,
 }
 
-struct PluginData {
-    snapshot: PluginSnapshot,
-    sender: Option<mpsc::Sender<HostToPlugin>>,
+pub(super) struct PluginData {
+    pub(super) snapshot: PluginSnapshot,
+    pub(super) rpc: Option<Arc<RpcClient>>,
     started: bool,
-    owned_requests: BTreeSet<String>,
-    received_secrets: bool,
+    pub(super) topics: BTreeSet<String>,
+    pub(super) slot_visibility: BTreeMap<PluginSlot, bool>,
 }
 
-fn visible_app(manifest: &PluginManifest, app: &PluginAppState) -> PluginAppState {
-    PluginAppState {
-        theme: app.theme,
-        active_session_id: app
-            .active_session_id
-            .clone()
-            .filter(|_| manifest.permits(PluginPermission::ReadSessions)),
+impl PluginData {
+    fn subscribes_any(&self, candidates: &[&str]) -> bool {
+        self.topics.contains("*")
+            || candidates
+                .iter()
+                .any(|topic| self.topics.contains(*topic))
     }
 }
 
-fn has_secrets(manifest: &PluginManifest, settings: &Settings) -> bool {
-    manifest
-        .settings
-        .iter()
-        .any(|field| field.secret && settings.contains_key(&field.key))
-}
-
 impl PluginView {
-    fn send(data: &PluginData, message: HostToPlugin) {
-        if let Some(sender) = &data.sender {
-            let _ = sender.try_send(message);
+    fn notify(data: &PluginData, event: &str, params: Value) {
+        if let Some(rpc) = &data.rpc {
+            rpc.try_notify(event, params);
         }
     }
 
@@ -623,7 +953,7 @@ impl PluginView {
         self.data.lock().unwrap().snapshot.clone()
     }
 
-    fn update(&self, change: PluginChange, update: impl FnOnce(&mut PluginData)) {
+    pub(super) fn update(&self, change: PluginChange, update: impl FnOnce(&mut PluginData)) {
         let mut data = self.data.lock().unwrap();
         update(&mut data);
         let _ = self.events.send(PluginHostEvent {
@@ -632,7 +962,7 @@ impl PluginView {
         });
     }
 
-    fn log(&self, level: impl Into<String>, message: impl Into<String>) {
+    pub(super) fn log(&self, level: impl Into<String>, message: impl Into<String>) {
         let mut level = level.into();
         level.truncate(level.floor_char_boundary(32));
         let mut message = message.into();
@@ -647,11 +977,17 @@ impl PluginView {
 
     fn finish(&self, state: PluginState) {
         self.update(PluginChange::State(state.clone()), |data| {
-            data.sender = None;
+            if let Some(rpc) = data.rpc.take() {
+                rpc.close();
+            }
             data.snapshot.state = state;
             data.snapshot.pid = None;
             data.snapshot.views.clear();
             data.snapshot.status_items.clear();
+            data.snapshot.session_tags.clear();
+            data.snapshot.turn_annotations.clear();
+            data.snapshot.rail_badge = None;
+            data.snapshot.header_badges.clear();
         });
     }
 }

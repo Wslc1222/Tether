@@ -284,15 +284,15 @@ fn empty_console_follows_runtime_workspace_and_runner_changes() {
     runtime
         .set_workspace_access_mode(&workspace.id, AccessMode::AutoExecute)
         .unwrap();
-    state
-        .apply_event(&runtime, feed.recv_timeout(WAIT).unwrap(), true)
-        .unwrap();
+    for event in feed.try_iter() {
+        state.apply_event(&runtime, event, true).unwrap();
+    }
     assert_eq!(state.workspaces[0].access_mode, AccessMode::AutoExecute);
 
     runtime.remove_workspace(&workspace.id).unwrap();
-    state
-        .apply_event(&runtime, feed.recv_timeout(WAIT).unwrap(), true)
-        .unwrap();
+    for event in feed.try_iter() {
+        state.apply_event(&runtime, event, true).unwrap();
+    }
     assert!(state.workspaces.is_empty());
     assert!(state.sessions.is_empty());
     assert!(state.active().is_none());
@@ -319,7 +319,12 @@ fn remote_prompt_marks_a_local_session_even_before_an_upsert() {
     let mut state = ConsoleState::load(&runtime).unwrap();
     assert!(!state.active().unwrap().session.has_brain_prompt);
 
-    for (sender, expected) in [(" USER ", false), ("brain-x", true), ("你", true)] {
+    for (sender, expected) in [
+        (" USER ", false),
+        ("plugin:review", false),
+        ("brain-x", true),
+        ("你", true),
+    ] {
         let event = SessionEvent {
             id: sender.into(),
             session_id: original.id.clone(),
@@ -849,4 +854,47 @@ fn load_and_question_updates_track_pending_questions_and_visibility() {
             UserQuestionResponse::Dismissed,
         )
         .unwrap();
+}
+
+#[test]
+fn plugin_registered_session_keeps_native_id_after_metadata_update() {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let (started, _) = mpsc::channel();
+    runtime.register_runner(Arc::new(TestRunner(started)));
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(dir.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let mut state = ConsoleState::load(&runtime).unwrap();
+    let events = runtime.subscribe();
+    let session = runtime
+        .create_session_with_external_id(
+            &workspace.id,
+            "test",
+            SessionOrigin::Local,
+            "登记会话",
+            Some("native-thread".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    state
+        .apply_event(&runtime, events.recv_timeout(WAIT).unwrap(), false)
+        .unwrap();
+    state.select(&runtime, &session.id).unwrap();
+    runtime
+        .update_session(
+            &session.id,
+            tether_core::SessionUpdate {
+                title: Some("更新后的标题".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for event in events.try_iter() {
+        state.apply_event(&runtime, event, true).unwrap();
+    }
+    let active = &state.active().unwrap().session;
+    assert_eq!(active.title, "更新后的标题");
+    assert_eq!(active.external_session_id.as_deref(), Some("native-thread"));
 }

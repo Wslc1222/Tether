@@ -32,8 +32,16 @@ if [[ ! -x "$binary" ]]; then
 fi
 
 app=dist/Tether.app
-mkdir -p dist
-staging_dir=$(mktemp -d dist/.package-macos.XXXXXX)
+install_mode=0
+if [[ $# -eq 1 ]]; then
+    install_mode=1
+fi
+if [[ $install_mode -eq 1 ]]; then
+    staging_dir=$(mktemp -d "${TMPDIR:-/tmp}/tether-package-macos.XXXXXX")
+else
+    mkdir -p dist
+    staging_dir=$(mktemp -d dist/.package-macos.XXXXXX)
+fi
 trap 'rm -rf "$staging_dir"' EXIT
 staged_app="$staging_dir/Tether.app"
 contents="$staged_app/Contents"
@@ -192,13 +200,26 @@ case "$sign_identity" in
 esac
 codesign --force --deep --sign "$sign_identity" "$staged_app"
 codesign --verify --deep --strict "$staged_app"
-rm -rf "$app"
-mv "$staged_app" "$app"
-printf '已生成 %s\n' "$app"
 
-if [[ $# -eq 1 ]]; then
+lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+
+if [[ $install_mode -eq 1 ]]; then
     install_path=/Applications/Tether.app
-    rsync -a --delete --checksum "$app/" "$install_path/"
+    rsync -a --delete --checksum "$staged_app/" "$install_path/"
     codesign --verify --deep --strict "$install_path"
+    if [[ -e "$app" ]]; then
+        if [[ -x "$lsregister" ]]; then
+            "$lsregister" -u "$PWD/$app" 2>/dev/null || true
+        fi
+        rm -rf "$app"
+        rmdir dist 2>/dev/null || true
+    fi
+    if [[ -x "$lsregister" ]]; then
+        "$lsregister" -f "$install_path" 2>/dev/null || true
+    fi
     printf '已安装到 %s\n' "$install_path"
+else
+    rm -rf "$app"
+    mv "$staged_app" "$app"
+    printf '已生成 %s\n' "$app"
 fi

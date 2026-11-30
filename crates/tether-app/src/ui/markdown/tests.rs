@@ -308,7 +308,8 @@ impl Render for RichMarkdown {
                 super::normalize_embeds(&self.text).into_owned(),
             )
             .markdown_extensions(
-                super::code_cards(self.registry, "rich-markdown".into(), |_| {}).raw_html(false),
+                super::code_cards(self.registry, "rich-markdown".into(), None, |_| {})
+                    .raw_html(false),
             ),
         )
     }

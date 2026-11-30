@@ -18,6 +18,17 @@ pub(super) struct RichBlockRender {
     pub(super) source_override: Option<SharedString>,
 }
 
+impl RichBlockRender {
+    pub(super) fn plugin(label: SharedString, body: AnyElement) -> Self {
+        Self {
+            label,
+            body,
+            extra_actions: Vec::new(),
+            source_override: None,
+        }
+    }
+}
+
 pub(super) trait RichBlockRenderer: Send + Sync {
     /// 判断是否接管该语言标识，匹配时忽略大小写。
     fn matches(&self, language: &str) -> bool;

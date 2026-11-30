@@ -1,9 +1,10 @@
-//! 插件设置由宿主托管，普通值和密钥使用独立存储。
+//! 插件设置与运行时密钥由宿主托管，普通值和密钥使用独立存储。
 
 use crate::{PluginManifest, SettingKind};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -12,7 +13,25 @@ use tether_core::TetherRuntime;
 use thiserror::Error;
 
 pub(crate) type Settings = BTreeMap<String, Value>;
-type SettingsFile = BTreeMap<String, Settings>;
+type SettingsFile = BTreeMap<String, SavedPlugin>;
+
+#[derive(Default, Deserialize, Serialize)]
+struct SavedPlugin {
+    #[serde(
+        rename = "$disabled",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    disabled: bool,
+    #[serde(
+        rename = "$runtime_secrets",
+        default,
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    runtime_secrets: BTreeSet<String>,
+    #[serde(flatten)]
+    values: Settings,
+}
 
 #[derive(Debug, Error)]
 pub enum PluginSettingsError {
@@ -182,9 +201,87 @@ impl PluginSettingsStore {
         Ok(())
     }
 
-    pub(crate) fn load(&self, manifest: &PluginManifest) -> Result<Settings, PluginSettingsError> {
+    pub(crate) fn load(
+        &self,
+        manifest: &PluginManifest,
+    ) -> Result<(bool, Settings), PluginSettingsError> {
         let _lock = self.lock.lock().unwrap();
-        self.effective(manifest, self.read()?.get(&manifest.id))
+        let file = self.read()?;
+        let saved = file.get(&manifest.id);
+        Ok((
+            saved.is_none_or(|saved| !saved.disabled),
+            self.effective(manifest, saved.map(|saved| &saved.values))?,
+        ))
+    }
+
+    pub(crate) fn set_enabled(
+        &self,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> Result<(), PluginSettingsError> {
+        let _lock = self.lock.lock().unwrap();
+        let mut file = self.read()?;
+        let saved = file.entry(plugin_id.to_owned()).or_default();
+        let disabled = !enabled;
+        if saved.disabled != disabled {
+            saved.disabled = disabled;
+            self.write(&file)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn runtime_secret_get(
+        &self,
+        plugin_id: &str,
+        key: &str,
+    ) -> Result<Option<String>, PluginSettingsError> {
+        self.secrets.get(&format!("plugin:{plugin_id}:runtime:{key}"))
+    }
+
+    pub(crate) fn runtime_secret_set(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), PluginSettingsError> {
+        let _lock = self.lock.lock().unwrap();
+        self.secrets
+            .set(&format!("plugin:{plugin_id}:runtime:{key}"), value)?;
+        let mut file = self.read()?;
+        let saved = file.entry(plugin_id.to_owned()).or_default();
+        if saved.runtime_secrets.insert(key.to_owned()) {
+            self.write(&file)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn runtime_secret_delete(
+        &self,
+        plugin_id: &str,
+        key: &str,
+    ) -> Result<(), PluginSettingsError> {
+        let _lock = self.lock.lock().unwrap();
+        self.secrets
+            .delete(&format!("plugin:{plugin_id}:runtime:{key}"))?;
+        let mut file = self.read()?;
+        if let Some(saved) = file.get_mut(plugin_id) {
+            if saved.runtime_secrets.remove(key) {
+                self.write(&file)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn runtime_secret_list(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Vec<String>, PluginSettingsError> {
+        let _lock = self.lock.lock().unwrap();
+        let file = self.read()?;
+        Ok(file
+            .get(plugin_id)
+            .map(|saved| saved.runtime_secrets.iter().cloned().collect())
+            .unwrap_or_default())
     }
 
     fn effective(
@@ -221,7 +318,7 @@ impl PluginSettingsStore {
     ) -> Result<Settings, PluginSettingsError> {
         let _lock = self.lock.lock().unwrap();
         let mut file = self.read()?;
-        let saved = file.entry(manifest.id.clone()).or_default();
+        let saved = &mut file.entry(manifest.id.clone()).or_default().values;
         let mut effective = self.effective(manifest, Some(saved))?;
         let mut secret_changes = Vec::new();
         let mut file_changed = false;

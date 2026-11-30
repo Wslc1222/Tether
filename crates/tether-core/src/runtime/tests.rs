@@ -1406,3 +1406,71 @@ fn usage_is_readable_while_streaming_and_persists_with_terminal_event() {
     reopened.delete_session(&session.id).unwrap();
     assert!(reopened.all_session_usages().is_empty());
 }
+
+#[test]
+fn update_session_and_create_with_external_id_work_for_general_callers() {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let (started, _calls) = mpsc::channel();
+    runtime.register_runner(Arc::new(MockRunner(started, false, false)));
+    let session = runtime
+        .create_session_with_external_id(
+            &workspace.id,
+            "mock",
+            SessionOrigin::Local,
+            "初始标题",
+            Some("native-ext-1".into()),
+            Some("m1".into()),
+            None,
+        )
+        .unwrap();
+    assert_eq!(session.external_session_id.as_deref(), Some("native-ext-1"));
+    let updated = runtime
+        .update_session(
+            &session.id,
+            SessionUpdate {
+                title: Some("新标题".into()),
+                model: Some(Some("m2".into())),
+                thinking_level: Some(Some("high".into())),
+                unread: Some(true),
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.title, "新标题");
+    assert_eq!(updated.model.as_deref(), Some("m2"));
+    assert_eq!(updated.thinking_level.as_deref(), Some("high"));
+    assert!(updated.unread);
+}
+
+#[test]
+fn obsolete_runner_registration_cannot_remove_replacement_or_interrupt_active_work() {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let (started, original_calls) = mpsc::channel();
+    let old: Arc<dyn AgentRunner> = Arc::new(MockRunner(started, false, false));
+    runtime.register_available_runner(old.clone(), old.detect());
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+    runtime.send_prompt(&session.id, "你", "旧实例").unwrap();
+    let old_call = original_calls.recv_timeout(WAIT).unwrap();
+    let (started, replacement_calls) = mpsc::channel();
+    let replacement: Arc<dyn AgentRunner> = Arc::new(MockRunner(started, false, false));
+    runtime.register_available_runner(replacement.clone(), replacement.detect());
+    assert!(!runtime.unregister_runner(&old));
+    assert_eq!(runtime.runners().len(), 1);
+    old_call.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &session.id, SessionStatus::Completed);
+    runtime.send_prompt(&session.id, "你", "新实例").unwrap();
+    let next = replacement_calls.recv_timeout(WAIT).unwrap();
+    assert!(runtime.unregister_runner(&replacement));
+    assert!(runtime.runners().is_empty());
+    assert!(runtime.accounts().is_empty());
+    next.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &session.id, SessionStatus::Completed);
+}

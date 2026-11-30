@@ -1,17 +1,40 @@
 use crate::{
-    BrainAdapter, BrainError, BrainStatus, DotBrainAdapter, GrokBrainAdapter, MacOsKeychainStore,
-    SecretStore,
+    set_status, BrainAdapter, BrainConnectionState, BrainError, BrainStatus, DotBrainAdapter,
+    GrokBrainAdapter, MacOsKeychainStore, SecretStore,
 };
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    env, fs, io,
+    env, fs,
+    future::Future,
+    io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+    },
 };
-use tether_core::TetherRuntime;
-use tokio::{sync::watch, task::JoinSet};
+use tether_core::{SessionEvent, TetherRuntime};
+use tokio::{
+    runtime::Handle,
+    sync::{broadcast, watch},
+    task::JoinSet,
+};
+use tokio_util::sync::CancellationToken;
 use url::Url;
+
+const STATUS_BROADCAST_CAPACITY: usize = 128;
+
+pub type BrainConnectCallback = Arc<
+    dyn Fn(BrainConfig) -> Pin<Box<dyn Future<Output = Result<(), BrainError>> + Send>>
+        + Send
+        + Sync,
+>;
+pub type BrainDisconnectCallback =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), BrainError>> + Send>> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,10 +51,10 @@ pub enum BrainConfigValue {
     Port(u16),
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrainConfigField {
-    pub id: &'static str,
-    pub label: &'static str,
+    pub id: Cow<'static, str>,
+    pub label: Cow<'static, str>,
     pub kind: BrainConfigFieldKind,
     /// 密钥使用 Text 类型渲染密码框，读取时仅返回是否已配置。
     pub secret: bool,
@@ -58,50 +81,136 @@ impl BrainConfigField {
 }
 
 pub(crate) const WEB_URL_FIELD: BrainConfigField = BrainConfigField {
-    id: "web_url",
-    label: "大脑网页入口 URL（选填）",
+    id: Cow::Borrowed("web_url"),
+    label: Cow::Borrowed("大脑网页入口 URL（选填）"),
     kind: BrainConfigFieldKind::WebUrl,
     secret: false,
     required: false,
     default: None,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrainWebPresentation {
     /// 与入口同源的路由命名空间，以斜杠结尾。
-    pub route_prefix: Option<&'static str>,
-    pub excluded_routes: &'static [&'static str],
-    pub target: &'static str,
-    pub content: &'static str,
-    pub required: &'static [&'static str],
-    pub flush_overlay: Option<&'static str>,
-    pub collapse_variable: Option<&'static str>,
+    pub route_prefix: Option<Cow<'static, str>>,
+    pub excluded_routes: Cow<'static, [Cow<'static, str>]>,
+    pub target: Cow<'static, str>,
+    pub content: Cow<'static, str>,
+    pub required: Cow<'static, [Cow<'static, str>]>,
+    pub flush_overlay: Option<Cow<'static, str>>,
+    pub collapse_variable: Option<Cow<'static, str>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrainDescriptor {
-    pub id: &'static str,
-    pub display_name: &'static str,
-    pub web_url: Option<&'static str>,
+    pub id: Cow<'static, str>,
+    pub display_name: Cow<'static, str>,
+    pub web_url: Option<Cow<'static, str>>,
     pub web_presentation: Option<BrainWebPresentation>,
     pub web_notification: Option<BrainWebNotification>,
-    pub fields: &'static [BrainConfigField],
+    pub fields: Cow<'static, [BrainConfigField]>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrainWebNotification {
     /// 标记网页正在生成回复的 DOM 选择器，留空时使用宿主通用规则。
-    pub busy_selectors: &'static [&'static str],
+    pub busy_selectors: Cow<'static, [Cow<'static, str>]>,
     /// 提取最新回复摘要的 DOM 选择器，留空时使用宿主通用规则。
-    pub latest_message_selectors: &'static [&'static str],
+    pub latest_message_selectors: Cow<'static, [Cow<'static, str>]>,
     /// 明确标记对方消息的 DOM 选择器。
-    pub incoming_message_selectors: &'static [&'static str],
+    pub incoming_message_selectors: Cow<'static, [Cow<'static, str>]>,
     /// 明确标记用户自发消息的 DOM 选择器。
-    pub outgoing_message_selectors: &'static [&'static str],
+    pub outgoing_message_selectors: Cow<'static, [Cow<'static, str>]>,
     /// 按优先顺序查找主消息区的 DOM 选择器。
-    pub message_container_selectors: &'static [&'static str],
+    pub message_container_selectors: Cow<'static, [Cow<'static, str>]>,
+}
+
+/// 通用动态大脑适配器：支持仅网页入口或通过异步回调接入的插件大脑。
+pub struct DynamicBrainAdapter {
+    descriptor: BrainDescriptor,
+    status: watch::Sender<BrainStatus>,
+    on_connect: Option<BrainConnectCallback>,
+    on_disconnect: Option<BrainDisconnectCallback>,
+}
+
+pub type WebOnlyBrainAdapter = DynamicBrainAdapter;
+
+impl DynamicBrainAdapter {
+    pub fn web_only(descriptor: BrainDescriptor) -> Self {
+        Self::new(descriptor, None, None)
+    }
+
+    pub fn new(
+        descriptor: BrainDescriptor,
+        on_connect: Option<BrainConnectCallback>,
+        on_disconnect: Option<BrainDisconnectCallback>,
+    ) -> Self {
+        let status = watch::channel(BrainStatus {
+            brain_id: descriptor.id.as_ref().to_owned(),
+            display_name: descriptor.display_name.as_ref().to_owned(),
+            state: BrainConnectionState::Disconnected,
+            detail: None,
+        })
+        .0;
+        Self {
+            descriptor,
+            status,
+            on_connect,
+            on_disconnect,
+        }
+    }
+
+    pub fn set_status(&self, state: BrainConnectionState, detail: Option<String>) {
+        set_status(&self.status, state, detail);
+    }
+}
+
+#[async_trait]
+impl BrainAdapter for DynamicBrainAdapter {
+    fn descriptor(&self) -> &BrainDescriptor {
+        &self.descriptor
+    }
+
+    fn subscribe_status(&self) -> watch::Receiver<BrainStatus> {
+        self.status.subscribe()
+    }
+
+    async fn connect(self: Arc<Self>, config: BrainConfig) -> Result<(), BrainError> {
+        let Some(callback) = self.on_connect.clone() else {
+            set_status(&self.status, BrainConnectionState::LocalReady, None);
+            return Ok(());
+        };
+        match (callback)(config).await {
+            Ok(()) => {
+                set_status(&self.status, BrainConnectionState::Connected, None);
+                Ok(())
+            }
+            Err(error) => {
+                set_status(
+                    &self.status,
+                    BrainConnectionState::Error,
+                    Some(error.to_string()),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    async fn disconnect(&self) -> Result<(), BrainError> {
+        let result = if let Some(callback) = self.on_disconnect.clone() {
+            (callback)().await
+        } else {
+            Ok(())
+        };
+        set_status(&self.status, BrainConnectionState::Disconnected, None);
+        result
+    }
+
+    fn push_event(&self, _event: &SessionEvent) -> Result<(), BrainError> {
+        Ok(())
+    }
 }
 
 type ConfigValues = BTreeMap<String, BrainConfigValue>;
@@ -124,7 +233,7 @@ pub struct BrainConfigSnapshot {
 /// 交给适配器的配置快照。凭据只能按字段读取。
 pub struct BrainConfig {
     values: ConfigValues,
-    secrets: BTreeMap<&'static str, String>,
+    secrets: BTreeMap<String, String>,
 }
 
 impl BrainConfig {
@@ -151,12 +260,23 @@ pub struct BrainManager {
     config_path: PathBuf,
     settings: Mutex<PersistedSettings>,
     secrets: Arc<dyn SecretStore>,
-    adapters: BTreeMap<&'static str, ManagedBrain>,
+    adapters: Arc<RwLock<BTreeMap<String, Arc<ManagedBrain>>>>,
+    adapters_changed: watch::Sender<()>,
+    status_tx: broadcast::Sender<BrainStatus>,
+    watched: Arc<Mutex<BTreeSet<String>>>,
+    forwarder_started: AtomicBool,
+    stop: CancellationToken,
 }
 
 struct ManagedBrain {
     adapter: Arc<dyn BrainAdapter>,
     transition: tokio::sync::Mutex<()>,
+}
+
+impl Drop for BrainManager {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
 }
 
 impl BrainManager {
@@ -186,15 +306,15 @@ impl BrainManager {
         adapters: impl IntoIterator<Item = Arc<dyn BrainAdapter>>,
     ) -> Result<Self, BrainError> {
         let config_path = config_path.into();
-        let adapters: BTreeMap<_, _> = adapters
+        let adapters: BTreeMap<String, Arc<ManagedBrain>> = adapters
             .into_iter()
             .map(|adapter| {
                 (
-                    adapter.descriptor().id,
-                    ManagedBrain {
+                    adapter.descriptor().id.as_ref().to_owned(),
+                    Arc::new(ManagedBrain {
                         adapter,
                         transition: tokio::sync::Mutex::new(()),
-                    },
+                    }),
                 )
             })
             .collect();
@@ -209,50 +329,111 @@ impl BrainManager {
             Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(config_io(error)),
         };
-        settings.retain(|id, settings| {
-            let Some(brain) = adapters.get(id.as_str()) else {
-                return false;
-            };
-            settings.values.retain(|key, value| {
-                brain
-                    .adapter
-                    .descriptor()
-                    .fields
-                    .iter()
-                    .any(|field| field.id == key && !field.secret && field.accepts(value))
-            });
-            true
-        });
+        for (id, saved) in &mut settings {
+            if let Some(brain) = adapters.get(id.as_str()) {
+                sanitize_settings(saved, brain.adapter.descriptor());
+            }
+        }
+        let (adapters_changed, _) = watch::channel(());
+        let (status_tx, _) = broadcast::channel(STATUS_BROADCAST_CAPACITY);
         Ok(Self {
             config_path,
             settings: Mutex::new(settings),
             secrets,
-            adapters,
+            adapters: Arc::new(RwLock::new(adapters)),
+            adapters_changed,
+            status_tx,
+            watched: Arc::new(Mutex::new(BTreeSet::new())),
+            forwarder_started: AtomicBool::new(false),
+            stop: CancellationToken::new(),
         })
     }
 
-    pub fn descriptors(&self) -> Vec<&'static BrainDescriptor> {
+    /// 在运行期注册新的大脑适配器（如插件提供的大脑），并保留已持久化配置中的有效字段。
+    pub fn register_adapter(&self, adapter: Arc<dyn BrainAdapter>) -> Result<(), BrainError> {
+        let descriptor = adapter.descriptor().clone();
+        let id = descriptor.id.as_ref().trim().to_owned();
+        if id.is_empty() || id != descriptor.id.as_ref() {
+            return Err(BrainError::InvalidConfig(
+                "大脑 ID 不能为空或含首尾空白".into(),
+            ));
+        }
+        {
+            let mut adapters = self.adapters.write().unwrap();
+            if adapters.contains_key(&id) {
+                return Err(BrainError::InvalidConfig(format!("大脑适配器已存在: {id}")));
+            }
+            if let Some(saved) = self.settings.lock().unwrap().get_mut(&id) {
+                sanitize_settings(saved, &descriptor);
+            }
+            adapters.insert(
+                id.clone(),
+                Arc::new(ManagedBrain {
+                    adapter: adapter.clone(),
+                    transition: tokio::sync::Mutex::new(()),
+                }),
+            );
+        }
+        if self.forwarder_started.load(Ordering::Acquire) {
+            if let Ok(handle) = Handle::try_current() {
+                spawn_adapter_watcher(
+                    id,
+                    adapter,
+                    self.status_tx.clone(),
+                    self.stop.child_token(),
+                    &handle,
+                    &self.watched,
+                    true,
+                );
+            }
+        }
+        self.adapters_changed.send_replace(());
+        Ok(())
+    }
+
+    pub fn descriptors(&self) -> Vec<BrainDescriptor> {
         self.adapters
+            .read()
+            .unwrap()
             .values()
-            .map(|brain| brain.adapter.descriptor())
+            .map(|brain| brain.adapter.descriptor().clone())
             .collect()
+    }
+
+    pub fn descriptor(&self, id: &str) -> Option<BrainDescriptor> {
+        self.adapters
+            .read()
+            .unwrap()
+            .get(id)
+            .map(|brain| brain.adapter.descriptor().clone())
     }
 
     /// 解析网页入口，无需访问钥匙串或连接适配器。
     pub fn web_url(&self, id: &str) -> Option<String> {
-        let default = self.adapters.get(id)?.adapter.descriptor().web_url?;
+        let default = {
+            let adapters = self.adapters.read().unwrap();
+            adapters
+                .get(id)?
+                .adapter
+                .descriptor()
+                .web_url
+                .as_deref()?
+                .to_owned()
+        };
         let settings = self.settings.lock().unwrap();
         match settings
             .get(id)
-            .and_then(|settings| settings.values.get(WEB_URL_FIELD.id))
+            .and_then(|settings| settings.values.get(WEB_URL_FIELD.id.as_ref()))
         {
             Some(BrainConfigValue::Text(url)) => Some(url.trim().to_owned()),
-            _ => Some(default.to_owned()),
+            _ => Some(default),
         }
     }
 
     pub fn statuses(&self) -> Vec<BrainStatus> {
         self.adapters
+            .read()
+            .unwrap()
             .values()
             .map(|brain| brain.adapter.status())
             .collect()
@@ -271,12 +452,101 @@ impl BrainManager {
         Ok(self.brain(id)?.adapter.subscribe_status())
     }
 
+    /// 一次性订阅当前全部已注册大脑的独立状态通道。
+    pub fn subscribe_all(&self) -> Vec<(String, watch::Receiver<BrainStatus>)> {
+        self.adapters
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(id, brain)| (id.clone(), brain.adapter.subscribe_status()))
+            .collect()
+    }
+
+    /// 当有新大脑通过 `register_adapter` 注册时收到通知。
+    pub fn subscribe_adapters(&self) -> watch::Receiver<()> {
+        self.adapters_changed.subscribe()
+    }
+
+    /// 订阅所有大脑（含后续动态注册的大脑）聚合后的状态变化广播。
+    pub fn status_events(&self) -> broadcast::Receiver<BrainStatus> {
+        let receiver = self.status_tx.subscribe();
+        self.ensure_status_forwarder();
+        receiver
+    }
+
+    fn ensure_status_forwarder(&self) {
+        let Ok(handle) = Handle::try_current() else {
+            return;
+        };
+        if self
+            .forwarder_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let current: Vec<(String, Arc<dyn BrainAdapter>)> = self
+            .adapters
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(id, brain)| (id.clone(), brain.adapter.clone()))
+            .collect();
+        for (id, adapter) in current {
+            spawn_adapter_watcher(
+                id,
+                adapter,
+                self.status_tx.clone(),
+                self.stop.child_token(),
+                &handle,
+                &self.watched,
+                false,
+            );
+        }
+        let adapters = self.adapters.clone();
+        let mut changed = self.adapters_changed.subscribe();
+        let status_tx = self.status_tx.clone();
+        let watched = self.watched.clone();
+        let stop = self.stop.child_token();
+        let spawn_handle = handle.clone();
+        handle.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    result = changed.changed() => {
+                        if result.is_err() {
+                            break;
+                        }
+                        let snapshot: Vec<(String, Arc<dyn BrainAdapter>)> = adapters
+                            .read()
+                            .unwrap()
+                            .iter()
+                            .map(|(id, brain)| (id.clone(), brain.adapter.clone()))
+                            .collect();
+                        for (id, adapter) in snapshot {
+                            spawn_adapter_watcher(
+                                id,
+                                adapter,
+                                status_tx.clone(),
+                                stop.child_token(),
+                                &spawn_handle,
+                                &watched,
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     pub fn config(&self, id: &str) -> Result<BrainConfigSnapshot, BrainError> {
-        let descriptor = self.brain(id)?.adapter.descriptor();
+        let brain = self.brain(id)?;
+        let descriptor = brain.adapter.descriptor();
         let mut configured_secrets = BTreeSet::new();
         for field in descriptor.fields.iter().filter(|field| field.secret) {
             if self.secrets.get(&format!("{id}.{}", field.id))?.is_some() {
-                configured_secrets.insert(field.id.into());
+                configured_secrets.insert(field.id.as_ref().to_owned());
             }
         }
         Ok(BrainConfigSnapshot {
@@ -292,13 +562,14 @@ impl BrainManager {
         field_id: &str,
         value: Option<BrainConfigValue>,
     ) -> Result<(), BrainError> {
-        let field = self
-            .brain(id)?
+        let brain = self.brain(id)?;
+        let field = brain
             .adapter
             .descriptor()
             .fields
             .iter()
             .find(|field| field.id == field_id)
+            .cloned()
             .ok_or_else(|| BrainError::InvalidConfig("未知配置字段".into()))?;
         if field.secret {
             let account = format!("{id}.{field_id}");
@@ -366,21 +637,21 @@ impl BrainManager {
         // 凭据读取期间收到的断开操作也按同一适配器的操作顺序执行。
         let _transition = brain.transition.lock().await;
         let adapter = brain.adapter.clone();
-        let descriptor = adapter.descriptor();
-        let values = self.values(descriptor);
+        let descriptor = adapter.descriptor().clone();
+        let values = self.values(&descriptor);
         let store = self.secrets.clone();
         let config = tokio::task::spawn_blocking(move || {
             let mut secrets = BTreeMap::new();
-            for field in descriptor.fields {
+            for field in descriptor.fields.iter() {
                 let configured = if field.secret {
                     if let Some(value) = store.get(&format!("{}.{}", descriptor.id, field.id))? {
-                        secrets.insert(field.id, value);
+                        secrets.insert(field.id.as_ref().to_owned(), value);
                         true
                     } else {
                         false
                     }
                 } else {
-                    values.contains_key(field.id)
+                    values.contains_key(field.id.as_ref())
                 };
                 if field.required && !configured {
                     return Err(BrainError::InvalidConfig(format!("缺少{}", field.label)));
@@ -408,9 +679,15 @@ impl BrainManager {
 
     /// 由应用在启停请求收尾后调用，保留每个大脑的自动重连设置。
     pub async fn disconnect_all_for_shutdown(&self) {
+        let adapters: Vec<_> = self
+            .adapters
+            .read()
+            .unwrap()
+            .values()
+            .map(|brain| brain.adapter.clone())
+            .collect();
         let mut disconnects = JoinSet::new();
-        for brain in self.adapters.values() {
-            let adapter = brain.adapter.clone();
+        for adapter in adapters {
             disconnects.spawn(async move {
                 let _ = adapter.disconnect().await;
             });
@@ -431,27 +708,71 @@ impl BrainManager {
         })
     }
 
-    fn brain(&self, id: &str) -> Result<&ManagedBrain, BrainError> {
+    fn brain(&self, id: &str) -> Result<Arc<ManagedBrain>, BrainError> {
         self.adapters
+            .read()
+            .unwrap()
             .get(id)
+            .cloned()
             .ok_or_else(|| BrainError::InvalidConfig("未知大脑适配器".into()))
     }
 
     fn values(&self, descriptor: &BrainDescriptor) -> ConfigValues {
         let settings = self.settings.lock().unwrap();
-        let saved = settings.get(descriptor.id);
+        let saved = settings.get(descriptor.id.as_ref());
         descriptor
             .fields
             .iter()
             .filter(|field| !field.secret)
             .filter_map(|field| {
                 saved
-                    .and_then(|settings| settings.values.get(field.id))
+                    .and_then(|settings| settings.values.get(field.id.as_ref()))
                     .or(field.default.as_ref())
-                    .map(|value| (field.id.into(), value.clone()))
+                    .map(|value| (field.id.as_ref().to_owned(), value.clone()))
             })
             .collect()
     }
+}
+
+fn sanitize_settings(saved: &mut PersistedBrainSettings, descriptor: &BrainDescriptor) {
+    saved.values.retain(|key, value| {
+        descriptor
+            .fields
+            .iter()
+            .any(|field| field.id == key.as_str() && !field.secret && field.accepts(value))
+    });
+}
+
+fn spawn_adapter_watcher(
+    id: String,
+    adapter: Arc<dyn BrainAdapter>,
+    status_tx: broadcast::Sender<BrainStatus>,
+    stop: CancellationToken,
+    handle: &Handle,
+    watched: &Mutex<BTreeSet<String>>,
+    emit_initial: bool,
+) {
+    if !watched.lock().unwrap().insert(id) {
+        return;
+    }
+    let mut rx = adapter.subscribe_status();
+    let initial = rx.borrow_and_update().clone();
+    if emit_initial {
+        let _ = status_tx.send(initial);
+    }
+    handle.spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let _ = status_tx.send(rx.borrow_and_update().clone());
+                }
+            }
+        }
+    });
 }
 
 fn config_io(error: io::Error) -> BrainError {
@@ -468,12 +789,12 @@ mod tests {
     fn brain_web_presentation_serializes_in_camel_case() {
         let json = serde_json::to_value(BrainWebPresentation {
             route_prefix: None,
-            excluded_routes: &[],
-            target: "aside",
-            content: "main",
-            required: &[],
-            flush_overlay: Some(".overlay"),
-            collapse_variable: Some("--rail-width"),
+            excluded_routes: Cow::Borrowed(&[]),
+            target: "aside".into(),
+            content: "main".into(),
+            required: Cow::Borrowed(&[]),
+            flush_overlay: Some(".overlay".into()),
+            collapse_variable: Some("--rail-width".into()),
         })
         .unwrap();
         assert_eq!(json["flushOverlay"], ".overlay");
@@ -514,13 +835,16 @@ mod tests {
         assert_eq!(
             descriptors
                 .iter()
-                .map(|brain| (brain.id, brain.display_name))
+                .map(|brain| (brain.id.as_ref(), brain.display_name.as_ref()))
                 .collect::<Vec<_>>(),
             [("dot", "OpenAI Dot"), ("grok", "Grok Bot")]
         );
-        let fields = descriptors[1].fields;
+        let fields = &descriptors[1].fields;
         assert_eq!(
-            fields.iter().map(|field| field.id).collect::<Vec<_>>(),
+            fields
+                .iter()
+                .map(|field| field.id.as_ref())
+                .collect::<Vec<_>>(),
             [
                 "public_base_url",
                 "local_port",
@@ -539,20 +863,20 @@ mod tests {
         assert_eq!(descriptors[1].web_presentation, None);
         for (descriptor, busy, latest) in [
             (
-                descriptors[0],
+                &descriptors[0],
                 "button[data-testid='stop-button']",
                 "[data-message-author-role='assistant']",
             ),
             (
-                descriptors[1],
+                &descriptors[1],
                 "[aria-busy='true']",
                 "[data-testid*='message' i]",
             ),
         ] {
             let json = serde_json::to_value(descriptor).unwrap();
-            let rules = descriptor.web_notification.unwrap();
-            assert!(rules.busy_selectors.contains(&busy));
-            assert!(rules.latest_message_selectors.contains(&latest));
+            let rules = descriptor.web_notification.as_ref().unwrap();
+            assert!(rules.busy_selectors.contains(&busy.into()));
+            assert!(rules.latest_message_selectors.contains(&latest.into()));
             assert_eq!(
                 json["web_notification"],
                 serde_json::json!({
@@ -564,6 +888,71 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[tokio::test]
+    async fn registers_web_and_managed_adapters_at_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = BrainManager::open(
+            directory.path().join("brains.json"),
+            Arc::new(MemorySecretStore::default()),
+            [],
+        )
+        .unwrap();
+        let descriptor = BrainDescriptor {
+            id: String::from("web").into(),
+            display_name: String::from("动态网页").into(),
+            web_url: Some(String::from("https://example.test").into()),
+            web_presentation: None,
+            web_notification: None,
+            fields: vec![WEB_URL_FIELD].into(),
+        };
+        let web = Arc::new(DynamicBrainAdapter::web_only(descriptor.clone()));
+        manager.register_adapter(web.clone()).unwrap();
+        assert!(manager.register_adapter(web).is_err());
+        assert_eq!(manager.descriptor("web"), Some(descriptor.clone()));
+        assert_eq!(
+            manager.web_url("web").as_deref(),
+            Some("https://example.test")
+        );
+        let web_status = manager.subscribe_status("web").unwrap();
+        manager.connect("web").await.unwrap();
+        assert_eq!(web_status.borrow().state, BrainConnectionState::LocalReady);
+
+        let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let connected = tx.clone();
+        manager
+            .register_adapter(Arc::new(DynamicBrainAdapter::new(
+                BrainDescriptor {
+                    id: "managed".into(),
+                    ..descriptor
+                },
+                Some(Arc::new(move |config| {
+                    connected
+                        .send(config.text("web_url").unwrap().to_owned())
+                        .unwrap();
+                    Box::pin(async { Ok(()) })
+                })),
+                Some(Arc::new(move || {
+                    tx.send("断开".into()).unwrap();
+                    Box::pin(async { Ok(()) })
+                })),
+            )))
+            .unwrap();
+        manager
+            .set_config_value(
+                "managed",
+                "web_url",
+                Some(BrainConfigValue::Text("https://managed.test".into())),
+            )
+            .unwrap();
+        let managed = manager.subscribe_status("managed").unwrap();
+        manager.connect("managed").await.unwrap();
+        assert_eq!(managed.borrow().state, BrainConnectionState::Connected);
+        assert_eq!(calls.try_recv().unwrap(), "https://managed.test");
+        manager.disconnect("managed").await.unwrap();
+        assert_eq!(managed.borrow().state, BrainConnectionState::Disconnected);
+        assert_eq!(calls.try_recv().unwrap(), "断开");
     }
 
     #[test]
@@ -584,31 +973,34 @@ mod tests {
         let manager = open();
         assert_eq!(manager.web_url("unknown"), None);
         assert_eq!(
-            manager.web_url(descriptor.id).as_deref(),
-            descriptor.web_url
+            manager.web_url(&descriptor.id).as_deref(),
+            descriptor.web_url.as_deref()
         );
         let custom = "https://example.com/assistant?view=work";
         manager
             .set_config_value(
-                descriptor.id,
+                &descriptor.id,
                 "web_url",
                 Some(BrainConfigValue::Text(custom.into())),
             )
             .unwrap();
         let manager = open();
-        assert_eq!(manager.web_url(descriptor.id).as_deref(), Some(custom));
+        assert_eq!(manager.web_url(&descriptor.id).as_deref(), Some(custom));
         assert!(manager
             .set_config_value(
-                descriptor.id,
+                &descriptor.id,
                 "web_url",
                 Some(BrainConfigValue::Text("file:///tmp/preview".into()))
             )
             .is_err());
-        assert_eq!(manager.web_url(descriptor.id).as_deref(), Some(custom));
+        assert_eq!(manager.web_url(&descriptor.id).as_deref(), Some(custom));
         manager
-            .set_config_value(descriptor.id, "web_url", None)
+            .set_config_value(&descriptor.id, "web_url", None)
             .unwrap();
-        assert_eq!(open().web_url(descriptor.id).as_deref(), descriptor.web_url);
+        assert_eq!(
+            open().web_url(&descriptor.id).as_deref(),
+            descriptor.web_url.as_deref()
+        );
     }
 
     #[test]

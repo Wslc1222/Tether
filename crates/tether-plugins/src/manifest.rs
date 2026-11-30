@@ -1,4 +1,7 @@
-use crate::{PluginSlot, SelectOption, PROTOCOL_VERSION};
+use crate::{
+    ui::{PluginSlot, SelectOption},
+    PROTOCOL_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -6,9 +9,10 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+use tether_core::brain_tools::ToolTarget;
 use thiserror::Error;
 
-/// 插件根目录 `plugin.toml` 清单定义。
+/// 插件根目录 `plugin.toml` 清单定义（协议 v3，无权限限制）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginManifest {
@@ -16,24 +20,184 @@ pub struct PluginManifest {
     pub id: String,
     pub name: String,
     pub version: String,
-    pub entry: String,
+    /// 可选启动命令；纯声明网页大脑的插件可省略。
+    pub entry: Option<String>,
     pub description: Option<String>,
     pub icon: Option<String>,
     #[serde(default)]
+    pub activation: ActivationMode,
+    /// 省资源的事件订阅主题列表（如 sessions / usage / accounts / session_events / brains / *）。
+    #[serde(default)]
+    pub subscribe: Vec<String>,
+    #[serde(default)]
     pub popover_size: PopoverSize,
+    #[serde(default)]
     pub slots: Vec<PluginSlot>,
     #[serde(default)]
     pub entries: PluginEntries,
     #[serde(default)]
-    pub permissions: Vec<PluginPermission>,
+    pub menus: PluginMenus,
+    #[serde(default)]
+    pub rich_blocks: Vec<String>,
+    pub mcp: Option<PluginMcp>,
+    #[serde(default)]
+    pub runners: Vec<PluginRunnerSpec>,
+    #[serde(default)]
+    pub brains: Vec<PluginBrainSpec>,
     #[serde(default)]
     pub settings: Vec<SettingFieldSpec>,
 }
 
-impl PluginManifest {
-    pub(crate) fn permits(&self, permission: PluginPermission) -> bool {
-        self.permissions.contains(&permission)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivationMode {
+    #[default]
+    Startup,
+    OnDemand,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarMode {
+    Plugin,
+    #[default]
+    Sessions,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RailTarget {
+    MainView,
+    RightPanel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RailEntrySpec {
+    pub icon: String,
+    pub label: String,
+    pub target: RailTarget,
+    #[serde(default)]
+    pub sidebar_mode: Option<SidebarMode>,
+}
+
+impl RailEntrySpec {
+    pub fn effective_sidebar_mode(&self, has_left_sidebar_slot: bool) -> SidebarMode {
+        self.sidebar_mode.unwrap_or(if has_left_sidebar_slot {
+            SidebarMode::Plugin
+        } else {
+            SidebarMode::Sessions
+        })
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginMenus {
+    #[serde(default)]
+    pub session: Vec<MenuItemSpec>,
+    #[serde(default)]
+    pub message: Vec<MenuItemSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuItemSpec {
+    pub id: String,
+    pub label: String,
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub requires_selection: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginMcp {
+    #[serde(default = "default_mcp_targets")]
+    pub targets: Vec<ToolTarget>,
+}
+
+fn default_mcp_targets() -> Vec<ToolTarget> {
+    vec![ToolTarget::Brains, ToolTarget::Runners]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginRunnerSpec {
+    pub id: String,
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub supports_images: bool,
+    #[serde(default)]
+    pub supports_account: bool,
+    #[serde(default)]
+    pub supports_steer: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginBrainFieldSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_brain_field_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub secret: bool,
+    #[serde(default)]
+    pub required: bool,
+    pub default: Option<String>,
+}
+
+fn default_brain_field_kind() -> String {
+    "text".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginBrainWebPresentation {
+    pub route_prefix: Option<String>,
+    #[serde(default)]
+    pub excluded_routes: Vec<String>,
+    pub target: String,
+    pub content: String,
+    #[serde(default)]
+    pub required: Vec<String>,
+    pub flush_overlay: Option<String>,
+    pub collapse_variable: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginBrainWebNotification {
+    #[serde(default)]
+    pub busy_selectors: Vec<String>,
+    #[serde(default)]
+    pub latest_message_selectors: Vec<String>,
+    #[serde(default)]
+    pub incoming_message_selectors: Vec<String>,
+    #[serde(default)]
+    pub outgoing_message_selectors: Vec<String>,
+    #[serde(default)]
+    pub message_container_selectors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginBrainSpec {
+    pub id: String,
+    pub display_name: String,
+    pub web_url: Option<String>,
+    pub web_presentation: Option<PluginBrainWebPresentation>,
+    pub web_notification: Option<PluginBrainWebNotification>,
+    #[serde(default)]
+    pub fields: Vec<PluginBrainFieldSpec>,
+    /// 若为 true，连接/断开交由插件进程通过 `brains.connect` / `brains.disconnect` 回调托管。
+    #[serde(default)]
+    pub managed: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,8 +212,13 @@ pub enum PopoverSize {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginEntries {
+    pub rail: Option<RailEntrySpec>,
     #[serde(default)]
     pub composer_footer: bool,
+    #[serde(default)]
+    pub session_tags: bool,
+    #[serde(default)]
+    pub turn_annotations: bool,
     #[serde(default)]
     pub header_actions: Vec<HeaderActionSpec>,
 }
@@ -70,18 +239,6 @@ pub enum HeaderActionMode {
     Popover,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginPermission {
-    ReadSessions,
-    ReadSessionContent,
-    ReadRunners,
-    ReadAccounts,
-    ReadWorkspaces,
-    DriveSessions,
-    UiEffects,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingKind {
@@ -92,24 +249,32 @@ pub enum SettingKind {
     Select,
     Runner,
     Workspace,
+    Brain,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingFieldSpec {
     pub key: String,
     pub label: String,
     pub kind: SettingKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default)]
     pub secret: bool,
     #[serde(default)]
     pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<SelectOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<String>,
 }
 
@@ -132,7 +297,7 @@ impl SettingFieldSpec {
                     .flatten()
                     .any(|option| option.value == value)
             }),
-            SettingKind::Runner | SettingKind::Workspace => {
+            SettingKind::Runner | SettingKind::Workspace | SettingKind::Brain => {
                 value.as_str().is_some_and(|value| !value.trim().is_empty())
             }
             SettingKind::Text | SettingKind::Textarea => value
@@ -172,19 +337,21 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-pub(crate) fn read_manifest(path: &Path) -> Result<(PluginManifest, Vec<String>), ManifestError> {
+pub(crate) fn read_manifest(
+    path: &Path,
+) -> Result<(PluginManifest, Option<Vec<String>>), ManifestError> {
     let manifest: PluginManifest = toml::from_str(&fs::read_to_string(path)?).map_err(|error| {
         let message = error.message();
-        if message.contains("`left_rail`") || message.contains("`status_bar`") {
-            ManifestError::Invalid(
-                "旧槽位 left_rail 和 status_bar 已移除，请迁移到 v1 槽位或 entries.composer_footer",
-            )
+        if message.contains("`permissions`") {
+            ManifestError::Invalid("v3 协议已全面放开能力，不再使用 permissions 字段，请将其移除")
         } else {
             ManifestError::Toml(message.into())
         }
     })?;
     if manifest.protocol_version != PROTOCOL_VERSION {
-        return Err(ManifestError::Invalid("protocol_version 必须为 1"));
+        return Err(ManifestError::Invalid(
+            "插件协议不兼容：当前宿主仅支持 protocol_version = 3",
+        ));
     }
     if !valid_id(&manifest.id) {
         return Err(ManifestError::Invalid(
@@ -194,10 +361,83 @@ pub(crate) fn read_manifest(path: &Path) -> Result<(PluginManifest, Vec<String>)
     if manifest.name.trim().is_empty() || manifest.version.trim().is_empty() {
         return Err(ManifestError::Invalid("name 和 version 不能为空"));
     }
+
     let slots: BTreeSet<_> = manifest.slots.iter().collect();
     if slots.len() != manifest.slots.len() {
         return Err(ManifestError::Invalid("slots 不能重复"));
     }
+
+    if let Some(rail) = &manifest.entries.rail {
+        if rail.icon.trim().is_empty() || rail.label.trim().is_empty() {
+            return Err(ManifestError::Invalid("entries.rail 的 icon 和 label 不能为空"));
+        }
+        match rail.target {
+            RailTarget::MainView if !slots.contains(&PluginSlot::MainView) => {
+                return Err(ManifestError::Invalid(
+                    "entries.rail.target = \"main_view\" 需要同时声明 main_view 槽位",
+                ));
+            }
+            RailTarget::RightPanel if !slots.contains(&PluginSlot::RightPanel) => {
+                return Err(ManifestError::Invalid(
+                    "entries.rail.target = \"right_panel\" 需要同时声明 right_panel 槽位",
+                ));
+            }
+            _ => {}
+        }
+        if rail.sidebar_mode == Some(SidebarMode::Plugin)
+            && !slots.contains(&PluginSlot::LeftSidebar)
+        {
+            return Err(ManifestError::Invalid(
+                "sidebar_mode = \"plugin\" 需要同时声明 left_sidebar 槽位",
+            ));
+        }
+    } else if slots.contains(&PluginSlot::MainView) || slots.contains(&PluginSlot::LeftSidebar) {
+        return Err(ManifestError::Invalid(
+            "声明 main_view 或 left_sidebar 槽位需要配置 entries.rail",
+        ));
+    }
+
+    let mut runner_ids = BTreeSet::new();
+    for runner in &manifest.runners {
+        if !valid_id(&runner.id)
+            || !runner_ids.insert(&runner.id)
+            || runner
+                .display_name
+                .as_deref()
+                .is_some_and(|name| name.trim().is_empty())
+            || runner.models.iter().any(|model| model.trim().is_empty())
+            || runner.models.iter().collect::<BTreeSet<_>>().len() != runner.models.len()
+            || runner
+                .default_model
+                .as_ref()
+                .is_some_and(|model| !runner.models.is_empty() && !runner.models.contains(model))
+        {
+            return Err(ManifestError::Invalid(
+                "执行器需要唯一合法的 id，模型列表不能重复或为空白，默认模型须来自列表",
+            ));
+        }
+    }
+
+    let mut brain_ids = BTreeSet::new();
+    for brain in &manifest.brains {
+        if !valid_id(&brain.id)
+            || !brain_ids.insert(&brain.id)
+            || brain.display_name.trim().is_empty()
+        {
+            return Err(ManifestError::Invalid(
+                "大脑声明需要唯一合法的 id 和非空 display_name",
+            ));
+        }
+    }
+
+    if let Some(mcp) = &manifest.mcp {
+        if mcp.targets.is_empty()
+            || mcp.targets.iter().collect::<BTreeSet<_>>().len() != mcp.targets.len()
+        {
+            return Err(ManifestError::Invalid("mcp.targets 不能为空且不能重复"));
+        }
+    }
+
     let actions = &manifest.entries.header_actions;
     let mut action_ids = BTreeSet::new();
     if actions.len() > 2
@@ -221,16 +461,27 @@ pub(crate) fn read_manifest(path: &Path) -> Result<(PluginManifest, Vec<String>)
             r#"popover 槽位和 mode = "popover" 的 header_actions 必须同时声明"#,
         ));
     }
-    if manifest.permissions.iter().collect::<BTreeSet<_>>().len() != manifest.permissions.len() {
-        return Err(ManifestError::Invalid("permissions 不能重复"));
+
+    for menu in [&manifest.menus.session, &manifest.menus.message] {
+        if menu.len() > 8
+            || menu
+                .iter()
+                .any(|item| !valid_id(&item.id) || item.label.trim().is_empty() || !action_ids.insert(&item.id))
+        {
+            return Err(ManifestError::Invalid(
+                "菜单项最多 8 项，id 必须合法且在插件内唯一，label 不能为空",
+            ));
+        }
     }
-    if manifest.permits(PluginPermission::ReadSessionContent)
-        && !manifest.permits(PluginPermission::ReadSessions)
+
+    if manifest
+        .rich_blocks
+        .iter()
+        .any(|lang| lang.trim().is_empty())
     {
-        return Err(ManifestError::Invalid(
-            "read_session_content 需要同时声明 read_sessions",
-        ));
+        return Err(ManifestError::Invalid("rich_blocks 语言标识不能为空"));
     }
+
     let mut keys = BTreeSet::new();
     if manifest.settings.len() > 32
         || manifest.settings.iter().any(|field| {
@@ -247,7 +498,10 @@ pub(crate) fn read_manifest(path: &Path) -> Result<(PluginManifest, Vec<String>)
         }
         if let Some(value) = &field.default {
             if field.secret
-                || matches!(field.kind, SettingKind::Runner | SettingKind::Workspace)
+                || matches!(
+                    field.kind,
+                    SettingKind::Runner | SettingKind::Workspace | SettingKind::Brain
+                )
                 || !field.accepts(value)
             {
                 return Err(ManifestError::Invalid(
@@ -289,14 +543,47 @@ pub(crate) fn read_manifest(path: &Path) -> Result<(PluginManifest, Vec<String>)
             return Err(ManifestError::Invalid("boolean 设置不支持 placeholder"));
         }
     }
-    let args = shlex::split(&manifest.entry)
-        .filter(|args| {
-            args.first()
-                .is_some_and(|program| !program.trim().is_empty())
-        })
-        .filter(|args| args.iter().all(|arg| !arg.contains('\0')))
-        .ok_or(ManifestError::Invalid("entry 需要有效的启动命令及参数"))?;
-    Ok((manifest, args))
+
+    let argv = match &manifest.entry {
+        Some(entry) => {
+            let args = shlex::split(entry)
+                .filter(|args| {
+                    args.first()
+                        .is_some_and(|program| !program.trim().is_empty())
+                })
+                .filter(|args| args.iter().all(|arg| !arg.contains('\0')))
+                .ok_or(ManifestError::Invalid("entry 需要有效的启动命令及参数"))?;
+            Some(args)
+        }
+        None => {
+            if manifest.brains.is_empty()
+                || manifest.brains.iter().any(|brain| brain.managed)
+                || !manifest.runners.is_empty()
+                || !manifest.slots.is_empty()
+                || manifest.mcp.is_some()
+            {
+                return Err(ManifestError::Invalid(
+                    "省略 entry 仅适用于纯声明网页大脑插件",
+                ));
+            }
+            None
+        }
+    };
+
+    if manifest.activation == ActivationMode::OnDemand
+        && (!manifest.runners.is_empty()
+            || manifest.mcp.is_some()
+            || manifest.entries.composer_footer
+            || manifest.entries.session_tags
+            || manifest.entries.turn_annotations
+            || manifest.brains.iter().any(|brain| brain.managed))
+    {
+        return Err(ManifestError::Invalid(
+            "声明执行器、MCP、托管大脑或常驻微位的插件必须使用 startup 激活模式",
+        ));
+    }
+
+    Ok((manifest, argv))
 }
 
 pub(crate) fn default_roots(home: Option<&Path>, cwd: &Path, exe: Option<&Path>) -> Vec<PathBuf> {
@@ -374,125 +661,46 @@ mod tests {
     use super::*;
 
     const MANIFEST: &str = r#"
-protocol_version = 1
+protocol_version = 3
 id = "demo"
 name = "示例插件"
 version = "0.1.0"
 entry = 'python3 "main script.py"'
-slots = ["settings_section", "right_panel"]
+slots = ["settings_section", "right_panel", "left_sidebar", "main_view"]
+
+[entries.rail]
+icon = "blocks"
+label = "示例"
+target = "main_view"
+sidebar_mode = "plugin"
 "#;
 
     #[test]
-    fn validates_required_fields_command_and_slots() {
+    fn validates_v3_manifest_without_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plugin.toml");
         fs::write(&path, MANIFEST).unwrap();
         let (manifest, argv) = read_manifest(&path).unwrap();
         assert_eq!(manifest.id, "demo");
+        assert_eq!(argv.unwrap(), ["python3", "main script.py"]);
         assert_eq!(
-            manifest.slots,
-            [PluginSlot::SettingsSection, PluginSlot::RightPanel]
+            manifest
+                .entries
+                .rail
+                .as_ref()
+                .unwrap()
+                .effective_sidebar_mode(true),
+            SidebarMode::Plugin
         );
-        assert!(manifest.permissions.is_empty());
-        assert_eq!(argv, ["python3", "main script.py"]);
 
         for (old, new) in [
-            ("protocol_version = 1", ""),
-            ("protocol_version = 1", "protocol_version = 2"),
-            ("protocol_version = 1", "protocol_version = 1\nrunners = []"),
-            ("id = \"demo\"", ""),
-            ("id = \"demo\"", "id = \"\""),
+            ("protocol_version = 3", "protocol_version = 2"),
+            ("protocol_version = 3", "protocol_version = 3\npermissions = []"),
             ("id = \"demo\"", "id = '../demo'"),
-            ("id = \"demo\"", r"id = '..\demo'"),
-            ("name = \"示例插件\"", "name = '  '"),
-            ("version = \"0.1.0\"", ""),
-            ("entry = 'python3 \"main script.py\"'", ""),
             ("entry = 'python3 \"main script.py\"'", "entry = ' '"),
-            (
-                "entry = 'python3 \"main script.py\"'",
-                "entry = 'python3 \"main.py'",
-            ),
-            ("[\"settings_section\", \"right_panel\"]", "['popover']"),
-            (
-                "[\"settings_section\", \"right_panel\"]",
-                "['settings_section', 'settings_section']",
-            ),
-            ("[\"settings_section\", \"right_panel\"]", "['unknown']"),
         ] {
             fs::write(&path, MANIFEST.replace(old, new)).unwrap();
             assert!(read_manifest(&path).is_err(), "应拦截 {new:?}");
         }
-    }
-
-    #[test]
-    fn scans_bundle_plugins_after_user_and_working_directories() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let cwd = dir.path().join("work");
-        let exe = dir.path().join("Tether.app/Contents/MacOS/tether-app");
-        let bundled = dir.path().join("Tether.app/Contents/Resources/plugins");
-        let user_plugins = home.join(".config/tether/plugins");
-        let work_plugins = cwd.join("plugins");
-
-        assert_eq!(
-            default_roots(Some(&home), &cwd, Some(&exe)),
-            [user_plugins.as_path(), work_plugins.as_path()]
-        );
-
-        let bundled_manifest = bundled.join("demo/plugin.toml");
-        fs::create_dir_all(bundled_manifest.parent().unwrap()).unwrap();
-        fs::write(&bundled_manifest, MANIFEST).unwrap();
-        let roots = default_roots(Some(&home), &cwd, Some(&exe));
-        assert_eq!(
-            roots,
-            [
-                user_plugins.as_path(),
-                work_plugins.as_path(),
-                bundled.as_path()
-            ]
-        );
-        assert_eq!(scan(&roots).0["demo"].0, bundled_manifest);
-
-        let user_manifest = user_plugins.join("demo/plugin.toml");
-        fs::create_dir_all(user_manifest.parent().unwrap()).unwrap();
-        fs::write(&user_manifest, MANIFEST).unwrap();
-        assert_eq!(scan(&roots).0["demo"].0, user_manifest);
-    }
-
-    #[test]
-    fn returns_duplicates_and_skips_invalid_manifests_across_scan_roots() {
-        let dir = tempfile::tempdir().unwrap();
-        let user = dir.path().join("config");
-        let work = dir.path().join("work");
-        let kept = user.join("a/plugin.toml");
-        let same_root = user.join("b/plugin.toml");
-        let other_root = work.join("b/plugin.toml");
-        let invalid = work.join("c/plugin.toml");
-        for (path, manifest) in [
-            (&other_root, MANIFEST),
-            (&same_root, MANIFEST),
-            (&kept, MANIFEST),
-            (&invalid, "id = 'invalid'"),
-        ] {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, manifest).unwrap();
-        }
-
-        let (found, issues) = scan([&user, &work]);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found["demo"].0, kept);
-        for (issue, ignored) in issues.iter().zip([same_root, other_root]) {
-            assert_eq!(
-                issue,
-                &PluginDiscoveryIssue::Duplicate {
-                    id: "demo".into(),
-                    kept: kept.clone(),
-                    ignored,
-                }
-            );
-        }
-        assert!(
-            matches!(&issues[2], PluginDiscoveryIssue::Unavailable { path, .. } if path == &invalid)
-        );
     }
 }

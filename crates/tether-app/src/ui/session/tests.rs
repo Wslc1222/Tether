@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     sync::{mpsc, Arc},
     time::Duration,
 };
@@ -22,7 +23,7 @@ struct FollowUpTestRunner {
 }
 
 impl AgentRunner for FollowUpTestRunner {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         self.runner.id()
     }
 
@@ -266,8 +267,9 @@ fn running_composer_supports_default_and_alternate_actions_and_removes_queue_ite
 use super::{
     collapsed_prompt_excerpt,
     minimap::{active_turn_index, turn_minimap_items, TurnMinimapItem},
-    process_group_header, process_run, recent_session_events, session_turn_starts,
-    workspace_session_limit, ProcessRun, SessionEvent, SessionEventKind, TetherWindow, View,
+    process_group_header, process_run, recent_session_events, session_indicator,
+    session_turn_starts, workspace_activity_indicator, workspace_session_limit, Palette,
+    ProcessRun, SessionEvent, SessionEventKind, SessionIndicator, TetherWindow, View,
     SESSION_TURN_PAGE, WORKSPACE_SESSION_PAGE,
 };
 use super::{
@@ -279,7 +281,7 @@ use crate::{
     icons::{has_runner_icon, AppIcon},
     notifications::{NotificationAction, NotificationManager, NotificationTarget},
     state::ConsoleState,
-    ui::new_session::tests::TestRunner,
+    ui::{new_session::tests::TestRunner, reading_position::ReadingAnchor},
 };
 
 fn sidebar_session(id: &str, workspace: &str, title: &str) -> Session {
@@ -1562,18 +1564,17 @@ fn minimap_summarizes_turns_across_the_loaded_page_boundary() {
 }
 
 #[test]
-fn minimap_active_turn_follows_the_viewport_and_bottom_threshold() {
+fn minimap_browsing_marks_the_turn_at_the_top_of_the_viewport() {
     let offsets = [(2, px(68.)), (3, px(240.)), (4, px(780.)), (5, px(999.))];
-    let active = |scroll_top| active_turn_index(&offsets, px(scroll_top), px(940.), 6);
-    assert_eq!(active(0.), 2); // 顶部还有加载历史的按钮
-    assert_eq!(active(191.), 2);
-    assert_eq!(active(192.), 3);
-    assert_eq!(active(720.), 3); // 长回复中途保持当前轮
-    assert_eq!(active(732.), 4);
-    assert_eq!(active(915.), 4);
-    assert_eq!(active(916.), 5);
-    assert_eq!(active(940.), 5);
-    assert_eq!(active_turn_index(&offsets, px(0.), px(0.), 6), 5);
+    let active = |scroll_top| active_turn_index(&offsets, px(scroll_top));
+    assert_eq!(active(0.), Some(2)); // 顶部还有加载历史的按钮
+    assert_eq!(active(239.), Some(2));
+    assert_eq!(active(240.), Some(3));
+    assert_eq!(active(720.), Some(3)); // 长回复中途保持当前轮
+    assert_eq!(active(780.), Some(4));
+    assert_eq!(active(998.), Some(4));
+    assert_eq!(active(999.), Some(5));
+    assert_eq!(active_turn_index(&[], px(0.)), None);
 }
 
 #[test]
@@ -1868,7 +1869,7 @@ fn timeline_discloses_brain_prompts_and_mixed_process_items_independently(cx: &m
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
     });
-    let handle = cx.open_window(size(px(820.), px(680.)), |window, cx| {
+    let handle = cx.open_window(size(px(820.), px(920.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, false);
         view.state = ConsoleState::load(&runtime).unwrap();
         view.runtime = Some(runtime);
@@ -1906,7 +1907,6 @@ fn timeline_discloses_brain_prompts_and_mixed_process_items_independently(cx: &m
             .iter()
             .any(|item| item.text().contains("单条思考全文")));
     });
-    let prompt = visual.debug_bounds("prompt:long").unwrap();
     let group = visual.debug_bounds("process-group:thought-a").unwrap();
     visual.simulate_click(group.center(), Default::default());
     redraw(&mut visual);
@@ -1950,6 +1950,7 @@ fn timeline_discloses_brain_prompts_and_mixed_process_items_independently(cx: &m
                 .any(|item| item.visible() && item.text() == detail));
         }
     });
+    let prompt = visual.debug_bounds("prompt:long").unwrap();
     visual.simulate_click(prompt.center(), Default::default());
     visual.update(|window, cx| {
         let view = window.root::<TetherWindow>().unwrap().unwrap();
@@ -1976,8 +1977,10 @@ fn timeline_discloses_brain_prompts_and_mixed_process_items_independently(cx: &m
     });
 }
 
-#[gpui_kit::test]
-fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppContext) {
+const MINIMAP_TEST_SESSIONS: &[(&str, i64)] =
+    &[("empty", 0), ("one", 1), ("many", 7), ("overflow", 22)];
+
+fn minimap_test_runtime(sessions: &[(&str, i64)]) -> Arc<TetherRuntime> {
     let store = SqliteStore::open_in_memory().unwrap();
     let workspace = Workspace {
         id: "workspace".into(),
@@ -1987,14 +1990,14 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
         default_runner: None,
     };
     store.create_workspace(&workspace).unwrap();
-    for (id, turns) in [("empty", 0), ("one", 1), ("many", 7), ("overflow", 22)] {
+    for &(id, turns) in sessions {
         store
             .create_session(&Session {
                 id: id.into(),
                 title: id.into(),
                 workspace_id: workspace.id.clone(),
                 runner_id: "test-runner".into(),
-                has_brain_prompt: turns > 1,
+                has_brain_prompt: turns > 1 || id == "long-one",
                 origin: SessionOrigin::Local,
                 status: SessionStatus::Completed,
                 external_session_id: None,
@@ -2006,20 +2009,27 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
             })
             .unwrap();
         for index in 0..turns {
-            let sender = if index == 0 && turns > 1 {
+            let sender = if index == 0 && (turns > 1 || id == "long-one") {
                 "test-brain"
             } else {
                 "你"
             };
-            let text = if sender == "你" {
+            let text = if id == "long-one" {
+                "这是可展开的大脑指令。\n\n".repeat(12)
+            } else if sender == "你" {
                 format!("第 {} 轮指令", index + 1)
             } else {
                 "检查工作区\n检查时间线\n核对状态\n查看结果\n整理报告".into()
             };
-            let reply = if (turns == 7 && index % 2 == 0) || (turns > 7 && index + 1 == turns) {
-                "这是用于滚动定位的会话正文。\n\n".repeat(18)
-            } else {
-                "收到。".into()
+            let reply = match id {
+                "long-one" => format!(
+                    "{}\n\n",
+                    "这一段 Markdown 正文会根据窗口宽度换行。".repeat(4)
+                )
+                .repeat(18),
+                "many" if index % 2 == 0 => "这是用于滚动定位的会话正文。\n\n".repeat(18),
+                "overflow" if index + 1 == turns => "这是用于滚动定位的会话正文。\n\n".repeat(18),
+                _ => "收到。".into(),
             };
             let prompt = SessionEventKind::Prompt {
                 sender: sender.into(),
@@ -2060,7 +2070,12 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
         }
     }
 
-    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    Arc::new(TetherRuntime::new(store).unwrap())
+}
+
+#[gpui_kit::test]
+fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppContext) {
+    let runtime = minimap_test_runtime(MINIMAP_TEST_SESSIONS);
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, false);
@@ -2109,19 +2124,22 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
     visual.simulate_click(first.center(), Default::default());
     draw(&mut visual);
     draw(&mut visual);
+    draw(&mut visual);
     let timeline = visual.debug_bounds("timeline").unwrap();
     let rail = visual.debug_bounds("turn-minimap").unwrap();
     let composer = visual.debug_bounds("composer").unwrap();
-    let first_prompt = visual.debug_bounds("prompt:many-0-prompt").unwrap();
+    let first_prompt = visual.debug_bounds("turn-prompt:many-0-prompt").unwrap();
     let first_group = visual.debug_bounds("process-group:many-0-thought").unwrap();
     assert!(first_group.top() >= first_prompt.bottom());
     assert!(first_prompt.left() > rail.right());
     assert!(rail.bottom() < composer.top());
-    assert!((timeline.top()..timeline.top() + px(65.)).contains(&first_prompt.top()));
+    assert!((first_prompt.top() - timeline.top()).abs() <= px(1.));
     handle
         .update(&mut visual, |view, _, _| {
-            assert_eq!(view.session_turn_limits["many"], 7);
-            assert!((-view.timeline_scroll.offset().y - px(4.)).abs() <= px(1.));
+            assert_eq!(
+                view.session_reading_anchors["many"],
+                ReadingAnchor::Turn("many-0-prompt".into())
+            );
         })
         .unwrap();
     assert_active(&mut visual, "turn-minimap:0");
@@ -2131,7 +2149,7 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
     draw(&mut visual);
     handle
         .update(&mut visual, |view, _, _| {
-            let scroll = &view.timeline_scroll;
+            let scroll = &view.session_viewports["many"].timeline_scroll;
             assert!(scroll.max_offset().y > px(540.));
             assert_eq!(scroll.offset().y, -scroll.max_offset().y);
         })
@@ -2156,7 +2174,10 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
     assert!(rail.contains(&latest.center()));
     let offset = visual.update(|window, cx| {
         let view = window.root::<TetherWindow>().unwrap().unwrap();
-        view.read(cx).timeline_scroll.offset().y
+        view.read(cx).session_viewports["overflow"]
+            .timeline_scroll
+            .offset()
+            .y
     });
     assert!(offset < px(0.));
     visual.simulate_event(ScrollEvent {
@@ -2170,7 +2191,13 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
     assert!(rail.contains(&visual.debug_bounds("turn-minimap:0").unwrap().center()));
     handle
         .update(&mut visual, |view, _, _| {
-            assert_eq!(view.timeline_scroll.offset().y, offset);
+            assert_eq!(
+                view.session_viewports["overflow"]
+                    .timeline_scroll
+                    .offset()
+                    .y,
+                offset
+            );
         })
         .unwrap();
 
@@ -2181,6 +2208,345 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
         .unwrap();
     draw(&mut visual);
     assert!(visual.debug_bounds("turn-minimap").is_none());
+}
+
+#[gpui_kit::test]
+fn minimap_restores_each_session_and_follows_unread_and_live_replies(cx: &mut TestAppContext) {
+    let runtime = minimap_test_runtime(MINIMAP_TEST_SESSIONS);
+    let events = runtime.subscribe();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime.clone());
+        view.session_sort_mode = SessionSortMode::Manual;
+        view.workspace_session_order.insert(
+            "workspace".into(),
+            ["overflow", "many", "one", "empty"]
+                .map(str::to_owned)
+                .into(),
+        );
+        view.select_session("many", window, cx);
+        window.activate_window();
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw = |visual: &mut VisualTestContext| {
+        for _ in 0..3 {
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+        }
+    };
+    let click = |visual: &mut VisualTestContext, selector| {
+        let bounds = visual.debug_bounds(selector).unwrap();
+        visual.simulate_click(bounds.center(), Default::default());
+        draw(visual);
+    };
+    let wheel = |visual: &mut VisualTestContext, selector, delta| {
+        let bounds = visual.debug_bounds(selector).unwrap();
+        visual.simulate_event(ScrollEvent {
+            position: bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        draw(visual);
+    };
+    let position = |visual: &mut VisualTestContext, id: &str| {
+        visual.update(|window, cx| {
+            let view = window.root::<TetherWindow>().unwrap().unwrap();
+            let scroll = &view.read(cx).session_viewports[id].timeline_scroll;
+            (-scroll.offset().y, scroll.max_offset().y)
+        })
+    };
+    let assert_many_prompt_at_top = |visual: &mut VisualTestContext| {
+        let timeline = visual.debug_bounds("timeline").unwrap();
+        let prompt = visual.debug_bounds("turn-prompt:many-4-prompt").unwrap();
+        assert!((prompt.top() - timeline.top()).abs() <= px(1.));
+    };
+    let active = |visual: &mut VisualTestContext, selector| {
+        let rail = visual.debug_bounds("turn-minimap").unwrap();
+        let marker = visual.debug_bounds("turn-minimap-active").unwrap();
+        let item = visual.debug_bounds(selector).unwrap();
+        assert!(
+            (marker.center().y - item.center().y).abs() <= px(0.5),
+            "{selector}"
+        );
+        assert!(
+            item.top() >= rail.top() && item.bottom() <= rail.bottom(),
+            "{selector}: {item:?} 落在导航条 {rail:?} 外"
+        );
+    };
+    let prompt = |index| {
+        RuntimeEvent::SessionEventAppended(SessionEvent {
+            id: format!("overflow-{index}-prompt"),
+            session_id: "overflow".into(),
+            request_id: Some(format!("overflow-{index}")),
+            timestamp_ms: index,
+            kind: SessionEventKind::Prompt {
+                sender: "远程大脑".into(),
+                text: "新的指令".into(),
+                images: Vec::new(),
+            },
+        })
+    };
+    let append = |visual: &mut VisualTestContext, event| {
+        handle
+            .update(visual, |view, window, cx| {
+                view.sync_events(std::iter::once(event), window, cx);
+            })
+            .unwrap();
+        draw(visual);
+    };
+
+    draw(&mut visual);
+    click(&mut visual, "turn-minimap:4");
+    wheel(&mut visual, "timeline", -90.);
+    let (many_top, many_max) = position(&mut visual, "many");
+    assert!(many_top > px(0.) && many_top + px(24.) < many_max);
+    active(&mut visual, "turn-minimap:4");
+
+    click(&mut visual, "session-row:overflow");
+    let (top, max) = position(&mut visual, "overflow");
+    assert!(max > px(0.));
+    assert_eq!(top, max);
+    active(&mut visual, "turn-minimap:21");
+    click(&mut visual, "session-row:many");
+    assert!(position(&mut visual, "many").0 < many_top);
+    assert_many_prompt_at_top(&mut visual);
+    active(&mut visual, "turn-minimap:4");
+
+    click(&mut visual, "session-row:overflow");
+    wheel(&mut visual, "turn-minimap", 10_000.);
+    wheel(&mut visual, "turn-minimap", -8.);
+    let rail = visual.debug_bounds("turn-minimap").unwrap();
+    let first = visual.debug_bounds("turn-minimap:0").unwrap();
+    assert!(first.top() < rail.top() && rail.contains(&first.center()));
+    click(&mut visual, "turn-minimap:0");
+    active(&mut visual, "turn-minimap:0");
+    let history_top = position(&mut visual, "overflow").0;
+    let history_prompt = visual
+        .debug_bounds("turn-prompt:overflow-0-prompt")
+        .unwrap();
+
+    append(&mut visual, prompt(22));
+    assert_eq!(position(&mut visual, "overflow").0, history_top);
+    assert_eq!(
+        visual.debug_bounds("turn-prompt:overflow-0-prompt"),
+        Some(history_prompt)
+    );
+    active(&mut visual, "turn-minimap:0");
+    click(&mut visual, "session-row:one");
+    assert_eq!(position(&mut visual, "one"), (px(0.), px(0.)));
+    assert!(visual.debug_bounds("turn-minimap").is_none());
+    click(&mut visual, "session-row:overflow");
+    assert_eq!(position(&mut visual, "overflow").0, history_top);
+    active(&mut visual, "turn-minimap:0");
+
+    click(&mut visual, "session-row:many");
+    append(&mut visual, prompt(23));
+    click(&mut visual, "session-row:overflow");
+    let (top, max) = position(&mut visual, "overflow");
+    assert_eq!(top, max);
+    assert!(top > history_top);
+    active(&mut visual, "turn-minimap:23");
+
+    append(&mut visual, prompt(24));
+    let (top, new_max) = position(&mut visual, "overflow");
+    assert_eq!(top, new_max);
+    assert!(new_max > px(0.));
+    active(&mut visual, "turn-minimap:24");
+
+    runtime.delete_session("overflow").unwrap();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.sync_events(
+                std::iter::once(prompt(25)).chain(events.try_iter()),
+                window,
+                cx,
+            );
+            assert!(!view.session_viewports.contains_key("overflow"));
+            assert!(!view.session_reading_anchors.contains_key("overflow"));
+            assert_eq!(view.composer_id(), Some("many"));
+        })
+        .unwrap();
+    draw(&mut visual);
+    assert_many_prompt_at_top(&mut visual);
+    active(&mut visual, "turn-minimap:4");
+}
+
+#[gpui_kit::test]
+fn persisted_turn_loads_earlier_history_and_top_aligns_even_with_a_short_tail(
+    cx: &mut TestAppContext,
+) {
+    let runtime = minimap_test_runtime(&[("overflow", 22), ("short-history", 2)]);
+    let events = runtime.subscribe();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state.select(&runtime, "overflow").unwrap();
+        view.runtime = Some(runtime.clone());
+        view.session_reading_anchors.extend([
+            (
+                "overflow".into(),
+                ReadingAnchor::Turn("overflow-4-prompt".into()),
+            ),
+            (
+                "short-history".into(),
+                ReadingAnchor::Turn("short-history-0-prompt".into()),
+            ),
+        ]);
+        view.draft("overflow", window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw = |visual: &mut VisualTestContext| {
+        for _ in 0..3 {
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+        }
+    };
+    let assert_prompt_at_top = |visual: &mut VisualTestContext, selector| {
+        let timeline = visual.debug_bounds("timeline").unwrap();
+        let prompt = visual.debug_bounds(selector).unwrap();
+        assert!((prompt.top() - timeline.top()).abs() <= px(1.));
+    };
+
+    draw(&mut visual);
+    assert!(visual
+        .debug_bounds("turn-prompt:overflow-3-prompt")
+        .is_none());
+    assert_prompt_at_top(&mut visual, "turn-prompt:overflow-4-prompt");
+
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.select_session("short-history", window, cx)
+        })
+        .unwrap();
+    draw(&mut visual);
+    assert_prompt_at_top(&mut visual, "turn-prompt:short-history-0-prompt");
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.show_view(View::Plugins, window, cx);
+            view.state.active_mut().unwrap().session.unread = true;
+            view.show_view(View::Command, window, cx);
+        })
+        .unwrap();
+    draw(&mut visual);
+    handle
+        .update(&mut visual, |view, _, _| {
+            let scroll = &view.session_viewports["short-history"].timeline_scroll;
+            assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+            assert_eq!(
+                view.session_reading_anchors["short-history"],
+                ReadingAnchor::Latest
+            );
+        })
+        .unwrap();
+
+    runtime.remove_workspace("workspace").unwrap();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.sync_events(events.try_iter(), window, cx);
+            assert!(view.session_reading_anchors.is_empty());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn first_open_stays_at_latest_through_multiple_layouts_without_runtime_events(
+    cx: &mut TestAppContext,
+) {
+    let runtime = minimap_test_runtime(&[("long-one", 1)]);
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.draft("long-one", window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let position = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            let view = window.root::<TetherWindow>().unwrap().unwrap();
+            let scroll = &view.read(cx).session_viewports["long-one"].timeline_scroll;
+            (-scroll.offset().y, scroll.max_offset().y)
+        })
+    };
+    let wheel = |visual: &mut VisualTestContext, delta| {
+        let position = visual.debug_bounds("timeline").unwrap().center();
+        visual.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        draw(visual);
+    };
+
+    draw(&mut visual);
+    let (top, max) = position(&mut visual);
+    assert!(max > px(0.));
+    assert_eq!(top, max);
+    assert!(visual.debug_bounds("turn-minimap").is_none());
+
+    // 与嵌入卡片测高一样，只刷新窗口，保持视口和运行时事件不变。
+    for expanded in [true, false] {
+        handle
+            .update(&mut visual, |view, window, _| {
+                let key = "prompt:long-one-0-prompt";
+                if expanded {
+                    view.expanded_events.insert(key.to_owned());
+                } else {
+                    view.expanded_events.remove(key);
+                }
+                window.refresh();
+            })
+            .unwrap();
+        draw(&mut visual);
+        let (top, new_max) = position(&mut visual);
+        assert_eq!(top, new_max);
+        if expanded {
+            assert!(new_max > max);
+        } else {
+            assert_eq!(new_max, max);
+        }
+    }
+
+    visual.simulate_resize(size(px(820.), px(2400.)));
+    draw(&mut visual);
+    assert_eq!(position(&mut visual), (px(0.), px(0.)));
+
+    let mut previous_max = px(0.);
+    for (width, height) in [(720., 480.), (660., 420.), (620., 360.)] {
+        visual.simulate_resize(size(px(width), px(height)));
+        draw(&mut visual);
+        let (top, max) = position(&mut visual);
+        assert!(max > previous_max);
+        assert_eq!(top, max);
+        previous_max = max;
+    }
+
+    wheel(&mut visual, 120.);
+    let (top, max) = position(&mut visual);
+    assert!(top < max - px(24.));
+    visual.simulate_resize(size(px(620.), px(330.)));
+    draw(&mut visual);
+    let (top, max) = position(&mut visual);
+    assert!(top < max - px(24.));
+
+    wheel(&mut visual, -10_000.);
+    let (top, max) = position(&mut visual);
+    assert_eq!(top, max);
+    visual.simulate_resize(size(px(600.), px(320.)));
+    draw(&mut visual);
+    let (top, max) = position(&mut visual);
+    assert_eq!(top, max);
 }
 
 #[gpui_kit::test]
@@ -2286,7 +2652,7 @@ struct ApprovalTestRunner {
 }
 
 impl AgentRunner for ApprovalTestRunner {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         self.runner.id()
     }
 
@@ -2406,7 +2772,8 @@ fn approval_card_replies_to_runner_and_background_notification_opens_the_session
     update_until_approval(&mut visual);
     assert!(visual.debug_bounds("composer-approval").is_none());
     assert!(visual.debug_bounds("session-pending-approval").is_some());
-    assert!(visual.debug_bounds("session-unread-dot").is_some());
+    assert!(visual.debug_bounds("session-running-dot").is_none());
+    assert!(visual.debug_bounds("session-unread-dot").is_none());
     let payload = notified.try_recv().unwrap();
     assert_eq!(payload.title, "测试执行器 等待确认");
     assert_eq!(payload.subtitle.as_deref(), Some("后台会话"));
@@ -2477,4 +2844,263 @@ fn approval_card_replies_to_runner_and_background_notification_opens_the_session
         decisions.recv_timeout(crate::test_support::WAIT).unwrap(),
         ApprovalDecision::Selected("reject".into())
     );
+}
+
+#[gpui_kit::test]
+fn brain_web_clears_sidebar_session_highlight_until_returning_to_command(cx: &mut TestAppContext) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace(&Workspace {
+            id: "work".into(),
+            name: "项目".into(),
+            path: std::env::temp_dir(),
+            access_mode: AccessMode::ReadOnly,
+            default_runner: None,
+        })
+        .unwrap();
+    store
+        .create_session(&Session {
+            id: "current".into(),
+            workspace_id: "work".into(),
+            title: "当前会话".into(),
+            runner_id: "test-runner".into(),
+            has_brain_prompt: false,
+            origin: SessionOrigin::Local,
+            status: SessionStatus::Completed,
+            external_session_id: None,
+            model: None,
+            thinking_level: None,
+            unread: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        })
+        .unwrap();
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state.select(&runtime, "current").unwrap();
+        view.runtime = Some(runtime);
+        view.draft("current", window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+
+    let row = visual.debug_bounds("session-row:current").unwrap();
+    let selected = visual.debug_bounds("session-row-selected").unwrap();
+    assert_eq!(selected.center().y, row.center().y);
+
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.show_view(View::BrainWeb, window, cx);
+        })
+        .unwrap();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("session-row:current").is_some());
+    assert!(visual.debug_bounds("session-row-selected").is_none());
+
+    let click_target = visual.debug_bounds("session-row:current").unwrap().center();
+    visual.simulate_click(click_target, Default::default());
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        handle
+            .read_with(&visual, |view, _| view.view.clone())
+            .unwrap(),
+        View::Command
+    );
+    let selected = visual.debug_bounds("session-row-selected").unwrap();
+    assert_eq!(selected.center().y, row.center().y);
+}
+
+#[test]
+fn session_indicator_rules_cover_all_four_states_mutually_exclusively() {
+    let make = |id: &str, status: SessionStatus, unread: bool| Session {
+        id: id.into(),
+        workspace_id: "work".into(),
+        title: id.into(),
+        runner_id: "test-runner".into(),
+        has_brain_prompt: false,
+        origin: SessionOrigin::Local,
+        status,
+        external_session_id: None,
+        model: None,
+        thinking_level: None,
+        unread,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    };
+
+    let running_unread = make("running", SessionStatus::Running, true);
+    let failed_read = make("failed", SessionStatus::Failed, false);
+    let failed_unread = make("failed-unread", SessionStatus::Failed, true);
+    let completed_unread = make("done-unread", SessionStatus::Completed, true);
+    let completed_read = make("done-read", SessionStatus::Completed, false);
+    let cancelled_unread = make("cancelled", SessionStatus::Cancelled, true);
+    let idle_unread = make("idle", SessionStatus::Idle, true);
+
+    assert_eq!(
+        session_indicator(&running_unread, true, true),
+        Some(SessionIndicator::WaitingQuestion)
+    );
+    assert_eq!(
+        session_indicator(&running_unread, false, true),
+        Some(SessionIndicator::WaitingApproval)
+    );
+    assert_eq!(
+        session_indicator(&running_unread, false, false),
+        Some(SessionIndicator::Running)
+    );
+    assert_eq!(
+        session_indicator(&failed_read, false, false),
+        Some(SessionIndicator::Failed)
+    );
+    assert_eq!(
+        session_indicator(&failed_unread, false, false),
+        Some(SessionIndicator::Failed)
+    );
+    assert_eq!(
+        session_indicator(&completed_unread, false, false),
+        Some(SessionIndicator::CompletedUnread)
+    );
+    assert_eq!(session_indicator(&completed_read, false, false), None);
+    assert_eq!(session_indicator(&cancelled_unread, false, false), None);
+    assert_eq!(session_indicator(&idle_unread, false, false), None);
+
+    let palette = Palette::new(false);
+    let empty = HashSet::new();
+    let q_set = HashSet::from(["running"]);
+    let a_set = HashSet::from(["running"]);
+    assert_eq!(
+        workspace_activity_indicator(
+            &[&completed_unread, &failed_read, &running_unread],
+            &q_set,
+            &empty,
+            palette,
+        ),
+        Some(("有会话待回答", palette.status_warning))
+    );
+    assert_eq!(
+        workspace_activity_indicator(
+            &[&completed_unread, &failed_read, &running_unread],
+            &empty,
+            &a_set,
+            palette,
+        ),
+        Some(("有会话待确认", palette.status_warning))
+    );
+    assert_eq!(
+        workspace_activity_indicator(
+            &[&completed_unread, &failed_read, &running_unread],
+            &empty,
+            &empty,
+            palette,
+        ),
+        Some(("有会话运行中", palette.status_ok))
+    );
+    assert_eq!(
+        workspace_activity_indicator(&[&completed_unread, &failed_read], &empty, &empty, palette),
+        Some(("有会话执行错误", palette.status_error))
+    );
+    assert_eq!(
+        workspace_activity_indicator(
+            &[&completed_read, &completed_unread],
+            &empty,
+            &empty,
+            palette
+        ),
+        Some(("有已完成未读会话", palette.md_link))
+    );
+    assert_eq!(
+        workspace_activity_indicator(
+            &[&completed_read, &cancelled_unread],
+            &empty,
+            &empty,
+            palette
+        ),
+        None
+    );
+}
+
+#[gpui_kit::test]
+fn sidebar_session_rows_render_single_status_dot_for_running_failed_and_completed_unread(
+    cx: &mut TestAppContext,
+) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace(&Workspace {
+            id: "work".into(),
+            name: "项目".into(),
+            path: std::env::temp_dir(),
+            access_mode: AccessMode::ReadOnly,
+            default_runner: None,
+        })
+        .unwrap();
+    for (id, status, unread) in [
+        ("running", SessionStatus::Running, true),
+        ("failed", SessionStatus::Failed, true),
+        ("done-unread", SessionStatus::Completed, true),
+        ("done-read", SessionStatus::Completed, false),
+    ] {
+        store
+            .create_session(&Session {
+                id: id.into(),
+                workspace_id: "work".into(),
+                title: id.into(),
+                runner_id: "test-runner".into(),
+                has_brain_prompt: false,
+                origin: SessionOrigin::Local,
+                status,
+                external_session_id: None,
+                model: None,
+                thinking_level: None,
+                unread,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            })
+            .unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        if let Some(row) = view
+            .state
+            .sessions
+            .iter_mut()
+            .find(|row| row.session.id == "running")
+        {
+            row.session.status = SessionStatus::Running;
+            row.session.unread = true;
+        }
+        view.runtime = Some(runtime);
+        view.select_session("done-read", window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+
+    let running_row = visual.debug_bounds("session-row:running").unwrap();
+    let failed_row = visual.debug_bounds("session-row:failed").unwrap();
+    let unread_row = visual.debug_bounds("session-row:done-unread").unwrap();
+
+    let running_dot = visual.debug_bounds("session-running-dot").unwrap();
+    let failed_dot = visual.debug_bounds("session-failed-dot").unwrap();
+    let unread_dot = visual.debug_bounds("session-unread-dot").unwrap();
+
+    assert_eq!(running_dot.center().y, running_row.center().y);
+    assert_eq!(failed_dot.center().y, failed_row.center().y);
+    assert_eq!(unread_dot.center().y, unread_row.center().y);
+    // 三个圆点在各自不同行，且横向中心对齐。
+    assert_eq!(running_dot.center().x, failed_dot.center().x);
+    assert_eq!(failed_dot.center().x, unread_dot.center().x);
+
+    // 点击蓝点后会选中对应会话并清除未读蓝点。
+    visual.simulate_click(unread_dot.center(), Default::default());
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("session-unread-dot").is_none());
+    assert!(visual.debug_bounds("session-running-dot").is_some());
+    assert!(visual.debug_bounds("session-failed-dot").is_some());
 }

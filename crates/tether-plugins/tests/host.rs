@@ -5,19 +5,17 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tether_core::{
-    AccessMode, AgentRunner, CancellationToken, RunnerError, RunnerEvent, RunnerInfo,
-    RunnerOutcome, RunnerRequest, SessionEvent, SessionEventKind, SessionOrigin, SqliteStore,
-    TetherRuntime,
-};
+use tether_core::{RuntimeEvent, SessionEvent, SessionEventKind, SqliteStore, TetherRuntime};
 use tether_plugins::{PluginChange, PluginHost, PluginHostEvent, PluginSlot, PluginState, UiNode};
 use tokio::{sync::broadcast, time::timeout};
 
 const HELLO: &str = "hello-status";
 const WAIT: Duration = Duration::from_secs(5);
 
+mod install;
+
 #[tokio::test]
-async fn python_example_renders_updates_reloads_and_stops() {
+async fn python_example_renders_updates_and_persists_disable_until_restart() {
     let directory = tempfile::tempdir().unwrap();
     let host = discover(runtime(), directory.path(), [example_root()]);
     assert!(host.discovery_issues().is_empty());
@@ -32,27 +30,26 @@ async fn python_example_renders_updates_reloads_and_stops() {
     host.start_plugin(HELLO).await.unwrap();
     assert_eq!(host.snapshot(HELLO).unwrap().pid, Some(original));
 
-    host.broadcast_session_event(session_event());
+    host.push_runtime_event(RuntimeEvent::SessionEventAppended(session_event()));
     assert_example_render(&host, &mut changes, 1).await;
-    host.dispatch_action(HELLO, "refresh", json!(null)).unwrap();
+    host.dispatch_action_from(
+        HELLO,
+        "refresh",
+        json!(null),
+        "slot",
+        Some(PluginSlot::RightPanel),
+    )
+    .await
+    .unwrap();
     assert_example_render(&host, &mut changes, 1).await;
 
-    host.reload_plugin(HELLO).await.unwrap();
-    assert_example_render(&host, &mut changes, 0).await;
-    let reloaded = host.snapshot(HELLO).unwrap();
-    let new_pid = reloaded.pid.unwrap();
-    assert_ne!(new_pid, original);
-    assert_eq!(reloaded.restart_count, 1);
-    #[cfg(unix)]
-    assert_gone(original).await;
-
-    host.stop_plugin(HELLO).await.unwrap();
-    let stopped = host.snapshot(HELLO).unwrap();
-    assert_eq!(stopped.state, PluginState::Stopped);
-    assert!(stopped.pid.is_none() && stopped.views.is_empty());
-    #[cfg(unix)]
-    assert_gone(new_pid).await;
-    assert!(host.dispatch_action(HELLO, "refresh", json!(null)).is_err());
+    host.set_plugin_enabled(HELLO, false).unwrap();
+    assert_eq!(host.snapshot(HELLO).unwrap().pid, Some(original));
+    let next = discover(runtime(), directory.path(), [example_root()]);
+    next.start_enabled_plugins().await;
+    assert!(next.snapshot(HELLO).unwrap().pid.is_none());
+    assert!(next.stop_all().await.is_empty());
+    assert!(host.stop_all().await.is_empty());
 }
 
 #[tokio::test]
@@ -84,148 +81,11 @@ sys.exit(1)
     assert!(fault
         .logs
         .iter()
-        .any(|log| log.level == "error" && log.message.contains("NDJSON")));
+        .any(|log| log.level == "error" && log.message.contains("JSON-RPC")));
     assert!(fault.pid.is_none());
-    host.broadcast_session_event(session_event());
+    host.push_runtime_event(RuntimeEvent::SessionEventAppended(session_event()));
     assert_example_render(&host, &mut changes, 1).await;
     assert_eq!(host.snapshot(HELLO).unwrap().state, PluginState::Running);
-    assert!(host.stop_all().await.is_empty());
-}
-
-#[tokio::test]
-async fn gates_slots_and_session_permissions_and_rereads_the_manifest() {
-    let root = tempfile::tempdir().unwrap();
-    let project = tempfile::tempdir().unwrap();
-    let runtime = runtime();
-    let workspace = runtime
-        .add_workspace(project.path(), AccessMode::ReadOnly)
-        .unwrap();
-    runtime.register_runner(Arc::new(SyntheticRunner));
-    let script = r#"
-import json
-import sys
-
-def emit(**value):
-    print(json.dumps(value), flush=True)
-
-for raw in sys.stdin:
-    msg = json.loads(raw)
-    if msg['type'] == 'init':
-        print('{invalid', flush=True)
-        for index in range(105):
-            emit(type='log', level='info', message=str(index))
-        print(' ' * (1024 * 1024 + 1) + '{"type":"render","slot":"settings_section","root":{"kind":"text","value":"oversized"}}', flush=True)
-        emit(type='render', slot='right_panel', root={'kind': 'text', 'value': 'unlisted'})
-        emit(type='start_session', workspace_id='WORKSPACE', runner_id='synthetic', prompt='插件指令')
-        emit(type='render', slot='settings_section', root={'kind': 'text', 'value': msg['plugin_id']})
-    elif msg['type'] == 'session_event':
-        emit(type='log', level='info', message='received event')
-    elif msg['type'] == 'action':
-        emit(type='render', slot='settings_section', root={'kind': 'text', 'value': msg['payload']['value']})
-    elif msg['type'] == 'shutdown':
-        emit(type='log', level='info', message='received shutdown')
-        break
-"#.replace("WORKSPACE", &workspace.id);
-    let manifest = write_plugin(root.path(), "guarded", &script);
-    let host = discover(runtime.clone(), root.path(), [root.path()]);
-    let mut changes = host.subscribe();
-    host.start_plugin("guarded").await.unwrap();
-    wait_render(&mut changes, "guarded").await;
-    let first = host.snapshot("guarded").unwrap();
-    assert_eq!(first.views.len(), 1);
-    assert_eq!(
-        first.views[&PluginSlot::SettingsSection],
-        UiNode::Text {
-            value: "guarded".into(),
-            style: None,
-            tone: None,
-        }
-    );
-    assert_eq!(first.logs.len(), 100);
-    assert!(!first.logs.iter().any(|log| log.message == "0"));
-    assert!(first
-        .logs
-        .iter()
-        .any(|log| log.message.contains("drive_sessions")));
-    assert!(first
-        .logs
-        .iter()
-        .any(|log| log.message.contains("RightPanel")));
-    assert!(first.logs.iter().any(|log| log.message.contains("1 MiB")));
-    assert!(runtime.list_sessions().unwrap().is_empty());
-
-    host.broadcast_session_event(session_event());
-    host.dispatch_action("guarded", "echo", json!({"value": "收到操作参数"}))
-        .unwrap();
-    wait_render(&mut changes, "guarded").await;
-    let acted = host.snapshot("guarded").unwrap();
-    assert_eq!(
-        acted.views[&PluginSlot::SettingsSection],
-        UiNode::Text {
-            value: "收到操作参数".into(),
-            style: None,
-            tone: None,
-        }
-    );
-    assert!(!acted.logs.iter().any(|log| log.message == "received event"));
-
-    let updated = fs::read_to_string(&manifest).unwrap()
-        + "permissions = ['drive_sessions', 'read_sessions']\n";
-    fs::write(&manifest, updated).unwrap();
-    assert!(host.reload_all().await.is_empty());
-    wait_render(&mut changes, "guarded").await;
-    let sessions = runtime.list_sessions().unwrap();
-    assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].origin, SessionOrigin::Local);
-    assert!(runtime
-        .list_session_events(&sessions[0].id)
-        .unwrap()
-        .iter()
-        .any(
-            |event| matches!(&event.kind, SessionEventKind::Prompt { sender, text, .. }
-            if sender == "plugin:guarded" && text == "插件指令")
-        ));
-
-    assert!(host.stop_all().await.is_empty());
-    let stopped = host.snapshot("guarded").unwrap();
-    assert_eq!(stopped.state, PluginState::Stopped);
-    assert!(stopped
-        .logs
-        .iter()
-        .any(|log| log.message == "received shutdown"));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn blocked_stdin_times_out_and_cleans_the_process_group() {
-    let root = tempfile::tempdir().unwrap();
-    write_plugin(
-        root.path(),
-        "blocked",
-        r#"
-import json
-import subprocess
-import sys
-import time
-child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(90)'])
-print(json.dumps({'type': 'render', 'slot': 'settings_section', 'root': {'kind': 'text', 'value': str(child.pid)}}), flush=True)
-time.sleep(90)
-"#,
-    );
-    let host = discover(runtime(), root.path(), [root.path()]);
-    let mut changes = host.subscribe();
-    host.start_plugin("blocked").await.unwrap();
-    wait_render(&mut changes, "blocked").await;
-    let running = host.snapshot("blocked").unwrap();
-    let UiNode::Text { value, .. } = &running.views[&PluginSlot::SettingsSection] else {
-        panic!("测试插件未报告后代进程 ID");
-    };
-    let descendant = value.parse().unwrap();
-    host.dispatch_action("blocked", "fill_pipe", json!("a".repeat(2 * 1024 * 1024)))
-        .unwrap();
-    wait_change(&mut changes, "blocked", |change| matches!(change, PluginChange::State(PluginState::Crashed { message }) if message.contains("stdin"))).await;
-    assert_gone(running.pid.unwrap()).await;
-    assert_gone(descendant).await;
     assert!(host.stop_all().await.is_empty());
 }
 
@@ -274,7 +134,7 @@ fn write_plugin(root: &Path, id: &str, source: &str) -> PathBuf {
         &manifest,
         format!(
             r#"
-protocol_version = 1
+protocol_version = 3
 id = "{id}"
 name = "{id}"
 version = "0.1.0"
@@ -310,13 +170,6 @@ async fn assert_example_render(
     );
 }
 
-async fn wait_render(changes: &mut broadcast::Receiver<PluginHostEvent>, id: &str) {
-    wait_change(changes, id, |change| {
-        *change == PluginChange::Render(PluginSlot::SettingsSection)
-    })
-    .await;
-}
-
 async fn wait_change(
     changes: &mut broadcast::Receiver<PluginHostEvent>,
     id: &str,
@@ -334,6 +187,349 @@ async fn wait_change(
     .unwrap_or_else(|_| panic!("等待插件 {id} 变更超时"));
 }
 
+#[derive(Default)]
+struct TestBridge(std::sync::Mutex<Vec<(String, String)>>);
+
+impl tether_plugins::HostBridge for TestBridge {
+    fn call_app(
+        &self,
+        id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> tether_plugins::BridgeFuture {
+        let reply = json!(["app", id, method, params]);
+        Box::pin(async move { Ok(reply) })
+    }
+
+    fn call_brains(
+        &self,
+        id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> tether_plugins::BridgeFuture {
+        let reply = json!(["brains", id, method, params]);
+        Box::pin(async move { Ok(reply) })
+    }
+
+    fn register_plugin_brain(
+        &self,
+        id: &str,
+        spec: tether_plugins::PluginBrainSpec,
+        _: Option<tether_plugins::PluginBrainHook>,
+        _: Option<tether_plugins::PluginBrainHook>,
+    ) -> Result<(), String> {
+        self.0.lock().unwrap().push((id.into(), spec.id));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn on_demand_plugin_tracks_subscriptions_visibility_and_host_services() {
+    use tether_plugins::settings::{MemorySecretStore, PluginSettingsStore};
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = write_plugin(
+        temp.path(),
+        "panel",
+        r#"
+import json, sys
+def emit(**frame):
+    print(json.dumps(frame),flush=True)
+
+def call(method, **params):
+    emit(id=method,method=method,params=params)
+    reply=json.loads(sys.stdin.readline())
+    assert reply["id"] == method and reply["ok"], reply
+    return reply.get("result")
+
+seen=[]
+for line in sys.stdin:
+    f=json.loads(line)
+    name=f.get("method") or f["event"]
+    p=f["params"]
+    if name=="host.shutdown":
+        break
+    if name=="ui.action":
+        if p["action_id"]=="open":
+            for value in ["first","second"]:
+                assert call("app.secrets_set",key="token",value=value)["ok"]
+                assert call("app.secrets_get",key="token")=={"value":value}
+                assert call("app.secrets_list")=={"keys":["token"]}
+            assert call("app.secrets_delete",key="token")["ok"]
+            assert call("app.secrets_get",key="token")=={"value":None}
+            assert call("app.secrets_list")=={"keys":[]}
+            for method in ["brains.list","app.toast"]:
+                assert call(method,message="测试")==[method.split(".")[0],"panel",method,{"message":"测试"}]
+            item=dict(id="tag",label="标记")
+            call("ui.set_session_tags",tags=[dict(session_id="s",item=item)])
+            call("ui.set_turn_annotations",session_id="s",request_id="r",items=[item])
+            call("ui.set_badge",target="rail",count=3)
+            call("ui.render",slot="settings_section",root=dict(kind="text",key="title",value="旧"))
+            call("ui.render_patch",slot="settings_section",key="title",node=dict(kind="text",key="title",value="新"))
+            topics=["sessions"]
+        else:
+            topics=["*"]
+        assert call("events.subscribe",topics=topics)["topics"]==topics
+        emit(event="app.log",params=dict(level="info",message="订阅完成"))
+    elif name=="ui.render_block":
+        emit(id=f["id"],ok=True,result=dict(label=p["language"],node=dict(kind="log_list",entries=seen)))
+        seen=[]
+    elif name=="ui.slot_state":
+        seen.append(name+":"+p["slot"]+":"+str(p["visible"]))
+    elif name.startswith("core."):
+        seen.append(name)
+"#,
+    );
+    fs::write(&manifest,fs::read_to_string(&manifest).unwrap()+"\nactivation='on_demand'\nrich_blocks=['trace']\n[[brains]]\nid='web'\ndisplay_name='网页'\n").unwrap();
+    let bridge = Arc::new(TestBridge::default());
+    let host = PluginHost::discover_in_with_settings_and_bridge(
+        runtime(),
+        [temp.path()],
+        PluginSettingsStore::new(
+            temp.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+        bridge.clone(),
+    );
+    host.start_enabled_plugins().await;
+    assert_eq!(*bridge.0.lock().unwrap(), [("panel".into(), "web".into())]);
+    assert!(host.snapshot("panel").unwrap().pid.is_none());
+    let mut changes = host.subscribe();
+    for (action, wildcard) in [("open", false), ("subscribe_all", true)] {
+        host.dispatch_action_from("panel", action, json!(null), "slot", None)
+            .await
+            .unwrap();
+        wait_change(&mut changes, "panel", |change| {
+            *change == PluginChange::Logs
+        })
+        .await;
+        let snap = host.snapshot("panel").unwrap();
+        assert_eq!(snap.session_tags["s"].label, "标记");
+        assert_eq!(
+            snap.turn_annotations[&("s".into(), "r".into())][0].id,
+            "tag"
+        );
+        assert_eq!(snap.rail_badge.unwrap().count, 3);
+        assert!(
+            matches!(&snap.views[&PluginSlot::SettingsSection],UiNode::Text{value,..} if value=="新")
+        );
+        let sid = "s".to_string();
+        let session:tether_core::Session=serde_json::from_value(json!({"id":"s","workspace_id":"w","runner_id":"demo","title":"会话","status":"idle","origin":{"type":"local"},"created_at_ms":0,"updated_at_ms":0,"unread":false,"has_brain_prompt":false})).unwrap();
+        for event in [
+            RuntimeEvent::SessionUpserted(session),
+            RuntimeEvent::SessionEventAppended(session_event()),
+            RuntimeEvent::UsageUpdated {
+                session_id: sid.clone(),
+                usage: Default::default(),
+            },
+            RuntimeEvent::RunnerListUpdated(vec![]),
+            RuntimeEvent::AccountUpdated(Default::default()),
+            RuntimeEvent::WorkspaceChanged,
+            RuntimeEvent::QueueUpdated {
+                session_id: sid.clone(),
+                queued: vec![],
+            },
+            RuntimeEvent::QueueStartFailed {
+                session_id: sid.clone(),
+                message: "失败".into(),
+            },
+            RuntimeEvent::QuestionUpdated {
+                session_id: sid.clone(),
+                question: None,
+            },
+            RuntimeEvent::ApprovalUpdated {
+                session_id: sid.clone(),
+                approval: None,
+            },
+            RuntimeEvent::RequestPersistenceFailed {
+                session_id: sid.clone(),
+                request_id: "r".into(),
+                message: "失败".into(),
+            },
+            RuntimeEvent::SessionDeleted(sid),
+        ] {
+            host.push_runtime_event(event);
+        }
+        for visible in [true, true, false] {
+            host.set_slot_visible("panel", PluginSlot::SettingsSection, visible)
+                .unwrap();
+        }
+        let block = host.render_rich_block("panel", "trace", "").await.unwrap();
+        assert_eq!(block.label.as_deref(), Some("trace"));
+        let UiNode::LogList { entries, .. } = block.node else {
+            panic!("缺少事件记录")
+        };
+        let mut expected = vec!["core.session_updated"];
+        if wildcard {
+            expected.extend([
+                "core.session_event",
+                "core.usage_updated",
+                "core.runners_updated",
+                "core.account_updated",
+                "core.workspace_changed",
+                "core.queue_updated",
+                "core.queue_start_failed",
+                "core.question_updated",
+                "core.approval_updated",
+            ]);
+        }
+        expected.extend([
+            "core.request_persistence_failed",
+            "core.session_deleted",
+            "ui.slot_state:settings_section:True",
+            "ui.slot_state:settings_section:False",
+        ]);
+        assert_eq!(entries, expected);
+    }
+    assert!(host.stop_all().await.is_empty());
+}
+
+#[tokio::test]
+async fn mcp_tools_and_resources_serve_both_targets_and_cancel_the_matching_call() {
+    use tether_core::brain_tools::{ToolContent, ToolTarget};
+    let temp = tempfile::tempdir().unwrap();
+    write_plugin(
+        temp.path(),
+        "catalog",
+        r#"
+import json, sys
+def emit(**frame):
+    print(json.dumps(frame),flush=True)
+def log(text):
+    emit(event="app.log",params=dict(level="info",message=text))
+pending={}
+for line in sys.stdin:
+    f=json.loads(line)
+    if "ok" in f:
+        assert f["ok"] and f["result"]["count"]==1,f
+        log(f["id"])
+        continue
+    name=f.get("method") or f["event"]
+    p=f["params"]
+    if name=="host.shutdown":
+        break
+    if name=="host.init":
+        emit(id="tools",method="mcp.register_tools",params=dict(tools=[
+            dict(name="echo",description="回显",input_schema={"type":"object"})]))
+        emit(id="resources",method="mcp.register_resources",params=dict(resources=[
+            dict(uri="demo://status",name="状态")]))
+    elif name=="mcp.call_tool":
+        assert p["tool_name"]=="echo"
+        if p["arguments"].get("hold"):
+            pending[p["call_id"]]=p["caller"]
+            log("等待 "+p["caller"])
+        else:
+            emit(id=f["id"],ok=True,result=dict(content=[dict(type="text",text=p["caller"])]))
+    elif name=="mcp.cancel_tool":
+        log("已取消 "+pending.pop(p["call_id"]))
+    elif name=="mcp.read_resource":
+        emit(id=f["id"],ok=True,result=dict(contents=[dict(uri=p["uri"],text=p["caller"])]))
+"#,
+    );
+    let rt = runtime();
+    let host = discover(rt.clone(), temp.path(), [temp.path()]);
+    let mut changes = host.subscribe();
+    host.start_plugin("catalog").await.unwrap();
+    async fn wait_log(
+        host: &PluginHost,
+        changes: &mut broadcast::Receiver<PluginHostEvent>,
+        text: &str,
+    ) {
+        timeout(WAIT, async {
+            while !host
+                .snapshot("catalog")
+                .unwrap()
+                .logs
+                .iter()
+                .any(|log| log.message == text)
+            {
+                changes.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+    wait_log(&host, &mut changes, "tools").await;
+    wait_log(&host, &mut changes, "resources").await;
+    for (target, caller) in [
+        (ToolTarget::Brains, "brain"),
+        (ToolTarget::Runners, "runner"),
+    ] {
+        let tool = rt.brain_tools.get_for(target, "catalog.echo").unwrap();
+        let reply = (tool.call)(caller.into(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.content,
+            [ToolContent::Text {
+                text: caller.into()
+            }]
+        );
+        let resource = rt
+            .brain_tools
+            .get_resource_for(target, "demo://status")
+            .unwrap();
+        let contents = (resource.read)(caller.into(), resource.uri.clone())
+            .await
+            .unwrap();
+        assert_eq!(contents[0].uri, resource.uri);
+        assert_eq!(contents[0].text.as_deref(), Some(caller));
+        let held = tokio::spawn((tool.call)(
+            caller.into(),
+            [("hold".into(), json!(true))].into_iter().collect(),
+        ));
+        wait_log(&host, &mut changes, &format!("等待 {caller}")).await;
+        held.abort();
+        assert!(held.await.unwrap_err().is_cancelled());
+        wait_log(&host, &mut changes, &format!("已取消 {caller}")).await;
+    }
+    assert!(host.stop_all().await.is_empty());
+    for target in [ToolTarget::Brains, ToolTarget::Runners] {
+        assert!(rt.brain_tools.list_for(target).is_empty());
+        assert!(rt.brain_tools.list_resources_for(target).is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn blocked_stdin_times_out_and_cleans_the_process_group() {
+    let root = tempfile::tempdir().unwrap();
+    write_plugin(
+        root.path(),
+        "blocked",
+        r#"
+import json
+import subprocess
+import sys
+import time
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(90)'])
+print(json.dumps({'event':'ui.render','params':{'slot':'settings_section','root':{'kind':'text','value':str(child.pid)}}}), flush=True)
+time.sleep(90)
+"#,
+    );
+    let host = discover(runtime(), root.path(), [root.path()]);
+    let mut changes = host.subscribe();
+    host.start_plugin("blocked").await.unwrap();
+    wait_render(&mut changes, "blocked").await;
+    let running = host.snapshot("blocked").unwrap();
+    let UiNode::Text { value, .. } = &running.views[&PluginSlot::SettingsSection] else {
+        panic!("测试插件未报告后代进程 ID");
+    };
+    let descendant = value.parse().unwrap();
+    host.dispatch_action_from(
+        "blocked",
+        "fill_pipe",
+        json!("a".repeat(2 * 1024 * 1024)),
+        "slot",
+        None,
+    )
+    .await
+    .unwrap();
+    wait_change(&mut changes, "blocked", |change| matches!(change, PluginChange::State(PluginState::Crashed { message }) if message.contains("stdin"))).await;
+    assert_gone(running.pid.unwrap()).await;
+    assert_gone(descendant).await;
+    assert!(host.stop_all().await.is_empty());
+}
+
 #[cfg(unix)]
 async fn assert_gone(pid: u32) {
     timeout(WAIT, async {
@@ -345,49 +541,15 @@ async fn assert_gone(pid: u32) {
     .unwrap_or_else(|_| panic!("插件进程 {pid} 仍然存活"));
 }
 
-struct SyntheticRunner;
-
-impl AgentRunner for SyntheticRunner {
-    fn id(&self) -> &'static str {
-        "synthetic"
-    }
-
-    fn detect(&self) -> RunnerInfo {
-        RunnerInfo {
-            id: self.id().into(),
-            display_name: "合成 Runner".into(),
-            binary_path: None,
-            available: true,
-            detected_models: vec![],
-            thinking_levels: Vec::new(),
-            default_model: None,
-            default_thinking_level: None,
-            model_thinking_levels: Default::default(),
-            supports_images: false,
-            supports_steer: false,
-            brand: None,
-        }
-    }
-
-    fn run(
-        &self,
-        request: RunnerRequest,
-        _: &CancellationToken,
-        _: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
-    ) -> Result<RunnerOutcome, RunnerError> {
-        Ok(RunnerOutcome::Completed {
-            summary: request.prompt,
-            changed_files: vec![],
-        })
-    }
-
-    fn terminal_handoff_command(&self, _: &str) -> Option<String> {
-        None
-    }
+async fn wait_render(changes: &mut broadcast::Receiver<PluginHostEvent>, id: &str) {
+    wait_change(changes, id, |change| {
+        *change == PluginChange::Render(PluginSlot::SettingsSection)
+    })
+    .await;
 }
 
 #[tokio::test]
-async fn settings_reach_the_plugin_and_keep_secrets_out_of_the_file_snapshot_and_logs() {
+async fn managed_settings_deliver_secrets_and_persist_only_public_values() {
     use tether_plugins::settings::{MemorySecretStore, PluginSecretStore, PluginSettingsStore};
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -396,12 +558,11 @@ import json
 import sys
 for line in sys.stdin:
     msg = json.loads(line)
-    if msg["type"] in ("init", "settings_updated"):
-        settings = msg["settings"]
-        print(json.dumps({"type": "log", "level": "info", "message": settings.get("token", "")}), flush=True)
+    if msg["event"] in ("host.init", "settings.updated"):
+        settings = msg["params"]["settings"]
         value = settings["title"] + (":yes" if "token" in settings else ":no")
-        print(json.dumps({"type": "render", "slot": "settings_section", "root": {"kind":"text", "value":value}}), flush=True)
-    if msg["type"] == "shutdown":
+        print(json.dumps({"event":"ui.render","params":{"slot":"settings_section","root":{"kind":"text","value":value}}}), flush=True)
+    if msg["event"] == "host.shutdown":
         break
 "#;
     let manifest = write_plugin(root, "configured", script);
@@ -448,10 +609,6 @@ secret = true
         matches!(&snapshot.views[&PluginSlot::SettingsSection], UiNode::Text { value, .. } if value == "已保存:yes")
     );
     assert_eq!(snapshot.settings_values["token"], true);
-    assert!(!snapshot
-        .logs
-        .iter()
-        .any(|log| log.message.contains("synthetic-secret")));
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap(),
         json!({"configured":{"title":"已保存"}})
@@ -461,7 +618,8 @@ secret = true
         Some("synthetic-secret")
     );
 
-    host.reload_plugin("configured").await.unwrap();
+    assert!(host.stop_all().await.is_empty());
+    host.start_plugin("configured").await.unwrap();
     wait_render(&mut changes, "configured").await;
     assert!(
         matches!(&host.snapshot("configured").unwrap().views[&PluginSlot::SettingsSection], UiNode::Text { value, .. } if value == "已保存:yes")

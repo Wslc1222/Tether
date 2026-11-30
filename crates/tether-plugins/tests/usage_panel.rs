@@ -6,8 +6,8 @@ use tether_core::{
     SessionOrigin, SessionStatus, SessionUsage, TokenBreakdown,
 };
 use tether_plugins::{
-    HostToPlugin, PluginAppState, PluginSessionSummary, PluginSlot, PluginSnapshotData,
-    PluginTheme, PluginToHost, PluginUiEffect, RefreshTarget, StatusItem,
+    PluginAppState, PluginSessionSummary, PluginSlot, PluginSnapshotData, PluginTheme, RpcFrame,
+    StatusItem, UiNode,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -17,13 +17,13 @@ use tokio::{
 
 const WAIT: Duration = Duration::from_secs(5);
 
-async fn send(input: &mut ChildStdin, frame: HostToPlugin) {
+async fn send(input: &mut ChildStdin, frame: RpcFrame) {
     let mut data = serde_json::to_vec(&frame).unwrap();
     data.push(b'\n');
     input.write_all(&data).await.unwrap();
 }
 
-async fn read(output: &mut Lines<BufReader<ChildStdout>>) -> PluginToHost {
+async fn read(output: &mut Lines<BufReader<ChildStdout>>) -> RpcFrame {
     let line = timeout(WAIT, output.next_line())
         .await
         .unwrap()
@@ -33,16 +33,19 @@ async fn read(output: &mut Lines<BufReader<ChildStdout>>) -> PluginToHost {
 }
 
 async fn views(output: &mut Lines<BufReader<ChildStdout>>) -> (Vec<StatusItem>, Value) {
-    let PluginToHost::SetStatusItems { items } = read(output).await else {
-        panic!("缺少状态项帧")
+    let RpcFrame::Event { event, params } = read(output).await else {
+        panic!("缺少状态项事件")
     };
+    assert_eq!(event, "ui.set_status_items");
+    let items = serde_json::from_value(params["items"].clone()).unwrap();
     let mut views = Vec::new();
     for expected in [PluginSlot::Popover, PluginSlot::RightPanel] {
-        let PluginToHost::Render { slot, root } = read(output).await else {
-            panic!("缺少视图帧")
+        let RpcFrame::Event { event, params } = read(output).await else {
+            panic!("缺少渲染事件")
         };
-        assert_eq!(slot, expected);
-        views.push(root);
+        assert_eq!(event, "ui.render");
+        assert_eq!(params["slot"], json!(expected));
+        views.push(serde_json::from_value::<UiNode>(params["root"].clone()).unwrap());
     }
     assert_eq!(views[0], views[1]);
     (items, serde_json::to_value(&views[0]).unwrap())
@@ -67,25 +70,29 @@ async fn bundled_usage_panel_renders_reported_values_and_refreshes_the_active_ru
     .unwrap();
     send(
         &mut input,
-        HostToPlugin::Init {
-            protocol_version: 1,
-            plugin_id: "usage-panel".into(),
-            host_version: "0.1.0".into(),
-            data_dir: "/tmp".into(),
-            cache_dir: "/tmp".into(),
-            app: PluginAppState {
-                theme: PluginTheme::Dark,
-                active_session_id: Some("session".into()),
-            },
-            snapshot: PluginSnapshotData {
-                runners: Some(vec![runner]),
-                ..Default::default()
-            },
-            settings: BTreeMap::from([
-                ("show_footer".into(), json!(true)),
-                ("warn_context_percent".into(), json!(30)),
-            ]),
-        },
+        RpcFrame::event(
+            "host.init",
+            json!({
+                "protocol_version": tether_plugins::PROTOCOL_VERSION,
+                "plugin_id": "usage-panel",
+                "host_version": "0.1.0",
+                "data_dir": "/tmp",
+                "cache_dir": "/tmp",
+                "app": PluginAppState {
+                    theme: PluginTheme::Dark,
+                    active_session_id: Some("session".into()),
+                    ..Default::default()
+                },
+                "snapshot": PluginSnapshotData {
+                    runners: vec![runner],
+                    ..Default::default()
+                },
+                "settings": BTreeMap::<String, Value>::from([
+                    ("show_footer".into(), json!(true)),
+                    ("warn_context_percent".into(), json!(30)),
+                ]),
+            }),
+        ),
     )
     .await;
     let (items, tree) = views(&mut output).await;
@@ -94,14 +101,16 @@ async fn bundled_usage_panel_renders_reported_values_and_refreshes_the_active_ru
 
     send(
         &mut input,
-        HostToPlugin::SessionUpdated {
-            session: PluginSessionSummary {
+        RpcFrame::event(
+            "core.session_updated",
+            json!({"session": PluginSessionSummary {
                 id: "session".into(),
                 title: "测试会话".into(),
                 workspace_id: "workspace".into(),
                 runner_id: "sample".into(),
                 origin: SessionOrigin::Local,
                 has_brain_prompt: false,
+                external_session_id: None,
                 status: SessionStatus::Running,
                 model: None,
                 thinking_level: None,
@@ -125,8 +134,8 @@ async fn bundled_usage_panel_renders_reported_values_and_refreshes_the_active_ru
                     }),
                     ..Default::default()
                 }),
-            },
-        },
+            }}),
+        ),
     )
     .await;
     let (items, tree) = views(&mut output).await;
@@ -153,8 +162,9 @@ async fn bundled_usage_panel_renders_reported_values_and_refreshes_the_active_ru
 
     send(
         &mut input,
-        HostToPlugin::AccountUpdated {
-            account: RunnerAccountInfo {
+        RpcFrame::event(
+            "core.account_updated",
+            json!({"account": RunnerAccountInfo {
                 runner_id: "sample".into(),
                 state: AccountState::Ok,
                 plan: Some(AccountPlan {
@@ -173,8 +183,8 @@ async fn bundled_usage_panel_renders_reported_values_and_refreshes_the_active_ru
                     reached: false,
                 }],
                 ..Default::default()
-            },
-        },
+            }}),
+        ),
     )
     .await;
     let (items, tree) = views(&mut output).await;
@@ -186,30 +196,179 @@ async fn bundled_usage_panel_renders_reported_values_and_refreshes_the_active_ru
 
     send(
         &mut input,
-        HostToPlugin::SettingsUpdated {
-            settings: BTreeMap::from([("show_footer".into(), json!(false))]),
-        },
+        RpcFrame::event(
+            "settings.updated",
+            json!({"settings":{"show_footer":false}}),
+        ),
     )
     .await;
     assert!(views(&mut output).await.0.is_empty());
     send(
         &mut input,
-        HostToPlugin::Action {
-            action_id: "refresh_accounts".into(),
-            payload: Value::Null,
-            source: "slot".into(),
-            slot: Some(PluginSlot::Popover),
-        },
+        RpcFrame::event(
+            "ui.action",
+            json!({"action_id":"refresh_accounts","source":"slot","slot":"popover","payload":null}),
+        ),
     )
     .await;
-    assert!(matches!(read(&mut output).await, PluginToHost::Refresh {
-        target: RefreshTarget::Account { runner_id }
-    } if runner_id == "sample"));
-    assert!(matches!(read(&mut output).await, PluginToHost::UiEffect {
-        effect: PluginUiEffect::Toast { message, .. }
-    } if message == "已请求刷新额度"));
+    for (name, expected) in [
+        ("core.refresh_account", json!({"runner_id":"sample"})),
+        (
+            "app.toast",
+            json!({"message":"已请求刷新额度","tone":"info"}),
+        ),
+    ] {
+        let RpcFrame::Event { event, params } = read(&mut output).await else {
+            panic!("缺少刷新事件")
+        };
+        assert_eq!((event.as_str(), params), (name, expected));
+    }
+    send(&mut input, RpcFrame::event("host.shutdown", json!({}))).await;
+    assert!(timeout(WAIT, child.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+}
 
-    send(&mut input, HostToPlugin::Shutdown).await;
+#[tokio::test]
+async fn bundled_usage_panel_normalizes_legacy_uncached_input_tokens() {
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/usage-panel");
+    let mut child = Command::new("python3")
+        .arg("main.py")
+        .current_dir(plugin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    send(
+        &mut input,
+        RpcFrame::event(
+            "host.init",
+            json!({
+                "protocol_version": tether_plugins::PROTOCOL_VERSION,
+                "plugin_id": "usage-panel",
+                "host_version": "0.1.0",
+                "data_dir": "/tmp",
+                "cache_dir": "/tmp",
+                "app": PluginAppState {
+                    theme: PluginTheme::Dark,
+                    active_session_id: Some("session".into()),
+                    ..Default::default()
+                },
+                "snapshot": PluginSnapshotData::default(),
+                "settings": BTreeMap::<String, Value>::from([("show_footer".into(), json!(true))]),
+            }),
+        ),
+    )
+    .await;
+    let _ = views(&mut output).await;
+
+    // 历史落盘的旧口径：cached_input_tokens > input_tokens（原会错误算出 1757%）。
+    send(
+        &mut input,
+        RpcFrame::event(
+            "core.session_updated",
+            json!({"session": PluginSessionSummary {
+                id: "session".into(),
+                title: "旧会话".into(),
+                workspace_id: "workspace".into(),
+                runner_id: "agy".into(),
+                origin: SessionOrigin::Local,
+                has_brain_prompt: false,
+                external_session_id: None,
+                status: SessionStatus::Idle,
+                model: None,
+                thinking_level: None,
+                unread: false,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                usage: Some(SessionUsage {
+                    last_turn: Some(TokenBreakdown {
+                        input_tokens: Some(50_200),
+                        cached_input_tokens: Some(882_000),
+                        output_tokens: Some(8_200),
+                        total_tokens: Some(940_400),
+                        ..Default::default()
+                    }),
+                    session_total: Some(TokenBreakdown {
+                        input_tokens: Some(216_892),
+                        cached_input_tokens: Some(2_360_262),
+                        output_tokens: Some(28_383),
+                        reasoning_tokens: Some(12_921),
+                        total_tokens: Some(2_605_537),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            }}),
+        ),
+    )
+    .await;
+    let (items, tree) = views(&mut output).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].label, "缓存 95%");
+    assert_eq!(
+        items[0].tooltip.as_deref(),
+        Some("本轮缓存命中 882,000 / 932,200")
+    );
+    assert_eq!(
+        tree["children"][1]["children"][1]["children"][0]["value"],
+        "95"
+    );
+    assert_eq!(
+        tree["children"][1]["children"][1]["children"][1]["value"],
+        "932.2k / 8.2k"
+    );
+    assert_eq!(
+        tree["children"][1]["children"][2]["children"][0]["items"][0]["value"],
+        "2,577,154"
+    );
+
+    // 历史低命中率旧口径：cached <= input，但 input + cached + output == total。
+    send(
+        &mut input,
+        RpcFrame::event(
+            "core.session_updated",
+            json!({"session": PluginSessionSummary {
+                id: "session".into(),
+                title: "低命中率旧会话".into(),
+                workspace_id: "workspace".into(),
+                runner_id: "agy".into(),
+                origin: SessionOrigin::Local,
+                has_brain_prompt: false,
+                external_session_id: None,
+                status: SessionStatus::Idle,
+                model: None,
+                thinking_level: None,
+                unread: false,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                usage: Some(SessionUsage {
+                    last_turn: Some(TokenBreakdown {
+                        input_tokens: Some(60_000),
+                        cached_input_tokens: Some(40_000),
+                        output_tokens: Some(5_000),
+                        total_tokens: Some(105_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            }}),
+        ),
+    )
+    .await;
+    let (items, tree) = views(&mut output).await;
+    assert_eq!(items[0].label, "缓存 40%");
+    assert_eq!(
+        tree["children"][1]["children"][1]["children"][1]["value"],
+        "100k / 5k"
+    );
+
+    send(&mut input, RpcFrame::event("host.shutdown", json!({}))).await;
     assert!(timeout(WAIT, child.wait())
         .await
         .unwrap()

@@ -114,6 +114,94 @@ fn click(visual: &mut VisualTestContext, selector: &'static str) {
 }
 
 #[gpui_kit::test]
+fn empty_plugin_page_imports_a_zip_after_cancelling_the_picker(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let archive = directory.path().join("示例插件.zip");
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/hello-status");
+    assert!(std::process::Command::new("python3")
+        .args(["-m", "zipfile", "-c"])
+        .arg(&archive)
+        .arg(source)
+        .status()
+        .unwrap()
+        .success());
+
+    let root = directory.path().join("plugins");
+    fs::create_dir(&root).unwrap();
+    let settings = directory.path().join("settings.json");
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    cx.executor().allow_parking();
+    let startup = PluginWorker::start(runtime, None, move |runtime, _| {
+        Ok(PluginHost::discover_in_with_settings(
+            runtime,
+            [&root],
+            PluginSettingsStore::new(&settings, Arc::new(MemorySecretStore::default())),
+        ))
+    });
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Plugins, false);
+        view.attach_plugins(startup, window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let wait_for_label = |visual: &mut VisualTestContext, label: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            visual.run_until_parked();
+            draw(visual);
+            if visual.update(|window, _| texts(window).iter().any(|text| text.text() == label)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "插件页面未显示「{label}」");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for_label(&mut visual, "尚未发现插件");
+    click(&mut visual, "import-plugin");
+    visual.simulate_path_prompt_response(|options| {
+        assert!(options.files && !options.directories && !options.multiple);
+        None
+    });
+    visual.run_until_parked();
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert!(view.plugins.cards.is_empty());
+            assert!(view.plugins.pending.is_none());
+        })
+        .unwrap();
+
+    click(&mut visual, "import-plugin");
+    visual.simulate_path_prompt_response(|_| Some(vec![archive]));
+    wait_for_label(&mut visual, "示例状态面板");
+    wait_for_label(&mut visual, "已停止");
+    let labels = visual.update(|window, _| {
+        texts(window)
+            .iter()
+            .map(|t| t.text().to_string())
+            .collect::<Vec<_>>()
+    });
+    assert!(!labels
+        .iter()
+        .any(|label| label.contains("热重载") || label == "重新发现" || label == "权限"));
+    click(&mut visual, "plugin-enabled:hello-status");
+    wait_for_label(&mut visual, "重启生效");
+    wait_for_label(&mut visual, "已更新启用状态，重启 Tether 后生效");
+    handle
+        .update(&mut visual, |view, _, _| {
+            let snapshot = &view.plugins.cards["hello-status"].snapshot;
+            assert!(snapshot.enabled);
+            assert_eq!(snapshot.state, PluginState::Stopped);
+        })
+        .unwrap();
+    assert!(directory
+        .path()
+        .join("plugins/hello-status/main.py")
+        .is_file());
+}
+
+#[gpui_kit::test]
 fn composer_status_and_header_toggle_one_scrollable_popover(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let plugin = directory.path().join("sample");
@@ -124,7 +212,7 @@ fn composer_status_and_header_toggle_one_scrollable_popover(cx: &mut TestAppCont
 id = "sample"
 name = "界面测试"
 version = "1.0"
-protocol_version = 1
+protocol_version = 3
 entry = "python3 main.py"
 slots = ["popover", "right_panel"]
 [entries]
@@ -332,7 +420,7 @@ fn managed_settings_save_typed_values_and_clear_a_masked_secret(cx: &mut TestApp
 id = "managed"
 name = "托管设置测试"
 version = "1.0"
-protocol_version = 1
+protocol_version = 3
 entry = "python3 main.py"
 slots = ["settings_section"]
 [[settings]]
@@ -373,16 +461,16 @@ import sys
 
 for line in sys.stdin:
     frame = json.loads(line)
-    if frame["type"] == "shutdown":
+    if frame.get("event") == "host.shutdown":
         break
-    if frame["type"] in ("init", "settings_updated"):
-        settings = frame["settings"]
+    if frame.get("event") in ("host.init", "settings.updated"):
+        settings = frame["params"]["settings"]
         settings["token"] = ("token" in settings)
-        if frame["type"] == "settings_updated":
+        if frame["event"] == "settings.updated":
             with open("received.json", "w", encoding="utf-8") as output:
                 json.dump(settings, output)
-        print(json.dumps({"type": "render", "slot": "settings_section",
-                          "root": {"kind": "text", "value": "插件自定义设置"}}), flush=True)
+        print(json.dumps({"event": "ui.render", "params": {"slot": "settings_section",
+                          "root": {"kind": "text", "value": "插件自定义设置"}}}), flush=True)
 "#,
     )
     .unwrap();
@@ -400,7 +488,7 @@ for line in sys.stdin:
     let root = directory.path().to_path_buf();
     let worker_secrets = secrets.clone();
     cx.executor().allow_parking();
-    let startup = PluginWorker::start(runtime.clone(), move |runtime| {
+    let startup = PluginWorker::start(runtime.clone(), None, move |runtime, _| {
         Ok(PluginHost::discover_in_with_settings(
             runtime,
             [&root],
@@ -537,4 +625,280 @@ for line in sys.stdin:
     assert!(visual.update(|window, _| texts(window)
         .iter()
         .any(|text| text.text() == "插件自定义设置")));
+}
+
+#[gpui_kit::test]
+fn plugin_rail_selects_main_view_and_each_sidebar_mode(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for mode in ["plugin", "sessions", "none"] {
+        let plugin = dir.path().join(mode);
+        fs::create_dir(&plugin).unwrap();
+        fs::write(
+            plugin.join("plugin.toml"),
+            format!(
+                r#"
+protocol_version = 3
+id = "{mode}-test"
+name = "侧栏测试"
+version = "1"
+entry = "python3 main.py"
+slots = ["left_sidebar","main_view"]
+[entries.rail]
+icon = "blocks"
+label = "{mode}"
+target = "main_view"
+sidebar_mode = "{mode}"
+"#
+            ),
+        )
+        .unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let host = PluginHost::discover_in_with_settings(
+        runtime,
+        [dir.path()],
+        PluginSettingsStore::new(
+            dir.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    );
+    assert!(
+        host.discovery_issues().is_empty(),
+        "{:?}",
+        host.discovery_issues()
+    );
+    let mut plugins = BTreeMap::new();
+    for mut snapshot in host.list_plugins() {
+        snapshot.state = PluginState::Running;
+        snapshot.views.insert(
+            PluginSlot::LeftSidebar,
+            serde_json::from_value(json!({"kind":"text","value":"侧栏正文"})).unwrap(),
+        );
+        snapshot.views.insert(PluginSlot::MainView,serde_json::from_value(json!({
+            "kind":"scroll","max_height":320,"children":[{"kind":"collapsible","key":"details","default_open":true,"title":"详情","children":[
+                {"kind":"list","items":[{"id":"item","title":"第一项","selected":true,"badge":"3"}]},
+                {"kind":"textarea","value":"多行文字","label":"输入","action_id":"change","rows":3}
+            ]}]
+        })).unwrap());
+        plugins.insert(snapshot.manifest.id.clone(), Arc::new(snapshot));
+    }
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(980.), px(600.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.sync_plugin_catalog(
+            PluginCatalog {
+                scan: 1,
+                plugins,
+                ..Default::default()
+            },
+            cx,
+        );
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    for (selector, sidebar, main_left) in [
+        ("plugin-rail:plugin-test", true, 288.),
+        ("plugin-rail:sessions-test", false, 288.),
+        ("plugin-rail:none-test", false, 52.),
+    ] {
+        click(&mut visual, selector);
+        draw(&mut visual);
+        assert_eq!(
+            visual.debug_bounds("plugin-main-view").unwrap().left(),
+            px(main_left)
+        );
+        assert_eq!(
+            visual.debug_bounds("plugin-left-sidebar").is_some(),
+            sidebar
+        );
+        if sidebar {
+            assert_eq!(
+                visual
+                    .debug_bounds("plugin-left-sidebar")
+                    .unwrap()
+                    .size
+                    .width,
+                px(236.)
+            );
+        }
+        for node in [
+            "plugin-node:list",
+            "plugin-node:scroll",
+            "plugin-node:collapsible",
+            "plugin-node:textarea",
+        ] {
+            assert!(visual.debug_bounds(node).is_some(), "{node}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn plugin_dialog_returns_typed_form_values_and_clears_overlay(cx: &mut TestAppContext) {
+    use crate::plugin_worker::AppCall;
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        TetherWindow::loading(window, cx, View::Command, false)
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let request = |visual: &mut VisualTestContext, method: &str, params| {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        handle
+            .update(visual, |view, window, cx| {
+                view.handle_plugin_call(
+                    AppCall {
+                        plugin: "sample".into(),
+                        method: method.into(),
+                        params,
+                        reply,
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        receive
+    };
+    request(&mut visual, "app.navigate", json!({"view":"settings"}))
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        request(&mut visual, "app.get_state", json!({}))
+            .try_recv()
+            .unwrap()
+            .unwrap()["active_view"],
+        "settings"
+    );
+    let spec = json!({"title":"确认参数","fields":[{"key":"count","kind":"number","label":"数量","default":12},{"key":"notes","kind":"textarea","label":"备注","default":"文本"}]});
+    let mut response = request(&mut visual, "ui.show_dialog", spec.clone());
+    draw(&mut visual);
+    let dialog = visual.debug_bounds("plugin-dialog").unwrap();
+    assert_eq!(dialog.center(), point(px(450.), px(300.)));
+    assert!(handle
+        .read_with(&visual, |v, _| v.open_overlays.contains("plugin-dialog"))
+        .unwrap());
+    click(&mut visual, "plugin-dialog-submit");
+    assert_eq!(
+        response.try_recv().unwrap().unwrap(),
+        json!({"submitted":true,"values":{"count":12.0,"notes":"文本"}})
+    );
+    let mut response = request(&mut visual, "ui.show_dialog", spec);
+    click(&mut visual, "plugin-dialog-cancel");
+    assert_eq!(
+        response.try_recv().unwrap().unwrap(),
+        json!({"submitted":false,"values":{}})
+    );
+    assert!(!handle
+        .read_with(&visual, |v, _| v.open_overlays.contains("plugin-dialog"))
+        .unwrap());
+}
+
+#[gpui_kit::test]
+fn markdown_wakes_an_on_demand_plugin_and_reuses_its_block(cx: &mut TestAppContext) {
+    use tether_core::{RuntimeEvent, SessionEvent, SessionEventKind, SessionOrigin};
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("diagram");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "diagram"
+name = "图示"
+version = "1"
+activation = "on_demand"
+entry = "python3 main.py"
+rich_blocks = ["diagram"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("main.py"),
+        r#"
+import json, sys
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame.get("event") == "host.shutdown":
+        break
+    if frame.get("method") == "ui.render_block":
+        with open("blocks.log","a") as log:
+            print(frame["params"]["code"],file=log)
+        print(json.dumps({"id":frame["id"],"ok":True,"result":{"label":"图示","node":{
+            "kind":"text","value":"插件绘图结果"
+        }}}),flush=True)
+"#,
+    )
+    .unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    runtime.register_runner(Arc::new(SettingsRunner));
+    let workspace = runtime
+        .add_workspace(dir.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            "settings-runner",
+            SessionOrigin::Local,
+            "绘图",
+            None,
+            None,
+        )
+        .unwrap();
+    let root = dir.path().to_owned();
+    cx.executor().allow_parking();
+    let startup = PluginWorker::start(runtime.clone(), None, move |runtime, bridge| {
+        Ok(PluginHost::discover_in_with_settings_and_bridge(
+            runtime,
+            [&root],
+            PluginSettingsStore::new(
+                root.join("settings.json"),
+                Arc::new(MemorySecretStore::default()),
+            ),
+            bridge,
+        ))
+    });
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(1000.), px(620.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state
+            .apply_event(
+                &runtime,
+                RuntimeEvent::SessionEventAppended(SessionEvent {
+                    id: "diagram-message".into(),
+                    session_id: session.id.clone(),
+                    request_id: Some("turn".into()),
+                    timestamp_ms: 0,
+                    kind: SessionEventKind::AssistantDelta {
+                        text: "```diagram\nA -> B\n```".into(),
+                    },
+                }),
+                true,
+            )
+            .unwrap();
+        view.runtime = Some(runtime);
+        view.draft(&session.id, window, cx);
+        view.attach_plugins(startup, window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        visual.run_until_parked();
+        draw(&mut visual);
+        if visual.update(|window, _| {
+            texts(window)
+                .iter()
+                .any(|text| text.text() == "插件绘图结果")
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "未显示已返回的声明式富内容块");
+        thread::sleep(Duration::from_millis(5));
+    }
+    draw(&mut visual);
+    assert_eq!(
+        fs::read_to_string(plugin.join("blocks.log")).unwrap(),
+        "A -> B\n"
+    );
 }

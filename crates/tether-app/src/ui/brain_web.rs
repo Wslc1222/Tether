@@ -62,7 +62,7 @@ pub(super) struct BrainWebState {
     #[cfg(target_os = "macos")]
     preview_url: Option<String>,
     #[cfg(target_os = "macos")]
-    pages: HashMap<&'static str, BrainPage>,
+    pages: HashMap<String, BrainPage>,
     #[cfg(target_os = "macos")]
     refresh: Option<Task<()>>,
     pub(super) notifications: Option<Sender<WebNotificationEvent>>,
@@ -115,9 +115,11 @@ impl BrainWebState {
         entry_url: String,
         window: &Window,
     ) -> Option<Rc<WebView>> {
-        let rule = brain.web_presentation;
-        if let Some(page) = self.pages.get_mut(brain.id) {
-            if page.entry_url != entry_url && page.view.navigate(&entry_url, rule, &entry_url) {
+        let rule = brain.web_presentation.clone();
+        if let Some(page) = self.pages.get_mut(brain.id.as_ref()) {
+            if page.entry_url != entry_url
+                && page.view.navigate(&entry_url, rule.clone(), &entry_url)
+            {
                 page.entry_url = entry_url;
             }
             return Some(page.view.clone());
@@ -127,13 +129,13 @@ impl BrainWebState {
         if !self
             .preview_url
             .take()
-            .is_some_and(|url| view.navigate(url.trim(), rule, &entry_url))
-            && !view.navigate(&entry_url, rule, &entry_url)
+            .is_some_and(|url| view.navigate(url.trim(), rule.clone(), &entry_url))
+            && !view.navigate(&entry_url, rule.clone(), &entry_url)
         {
             return None;
         }
         self.pages.insert(
-            brain.id,
+            brain.id.to_string(),
             BrainPage {
                 entry_url,
                 view: view.clone(),
@@ -162,7 +164,9 @@ impl TetherWindow {
                             view.notifications.enabled(),
                             window.is_window_active(),
                             view.view == View::BrainWeb,
-                            view.selected_web_brain().map(|brain| brain.id),
+                            view.selected_web_brain()
+                                .as_ref()
+                                .map(|brain| brain.id.as_ref()),
                             &event.brain_id,
                         ) {
                             if let Some(name) = view.bridge.display_name(&event.brain_id) {
@@ -184,9 +188,9 @@ impl TetherWindow {
         .detach();
     }
 
-    fn active_web_brain_id(&self, window: &Window) -> Option<&'static str> {
+    fn active_web_brain_id(&self, window: &Window) -> Option<String> {
         if window.is_window_active() && self.view == View::BrainWeb {
-            self.selected_web_brain().map(|brain| brain.id)
+            self.selected_web_brain().map(|brain| brain.id.to_string())
         } else {
             None
         }
@@ -198,7 +202,7 @@ impl TetherWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_web_brain_id(window) != Some(brain_id)
+        if self.active_web_brain_id(window).as_deref() != Some(brain_id)
             && self.unread_brain_webs.insert(brain_id.into())
         {
             cx.notify();
@@ -211,20 +215,20 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) {
         if let Some(id) = self.active_web_brain_id(window) {
-            if self.unread_brain_webs.remove(id) {
+            if self.unread_brain_webs.remove(&id) {
                 cx.notify();
             }
         }
     }
 
-    fn selected_web_brain(&self) -> Option<&'static BrainDescriptor> {
+    fn selected_web_brain(&self) -> Option<BrainDescriptor> {
         let mut brains = self.bridge.web_brains().map(|(brain, _)| brain);
         let first = brains.next()?;
-        if self.brain_web.selected.as_deref() == Some(first.id) {
+        if self.brain_web.selected.as_deref() == Some(first.id.as_ref()) {
             Some(first)
         } else {
             brains
-                .find(|brain| self.brain_web.selected.as_deref() == Some(brain.id))
+                .find(|brain| self.brain_web.selected.as_deref() == Some(brain.id.as_ref()))
                 .or(Some(first))
         }
     }
@@ -240,7 +244,7 @@ impl TetherWindow {
         }
         #[cfg(target_os = "macos")]
         if self.selected_web_brain().is_none_or(|brain| brain.id != id) {
-            self.brain_web.hide(window, self.view);
+            self.brain_web.hide(window, self.view.clone());
         }
         self.brain_web.selected = Some(id.into());
         #[cfg(all(target_os = "macos", not(test)))]
@@ -264,12 +268,12 @@ impl TetherWindow {
         for (brain, _) in self.bridge.web_brains() {
             if let Some(url) = self
                 .brain_web
-                .should_preload(brain.id, manager.auto_connect(brain.id))
-                .then(|| manager.web_url(brain.id))
+                .should_preload(&brain.id, manager.auto_connect(brain.id.as_ref()))
+                .then(|| manager.web_url(brain.id.as_ref()))
                 .flatten()
             {
                 // page 只创建和导航，布局网页分栏时才调用 show。
-                self.brain_web.page(brain, url, window);
+                self.brain_web.page(&brain, url, window);
             }
         }
     }
@@ -284,7 +288,7 @@ impl TetherWindow {
         let Some(probe) = self
             .brain_web
             .pages
-            .get(brain.id)
+            .get(brain.id.as_ref())
             .and_then(|page| page.view.probe_responsive(REFRESH_PROBE_TIMEOUT))
         else {
             return;
@@ -296,7 +300,7 @@ impl TetherWindow {
                 cx.notify();
                 match response {
                     Ok(true) => {
-                        if let Some(page) = view.brain_web.pages.get(brain.id) {
+                        if let Some(page) = view.brain_web.pages.get(brain.id.as_ref()) {
                             page.view.reload();
                         }
                     }
@@ -304,13 +308,13 @@ impl TetherWindow {
                         let Some(BrainPage {
                             entry_url,
                             view: old,
-                        }) = view.brain_web.pages.remove(brain.id)
+                        }) = view.brain_web.pages.remove(brain.id.as_ref())
                         else {
                             return;
                         };
                         if let Some(replacement) = old.rebuild(&entry_url) {
                             view.brain_web.pages.insert(
-                                brain.id,
+                                brain.id.to_string(),
                                 BrainPage {
                                     entry_url,
                                     view: Rc::new(replacement),
@@ -333,31 +337,34 @@ impl TetherWindow {
         let manager = self.bridge.manager();
         let brains: Vec<_> = self.bridge.web_brains().collect();
         let selected = self.selected_web_brain();
-        let page = selected.and_then(|brain| {
-            let url = manager?.web_url(brain.id)?;
+        let page = selected.as_ref().and_then(|brain| {
+            let url = manager?.web_url(brain.id.as_ref())?;
             self.brain_web.page(brain, url, window)
         });
-        let presentation = selected.and_then(|brain| brain.web_presentation).map(|_| {
-            let page = page.clone();
-            let enabled = page
-                .as_ref()
-                .and_then(|page| page.presentation_enabled())
-                .unwrap_or(true);
-            let (icon, label) = if enabled {
-                (AppIcon::PanelLeft, "显示网页原侧栏")
-            } else {
-                (AppIcon::PanelLeftDashed, "开启网页精简模式")
-            };
-            web_button("web-presentation", icon, label)
-                .toggled(enabled)
-                .disabled(page.is_none())
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    if let Some(page) = &page {
-                        page.toggle_presentation();
-                        cx.notify();
-                    }
-                }))
-        });
+        let presentation = selected
+            .as_ref()
+            .and_then(|brain| brain.web_presentation.as_ref())
+            .map(|_| {
+                let page = page.clone();
+                let enabled = page
+                    .as_ref()
+                    .and_then(|page| page.presentation_enabled())
+                    .unwrap_or(true);
+                let (icon, label) = if enabled {
+                    (AppIcon::PanelLeft, "显示网页原侧栏")
+                } else {
+                    (AppIcon::PanelLeftDashed, "开启网页精简模式")
+                };
+                web_button("web-presentation", icon, label)
+                    .toggled(enabled)
+                    .disabled(page.is_none())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(page) = &page {
+                            page.toggle_presentation();
+                            cx.notify();
+                        }
+                    }))
+            });
         let browser_page = page.clone();
         let navigation = [
             (
@@ -392,15 +399,16 @@ impl TetherWindow {
         let choices = brains
             .into_iter()
             .map(|(brain, state)| {
-                let id = brain.id;
-                let active = selected.is_some_and(|selected| selected.id == id);
+                let id = brain.id.to_string();
+                let choice_id = SharedString::from(format!("web-choice/{id}"));
+                let active = selected.as_ref().is_some_and(|selected| selected.id == id);
                 let (status, color) = connection_appearance(state, cx);
-                let button = Button::new(id)
+                let button = Button::new(SharedString::from(id.clone()))
                     .h(px(26.))
                     .px(px(10.))
                     .text_size(px(12.5))
                     .flex_shrink_0()
-                    .label(brain.display_name)
+                    .label(brain.display_name.to_string())
                     .child(status_dot(color))
                     .accessibility_label(format!("{}，{status}", brain.display_name))
                     .tooltip(status)
@@ -408,12 +416,12 @@ impl TetherWindow {
                     .toggled(active)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if !active {
-                            view.select_brain_web(id, window, cx);
+                            view.select_brain_web(&id, window, cx);
                         }
                     }));
                 quiet_button(
                     button,
-                    SharedString::from(format!("web-choice/{id}")),
+                    choice_id,
                     if active {
                         (palette.soft_bg, palette.text_primary)
                     } else {
@@ -506,7 +514,7 @@ impl TetherWindow {
                 .w_full()
                 .into_any_element()
         } else {
-            self.brain_web.hide(window, self.view);
+            self.brain_web.hide(window, self.view.clone());
             let message =
                 if let Some(error) = self.startup_error.as_ref().or(self.bridge.error.as_ref()) {
                     error.clone()

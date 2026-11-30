@@ -12,10 +12,10 @@ impl SavedFieldValue {
     pub(super) fn from_snapshot(field: &BrainConfigField, snapshot: &BrainConfigSnapshot) -> Self {
         if field.secret {
             Self::Secret {
-                configured: snapshot.configured_secrets.contains(field.id),
+                configured: snapshot.configured_secrets.contains(field.id.as_ref()),
             }
         } else {
-            Self::Public(snapshot.values.get(field.id).cloned())
+            Self::Public(snapshot.values.get(field.id.as_ref()).cloned())
         }
     }
 
@@ -37,13 +37,13 @@ impl SavedFieldValue {
 }
 
 pub(super) struct FieldChange {
-    pub(super) field: &'static BrainConfigField,
+    pub(super) field: BrainConfigField,
     value: Option<BrainConfigValue>,
 }
 
 impl FieldChange {
     pub(super) fn from_input(
-        field: &'static BrainConfigField,
+        field: &BrainConfigField,
         saved: &SavedFieldValue,
         input: &str,
     ) -> Result<Option<Self>, String> {
@@ -72,11 +72,17 @@ impl FieldChange {
         {
             return Ok(None);
         }
-        Ok(Some(Self { field, value }))
+        Ok(Some(Self {
+            field: field.clone(),
+            value,
+        }))
     }
 
-    pub(super) fn clear(field: &'static BrainConfigField) -> Self {
-        Self { field, value: None }
+    pub(super) fn clear(field: &BrainConfigField) -> Self {
+        Self {
+            field: field.clone(),
+            value: None,
+        }
     }
 
     pub(super) fn save(
@@ -91,7 +97,7 @@ impl FieldChange {
         } else {
             SavedFieldValue::Public(self.value.clone().or_else(|| self.field.default.clone()))
         };
-        manager.set_config_value(brain_id, self.field.id, self.value)?;
+        manager.set_config_value(brain_id, &self.field.id, self.value)?;
         Ok(saved)
     }
 }

@@ -78,7 +78,7 @@ struct NotificationMessage {
 }
 
 struct WebNotifications {
-    brain_id: &'static str,
+    brain_id: String,
     rule: Option<BrainWebNotification>,
     send: Sender<WebNotificationEvent>,
     page: RefCell<Option<PageNotifications>>,
@@ -263,14 +263,14 @@ define_class!(
                     let script = build_notification_script(
                         &page.origin,
                         NotificationSignal::TurnCompleted,
-                        notifications.rule,
+                        notifications.rule.clone(),
                     );
                     self.evaluate_script(view, &NSString::from_str(&script));
                 }
             }
             if self.ivars().diagnostic_path.is_some() {
                 let state = self.ivars().presentation.borrow();
-                let notification = self.ivars().notifications.as_ref().and_then(|item| item.rule);
+                let notification = self.ivars().notifications.as_ref().and_then(|item| item.rule.clone());
                 let source =
                     NSString::from_str(&build_diagnostic_script(state.as_ref(), notification));
                 self.evaluate_script(view, &source);
@@ -365,7 +365,7 @@ impl TetherWebViewDelegate {
         };
         if let Some(message) = page.accept(url, signal, &json.to_string(), Instant::now()) {
             let _ = notifications.send.try_send(WebNotificationEvent {
-                brain_id: notifications.brain_id.into(),
+                brain_id: notifications.brain_id.clone(),
                 title: message.title,
                 body: message.body,
             });
@@ -418,8 +418,8 @@ impl WebView {
         // SAFETY: WebKit 数据存储在主线程获取。
         let data_store = unsafe { WKWebsiteDataStore::defaultDataStore(mtm) };
         let notifications = send.map(|send| WebNotifications {
-            brain_id: brain.id,
-            rule: brain.web_notification,
+            brain_id: brain.id.to_string(),
+            rule: brain.web_notification.clone(),
             send,
             page: RefCell::new(None),
         });
@@ -677,8 +677,8 @@ impl WebView {
                     .notifications
                     .as_ref()
                     .map(|notifications| WebNotifications {
-                        brain_id: notifications.brain_id,
-                        rule: notifications.rule,
+                        brain_id: notifications.brain_id.clone(),
+                        rule: notifications.rule.clone(),
                         send: notifications.send.clone(),
                         page: RefCell::new(None),
                     });
@@ -815,8 +815,11 @@ impl NativeWebView {
                             WKContentWorld::defaultClientWorld(mtm),
                         ),
                     ] {
-                        let source =
-                            build_notification_script(&page.origin, signal, notifications.rule);
+                        let source = build_notification_script(
+                            &page.origin,
+                            signal,
+                            notifications.rule.clone(),
+                        );
                         let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
                             WKUserScript::alloc(mtm), &NSString::from_str(&source), injection_time, true, &world,
                         );
@@ -1752,13 +1755,15 @@ pub(crate) mod tests {
         let (send, receive) = unbounded();
         let (window, gpui_view, web) = mock_gpui_webview(
             Some(WebNotifications {
-                brain_id: "im-test",
+                brain_id: "im-test".into(),
                 rule: Some(BrainWebNotification {
-                    busy_selectors: &[],
-                    latest_message_selectors: &[],
-                    incoming_message_selectors: &[],
-                    outgoing_message_selectors: &[],
-                    message_container_selectors: &["main.thread"],
+                    busy_selectors: std::borrow::Cow::Borrowed(&[]),
+                    latest_message_selectors: std::borrow::Cow::Borrowed(&[]),
+                    incoming_message_selectors: std::borrow::Cow::Borrowed(&[]),
+                    outgoing_message_selectors: std::borrow::Cow::Borrowed(&[]),
+                    message_container_selectors: std::borrow::Cow::Borrowed(&[
+                        std::borrow::Cow::Borrowed("main.thread"),
+                    ]),
                 }),
                 send,
                 page: RefCell::new(None),
@@ -1847,12 +1852,17 @@ pub(crate) mod tests {
 
     const PREVIEW_RULE: BrainWebPresentation = BrainWebPresentation {
         route_prefix: None,
-        excluded_routes: &[],
-        target: r#"aside[data-name="a\b"]"#,
-        content: "main.preview",
-        required: &[r#"main [contenteditable="true"]"#, "#tools > nav"],
-        flush_overlay: Some("aside ~ div[aria-hidden='true']"),
-        collapse_variable: Some("--preview-rail"),
+        excluded_routes: std::borrow::Cow::Borrowed(&[]),
+        target: std::borrow::Cow::Borrowed(r#"aside[data-name="a\b"]"#),
+        content: std::borrow::Cow::Borrowed("main.preview"),
+        required: std::borrow::Cow::Borrowed(&[
+            std::borrow::Cow::Borrowed(r#"main [contenteditable="true"]"#),
+            std::borrow::Cow::Borrowed("#tools > nav"),
+        ]),
+        flush_overlay: Some(std::borrow::Cow::Borrowed(
+            "aside ~ div[aria-hidden='true']",
+        )),
+        collapse_variable: Some(std::borrow::Cow::Borrowed("--preview-rail")),
     };
 
     #[test]
@@ -1884,13 +1894,17 @@ pub(crate) mod tests {
     #[test]
     fn presentation_script_collapses_the_rail_only_on_matching_routes_and_layouts() {
         let rule = BrainWebPresentation {
-            route_prefix: Some("/dots/"),
-            excluded_routes: &["/dots/settings"],
-            target: "aside",
-            content: "main",
-            required: &["nav"],
-            flush_overlay: Some(".overlay"),
-            collapse_variable: Some("--app-shell-navigation-rail-width"),
+            route_prefix: Some(std::borrow::Cow::Borrowed("/dots/")),
+            excluded_routes: std::borrow::Cow::Borrowed(&[std::borrow::Cow::Borrowed(
+                "/dots/settings",
+            )]),
+            target: std::borrow::Cow::Borrowed("aside"),
+            content: std::borrow::Cow::Borrowed("main"),
+            required: std::borrow::Cow::Borrowed(&[std::borrow::Cow::Borrowed("nav")]),
+            flush_overlay: Some(std::borrow::Cow::Borrowed(".overlay")),
+            collapse_variable: Some(std::borrow::Cow::Borrowed(
+                "--app-shell-navigation-rail-width",
+            )),
         };
         let url = "https://example.com/dots/home/";
         let start = build_presentation_script(url, &rule, true, false);
@@ -2019,12 +2033,17 @@ pub(crate) mod tests {
             Some(&PagePresentation {
                 expected_url: "https://example.com/preview/home".into(),
                 rule: BrainWebPresentation {
-                    route_prefix: Some("/preview/"),
-                    excluded_routes: &["/preview/settings"],
-                    target: "aside",
-                    content: "main",
-                    required: &["nav", "footer"],
-                    flush_overlay: Some(".overlay"),
+                    route_prefix: Some(std::borrow::Cow::Borrowed("/preview/")),
+                    excluded_routes: std::borrow::Cow::Borrowed(&[std::borrow::Cow::Borrowed(
+                        "/preview/settings",
+                    )]),
+                    target: std::borrow::Cow::Borrowed("aside"),
+                    content: std::borrow::Cow::Borrowed("main"),
+                    required: std::borrow::Cow::Borrowed(&[
+                        std::borrow::Cow::Borrowed("nav"),
+                        std::borrow::Cow::Borrowed("footer"),
+                    ]),
+                    flush_overlay: Some(std::borrow::Cow::Borrowed(".overlay")),
                     ..PREVIEW_RULE
                 },
                 enabled: true,
@@ -2217,11 +2236,15 @@ pub(crate) mod tests {
             &origin,
             NotificationSignal::TurnCompleted,
             Some(BrainWebNotification {
-                busy_selectors: &[".generating"],
-                latest_message_selectors: &[".reply"],
-                incoming_message_selectors: &[],
-                outgoing_message_selectors: &[],
-                message_container_selectors: &[],
+                busy_selectors: std::borrow::Cow::Borrowed(&[std::borrow::Cow::Borrowed(
+                    ".generating",
+                )]),
+                latest_message_selectors: std::borrow::Cow::Borrowed(&[
+                    std::borrow::Cow::Borrowed(".reply"),
+                ]),
+                incoming_message_selectors: std::borrow::Cow::Borrowed(&[]),
+                outgoing_message_selectors: std::borrow::Cow::Borrowed(&[]),
+                message_container_selectors: std::borrow::Cow::Borrowed(&[]),
             }),
         );
         let source = format!(
@@ -2384,11 +2407,21 @@ pub(crate) mod tests {
             &origin,
             NotificationSignal::TurnCompleted,
             Some(BrainWebNotification {
-                busy_selectors: &[".generating"],
-                latest_message_selectors: &[".reply"],
-                incoming_message_selectors: &[".incoming"],
-                outgoing_message_selectors: &[".outgoing"],
-                message_container_selectors: &[".thread"],
+                busy_selectors: std::borrow::Cow::Borrowed(&[std::borrow::Cow::Borrowed(
+                    ".generating",
+                )]),
+                latest_message_selectors: std::borrow::Cow::Borrowed(&[
+                    std::borrow::Cow::Borrowed(".reply"),
+                ]),
+                incoming_message_selectors: std::borrow::Cow::Borrowed(&[
+                    std::borrow::Cow::Borrowed(".incoming"),
+                ]),
+                outgoing_message_selectors: std::borrow::Cow::Borrowed(&[
+                    std::borrow::Cow::Borrowed(".outgoing"),
+                ]),
+                message_container_selectors: std::borrow::Cow::Borrowed(&[
+                    std::borrow::Cow::Borrowed(".thread"),
+                ]),
             }),
         );
         evaluate_test_script(&NSString::from_str(&format!(

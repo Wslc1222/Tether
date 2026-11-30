@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use tether_core::{
-    is_local_prompt_sender, ImageAttachment, PendingApproval, PendingUserQuestion, QueuedPrompt,
+    is_brain_prompt_sender, ImageAttachment, PendingApproval, PendingUserQuestion, QueuedPrompt,
     RunnerBrand, RunnerInfo, RuntimeError, RuntimeEvent, Session, SessionEvent, SessionEventKind,
     SessionOrigin, SessionStatus, TetherRuntime, Workspace,
 };
@@ -141,7 +141,8 @@ impl ConsoleState {
             register_runner_icon(id, &brand.icon_svg);
         }
         if let Some(first_id) = state.sessions.first().map(|row| row.session.id.clone()) {
-            state.select(runtime, &first_id)?;
+            // 启动时由桌面根据未读状态决定初始阅读位置。
+            state.sessions[0].session.unread = state.select(runtime, &first_id)?;
         }
         Ok(state)
     }
@@ -178,7 +179,12 @@ impl ConsoleState {
         self.sessions.insert(0, row);
     }
 
-    pub(crate) fn select(&mut self, runtime: &TetherRuntime, id: &str) -> Result<(), RuntimeError> {
+    /// 加载并选中会话，返回选中前的未读状态。
+    pub(crate) fn select(
+        &mut self,
+        runtime: &TetherRuntime,
+        id: &str,
+    ) -> Result<bool, RuntimeError> {
         let index = if let Some(index) = self.sessions.iter().position(|row| row.session.id == id) {
             index
         } else {
@@ -211,9 +217,8 @@ impl ConsoleState {
             }
             row.timeline = Some(timeline);
         }
-        row.session.unread = false;
         self.selected_session = Some(id.into());
-        Ok(())
+        Ok(std::mem::take(&mut row.session.unread))
     }
 
     pub(crate) fn upsert_session(&mut self, mut session: Session) {
@@ -358,7 +363,7 @@ impl ConsoleState {
                             | SessionEventKind::Cancelled
                     );
                     let is_prompt = if let SessionEventKind::Prompt { sender, .. } = &event.kind {
-                        row.session.has_brain_prompt |= !is_local_prompt_sender(sender);
+                        row.session.has_brain_prompt |= is_brain_prompt_sender(sender);
                         true
                     } else {
                         false

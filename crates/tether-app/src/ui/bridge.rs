@@ -44,13 +44,13 @@ pub(super) struct BridgeStartup {
 pub(super) struct BridgeState {
     worker: Option<BrainWorker>,
     cards: Vec<BrainCard>,
-    selected: Option<&'static str>,
+    selected: Option<String>,
     advanced: bool,
     pub(super) error: Option<SharedString>,
 }
 
 struct BrainCard {
-    descriptor: &'static BrainDescriptor,
+    descriptor: BrainDescriptor,
     status: BrainStatus,
     fields: Option<Vec<FormField>>,
     operation: Option<Operation>,
@@ -58,7 +58,7 @@ struct BrainCard {
 }
 
 struct FormField {
-    descriptor: &'static BrainConfigField,
+    descriptor: BrainConfigField,
     saved: SavedFieldValue,
     input: Entity<InputState>,
 }
@@ -81,6 +81,12 @@ enum Operation {
     Clear,
 }
 
+impl BridgeStartup {
+    pub(super) fn manager(&self) -> Arc<BrainManager> {
+        self.worker.manager.clone()
+    }
+}
+
 impl BridgeState {
     pub(super) fn open(runtime: Arc<TetherRuntime>) -> Result<BridgeStartup, SharedString> {
         let manager = BrainManager::open_default(runtime)
@@ -92,23 +98,23 @@ impl BridgeState {
         self.worker.as_ref().map(|worker| worker.manager.as_ref())
     }
 
-    pub(super) fn display_name(&self, id: &str) -> Option<&'static str> {
+    pub(super) fn display_name(&self, id: &str) -> Option<&str> {
         self.cards
             .iter()
             .find(|card| card.descriptor.id == id)
-            .map(|card| card.descriptor.display_name)
+            .map(|card| card.descriptor.display_name.as_ref())
     }
 
     #[cfg(test)]
-    pub(super) fn with_test_brains(descriptors: &[&'static BrainDescriptor]) -> Self {
+    pub(super) fn with_test_brains(descriptors: &[&BrainDescriptor]) -> Self {
         Self {
             cards: descriptors
                 .iter()
                 .map(|&descriptor| BrainCard {
-                    descriptor,
+                    descriptor: descriptor.clone(),
                     status: BrainStatus {
-                        brain_id: descriptor.id.into(),
-                        display_name: descriptor.display_name.into(),
+                        brain_id: descriptor.id.to_string(),
+                        display_name: descriptor.display_name.to_string(),
                         state: BrainConnectionState::Disconnected,
                         detail: None,
                     },
@@ -124,11 +130,36 @@ impl BridgeState {
     #[cfg(any(target_os = "macos", test))]
     pub(super) fn web_brains(
         &self,
-    ) -> impl Iterator<Item = (&'static BrainDescriptor, BrainConnectionState)> + '_ {
+    ) -> impl Iterator<Item = (BrainDescriptor, BrainConnectionState)> + '_ {
         self.cards
             .iter()
             .filter(|card| card.descriptor.web_url.is_some())
-            .map(|card| (card.descriptor, card.status.state))
+            .map(|card| (card.descriptor.clone(), card.status.state))
+    }
+
+    fn sync_descriptors(&mut self) {
+        let Some(worker) = &self.worker else { return };
+        for descriptor in worker.manager.descriptors() {
+            let Ok(status) = worker.manager.subscribe_status(&descriptor.id) else {
+                continue;
+            };
+            let status = status.borrow().clone();
+            if let Some(card) = self
+                .cards
+                .iter_mut()
+                .find(|card| card.descriptor.id == descriptor.id)
+            {
+                card.status = status;
+            } else {
+                self.cards.push(BrainCard {
+                    descriptor,
+                    status,
+                    fields: None,
+                    operation: None,
+                    problem: None,
+                });
+            }
+        }
     }
 
     fn card_mut(&mut self, id: &str) -> &mut BrainCard {
@@ -141,7 +172,7 @@ impl BridgeState {
     fn selected_card(&self) -> Option<&BrainCard> {
         self.cards
             .iter()
-            .find(|card| self.selected == Some(card.descriptor.id))
+            .find(|card| self.selected.as_deref() == Some(card.descriptor.id.as_ref()))
             .or_else(|| self.cards.first())
     }
 }
@@ -164,25 +195,9 @@ impl TetherWindow {
                 return;
             }
         };
-        let statuses = worker.manager.statuses();
-        self.bridge.cards = worker
-            .manager
-            .descriptors()
-            .into_iter()
-            .map(|descriptor| BrainCard {
-                descriptor,
-                status: statuses
-                    .iter()
-                    .find(|status| status.brain_id == descriptor.id)
-                    .expect("已注册的大脑应有对应状态")
-                    .clone(),
-                fields: None,
-                operation: None,
-                problem: None,
-            })
-            .collect();
         worker.observe_app_quit(stopped, cx);
         self.bridge.worker = Some(worker);
+        self.bridge.sync_descriptors();
         if self.view == View::Settings {
             self.ensure_bridge_loaded(window, cx);
         }
@@ -191,7 +206,16 @@ impl TetherWindow {
                 if view
                     .update_in(cx, |view, _, cx| {
                         match update {
+                            BridgeUpdate::Registry => view.bridge.sync_descriptors(),
                             BridgeUpdate::Status(status) => {
+                                if !view
+                                    .bridge
+                                    .cards
+                                    .iter()
+                                    .any(|card| card.descriptor.id == status.brain_id)
+                                {
+                                    view.bridge.sync_descriptors();
+                                }
                                 let card = view.bridge.card_mut(&status.brain_id);
                                 card.status = status;
                             }
@@ -245,11 +269,12 @@ impl TetherWindow {
         if let Some(card) = self.bridge.selected_card().filter(|card| {
             card.fields.is_none() && card.operation.is_none() && card.problem.is_none()
         }) {
-            self.load_bridge_form(card.descriptor.id, window, cx);
+            let id = card.descriptor.id.clone();
+            self.load_bridge_form(id.as_ref(), window, cx);
         }
     }
 
-    fn load_bridge_form(&mut self, id: &'static str, window: &Window, cx: &mut Context<Self>) {
+    fn load_bridge_form(&mut self, id: &str, window: &Window, cx: &mut Context<Self>) {
         let manager = self
             .bridge
             .worker
@@ -263,11 +288,13 @@ impl TetherWindow {
         }
         card.operation = Some(Operation::Load);
         card.problem = None;
-        let load = cx.background_spawn(async move { manager.config(id) });
+        let id = id.to_owned();
+        let load_id = id.clone();
+        let load = cx.background_spawn(async move { manager.config(&load_id) });
         cx.spawn_in(window, async move |view, cx| {
             let result = load.await;
             let _ = view.update_in(cx, |view, window, cx| {
-                let card = view.bridge.card_mut(id);
+                let card = view.bridge.card_mut(&id);
                 card.operation = None;
                 match result {
                     Ok(snapshot) => {
@@ -291,7 +318,7 @@ impl TetherWindow {
                                     })
                                     .detach();
                                     FormField {
-                                        descriptor,
+                                        descriptor: descriptor.clone(),
                                         saved,
                                         input,
                                     }
@@ -310,7 +337,7 @@ impl TetherWindow {
 
     fn set_bridge_connection(
         &mut self,
-        id: &'static str,
+        id: &str,
         action: ConnectionAction,
         cx: &mut Context<Self>,
     ) {
@@ -337,8 +364,8 @@ impl TetherWindow {
 
     fn write_bridge_config(
         &mut self,
-        id: &'static str,
-        clear: Option<&'static BrainConfigField>,
+        id: &str,
+        clear: Option<&BrainConfigField>,
         connect: bool,
         window: &Window,
         cx: &mut Context<Self>,
@@ -353,7 +380,7 @@ impl TetherWindow {
         } else {
             for field in fields {
                 match FieldChange::from_input(
-                    field.descriptor,
+                    &field.descriptor,
                     &field.saved,
                     &field.input.read(cx).value(),
                 ) {
@@ -386,11 +413,14 @@ impl TetherWindow {
             .expect("桥接后台已就绪")
             .manager
             .clone();
+        let clearing = clear.is_some();
+        let id = id.to_owned();
+        let save_id = id.clone();
         let save = cx.background_spawn(async move {
             let mut applied = Vec::new();
             let result = changes.into_iter().try_for_each(|change| {
-                let field_id = change.field.id;
-                applied.push((field_id, change.save(&manager, id)?));
+                let field_id = change.field.id.clone();
+                applied.push((field_id, change.save(&manager, &save_id)?));
                 Ok::<_, tether_brains::BrainError>(())
             });
             (applied, result)
@@ -398,7 +428,7 @@ impl TetherWindow {
         cx.spawn_in(window, async move |view, cx| {
             let (applied, result) = save.await;
             let _ = view.update_in(cx, |view, window, cx| {
-                let card = view.bridge.card_mut(id);
+                let card = view.bridge.card_mut(&id);
                 let fields = card.fields.as_mut().expect("配置表单已加载");
                 for (field_id, saved) in applied {
                     let field = fields
@@ -414,13 +444,13 @@ impl TetherWindow {
                 card.operation = None;
                 match result {
                     Ok(()) if connect => {
-                        view.set_bridge_connection(id, ConnectionAction::Connect, cx)
+                        view.set_bridge_connection(&id, ConnectionAction::Connect, cx)
                     }
-                    Ok(()) if clear.is_some() => view.toast(ToastKind::Success, "已清除密钥", cx),
+                    Ok(()) if clearing => view.toast(ToastKind::Success, "已清除密钥", cx),
                     Ok(()) => view.toast(ToastKind::Success, "已保存大脑配置", cx),
                     Err(error) => {
                         card.problem = Some(error.to_string().into());
-                        let label = if clear.is_some() {
+                        let label = if clearing {
                             "清除密钥失败"
                         } else {
                             "保存配置失败"
@@ -458,7 +488,7 @@ impl TetherWindow {
 
     fn bridge_card(&self, card: &BrainCard, cx: &Context<Self>) -> Stateful<Div> {
         let palette = Palette::current(cx);
-        let id = card.descriptor.id;
+        let id = card.descriptor.id.to_string();
         let (status, color) = connection_appearance(card.status.state, cx);
         let can_disconnect = matches!(
             card.status.state,
@@ -466,14 +496,14 @@ impl TetherWindow {
         ) || self
             .bridge
             .manager()
-            .is_some_and(|manager| manager.auto_connect(id));
+            .is_some_and(|manager| manager.auto_connect(&id));
         let busy = card.operation.is_some();
-        let display_name = card.descriptor.display_name;
+        let display_name = card.descriptor.display_name.to_string();
         let brains: Vec<_> = self
             .bridge
             .cards
             .iter()
-            .map(|card| card.descriptor)
+            .map(|card| card.descriptor.clone())
             .collect();
         let view = cx.weak_entity();
         let fields = card.fields.as_deref().unwrap_or_default();
@@ -484,15 +514,18 @@ impl TetherWindow {
         let saved_secrets: Vec<_> = visible
             .clone()
             .filter(|field| matches!(field.saved, SavedFieldValue::Secret { configured: true }))
-            .map(|field| field.descriptor)
+            .map(|field| field.descriptor.clone())
             .collect();
-        let badge_field = saved_secrets.last().map(|field| field.id);
+        let badge_field = saved_secrets.last().map(|field| &field.id);
         let changed = fields.iter().any(|field| {
             let input = field.input.read(cx).value();
             input.as_str() != field.saved.input_text()
         });
+        let picker_id = id.clone();
+        let load_id = id.clone();
+        let save_id = id.clone();
         v_flex()
-            .id(id)
+            .id(SharedString::from(id.clone()))
             .gap(px(12.))
             .child(
                 v_flex()
@@ -542,15 +575,15 @@ impl TetherWindow {
                             .dropdown_menu(move |menu, _, _| {
                                 brains.iter().fold(menu.min_w(px(180.)), |menu, brain| {
                                     let view = view.clone();
-                                    let target = brain.id;
+                                    let target = brain.id.to_string();
                                     menu.item(
-                                        PopupMenuItem::new(brain.display_name)
-                                            .when(id == target, |item| {
+                                        PopupMenuItem::new(brain.display_name.to_string())
+                                            .when(picker_id == target, |item| {
                                                 item.icon(Icon::new(AppIcon::Check))
                                             })
                                             .on_click(move |_, window, cx| {
                                                 let _ = view.update(cx, |view, cx| {
-                                                    view.bridge.selected = Some(target);
+                                                    view.bridge.selected = Some(target.clone());
                                                     view.bridge.advanced = false;
                                                     view.ensure_bridge_loaded(window, cx);
                                                     cx.notify();
@@ -563,7 +596,7 @@ impl TetherWindow {
             )
             .children(visible.map(|field| {
                 let badge =
-                    (badge_field == Some(field.descriptor.id)).then_some(saved_secrets.as_slice());
+                    (badge_field == Some(&field.descriptor.id)).then_some(saved_secrets.as_slice());
                 self.bridge_field(card, field, badge, cx)
             }))
             .when(card.operation == Some(Operation::Load), |el| {
@@ -590,7 +623,7 @@ impl TetherWindow {
                         .small()
                         .label("重新读取配置")
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            view.load_bridge_form(id, window, cx)
+                            view.load_bridge_form(&load_id, window, cx)
                         })),
                 )
             })
@@ -617,7 +650,7 @@ impl TetherWindow {
                                 .label("保存")
                                 .disabled(busy)
                                 .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.write_bridge_config(id, None, false, window, cx)
+                                    view.write_bridge_config(&save_id, None, false, window, cx)
                                 })),
                         )
                     })
@@ -642,12 +675,12 @@ impl TetherWindow {
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if can_disconnect {
                                     view.set_bridge_connection(
-                                        id,
+                                        &id,
                                         ConnectionAction::Disconnect,
                                         cx,
                                     );
                                 } else {
-                                    view.write_bridge_config(id, None, true, window, cx);
+                                    view.write_bridge_config(&id, None, true, window, cx);
                                 }
                             })),
                     ),
@@ -658,16 +691,16 @@ impl TetherWindow {
         &self,
         card: &BrainCard,
         field: &FormField,
-        saved_secrets: Option<&[&'static BrainConfigField]>,
+        saved_secrets: Option<&[BrainConfigField]>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let palette = Palette::current(cx);
-        let id = card.descriptor.id;
-        let descriptor = field.descriptor;
+        let id = card.descriptor.id.to_string();
+        let descriptor = &field.descriptor;
         let busy = card.operation.is_some();
         let view = cx.weak_entity();
         v_flex()
-            .id(descriptor.id)
+            .id(SharedString::from(descriptor.id.to_string()))
             .gap(px(6.))
             .child(
                 h_flex()
@@ -675,7 +708,7 @@ impl TetherWindow {
                     .gap_2()
                     .justify_between()
                     .child(
-                        Label::new(descriptor.label)
+                        Label::new(descriptor.label.to_string())
                             .min_w_0()
                             .text_sm()
                             .text_color(palette.text_secondary),
@@ -693,15 +726,17 @@ impl TetherWindow {
                             .bg(palette.inset_bg)
                             .disabled(busy)
                             .dropdown_menu(move |menu, _, _| {
-                                secrets.iter().fold(menu, |menu, &secret| {
+                                secrets.iter().fold(menu, |menu, secret| {
+                                    let secret = secret.clone();
+                                    let id = id.clone();
                                     let view = view.clone();
                                     menu.item(
                                         PopupMenuItem::new(format!("清除{}", secret.label))
                                             .on_click(move |_, window, cx| {
                                                 let _ = view.update(cx, |view, cx| {
                                                     view.write_bridge_config(
-                                                        id,
-                                                        Some(secret),
+                                                        &id,
+                                                        Some(&secret),
                                                         false,
                                                         window,
                                                         cx,
@@ -719,7 +754,7 @@ impl TetherWindow {
                     .min_w_0()
                     .bg(palette.canvas_bg)
                     .disabled(busy)
-                    .aria_label(descriptor.label),
+                    .aria_label(descriptor.label.to_string()),
             )
     }
 }

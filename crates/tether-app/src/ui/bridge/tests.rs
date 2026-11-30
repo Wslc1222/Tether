@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::{sync::Arc, time::Duration};
 
 use tether_brains::{
@@ -13,37 +14,37 @@ use super::{
 };
 
 static TEST_BRAIN: BrainDescriptor = BrainDescriptor {
-    id: "test-bridge",
-    display_name: "测试大脑",
+    id: Cow::Borrowed("test-bridge"),
+    display_name: Cow::Borrowed("测试大脑"),
     web_url: None,
     web_presentation: None,
     web_notification: None,
-    fields: &[
+    fields: Cow::Borrowed(&[
         BrainConfigField {
-            id: "address",
-            label: "服务地址",
+            id: Cow::Borrowed("address"),
+            label: Cow::Borrowed("服务地址"),
             kind: BrainConfigFieldKind::Text,
             secret: false,
             required: false,
             default: None,
         },
         BrainConfigField {
-            id: "port",
-            label: "端口",
+            id: Cow::Borrowed("port"),
+            label: Cow::Borrowed("端口"),
             kind: BrainConfigFieldKind::Port,
             secret: false,
             required: false,
             default: Some(BrainConfigValue::Port(0)),
         },
         BrainConfigField {
-            id: "credential",
-            label: "凭据",
+            id: Cow::Borrowed("credential"),
+            label: Cow::Borrowed("凭据"),
             kind: BrainConfigFieldKind::Text,
             secret: true,
             required: false,
             default: None,
         },
-    ],
+    ]),
 };
 
 struct TestBrain(watch::Sender<BrainStatus>);
@@ -52,8 +53,8 @@ impl TestBrain {
     fn new() -> Self {
         Self(
             watch::channel(BrainStatus {
-                brain_id: TEST_BRAIN.id.into(),
-                display_name: TEST_BRAIN.display_name.into(),
+                brain_id: TEST_BRAIN.id.to_string(),
+                display_name: TEST_BRAIN.display_name.to_string(),
                 state: BrainConnectionState::Disconnected,
                 detail: None,
             })
@@ -98,10 +99,10 @@ fn bridge_form_validates_ports_and_saves_public_config() {
         [Arc::new(TestBrain::new()) as Arc<dyn BrainAdapter>],
     )
     .unwrap();
-    let [address, port, _] = TEST_BRAIN.fields else {
+    let [address, port, _] = TEST_BRAIN.fields.as_ref() else {
         unreachable!()
     };
-    let id = TEST_BRAIN.id;
+    let id = TEST_BRAIN.id.as_ref();
     let snapshot = manager.config(id).unwrap();
     let saved_address = SavedFieldValue::from_snapshot(address, &snapshot);
     let saved_port = SavedFieldValue::from_snapshot(port, &snapshot);
@@ -126,17 +127,20 @@ fn bridge_form_validates_ports_and_saves_public_config() {
         .unwrap();
     let snapshot = manager.config(id).unwrap();
     assert_eq!(
-        snapshot.values[address.id],
+        snapshot.values[address.id.as_ref()],
         BrainConfigValue::Text("localhost".into())
     );
-    assert_eq!(snapshot.values[port.id], BrainConfigValue::Port(65535));
+    assert_eq!(
+        snapshot.values[port.id.as_ref()],
+        BrainConfigValue::Port(65535)
+    );
     FieldChange::from_input(port, &saved_port, "")
         .unwrap()
         .unwrap()
         .save(&manager, id)
         .unwrap();
     assert_eq!(
-        manager.config(id).unwrap().values[port.id],
+        manager.config(id).unwrap().values[port.id.as_ref()],
         BrainConfigValue::Port(0)
     );
 }
@@ -152,7 +156,7 @@ fn bridge_form_keeps_blank_secrets_and_only_clears_them_explicitly() {
         [Arc::new(TestBrain::new()) as Arc<dyn BrainAdapter>],
     )
     .unwrap();
-    let id = TEST_BRAIN.id;
+    let id = TEST_BRAIN.id.as_ref();
     let field = &TEST_BRAIN.fields[2];
     let account = format!("{id}.{}", field.id);
     secrets.set(&account, "previous").unwrap();
@@ -163,7 +167,7 @@ fn bridge_form_keeps_blank_secrets_and_only_clears_them_explicitly() {
         SavedFieldValue::Secret { configured: true }
     ));
     assert_eq!(saved.input_text(), "");
-    assert!(!snapshot.values.contains_key(field.id));
+    assert!(!snapshot.values.contains_key(field.id.as_ref()));
     for input in ["", "  "] {
         assert!(FieldChange::from_input(field, &saved, input)
             .unwrap()
@@ -197,17 +201,15 @@ fn bridge_form_keeps_blank_secrets_and_only_clears_them_explicitly() {
         .config(id)
         .unwrap()
         .configured_secrets
-        .contains(field.id));
+        .contains(field.id.as_ref()));
 }
 
 #[tokio::test]
 async fn bridge_worker_restarts_saved_connections_and_persists_explicit_disconnect() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("brains.json");
-    let id = TEST_BRAIN.id;
-    let settings = |auto_connect| {
-        serde_json::json!({ id: {"auto_connect": auto_connect, "address": "localhost"} })
-    };
+    let id = TEST_BRAIN.id.as_ref();
+    let settings = |auto_connect| serde_json::json!({ id: {"auto_connect": auto_connect, "address": "localhost"} });
     std::fs::write(
         &path,
         serde_json::json!({ id: {"address": "localhost"} }).to_string(),
@@ -226,9 +228,8 @@ async fn bridge_worker_restarts_saved_connections_and_persists_explicit_disconne
         )
         .unwrap()
     };
-    let read_settings = || {
-        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap()
-    };
+    let read_settings =
+        || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
     let manager = open();
     assert!(!manager.auto_connect(id));
     let BridgeStartup {

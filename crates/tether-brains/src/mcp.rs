@@ -27,10 +27,11 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use tether_core::{
+    brain_tools::{BrainAuditEvent, BrainResource, ResourceContent, ToolContent, ToolReply, ToolTarget},
     RuntimeError, RuntimeEvent, Session, SessionEvent, SessionEventKind, SessionOrigin,
     SessionStatus, TetherRuntime,
 };
@@ -51,6 +52,7 @@ type EventCallback = Arc<dyn Fn(&SessionEvent) -> Result<(), BrainError> + Send 
 pub struct McpServerOptions {
     pub brain_id: String,
     pub port: u16,
+    pub target: ToolTarget,
     pub bearer_token: Option<String>,
     /// GET 或 POST 通过校验并获得成功响应时触发。
     pub on_request: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -61,15 +63,37 @@ pub struct McpServerOptions {
 
 impl McpServerOptions {
     pub fn new(brain_id: impl Into<String>, port: u16) -> Self {
+        Self::for_target(brain_id, port, ToolTarget::Brains)
+    }
+
+    pub fn for_target(brain_id: impl Into<String>, port: u16, target: ToolTarget) -> Self {
         Self {
             brain_id: brain_id.into(),
             port,
+            target,
             bearer_token: None,
             on_request: None,
             on_event: None,
             notifications: McpNotifications::default(),
         }
     }
+
+    pub fn with_target(mut self, target: ToolTarget) -> Self {
+        self.target = target;
+        self
+    }
+}
+
+/// 在本地回环随机端口启动面向指定目标（大脑或执行器）的 MCP 服务。
+pub async fn spawn_local_mcp_for_target(
+    runtime: Arc<TetherRuntime>,
+    caller_id: impl Into<String>,
+    target: ToolTarget,
+    bearer_token: Option<String>,
+) -> Result<McpServer, BrainError> {
+    let mut options = McpServerOptions::for_target(caller_id, 0, target);
+    options.bearer_token = bearer_token;
+    McpServer::start(runtime, options).await
 }
 
 #[derive(Clone)]
@@ -116,19 +140,13 @@ impl McpServer {
         let state = Arc::new(McpState {
             runtime,
             brain_id: options.brain_id,
+            target: options.target,
             notifications: options.notifications,
             recent: Mutex::default(),
         });
         let handlers = state.clone();
         let service = StreamableHttpService::new(
-            move || {
-                Ok(TetherMcp {
-                    state: handlers.clone(),
-                    tool_router: TetherMcp::tool_router(),
-                    notification_task: OnceLock::new(),
-                    notify_info: Arc::new(AtomicBool::new(true)),
-                })
-            },
+            move || Ok(TetherMcp::from_state(handlers.clone())),
             Arc::new(LocalSessionManager::default()),
             StreamableHttpServerConfig::default()
                 .with_cancellation_token(stop.child_token())
@@ -268,6 +286,7 @@ impl RequestUpdate {
 struct McpState {
     runtime: Arc<TetherRuntime>,
     brain_id: String,
+    target: ToolTarget,
     notifications: McpNotifications,
     recent: Mutex<VecDeque<RequestUpdate>>,
 }
@@ -335,11 +354,40 @@ impl McpState {
     }
 }
 
-struct TetherMcp {
+pub struct TetherMcp {
     state: Arc<McpState>,
     tool_router: ToolRouter<Self>,
     notification_task: OnceLock<AbortHandle>,
     notify_info: Arc<AtomicBool>,
+}
+
+impl TetherMcp {
+    pub fn new(runtime: Arc<TetherRuntime>, brain_id: impl Into<String>) -> Self {
+        Self::new_for_target(runtime, brain_id, ToolTarget::Brains)
+    }
+
+    pub fn new_for_target(
+        runtime: Arc<TetherRuntime>,
+        caller_id: impl Into<String>,
+        target: ToolTarget,
+    ) -> Self {
+        Self::from_state(Arc::new(McpState {
+            runtime,
+            brain_id: caller_id.into(),
+            target,
+            notifications: McpNotifications::default(),
+            recent: Mutex::default(),
+        }))
+    }
+
+    fn from_state(state: Arc<McpState>) -> Self {
+        Self {
+            state,
+            tool_router: Self::tool_router(),
+            notification_task: OnceLock::new(),
+            notify_info: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -761,15 +809,251 @@ impl TetherMcp {
             .await
             .map_err(|_| ErrorData::internal_error("运行时请求异常退出", None))?
     }
+
+    fn record_audit(&self, tool_name: String, ok: bool, summary: String) {
+        self.state
+            .runtime
+            .brain_tools
+            .record_audit(BrainAuditEvent {
+                brain_id: self.state.brain_id.clone(),
+                tool_name,
+                ok,
+                summary,
+                timestamp_ms: now_timestamp_ms(),
+            });
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for TetherMcp {
+    fn accepted_subscription_filter(
+        &self,
+        _: &rmcp::model::SubscriptionFilter,
+    ) -> Option<rmcp::model::SubscriptionFilter> {
+        Some(
+            rmcp::model::SubscriptionFilter::builder()
+                .tools_list_changed()
+                .resources_list_changed()
+                .build(),
+        )
+    }
+
+    async fn listen(&self, context: rmcp::service::SubscriptionContext) -> Result<(), ErrorData> {
+        let mut changes = self.state.runtime.brain_tools.subscribe();
+        let wants_tools = context.accepted().tools_list_changed == Some(true);
+        let wants_resources = context.accepted().resources_list_changed == Some(true);
+        let wants_changes = wants_tools || wants_resources;
+        loop {
+            tokio::select! {
+                _ = context.cancelled() => return Ok(()),
+                result = changes.changed(), if wants_changes => {
+                    if result.is_err() {
+                        return Ok(());
+                    }
+                    if wants_tools && context.sink().notify_tool_list_changed().await.is_err() {
+                        return Ok(());
+                    }
+                    if wants_resources
+                        && context.sink().notify_resource_list_changed().await.is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        let builtin = if self.state.target == ToolTarget::Brains {
+            self.tool_router.get(name).cloned()
+        } else {
+            None
+        };
+        builtin.or_else(|| {
+            self.state
+                .runtime
+                .brain_tools
+                .get_for(self.state.target, name)
+                .map(plugin_tool)
+        })
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<rmcp::model::PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
+        use rmcp::model::{CacheScope, ListToolsResult, ProtocolVersion, ResultType};
+        let mut tools = if self.state.target == ToolTarget::Brains {
+            self.tool_router.list_all()
+        } else {
+            Vec::new()
+        };
+        tools.extend(
+            self.state
+                .runtime
+                .brain_tools
+                .list_for(self.state.target)
+                .into_iter()
+                .map(plugin_tool),
+        );
+        let cache = context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
+        Ok(ListToolsResult {
+            tools,
+            result_type: Some(ResultType::COMPLETE),
+            next_cursor: None,
+            meta: None,
+            ttl_ms: cache.then_some(0),
+            cache_scope: cache.then_some(CacheScope::Public),
+        })
+    }
+
+    async fn list_resources(
+        &self,
+        _: Option<rmcp::model::PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListResourcesResult, ErrorData> {
+        use rmcp::model::{CacheScope, ListResourcesResult, ProtocolVersion};
+        let resources = self
+            .state
+            .runtime
+            .brain_tools
+            .list_resources_for(self.state.target)
+            .into_iter()
+            .map(plugin_resource)
+            .collect();
+        let mut result = ListResourcesResult::with_all_items(resources);
+        if context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28)
+        {
+            result = result
+                .with_ttl_ms(0)
+                .with_cache_scope(CacheScope::Public);
+        }
+        Ok(result)
+    }
+
+    async fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, ErrorData> {
+        use rmcp::model::ReadResourceResult;
+        use tether_core::brain_tools::ToolError;
+        let Some(resource) = self
+            .state
+            .runtime
+            .brain_tools
+            .get_resource_for(self.state.target, &request.uri)
+        else {
+            return Err(ErrorData::resource_not_found(
+                format!("未找到资源: {}", request.uri),
+                None,
+            ));
+        };
+        let read = (resource.read)(self.state.brain_id.clone(), request.uri.clone());
+        let result = tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => Err(ToolError::Execution("资源读取已取消".into())),
+            result = read => result,
+        };
+        match result {
+            Ok(items) => {
+                let contents = items.into_iter().map(resource_content_to_mcp).collect();
+                Ok(ReadResourceResult::new(contents).into())
+            }
+            Err(ToolError::InvalidArguments(message)) => {
+                Err(ErrorData::invalid_params(message, None))
+            }
+            Err(ToolError::Execution(message)) => Err(ErrorData::internal_error(message, None)),
+        }
+    }
+
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        use rmcp::{
+            handler::server::tool::ToolCallContext,
+            model::{CallToolResponse, ContentBlock},
+        };
+        use tether_core::brain_tools::ToolError;
+
+        let tool_name = request.name.to_string();
+        if let Some(tool) = self
+            .state
+            .runtime
+            .brain_tools
+            .get_for(self.state.target, &tool_name)
+        {
+            let call = (tool.call)(
+                self.state.brain_id.clone(),
+                request.arguments.unwrap_or_default(),
+            );
+            let result = tokio::select! {
+                biased;
+                _ = context.ct.cancelled() => Err(ToolError::Execution("工具调用已取消".into())),
+                result = call => result,
+            };
+            return match result {
+                Ok(reply) => {
+                    let summary = summarize_tool_reply(&reply);
+                    self.record_audit(tool_name, true, summary);
+                    let mut result = CallToolResult::success(
+                        reply.content.into_iter().map(tool_content_to_mcp).collect(),
+                    );
+                    result.structured_content = reply.structured.map(Value::Object);
+                    Ok(result.into())
+                }
+                Err(ToolError::InvalidArguments(message)) => {
+                    self.record_audit(tool_name, false, message.clone());
+                    Err(ErrorData::invalid_params(message, None))
+                }
+                Err(ToolError::Execution(message)) => {
+                    self.record_audit(tool_name, false, message.clone());
+                    Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into())
+                }
+            };
+        }
+
+        if self.state.target != ToolTarget::Brains {
+            let message = format!("未找到工具: {tool_name}");
+            self.record_audit(tool_name, false, message.clone());
+            return Err(ErrorData::invalid_params(message, None));
+        }
+
+        let response = self
+            .tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await;
+        match &response {
+            Ok(CallToolResponse::Complete(result)) => {
+                let ok = result.is_error != Some(true);
+                let summary = summarize_call_result(result, ok);
+                self.record_audit(tool_name, ok, summary);
+            }
+            Ok(_) => {
+                self.record_audit(tool_name, true, "ok".into());
+            }
+            Err(error) => {
+                self.record_audit(tool_name, false, error.message.to_string());
+            }
+        }
+        response
+    }
+
     #[allow(deprecated)]
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
+                .enable_tool_list_changed()
+                .enable_resources()
+                .enable_resources_list_changed()
                 .enable_logging()
                 .build(),
         )
@@ -797,10 +1081,22 @@ impl ServerHandler for TetherMcp {
 
         self.notification_task.get_or_init(|| {
             let mut notifications = self.state.notifications.0.subscribe();
+            let mut tools_changed = self.state.runtime.brain_tools.subscribe();
             let notify_info = self.notify_info.clone();
             tokio::spawn(async move {
                 loop {
-                    let update = match notifications.recv().await {
+                    let update = match tokio::select! {
+                        changed = tools_changed.changed() => {
+                            if changed.is_err()
+                                || context.peer.notify_tool_list_changed().await.is_err()
+                                || context.peer.notify_resource_list_changed().await.is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        update = notifications.recv() => update,
+                    } {
                         Ok(update) => update,
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -829,6 +1125,124 @@ impl ServerHandler for TetherMcp {
             .abort_handle()
         });
     }
+}
+
+fn plugin_tool(tool: tether_core::brain_tools::BrainTool) -> rmcp::model::Tool {
+    rmcp::model::Tool::new(tool.name, tool.description, tool.input_schema)
+}
+
+fn plugin_resource(item: BrainResource) -> rmcp::model::Resource {
+    let mut resource = rmcp::model::Resource::new(item.uri, item.name);
+    if let Some(description) = item.description {
+        resource = resource.with_description(description);
+    }
+    if let Some(mime_type) = item.mime_type {
+        resource = resource.with_mime_type(mime_type);
+    }
+    resource
+}
+
+fn tool_content_to_mcp(item: ToolContent) -> rmcp::model::ContentBlock {
+    use rmcp::model::{ContentBlock, Resource, ResourceContents};
+
+    match item {
+        ToolContent::Text { text } => ContentBlock::text(text),
+        ToolContent::Image { data, mime_type } => ContentBlock::image(data, mime_type),
+        ToolContent::Resource {
+            uri,
+            mime_type,
+            text,
+        } => match text {
+            Some(text) => ContentBlock::resource(ResourceContents::TextResourceContents {
+                uri,
+                mime_type,
+                text,
+                meta: None,
+            }),
+            None => {
+                let mut resource = Resource::new(uri.clone(), uri);
+                if let Some(mime_type) = mime_type {
+                    resource = resource.with_mime_type(mime_type);
+                }
+                ContentBlock::resource_link(resource)
+            }
+        },
+    }
+}
+
+fn resource_content_to_mcp(item: ResourceContent) -> rmcp::model::ResourceContents {
+    use rmcp::model::ResourceContents;
+    match (item.text, item.blob) {
+        (Some(text), _) => ResourceContents::TextResourceContents {
+            uri: item.uri,
+            mime_type: item.mime_type,
+            text,
+            meta: None,
+        },
+        (None, Some(blob)) => ResourceContents::BlobResourceContents {
+            uri: item.uri,
+            mime_type: item.mime_type,
+            blob,
+            meta: None,
+        },
+        (None, None) => ResourceContents::TextResourceContents {
+            uri: item.uri,
+            mime_type: item.mime_type,
+            text: String::new(),
+            meta: None,
+        },
+    }
+}
+
+fn summarize_tool_reply(reply: &ToolReply) -> String {
+    for item in &reply.content {
+        match item {
+            ToolContent::Text { text } if !text.trim().is_empty() => {
+                return truncate_summary(text.trim(), 160);
+            }
+            ToolContent::Image { mime_type, .. } => {
+                return format!("image ({mime_type})");
+            }
+            ToolContent::Resource { uri, .. } => {
+                return format!("resource ({uri})");
+            }
+            ToolContent::Text { .. } => {}
+        }
+    }
+    "ok".into()
+}
+
+fn summarize_call_result(result: &CallToolResult, ok: bool) -> String {
+    for block in &result.content {
+        if let Some(text) = block.as_text() {
+            let trimmed = text.text.trim();
+            if !trimmed.is_empty() {
+                return truncate_summary(trimmed, 160);
+            }
+        }
+    }
+    if ok {
+        "ok".into()
+    } else {
+        "error".into()
+    }
+}
+
+fn truncate_summary(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
+
+fn now_timestamp_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 impl Drop for TetherMcp {

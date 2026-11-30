@@ -1,6 +1,6 @@
 # Tether 架构设计
 
-> 实现基线为 Workspace `0.1.0` 的批次 3B。桌面宿主已接入原生大脑网页、统一问答、权限审批、富内容和瘦身冻结版 v1 插件。验证范围见第 5 节。
+> 实现基线为 Workspace `0.1.0` 的批次 3B。桌面宿主已接入原生大脑网页、统一问答、权限审批、富内容和插件宿主。当前插件协议为 v3。验证范围见第 5 节。
 
 ## 1. 总体拓扑
 
@@ -23,7 +23,7 @@
 | --- | --- |
 | `tether-core` | `runtime` 协调工作区白名单、会话状态与请求执行。通过 `session`、`event`、`storage` 持久化统一记录，通过 `bus` 发布 `RuntimeEvent`。依赖范围排除 UI、HTTP 框架与特定大脑 SDK。 |
 | `tether-brains` | `manager` 管理适配器描述符、配置及连接生命周期，`dot` 和 `grok` 实现传输适配，`mcp` 将远程工具调用映射到同一个 `TetherRuntime`。状态和事件由宿主订阅。 |
-| `tether-plugins` | `manifest` 发现并验证清单，`host` 管理独立插件进程、生命周期和视图快照，`lib.rs` 定义声明式协议。 |
+| `tether-plugins` | `manifest` 发现并验证清单，`host` 管理独立插件进程、生命周期和视图快照，`rpc` 定义双向帧，`ui` 定义声明式视图。 |
 | `tether-app` | `state` 将内核事件投影为界面状态，`ui` 负责指挥台、设置及声明式插件渲染。大脑网页由 `webview` 承载，交互 HTML 由 `embed_webview` 承载，`notifications` 负责 macOS 原生交付。执行器和隧道的启动分别由 `tether-core` 和 `tether-brains` 负责。 |
 
 ## 2. 核心设计
@@ -69,22 +69,23 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 - **Codex（`codex`）**。从 `CODEX_HOME`（默认 `~/.codex`）下的 `config.toml` 和 `models_cache.json` 探测默认选择、可用模型和思考档位。每轮通过 `codex app-server --listen stdio://` 使用 JSON-RPC，`thread/start` 创建持久线程，`thread/resume` 按线程 ID 续聊，`turn/start` 将图片作为 `localImage` 路径传入。轮次结束后收尾子进程，后续请求沿用持久线程。只读和自动执行分别使用 `read-only` 与 `workspace-write`。从 `thread/tokenUsage/updated` 采集实际用量，从 `account/rateLimits/updated` 与 `account/rateLimits/read` 采集账号套餐和额度。终端接管命令为 `codex resume -- <id>`。
 - **账号额度**。启动时在后台探测执行器与账号额度，由 `RunnerListUpdated` 和 `AccountUpdated` 广播。账号探测复用执行器的会话外查询入口，同一执行器合并并发查询并短时缓存。宿主按执行器返回的账号状态和限额窗口展示结果。
 
-### 2.4 路线 1 声明式 UI 插件协议（`tether-plugins`）
+### 2.4 路线 1 声明式 UI 与执行器插件协议（`tether-plugins`）
 
 - **发现**。按优先级扫描 `~/.config/tether/plugins/`、工作目录的 `plugins/`、macOS 应用包的 `Contents/Resources/plugins/` 中的 `<id>/plugin.toml`。同 ID 取首个有效清单。非空的 `TETHER_PLUGINS_DIR` 可指定唯一根目录。
-- **进程与协议**。每个插件用独立子进程通过 NDJSON 通信。宿主下发 `init`、`app_changed`、`session_updated`、`session_event`、`account_updated`、`runners_updated`、`settings_updated`、`action` 和 `shutdown`。插件返回 `render`、`set_status_items`、`refresh`、`start_session`、`ui_effect` 或 `log`。宿主按清单校验槽位、状态项和读取／操作权限。子进程以当前用户权限运行，进程和宿主协议构成隔离边界。
-- **托管设置**。宿主从清单生成文本、多行文本、数字、开关、选项、执行器与工作区控件。普通设置保存在 `plugin-settings.json`，密钥按插件和字段存入 Keychain。设置页只接收密钥配置状态。保存或清除后运行中的插件立即收到 `settings_updated`。
-- **渲染与生命周期**。浮卡、抽屉和自定义设置区共用原生 GPUI 的 23 个声明式 UI 原语。插件页支持启停、热重载、全部热重载和重新发现，插件崩溃由宿主记录为单个插件的状态。
+- **生命周期**。启动期加载已启用的 `startup` 插件并注册大脑描述符。`on_demand` 插件在动作或富内容请求时按需启动。ZIP 导入完成后默认为停用，启停选择持久化，重启生效。
+- **数据与控制**。子进程以当前用户身份运行，stdin/stdout 交换 v3 Request、Response、Event 三种 NDJSON 帧。初始化快照包含工作区、会话、执行器和账号。插件可调用内核的 32 个 `core.*` 方法。12 种 `RuntimeEvent` 按主题推送，流式事件需订阅 `session_events` 或 `*`。
+- **扩展边界**。插件执行器映射到 `AgentRunner` 的动态探测、轮次、插话、取消、问答、审批、额度及终端接管。MCP 工具和资源可面向大脑与执行器注册。`HostBridge` 接收清单中的大脑描述符，转发大脑调用和桌面操作。
+- **设置与呈现**。托管表单由清单描述，普通值写入配置文件，密钥交给密钥存储。五个槽位复用 27 个 GPUI 原语，支持整树渲染和按 key 更新。插件还可提供会话标签、轮次注释、角标与富内容节点。
 
 | 入口或槽位 | 界面落点 |
 | --- | --- |
-| `entries.header_actions` | 指挥台会话顶栏，动作按钮投递 `action`，浮卡按钮控制 `popover`。 |
-| `entries.composer_footer` | 输入框下方的紧凑状态胶囊。空状态无占位，胶囊可触发动作或打开清单中匹配的浮卡。 |
-| `popover` | 会话右上角单浮卡。与右侧抽屉互斥，打开时登记 `open_overlays`，暂时隐藏消息中的原生 HTML 预览。 |
-| `right_panel` | 窗口右侧可收起的插件抽屉。进入大脑网页时收起。 |
-| `settings_section` | 设置页「插件设置」中对应插件的托管表单下方。 |
+| `entries.rail`、`left_sidebar`、`main_view` | 导航入口选择插件主区或右侧面板，`sidebar_mode` 决定次级侧栏内容。 |
+| `entries.header_actions`、`popover` | 会话顶栏动作或浮卡入口。 |
+| `entries.composer_footer` | 输入框下方的状态胶囊。 |
+| `right_panel` | 窗口右侧可收起的插件面板。 |
+| `settings_section` | 插件托管设置表单下方的自定义视图。 |
 
-内置 [用量面板](plugins/usage-panel/) 通过标准库 Python 3 消费会话用量和账号额度，上报状态胶囊及两处面板视图。macOS 打包脚本将 `plugins/` 复制进应用资源目录。实际清单和协议见 [两份 v1 Schema](schemas/)，完整远景见 [PLUGIN_CONTRACT.md](PLUGIN_CONTRACT.md)。
+内置用量面板消费会话用量和账号额度，示例状态面板订阅流式事件。macOS 打包脚本将两者复制进应用资源目录。具体帧、参数和方向见[插件契约](PLUGIN_CONTRACT.md)。
 
 ### 2.5 桌面宿主原生扩展（`tether-app`）
 
@@ -103,7 +104,7 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 ## 3. 界面布局约定（GPUI + `gpui-kit`）
 
 - **最左导航栏**。顶部三个固定槽默认依次放置「指挥台」「大脑网页」「插件」，可拖拽重排并持久化。底部「设置」固定。「大脑桥接」位于设置页内。
-- **会话列表**。位于导航栏右侧，按工作区分组。选择会话进入指挥台。在大脑网页工具栏可收起或展开列表。
+- **左侧次级侧栏**。位于最左导航栏与主区之间。指挥台使用按工作区分组的会话列表，大脑网页可收起列表。设置页在这里呈现设置分区导航，主区呈现选中的设置内容。插件主区使用 `main_view`；`sidebar_mode = "plugin"` 时次级侧栏显示 `left_sidebar`，`sessions` 保留会话列表，`none` 收起。省略该字段时按清单是否声明 `left_sidebar` 选择插件侧栏或会话列表。
 - **主区**。指挥台包含会话顶栏、消息时间线和输入框，时间线左侧的轮次缩略条与滚动联动，点击可定位轮次并按需展开分页历史。大脑网页使用单行工具栏，提供大脑切换、前进后退、刷新、在浏览器中打开等操作。可用的网页精简模式由描述符启用。
 - **顶栏**。指挥台顶栏、大脑网页工具栏、最左导航栏顶边与右侧插件面板顶栏均使用 `CHROME_TOP = 40px`。插件页的工具栏和设置页的各区块位于各自的滚动内容中。
 - **右侧插件面板**。默认收起，可从「插件」页展开。进入大脑网页时自动隐藏。

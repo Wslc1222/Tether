@@ -8,7 +8,7 @@ use crate::{
     BrainWebNotification,
 };
 use async_trait::async_trait;
-use std::{future, sync::Arc};
+use std::{borrow::Cow, future, sync::Arc};
 use tether_core::{SessionEvent, TetherRuntime};
 use tokio::sync::{watch, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
@@ -18,64 +18,70 @@ use url::Url;
 mod tests;
 
 const GROK: BrainDescriptor = BrainDescriptor {
-    id: "grok",
-    display_name: "Grok Bot",
-    web_url: Some("https://grok.com"),
+    id: Cow::Borrowed("grok"),
+    display_name: Cow::Borrowed("Grok Bot"),
+    web_url: Some(Cow::Borrowed("https://grok.com")),
     web_presentation: None,
     web_notification: Some(BrainWebNotification {
-        busy_selectors: &[
-            "button[aria-label*='Stop' i]",
-            "button[aria-label*='停止']",
-            "[aria-busy='true']",
-        ],
-        latest_message_selectors: &["main article", "[data-testid*='message' i]"],
-        incoming_message_selectors: &[
-            "[data-message-author-role='assistant']",
-            "[data-role='assistant']",
-            "[data-sender='assistant']",
-        ],
-        outgoing_message_selectors: &[
-            "[data-message-author-role='user']",
-            "[data-role='user']",
-            "[data-sender='user']",
-        ],
-        message_container_selectors: &["main [role='log']", "main"],
+        busy_selectors: Cow::Borrowed(&[
+            Cow::Borrowed("button[aria-label*='Stop' i]"),
+            Cow::Borrowed("button[aria-label*='停止']"),
+            Cow::Borrowed("[aria-busy='true']"),
+        ]),
+        latest_message_selectors: Cow::Borrowed(&[
+            Cow::Borrowed("main article"),
+            Cow::Borrowed("[data-testid*='message' i]"),
+        ]),
+        incoming_message_selectors: Cow::Borrowed(&[
+            Cow::Borrowed("[data-message-author-role='assistant']"),
+            Cow::Borrowed("[data-role='assistant']"),
+            Cow::Borrowed("[data-sender='assistant']"),
+        ]),
+        outgoing_message_selectors: Cow::Borrowed(&[
+            Cow::Borrowed("[data-message-author-role='user']"),
+            Cow::Borrowed("[data-role='user']"),
+            Cow::Borrowed("[data-sender='user']"),
+        ]),
+        message_container_selectors: Cow::Borrowed(&[
+            Cow::Borrowed("main [role='log']"),
+            Cow::Borrowed("main"),
+        ]),
     }),
-    fields: &[
+    fields: Cow::Borrowed(&[
         BrainConfigField {
-            id: "public_base_url",
-            label: "公网入口 URL（Cloudflare Tunnel / Tailscale Funnel）",
+            id: Cow::Borrowed("public_base_url"),
+            label: Cow::Borrowed("公网入口 URL（Cloudflare Tunnel / Tailscale Funnel）"),
             kind: BrainConfigFieldKind::Text,
             secret: false,
             required: false,
             default: None,
         },
         BrainConfigField {
-            id: "local_port",
-            label: "本地 MCP 端口（0 为自动）",
+            id: Cow::Borrowed("local_port"),
+            label: Cow::Borrowed("本地 MCP 端口（0 为自动）"),
             kind: BrainConfigFieldKind::Port,
             secret: false,
             required: false,
             default: Some(BrainConfigValue::Port(0)),
         },
         BrainConfigField {
-            id: "bearer_token",
-            label: "本地 MCP Bearer Token",
+            id: Cow::Borrowed("bearer_token"),
+            label: Cow::Borrowed("本地 MCP Bearer Token"),
             kind: BrainConfigFieldKind::Text,
             secret: true,
             required: true,
             default: None,
         },
         BrainConfigField {
-            id: "tunnel_command",
-            label: "外置隧道启动命令（选填）",
+            id: Cow::Borrowed("tunnel_command"),
+            label: Cow::Borrowed("外置隧道启动命令（选填）"),
             kind: BrainConfigFieldKind::Text,
             secret: false,
             required: false,
             default: None,
         },
         WEB_URL_FIELD,
-    ],
+    ]),
 };
 
 /// 在回环地址托管带 Bearer 鉴权的 MCP。可选隧道子进程可通过
@@ -92,8 +98,8 @@ impl GrokBrainAdapter {
         Self {
             runtime,
             status: watch::channel(BrainStatus {
-                brain_id: GROK.id.into(),
-                display_name: GROK.display_name.into(),
+                brain_id: GROK.id.as_ref().into(),
+                display_name: GROK.display_name.as_ref().into(),
                 state: BrainConnectionState::Disconnected,
                 detail: None,
             })
@@ -106,7 +112,7 @@ impl GrokBrainAdapter {
 
 #[async_trait]
 impl BrainAdapter for GrokBrainAdapter {
-    fn descriptor(&self) -> &'static BrainDescriptor {
+    fn descriptor(&self) -> &BrainDescriptor {
         &GROK
     }
 
@@ -148,7 +154,10 @@ impl BrainAdapter for GrokBrainAdapter {
 
             let observed = Arc::new(Notify::new());
             let request = observed.clone();
-            let mut options = McpServerOptions::new(GROK.id, config.port("local_port").unwrap_or(0));
+            let mut options = McpServerOptions::new(
+                GROK.id.as_ref(),
+                config.port("local_port").unwrap_or(0),
+            );
             options.bearer_token = Some(token.to_owned());
             options.on_request = Some(Arc::new(move || request.notify_one()));
             options.notifications = self.notifications.clone();

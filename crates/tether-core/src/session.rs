@@ -41,9 +41,41 @@ pub struct Session {
     pub updated_at_ms: i64,
 }
 
+impl Session {
+    pub(crate) fn new(
+        workspace_id: &str,
+        runner_id: &str,
+        origin: SessionOrigin,
+        title: String,
+        model: Option<String>,
+        thinking_level: Option<String>,
+    ) -> Self {
+        let now = crate::storage::now_ms();
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            title,
+            workspace_id: workspace_id.into(),
+            runner_id: runner_id.into(),
+            has_brain_prompt: matches!(origin, SessionOrigin::Brain { .. }),
+            origin,
+            status: SessionStatus::Idle,
+            external_session_id: None,
+            model,
+            thinking_level,
+            unread: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }
+    }
+}
+
 pub fn is_local_prompt_sender(sender: &str) -> bool {
     let sender = sender.trim();
     ["", "你", "本地", "local", "user"]
         .iter()
         .any(|local| sender.eq_ignore_ascii_case(local))
+}
+
+pub fn is_brain_prompt_sender(sender: &str) -> bool {
+    !sender.starts_with("plugin:") && !is_local_prompt_sender(sender)
 }

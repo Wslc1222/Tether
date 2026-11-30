@@ -9,7 +9,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tether_plugins::{PluginDiscoveryIssue, PluginPermission, PluginSlot, PluginState};
+use tether_plugins::{PluginDiscoveryIssue, PluginSlot, PluginState};
 
 use crate::{icons::AppIcon, plugin_worker::PluginOperation};
 
@@ -21,11 +21,9 @@ use crate::ui::{
 impl PluginOperation {
     pub(super) fn label(&self) -> &'static str {
         match self {
-            Self::Start(_) => "启动",
-            Self::Stop(_) => "停止",
-            Self::Reload(_) => "热重载",
-            Self::ReloadAll => "全部热重载",
-            Self::Rediscover => "重新发现",
+            Self::SetEnabled(_, true) => "启用",
+            Self::SetEnabled(_, false) => "停用",
+            Self::Install(_) => "导入插件",
         }
     }
 }
@@ -33,11 +31,25 @@ impl PluginOperation {
 impl TetherWindow {
     fn plugin_toolbar(&self, cx: &Context<Self>) -> Div {
         let pending = self.plugins.pending.as_ref();
-        let reload = PluginOperation::ReloadAll;
-        let scan = PluginOperation::Rediscover;
+        let root = self.plugins.install_root.clone();
         h_flex()
             .flex_wrap()
             .gap_2()
+            .child(
+                Button::new("import-plugin")
+                    .debug_selector(|| "import-plugin".into())
+                    .outline()
+                    .small()
+                    .icon(Icon::new(AppIcon::Plus))
+                    .label(if matches!(pending, Some(PluginOperation::Install(_))) {
+                        "正在导入…"
+                    } else {
+                        "导入插件（ZIP）"
+                    })
+                    .tooltip("从 ZIP 文件安装插件")
+                    .disabled(self.plugins.scan == 0 || pending.is_some())
+                    .on_click(cx.listener(|view, _, _, cx| view.choose_plugin_archive(cx))),
+            )
             .child(
                 Button::new("preview-plugin-panel")
                     .outline()
@@ -49,42 +61,34 @@ impl TetherWindow {
                     })
                     .toggled(self.plugin_panel_open)
                     .on_click(cx.listener(|view, _, _, cx| {
+                        view.plugins.panel_plugin = None;
                         view.set_plugin_panel_open(!view.plugin_panel_open, cx);
                     })),
             )
             .child(
-                Button::new("reload-all-plugins")
+                Button::new("open-plugin-dir")
                     .outline()
                     .small()
-                    .icon(Icon::new(AppIcon::RotateCw))
-                    .label(if pending == Some(&reload) {
-                        "正在热重载…"
-                    } else {
-                        reload.label()
-                    })
-                    .disabled(self.plugins.cards.is_empty() || pending.is_some())
-                    .on_click(
-                        cx.listener(move |view, _, _, cx| view.manage_plugin(reload.clone(), cx)),
-                    ),
-            )
-            .child(
-                Button::new("rediscover-plugins")
-                    .outline()
-                    .small()
-                    .icon(Icon::new(AppIcon::ScanSearch))
-                    .label(if pending == Some(&scan) {
-                        "正在发现…"
-                    } else {
-                        scan.label()
-                    })
-                    .disabled(
-                        self.plugins.worker.is_none()
-                            || pending.is_some()
-                            || (self.plugins.scan == 0 && self.plugins.error.is_none()),
-                    )
-                    .on_click(
-                        cx.listener(move |view, _, _, cx| view.manage_plugin(scan.clone(), cx)),
-                    ),
+                    .label("打开插件目录")
+                    .disabled(root.is_none())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let Some(path) = root.clone() else { return };
+                        let create = cx.background_spawn(async move {
+                            std::fs::create_dir_all(&path).map(|()| path)
+                        });
+                        cx.spawn(async move |view, cx| {
+                            let result = create.await;
+                            let _ = view.update(cx, |view, cx| match result {
+                                Ok(path) => cx.open_with_system(&path),
+                                Err(error) => view.toast(
+                                    ToastKind::Warning,
+                                    format!("打开插件目录失败：{error}"),
+                                    cx,
+                                ),
+                            });
+                        })
+                        .detach();
+                    })),
             )
     }
 
@@ -182,17 +186,8 @@ impl TetherWindow {
             PluginState::Crashed { message } => ("已崩溃", theme.danger, Some(message)),
         };
         let pending = self.plugins.pending.as_ref();
-        let running = snapshot.state == PluginState::Running;
-        let operation = if running {
-            PluginOperation::Stop(id.clone())
-        } else {
-            PluginOperation::Start(id.clone())
-        };
-        let label = match pending {
-            Some(PluginOperation::Start(target)) if target == &id => "正在启动…",
-            Some(PluginOperation::Stop(target)) if target == &id => "正在停止…",
-            _ => operation.label(),
-        };
+        let operation = PluginOperation::SetEnabled(id.clone(), !snapshot.enabled);
+        let label = operation.label();
         let chevron = if card.logs_open {
             AppIcon::ChevronDown
         } else {
@@ -237,6 +232,7 @@ impl TetherWindow {
                             .gap_2()
                             .child(
                                 Button::new("plugin-lifecycle")
+                                    .debug_selector(|| format!("plugin-enabled:{}", manifest.id))
                                     .outline()
                                     .small()
                                     .label(label)
@@ -246,7 +242,9 @@ impl TetherWindow {
                                         view.manage_plugin(operation.clone(), cx)
                                     })),
                             )
-                            .child(reload_button(&id, false, pending, cx)),
+                            .when(snapshot.enabled != card.startup_enabled, |row| {
+                                row.child(pill("重启生效", cx))
+                            }),
                     ),
             )
             .children(problem.map(|message| {
@@ -277,6 +275,8 @@ impl TetherWindow {
                     )
                     .children(manifest.slots.iter().enumerate().map(|(index, slot)| {
                         let label = match slot {
+                            PluginSlot::LeftSidebar => "左侧栏",
+                            PluginSlot::MainView => "主视图",
                             PluginSlot::Popover => "浮卡",
                             PluginSlot::RightPanel => "右侧面板",
                             PluginSlot::SettingsSection => "设置",
@@ -285,31 +285,18 @@ impl TetherWindow {
                     })),
             )
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .child(
-                        Label::new("权限")
-                            .text_xs()
-                            .text_color(theme.muted_foreground),
-                    )
-                    .when(manifest.permissions.is_empty(), |row| {
-                        row.child(pill("无", cx))
-                    })
-                    .children(manifest.permissions.iter().enumerate().map(
-                        |(index, permission)| {
-                            let label = match permission {
-                                PluginPermission::ReadSessions => "读取会话",
-                                PluginPermission::ReadSessionContent => "读取会话内容",
-                                PluginPermission::ReadRunners => "读取执行器",
-                                PluginPermission::ReadAccounts => "读取账号额度",
-                                PluginPermission::ReadWorkspaces => "读取工作区",
-                                PluginPermission::DriveSessions => "发起会话",
-                                PluginPermission::UiEffects => "界面操作",
-                            };
-                            pill(label.to_owned(), cx).id(("permission", index))
-                        },
-                    )),
+                Label::new(format!(
+                    "执行器 {} · 大脑 {} · MCP {}",
+                    manifest.runners.len(),
+                    manifest.brains.len(),
+                    if manifest.mcp.is_some() {
+                        "已声明"
+                    } else {
+                        "无"
+                    }
+                ))
+                .text_xs()
+                .text_color(theme.muted_foreground),
             )
             .child(
                 v_flex()
@@ -346,6 +333,35 @@ impl TetherWindow {
             )
     }
 
+    fn choose_plugin_archive(&mut self, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("导入插件 ZIP 文件".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let result = picker
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|paths| paths.map_err(|error| error.to_string()));
+            let _ = view.update(cx, |view, cx| match result {
+                Ok(Some(paths)) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        view.manage_plugin(PluginOperation::Install(path), cx);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => view.toast(
+                    ToastKind::Warning,
+                    format!("无法打开插件文件选择器：{error}"),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
     fn manage_plugin(&mut self, operation: PluginOperation, cx: &mut Context<Self>) {
         if self.plugins.pending.is_some() {
             return;
@@ -367,11 +383,8 @@ impl TetherWindow {
                 match result {
                     Ok(Ok(())) => {
                         let label = match operation {
-                            PluginOperation::Start(_) => "已启动插件",
-                            PluginOperation::Stop(_) => "已停止插件",
-                            PluginOperation::Reload(_) => "已热重载插件",
-                            PluginOperation::ReloadAll => "已热重载全部插件",
-                            PluginOperation::Rediscover => "已重新发现插件",
+                            PluginOperation::SetEnabled(..) => "已更新启用状态，重启 Tether 后生效",
+                            PluginOperation::Install(_) => "插件已安装，可启用后重启 Tether",
                         };
                         view.toast(ToastKind::Success, label, cx);
                     }
@@ -387,26 +400,4 @@ impl TetherWindow {
         .detach();
         cx.notify();
     }
-}
-
-pub(super) fn reload_button(
-    id: &str,
-    icon_only: bool,
-    pending: Option<&PluginOperation>,
-    cx: &Context<TetherWindow>,
-) -> Button {
-    let operation = PluginOperation::Reload(id.to_owned());
-    let label = if pending == Some(&operation) {
-        "正在热重载…"
-    } else {
-        operation.label()
-    };
-    Button::new("reload-plugin")
-        .small()
-        .icon(Icon::new(AppIcon::RotateCw))
-        .when(icon_only, |button| button.ghost().xsmall().tooltip(label))
-        .when(!icon_only, |button| button.outline().label(label))
-        .accessibility_label(label)
-        .disabled(pending.is_some())
-        .on_click(cx.listener(move |view, _, _, cx| view.manage_plugin(operation.clone(), cx)))
 }

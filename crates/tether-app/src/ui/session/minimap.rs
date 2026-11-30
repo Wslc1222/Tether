@@ -9,10 +9,11 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tether_core::{is_local_prompt_sender, SessionEvent, SessionEventKind};
+use tether_core::{is_brain_prompt_sender, SessionEvent, SessionEventKind};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{summary_line, Palette, TetherWindow, HOVER};
+use crate::ui::reading_position::ReadingAnchor;
 
 const PREVIEW_LENGTH: usize = 48;
 const SUBSTANTIAL_LENGTH: usize = 160;
@@ -49,7 +50,7 @@ pub(super) fn turn_minimap_items(
                         text,
                         images,
                     } => {
-                        from_brain |= !is_local_prompt_sender(sender);
+                        from_brain |= is_brain_prompt_sender(sender);
                         if prompt_preview.is_none() {
                             prompt_preview = text
                                 .lines()
@@ -113,145 +114,236 @@ pub(super) fn turn_minimap_items(
 pub(super) fn active_turn_index(
     turn_offsets: &[(usize, Pixels)],
     scroll_top: Pixels,
-    max_scroll_y: Pixels,
-    total_turns: usize,
-) -> usize {
-    if max_scroll_y - scroll_top <= px(24.) {
-        return total_turns.saturating_sub(1);
-    }
+) -> Option<usize> {
     turn_offsets
         .iter()
         .rev()
-        .find(|&&(_, offset)| offset <= scroll_top + px(48.))
+        .find(|&&(_, offset)| offset <= scroll_top + px(0.01))
         .or_else(|| turn_offsets.first())
-        .map_or(0, |&(index, _)| index)
+        .map(|&(index, _)| index)
 }
 
-#[derive(Default)]
-pub(in crate::ui) struct TurnMinimap {
-    session_id: Option<String>,
+#[derive(Clone)]
+pub(in crate::ui) struct SessionViewport {
+    pub(in crate::ui) timeline_scroll: ScrollHandle,
     rail_scroll: ScrollHandle,
     layout: Rc<RefCell<TurnLayout>>,
 }
 
 #[derive(Default)]
+enum ScrollIntent {
+    #[default]
+    Latest,
+    AlignTurn(String),
+    Browse,
+}
+
+#[derive(Default)]
 struct TurnLayout {
-    turn_offsets: Vec<(usize, Pixels)>,
+    intent: ScrollIntent,
+    first_turn: Option<usize>,
     active: Option<usize>,
-    pending_turn_jump: Option<(String, usize)>,
-    jumped_at: Option<(Pixels, usize)>,
+    laid_out_offset: Option<Pixels>,
+    tail_padding: Pixels,
+    last_anchor: Option<ReadingAnchor>,
 }
 
-impl TurnLayout {
-    fn jump(&mut self, index: usize, total_turns: usize, scroll: &ScrollHandle) -> bool {
-        let Some(&(_, offset)) = self.turn_offsets.iter().find(|&&(turn, _)| turn == index) else {
-            return false;
+impl SessionViewport {
+    pub(in crate::ui) fn new(anchor: ReadingAnchor) -> Self {
+        let intent = match anchor {
+            ReadingAnchor::Latest => ScrollIntent::Latest,
+            ReadingAnchor::Turn(id) => ScrollIntent::AlignTurn(id),
         };
-        let max_scroll_y = scroll.max_offset().y;
-        let target_y = if index + 1 == total_turns {
-            max_scroll_y
-        } else {
-            (offset - px(16.)).clamp(px(0.), max_scroll_y)
-        };
-        scroll.set_offset(point(px(0.), -target_y));
-        self.active = Some(index);
-        self.jumped_at = Some((target_y, total_turns));
-        true
-    }
-}
-
-impl TurnMinimap {
-    pub(in crate::ui) fn forget_session(&mut self, id: &str) {
-        if self.session_id.as_deref() == Some(id) {
-            self.reset_for(None);
+        Self {
+            timeline_scroll: ScrollHandle::new(),
+            rail_scroll: ScrollHandle::new(),
+            layout: Rc::new(RefCell::new(TurnLayout {
+                intent,
+                ..TurnLayout::default()
+            })),
         }
     }
 
-    pub(super) fn reset_for(&mut self, session_id: Option<&str>) {
-        if self.session_id.as_deref() != session_id {
-            *self = Self {
-                session_id: session_id.map(str::to_owned),
-                ..Self::default()
-            };
+    pub(in crate::ui) fn scroll_to_latest(&self) {
+        let mut layout = self.layout.borrow_mut();
+        layout.intent = ScrollIntent::Latest;
+        layout.laid_out_offset = None;
+        layout.tail_padding = px(0.);
+    }
+
+    fn align_turn(&self, id: String) {
+        let mut layout = self.layout.borrow_mut();
+        layout.intent = ScrollIntent::AlignTurn(id);
+        layout.laid_out_offset = None;
+    }
+
+    pub(super) fn browse_history(&self) {
+        let mut layout = self.layout.borrow_mut();
+        layout.intent = ScrollIntent::Browse;
+        layout.laid_out_offset = None;
+    }
+
+    pub(super) fn prepare(
+        &self,
+        events: &[SessionEvent],
+        starts: &[usize],
+        limit: usize,
+    ) -> (usize, Option<usize>, Pixels) {
+        let mut layout = self.layout.borrow_mut();
+        let offset = self.timeline_scroll.offset().y;
+        let max = self.timeline_scroll.max_offset().y;
+        if let Some(previous) = layout
+            .laid_out_offset
+            .filter(|&previous| offset != previous)
+        {
+            // GPUI 在事件中直接写入偏移。到本帧预绘制时才会按新高度钳制它。
+            let natural_bottom = -(max - layout.tail_padding).max(px(0.));
+            if offset < previous && offset <= natural_bottom {
+                layout.intent = ScrollIntent::Latest;
+            } else if offset.clamp(-max, px(0.)) != previous {
+                layout.intent = ScrollIntent::Browse;
+            }
         }
+        let target = match &layout.intent {
+            ScrollIntent::AlignTurn(id) => {
+                let target = starts.iter().position(|&start| events[start].id == *id);
+                if target.is_none() {
+                    layout.intent = ScrollIntent::Latest;
+                }
+                target
+            }
+            _ => None,
+        };
+        if matches!(layout.intent, ScrollIntent::Latest) {
+            // 本帧用重新计算的滚动范围追底，包括只由图片、WebKit 或窗口触发的重排。
+            self.timeline_scroll.scroll_to_bottom();
+            layout.tail_padding = px(0.);
+            return (limit, None, px(0.));
+        }
+        // 保留浏览中的页面起点。新追加轮次时分页不能裁掉视口之前的内容。
+        let first = target.into_iter().chain(layout.first_turn).min();
+        let limit = first.map_or(limit, |first| limit.max(starts.len() - first));
+        (limit, target, layout.tail_padding)
     }
 
     pub(super) fn measure_timeline(
         &self,
         timeline: Div,
-        turn_children: Vec<usize>,
+        turn_children: Vec<(String, usize)>,
         turns: Range<usize>,
-        timeline_scroll: &ScrollHandle,
+        target: Option<usize>,
+        session_id: &str,
         cx: &Context<TetherWindow>,
     ) -> Div {
-        let measurements = self.layout.clone();
-        let timeline_scroll = timeline_scroll.clone();
-        let rail_scroll = self.rail_scroll.clone();
+        let viewport = self.clone();
         let view = cx.weak_entity();
+        let session_id = session_id.to_owned();
         timeline.on_children_prepainted(move |children, window, cx| {
-            let scroll_top = -timeline_scroll.offset().y;
-            // 子元素的坐标已包含滚动偏移，减去同一坐标系中的内容原点。
-            let content_origin = timeline_scroll.bounds().top() + window.pixel_snap(-scroll_top);
-            let mut layout = measurements.borrow_mut();
-            layout.turn_offsets = turns
+            let scroll = &viewport.timeline_scroll;
+            let offset = scroll.offset().y;
+            let max = scroll.max_offset().y;
+            let bounds = scroll.bounds();
+            // 内层的子项已经位移，扣除 GPUI 实际像素对齐后的滚动量。
+            let origin = bounds.top() + window.pixel_snap(offset);
+            let offsets: Vec<_> = turns
                 .clone()
                 .zip(
                     turn_children
                         .iter()
-                        .map(|&child| children[child].top() - content_origin),
+                        .map(|(_, child)| children[*child].top() - origin),
                 )
                 .collect();
-            let total_turns = turns.end;
-            if layout
-                .pending_turn_jump
-                .as_ref()
-                .is_some_and(|(_, index)| turns.contains(index))
-            {
-                let measurements = measurements.clone();
-                let timeline_scroll = timeline_scroll.clone();
-                let view = view.clone();
-                // 当前帧已用旧偏移完成布局，等它结束再更新滚动位置。
-                cx.defer(move |cx| {
-                    let _ = view.update(cx, |view, cx| {
-                        let mut layout = measurements.borrow_mut();
-                        if let Some((id, index)) = layout.pending_turn_jump.take() {
-                            if view.composer_id() == Some(id.as_str())
-                                && layout.jump(index, total_turns, &timeline_scroll)
-                            {
-                                cx.notify();
-                            }
+            let mut layout = viewport.layout.borrow_mut();
+            layout.first_turn = offsets.first().map(|&(index, _)| index);
+            layout.laid_out_offset = Some(offset);
+            let latest = matches!(layout.intent, ScrollIntent::Latest);
+            let active = if latest {
+                turns.end.checked_sub(1)
+            } else {
+                target.or_else(|| active_turn_index(&offsets, -window.pixel_snap(offset)))
+            };
+            let rail_changed = layout.active != active;
+            layout.active = active;
+
+            let mut next_offset = offset;
+            let mut next_padding = layout.tail_padding;
+            if let Some(target) = target {
+                let top = offsets[target - turns.start].1;
+                let natural_bottom =
+                    children.last().unwrap().bottom() - origin - layout.tail_padding;
+                // 当剩余正文不足一屏时，只补齐把问题移到视口上沿所需的空间。
+                next_padding =
+                    window.pixel_snap((top + bounds.size.height - natural_bottom).max(px(0.)));
+                // 增补尾部空间时，下一次预绘制会按新的范围钳制这一偏移。
+                next_offset = -if next_padding > layout.tail_padding {
+                    top.max(px(0.))
+                } else {
+                    top.clamp(px(0.), max)
+                };
+            } else if -offset <= (max - layout.tail_padding).max(px(0.)) {
+                next_padding = px(0.);
+            }
+
+            let geometry_changed =
+                (next_offset - offset).abs() > px(0.01) || next_padding != layout.tail_padding;
+            let anchor = if latest {
+                ReadingAnchor::Latest
+            } else if let Some(active) = active {
+                ReadingAnchor::Turn(turn_children[active - turns.start].0.clone())
+            } else {
+                return;
+            };
+            let anchor = (layout.last_anchor.as_ref() != Some(&anchor)).then_some(anchor);
+            if !geometry_changed && !rail_changed && anchor.is_none() {
+                return;
+            }
+            if let Some(anchor) = anchor.as_ref() {
+                layout.last_anchor = Some(anchor.clone());
+            }
+            let viewport = viewport.clone();
+            let view = view.clone();
+            let session_id = session_id.clone();
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |view, cx| {
+                    if view.composer_id() != Some(session_id.as_str())
+                        || !view
+                            .session_viewports
+                            .get(&session_id)
+                            .is_some_and(|current| Rc::ptr_eq(&current.layout, &viewport.layout))
+                    {
+                        return;
+                    }
+                    if let Some(anchor) = anchor
+                        .filter(|_| view.state.active().is_some_and(|row| !row.session.unread))
+                    {
+                        view.record_session_reading_anchor(&session_id, anchor);
+                    }
+                    if geometry_changed {
+                        let mut layout = viewport.layout.borrow_mut();
+                        layout.tail_padding = next_padding;
+                        layout.laid_out_offset = Some(next_offset);
+                        // 已预绘制的子项和 AppKit 卡片使用当前偏移，下一帧再应用新位置。
+                        viewport
+                            .timeline_scroll
+                            .set_offset(point(px(0.), next_offset));
+                    }
+                    if rail_changed {
+                        if let Some(active) = active {
+                            viewport.rail_scroll.scroll_to_item(active);
                         }
-                    });
+                    }
+                    if geometry_changed || rail_changed {
+                        cx.notify();
+                    }
                 });
-                return;
-            }
-            // 短轮次挨得很近或无需滚动时，点击仍选中目标，实际滚动后再按视口判定。
-            if layout.jumped_at == Some((scroll_top, total_turns)) {
-                return;
-            }
-            layout.jumped_at = None;
-            let active = active_turn_index(
-                &layout.turn_offsets,
-                scroll_top,
-                timeline_scroll.max_offset().y,
-                total_turns,
-            );
-            if layout.active != Some(active) {
-                layout.active = Some(active);
-                let rail_scroll = rail_scroll.clone();
-                let id = view.entity_id();
-                cx.defer(move |cx| {
-                    rail_scroll.scroll_to_item(active);
-                    cx.notify(id);
-                });
-            }
+            });
         })
     }
 
     pub(super) fn rail(
         &self,
         session_id: &str,
-        items: Vec<TurnMinimapItem>,
+        items: Vec<(TurnMinimapItem, &str)>,
         palette: Palette,
         window: &mut Window,
         cx: &mut Context<TetherWindow>,
@@ -260,7 +352,7 @@ impl TurnMinimap {
         let active = self.layout.borrow().active;
         let session_id = SharedString::from(session_id.to_owned());
         v_flex()
-            .id("turn-minimap")
+            .id(SharedString::from(format!("turn-minimap:{session_id}")))
             .debug_selector(|| "turn-minimap".into())
             .role(Role::Navigation)
             .aria_label("对话轮次跳转")
@@ -272,7 +364,8 @@ impl TurnMinimap {
             .overflow_y_scroll()
             .track_scroll(&self.rail_scroll)
             .occlude()
-            .children(items.into_iter().map(|item| {
+            .children(items.into_iter().map(|(item, turn_id)| {
+                let turn_id = turn_id.to_owned();
                 let index = item.index;
                 let is_active = active == Some(index);
                 let color = match (is_active, item.from_brain, item.loaded) {
@@ -335,6 +428,9 @@ impl TurnMinimap {
                         if view.composer_id() != Some(session_id.as_ref()) {
                             return;
                         }
+                        let Some(viewport) = view.session_viewports.get(session_id.as_ref()) else {
+                            return;
+                        };
                         if !item.loaded {
                             let limit = view
                                 .session_turn_limits
@@ -342,10 +438,16 @@ impl TurnMinimap {
                                 .or_default();
                             *limit = (*limit).max(total_turns - index);
                         }
-                        let mut layout = view.turn_minimap.layout.borrow_mut();
-                        layout.pending_turn_jump = (!item.loaded
-                            || !layout.jump(index, total_turns, &view.timeline_scroll))
-                        .then(|| (session_id.to_string(), index));
+                        let anchor = if index + 1 == total_turns {
+                            viewport.scroll_to_latest();
+                            ReadingAnchor::Latest
+                        } else {
+                            viewport.align_turn(turn_id.clone());
+                            ReadingAnchor::Turn(turn_id.clone())
+                        };
+                        viewport.layout.borrow_mut().active = Some(index);
+                        viewport.rail_scroll.scroll_to_item(index);
+                        view.record_session_reading_anchor(session_id.as_ref(), anchor);
                         cx.notify();
                     }));
                 div()
@@ -361,5 +463,35 @@ impl TurnMinimap {
                     })
                     .child(button)
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{px, ReadingAnchor, ScrollIntent, SessionEvent, SessionEventKind, SessionViewport};
+
+    #[test]
+    fn aligning_an_older_turn_keeps_its_page_without_scroll_range() {
+        let events: Vec<_> = (0..7)
+            .map(|index| SessionEvent {
+                id: index.to_string(),
+                session_id: "session".into(),
+                request_id: None,
+                timestamp_ms: index,
+                kind: SessionEventKind::Cancelled,
+            })
+            .collect();
+        let starts = [0, 1, 2, 3, 4, 5, 6];
+        let viewport = SessionViewport::new(ReadingAnchor::Turn("1".into()));
+        assert_eq!(viewport.prepare(&events, &starts, 3), (6, Some(1), px(0.)));
+        viewport.scroll_to_latest();
+        assert_eq!(viewport.prepare(&events, &starts, 3), (3, None, px(0.)));
+
+        viewport.align_turn("missing".into());
+        assert_eq!(viewport.prepare(&events, &starts, 3), (3, None, px(0.)));
+        assert!(matches!(
+            viewport.layout.borrow().intent,
+            ScrollIntent::Latest
+        ));
     }
 }

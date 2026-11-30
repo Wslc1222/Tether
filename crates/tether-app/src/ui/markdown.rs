@@ -255,6 +255,7 @@ impl TetherWindow {
         let extensions = code_cards(
             RichBlockRegistry::default_registry(),
             message_id.clone(),
+            Some(cx.weak_entity()),
             move |cx| {
                 let _ = view.update(cx, |view, cx| {
                     view.toast(ToastKind::Success, "已复制代码", cx);
@@ -301,6 +302,7 @@ impl TetherWindow {
 fn code_cards(
     registry: &'static RichBlockRegistry,
     message_id: SharedString,
+    view: Option<WeakEntity<TetherWindow>>,
     copied: impl Fn(&mut App) + Clone + Send + Sync + 'static,
 ) -> MarkdownExtensions {
     MarkdownExtensions::default()
@@ -314,6 +316,33 @@ fn code_cards(
             let rich = block
                 .closed
                 .then(|| {
+                    if let Some((view, id)) = view.as_ref().and_then(|view| {
+                        let id = view
+                            .read_with(cx, |window, _| {
+                                window
+                                    .plugins
+                                    .rich_block_owner(&block.language)
+                                    .map(str::to_owned)
+                            })
+                            .ok()
+                            .flatten()?;
+                        Some((view, id))
+                    }) {
+                        return view
+                            .update(cx, |view, cx| {
+                                view.plugin_rich_block(
+                                    &id,
+                                    block_key,
+                                    &block.language,
+                                    &block.code,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .ok()
+                            .flatten()
+                            .map(|(label, body)| rich_block::RichBlockRender::plugin(label, body));
+                    }
                     registry.render(
                         &RichBlockInput {
                             language: &block.language,

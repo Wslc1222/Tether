@@ -23,7 +23,8 @@ Tether/
 │   ├── tether-plugins/         # 声明式 UI 协议与子进程宿主
 │   └── tether-app/             # GPUI 桌面界面与 macOS 原生集成
 ├── plugins/
-│   └── hello-status/           # Python NDJSON 示例插件
+│   ├── hello-status/           # Python NDJSON 示例插件
+│   └── usage-panel/            # 上下文、缓存命中率和账号额度
 └── scripts/
     └── package-macos.sh        # macOS .app 打包、签名与安装
 ```
@@ -33,7 +34,7 @@ Tether/
 - **M0 原生桌面基础**。建立四个 crate 的 Workspace、共享协议和 GPUI 窗口。
 - **M1 前台指挥台**。接入 `agy` 和 `codex`，实现工作区白名单、并行流式会话、SQLite 事件记录和系统终端接管。
 - **M2 OpenAI Dot 桥接**。通过 `tunnel-client` 接入统一会话，支持远程派活、查询和本地续聊。
-- **M3 插件宿主与 Grok Bot**。实现四个声明式 UI 槽位、插件管理与热重载，并接入 Grok Bot 的回环 MCP 与可选外置隧道。
+- **M3 插件宿主与 Grok Bot**。v3 插件宿主提供五个声明式 UI 槽位、启动期加载、按需激活与 ZIP 安装，并接入 Grok Bot 的回环 MCP 与可选外置隧道。
 
 工作区内的会话支持排序、拖拽和删除。悬停时长标题横向滚动，三点按钮和右键均可打开会话菜单。轮次缩略条可跳转到指定轮次并展开所需的分页历史。大脑网页可在 WebContent 异常退出后自动重载，手动刷新时可探测卡死并重建。
 
@@ -41,6 +42,10 @@ Tether/
 | --- | --- |
 | OpenAI Dot | 本机与合成测试通过。已用真实账号完成云端桥接、大脑网页和 IM 新消息气泡触发 macOS 系统通知的实机验证。 |
 | Grok Bot | 已完成本机回环与合成测试。真实 Grok 账号的云端端到端验证待完成。 |
+
+插件 ZIP 支持将 `plugin.toml` 与程序放在根目录或同一一级目录。导入的插件默认停用；启用偏好持久化后，重启 Tether 会按清单的 `startup` 或 `on_demand` 策略加载。v3 插件可提供执行器、大脑描述符、面向大脑与执行器的 MCP 工具和资源，以及由 GPUI 绘制的侧栏与主区视图。[插件开发与迁移说明](PLUGIN_CONTRACT.md)
+
+插件验证可单独运行 `cargo clippy -p tether-plugins --all-targets -- -D warnings` 和 `cargo test -p tether-plugins`。测试实际启动两个内置 Python 插件，会话、账号、桌面桥接与密钥存储使用本机测试数据或替身。桌面交互、系统 Keychain 与真实云端账号另行验证。
 
 ## 运行、验证与安装
 
@@ -64,7 +69,7 @@ cargo test -p tether-app --test webview_focus
 ./scripts/package-macos.sh --install
 ```
 
-脚本以 macOS 14.0 为部署目标，生成并验签 `dist/Tether.app`，随包附带 `Contents/Resources/plugins/`。传入 `--install` 会同步到 `/Applications/Tether.app` 并再次验签。签名身份可用 `TETHER_CODESIGN_IDENTITY` 指定，默认依次选择本机的 `Developer ID Application`、`Apple Development` 和其他有效代码签名身份，找不到证书时使用 ad-hoc 签名。从 `Tether.app` 启动后，可在「设置 → 系统提醒」点击「测试提醒」。
+脚本以 macOS 14.0 为部署目标，随包附带 `Contents/Resources/plugins/` 并自动验签。直接运行会生成 `dist/Tether.app`；传入 `--install` 会在临时目录打包并直接同步到 `/Applications/Tether.app`，同时清理历史残留的 `dist/Tether.app`，避免 Spotlight 搜索出现重复应用。签名身份可用 `TETHER_CODESIGN_IDENTITY` 指定，默认依次选择本机的 `Developer ID Application`、`Apple Development` 和其他有效代码签名身份，找不到证书时使用 ad-hoc 签名。从 `Tether.app` 启动后，可在「设置 → 系统提醒」点击「测试提醒」。
 
 | 环境变量 | 用途 |
 | --- | --- |

@@ -34,8 +34,6 @@ pub(super) enum SettingsSection {
     Plugins,
 }
 
-pub(super) const SETTINGS_NAV_WIDTH: f32 = 152.;
-
 impl SettingsSection {
     const ALL: [Self; 4] = [Self::General, Self::Runners, Self::Brains, Self::Plugins];
 
@@ -59,17 +57,15 @@ impl SettingsSection {
 }
 
 impl TetherWindow {
-    pub(super) fn settings(
-        &self,
-        plugin_settings: Option<Div>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(super) fn settings_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
-        let top = px(CHROME_TOP + 28.);
-        let viewport_height = window.viewport_size().height - top;
-        let nav = v_flex()
-            .w(px(SETTINGS_NAV_WIDTH))
+        v_flex()
+            .w(px(super::SIDEBAR_WIDTH))
+            .debug_selector(|| "settings-sidebar".into())
+            .bg(palette.sidebar_bg)
+            .border_r_1()
+            .border_color(palette.hairline)
+            .pt(px(CHROME_TOP + 28.))
             .flex_shrink_0()
             .px_3()
             .gap_1()
@@ -111,7 +107,17 @@ impl TetherWindow {
                         )
                         .debug_selector(move || format!("settings-nav-{id}"))
                     }),
-            );
+            )
+    }
+    pub(super) fn settings(
+        &self,
+        plugin_settings: Option<Div>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let palette = Palette::current(cx);
+        let top = px(CHROME_TOP + 28.);
+        let viewport_height = window.viewport_size().height - top;
         let divider = || div().w_full().h(px(1.)).bg(palette.hairline);
         let general = settings_card(palette)
             .child(
@@ -154,7 +160,7 @@ impl TetherWindow {
             .min_w_0()
             .min_h_0()
             .pr_6()
-            .pl_2()
+            .pl_6()
             .gap_5()
             .overflow_y_scroll()
             .track_scroll(&self.settings_scroll)
@@ -196,7 +202,6 @@ impl TetherWindow {
             .min_h_0()
             .items_stretch()
             .pt(top)
-            .child(nav)
             .child(sections)
     }
 

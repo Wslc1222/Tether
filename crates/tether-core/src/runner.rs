@@ -95,10 +95,11 @@ pub struct RunnerRequest {
     pub thinking_level: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerSteer {
     pub sender: String,
     pub prompt: String,
+    #[serde(default)]
     pub images: Vec<ImageAttachment>,
 }
 
@@ -311,7 +312,7 @@ pub enum RunnerOutcome {
 
 /// 可插拔本地 CLI 执行器统一契约（M1 阶段实现 `agy` 与 `codex`）。
 pub trait AgentRunner: Send + Sync {
-    fn id(&self) -> &'static str;
+    fn id(&self) -> &str;
     fn detect(&self) -> RunnerInfo;
     fn probe_account(&self) -> Option<crate::RunnerAccountInfo> {
         None

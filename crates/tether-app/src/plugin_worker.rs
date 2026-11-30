@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     future, io,
+    path::PathBuf,
     sync::{mpsc, Arc},
     thread,
     time::Duration,
@@ -13,30 +14,38 @@ use gpui_kit::{
 use serde_json::Value;
 use tether_core::{RuntimeEvent, TetherRuntime};
 use tether_plugins::{
-    PluginAppState, PluginChange, PluginDiscoveryIssue, PluginHost, PluginHostError,
-    PluginHostEvent, PluginSlot, PluginSnapshot, PluginUiEffect,
+    HostBridge, PluginAppState, PluginDiscoveryIssue, PluginHost, PluginHostEvent, PluginSlot,
+    PluginSnapshot, RichBlockOutput, RpcError,
 };
 use tokio::{
     runtime::Builder,
     sync::{broadcast, oneshot, watch},
-    task::JoinSet,
 };
 
 #[cfg(test)]
 mod tests;
 
+mod bridge;
+use bridge::DesktopBridge;
+use tether_brains::BrainManager;
+
+pub(crate) struct AppCall {
+    pub plugin: String,
+    pub method: String,
+    pub params: Value,
+    pub reply: oneshot::Sender<Result<Value, RpcError>>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum PluginOperation {
-    Start(String),
-    Stop(String),
-    Reload(String),
-    ReloadAll,
-    Rediscover,
+    SetEnabled(String, bool),
+    Install(PathBuf),
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct PluginCatalog {
     pub(crate) scan: u64,
+    pub(crate) install_root: Option<PathBuf>,
     pub(crate) plugins: BTreeMap<String, Arc<PluginSnapshot>>,
     pub(crate) issues: Arc<[PluginDiscoveryIssue]>,
     pub(crate) error: Option<String>,
@@ -60,6 +69,13 @@ enum Request {
         oneshot::Sender<RequestResult>,
     ),
     ClearSetting(String, String, oneshot::Sender<RequestResult>),
+    Visible(String, PluginSlot, bool),
+    Render(
+        String,
+        String,
+        String,
+        oneshot::Sender<Result<RichBlockOutput, String>>,
+    ),
     Runtime(RuntimeEvent),
     App(PluginAppState),
 }
@@ -67,7 +83,7 @@ enum Request {
 pub(crate) struct PluginStartup {
     pub(crate) worker: PluginWorker,
     pub(crate) updates: watch::Receiver<PluginCatalog>,
-    pub(crate) effects: Receiver<(String, PluginUiEffect)>,
+    pub(crate) calls: Receiver<AppCall>,
     pub(crate) stopped: mpsc::Receiver<()>,
 }
 
@@ -79,123 +95,120 @@ pub(crate) struct PluginWorker {
 impl PluginWorker {
     pub(crate) fn start(
         runtime: Arc<TetherRuntime>,
-        discover: impl Fn(Arc<TetherRuntime>) -> io::Result<PluginHost> + Send + Sync + 'static,
+        manager: Option<Arc<BrainManager>>,
+        discover: impl FnOnce(Arc<TetherRuntime>, Arc<dyn HostBridge>) -> io::Result<PluginHost>
+            + Send
+            + 'static,
     ) -> io::Result<PluginStartup> {
         let executor = Builder::new_current_thread().enable_all().build()?;
         let (requests, receive) = unbounded();
         let (send, updates) = watch::channel(PluginCatalog::default());
-        let (effect_send, effects) = unbounded();
+        let (calls_send, calls) = unbounded();
         let (finished, stopped) = mpsc::channel();
-        let discover = Arc::new(discover);
+
         thread::Builder::new()
             .name("tether-plugins".into())
             .spawn(move || {
                 executor.block_on(async move {
-                    let (mut host, mut changes) = match discover(runtime.clone()) {
-                        Ok(host) => {
-                            let changes = publish_discovery(&host, &send).await;
-                            (Some(Arc::new(host)), Some(changes))
-                        }
+                    let mut audit = runtime.brain_tools.subscribe_audit();
+                    let mut statuses = manager.as_ref().map(|manager| manager.status_events());
+                    let bridge = Arc::new(DesktopBridge { manager, calls: calls_send });
+                    let host = match discover(runtime, bridge) {
+                        Ok(host) => Arc::new(host),
                         Err(error) => {
                             send.send_modify(|catalog| catalog.error = Some(format!("发现插件失败：{error}")));
-                            (None, None)
+                            return;
                         }
                     };
-                    let mut operations = JoinSet::new();
-                    let mut app = PluginAppState::default();
+                    let mut changes = publish_discovery(&host, &send).await;
                     loop {
-                        tokio::select! {
+                        let request = tokio::select! {
                             request = receive.recv() => {
                                 let Ok(request) = request else { break };
-                                if receive.is_closed() {
-                                    break;
-                                }
-                                match request {
-                                    Request::Manage(operation, reply) => {
-                                        let host = host.clone();
-                                        let runtime = runtime.clone();
-                                        let discover = discover.clone();
-                                        // 窗口在上一次管理操作完成前会禁用管理按钮。
-                                        operations.spawn(async move {
-                                            let (replacement, result) = operation.run(host, move || discover(runtime)).await;
-                                            (replacement, result, reply)
-                                        });
-                                    }
-                                    Request::Action { plugin_id, action_id, payload, source, slot, reply } => {
-                                        let result = host.as_ref().ok_or_else(|| "插件宿主尚未就绪".into())
-                                            .and_then(|host| host.dispatch_action_from(&plugin_id, action_id, payload, source, slot)
-                                                .map_err(|error| error.to_string()));
-                                        let _ = reply.send(result);
-                                    }
-                                    Request::SaveSettings(plugin, values, reply) => {
-                                        let host = host.clone();
-                                        tokio::task::spawn_blocking(move || {
-                                            let result = host.ok_or_else(|| "插件宿主尚未就绪".into())
-                                                .and_then(|host| host.save_plugin_settings(&plugin, values).map_err(|error| error.to_string()));
-                                            let _ = reply.send(result);
-                                        });
-                                    }
-                                    Request::ClearSetting(plugin, key, reply) => {
-                                        let host = host.clone();
-                                        tokio::task::spawn_blocking(move || {
-                                            let result = host.ok_or_else(|| "插件宿主尚未就绪".into())
-                                                .and_then(|host| host.clear_plugin_setting(&plugin, &key).map_err(|error| error.to_string()));
-                                            let _ = reply.send(result);
-                                        });
-                                    }
-                                    Request::Runtime(event) => {
-                                        if let Some(host) = &host {
-                                            host.push_runtime_event(event);
-                                        }
-                                    }
-                                    Request::App(state) => {
-                                        if let Some(host) = &host {
-                                            host.push_app_state(state.clone());
-                                        }
-                                        app = state;
-                                    }
-                                }
+                                if receive.is_closed() { break; }
+                                request
                             }
-                            change = async {
-                                match &mut changes {
-                                    Some(changes) => changes.recv().await,
+                            event = audit.recv() => {
+                                if let Ok(event) = event { host.push_brain_audit(event); }
+                                continue;
+                            }
+                            status = async {
+                                match &mut statuses {
+                                    Some(receiver) => receiver.recv().await,
                                     None => future::pending().await,
                                 }
                             } => {
-                                let active = host.as_ref().expect("订阅来自当前插件宿主");
+                                match status {
+                                    Ok(status) => host.push_brain_status(serde_json::json!(status)),
+                                    Err(broadcast::error::RecvError::Closed) => statuses = None,
+                                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                }
+                                continue;
+                            }
+                            change = changes.recv() => {
                                 match change {
                                     Ok(change) => {
-                                        if let PluginChange::UiEffect(effect) = change.change {
-                                            let _ = effect_send.try_send((change.plugin_id, effect));
-                                        } else if let Some(snapshot) = active.snapshot(&change.plugin_id) {
+                                        if let Some(snapshot) = host.snapshot(&change.plugin_id) {
                                             send.send_modify(|catalog| {
                                                 catalog.plugins.insert(change.plugin_id, Arc::new(snapshot));
                                             });
                                         }
                                     }
                                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                                        let plugins = snapshot_map(active.list_plugins());
-                                        send.send_modify(|catalog| catalog.plugins = plugins);
+                                        send.send_modify(|catalog| catalog.plugins = snapshot_map(host.list_plugins()));
                                     }
-                                    Err(broadcast::error::RecvError::Closed) => changes = None,
+                                    Err(broadcast::error::RecvError::Closed) => break,
                                 }
+                                continue;
                             }
-                            Some(operation) = operations.join_next() => {
-                                if let Ok((replacement, result, reply)) = operation {
-                                    if let Some(replacement) = replacement {
-                                        replacement.push_app_state(app.clone());
-                                        changes = Some(publish_discovery(&replacement, &send).await);
-                                        host = Some(Arc::new(replacement));
+                        };
+                                match request {
+                                    Request::Manage(operation, reply) => {
+                                        let host = host.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            let result = match operation {
+                                                PluginOperation::SetEnabled(id, enabled) => host.set_plugin_enabled(&id, enabled).map_err(|e| e.to_string()),
+                                                PluginOperation::Install(path) => host.install_plugin(&path).map(|_| ()).map_err(|e| e.to_string()),
+                                            };
+                                            let _ = reply.send(result);
+                                        });
                                     }
-                                    let _ = reply.send(result);
+                                    Request::Action { plugin_id, action_id, payload, source, slot, reply } => {
+                                        let host = host.clone();
+                                        tokio::spawn(async move {
+                                            let result = host.dispatch_action_from(&plugin_id, action_id, payload, source, slot).await;
+                                            let _ = reply.send(result.map_err(|e| e.to_string()));
+                                        });
+                                    }
+                                    Request::Visible(id, slot, visible) => {
+                                        if visible { let _ = host.ensure_started(&id).await; }
+                                        let _ = host.set_slot_visible(&id, slot, visible);
+                                    }
+                                    Request::Render(plugin, language, code, reply) => {
+                                        let host = host.clone();
+                                        tokio::spawn(async move {
+                                            let _ = reply.send(host.render_rich_block(&plugin, &language, &code).await);
+                                        });
+                                    }
+                                    Request::SaveSettings(plugin, values, reply) => {
+                                        let host = host.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            let result = host.save_plugin_settings(&plugin, values).map_err(|error| error.to_string());
+                                            let _ = reply.send(result);
+                                        });
+                                    }
+                                    Request::ClearSetting(plugin, key, reply) => {
+                                        let host = host.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            let result = host.clear_plugin_setting(&plugin, &key).map_err(|error| error.to_string());
+                                            let _ = reply.send(result);
+                                        });
+                                    }
+                                    Request::Runtime(event) => host.push_runtime_event(event),
+                                    Request::App(state) => host.push_app_state(state),
                                 }
-                            }
-                        }
                     }
-                    while operations.join_next().await.is_some() {}
-                    if let Some(host) = host {
-                        let _ = host.stop_all().await;
-                    }
+                    let _ = host.stop_all().await;
                 });
                 let _ = finished.send(());
             })?;
@@ -205,9 +218,28 @@ impl PluginWorker {
                 app: PluginAppState::default(),
             },
             updates,
-            effects,
+            calls,
             stopped,
         })
+    }
+
+    pub(crate) fn set_visible(&self, id: &str, slot: PluginSlot, visible: bool) {
+        let _ = self
+            .requests
+            .try_send(Request::Visible(id.to_owned(), slot, visible));
+    }
+
+    pub(crate) fn render_rich_block(
+        &self,
+        plugin: String,
+        lang: String,
+        code: String,
+    ) -> oneshot::Receiver<Result<RichBlockOutput, String>> {
+        let (reply, receive) = oneshot::channel();
+        let _ = self
+            .requests
+            .try_send(Request::Render(plugin, lang, code, reply));
+        receive
     }
 
     pub(crate) fn manage(
@@ -263,16 +295,7 @@ impl PluginWorker {
     pub(crate) fn relay_runtime_events(&self) -> impl Fn(&RuntimeEvent) + Send + 'static + use<> {
         let requests = self.requests.clone();
         move |event| {
-            if matches!(
-                event,
-                RuntimeEvent::SessionEventAppended(_)
-                    | RuntimeEvent::SessionUpserted(_)
-                    | RuntimeEvent::UsageUpdated { .. }
-                    | RuntimeEvent::RunnerListUpdated(_)
-                    | RuntimeEvent::AccountUpdated(_)
-            ) {
-                let _ = requests.try_send(Request::Runtime(event.clone()));
-            }
+            let _ = requests.try_send(Request::Runtime(event.clone()));
         }
     }
 
@@ -301,54 +324,16 @@ impl Drop for PluginWorker {
     }
 }
 
-impl PluginOperation {
-    async fn run(
-        self,
-        host: Option<Arc<PluginHost>>,
-        discover: impl FnOnce() -> io::Result<PluginHost>,
-    ) -> (Option<PluginHost>, Result<(), String>) {
-        if self == Self::Rediscover {
-            return match discover() {
-                Ok(replacement) => {
-                    let result = match host {
-                        Some(host) => lifecycle_result(host.stop_all().await),
-                        None => Ok(()),
-                    };
-                    (Some(replacement), result)
-                }
-                Err(error) => (None, Err(error.to_string())),
-            };
-        }
-        let Some(host) = host else {
-            return (None, Err("插件宿主尚未就绪".into()));
-        };
-        let result = match self {
-            Self::Start(id) => host.start_plugin(&id).await,
-            Self::Stop(id) => host.stop_plugin(&id).await,
-            Self::Reload(id) => host.reload_plugin(&id).await,
-            Self::ReloadAll => return (None, lifecycle_result(host.reload_all().await)),
-            Self::Rediscover => unreachable!(),
-        };
-        (None, result.map_err(|error| error.to_string()))
-    }
-}
-
 async fn publish_discovery(
     host: &PluginHost,
     updates: &watch::Sender<PluginCatalog>,
 ) -> broadcast::Receiver<PluginHostEvent> {
     let changes = host.subscribe();
-    let plugins = host.list_plugins();
-    let ids: Vec<_> = plugins
-        .iter()
-        .map(|plugin| plugin.manifest.id.clone())
-        .collect();
-    for id in ids {
-        let _ = host.start_plugin(&id).await;
-    }
+    host.start_enabled_plugins().await;
     let plugins = snapshot_map(host.list_plugins());
     updates.send_modify(|catalog| {
         catalog.scan += 1;
+        catalog.install_root = host.install_root().map(ToOwned::to_owned);
         catalog.plugins = plugins;
         catalog.issues = host.discovery_issues().into();
         catalog.error = None;
@@ -361,16 +346,4 @@ fn snapshot_map(plugins: Vec<PluginSnapshot>) -> BTreeMap<String, Arc<PluginSnap
         .into_iter()
         .map(|snapshot| (snapshot.manifest.id.clone(), Arc::new(snapshot)))
         .collect()
-}
-
-fn lifecycle_result(errors: BTreeMap<String, PluginHostError>) -> Result<(), String> {
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors
-            .into_values()
-            .map(|error| error.to_string())
-            .collect::<Vec<_>>()
-            .join("；"))
-    }
 }

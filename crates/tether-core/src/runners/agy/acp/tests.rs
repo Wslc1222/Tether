@@ -718,7 +718,7 @@ fn uses_live_context_and_accumulates_only_reported_prompt_usage() {
         r#"{"id":1,"result":{}}"#,
         r#"{"id":2,"result":{"sessionId":"agy-session"}}"#,
         r#"{"method":"session/update","params":{"sessionId":"agy-session","update":{"sessionUpdate":"usage_update","used":344,"size":131072}}}"#,
-        r#"{"id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"cachedReadTokens":80,"outputTokens":8,"totalTokens":129}}}"#,
+        r#"{"id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":40,"cachedReadTokens":80,"outputTokens":8,"totalTokens":128}}}"#,
     ] {
         send.send(Ok(line.into())).unwrap();
     }
@@ -756,5 +756,37 @@ fn uses_live_context_and_accumulates_only_reported_prompt_usage() {
     let total = completed.session_total.as_ref().unwrap();
     assert_eq!(total.cached_input_tokens, None);
     assert_eq!(total.input_tokens, Some(220));
-    assert_eq!(total.total_tokens, Some(234));
+    assert_eq!(total.total_tokens, Some(233));
+}
+
+#[test]
+fn normalizes_agy_input_tokens_for_both_split_and_inclusive_reports() {
+    // 实测 agy 口径：inputTokens 不含 cachedReadTokens（即使 cached <= input，低命中率也需还原总输入）。
+    assert_eq!(
+        normalize_input_tokens(Some(60_000), Some(40_000), None, Some(5_000), Some(105_000)),
+        Some(100_000)
+    );
+    assert_eq!(
+        normalize_input_tokens(
+            Some(216_892),
+            Some(2_360_262),
+            None,
+            Some(28_383),
+            Some(2_605_537)
+        ),
+        Some(2_577_154)
+    );
+    assert_eq!(
+        normalize_input_tokens(Some(20_000), Some(50_000), Some(10_000), Some(5_000), Some(85_000)),
+        Some(80_000)
+    );
+    // 若上游改为 inputTokens 已包含 cachedReadTokens，不应重复叠加。
+    assert_eq!(
+        normalize_input_tokens(Some(120), Some(80), None, Some(8), Some(128)),
+        Some(120)
+    );
+    assert_eq!(
+        normalize_input_tokens(Some(120), Some(0), None, Some(8), Some(128)),
+        Some(120)
+    );
 }

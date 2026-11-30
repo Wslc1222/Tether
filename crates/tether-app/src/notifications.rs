@@ -9,6 +9,7 @@ use tether_core::{PendingApproval, PendingUserQuestion, SessionEventKind};
 pub(crate) enum NotificationTarget {
     Session(String),
     BrainWeb(String),
+    Plugin(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub(crate) struct NotificationPayload {
 pub(crate) enum NotificationAction {
     OpenSession(String),
     OpenBrainWeb(String),
+    Plugin(String, String, serde_json::Value),
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -36,6 +38,9 @@ impl NotificationAction {
     fn from_user_info(kind: Option<&str>, id: Option<String>) -> Option<Self> {
         let id = id.filter(|id| !id.trim().is_empty())?;
         match kind? {
+            "plugin" => serde_json::from_str(&id)
+                .ok()
+                .map(|(owner, action, payload)| Self::Plugin(owner, action, payload)),
             SESSION_KIND => Some(Self::OpenSession(id)),
             BRAIN_WEB_KIND => Some(Self::OpenBrainWeb(id)),
             _ => None,
@@ -577,6 +582,7 @@ mod macos {
             content.setSound(Some(&UNNotificationSound::defaultSound()));
             if let Some(target) = target {
                 let (kind, id) = match target {
+                    NotificationTarget::Plugin(callback) => ("plugin", callback),
                     NotificationTarget::Session(id) => (SESSION_KIND, id),
                     NotificationTarget::BrainWeb(id) => (BRAIN_WEB_KIND, id),
                 };

@@ -821,14 +821,18 @@ impl Turn {
         usage: &Value,
         emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
     ) -> Result<(), RunnerError> {
-        // agy 的 inputTokens 已包含缓存读取，cachedReadTokens 是其中的命中量。
+        let raw_input = usage["inputTokens"].as_u64();
+        let cached_input = usage["cachedReadTokens"].as_u64();
+        let cache_write = usage["cachedWriteTokens"].as_u64();
+        let output = usage["outputTokens"].as_u64();
+        let total = usage["totalTokens"].as_u64();
         let last = TokenBreakdown {
-            input_tokens: usage["inputTokens"].as_u64(),
-            cached_input_tokens: usage["cachedReadTokens"].as_u64(),
-            cache_write_tokens: usage["cachedWriteTokens"].as_u64(),
-            output_tokens: usage["outputTokens"].as_u64(),
+            input_tokens: normalize_input_tokens(raw_input, cached_input, cache_write, output, total),
+            cached_input_tokens: cached_input,
+            cache_write_tokens: cache_write,
+            output_tokens: output,
             reasoning_tokens: usage["thoughtTokens"].as_u64(),
-            total_tokens: usage["totalTokens"].as_u64(),
+            total_tokens: total,
         };
         if last != TokenBreakdown::default() {
             self.usage.session_total = Some(match self.usage.session_total.take() {
@@ -937,6 +941,29 @@ impl Turn {
             _ => return Ok(()),
         };
         emit(RunnerEvent::Progress(kind))
+    }
+}
+
+fn normalize_input_tokens(
+    raw_input: Option<u64>,
+    cached_read: Option<u64>,
+    cached_write: Option<u64>,
+    output: Option<u64>,
+    total: Option<u64>,
+) -> Option<u64> {
+    let input = raw_input?;
+    let extra_cache = cached_read.unwrap_or(0).checked_add(cached_write.unwrap_or(0))?;
+    if extra_cache == 0 {
+        return Some(input);
+    }
+    // 实测 agy ACP 的 inputTokens 不含缓存读取（input + cachedRead + output == total），
+    // 按统一口径需补齐为总输入；若上游后续改为已包含口径（input + output == total），则不重复叠加。
+    let already_includes_cache = extra_cache <= input
+        && matches!((output, total), (Some(out), Some(tot)) if input.checked_add(out) == Some(tot));
+    if already_includes_cache {
+        Some(input)
+    } else {
+        input.checked_add(extra_cache)
     }
 }
 

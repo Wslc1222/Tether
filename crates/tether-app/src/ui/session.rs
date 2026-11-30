@@ -25,7 +25,7 @@ use gpui_kit::{
         button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{Enter, InputEvent, Textarea, TextareaState},
         label::Label,
-        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+        menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
         popover::Popover,
         tooltip::Tooltip,
         ActiveTheme, Disableable, Icon, Sizable,
@@ -45,11 +45,14 @@ use crate::{
     terminal,
 };
 
+use self::minimap::SessionViewport;
+
 use super::{
     icon_button,
     motion::{quiet_button, running_dot, HOVER},
     new_session::missing_composer_requirement,
     palette::Palette,
+    reading_position::ReadingAnchor,
     status_dot,
     toast::ToastKind,
     TetherWindow, View, CHROME_TOP, READING_WIDTH, SIDEBAR_WIDTH,
@@ -219,7 +222,7 @@ impl TetherWindow {
         let palette = Palette::current(cx);
         let selected = self.state.active().map(|row| &row.session);
         let selected_id = selected.map(|session| session.id.as_str());
-        let highlight_selection = self.conversation_visible() || self.view == View::BrainWeb;
+        let highlight_selection = self.conversation_visible();
         let pending_sessions: HashSet<_> = self
             .state
             .sessions
@@ -269,21 +272,12 @@ impl TetherWindow {
                     .map_or(&[][..], Vec::as_slice);
                 let collapsed = self.collapsed_workspaces.contains(id);
                 let activity = if collapsed {
-                    if sessions
-                        .iter()
-                        .any(|session| pending_approvals.contains(session.id.as_str()))
-                    {
-                        Some(("有会话待确认", palette.syntax_constant))
-                    } else if sessions
-                        .iter()
-                        .any(|session| session.status == SessionStatus::Running)
-                    {
-                        Some(("有会话运行中", palette.status_ok))
-                    } else if sessions.iter().any(|session| session.unread) {
-                        Some(("有未读会话", palette.accent))
-                    } else {
-                        None
-                    }
+                    workspace_activity_indicator(
+                        sessions,
+                        &pending_sessions,
+                        &pending_approvals,
+                        palette,
+                    )
                 } else {
                     None
                 };
@@ -539,7 +533,11 @@ impl TetherWindow {
             SessionStatus::Failed => "失败",
             SessionStatus::Cancelled => "已取消",
         };
-        let unread = if session.unread { "，未读" } else { "" };
+        let unread = if session.status == SessionStatus::Completed && session.unread {
+            "，未读"
+        } else {
+            ""
+        };
         let pending = if pending_question { "，待回答" } else { "" };
         let approval = if pending_approval { "，待确认" } else { "" };
         let label = format!(
@@ -628,11 +626,7 @@ impl TetherWindow {
                     .into_any_element(),
                 None => title.w_full().truncate().into_any_element(),
             });
-        let running =
-            (session.status == SessionStatus::Running).then(|| running_dot(palette.status_ok, cx));
-        let unread_dot = session
-            .unread
-            .then(|| status_dot(palette.md_link).debug_selector(|| "session-unread-dot".into()));
+        let indicator = session_indicator(session, pending_question, pending_approval);
         let show_actions = *hovered.read(cx) || menu_open;
         let show_brain = show_actions && Self::has_brain_source(session);
         let actions = show_actions.then(|| self.session_actions(session, menu_open, cx));
@@ -642,6 +636,38 @@ impl TetherWindow {
                 view.select_session(id.as_str(), window, cx)
             })
         };
+        let indicator_dot = indicator.map(|kind| {
+            let (selector, dot) = match kind {
+                SessionIndicator::WaitingQuestion => (
+                    "session-pending-question",
+                    running_dot(palette.status_warning, cx),
+                ),
+                SessionIndicator::WaitingApproval => (
+                    "session-pending-approval",
+                    running_dot(palette.status_warning, cx),
+                ),
+                SessionIndicator::Running => {
+                    ("session-running-dot", running_dot(palette.status_ok, cx))
+                }
+                SessionIndicator::Failed => (
+                    "session-failed-dot",
+                    status_dot(palette.status_error).into_any_element(),
+                ),
+                SessionIndicator::CompletedUnread => (
+                    "session-unread-dot",
+                    status_dot(palette.md_link).into_any_element(),
+                ),
+            };
+            h_flex()
+                .id("session-indicator")
+                .debug_selector(move || selector.into())
+                .size(px(13.))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .child(dot)
+                .on_click(select_session())
+        });
         let select = Button::new("select-session")
             .custom(ButtonCustomVariant::new(cx).foreground(palette.text_primary))
             .flex_1()
@@ -652,6 +678,9 @@ impl TetherWindow {
             .cursor_pointer()
             .accessibility_label(label)
             .toggled(selected)
+            .when(selected, |button| {
+                button.debug_selector(|| "session-row-selected".into())
+            })
             .child(
                 h_flex()
                     .debug_selector(|| format!("session-content:{id}"))
@@ -728,68 +757,27 @@ impl TetherWindow {
                 }
             }))
             .child(select)
-            .when(
-                pending_approval
-                    || pending_question
-                    || running.is_some()
-                    || session.unread
-                    || show_actions,
-                |row| {
-                    row.child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(5.))
-                            .pr(px(6.))
-                            .when(show_brain, |tail| {
-                                tail.child(
-                                    h_flex()
-                                        .id("brain-badge")
-                                        .debug_selector(|| format!("session-brain-badge:{id}"))
-                                        .child(Self::brain_badge_icon(px(13.), cx))
-                                        .on_click(select_session()),
-                                )
-                            })
-                            .when(pending_question, |tail| {
-                                tail.child(
-                                    div()
-                                        .id("pending-question")
-                                        .debug_selector(|| "session-pending-question".into())
-                                        .px(px(5.))
-                                        .rounded_full()
-                                        .bg(palette.accent.opacity(0.10))
-                                        .child(
-                                            Label::new("待回答")
-                                                .text_color(palette.accent)
-                                                .text_size(px(10.))
-                                                .line_height(px(14.)),
-                                        )
-                                        .on_click(select_session()),
-                                )
-                            })
-                            .when(pending_approval, |tail| {
-                                tail.child(
-                                    div()
-                                        .id("pending-approval")
-                                        .debug_selector(|| "session-pending-approval".into())
-                                        .px(px(5.))
-                                        .rounded_full()
-                                        .bg(palette.syntax_constant.opacity(0.11))
-                                        .child(
-                                            Label::new("待确认")
-                                                .text_color(palette.syntax_constant)
-                                                .text_size(px(10.))
-                                                .line_height(px(14.)),
-                                        )
-                                        .on_click(select_session()),
-                                )
-                            })
-                            .children(running)
-                            .children(unread_dot)
-                            .children(actions),
-                    )
-                },
-            )
+            .children(self.plugin_tags(&session.id, None, cx))
+            .when(indicator_dot.is_some() || show_actions, |row| {
+                row.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(5.))
+                        .pr(px(6.))
+                        .when(show_brain, |tail| {
+                            tail.child(
+                                h_flex()
+                                    .id("brain-badge")
+                                    .debug_selector(|| format!("session-brain-badge:{id}"))
+                                    .child(Self::brain_badge_icon(px(13.), cx))
+                                    .on_click(select_session()),
+                            )
+                        })
+                        .children(indicator_dot)
+                        .children(actions),
+                )
+            })
     }
 
     fn session_actions(
@@ -804,7 +792,10 @@ impl TetherWindow {
             .clone()
             .filter(|id| !id.is_empty());
         let disabled = self.runtime.is_none() || session.status == SessionStatus::Running;
-        let menu_key = SharedString::from(format!("session-menu:{id}:{disabled}:{external_id:?}"));
+        let entries = self.plugin_menu_entries(false);
+        let menu_key = SharedString::from(format!(
+            "session-menu:{id}:{disabled}:{external_id:?}:{entries:?}"
+        ));
         let view = cx.weak_entity();
         let menu_id = id.clone();
         Popover::new("session-popover")
@@ -867,6 +858,13 @@ impl TetherWindow {
                                 }
                             });
                         let menu = PopupMenu::build(window, cx, |menu, _, _| {
+                            let menu = super::plugin::append_plugin_menu(
+                                menu,
+                                &entries,
+                                serde_json::json!({"session_id":id.as_str()}),
+                                "session_menu",
+                                &view,
+                            );
                             menu.item(copy_item("复制会话 ID", AppIcon::Copy, id.as_str()))
                                 .when_some(external_id.as_deref(), |menu, native_id| {
                                     menu.item(copy_item(
@@ -1047,21 +1045,24 @@ impl TetherWindow {
         let Some(runtime) = &self.runtime else {
             return;
         };
-        let scroll = self
-            .state
-            .active()
-            .is_none_or(|row| row.session.id != id || row.session.unread);
-        if let Err(error) = self.state.select(runtime, id) {
-            self.toast(ToastKind::Warning, format!("打开会话失败：{error}"), cx);
-            return;
-        }
+        let switched = self.state.active().is_none_or(|row| row.session.id != id);
+        let unread = match self.state.select(runtime, id) {
+            Ok(unread) => unread,
+            Err(error) => {
+                self.toast(ToastKind::Warning, format!("打开会话失败：{error}"), cx);
+                return;
+            }
+        };
         if let Some(row) = self.state.active() {
             self.collapsed_workspaces.remove(&row.session.workspace_id);
         }
-        self.show_view(View::Command, window, cx);
-        if scroll {
-            self.timeline_scroll.scroll_to_bottom();
+        if unread {
+            self.record_session_reading_anchor(id, ReadingAnchor::Latest);
         }
+        if switched || unread {
+            self.session_viewports.remove(id);
+        }
+        self.show_view(View::Command, window, cx);
     }
 
     pub(super) fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1076,11 +1077,28 @@ impl TetherWindow {
 
     pub(super) fn conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.prepare_question_draft(window, cx);
-        self.turn_minimap
-            .reset_for(self.state.active().map(|row| row.session.id.as_str()));
+        let viewport = self.state.active().map(|row| {
+            let id = &row.session.id;
+            self.session_viewports
+                .entry(id.clone())
+                .or_insert_with(|| {
+                    SessionViewport::new(
+                        self.session_reading_anchors
+                            .get(id)
+                            .cloned()
+                            .unwrap_or(ReadingAnchor::Latest),
+                    )
+                })
+                .clone()
+        });
         let Some(id) = self.composer_id().filter(|_| self.runtime.is_some()) else {
             return self.empty_console(cx);
         };
+        let timeline_scroll = viewport
+            .as_ref()
+            .map_or_else(ScrollHandle::new, |viewport| {
+                viewport.timeline_scroll.clone()
+            });
         let row = self.state.active();
         let session = row.map(|row| &row.session);
         let runner = self.composer_runner(id);
@@ -1132,6 +1150,11 @@ impl TetherWindow {
         let starts = session_turn_starts(all_events);
         let total_turns = starts.len();
         let show_minimap = total_turns >= 2;
+        let (visible_turns, target_turn, tail_padding) = viewport
+            .as_ref()
+            .map_or((visible_turns, None, px(0.)), |viewport| {
+                viewport.prepare(all_events, &starts, visible_turns)
+            });
         let (events, earlier_turns) = recent_session_events(all_events, &starts, visible_turns);
         let mut turn_starts = starts[earlier_turns..].iter().copied().peekable();
         let first_event = all_events.len() - events.len();
@@ -1139,12 +1162,16 @@ impl TetherWindow {
         let mut has_reply = false;
         let latest_request = events.last().and_then(|event| event.request_id.as_deref());
         let mut items = Vec::new();
+        let message_menu = std::rc::Rc::new(self.plugin_menu_entries(true));
         let mut remaining = events;
         while let Some((event, rest)) = remaining.split_first() {
             let index = events.len() - remaining.len();
-            if show_minimap && turn_starts.next_if_eq(&(first_event + index)).is_some() {
+            if turn_starts.next_if_eq(&(first_event + index)).is_some() {
                 // 连续的思考与工具调用可能合并成一个时间线条目。
-                turn_children.push(items.len() + usize::from(earlier_turns > 0));
+                turn_children.push((
+                    event.id.clone(),
+                    items.len() + usize::from(earlier_turns > 0),
+                ));
             }
             if index == 0
                 || events[index - 1].request_id != event.request_id
@@ -1158,23 +1185,78 @@ impl TetherWindow {
                 has_reply = true;
             }
             let live = running && event.request_id.as_deref() == latest_request;
-            if let Some(run) = process_run(remaining) {
+            let item = if let Some(run) = process_run(remaining) {
                 remaining = &remaining[run.events.len()..];
                 let at_tail = remaining.is_empty();
-                let item = if run.events.len() == 1 && run.thought_count == 1 {
+                if run.events.len() == 1 && run.thought_count == 1 {
                     self.process_item(event, live, at_tail, false, window, cx)
                 } else {
                     self.process_group(run, live, at_tail, window, cx)
-                };
-                items.push(item);
-                continue;
-            }
-            let position = EventPosition {
-                first: index == 0,
-                has_reply,
+                }
+            } else {
+                remaining = rest;
+                self.event(
+                    event,
+                    EventPosition {
+                        first: index == 0,
+                        has_reply,
+                    },
+                    workspace,
+                    cx,
+                )
             };
-            items.push(self.event(event, position, workspace, cx));
-            remaining = rest;
+            let item = if let Some(request) = event.request_id.as_deref().filter(|request| {
+                remaining
+                    .first()
+                    .and_then(|next| next.request_id.as_deref())
+                    != Some(*request)
+            }) {
+                let tags = self.plugin_tags(id, Some(request), cx);
+                item.when(!tags.is_empty(), |el| {
+                    el.child(h_flex().flex_wrap().gap_1().children(tags))
+                })
+            } else {
+                item
+            };
+            if message_menu.is_empty() {
+                items.push(item.into_any_element());
+            } else {
+                let view = cx.weak_entity();
+                let role = if matches!(event.kind, SessionEventKind::Prompt { .. }) {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                let payload =
+                    serde_json::json!({"session_id":id,"request_id":event.request_id,"role":role});
+                let key = SharedString::from(format!("message-menu/{}", event.id));
+                let entries = message_menu.clone();
+                let menu =
+                    move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
+                        let mut payload = payload.clone();
+                        payload["selected_text"] =
+                            gpui_kit::base::TextSelection::selected_text(window, cx).into();
+                        TetherWindow::clear_overlay_on_menu_release(view.clone(), key.clone(), cx);
+                        let _ = view.update(cx, |v, cx| v.set_overlay_open(key.clone(), true, cx));
+                        super::plugin::append_plugin_menu(
+                            menu,
+                            &entries,
+                            payload,
+                            "message_menu",
+                            &view,
+                        )
+                    };
+                let actions = icon_button("message-actions", AppIcon::Ellipsis, "更多消息操作")
+                    .dropdown_menu(menu.clone());
+                let item = item.group("plugin-message").child(
+                    h_flex()
+                        .justify_end()
+                        .invisible()
+                        .group_hover("plugin-message", |el| el.visible())
+                        .child(actions),
+                );
+                items.push(item.context_menu(menu).into_any_element());
+            }
         }
         let stop = || {
             icon_button("stop-prompt", AppIcon::Square, "停止")
@@ -1300,6 +1382,9 @@ impl TetherWindow {
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.session_turn_limits
                                 .insert(session_id.clone(), visible_turns + SESSION_TURN_PAGE);
+                            if let Some(viewport) = view.session_viewports.get(&session_id) {
+                                viewport.browse_history();
+                            }
                             cx.notify();
                         })),
                 )
@@ -1326,22 +1411,26 @@ impl TetherWindow {
                     .text_sm()
                     .text_color(cx.theme().danger)
             }))
-            .when(show_minimap, |timeline| {
-                self.turn_minimap.measure_timeline(
+            .child(div().pt_4().child(div().h(tail_padding)));
+        let timeline_content =
+            timeline_content.when_some(viewport.as_ref(), |timeline, viewport| {
+                viewport.measure_timeline(
                     timeline,
                     turn_children,
                     earlier_turns..total_turns,
-                    &self.timeline_scroll,
+                    target_turn,
+                    id,
                     cx,
                 )
             });
+        let minimap = viewport.as_ref().filter(|_| show_minimap);
         let view = cx.entity().downgrade();
         let toast = self.toast_element(false, window, cx);
         let timeline = v_flex().relative().flex_1().min_h_0();
         #[cfg(target_os = "macos")]
         let timeline = timeline.child({
             let host = self.embed_webviews.clone();
-            let scroll = self.timeline_scroll.clone();
+            let scroll = timeline_scroll.clone();
             gpui_kit::canvas(
                 |_, _, _| (),
                 move |_, (), _, _| {
@@ -1372,7 +1461,7 @@ impl TetherWindow {
                 timeline
                     .child(
                         div()
-                            .id("timeline")
+                            .id(SharedString::from(format!("timeline:{id}")))
                             .track_focus(&self.timeline_focus)
                             .debug_selector(|| "timeline".into())
                             .flex_1()
@@ -1380,14 +1469,16 @@ impl TetherWindow {
                             .px_6()
                             .when(show_minimap, |timeline| timeline.pl(px(36.)))
                             .pt_5()
-                            .pb_4()
                             .overflow_y_scroll()
-                            .track_scroll(&self.timeline_scroll)
+                            .track_scroll(&timeline_scroll)
                             .child(timeline_content),
                     )
-                    .children(show_minimap.then(|| {
-                        let turns = minimap::turn_minimap_items(all_events, &starts, earlier_turns);
-                        self.turn_minimap.rail(id, turns, palette, window, cx)
+                    .children(minimap.map(|viewport| {
+                        let turns = minimap::turn_minimap_items(all_events, &starts, earlier_turns)
+                            .into_iter()
+                            .zip(starts.iter().map(|&start| all_events[start].id.as_str()))
+                            .collect();
+                        viewport.rail(id, turns, palette, window, cx)
                     })),
             )
             .child(
@@ -1798,7 +1889,9 @@ impl TetherWindow {
                     state.set_value("", window, cx);
                     state.focus(window, cx);
                 });
-                self.timeline_scroll.scroll_to_bottom();
+                if let Some(viewport) = self.session_viewports.get(&session_id) {
+                    viewport.scroll_to_latest();
+                }
                 cx.notify();
             }
             Err(error) => self.toast(ToastKind::Warning, format!("发送失败：{error}"), cx),
@@ -1862,7 +1955,6 @@ impl TetherWindow {
                 images,
             } => self
                 .prompt(&event.id, sender, text, images, workspace, cx)
-                .when(!position.first, |el| el.mt_4())
                 .into_any_element(),
             SessionEventKind::AssistantDelta { text } => self
                 .markdown(&event.id, text, workspace, cx)
@@ -1924,6 +2016,13 @@ impl TetherWindow {
         };
         div()
             .id(SharedString::from(event.id.clone()))
+            .when(
+                matches!(event.kind, SessionEventKind::Prompt { .. }),
+                |el| {
+                    el.when(!position.first, |el| el.mt_4())
+                        .debug_selector(|| format!("turn-prompt:{}", event.id))
+                },
+            )
             .child(content)
     }
 
@@ -1971,14 +2070,18 @@ impl TetherWindow {
                 let key = format!("prompt:{id}");
                 let expanded = self.expanded_events.contains(&key);
                 let excerpt = collapsed_prompt_excerpt(text);
-                let source = self.bridge.display_name(sender).map_or_else(
-                    || {
-                        origin_label(&SessionOrigin::Brain {
-                            brain_id: sender.to_owned(),
-                        })
-                    },
-                    str::to_owned,
-                );
+                let plugin = sender.strip_prefix("plugin:");
+                let source = match plugin {
+                    Some(id) => format!("插件 {id}"),
+                    None => self.bridge.display_name(sender).map_or_else(
+                        || {
+                            origin_label(&SessionOrigin::Brain {
+                                brain_id: sender.to_owned(),
+                            })
+                        },
+                        str::to_owned,
+                    ),
+                };
                 el.w_full()
                     .relative()
                     .rounded(px(10.))
@@ -2004,7 +2107,9 @@ impl TetherWindow {
                             .w_full()
                             .gap_2()
                             .min_h(px(24.))
-                            .child(Self::brain_badge_icon(px(13.), cx))
+                            .when(plugin.is_none(), |row| {
+                                row.child(Self::brain_badge_icon(px(13.), cx))
+                            })
                             .child(
                                 Label::new(source)
                                     .text_size(px(12.))
@@ -2579,4 +2684,74 @@ fn summary_line(text: &str) -> Option<&str> {
     text.lines()
         .map(|line| line.trim().trim_matches(['#', '*', '_', '`', ' ']))
         .find(|line| !line.is_empty())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionIndicator {
+    WaitingQuestion,
+    WaitingApproval,
+    Running,
+    Failed,
+    CompletedUnread,
+}
+
+impl SessionIndicator {
+    fn priority(self) -> u8 {
+        match self {
+            Self::WaitingQuestion => 0,
+            Self::WaitingApproval => 1,
+            Self::Running => 2,
+            Self::Failed => 3,
+            Self::CompletedUnread => 4,
+        }
+    }
+
+    fn workspace_activity(self, palette: Palette) -> (&'static str, Hsla) {
+        match self {
+            Self::WaitingQuestion => ("有会话待回答", palette.status_warning),
+            Self::WaitingApproval => ("有会话待确认", palette.status_warning),
+            Self::Running => ("有会话运行中", palette.status_ok),
+            Self::Failed => ("有会话执行错误", palette.status_error),
+            Self::CompletedUnread => ("有已完成未读会话", palette.md_link),
+        }
+    }
+}
+
+fn session_indicator(
+    session: &Session,
+    pending_question: bool,
+    pending_approval: bool,
+) -> Option<SessionIndicator> {
+    if pending_question {
+        Some(SessionIndicator::WaitingQuestion)
+    } else if pending_approval {
+        Some(SessionIndicator::WaitingApproval)
+    } else if session.status == SessionStatus::Running {
+        Some(SessionIndicator::Running)
+    } else if session.status == SessionStatus::Failed {
+        Some(SessionIndicator::Failed)
+    } else if session.status == SessionStatus::Completed && session.unread {
+        Some(SessionIndicator::CompletedUnread)
+    } else {
+        None
+    }
+}
+
+fn workspace_activity_indicator(
+    sessions: &[&Session],
+    pending_questions: &HashSet<&str>,
+    pending_approvals: &HashSet<&str>,
+    palette: Palette,
+) -> Option<(&'static str, Hsla)> {
+    sessions
+        .iter()
+        .filter_map(|session| {
+            session_indicator(
+                session,
+                pending_questions.contains(session.id.as_str()),
+                pending_approvals.contains(session.id.as_str()),
+            )
+        })
+        .min_by_key(|indicator| indicator.priority())
+        .map(|indicator| indicator.workspace_activity(palette))
 }

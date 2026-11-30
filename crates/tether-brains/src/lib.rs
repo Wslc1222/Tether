@@ -16,7 +16,8 @@ pub use grok::GrokBrainAdapter;
 pub use keychain::{MacOsKeychainStore, MemorySecretStore, SecretStore};
 pub use manager::{
     BrainConfig, BrainConfigField, BrainConfigFieldKind, BrainConfigSnapshot, BrainConfigValue,
-    BrainDescriptor, BrainManager, BrainWebNotification, BrainWebPresentation,
+    BrainConnectCallback, BrainDescriptor, BrainDisconnectCallback, BrainManager,
+    BrainWebNotification, BrainWebPresentation, DynamicBrainAdapter, WebOnlyBrainAdapter,
 };
 
 use async_trait::async_trait;
@@ -63,7 +64,7 @@ pub struct BrainStatus {
 /// 统一大脑适配器契约：未来从 Dot 切换到 Grok Bot（或同时启用）均实现此 Trait。
 #[async_trait]
 pub trait BrainAdapter: Send + Sync {
-    fn descriptor(&self) -> &'static BrainDescriptor;
+    fn descriptor(&self) -> &BrainDescriptor;
     fn subscribe_status(&self) -> watch::Receiver<BrainStatus>;
 
     fn status(&self) -> BrainStatus {

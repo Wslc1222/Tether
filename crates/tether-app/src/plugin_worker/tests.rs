@@ -16,6 +16,90 @@ const ID: &str = "bridge-test";
 const WAIT: Duration = Duration::from_secs(5);
 
 #[tokio::test]
+async fn stopped_plugin_stays_disabled_until_started_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    // 旧版设置只含清单声明的字段。
+    fs::write(&path, r#"{"usage-panel":{"show_footer":false}}"#).unwrap();
+    let open = || {
+        let path = path.clone();
+        let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+        PluginWorker::start(Arc::new(runtime), None, move |runtime, bridge| {
+            Ok(PluginHost::discover_in_with_settings_and_bridge(
+                runtime,
+                [concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")],
+                tether_plugins::settings::PluginSettingsStore::new(
+                    &path,
+                    Arc::new(tether_plugins::settings::MemorySecretStore::default()),
+                ),
+                bridge,
+            ))
+        })
+        .unwrap()
+    };
+    let manage = async |worker: &PluginWorker, operation| {
+        timeout(WAIT, worker.manage(operation).unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let check = async |app: &mut PluginStartup, scan, enabled| {
+        let catalog = timeout(WAIT, app.updates.wait_for(|catalog| catalog.scan == scan))
+            .await
+            .unwrap()
+            .unwrap();
+        let example = &catalog.plugins["hello-status"];
+        assert_eq!(example.enabled, enabled);
+        assert_eq!(
+            example.state,
+            if enabled {
+                PluginState::Running
+            } else {
+                PluginState::Stopped
+            }
+        );
+        assert_eq!(example.pid.is_some(), enabled);
+        assert_eq!(catalog.plugins["usage-panel"].state, PluginState::Running);
+        assert_eq!(
+            catalog.plugins["usage-panel"].settings_values["show_footer"],
+            false
+        );
+    };
+    let close = |app: PluginStartup| {
+        drop(app.worker);
+        app.stopped.recv_timeout(WAIT).unwrap();
+    };
+
+    let mut app = open();
+    check(&mut app, 1, true).await;
+    let id = "hello-status".to_owned();
+    manage(&app.worker, PluginOperation::SetEnabled(id.clone(), false))
+        .await
+        .unwrap();
+    let catalog = timeout(
+        WAIT,
+        app.updates.wait_for(|c| !c.plugins["hello-status"].enabled),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(catalog.plugins["hello-status"].state, PluginState::Running);
+    drop(catalog);
+    close(app);
+
+    let mut app = open();
+    check(&mut app, 1, false).await;
+    manage(&app.worker, PluginOperation::SetEnabled(id, true))
+        .await
+        .unwrap();
+    close(app);
+
+    let mut app = open();
+    check(&mut app, 1, true).await;
+    close(app);
+}
+
+#[tokio::test]
 async fn worker_bridges_real_slot_renders_actions_and_session_events_and_cleans_up() {
     let directory = tempfile::tempdir().unwrap();
     let plugin_dir = directory.path().join(ID);
@@ -23,13 +107,13 @@ async fn worker_bridges_real_slot_renders_actions_and_session_events_and_cleans_
     fs::write(
         plugin_dir.join("plugin.toml"),
         r#"
-protocol_version = 1
+protocol_version = 3
 id = "bridge-test"
 name = "桥接测试"
 version = "1.0"
 entry = "python3 main.py"
 slots = ["right_panel"]
-permissions = ["read_sessions", "read_session_content", "ui_effects"]
+subscribe = ["session_events"]
 [entries]
 composer_footer = true
 "#,
@@ -44,22 +128,23 @@ import sys
 from pathlib import Path
 
 def render(text):
-    print(json.dumps({'type': 'render', 'slot': 'right_panel',
-                      'root': {'kind': 'text', 'value': text}}), flush=True)
-    print(json.dumps({'type': 'set_status_items',
-                      'items': [{'id': 'count', 'label': text}]}), flush=True)
+    notify('ui.render', slot='right_panel', root={'kind':'text','value':text})
+    notify('ui.set_status_items', items=[{'id':'count','label':text}])
+
+def notify(event, **params):
+    print(json.dumps(dict(event=event,params=params)),flush=True)
 
 for raw in sys.stdin:
-    msg = json.loads(raw)
-    if msg['type'] == 'init':
+    frame = json.loads(raw)
+    event, msg = frame.get('event'), frame.get('params', {})
+    if event == 'host.init':
         render(Path('version.txt').read_text())
-    elif msg['type'] == 'action':
+    elif event == 'ui.action':
         render(msg['action_id'] + ': ' + msg['payload']['value'])
-        print(json.dumps({'type': 'ui_effect', 'effect': {'type': 'toast',
-                          'message': msg['source'] + ':' + msg['slot'], 'tone': 'info'}}), flush=True)
-    elif msg['type'] == 'session_event' and msg['event']['kind']['type'] == 'prompt':
+        print(json.dumps(dict(id='toast-1',method='app.toast',params={'message':msg['source']+':'+msg['slot']})),flush=True)
+    elif event == 'core.session_event' and msg['event']['kind']['type'] == 'prompt':
         render(msg['event']['kind']['text'])
-    elif msg['type'] == 'shutdown':
+    elif event == 'host.shutdown':
         with open('shutdowns.txt', 'a') as file:
             file.write(f'{os.getpid()}\n')
         break
@@ -76,15 +161,16 @@ for raw in sys.stdin:
         worker,
         mut updates,
         stopped,
-        effects,
-    } = PluginWorker::start(runtime.clone(), move |runtime| {
-        Ok(PluginHost::discover_in_with_settings(
+        calls,
+    } = PluginWorker::start(runtime.clone(), None, move |runtime, bridge| {
+        Ok(PluginHost::discover_in_with_settings_and_bridge(
             runtime,
             [&root],
             tether_plugins::settings::PluginSettingsStore::new(
                 root.join("settings.json"),
                 Arc::new(settings()),
             ),
+            bridge,
         ))
     })
     .unwrap();
@@ -105,11 +191,11 @@ for raw in sys.stdin:
         .unwrap();
     timeout(WAIT, reply).await.unwrap().unwrap().unwrap();
     wait_for_render(&mut updates, "echo: 操作文本").await;
-    let (plugin_id, effect) = timeout(WAIT, effects.recv()).await.unwrap().unwrap();
-    assert_eq!(plugin_id, ID);
-    assert!(
-        matches!(effect, PluginUiEffect::Toast { message, .. } if message == "status_item:right_panel")
-    );
+    let call = timeout(WAIT, calls.recv()).await.unwrap().unwrap();
+    assert_eq!(call.plugin, ID);
+    assert_eq!(call.method, "app.toast");
+    assert_eq!(call.params["message"], "status_item:right_panel");
+    call.reply.send(Ok(json!({}))).unwrap();
 
     runtime.register_runner(Arc::new(TestRunner));
     let workspace = runtime
@@ -130,23 +216,12 @@ for raw in sys.stdin:
         .unwrap();
     wait_for_render(&mut updates, "来自运行时的事件").await;
 
-    fs::write(plugin_dir.join("version.txt"), "热重载后").unwrap();
-    let reply = worker.manage(PluginOperation::Reload(ID.into())).unwrap();
-    timeout(WAIT, reply).await.unwrap().unwrap().unwrap();
-    let reloaded = wait_for_render(&mut updates, "热重载后").await;
-    assert_eq!(reloaded.state, PluginState::Running);
-    assert_eq!(reloaded.restart_count, 1);
-    assert_ne!(initial.pid, reloaded.pid);
-
     drop(worker);
     stopped.recv_timeout(WAIT).unwrap();
     let shutdowns = fs::read_to_string(plugin_dir.join("shutdowns.txt")).unwrap();
     assert_eq!(
         shutdowns.lines().collect::<Vec<_>>(),
-        [
-            initial.pid.unwrap().to_string(),
-            reloaded.pid.unwrap().to_string()
-        ]
+        [initial.pid.unwrap().to_string()]
     );
 }
 
@@ -207,4 +282,65 @@ impl AgentRunner for TestRunner {
     fn terminal_handoff_command(&self, _: &str) -> Option<String> {
         None
     }
+}
+
+#[tokio::test]
+async fn desktop_bridge_registers_brains_and_routes_config_and_lifecycle() {
+    use tether_brains::{BrainAdapter, BrainConnectionState, MemorySecretStore};
+    let directory = tempfile::tempdir().unwrap();
+    let manager = Arc::new(
+        BrainManager::open(
+            directory.path().join("brains.json"),
+            Arc::new(MemorySecretStore::default()),
+            Vec::<Arc<dyn BrainAdapter>>::new(),
+        )
+        .unwrap(),
+    );
+    let (calls, _) = unbounded();
+    let bridge = DesktopBridge {
+        manager: Some(manager.clone()),
+        calls,
+    };
+    let spec = serde_json::from_value(json!({
+        "id":"sample","display_name":"动态大脑","web_url":"https://example.invalid",
+        "fields":[{"id":"port","kind":"port","label":"端口","default":"42"},{"id":"token","label":"密钥","secret":true}]
+    })).unwrap();
+    let mut registry = manager.subscribe_adapters();
+    bridge
+        .register_plugin_brain("owner", spec, None, None)
+        .unwrap();
+    registry.changed().await.unwrap();
+    let list = bridge
+        .call_brains("owner", "brains.list", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(list["brains"][0]["display_name"], "动态大脑");
+    let params = json!({"brain_id":"sample","values":{"token":"测试值","port":43}});
+    bridge
+        .call_brains("owner", "brains.set_config", params)
+        .await
+        .unwrap();
+    let brain = json!({"brain_id":"sample"});
+    let config = bridge
+        .call_brains("owner", "brains.get_config", brain.clone())
+        .await
+        .unwrap();
+    assert_eq!(config["values"], json!({"port":43}));
+    assert_eq!(config["configured_secrets"], json!(["token"]));
+    bridge
+        .call_brains("owner", "brains.connect", brain.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.statuses()[0].state,
+        BrainConnectionState::LocalReady
+    );
+    bridge
+        .call_brains("owner", "brains.disconnect", brain)
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.statuses()[0].state,
+        BrainConnectionState::Disconnected
+    );
 }

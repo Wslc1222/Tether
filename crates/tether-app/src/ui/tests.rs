@@ -2,6 +2,7 @@ use gpui_kit::{
     component::{Theme, ThemeMode},
     point, px, rgb, size, Hsla, MouseButton, TestAppContext, VisualTestContext,
 };
+use std::borrow::Cow;
 use tether_brains::BrainDescriptor;
 use tether_core::FollowUpMode;
 
@@ -90,7 +91,7 @@ fn initial_view_uses_command_by_default_and_recognizes_navigation_pages() {
 
 #[test]
 fn rail_reorder_inserts_into_the_target_slot() {
-    use View::{BrainWeb, Command, Plugins, Settings};
+    use super::BuiltInRailView::{BrainWeb, Command, Plugins, Settings};
 
     for (dragged, slot, expected) in [
         (Command, 2, [BrainWeb, Plugins, Command]),
@@ -107,7 +108,7 @@ fn rail_reorder_inserts_into_the_target_slot() {
 
 #[test]
 fn rail_order_round_trips_and_repairs_saved_slots() {
-    use View::{BrainWeb, Command, Plugins};
+    use super::BuiltInRailView::{BrainWeb, Command, Plugins};
 
     let order = [BrainWeb, Command, Plugins];
     let serialized = serialize_rail_order(order);
@@ -241,18 +242,18 @@ fn rail_drag_reorders_fixed_slots_and_preserves_click_navigation(cx: &mut TestAp
 #[gpui_kit::test]
 fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAppContext) {
     const FIRST: BrainDescriptor = BrainDescriptor {
-        id: "test-brain-a",
-        display_name: "测试大脑 A",
-        web_url: Some("https://example.invalid/"),
+        id: Cow::Borrowed("test-brain-a"),
+        display_name: Cow::Borrowed("测试大脑 A"),
+        web_url: Some(Cow::Borrowed("https://example.invalid/")),
         web_presentation: None,
         web_notification: None,
-        fields: &[],
+        fields: Cow::Borrowed(&[]),
     };
     static BRAINS: [BrainDescriptor; 2] = [
         FIRST,
         BrainDescriptor {
-            id: "test-brain-b",
-            display_name: "测试大脑 B",
+            id: Cow::Borrowed("test-brain-b"),
+            display_name: Cow::Borrowed("测试大脑 B"),
             ..FIRST
         },
     ];
@@ -282,7 +283,7 @@ fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAp
     let notify = |visual: &mut VisualTestContext, brain: &BrainDescriptor| {
         sender
             .try_send(WebNotificationEvent {
-                brain_id: brain.id.into(),
+                brain_id: brain.id.to_string(),
                 title: None,
                 body: None,
             })
@@ -330,20 +331,20 @@ fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAp
     notify(&mut visual, first);
     assert_unread(&mut visual, &[]);
     notify(&mut visual, second);
-    assert_unread(&mut visual, &[second.id]);
+    assert_unread(&mut visual, &[second.id.as_ref()]);
 
     let command = visual.debug_bounds("rail-item:command").unwrap();
     visual.simulate_click(command.center(), Default::default());
     notify(&mut visual, first);
-    assert_unread(&mut visual, &[first.id, second.id]);
+    assert_unread(&mut visual, &[first.id.as_ref(), second.id.as_ref()]);
     let item = visual.debug_bounds(BRAIN_WEB_ITEM).unwrap();
     visual.simulate_click(item.center(), Default::default());
     redraw(&mut visual);
-    assert_unread(&mut visual, &[second.id]);
+    assert_unread(&mut visual, &[second.id.as_ref()]);
 
     handle
         .update(&mut visual, |view, window, cx| {
-            view.select_brain_web(second.id, window, cx);
+            view.select_brain_web(second.id.as_ref(), window, cx);
         })
         .unwrap();
     redraw(&mut visual);
@@ -352,17 +353,17 @@ fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAp
     visual.deactivate_window();
     notify(&mut visual, first);
     notify(&mut visual, second);
-    assert_unread(&mut visual, &[first.id, second.id]);
+    assert_unread(&mut visual, &[first.id.as_ref(), second.id.as_ref()]);
     visual.update(|window, _| window.activate_window());
     redraw(&mut visual);
-    assert_unread(&mut visual, &[first.id]);
+    assert_unread(&mut visual, &[first.id.as_ref()]);
 
     visual.deactivate_window();
     notify(&mut visual, second);
     handle
         .update(&mut visual, |view, window, cx| {
             view.open_notification(
-                NotificationAction::OpenBrainWeb(second.id.into()),
+                NotificationAction::OpenBrainWeb(second.id.to_string()),
                 window,
                 cx,
             );
@@ -370,7 +371,7 @@ fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAp
         })
         .unwrap();
     redraw(&mut visual);
-    assert_unread(&mut visual, &[first.id]);
+    assert_unread(&mut visual, &[first.id.as_ref()]);
 }
 
 #[cfg(target_os = "macos")]
@@ -392,9 +393,9 @@ mod macos {
     ) {
         let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
         let (sent, _) = mpsc::channel();
-        let runner = TestRunner(sent);
+        let runner = Arc::new(TestRunner(sent));
         let runner_id = runner.id();
-        runtime.register_runner(Arc::new(runner));
+        runtime.register_runner(runner.clone());
         let directory = tempfile::tempdir().unwrap();
         let workspace = runtime
             .add_workspace(directory.path(), AccessMode::ReadOnly)
@@ -492,6 +493,10 @@ fn settings_anchors_align_cards_and_permission_segments_update_the_runtime(
     draw(&mut visual);
     let nav = visual.debug_bounds("settings-nav-general").unwrap();
     let scroll = visual.debug_bounds("settings-sections").unwrap();
+    let sidebar = visual.debug_bounds("settings-sidebar").unwrap();
+    assert_eq!(sidebar.left(), px(super::RAIL_WIDTH));
+    assert_eq!(sidebar.size.width, px(super::SIDEBAR_WIDTH));
+    assert_eq!(scroll.left(), sidebar.right());
     assert!(scroll.size.width > px(350.));
     for (nav_selector, card_selector, expected) in [
         (
@@ -516,6 +521,7 @@ fn settings_anchors_align_cards_and_permission_segments_update_the_runtime(
         ),
     ] {
         let target = visual.debug_bounds(nav_selector).unwrap().center();
+        assert!(sidebar.contains(&target));
         visual.simulate_click(target, Default::default());
         draw(&mut visual);
         handle

@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS session_events (
     timestamp_ms INTEGER NOT NULL,
     kind TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS session_events_request ON session_events(session_id, request_id, sequence);
 CREATE INDEX IF NOT EXISTS session_events_order ON session_events(session_id, sequence);
 ";
 
@@ -80,6 +81,7 @@ const HAS_BRAIN_PROMPT: &str = "EXISTS(
     SELECT 1 FROM session_events e
     WHERE e.session_id = sessions.id
       AND json_extract(e.kind, '$.type') = 'prompt'
+      AND COALESCE(json_extract(e.kind, '$.sender'), '') NOT GLOB 'plugin:*'
       AND lower(trim(COALESCE(json_extract(e.kind, '$.sender'), ''),
           char(9, 10, 11, 12, 13, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196,
                8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)))
@@ -195,27 +197,7 @@ impl SqliteStore {
     }
 
     pub fn create_session(&self, session: &Session) -> Result<(), StoreError> {
-        self.db.execute(
-            &format!(
-                "INSERT INTO sessions ({SESSION_COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
-            ),
-            params![
-                session.id,
-                session.title,
-                session.workspace_id,
-                session.runner_id,
-                serde_json::to_string(&session.origin)?,
-                status_text(session.status),
-                session.external_session_id,
-                session.model,
-                session.thinking_level,
-                session.unread,
-                session.created_at_ms,
-                session.updated_at_ms,
-            ],
-        )?;
-        Ok(())
+        insert_session(&self.db, session)
     }
 
     pub fn update_session(&self, session: &Session) -> Result<bool, StoreError> {
@@ -398,6 +380,30 @@ fn write_session_update(db: &Connection, session: &Session) -> Result<bool, Stor
             session.updated_at_ms,
         ],
     )? != 0)
+}
+
+fn insert_session(db: &Connection, session: &Session) -> Result<(), StoreError> {
+    db.execute(
+        &format!(
+            "INSERT INTO sessions ({SESSION_COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+        ),
+        params![
+            session.id,
+            session.title,
+            session.workspace_id,
+            session.runner_id,
+            serde_json::to_string(&session.origin)?,
+            status_text(session.status),
+            session.external_session_id,
+            session.model,
+            session.thinking_level,
+            session.unread,
+            session.created_at_ms,
+            session.updated_at_ms,
+        ],
+    )?;
+    Ok(())
 }
 
 fn insert_event(db: &Connection, event: &SessionEvent) -> Result<(), StoreError> {

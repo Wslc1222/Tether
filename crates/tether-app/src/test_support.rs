@@ -96,7 +96,7 @@ impl QuestionFixture {
             answers: sender,
         });
         let runner_id = runner.id();
-        runtime.register_runner(runner);
+        runtime.register_runner(runner.clone());
         let session = runtime
             .create_session(
                 &workspace.id,

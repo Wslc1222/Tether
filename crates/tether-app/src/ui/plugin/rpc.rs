@@ -1,0 +1,399 @@
+use super::settings::{PluginSettingsForm, SettingsInput};
+use super::*;
+use crate::{
+    notifications::{NotificationPayload, NotificationTarget},
+    plugin_worker::AppCall,
+    ui::View,
+};
+use gpui_kit::base::FocusTrapElement;
+use tether_plugins::{DialogSpec, PluginAppState, PluginTheme, RpcError, SettingKind};
+use tokio::sync::oneshot;
+
+pub(in crate::ui) struct Dialog {
+    spec: DialogSpec,
+    focus: FocusHandle,
+    return_focus: Option<FocusHandle>,
+    error: Option<String>,
+    pub(super) form: PluginSettingsForm,
+    reply: oneshot::Sender<Result<Value, RpcError>>,
+}
+
+impl TetherWindow {
+    pub(in crate::ui) fn plugin_app_state(&self, cx: &App) -> PluginAppState {
+        let session = self.state.active().map(|row| &row.session);
+        PluginAppState {
+            theme: if cx.theme().mode.is_dark() {
+                PluginTheme::Dark
+            } else {
+                PluginTheme::Light
+            },
+            active_view: Some(match &self.view {
+                View::Plugin(id) => format!("plugin:{id}"),
+                view => view.key().to_owned(),
+            }),
+            active_session_id: session.map(|s| s.id.clone()),
+            active_workspace_id: session
+                .map(|s| s.workspace_id.clone())
+                .or_else(|| self.draft_workspace().map(|w| w.id.clone())),
+        }
+    }
+
+    pub(super) fn handle_plugin_call(
+        &mut self,
+        call: AppCall,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let AppCall {
+            plugin,
+            method,
+            params,
+            reply,
+        } = call;
+        let string = |key: &str| {
+            params[key]
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params(format!("缺少字符串参数 {key}")))
+        };
+        if method == "ui.pick_path" {
+            let picker = cx.prompt_for_paths(PathPromptOptions {
+                files: params["files"].as_bool().unwrap_or(true),
+                directories: params["directories"].as_bool().unwrap_or(false),
+                multiple: params["multiple"].as_bool().unwrap_or(false),
+                prompt: params["prompt"].as_str().map(Into::into),
+            });
+            cx.spawn(async move |_, _| {
+                let result = picker
+                    .await
+                    .map_err(|e| RpcError::internal(e.to_string()))
+                    .and_then(|r| r.map_err(|e| RpcError::internal(e.to_string())));
+                let _ = reply.send(result.map(|paths| json!({"paths":paths.unwrap_or_default()})));
+            })
+            .detach();
+            return;
+        }
+        if method == "ui.show_dialog" {
+            if self.plugins.dialog.is_some() {
+                let _ = reply.send(Err(RpcError::unavailable("已有插件表单打开")));
+                return;
+            }
+            let spec = match serde_json::from_value(params.get("dialog").cloned().unwrap_or(params))
+            {
+                Ok(spec) => spec,
+                Err(e) => {
+                    let _ = reply.send(Err(RpcError::invalid_params(e.to_string())));
+                    return;
+                }
+            };
+            self.close_plugin_popover(cx);
+            let return_focus = window.focused(cx);
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            self.plugins.dialog = Some(Dialog {
+                spec,
+                focus,
+                return_focus,
+                error: None,
+                form: Default::default(),
+                reply,
+            });
+            self.set_overlay_open("plugin-dialog", true, cx);
+            cx.notify();
+            return;
+        }
+        if method == "app.open_in_terminal" {
+            let path = params["path"].as_str().map(std::path::PathBuf::from);
+            let Some(path) = path.filter(|p| p.is_absolute()) else {
+                let _ = reply.send(Err(RpcError::invalid_params("需要绝对路径")));
+                return;
+            };
+            let task = cx.background_spawn(async move {
+                std::process::Command::new("/usr/bin/open")
+                    .args(["-a", "Terminal"])
+                    .arg(path)
+                    .status()
+            });
+            cx.spawn(async move |_, _| {
+                let result = task
+                    .await
+                    .map_err(|e| RpcError::internal(e.to_string()))
+                    .and_then(|s| {
+                        if s.success() {
+                            Ok(json!({}))
+                        } else {
+                            Err(RpcError::internal("打开终端失败"))
+                        }
+                    });
+                let _ = reply.send(result);
+            })
+            .detach();
+            return;
+        }
+        let result = (|| {
+            match method.as_str() {
+                "app.get_state" => return Ok(json!(self.plugin_app_state(cx))),
+                "app.navigate" => {
+                    let target = string("view")?;
+                    let view = match target {
+                        "command" => View::Command,
+                        "brain_web" => View::BrainWeb,
+                        "plugins" => View::Plugins,
+                        "settings" => View::Settings,
+                        id => {
+                            let id = if id == "plugin" {
+                                params["plugin_id"].as_str().unwrap_or(&plugin)
+                            } else {
+                                id.strip_prefix("plugin:").unwrap_or(id)
+                            };
+                            self.plugins
+                                .cards
+                                .get(id)
+                                .filter(|c| {
+                                    c.startup_enabled
+                                        && c.snapshot.manifest.slots.contains(&PluginSlot::MainView)
+                                })
+                                .ok_or_else(|| RpcError::not_found("未找到目标视图"))?;
+                            View::Plugin(id.into())
+                        }
+                    };
+                    if view == View::Command {
+                        if let Some(id) = params["session_id"].as_str() {
+                            self.select_session(id, window, cx);
+                        }
+                    }
+                    self.show_view(view, window, cx);
+                }
+                "app.compose_draft" => {
+                    let text = string("text")?;
+                    let append = match params["mode"].as_str().unwrap_or("replace") {
+                        "replace" => false,
+                        "append" => true,
+                        _ => return Err(RpcError::invalid_params("无效草稿模式")),
+                    };
+                    self.show_view(View::Command, window, cx);
+                    let id = self
+                        .composer_id()
+                        .ok_or_else(|| RpcError::unavailable("当前没有可用的输入框"))?
+                        .to_owned();
+                    let input = self.draft(&id, window, cx);
+                    input.update(cx, |state, cx| {
+                        let value = if append {
+                            format!("{}{text}", state.value())
+                        } else {
+                            text.into()
+                        };
+                        state.set_value(value, window, cx);
+                    });
+                    if params["submit"].as_bool() == Some(true) {
+                        self.submit_prompt(window, cx);
+                    }
+                }
+                "app.toast" => {
+                    let kind = match params["tone"].as_str() {
+                        Some("success") => ToastKind::Success,
+                        Some("warning" | "danger" | "error") => ToastKind::Warning,
+                        _ => ToastKind::Info,
+                    };
+                    self.toast(kind, string("message")?.to_owned(), cx);
+                }
+                "app.notify" => {
+                    let callback = params["action_id"]
+                        .as_str()
+                        .map(|action| json!([plugin, action, params["payload"]]).to_string())
+                        .unwrap_or_default();
+                    if !self.notifications.enabled() {
+                        return Err(RpcError::unavailable("系统提醒已停用"));
+                    }
+                    self.notifications.send(NotificationPayload {
+                        title: string("title")?.into(),
+                        subtitle: params["subtitle"].as_str().map(str::to_owned),
+                        body: params["body"].as_str().unwrap_or_default().into(),
+                        target: NotificationTarget::Plugin(callback),
+                    });
+                }
+                "app.dismiss_popover" => {
+                    if self
+                        .plugins
+                        .popover
+                        .as_ref()
+                        .is_some_and(|(owner, _)| owner == &plugin)
+                    {
+                        self.close_plugin_popover(cx);
+                    }
+                }
+                "app.clipboard_read" => {
+                    return Ok(json!({"text":cx.read_from_clipboard().and_then(|item|item.text())}))
+                }
+                "app.clipboard_write" => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(string("text")?.to_owned()))
+                }
+                "app.open_url" => cx.open_url(string("url")?),
+                "app.open_path" => cx.open_with_system(std::path::Path::new(string("path")?)),
+                "app.reveal_in_finder" => cx.reveal_path(std::path::Path::new(string("path")?)),
+                _ => return Err(RpcError::not_found(method)),
+            }
+            Ok(json!({}))
+        })();
+        let _ = reply.send(result);
+    }
+
+    pub(in crate::ui) fn finish_plugin_dialog(
+        &mut self,
+        submitted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(dialog) = self.plugins.dialog.as_mut() else {
+            return false;
+        };
+        let mut values = serde_json::Map::new();
+        if submitted {
+            for field in &dialog.spec.fields {
+                let value = match dialog.form.inputs.get(&field.key) {
+                    Some((_, input)) => {
+                        let text = match input {
+                            SettingsInput::Line(s) => s.read(cx).value(),
+                            SettingsInput::Multiline(s) => s.read(cx).value(),
+                        };
+                        if field.kind == SettingKind::Number && !text.is_empty() {
+                            let Some(number) =
+                                text.parse().ok().and_then(serde_json::Number::from_f64)
+                            else {
+                                dialog.error = Some(format!("请填写有效的{}", field.label));
+                                cx.notify();
+                                return true;
+                            };
+                            Value::Number(number)
+                        } else {
+                            Value::String(text.to_string())
+                        }
+                    }
+                    None => dialog
+                        .form
+                        .choices
+                        .get(&field.key)
+                        .or(field.default.as_ref())
+                        .cloned()
+                        .unwrap_or(if field.kind == SettingKind::Boolean {
+                            Value::Bool(false)
+                        } else {
+                            Value::Null
+                        }),
+                };
+                if field.required
+                    && (value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty()))
+                {
+                    dialog.error = Some(format!("请填写{}", field.label));
+                    cx.notify();
+                    return true;
+                }
+                values.insert(field.key.clone(), value);
+            }
+        }
+        let dialog = self.plugins.dialog.take().unwrap();
+        if let Some(focus) = dialog.return_focus {
+            focus.focus(window, cx);
+        }
+        self.set_overlay_open("plugin-dialog", false, cx);
+        cx.notify();
+        let _ = dialog
+            .reply
+            .send(Ok(json!({"submitted":submitted,"values":values})));
+        true
+    }
+
+    pub(in crate::ui) fn plugin_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let dialog = self.plugins.dialog.as_mut()?;
+        let palette = Palette::current(cx);
+        let fields = dialog
+            .spec
+            .fields
+            .iter()
+            .map(|field| {
+                let opts =
+                    super::settings::field_options(field, &self.state, self.bridge.manager());
+                dialog
+                    .form
+                    .field(None, field, field.default.as_ref(), opts, window, cx)
+            })
+            .collect::<Vec<_>>();
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui_kit::black().opacity(0.35))
+                .child(
+                    v_flex()
+                        .id("plugin-dialog")
+                        .debug_selector(|| "plugin-dialog".into())
+                        .w(px(420.))
+                        .max_w_full()
+                        .max_h_full()
+                        .p_5()
+                        .gap_3()
+                        .rounded_lg()
+                        .shadow_lg()
+                        .bg(palette.surface_bg)
+                        .child(Label::new(dialog.spec.title.clone()).font_semibold())
+                        .children(dialog.spec.description.clone().map(Label::new))
+                        .children(
+                            dialog
+                                .error
+                                .clone()
+                                .map(|e| Label::new(e).text_sm().text_color(cx.theme().danger)),
+                        )
+                        .child(
+                            v_flex()
+                                .id("dialog-fields")
+                                .min_h_0()
+                                .gap_2()
+                                .overflow_y_scroll()
+                                .children(fields),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("cancel")
+                                        .debug_selector(|| "plugin-dialog-cancel".into())
+                                        .label(
+                                            dialog
+                                                .spec
+                                                .cancel_label
+                                                .clone()
+                                                .unwrap_or_else(|| "取消".into()),
+                                        )
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.finish_plugin_dialog(false, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("submit")
+                                        .debug_selector(|| "plugin-dialog-submit".into())
+                                        .primary()
+                                        .label(
+                                            dialog
+                                                .spec
+                                                .submit_label
+                                                .clone()
+                                                .unwrap_or_else(|| "确定".into()),
+                                        )
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.finish_plugin_dialog(true, window, cx);
+                                        })),
+                                ),
+                        )
+                        .focus_trap("plugin-dialog-focus", &dialog.focus),
+                ),
+        )
+    }
+}

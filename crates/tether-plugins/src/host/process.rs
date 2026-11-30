@@ -1,8 +1,21 @@
 use super::{PluginChange, PluginState, PluginView, LOG_MESSAGE_BYTES};
-use crate::{HostToPlugin, PluginManifest, PluginPermission, PluginToHost, RefreshTarget};
-use std::collections::BTreeSet;
-use std::{future::Future, io, path::Path, process::Stdio, sync::Arc, time::Duration};
-use tether_core::{RuntimeError, SessionOrigin, TetherRuntime};
+use crate::{
+    bridge::HostBridge,
+    core_rpc::dispatch_core,
+    mcp::{RegisteredMcp, ResourceSpec, ToolSpec},
+    rpc::{RpcClient, RpcError, RpcFrame, RpcId},
+    runner::{PluginTurnEvent, RegisteredRunners},
+    settings::PluginSettingsStore,
+    ui::{BadgeState, PluginSlot, StatusItem, UiNode},
+    PluginManifest,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeSet, future::Future, io, path::Path, process::Stdio, sync::Arc,
+    time::Duration,
+};
+use tether_core::TetherRuntime;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
@@ -11,8 +24,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const MAX_LINE_BYTES: usize = 1024 * 1024;
-const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(350);
 
 pub(super) struct PluginChild {
@@ -53,12 +66,21 @@ impl PluginChild {
         self.child.id().expect("新创建的插件进程尚未回收")
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn supervise(
         mut self,
         manifest: PluginManifest,
         view: Arc<PluginView>,
         runtime: Arc<TetherRuntime>,
-        (init, inbox): (HostToPlugin, mpsc::Receiver<HostToPlugin>),
+        bridge: Arc<dyn HostBridge>,
+        settings: Arc<PluginSettingsStore>,
+        (init, inbox, rpc, runners, mcp): (
+            RpcFrame,
+            mpsc::Receiver<RpcFrame>,
+            Arc<RpcClient>,
+            Arc<RegisteredRunners>,
+            Arc<RegisteredMcp>,
+        ),
         stop: CancellationToken,
     ) {
         let stdin = self.child.stdin.take().expect("已配置 stdin 管道");
@@ -67,7 +89,7 @@ impl PluginChild {
         let exited = CancellationToken::new();
         let mut tail = Vec::new();
         let lifecycle = async {
-            let writer = write_messages(stdin, inbox, init, &stop);
+            let writer = write_frames(stdin, inbox, init, &stop);
             tokio::pin!(writer);
             let (exit, write_error) = tokio::select! {
                 biased;
@@ -80,7 +102,6 @@ impl PluginChild {
                 }
                 exit = self.child.wait() => (Some(exit), None),
                 written = &mut writer => {
-                    // 管道可能随插件崩溃而先关闭，给退出码和 stderr 留出收集时间。
                     (timeout(SHUTDOWN_GRACE, self.child.wait()).await.ok(), written.err())
                 }
             };
@@ -91,14 +112,25 @@ impl PluginChild {
             exited.cancel();
             (exit, write_error)
         };
+        let ctx = DispatchContext {
+            manifest: Arc::new(manifest),
+            view: view.clone(),
+            runtime,
+            bridge,
+            settings,
+            rpc: rpc.clone(),
+            runners: runners.clone(),
+            mcp: mcp.clone(),
+            stop: stop.clone(),
+        };
         let (result, stdout, _) = tokio::join!(
             lifecycle,
-            drain_after_exit(
-                &exited,
-                read_stdout(stdout, &manifest, &view, &runtime, &stop)
-            ),
+            drain_after_exit(&exited, read_stdout(stdout, ctx)),
             drain_after_exit(&exited, read_stderr(stderr, &mut tail)),
         );
+        rpc.close();
+        drop(mcp);
+        drop(runners);
         if let Some(Err(error)) = stdout {
             view.log("error", format!("无法读取插件 stdout（{error}）"));
         }
@@ -112,7 +144,7 @@ impl PluginChild {
         match failure.filter(|_| !stop.is_cancelled()) {
             Some(mut message) => {
                 let stderr = String::from_utf8_lossy(&tail);
-                if !view.data.lock().unwrap().received_secrets && !stderr.trim().is_empty() {
+                if !stderr.trim().is_empty() {
                     message.push_str(" · stderr：");
                     message.push_str(stderr.trim());
                 }
@@ -125,7 +157,6 @@ impl PluginChild {
     fn kill_group(&mut self) {
         #[cfg(unix)]
         if let Some(group) = self.group.take() {
-            // 即使组长已经退出，也要关闭后代进程持有的管道。
             unsafe { libc::killpg(group as libc::pid_t, libc::SIGKILL) };
         }
     }
@@ -137,29 +168,42 @@ impl Drop for PluginChild {
     }
 }
 
-async fn write_messages(
+#[derive(Clone)]
+struct DispatchContext {
+    manifest: Arc<PluginManifest>,
+    view: Arc<PluginView>,
+    runtime: Arc<TetherRuntime>,
+    bridge: Arc<dyn HostBridge>,
+    settings: Arc<PluginSettingsStore>,
+    rpc: Arc<RpcClient>,
+    runners: Arc<RegisteredRunners>,
+    mcp: Arc<RegisteredMcp>,
+    stop: CancellationToken,
+}
+
+async fn write_frames(
     mut stdin: ChildStdin,
-    mut inbox: mpsc::Receiver<HostToPlugin>,
-    init: HostToPlugin,
+    mut inbox: mpsc::Receiver<RpcFrame>,
+    init: RpcFrame,
     stop: &CancellationToken,
 ) -> io::Result<()> {
-    write_message(&mut stdin, init).await?;
+    write_frame(&mut stdin, &init).await?;
     loop {
-        let message = tokio::select! {
+        let frame = tokio::select! {
             biased;
             _ = stop.cancelled() => break,
-            message = inbox.recv() => match message {
-                Some(message) => message,
+            frame = inbox.recv() => match frame {
+                Some(frame) => frame,
                 None => break,
             },
         };
-        write_message(&mut stdin, message).await?;
+        write_frame(&mut stdin, &frame).await?;
     }
-    write_message(&mut stdin, HostToPlugin::Shutdown).await
+    write_frame(&mut stdin, &RpcFrame::event("host.shutdown", json!({}))).await
 }
 
-async fn write_message(stdin: &mut ChildStdin, message: HostToPlugin) -> io::Result<()> {
-    let mut line = serde_json::to_vec(&message)?;
+async fn write_frame(stdin: &mut ChildStdin, frame: &RpcFrame) -> io::Result<()> {
+    let mut line = serde_json::to_vec(frame)?;
     line.push(b'\n');
     timeout(WRITE_TIMEOUT, stdin.write_all(&line)).await?
 }
@@ -186,13 +230,7 @@ async fn read_stderr(mut stderr: ChildStderr, tail: &mut Vec<u8>) {
     }
 }
 
-async fn read_stdout(
-    stdout: ChildStdout,
-    manifest: &PluginManifest,
-    view: &Arc<PluginView>,
-    runtime: &Arc<TetherRuntime>,
-    stop: &CancellationToken,
-) -> io::Result<()> {
+async fn read_stdout(stdout: ChildStdout, ctx: DispatchContext) -> io::Result<()> {
     let mut stdout = BufReader::new(stdout);
     let mut line = Vec::new();
     let mut discarding = false;
@@ -207,7 +245,7 @@ async fn read_stdout(
         }
         if discarding || count > MAX_LINE_BYTES {
             if !discarding {
-                view.log("error", "插件 NDJSON 行超过 1 MiB");
+                ctx.view.log("error", "插件 NDJSON 行超过 2 MiB");
             }
             discarding = !line.ends_with(b"\n");
             continue;
@@ -215,128 +253,361 @@ async fn read_stdout(
         if !line.ends_with(b"\n") {
             return Ok(());
         }
-        match serde_json::from_slice(&line) {
-            Ok(PluginToHost::Render { slot, root }) => {
-                if manifest.slots.contains(&slot) {
-                    view.update(PluginChange::Render(slot), |data| {
-                        data.snapshot.views.insert(slot, root);
-                    });
-                } else {
-                    view.log("warning", format!("插件请求渲染未声明的槽位 {slot:?}"));
-                }
-            }
-            Ok(PluginToHost::SetStatusItems { items }) => {
-                let mut ids = BTreeSet::new();
-                if !manifest.entries.composer_footer {
-                    view.log(
-                        "warning",
-                        "set_status_items 需要启用 entries.composer_footer",
-                    );
-                } else if items.len() > 4
-                    || items
-                        .iter()
-                        .any(|item| item.id.trim().is_empty() || !ids.insert(&item.id))
-                {
-                    view.log("warning", "状态项最多 4 个，id 必须非空且唯一");
-                } else {
-                    view.update(PluginChange::StatusItems, |data| {
-                        data.snapshot.status_items = items
-                    });
-                }
-            }
-            Ok(PluginToHost::UiEffect { effect }) => {
-                if manifest.permits(PluginPermission::UiEffects) && !stop.is_cancelled() {
-                    view.update(PluginChange::UiEffect(effect), |_| {});
-                } else if !manifest.permits(PluginPermission::UiEffects) {
-                    view.log("warning", "插件缺少 ui_effects 权限");
-                }
-            }
-            Ok(PluginToHost::Refresh { target }) => {
-                let permission = match &target {
-                    RefreshTarget::Account { .. } => PluginPermission::ReadAccounts,
-                    RefreshTarget::Runners => PluginPermission::ReadRunners,
-                };
-                if !manifest.permits(permission) {
-                    view.log("warning", "插件缺少刷新目标的读取权限");
-                    continue;
-                }
-                if !stop.is_cancelled() {
-                    let runtime = runtime.clone();
-                    let sender = view.data.lock().unwrap().sender.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let update = match target {
-                            RefreshTarget::Account { runner_id } => HostToPlugin::AccountUpdated {
-                                account: runtime.refresh_account(&runner_id),
-                            },
-                            RefreshTarget::Runners => HostToPlugin::RunnersUpdated {
-                                runners: runtime.detect_runners(),
-                            },
-                        };
-                        if let Some(sender) = sender {
-                            let _ = sender.try_send(update);
-                        }
-                    });
-                }
-            }
-            Ok(PluginToHost::Log { level, message }) => {
-                // 子进程持有密钥时，它提供的日志与 stderr 可能包含凭据。
-                if !view.data.lock().unwrap().received_secrets {
-                    view.log(level, message);
-                }
-            }
-            Ok(PluginToHost::StartSession {
-                workspace_id,
-                runner_id,
-                prompt,
-                model,
-                thinking_level,
+        match serde_json::from_slice::<RpcFrame>(&line) {
+            Ok(RpcFrame::Response {
+                id,
+                ok,
+                result,
+                error,
             }) => {
-                if !manifest.permits(PluginPermission::DriveSessions) {
-                    view.log("warning", "插件缺少 drive_sessions 权限");
-                    continue;
-                }
-                if stop.is_cancelled() {
-                    continue;
-                }
-                let runtime = runtime.clone();
-                let sender = format!("plugin:{}", manifest.id);
-                let plugin_view = view.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    let title: String = prompt
-                        .trim()
-                        .lines()
-                        .next()
-                        .ok_or(RuntimeError::EmptyPrompt)?
-                        .chars()
-                        .take(80)
-                        .collect();
-                    let session = runtime.create_session(
-                        &workspace_id,
-                        &runner_id,
-                        SessionOrigin::Local,
-                        title,
-                        model,
-                        thinking_level,
-                    )?;
-                    let mut data = plugin_view.data.lock().unwrap();
-                    let request_id = runtime.send_prompt(&session.id, sender, prompt)?;
-                    data.owned_requests.insert(request_id);
-                    Ok::<(), RuntimeError>(())
-                })
-                .await;
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        if view.data.lock().unwrap().received_secrets {
-                            view.log("error", "插件请求启动会话失败");
-                        } else {
-                            view.log("error", format!("插件请求启动会话失败（{error}）"));
+                ctx.rpc.resolve(&id, ok, result, error);
+            }
+            Ok(RpcFrame::Event { event, params }) => {
+                if !ctx.stop.is_cancelled() {
+                    let ctx = ctx.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = handle_method(&ctx, &event, params).await {
+                            ctx.view
+                                .log("warning", format!("事件 {event} 处理失败：{}", error.message));
                         }
-                    }
-                    Err(_) => view.log("error", "插件的会话启动任务异常退出"),
+                    });
                 }
             }
-            Err(_) => view.log("error", "无效的插件 NDJSON"),
+            Ok(RpcFrame::Request { id, method, params }) => {
+                if !ctx.stop.is_cancelled() {
+                    let ctx = ctx.clone();
+                    tokio::spawn(async move {
+                        dispatch_request(ctx, id, method, params).await;
+                    });
+                }
+            }
+            Err(_) => ctx.view.log("error", "无效的插件 JSON-RPC 帧"),
         }
+    }
+}
+
+async fn dispatch_request(ctx: DispatchContext, id: RpcId, method: String, params: Value) {
+    let reply = match handle_method(&ctx, &method, params).await {
+        Ok(result) => RpcFrame::ok(id, result),
+        Err(error) => RpcFrame::err(id, error),
+    };
+    let _ = ctx.rpc.send_frame(reply).await;
+}
+
+fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
+    serde_json::from_value(params).map_err(|error| RpcError::invalid_params(error.to_string()))
+}
+
+async fn handle_method(ctx: &DispatchContext, method: &str, params: Value) -> Result<Value, RpcError> {
+    if method.starts_with("core.") {
+        let runtime = ctx.runtime.clone();
+        let plugin_id = ctx.manifest.id.clone();
+        let method = method.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            dispatch_core(&runtime, &plugin_id, &method, params)
+        })
+        .await
+        .map_err(|_| RpcError::internal("内核调用任务异常退出"))?;
+    }
+
+    if method.starts_with("brains.") {
+        return ctx
+            .bridge
+            .call_brains(&ctx.manifest.id, method, params)
+            .await;
+    }
+
+    match method {
+        // ---- 事件主题订阅 ----
+        "events.subscribe" => {
+            #[derive(Deserialize)]
+            struct Params {
+                topics: Vec<String>,
+            }
+            let p: Params = parse(params)?;
+            let topics: BTreeSet<String> = p.topics.into_iter().collect();
+            ctx.view.data.lock().unwrap().topics = topics.clone();
+            Ok(json!({ "topics": topics }))
+        }
+
+        // ---- 执行器事件回报 ----
+        "runner.turn_event" => {
+            #[derive(Deserialize)]
+            struct Params {
+                runner_id: String,
+                session_id: String,
+                request_id: String,
+                event: PluginTurnEvent,
+            }
+            let p: Params = parse(params)?;
+            if ctx
+                .runners
+                .turn_event(&p.runner_id, &p.session_id, &p.request_id, p.event)
+            {
+                Ok(json!({ "accepted": true }))
+            } else {
+                Err(RpcError::not_found("未找到对应的运行中执行器轮次"))
+            }
+        }
+
+        // ---- MCP 注册与进度 ----
+        "mcp.register_tools" => {
+            #[derive(Deserialize)]
+            struct Params {
+                tools: Vec<ToolSpec>,
+            }
+            let p: Params = parse(params)?;
+            let count = p.tools.len();
+            ctx.mcp
+                .replace_tools(p.tools)
+                .map_err(RpcError::invalid_params)?;
+            Ok(json!({ "count": count }))
+        }
+        "mcp.register_resources" => {
+            #[derive(Deserialize)]
+            struct Params {
+                resources: Vec<ResourceSpec>,
+            }
+            let p: Params = parse(params)?;
+            let count = p.resources.len();
+            ctx.mcp
+                .replace_resources(p.resources)
+                .map_err(RpcError::invalid_params)?;
+            Ok(json!({ "count": count }))
+        }
+        "mcp.tool_progress" => {
+            #[derive(Deserialize)]
+            struct Params {
+                call_id: String,
+                progress: f64,
+                #[serde(default)]
+                total: Option<f64>,
+                #[serde(default)]
+                message: Option<String>,
+            }
+            let p: Params = parse(params)?;
+            if let Some(message) = p.message {
+                ctx.view.log(
+                    "debug",
+                    format!(
+                        "MCP 进度 {} ({}/{}): {}",
+                        p.call_id,
+                        p.progress,
+                        p.total.map(|t| t.to_string()).unwrap_or_else(|| "?".into()),
+                        message
+                    ),
+                );
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        // ---- 纯 GPUI 声明式视图与微位 ----
+        "ui.render" => {
+            #[derive(Deserialize)]
+            struct Params {
+                slot: PluginSlot,
+                root: UiNode,
+            }
+            let p: Params = parse(params)?;
+            if !ctx.manifest.slots.contains(&p.slot) {
+                return Err(RpcError::invalid_params(format!(
+                    "清单未声明槽位 {:?}",
+                    p.slot
+                )));
+            }
+            ctx.view.update(PluginChange::Render(p.slot), |data| {
+                data.snapshot.views.insert(p.slot, p.root);
+            });
+            Ok(json!({ "ok": true }))
+        }
+        "ui.render_patch" => {
+            #[derive(Deserialize)]
+            struct Params {
+                slot: PluginSlot,
+                key: String,
+                node: UiNode,
+            }
+            let p: Params = parse(params)?;
+            if p.node.key() != Some(p.key.as_str()) {
+                return Err(RpcError::invalid_params("补丁节点的 key 必须与参数 key 一致"));
+            }
+            let mut patched = false;
+            ctx.view.update(PluginChange::Render(p.slot), |data| {
+                if let Some(root) = data.snapshot.views.get_mut(&p.slot) {
+                    patched = root.patch_by_key(&p.key, p.node);
+                }
+            });
+            if patched {
+                Ok(json!({ "patched": true }))
+            } else {
+                Err(RpcError::not_found(format!("槽位 {:?} 中未找到 key={}", p.slot, p.key)))
+            }
+        }
+        "ui.set_status_items" => {
+            #[derive(Deserialize)]
+            struct Params {
+                items: Vec<StatusItem>,
+            }
+            let p: Params = parse(params)?;
+            let mut ids = BTreeSet::new();
+            if p.items.len() > 6
+                || p.items
+                    .iter()
+                    .any(|item| item.id.trim().is_empty() || !ids.insert(&item.id))
+            {
+                return Err(RpcError::invalid_params("状态项最多 6 个，id 须非空且唯一"));
+            }
+            ctx.view.update(PluginChange::StatusItems, |data| {
+                data.snapshot.status_items = p.items;
+            });
+            Ok(json!({ "ok": true }))
+        }
+        "ui.set_session_tags" => {
+            #[derive(Deserialize)]
+            struct TagEntry {
+                session_id: String,
+                item: StatusItem,
+            }
+            #[derive(Deserialize)]
+            struct Params {
+                tags: Vec<TagEntry>,
+            }
+            let p: Params = parse(params)?;
+            ctx.view.update(PluginChange::SessionTags, |data| {
+                data.snapshot.session_tags = p
+                    .tags
+                    .into_iter()
+                    .map(|entry| (entry.session_id, entry.item))
+                    .collect();
+            });
+            Ok(json!({ "ok": true }))
+        }
+        "ui.set_turn_annotations" => {
+            #[derive(Deserialize)]
+            struct Params {
+                session_id: String,
+                request_id: String,
+                items: Vec<StatusItem>,
+            }
+            let p: Params = parse(params)?;
+            if p.items.len() > 4 {
+                return Err(RpcError::invalid_params("单轮注释最多 4 项"));
+            }
+            ctx.view.update(PluginChange::TurnAnnotations, |data| {
+                let key = (p.session_id, p.request_id);
+                if p.items.is_empty() {
+                    data.snapshot.turn_annotations.remove(&key);
+                } else {
+                    data.snapshot.turn_annotations.insert(key, p.items);
+                }
+            });
+            Ok(json!({ "ok": true }))
+        }
+        "ui.set_badge" => {
+            #[derive(Deserialize)]
+            struct Params {
+                target: String,
+                #[serde(default)]
+                action_id: Option<String>,
+                #[serde(default)]
+                dot: bool,
+                #[serde(default)]
+                count: u64,
+            }
+            let p: Params = parse(params)?;
+            let badge = BadgeState {
+                dot: p.dot,
+                count: p.count,
+            };
+            match p.target.as_str() {
+                "rail" => {
+                    ctx.view.update(PluginChange::Badge, |data| {
+                        data.snapshot.rail_badge = (!badge.is_empty()).then_some(badge);
+                    });
+                }
+                "header" => {
+                    let action_id = p
+                        .action_id
+                        .ok_or_else(|| RpcError::invalid_params("header 角标需要 action_id"))?;
+                    ctx.view.update(PluginChange::Badge, |data| {
+                        if badge.is_empty() {
+                            data.snapshot.header_badges.remove(&action_id);
+                        } else {
+                            data.snapshot.header_badges.insert(action_id, badge);
+                        }
+                    });
+                }
+                _ => return Err(RpcError::invalid_params("target 必须为 rail 或 header")),
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "ui.show_dialog" | "ui.pick_path" => {
+            ctx.bridge
+                .call_app(&ctx.manifest.id, method, params)
+                .await
+        }
+
+        // ---- 宿主运行时密钥与日志 ----
+        "app.log" => {
+            #[derive(Deserialize)]
+            struct Params {
+                level: String,
+                message: String,
+            }
+            let p: Params = parse(params)?;
+            ctx.view.log(p.level, p.message);
+            Ok(json!({ "ok": true }))
+        }
+        "app.secrets_get" => {
+            #[derive(Deserialize)]
+            struct Params {
+                key: String,
+            }
+            let p: Params = parse(params)?;
+            let value = ctx
+                .settings
+                .runtime_secret_get(&ctx.manifest.id, &p.key)
+                .map_err(|error| RpcError::internal(error.to_string()))?;
+            Ok(json!({ "value": value }))
+        }
+        "app.secrets_set" => {
+            #[derive(Deserialize)]
+            struct Params {
+                key: String,
+                value: String,
+            }
+            let p: Params = parse(params)?;
+            ctx.settings
+                .runtime_secret_set(&ctx.manifest.id, &p.key, &p.value)
+                .map_err(|error| RpcError::internal(error.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        "app.secrets_delete" => {
+            #[derive(Deserialize)]
+            struct Params {
+                key: String,
+            }
+            let p: Params = parse(params)?;
+            ctx.settings
+                .runtime_secret_delete(&ctx.manifest.id, &p.key)
+                .map_err(|error| RpcError::internal(error.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        "app.secrets_list" => {
+            let keys = ctx
+                .settings
+                .runtime_secret_list(&ctx.manifest.id)
+                .map_err(|error| RpcError::internal(error.to_string()))?;
+            Ok(json!({ "keys": keys }))
+        }
+
+        // ---- 其余 app.* 全部委托 HostBridge ----
+        _ if method.starts_with("app.") => {
+            ctx.bridge
+                .call_app(&ctx.manifest.id, method, params)
+                .await
+        }
+
+        _ => Err(RpcError::not_found(format!("未知方法 {method}"))),
     }
 }

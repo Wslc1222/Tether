@@ -1,0 +1,435 @@
+//! 纯 GPUI 声明式 UI 原语、槽位、微位与模态表单定义。
+use crate::manifest::SettingFieldSpec;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginSlot {
+    LeftSidebar,
+    MainView,
+    Popover,
+    RightPanel,
+    SettingsSection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BadgeState {
+    #[serde(default)]
+    pub dot: bool,
+    #[serde(default)]
+    pub count: u64,
+}
+
+impl BadgeState {
+    pub fn is_empty(&self) -> bool {
+        !self.dot && self.count == 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusItem {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    #[serde(default)]
+    pub selected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UiNode {
+    Row {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        children: Vec<UiNode>,
+    },
+    Column {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        children: Vec<UiNode>,
+    },
+    Grid {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(deserialize_with = "grid_columns")]
+        columns: u8,
+        children: Vec<UiNode>,
+    },
+    Scroll {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_height: Option<f32>,
+        children: Vec<UiNode>,
+    },
+    Collapsible {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        title: String,
+        #[serde(default)]
+        default_open: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        badge: Option<String>,
+        children: Vec<UiNode>,
+    },
+    List {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        items: Vec<ListItem>,
+    },
+    Card {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+        children: Vec<UiNode>,
+    },
+    Section {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        title: String,
+        children: Vec<UiNode>,
+    },
+    Tabs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        tabs: Vec<TabItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_tab: Option<String>,
+    },
+    Divider {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
+    Spacer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<String>,
+    },
+    Text {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+    },
+    Badge {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+    },
+    Stat {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        label: String,
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+    },
+    Progress {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+    },
+    KeyValue {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        items: Vec<KeyValueItem>,
+    },
+    Markdown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        content: String,
+    },
+    Code {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+    },
+    Table {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    LogList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        entries: Vec<String>,
+    },
+    EmptyState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    Button {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        label: String,
+        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disabled: Option<bool>,
+    },
+    Input {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        value: String,
+        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    Textarea {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        value: String,
+        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows: Option<u8>,
+    },
+    Select {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        action_id: String,
+        options: Vec<SelectOption>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+    },
+    Switch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        label: String,
+        checked: bool,
+        action_id: String,
+    },
+    Segmented {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        options: Vec<SelectOption>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected: Option<String>,
+        action_id: String,
+    },
+}
+
+impl UiNode {
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            Self::Row { key, .. }
+            | Self::Column { key, .. }
+            | Self::Grid { key, .. }
+            | Self::Scroll { key, .. }
+            | Self::Collapsible { key, .. }
+            | Self::List { key, .. }
+            | Self::Card { key, .. }
+            | Self::Section { key, .. }
+            | Self::Tabs { key, .. }
+            | Self::Divider { key }
+            | Self::Spacer { key, .. }
+            | Self::Text { key, .. }
+            | Self::Badge { key, .. }
+            | Self::Stat { key, .. }
+            | Self::Progress { key, .. }
+            | Self::KeyValue { key, .. }
+            | Self::Markdown { key, .. }
+            | Self::Code { key, .. }
+            | Self::Table { key, .. }
+            | Self::LogList { key, .. }
+            | Self::EmptyState { key, .. }
+            | Self::Button { key, .. }
+            | Self::Input { key, .. }
+            | Self::Textarea { key, .. }
+            | Self::Select { key, .. }
+            | Self::Switch { key, .. }
+            | Self::Segmented { key, .. } => key.as_deref(),
+        }
+    }
+
+    /// 按 key 在树中定位并局部替换节点，返回是否命中。
+    pub fn patch_by_key(&mut self, target_key: &str, replacement: UiNode) -> bool {
+        if self.key() == Some(target_key) {
+            *self = replacement;
+            return true;
+        }
+        match self {
+            Self::Row { children, .. }
+            | Self::Column { children, .. }
+            | Self::Grid { children, .. }
+            | Self::Scroll { children, .. }
+            | Self::Collapsible { children, .. }
+            | Self::Card { children, .. }
+            | Self::Section { children, .. } => {
+                for child in children {
+                    if child.key() == Some(target_key) {
+                        *child = replacement;
+                        return true;
+                    }
+                    if child.contains_key(target_key) {
+                        return child.patch_by_key(target_key, replacement);
+                    }
+                }
+                false
+            }
+            Self::Tabs { tabs, .. } => {
+                for tab in tabs {
+                    for child in &mut tab.children {
+                        if child.key() == Some(target_key) {
+                            *child = replacement;
+                            return true;
+                        }
+                        if child.contains_key(target_key) {
+                            return child.patch_by_key(target_key, replacement);
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn contains_key(&self, target_key: &str) -> bool {
+        if self.key() == Some(target_key) {
+            return true;
+        }
+        match self {
+            Self::Row { children, .. }
+            | Self::Column { children, .. }
+            | Self::Grid { children, .. }
+            | Self::Scroll { children, .. }
+            | Self::Collapsible { children, .. }
+            | Self::Card { children, .. }
+            | Self::Section { children, .. } => {
+                children.iter().any(|child| child.contains_key(target_key))
+            }
+            Self::Tabs { tabs, .. } => tabs
+                .iter()
+                .any(|tab| tab.children.iter().any(|child| child.contains_key(target_key))),
+            _ => false,
+        }
+    }
+}
+
+fn grid_columns<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    let columns = u8::deserialize(deserializer)?;
+    if !(1..=4).contains(&columns) {
+        return Err(serde::de::Error::custom("grid.columns 必须在 1 到 4 之间"));
+    }
+    Ok(columns)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyValueItem {
+    pub key: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mono: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TabItem {
+    pub id: String,
+    pub label: String,
+    pub children: Vec<UiNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DialogSpec {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_label: Option<String>,
+    #[serde(default)]
+    pub fields: Vec<SettingFieldSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RichBlockOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub node: UiNode,
+}
