@@ -78,6 +78,8 @@ enum MobileFrame {
         #[serde(default)]
         since_seq: u64,
         #[serde(default)]
+        stream_id: Option<String>,
+        #[serde(default)]
         snapshot_mode: Option<SnapshotMode>,
     },
     #[serde(rename = "auth.probe")]
@@ -119,6 +121,7 @@ enum SnapshotReply {
         target: Target,
         device_id: String,
         since_seq: u64,
+        stream_id: Option<String>,
         mode: SnapshotMode,
     },
     Rpc {
@@ -317,18 +320,27 @@ impl Bridge {
             }
             "host.shutdown" => return true,
             _ if event.starts_with("core.") || event.starts_with("brains.") => {
-                self.snapshot.apply_event(&event, &params);
-                let event = self.feed.push(event, params);
-                if !self.authenticated.is_empty() {
-                    let conn_ids: Vec<_> = self.authenticated.keys().collect();
-                    let frame =
-                        json!({"type": "relay.broadcast", "conn_ids": conn_ids, "payload": event});
-                    self.send(frame);
+                let list_changed = self.snapshot.apply_event(&event, &params);
+                self.publish_event(event, params);
+                if list_changed {
+                    self.publish_event(
+                        "mobile.summary_updated".into(),
+                        json!(self.snapshot.summary()),
+                    );
                 }
             }
             _ => {}
         }
         false
+    }
+
+    fn publish_event(&mut self, event: String, data: Value) {
+        let event = self.feed.push(event, data);
+        if !self.authenticated.is_empty() {
+            let conn_ids: Vec<_> = self.authenticated.keys().collect();
+            let frame = json!({"type": "relay.broadcast", "conn_ids": conn_ids, "payload": event});
+            self.send(frame);
+        }
     }
 
     fn call_finished(&mut self, call: Call, reply: Result<Value, Error>) {
@@ -446,6 +458,7 @@ impl Bridge {
                 target,
                 device_id,
                 since_seq,
+                stream_id,
                 mode,
             } => {
                 if self.outgoing.is_none()
@@ -462,8 +475,9 @@ impl Bridge {
                     "type": "auth.ok",
                     "host_info": self.host_info(),
                     "latest_seq": self.feed.latest(),
+                    "stream_id": self.feed.stream_id(),
                     "snapshot": self.snapshot.value(mode),
-                    "missed_events": self.feed.missed(since_seq)
+                    "missed_events": self.feed.missed(since_seq, stream_id.as_deref())
                 });
                 if self.forward(&target, response) {
                     self.authenticated.insert(target.conn_id, device_id);
@@ -475,6 +489,7 @@ impl Bridge {
                     let mut snapshot = self.snapshot.value(mode);
                     snapshot["host_info"] = self.host_info();
                     snapshot["latest_seq"] = json!(self.feed.latest());
+                    snapshot["stream_id"] = json!(self.feed.stream_id());
                     self.rpc_result(&target, id, Ok(snapshot));
                 }
             }
@@ -563,6 +578,7 @@ impl Bridge {
                 device_id,
                 device_token,
                 since_seq,
+                stream_id,
                 snapshot_mode,
             }) => {
                 self.snapshot_waiters.retain(|reply| {
@@ -576,6 +592,7 @@ impl Bridge {
                         target,
                         device_id,
                         since_seq,
+                        stream_id,
                         mode: snapshot_mode.unwrap_or_default(),
                     }));
                 } else {

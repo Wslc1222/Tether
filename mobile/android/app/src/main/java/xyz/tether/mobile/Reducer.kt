@@ -9,9 +9,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 const val TIMELINE_WINDOW_SIZE = 100
+internal const val INITIAL_WORKSPACE_PAGE_SIZE = 5
 internal const val SESSION_PAGE_SIZE = 10
 
-internal enum class SessionFilter(val wire: String, val label: String) {
+enum class SessionFilter(val wire: String, val label: String) {
     All("all", "全部"), Pending("pending", "待处理"), Running("running", "运行中");
 
     fun matches(session: Session, pendingIds: Set<String>): Boolean = when (this) {
@@ -21,9 +22,13 @@ internal enum class SessionFilter(val wire: String, val label: String) {
     }
 }
 
-data class SessionPageKey(val workspaceId: String, val filter: String)
+data class SessionPageKey(val workspaceId: String?, val filter: SessionFilter, val query: String? = null)
 
-data class LoadedSessions(val ids: List<String>, val total: Int, val nextOffset: Int, val hasMore: Boolean)
+data class LoadedSessions(
+    val ids: List<String>, val total: Int, val nextOffset: Int, val hasMore: Boolean, val revision: Long = 0,
+) {
+    fun needsRefresh(listRevision: Long): Boolean = listRevision != 0L && revision != listRevision
+}
 
 internal val Session.displayTimestamp: Long get() = maxOf(createdAtMs, updatedAtMs, lastAttentionAtMs ?: 0L)
 internal val recentSessions = compareByDescending(Session::displayTimestamp).thenBy(Session::id)
@@ -37,17 +42,25 @@ data class TimelineWindow(
     val events: List<SessionEvent> = emptyList(),
     val hasOlder: Boolean = false,
     val hasNewer: Boolean = false,
+    val historyLoaded: Boolean = true,
 )
 
 data class SessionState(
     val latestSeq: Long = 0,
+    val streamId: String? = null,
+    val snapshotGeneration: Long = 0,
     val workspaces: List<Workspace> = emptyList(),
     val workspaceGroups: List<WorkspaceGroup> = emptyList(),
     val sessions: Map<String, Session> = emptyMap(),
+    val drawerSeedIds: Set<String> = emptySet(),
     val sessionTotal: Int? = null,
+    val listRevision: Long = 0,
+    val snapshotListRevision: Long = 0,
+    val hasAuthoritativeSummary: Boolean = false,
     val workspaceSessionTotals: Map<String, Int> = emptyMap(),
     val workspaceActivity: Map<String, WorkspaceActivity> = emptyMap(),
     val workspacePages: Map<SessionPageKey, LoadedSessions> = emptyMap(),
+    val searchPages: Map<SessionPageKey, LoadedSessions> = emptyMap(),
     val runners: List<RunnerInfo> = emptyList(),
     val accounts: List<RunnerAccountInfo> = emptyList(),
     val brains: List<BrainDescriptor> = emptyList(),
@@ -60,11 +73,18 @@ data class SessionState(
 ) {
     val pendingSessionIds: Set<String> get() = approvals.keys + questions.keys
     val pendingCount: Int get() = approvals.size + questions.keys.count { it !in approvals }
-    val totalSessions: Int get() = maxOf(sessionTotal ?: 0, sessions.size)
+    val totalSessions: Int get() = sessionTotal ?: sessions.size
 
-    fun workspaceTotal(id: String): Int = maxOf(workspaceSessionTotals[id] ?: 0, sessions.values.count { it.workspaceId == id })
+    internal fun needsTimeline(sessionId: String): Boolean = timeline?.let { it.sessionId != sessionId || !it.historyLoaded } ?: true
+
+    internal fun sessionPage(key: SessionPageKey): LoadedSessions? =
+        if (key.query == null) workspacePages[key] else searchPages[key]
+
+    fun workspaceTotal(id: String): Int = workspaceSessionTotals[id]
+        ?: if (hasAuthoritativeSummary) 0 else sessions.values.count { it.workspaceId == id }
 
     fun activity(id: String): WorkspaceActivity = workspaceActivity[id] ?: run {
+        if (hasAuthoritativeSummary) return WorkspaceActivity()
         val entries = sessions.values.filter { it.workspaceId == id }
         val pending = pendingSessionIds
         WorkspaceActivity(
@@ -79,6 +99,18 @@ data class SessionState(
         return id == currentWorkspaceId || activity.pending > 0 || activity.running > 0
     }
 
+    internal fun workspaceFilterTotal(id: String, filter: SessionFilter): Int = when (filter) {
+        SessionFilter.All -> workspaceTotal(id)
+        SessionFilter.Pending -> activity(id).pending
+        SessionFilter.Running -> activity(id).running
+    }
+
+    internal fun workspaceSeed(id: String, filter: SessionFilter): List<Session> {
+        val pending = pendingSessionIds
+        return drawerSeedIds.asSequence().mapNotNull(sessions::get).filter { it.workspaceId == id && filter.matches(it, pending) }
+            .sortedWith(drawerSessionOrder(pending)).take(INITIAL_WORKSPACE_PAGE_SIZE).toList()
+    }
+
     internal fun localSessionPage(workspaceId: String?, filter: SessionFilter, query: String?, offset: Int, limit: Int): SessionPage {
         val pending = pendingSessionIds
         val workspaceNames = workspaces.associate { it.id to it.name }
@@ -88,21 +120,27 @@ data class SessionState(
                 (query.isNullOrBlank() || listOfNotNull(it.title, it.runnerId, it.model, workspaceNames[it.workspaceId], brainNames[it.origin.brainId])
                     .any { field -> field.contains(query, ignoreCase = true) })
         }.sortedWith(drawerSessionOrder(pending)).toList()
-        val entries = matches.drop(offset).take(limit)
+        val entries = matches.drop(offset).take(limit.coerceIn(1, MAX_SESSION_PAGE_SIZE))
         val next = offset + entries.size
         return SessionPage(entries, matches.size, offset, next, next < matches.size)
     }
 }
 
 object SessionReducer {
-    fun replaceSnapshot(current: SessionState, snapshot: Snapshot, latestSeq: Long): SessionState {
+    fun replaceSnapshot(current: SessionState, snapshot: Snapshot, latestSeq: Long, streamId: String? = null): SessionState {
         val sessions = snapshot.sessions.associateBy(Session::id)
         return SessionState(
             latestSeq = latestSeq,
+            streamId = streamId,
+            snapshotGeneration = current.snapshotGeneration + 1,
             workspaces = snapshot.workspaces,
             workspaceGroups = snapshot.workspaceGroups,
             sessions = sessions,
+            drawerSeedIds = sessions.keys,
             sessionTotal = snapshot.sessionTotal,
+            listRevision = snapshot.listRevision,
+            snapshotListRevision = snapshot.listRevision,
+            hasAuthoritativeSummary = snapshot.listRevision != 0L,
             workspaceSessionTotals = snapshot.workspaceSessionTotals,
             workspaceActivity = snapshot.workspaceActivity,
             runners = snapshot.runners,
@@ -113,50 +151,56 @@ object SessionReducer {
             questions = snapshot.pendingQuestions.associateBy(PendingUserQuestion::sessionId),
             usages = sessions.values.mapNotNull { session -> session.usage?.let { session.id to it } }.toMap() + snapshot.usages,
             permissionMode = snapshot.permissionMode,
-            timeline = current.timeline?.takeIf { it.sessionId in sessions },
         )
     }
 
     fun authenticate(current: SessionState, auth: AppFrame.Ok, sinceSeq: Long): SessionState {
-        if (sinceSeq <= 0 || current.latestSeq != sinceSeq || auth.latestSeq < sinceSeq) {
-            return replaceSnapshot(current, auth.snapshot, auth.latestSeq)
+        val sameStream = auth.streamId != null && current.streamId != null && auth.streamId == current.streamId
+        if (!sameStream || current.latestSeq != sinceSeq || auth.latestSeq < sinceSeq) {
+            return replaceSnapshot(current, auth.snapshot, auth.latestSeq, auth.streamId)
         }
-        var expected = sinceSeq
-        val replay = auth.missedEvents
-            .asSequence()
-            .filter { it.seq > sinceSeq }
-            .distinctBy(AppFrame.Event::seq)
-            .sortedBy(AppFrame.Event::seq)
-            .toList()
-        if (!replay.all { it.seq == ++expected } || expected != auth.latestSeq) {
-            return replaceSnapshot(current, auth.snapshot, auth.latestSeq)
+        val recovered = if (auth.latestSeq == sinceSeq) current else {
+            var expected = sinceSeq
+            val replay = auth.missedEvents
+            if (!replay.all { it.seq == ++expected } || expected != auth.latestSeq) {
+                return replaceSnapshot(current, auth.snapshot, auth.latestSeq, auth.streamId)
+            }
+            replay.fold(current, ::apply)
         }
-        val recovered = replay.fold(current, ::apply)
         val snapshot = auth.snapshot
         return recovered.copy(
             permissionMode = snapshot.permissionMode,
             sessionTotal = snapshot.sessionTotal,
+            listRevision = snapshot.listRevision,
+            hasAuthoritativeSummary = recovered.hasAuthoritativeSummary || snapshot.listRevision != 0L,
             workspaceSessionTotals = snapshot.workspaceSessionTotals,
             workspaceActivity = snapshot.workspaceActivity,
-            workspacePages = emptyMap(),
         )
     }
 
     fun mergeSessionPage(current: SessionState, page: SessionPage, key: SessionPageKey? = null): SessionState {
+        val window = key?.let(current::sessionPage)
+        if (page.offset > 0 && (window == null || window.revision != page.revision || window.nextOffset != page.offset)) return current
+        if (page.revision != 0L && page.revision < current.listRevision) return current
         val sessions = current.sessions.toMutableMap()
         val usages = current.usages.toMutableMap()
         for (session in page.sessions) {
             val existing = sessions[session.id]
-            if (existing == null || session.updatedAtMs > existing.updatedAtMs) sessions[session.id] = session
+            if (existing == null || session.updatedAtMs > existing.updatedAtMs ||
+                (page.revision != 0L && session.updatedAtMs == existing.updatedAtMs)
+            ) sessions[session.id] = session
             session.usage?.let { if (it.updatedAtMs >= (usages[session.id]?.updatedAtMs ?: 0)) usages[session.id] = it }
         }
         val merged = current.copy(sessions = sessions, usages = usages)
         if (key == null) return merged
-        val previous = current.workspacePages[key]?.ids.orEmpty().takeIf { page.offset > 0 }.orEmpty()
-        val loaded = LoadedSessions((previous + page.sessions.map(Session::id)).distinct(), page.total, page.nextOffset, page.hasMore)
+        val previous = window?.ids.orEmpty().takeIf { page.offset > 0 }.orEmpty()
+        val loaded = LoadedSessions((previous + page.sessions.map(Session::id)).distinct(), page.total, page.nextOffset, page.hasMore, page.revision)
+        if (key.query != null) return merged.copy(searchPages = current.searchPages + (key to loaded))
         return merged.copy(
             workspacePages = current.workspacePages + (key to loaded),
-            workspaceSessionTotals = if (key.filter == SessionFilter.All.wire) {
+            workspaceSessionTotals = if (!current.hasAuthoritativeSummary && page.revision == 0L &&
+                key.workspaceId != null && key.filter == SessionFilter.All
+            ) {
                 current.workspaceSessionTotals + (key.workspaceId to page.total)
             } else current.workspaceSessionTotals,
         )
@@ -167,9 +211,11 @@ object SessionReducer {
         val workspace = session.workspaceId
         val total = current.workspaceSessionTotals[workspace]
         // Compact snapshots can omit old sessions. A later creation time identifies a new one.
-        val created = session.id !in current.sessions && session.createdAtMs > current.activity(workspace).latestUpdatedAtMs
+        val created = !current.hasAuthoritativeSummary && session.id !in current.sessions &&
+            session.createdAtMs > current.activity(workspace).latestUpdatedAtMs
         return current.copy(
             sessions = current.sessions + (session.id to session),
+            drawerSeedIds = current.drawerSeedIds + session.id,
             usages = if (usage != null && usage.updatedAtMs >= (current.usages[session.id]?.updatedAtMs ?: 0)) {
                 current.usages + (session.id to usage)
             } else current.usages,
@@ -182,20 +228,23 @@ object SessionReducer {
     fun apply(current: SessionState, frame: AppFrame.Event): SessionState {
         if (frame.seq <= current.latestSeq) return current
         val next = when (val event = frame.payload) {
+            is MobileSummaryUpdated -> current.copy(
+                listRevision = event.listRevision,
+                hasAuthoritativeSummary = true,
+                sessionTotal = event.sessionTotal,
+                workspaceSessionTotals = event.workspaceSessionTotals,
+                workspaceActivity = event.workspaceActivity,
+            )
             is SessionUpdated -> upsertLiveSession(current, event.session)
             is SessionDeleted -> current.copy(
                 sessions = current.sessions - event.sessionId,
-                sessionTotal = current.sessionTotal?.let { (it - 1).coerceAtLeast(0) },
-                workspaceSessionTotals = current.sessions[event.sessionId]?.workspaceId?.let { id ->
+                drawerSeedIds = current.drawerSeedIds - event.sessionId,
+                sessionTotal = if (current.hasAuthoritativeSummary) current.sessionTotal else current.sessionTotal?.let { (it - 1).coerceAtLeast(0) },
+                workspaceSessionTotals = current.sessions[event.sessionId]?.workspaceId?.takeUnless { current.hasAuthoritativeSummary }?.let { id ->
                     current.workspaceSessionTotals[id]?.let { current.workspaceSessionTotals + (id to (it - 1).coerceAtLeast(0)) }
                 } ?: current.workspaceSessionTotals,
-                workspacePages = current.workspacePages.mapValues { (_, page) ->
-                    if (event.sessionId !in page.ids) page else page.copy(
-                        ids = page.ids - event.sessionId,
-                        total = (page.total - 1).coerceAtLeast(0),
-                        nextOffset = (page.nextOffset - 1).coerceAtLeast(0),
-                    )
-                },
+                workspacePages = current.workspacePages.mapValues { (_, page) -> page.removeSession(event.sessionId) },
+                searchPages = current.searchPages.mapValues { (_, page) -> page.removeSession(event.sessionId) },
                 approvals = current.approvals - event.sessionId,
                 questions = current.questions - event.sessionId,
                 usages = current.usages - event.sessionId,
@@ -232,10 +281,13 @@ object SessionReducer {
                 current.copy(
                     workspaces = event.workspaces,
                     workspaceGroups = event.workspaceGroups,
-                    workspaceSessionTotals = current.workspaceSessionTotals.filterKeys { it in retained },
-                    workspaceActivity = current.workspaceActivity.filterKeys { it in retained },
-                    workspacePages = current.workspacePages.filterKeys { it.workspaceId in retained },
+                    workspaceSessionTotals = if (current.hasAuthoritativeSummary) current.workspaceSessionTotals
+                    else current.workspaceSessionTotals.filterKeys { it in retained },
+                    workspaceActivity = if (current.hasAuthoritativeSummary) current.workspaceActivity
+                    else current.workspaceActivity.filterKeys { it in retained },
+                    workspacePages = current.workspacePages.filterKeys { it.workspaceId == null || it.workspaceId in retained },
                     sessions = current.sessions - removedSessions,
+                    drawerSeedIds = current.drawerSeedIds - removedSessions,
                     approvals = current.approvals - removedSessions,
                     questions = current.questions - removedSessions,
                     usages = current.usages - removedSessions,
@@ -253,6 +305,7 @@ object SessionReducer {
             is BrainStatusChanged -> current.copy(brainStatuses = current.brainStatuses.upsert(event.status, BrainStatus::brainId))
             EventPayload.Ignored -> current
         }
+        if (next.hasAuthoritativeSummary) return next.copy(latestSeq = frame.seq)
         val changedId = when (val event = frame.payload) {
             is SessionUpdated -> event.session.id
             is SessionDeleted -> event.sessionId
@@ -302,6 +355,12 @@ object SessionReducer {
         val index = indexOfFirst { idOf(it) == idOf(item) }
         return if (index < 0) this + item else toMutableList().apply { set(index, item) }
     }
+
+    private fun LoadedSessions.removeSession(id: String): LoadedSessions = if (id !in ids) this else copy(
+        ids = ids - id,
+        total = if (revision == 0L) (total - 1).coerceAtLeast(0) else total,
+        nextOffset = if (revision == 0L) (nextOffset - 1).coerceAtLeast(0) else nextOffset,
+    )
 }
 
 fun decodeTimelineWindow(

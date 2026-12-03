@@ -15,6 +15,7 @@ class SessionReducerTest {
     private val first = Session("s1", "首个会话", "w1", "codex")
     private val second = Session("s2", "第二个会话", "w2", "agy")
     private val host = HostInfo("mac-dev", "Mac Studio")
+    private val stream = "bridge-a"
 
     @Test
     fun snapshotAndReplayApplyInSequenceAndCountDistinctPendingSessions() {
@@ -23,7 +24,7 @@ class SessionReducerTest {
         val otherQuestion = question.copy(questionId = "q2", sessionId = second.id)
         val initial = SessionReducer.authenticate(
             SessionState(),
-            AppFrame.Ok(host, 12, Snapshot(sessions = listOf(first, second), pendingApprovals = listOf(approval))),
+            AppFrame.Ok(host, 12, Snapshot(sessions = listOf(first, second), pendingApprovals = listOf(approval)), streamId = stream),
             sinceSeq = 0,
         )
         assertEquals(1, initial.pendingCount)
@@ -32,7 +33,7 @@ class SessionReducerTest {
         val clearFirst = frame(15, "core.question_updated", QuestionUpdated(first.id))
         val resumed = SessionReducer.authenticate(
             initial,
-            AppFrame.Ok(host, 15, Snapshot(), listOf(addSecond, clearFirst, addFirst, addSecond)),
+            AppFrame.Ok(host, 15, Snapshot(), listOf(addFirst, addSecond, clearFirst), streamId = stream),
             sinceSeq = 12,
         )
         assertEquals(15L, resumed.latestSeq)
@@ -44,27 +45,121 @@ class SessionReducerTest {
     }
 
     @Test
-    fun fallingOutsideReplayRingRebuildsSnapshotAndDiscardsRemovedTimeline() {
-        val old = SessionReducer.replaceSnapshot(
-            SessionState(timeline = TimelineWindow(first.id)),
-            Snapshot(sessions = listOf(first)),
-            latestSeq = 14,
-        )
-        val snapshot = Snapshot(sessions = listOf(second), permissionMode = PermissionMode.AutoExecute)
+    fun fallingOutsideReplayRingInvalidatesTimelineEvenWhenSessionRemainsInSnapshot() {
+        val firstPage = TimelineWindow(first.id, listOf(entry(1)))
+        val old = SessionReducer.replaceSnapshot(SessionState(), Snapshot(sessions = listOf(first)), latestSeq = 14, streamId = stream)
+            .copy(timeline = firstPage)
+        val snapshot = Snapshot(sessions = listOf(first, second), permissionMode = PermissionMode.AutoExecute)
         val result = SessionReducer.authenticate(
             old,
             AppFrame.Ok(
                 host,
-                50,
+                2200,
                 snapshot,
-                listOf(frame(50, "core.session_updated", SessionUpdated(first))),
+                listOf(frame(2200, "core.session_updated", SessionUpdated(first))),
+                streamId = stream,
             ),
             sinceSeq = 14,
         )
-        assertEquals(setOf(second.id), result.sessions.keys)
-        assertEquals(50L, result.latestSeq)
+        assertEquals(setOf(first.id, second.id), result.sessions.keys)
+        assertEquals(2200L, result.latestSeq)
+        assertEquals(old.snapshotGeneration + 1, result.snapshotGeneration)
         assertEquals(PermissionMode.AutoExecute, result.permissionMode)
         assertNull(result.timeline)
+        assertTrue(result.needsTimeline(first.id))
+    }
+
+    @Test
+    fun contiguousReplayRetainsWorkspaceWindowsAndReplaysEventsIntoOpenTimeline() {
+        val a = SessionPageKey("w1", SessionFilter.All)
+        val b = SessionPageKey("w2", SessionFilter.All)
+        val search = SessionPageKey(null, SessionFilter.Pending, "会话")
+        val snapshot = Snapshot(sessions = listOf(first, second), listRevision = 8, sessionTotal = 40)
+        val windows = mapOf(a to LoadedSessions(listOf(first.id), 28, 15, true, 8), b to LoadedSessions(listOf(second.id), 12, 10, true, 8))
+        val initial = SessionReducer.replaceSnapshot(SessionState(), snapshot, 1, stream)
+            .copy(timeline = TimelineWindow(first.id, listOf(entry(1))), workspacePages = windows, searchPages = mapOf(search to windows.getValue(a)))
+        val changed = first.copy(status = SessionStatus.Running)
+        val resumed = SessionReducer.authenticate(initial, AppFrame.Ok(host, 4, snapshot.copy(sessions = listOf(changed, second), listRevision = 9), listOf(
+            frame(2, "core.session_event", SessionEventAppended(entry(2))),
+            frame(3, "core.session_updated", SessionUpdated(changed)),
+            frame(4, "mobile.summary_updated", MobileSummaryUpdated(40, 9, emptyMap(), emptyMap())),
+        ), streamId = stream), sinceSeq = 1)
+        assertEquals(initial.snapshotGeneration, resumed.snapshotGeneration)
+        assertEquals(listOf(entry(1), entry(2)), resumed.timeline?.events)
+        assertFalse(resumed.needsTimeline(first.id))
+        assertEquals(windows, resumed.workspacePages)
+        assertSame(initial.searchPages, resumed.searchPages)
+        assertEquals(9L, resumed.listRevision)
+    }
+
+    @Test
+    fun reconnectRetriesAnInterruptedInitialTimelineFetchEvenAfterReceivingLiveEvents() {
+        val snapshot = Snapshot(sessions = listOf(first))
+        val initial = SessionReducer.replaceSnapshot(SessionState(), snapshot, 10, stream)
+            .copy(timeline = TimelineWindow(first.id, historyLoaded = false))
+        val resumed = SessionReducer.authenticate(initial, AppFrame.Ok(host, 11, snapshot, listOf(
+            frame(11, "core.session_event", SessionEventAppended(entry(2))),
+        ), streamId = stream), sinceSeq = 10)
+        assertEquals(initial.snapshotGeneration, resumed.snapshotGeneration)
+        assertEquals(listOf(entry(2)), resumed.timeline?.events)
+        assertTrue(resumed.needsTimeline(first.id))
+        val fetched = SessionReducer.mergeNewestTimeline(resumed.timeline, TimelineWindow(first.id, listOf(entry(1), entry(2))))
+        assertFalse(resumed.copy(timeline = fetched).needsTimeline(first.id))
+    }
+
+    @Test
+    fun zeroSequenceReconnectOnSameStreamPreservesLoadedPagesSessionsAndTimeline() {
+        val workspaceKey = SessionPageKey("w1", SessionFilter.All)
+        val searchKey = SessionPageKey(null, SessionFilter.All, "第一")
+        val snapshot = Snapshot(sessions = listOf(first), listRevision = 1, sessionTotal = 20)
+        val authenticated = SessionReducer.authenticate(SessionState(), AppFrame.Ok(host, 0, snapshot, streamId = stream), 0)
+        val cached = SessionReducer.mergeSessionPage(authenticated, SessionPage(listOf(second), 2, 0, 1, true, 1), workspaceKey)
+        val opened = SessionReducer.mergeSessionPage(cached, SessionPage(listOf(first), 1, 0, 1, false, 1), searchKey)
+            .copy(timeline = TimelineWindow(first.id, listOf(entry(1))))
+        val resumed = SessionReducer.authenticate(opened, AppFrame.Ok(host, 0, snapshot.copy(
+            permissionMode = PermissionMode.ReadOnly,
+            sessionTotal = 21,
+            listRevision = 2,
+            workspaceSessionTotals = mapOf("w1" to 21),
+            workspaceActivity = mapOf("w1" to WorkspaceActivity(running = 1)),
+        ), streamId = stream), 0)
+
+        assertEquals(opened.snapshotGeneration, resumed.snapshotGeneration)
+        assertEquals(stream, resumed.streamId)
+        assertSame(opened.sessions, resumed.sessions)
+        assertSame(opened.timeline, resumed.timeline)
+        assertSame(opened.workspacePages, resumed.workspacePages)
+        assertSame(opened.searchPages, resumed.searchPages)
+        assertEquals(PermissionMode.ReadOnly, resumed.permissionMode)
+        assertEquals(21, resumed.workspaceTotal("w1"))
+        assertEquals(WorkspaceActivity(running = 1), resumed.activity("w1"))
+        assertEquals(2L, resumed.listRevision)
+    }
+
+    @Test
+    fun changedOrMissingStreamReplacesSameSequenceAndRevision() {
+        val workspaceKey = SessionPageKey("w1", SessionFilter.All)
+        val searchKey = SessionPageKey(null, SessionFilter.All, "会话")
+        val snapshot = Snapshot(sessions = listOf(first), listRevision = 8, sessionTotal = 20)
+        val loaded = LoadedSessions(listOf(second.id), 20, 1, true, 8)
+        val opened = SessionReducer.replaceSnapshot(SessionState(), snapshot, 10, stream).copy(
+            sessions = mapOf(first.id to first, second.id to second),
+            timeline = TimelineWindow(first.id, listOf(entry(1))),
+            workspacePages = mapOf(workspaceKey to loaded),
+            searchPages = mapOf(searchKey to loaded),
+        )
+        for (newStream in listOf("bridge-b", null)) {
+            val current = if (newStream == null) opened.copy(streamId = null) else opened
+            val replaced = SessionReducer.authenticate(current, AppFrame.Ok(host, 10, snapshot, streamId = newStream), 10)
+            assertEquals(newStream, replaced.streamId)
+            assertEquals(10L, replaced.latestSeq)
+            assertEquals(8L, replaced.listRevision)
+            assertEquals(opened.snapshotGeneration + 1, replaced.snapshotGeneration)
+            assertEquals(mapOf(first.id to first), replaced.sessions)
+            assertNull(replaced.timeline)
+            assertTrue(replaced.workspacePages.isEmpty())
+            assertTrue(replaced.searchPages.isEmpty())
+        }
     }
 
     @Test
@@ -130,7 +225,7 @@ class SessionReducerTest {
         val inline = SessionUsage(context = ContextUsage(24, 50), updatedAtMs = 30)
         val snapshot = Snapshot(sessions = listOf(live, second), sessionTotal = 22, workspaceSessionTotals = mapOf("w1" to 21))
         val initial = SessionReducer.replaceSnapshot(SessionState(), snapshot, 10)
-        val key = SessionPageKey("w1", "all")
+        val key = SessionPageKey("w1", SessionFilter.All)
         val entry = Session("extra", "旧会话", "w1", "codex", usage = inline)
         val firstPage = SessionReducer.mergeSessionPage(initial, SessionPage(listOf(first), 21, 0, 1, true), key)
         val next = SessionReducer.mergeSessionPage(firstPage, SessionPage(listOf(first, entry), 21, 1, 3, true), key)
@@ -140,6 +235,32 @@ class SessionReducerTest {
         assertEquals(LoadedSessions(listOf(first.id, entry.id), 21, 3, true), next.workspacePages[key])
         assertEquals(21, next.workspaceTotal("w1"))
         assertEquals(22, next.totalSessions)
+    }
+
+    @Test
+    fun authoritativeSummaryReplacesUnloadedCountsAndCorrectsLatestTimestampAfterDeletion() {
+        val w1 = Workspace("w1", "第一个工作区", "/one")
+        val w2 = Workspace("w2", "第二个工作区", "/two")
+        val cached = first.copy(updatedAtMs = 15)
+        val before = SessionReducer.replaceSnapshot(SessionState(), Snapshot(
+            workspaces = listOf(w1, w2), sessions = listOf(cached, second), sessionTotal = 12, listRevision = 5,
+            workspaceSessionTotals = mapOf("w1" to 10, "w2" to 2),
+            workspaceActivity = mapOf("w1" to WorkspaceActivity(running = 1, latestUpdatedAtMs = 99)),
+        ), 10)
+        val changed = SessionReducer.apply(before, frame(11, "core.session_deleted", SessionDeleted("unloaded")))
+        assertEquals(12, changed.totalSessions)
+        val removed = SessionReducer.apply(changed, frame(12, "core.workspace_changed", WorkspaceChanged(listOf(w1))))
+        val sameTimestamp = SessionReducer.apply(removed, frame(13, "core.session_updated", SessionUpdated(cached.copy(status = SessionStatus.Running))))
+        val summary = MobileSummaryUpdated(9, 8, mapOf("w1" to 9), mapOf("w1" to WorkspaceActivity(running = 2, latestUpdatedAtMs = 15)))
+        val updated = SessionReducer.apply(sameTimestamp, frame(14, "mobile.summary_updated", summary))
+        assertEquals(9, updated.totalSessions)
+        assertEquals(9, updated.workspaceTotal("w1"))
+        assertEquals(0, updated.workspaceTotal("w2"))
+        assertEquals(WorkspaceActivity(running = 2, latestUpdatedAtMs = 15), updated.activity("w1"))
+        assertEquals(8L, updated.listRevision)
+        val key = SessionPageKey("w1", SessionFilter.All)
+        val page = SessionPage(listOf(cached), 10, 0, 1, true, revision = 7)
+        assertSame(updated, SessionReducer.mergeSessionPage(updated, page, key))
     }
 
     @Test

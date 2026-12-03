@@ -17,6 +17,7 @@ class ProtocolTest {
         val fields = WireJson.parseToJsonElement(hello).jsonObject
         assertEquals("compact", fields.getValue("snapshot_mode").jsonPrimitive.content)
         assertEquals("7", fields.getValue("since_seq").jsonPrimitive.content)
+        assertNull(fields["stream_id"])
         val probe = WireJson.encodeToString<AppFrame>(AppFrame.Probe("phone", "token"))
         assertEquals(
             WireJson.parseToJsonElement("""{"type":"auth.probe","device_id":"phone","device_token":"token"}"""),
@@ -29,20 +30,44 @@ class ProtocolTest {
     }
 
     @Test
+    fun authHelloAndOkCarryOptionalStreamIdentity() {
+        val hello = AppFrame.Hello("phone", "token", 0, streamId = "bridge-a")
+        val encoded = WireJson.encodeToString<AppFrame>(hello)
+        assertEquals("bridge-a", WireJson.parseToJsonElement(encoded).jsonObject.getValue("stream_id").jsonPrimitive.content)
+        assertEquals(hello, WireJson.decodeFromString<AppFrame>(encoded))
+        val auth = WireJson.decodeFromString<AppFrame>(
+            """{"type":"auth.ok","host_info":{"host_id":"mac-dev","host_name":"Mac"},"latest_seq":0,"snapshot":{},"stream_id":"bridge-a"}""",
+        ) as AppFrame.Ok
+        assertEquals("bridge-a", auth.streamId)
+        assertEquals(0L, auth.latestSeq)
+    }
+
+    @Test
     fun compactSnapshotAndPageDecodeTotalsActivityAndInlineUsage() {
         val snapshot = WireJson.decodeFromString<Snapshot>(
-            """{"session_total":30,"workspace_session_totals":{"w1":20},"workspace_activity":{"w1":{"pending":2,"latest_updated_at_ms":90},"w2":{"running":3}}}""",
+            """{"session_total":30,"list_revision":57,"workspace_session_totals":{"w1":20},"workspace_activity":{"w1":{"pending":2,"latest_updated_at_ms":90},"w2":{"running":3}}}""",
         )
         assertTrue(snapshot.sessions.isEmpty())
         assertEquals(30, snapshot.sessionTotal)
+        assertEquals(57L, snapshot.listRevision)
         assertEquals(20, snapshot.workspaceSessionTotals["w1"])
         assertEquals(WorkspaceActivity(pending = 2, latestUpdatedAtMs = 90), snapshot.workspaceActivity["w1"])
         assertEquals(WorkspaceActivity(running = 3), snapshot.workspaceActivity["w2"])
         val page = WireJson.decodeFromString<SessionPage>(
-            """{"sessions":[{"id":"s1","title":"修复","workspace_id":"w1","runner_id":"codex","usage":{"context":{"used_tokens":2000,"window_tokens":10000}}}],"total":20,"offset":10,"next_offset":11,"has_more":true}""",
+            """{"sessions":[{"id":"s1","title":"修复","workspace_id":"w1","runner_id":"codex","usage":{"context":{"used_tokens":2000,"window_tokens":10000}}}],"total":20,"offset":10,"next_offset":11,"has_more":true,"revision":57}""",
         )
         assertEquals(ContextUsage(2000, 10000), page.sessions.single().usage?.context)
-        assertEquals(SessionPage(page.sessions, 20, 10, 11, true), page)
+        assertEquals(SessionPage(page.sessions, 20, 10, 11, true, 57), page)
+        assertEquals(0L, WireJson.decodeFromString<SessionPage>("""{"sessions":[],"total":0,"offset":0,"next_offset":0,"has_more":false}""").revision)
+    }
+
+    @Test
+    fun mobileSummaryDecodesAsAnOrderedEvent() {
+        val frame = event(
+            """{"type":"event","seq":60,"event":"mobile.summary_updated","data":{"session_total":2,"list_revision":11,"workspace_session_totals":{"w1":2},"workspace_activity":{"w1":{"running":1,"latest_updated_at_ms":20}}}}""",
+        )
+        assertEquals(60, frame.seq.toInt())
+        assertEquals(MobileSummaryUpdated(2, 11, mapOf("w1" to 2), mapOf("w1" to WorkspaceActivity(running = 1, latestUpdatedAtMs = 20))), frame.payload)
     }
 
     @Test
@@ -67,12 +92,14 @@ class ProtocolTest {
             """.trimIndent(),
         ) as RelayFrame.Forward
         val auth = frame.payload as AppFrame.Ok
+        assertNull(auth.streamId)
         assertEquals("mac-xxxx", auth.hostInfo.hostId)
         assertEquals(12L, auth.latestSeq)
         assertEquals(PermissionMode.ReadOnly, auth.snapshot.permissionMode)
         assertEquals("dot", auth.snapshot.sessions.single().origin.brainId)
         assertEquals("a1", auth.snapshot.pendingApprovals.single().approvalId)
         assertNull(auth.snapshot.sessionTotal)
+        assertEquals(0L, auth.snapshot.listRevision)
         assertTrue(auth.snapshot.workspaceSessionTotals.isEmpty())
         assertTrue(auth.snapshot.workspaceActivity.isEmpty())
         val encoded = WireJson.encodeToString<RelayFrame>(frame)

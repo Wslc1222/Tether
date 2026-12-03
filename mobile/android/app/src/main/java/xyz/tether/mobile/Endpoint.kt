@@ -150,6 +150,8 @@ class RelayMacEndpoint(
         .build()
     private val _state = MutableStateFlow(EndpointState())
     override val state = _state.asStateFlow()
+    private val sessionPageRequests = SessionPageRequests(scope)
+    internal val sessionPageLoads = sessionPageRequests.state
     private val _hosts = MutableStateFlow<List<SavedHost>>(emptyList())
     val hosts = _hosts.asStateFlow()
     private val _hostsLoaded = MutableStateFlow(false)
@@ -324,10 +326,11 @@ class RelayMacEndpoint(
                                 _state.value = _state.value.copy(phase = ConnectionPhase.HOST_OFFLINE, error = null)
                             } else if (authenticatingSince == null && _state.value.phase != ConnectionPhase.CONNECTED) {
                                 handshake?.cancel()
-                                val since = _state.value.sessionState.latestSeq
+                                val current = _state.value.sessionState
+                                val since = current.latestSeq
                                 authenticatingSince = since
                                 _state.value = _state.value.copy(phase = ConnectionPhase.AUTHENTICATING, error = null)
-                                socket.send(AppFrame.Hello(deviceId, host.deviceToken, since))
+                                socket.send(AppFrame.Hello(deviceId, host.deviceToken, since, streamId = current.streamId))
                                 handshake = launch {
                                     delay(12_000)
                                     socket.fail(IOException("等待主机认证超时"))
@@ -341,7 +344,11 @@ class RelayMacEndpoint(
                                 authenticatingSince = null
                                 handshake?.cancel()
                                 onAuthenticated()
-                                val recovered = SessionReducer.authenticate(_state.value.sessionState, payload, since)
+                                val previous = _state.value.sessionState
+                                val recovered = SessionReducer.authenticate(previous, payload, since)
+                                if (recovered.snapshotGeneration != previous.snapshotGeneration) {
+                                    sessionPageRequests.resetHost(host.key)
+                                }
                                 _state.value = _state.value.copy(
                                     phase = ConnectionPhase.CONNECTED,
                                     hostInfo = payload.hostInfo,
@@ -349,12 +356,8 @@ class RelayMacEndpoint(
                                     error = null,
                                 )
                                 publishHostState(host.key, recovered)
-                                if (since > 0) {
-                                    payload.missedEvents.asSequence()
-                                        .filter { it.seq > since && it.seq <= recovered.latestSeq }
-                                        .distinctBy { it.seq }
-                                        .sortedBy { it.seq }
-                                        .forEach { _liveEvents.emit(HostEvent(host.key, it)) }
+                                if (recovered.snapshotGeneration == previous.snapshotGeneration && recovered.latestSeq > since) {
+                                    payload.missedEvents.forEach { _liveEvents.emit(HostEvent(host.key, it)) }
                                 }
                             }
                             is AppFrame.AuthError -> throw RemoteCallException(payload.code, payload.message)
@@ -525,28 +528,58 @@ class RelayMacEndpoint(
     ): SessionPage = withContext(Dispatchers.Main.immediate) {
         val hostKey = requireConnected(expectedHostKey)
         val selection = SessionFilter.entries.first { it.wire == filter }
-        require(offset >= 0 && limit > 0)
+        require(offset >= 0)
         val search = query?.trim()?.takeIf(String::isNotEmpty)
-        val page = try {
+        try {
             val response = rpc("mobile.list_sessions", hostKey, buildJsonObject {
                 workspaceId?.let { put("workspace_id", it) }
                 put("filter", filter)
                 search?.let { put("query", it) }
                 put("offset", offset)
-                put("limit", limit)
+                put("limit", limit.coerceIn(1, MAX_SESSION_PAGE_SIZE))
             })
             WireJson.decodeFromJsonElement<SessionPage>(response)
         } catch (error: RemoteCallException) {
             if (error.code != "not_found" || _state.value.sessionState.sessionTotal != null) throw error
             _state.value.sessionState.localSessionPage(workspaceId, selection, search, offset, limit)
         }
-        val key = workspaceId?.takeIf { search == null }?.let { SessionPageKey(it, filter) }
+    }
+
+    internal fun requestSessionPage(hostKey: String, key: SessionPageKey, load: SessionPageLoad = SessionPageLoad.Initial) {
+        val revision = _state.value.sessionState.listRevision
+        sessionPageRequests.launch(SessionPageRequestKey(hostKey, key), revision) {
+            requireConnected(hostKey)
+            val initial = _state.value.sessionState
+            val window = initial.sessionPage(key)
+            if (load == SessionPageLoad.Initial && window != null) return@launch
+            if (load == SessionPageLoad.Refresh && !initial.needsSessionPageRefresh(key)) return@launch
+            val seedCount = if (window == null) key.workspaceId?.let { initial.workspaceSeed(it, key.filter).size } ?: 0 else 0
+            val page = loadSessionWindow(key, window, seedCount, load, { _state.value.sessionState.listRevision }) { offset, limit ->
+                listSessions(key.workspaceId, key.filter.wire, key.query, offset, limit, hostKey)
+            }
+            val current = _state.value
+            check(current.hostKey == hostKey && current.sessionState.snapshotGeneration == initial.snapshotGeneration) {
+                "主机列表已重新同步，请重试"
+            }
+            if (key.workspaceId == null || current.sessionState.workspaces.any { it.id == key.workspaceId }) {
+                _state.value = current.copy(sessionState = SessionReducer.mergeSessionPage(current.sessionState, page, key))
+            }
+        }
+    }
+
+    internal suspend fun newestSession(hostKey: String): Session? = withContext(Dispatchers.Main.immediate) {
+        requireConnected(hostKey)
+        val selected = newestHomeSession(_state.value.sessionState) { workspaceId, offset ->
+            listSessions(workspaceId = workspaceId, offset = offset, limit = MAX_SESSION_PAGE_SIZE, expectedHostKey = hostKey)
+        } ?: return@withContext null
         val current = _state.value
-        _state.value = current.copy(sessionState = SessionReducer.mergeSessionPage(current.sessionState, page, key))
-        page
+        val page = SessionPage(listOf(selected), 1, 0, 1, false)
+        _state.value = current.copy(sessionState = SessionReducer.mergeSessionPage(current.sessionState, page))
+        selected
     }
 
     internal suspend fun findSession(sessionId: String, expectedHostKey: String): Session? = withContext(Dispatchers.Main.immediate) {
+        requireConnected(expectedHostKey)
         _state.value.sessionState.sessions[sessionId]?.let { return@withContext it }
         val result = try {
             rpc("core.get_session", expectedHostKey, buildJsonObject { put("session_id", sessionId) })
@@ -692,7 +725,7 @@ class RelayMacEndpoint(
         val ownRequest = ++timelineGeneration
         val current = _state.value.sessionState
         if (current.timeline?.sessionId != sessionId) {
-            _state.value = _state.value.copy(sessionState = current.copy(timeline = TimelineWindow(sessionId)))
+            _state.value = _state.value.copy(sessionState = current.copy(timeline = TimelineWindow(sessionId, historyLoaded = false)))
         }
         val response = rpc("core.list_session_events", hostKey, buildJsonObject {
             put("session_id", sessionId)
@@ -700,7 +733,7 @@ class RelayMacEndpoint(
         })
         val page = withContext(Dispatchers.Default) { decodeTimelineWindow(response, sessionId) }
         val latest = _state.value.sessionState
-        if (timelineGeneration == ownRequest && latest.timeline?.sessionId == sessionId) {
+        if (timelineGeneration == ownRequest && latest.snapshotGeneration == current.snapshotGeneration && latest.timeline?.sessionId == sessionId) {
             _state.value = _state.value.copy(sessionState = latest.copy(
                 timeline = SessionReducer.mergeNewestTimeline(latest.timeline, page),
             ))
@@ -709,9 +742,10 @@ class RelayMacEndpoint(
 
     override suspend fun loadOlderTimeline(sessionId: String, expectedHostKey: String?) = withContext(Dispatchers.Main.immediate) {
         val hostKey = requireConnected(expectedHostKey)
-        val current = _state.value.sessionState.timeline ?: return@withContext
-        if (current.sessionId != sessionId || !current.hasOlder) return@withContext
-        val before = current.events.firstOrNull()?.id ?: return@withContext
+        val current = _state.value.sessionState
+        val window = current.timeline ?: return@withContext
+        if (window.sessionId != sessionId || !window.hasOlder) return@withContext
+        val before = window.events.firstOrNull()?.id ?: return@withContext
         val ownRequest = ++timelineGeneration
         val response = rpc("core.list_session_events", hostKey, buildJsonObject {
             put("session_id", sessionId)
@@ -721,7 +755,7 @@ class RelayMacEndpoint(
         val page = withContext(Dispatchers.Default) { decodeTimelineWindow(response, sessionId, before) }
         val latest = _state.value.sessionState
         val timeline = latest.timeline
-        if (timelineGeneration == ownRequest && timeline?.sessionId == sessionId) {
+        if (timelineGeneration == ownRequest && latest.snapshotGeneration == current.snapshotGeneration && timeline?.sessionId == sessionId) {
             _state.value = _state.value.copy(sessionState = latest.copy(timeline = SessionReducer.prependTimeline(timeline, page)))
         }
     }

@@ -127,6 +127,7 @@ tether://pair?relay=wss%3A%2F%2Frelay.example.com&host_id=mac-xxxx&code=A7K9P2&n
   "device_id": "android-uuid",
   "device_token": "hex-32-bytes",
   "since_seq": 42,
+  "stream_id": "cc8cb489-a243-440d-932e-3cbcbc1938ce",
   "snapshot_mode": "compact"
 }
 ```
@@ -142,6 +143,7 @@ tether://pair?relay=wss%3A%2F%2Frelay.example.com&host_id=mac-xxxx&code=A7K9P2&n
     "transport": "自建中继"
   },
   "latest_seq": 58,
+  "stream_id": "cc8cb489-a243-440d-932e-3cbcbc1938ce",
   "snapshot": {
     "workspaces": [],
     "workspace_groups": [],
@@ -155,17 +157,23 @@ tether://pair?relay=wss%3A%2F%2Frelay.example.com&host_id=mac-xxxx&code=A7K9P2&n
     "usages": {},
     "permission_mode": "cli_default",
     "session_total": 0,
+    "list_revision": 1,
     "workspace_session_totals": {},
     "workspace_activity": {}
   },
   "missed_events": []
 }
 ```
-> 若 `since_seq == 0` 或超出 Mac 插件环形缓冲范围，客户端以 `snapshot` 覆盖重建状态；否则按序重放 `missed_events`。
+`stream_id` 是桥接进程初始化时生成的 UUID v4。它在同一桥接进程内保持固定，进程重启后重新生成。客户端应保存快照返回的 `stream_id`，在重连时与 `since_seq` 一起传给 `auth.hello`。该请求字段可选，省略时沿用旧版按序号重放的行为。
+
+若请求中的 `stream_id` 与当前实例不同，`missed_events` 返回空数组，客户端以当前 `snapshot`、`stream_id` 和 `latest_seq` 重建状态。`since_seq` 为 0 或超出 Mac 插件环形缓冲范围时也需从快照重建。其余情况按序重放 `missed_events`。
+已有缓存的客户端在 `stream_id` 相同且 `since_seq == latest_seq == 0` 时，可保留本地缓存与分页状态。
 
 `snapshot_mode` 可选，支持 `"full"`（默认）和 `"compact"`。`full` 包含完整会话及用量。`compact` 包含全部运行中、待审批或待回答的会话，并为默认展开的工作区补齐至多 5 条会话，按下文的会话列表顺序选取。默认展开的工作区包括含运行中或待处理会话的全部工作区，以及按最近活动取前 2 个工作区。活动时间相同时按工作区 ID 升序选取。运行中或待处理会话达到 5 条后不再补入历史会话，超过 5 条时仍保留全部运行中或待处理会话。其余工作区的历史从 `mobile.list_sessions` 拉取。快照中的会话内联 `usage`，`compact` 的 `usages` 只含本次返回的会话。工作区、分组、执行器、账号、大脑及其状态、待审批、待回答与权限模式在两种模式下均完整下发。
 
 两种模式都汇总所有会话。`session_total` 是全局总数，`workspace_session_totals` 按工作区 ID 给出总数，`workspace_activity` 按工作区 ID 给出 `{pending, running, latest_updated_at_ms}`。同时待审批和待回答的会话在 `pending` 内只计一次。运行中且待处理的会话同时计入 `pending` 和 `running`。活动时间取会话的 `created_at_ms`、`updated_at_ms`、`last_attention_at_ms` 中的最大值，无会话时为 0。
+
+`list_revision` 是当前桥接进程内的会话列表版本，初始值为 1。每次处理 `core.session_updated`、`core.session_deleted`、`core.approval_updated`、`core.question_updated` 或 `core.workspace_changed` 时递增，即使两次事件的活动时间相同。`auth.ok.snapshot` 和 `mobile.get_snapshot` 都包含此字段。
 
 ### 4.3 轻量主机探测（`auth.probe`）
 
@@ -209,8 +217,8 @@ tether://pair?relay=wss%3A%2F%2Frelay.example.com&host_id=mac-xxxx&code=A7K9P2&n
 ```
 
 **支持的 RPC 方法**：
-- `mobile.get_snapshot({mode?})` 返回快照、`host_info` 和 `latest_seq`。`mode` 支持 `"full"`（默认）和 `"compact"`，快照结构同 `auth.ok.snapshot`。
-- `mobile.list_sessions({workspace_id?,filter?,query?,offset?,limit?})` 从全部会话中分页查找，含 `compact` 快照省略的会话。`filter` 支持 `all`（默认）、`pending`（待审批或待回答）和 `running`。`query` 按标题、`runner_id`、模型、工作区名称或来源大脑显示名称进行不区分大小写的子串匹配。`offset` 默认 0，`limit` 默认 10，裁剪到 1–50。会话依次按待处理优先、运行中优先、最大活动时间降序、`id` 升序排列。响应为 `{sessions,total,offset,next_offset,has_more}`，每条会话内联 `usage`，`total` 是过滤和搜索后的总数，`next_offset` 为 `offset` 加上实际返回的会话数。客户端在 `has_more` 为 `true` 时用 `next_offset` 拉取下一页。
+- `mobile.get_snapshot({mode?})` 在 RPC `result` 顶层返回快照字段以及 `host_info`、`latest_seq` 和 `stream_id`。`mode` 支持 `"full"`（默认）和 `"compact"`，快照结构同 `auth.ok.snapshot`。
+- `mobile.list_sessions({workspace_id?,filter?,query?,offset?,limit?})` 从全部会话中分页查找，含 `compact` 快照省略的会话。`filter` 支持 `all`（默认）、`pending`（待审批或待回答）和 `running`。`query` 按标题、`runner_id`、模型、工作区名称或来源大脑显示名称进行不区分大小写的子串匹配。`offset` 默认 0，接受 0 到 2,147,483,647 的整数，超出范围或类型不符返回 `invalid_params`。`limit` 默认 10，非负整数会裁剪到 1–50，其中 0 裁剪为 1。会话依次按待处理优先、运行中优先、最大活动时间降序、`id` 升序排列。响应为 `{sessions,total,offset,next_offset,has_more,revision}`，每条会话内联 `usage`，`total` 是过滤和搜索后的总数，`next_offset` 为 `offset` 加上实际返回的会话数，`revision` 是生成该页时的 `list_revision`。客户端在 `has_more` 为 `true` 时用 `next_offset` 拉取下一页。若列表版本发生变化，从 `offset: 0` 重新拉取以合并同一版本的分页结果。
 - `mobile.ping`：`{"ts": 1733000000000}` → `{"ts": 1733000000000, "host_ts": 1733000000018}`
 - `mobile.upload_image`：`{"filename": "shot.jpg", "mime_type": "image/jpeg", "data_base64": "..."}` → `{"path": "/abs/path/to/file.jpg", "mime_type": "image/jpeg", "name": "shot.jpg"}`
 - 透传 Tether v3 内核方法（参数与返回严格遵循 `PLUGIN_CONTRACT.md`）：
@@ -237,3 +245,24 @@ Mac 插件将来自 Tether 宿主的主题事件附加单调递增 `seq` 转发�
 }
 ```
 涵盖事件名：`core.session_updated`、`core.session_deleted`、`core.session_event`、`core.usage_updated`、`core.account_updated`、`core.runners_updated`、`core.workspace_changed`、`core.queue_updated`、`core.question_updated`、`core.approval_updated`、`brains.status_changed`。
+
+桥接在上述会推进列表版本的五类事件之后立即推送 `mobile.summary_updated`。它使用同一事件序列，占用紧随原事件的 `seq`，并可随 `auth.ok.missed_events` 一起重放。
+
+```json
+{
+  "type": "event",
+  "seq": 61,
+  "event": "mobile.summary_updated",
+  "data": {
+    "session_total": 20,
+    "list_revision": 42,
+    "workspace_session_totals": {"ws-1": 14, "ws-2": 6},
+    "workspace_activity": {
+      "ws-1": {"pending": 1, "running": 1, "latest_updated_at_ms": 1733000000000},
+      "ws-2": {"pending": 0, "running": 0, "latest_updated_at_ms": 1732999000000}
+    }
+  }
+}
+```
+
+客户端收到该事件时，用 `data` 完整替换对应的汇总值和映射。这会反映轻快照之外的会话删除、工作区级联删除及删除最新会话后的最近活动时间。旧客户端按未知事件处理，事件游标继续推进。

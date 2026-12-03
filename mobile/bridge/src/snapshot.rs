@@ -27,8 +27,15 @@ pub(crate) struct SessionListParams {
     workspace_id: Option<String>,
     filter: SessionFilter,
     query: Option<String>,
+    #[serde(deserialize_with = "deserialize_session_offset")]
     offset: usize,
     limit: Option<usize>,
+}
+
+fn deserialize_session_offset<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<usize, D::Error> {
+    usize::try_from(i32::deserialize(deserializer)?).map_err(serde::de::Error::custom)
 }
 
 #[derive(Default, Deserialize)]
@@ -47,6 +54,15 @@ struct WorkspaceActivity {
     latest_updated_at_ms: u64,
 }
 
+#[derive(Serialize)]
+pub(crate) struct SessionSummary<'a> {
+    session_total: usize,
+    list_revision: u64,
+    workspace_session_totals: BTreeMap<&'a str, usize>,
+    workspace_activity: BTreeMap<&'a str, WorkspaceActivity>,
+}
+
+#[derive(Clone, Copy)]
 struct SessionRow<'a> {
     session: &'a Value,
     id: &'a str,
@@ -81,6 +97,8 @@ pub(crate) struct Snapshot {
     pending_questions: Vec<Value>,
     usages: Map<String, Value>,
     permission_mode: String,
+    #[serde(skip)]
+    list_revision: u64,
 }
 
 impl Default for Snapshot {
@@ -97,6 +115,7 @@ impl Default for Snapshot {
             pending_questions: Vec::new(),
             usages: Map::new(),
             permission_mode: "cli_default".into(),
+            list_revision: 1,
         }
     }
 }
@@ -146,7 +165,7 @@ impl Snapshot {
                     .collect();
                 self.usages.retain(|id, _| sessions.contains(id.as_str()));
             }
-            _ => self.apply_event(event, params),
+            _ => self.update_from_event(event, params),
         }
     }
 
@@ -197,7 +216,23 @@ impl Snapshot {
         }
     }
 
-    pub(crate) fn apply_event(&mut self, event: &str, params: &Value) {
+    pub(crate) fn apply_event(&mut self, event: &str, params: &Value) -> bool {
+        self.update_from_event(event, params);
+        let list_changed = matches!(
+            event,
+            "core.session_updated"
+                | "core.session_deleted"
+                | "core.approval_updated"
+                | "core.question_updated"
+                | "core.workspace_changed"
+        );
+        if list_changed {
+            self.list_revision += 1;
+        }
+        list_changed
+    }
+
+    fn update_from_event(&mut self, event: &str, params: &Value) {
         match event {
             "core.session_updated" => {
                 let session = &params["session"];
@@ -320,7 +355,14 @@ impl Snapshot {
         session
     }
 
-    pub(crate) fn value(&self, mode: SnapshotMode) -> Value {
+    pub(crate) fn summary(&self) -> SessionSummary<'_> {
+        self.summarize_rows(self.session_rows())
+    }
+
+    fn summarize_rows<'a>(
+        &'a self,
+        rows: impl Iterator<Item = SessionRow<'a>>,
+    ) -> SessionSummary<'a> {
         let workspace_ids = self
             .workspaces
             .iter()
@@ -330,8 +372,7 @@ impl Snapshot {
         let mut workspace_activity: BTreeMap<_, WorkspaceActivity> = workspace_ids
             .map(|id| (id, WorkspaceActivity::default()))
             .collect();
-        let mut rows = Vec::new();
-        for row in self.session_rows() {
+        for row in rows {
             if let Some(workspace_id) = row.workspace_id {
                 *workspace_session_totals.entry(workspace_id).or_default() += 1;
                 let activity = workspace_activity.entry(workspace_id).or_default();
@@ -339,15 +380,26 @@ impl Snapshot {
                 activity.running += usize::from(row.running);
                 activity.latest_updated_at_ms = activity.latest_updated_at_ms.max(row.activity_ms);
             }
-            if matches!(mode, SnapshotMode::Compact) {
-                rows.push(row);
-            }
         }
+        SessionSummary {
+            session_total: self.sessions.len(),
+            list_revision: self.list_revision,
+            workspace_session_totals,
+            workspace_activity,
+        }
+    }
 
+    pub(crate) fn value(&self, mode: SnapshotMode) -> Value {
+        let mut rows = Vec::new();
+        let summary = self.summarize_rows(self.session_rows().inspect(|row| {
+            if matches!(mode, SnapshotMode::Compact) {
+                rows.push(*row);
+            }
+        }));
         let (sessions, usages) = match mode {
             SnapshotMode::Full => (json!(self.sessions), json!(self.usages)),
             SnapshotMode::Compact => {
-                let mut recent: Vec<_> = workspace_activity.iter().collect();
+                let mut recent: Vec<_> = summary.workspace_activity.iter().collect();
                 recent.sort_unstable_by_key(|(&id, activity)| {
                     (Reverse(activity.latest_updated_at_ms), id)
                 });
@@ -395,9 +447,10 @@ impl Snapshot {
             "pending_approvals": self.pending_approvals,
             "pending_questions": self.pending_questions,
             "permission_mode": self.permission_mode,
-            "session_total": self.sessions.len(),
-            "workspace_session_totals": workspace_session_totals,
-            "workspace_activity": workspace_activity,
+            "session_total": summary.session_total,
+            "list_revision": summary.list_revision,
+            "workspace_session_totals": summary.workspace_session_totals,
+            "workspace_activity": summary.workspace_activity,
         });
         snapshot["sessions"] = sessions;
         snapshot["usages"] = usages;
@@ -460,6 +513,7 @@ impl Snapshot {
             "offset": params.offset,
             "next_offset": next_offset,
             "has_more": next_offset < rows.len(),
+            "revision": self.list_revision,
         })
     }
 
@@ -555,6 +609,7 @@ mod tests {
             "pending_questions",
             "permission_mode",
             "session_total",
+            "list_revision",
             "workspace_session_totals",
             "workspace_activity",
         ] {
@@ -610,11 +665,13 @@ mod tests {
         let list = |params| snapshot.list_sessions(serde_json::from_value(params).unwrap());
         let id = |result: Value| result["sessions"][0]["id"].clone();
         let first = list(json!({"limit":2}));
+        assert_eq!(first["revision"], 1);
         assert_eq!(first["sessions"][0]["id"], "pending");
         assert_eq!(first["sessions"][1]["id"], "working");
         assert_eq!(first["next_offset"], 2);
         assert_eq!(first["has_more"], true);
         let second = list(json!({"offset":first["next_offset"],"limit":2}));
+        assert_eq!(second["revision"], first["revision"]);
         assert_eq!(second["sessions"][0]["id"], "a");
         assert_eq!(second["sessions"][0]["usage"], json!({"total":9}));
         assert_eq!(second["sessions"][1]["id"], "b");
@@ -646,8 +703,83 @@ mod tests {
         let past_end = list(json!({"offset":10}));
         assert_eq!(
             past_end,
-            json!({"sessions":[],"total":4,"offset":10,"next_offset":10,"has_more":false})
+            json!({"sessions":[],"total":4,"offset":10,"next_offset":10,"has_more":false,"revision":1})
         );
+    }
+
+    #[test]
+    fn list_revision_advances_once_per_live_list_event_and_reaches_every_response() {
+        let mut snapshot = Snapshot::default();
+        snapshot.initialize(json!({"list_revision":99,"workspaces":[{"id":"w1"}]}));
+        assert_eq!(snapshot.value(SnapshotMode::Full)["list_revision"], 1);
+
+        let session = json!({"id":"s1","workspace_id":"w1","updated_at_ms":42});
+        let events = [
+            ("core.session_updated", json!({"session":session})),
+            (
+                "core.session_updated",
+                json!({"session":{ "title":"重命名", "id":"s1", "workspace_id":"w1", "updated_at_ms":42 }}),
+            ),
+            (
+                "core.approval_updated",
+                json!({"session_id":"s1","approval":{"session_id":"s1"}}),
+            ),
+            (
+                "core.question_updated",
+                json!({"session_id":"s1","question":{"session_id":"s1"}}),
+            ),
+            (
+                "core.workspace_changed",
+                json!({"workspaces":[{"id":"w1","name":"更新"}]}),
+            ),
+            ("core.session_deleted", json!({"session_id":"s1"})),
+        ];
+        for (index, (event, data)) in events.iter().enumerate() {
+            let revision = index + 2;
+            assert!(snapshot.apply_event(event, data));
+            assert_eq!(json!(snapshot.summary())["list_revision"], revision);
+            assert_eq!(
+                snapshot.value(SnapshotMode::Compact)["list_revision"],
+                revision
+            );
+            assert_eq!(
+                snapshot.list_sessions(SessionListParams::default())["revision"],
+                revision
+            );
+        }
+
+        assert!(!snapshot.apply_event("core.usage_updated", &json!({})));
+        snapshot.replay_query_event("core.question_updated", &events[3].1);
+        snapshot.replay_query_event("core.workspace_changed", &events[4].1);
+        assert_eq!(json!(snapshot.summary())["list_revision"], 7);
+    }
+
+    #[test]
+    fn list_sessions_validates_android_offset_and_clamps_page_size() {
+        let mut snapshot = Snapshot::default();
+        let sessions: Vec<_> = (0..55).map(|i| json!({"id":format!("s{i}")})).collect();
+        snapshot.initialize(json!({"sessions":sessions}));
+        let list = |params| snapshot.list_sessions(serde_json::from_value(params).unwrap());
+        assert_eq!(list(json!({}))["next_offset"], 10);
+        assert_eq!(list(json!({"limit":0}))["next_offset"], 1);
+        let clamped = list(json!({"limit":500}));
+        assert_eq!(clamped["sessions"].as_array().unwrap().len(), 50);
+        assert_eq!(clamped["next_offset"], 50);
+        assert_eq!(clamped["has_more"], true);
+        assert_eq!(
+            list(json!({"offset":i32::MAX})),
+            json!({
+                "sessions":[],"total":55,"offset":i32::MAX,"next_offset":i32::MAX,"has_more":false,"revision":1
+            })
+        );
+        for offset in [
+            json!(-1),
+            json!(i64::from(i32::MAX) + 1),
+            json!(1.5),
+            json!("1"),
+        ] {
+            assert!(serde_json::from_value::<SessionListParams>(json!({"offset":offset})).is_err());
+        }
     }
 
     #[test]
@@ -724,8 +856,9 @@ mod tests {
         snapshot.initialize(json!({
             "workspaces":[{"id":"old"},{"id":"keep"}],
             "sessions":[
-                {"id":"s1","workspace_id":"old"},
-                {"id":"s2","workspace_id":"keep"},
+                {"id":"s1","workspace_id":"old","updated_at_ms":99},
+                {"id":"s2","workspace_id":"keep","updated_at_ms":88},
+                {"id":"s3","workspace_id":"keep","updated_at_ms":77},
             ],
         }));
         snapshot.apply_query(
@@ -743,14 +876,34 @@ mod tests {
         assert_eq!(data["workspace_groups"], json!([{"id":"group"}]));
         assert_eq!(
             data["sessions"],
-            json!([{"id":"s2","workspace_id":"keep","usage":{"total":2}}])
+            json!([
+                {"id":"s2","workspace_id":"keep","updated_at_ms":88,"usage":{"total":2}},
+                {"id":"s3","workspace_id":"keep","updated_at_ms":77},
+            ])
         );
         assert_eq!(data["usages"], json!({"s2":{"total":2}}));
+        assert_eq!(
+            json!(snapshot.summary()),
+            json!({
+                "session_total":2,"list_revision":2,"workspace_session_totals":{"keep":2},
+                "workspace_activity":{"keep":{"pending":0,"running":0,"latest_updated_at_ms":88}}
+            })
+        );
 
         snapshot.apply_event("core.session_deleted", &json!({"session_id":"s2"}));
         let data = snapshot.value(SnapshotMode::Full);
-        assert_eq!(data["sessions"], json!([]));
+        assert_eq!(
+            data["sessions"],
+            json!([{"id":"s3","workspace_id":"keep","updated_at_ms":77}])
+        );
         assert_eq!(data["usages"], json!({}));
+        assert_eq!(
+            json!(snapshot.summary()),
+            json!({
+                "session_total":1,"list_revision":3,"workspace_session_totals":{"keep":1},
+                "workspace_activity":{"keep":{"pending":0,"running":0,"latest_updated_at_ms":77}}
+            })
+        );
     }
 
     #[test]

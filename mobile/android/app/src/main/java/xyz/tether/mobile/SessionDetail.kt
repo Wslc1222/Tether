@@ -17,10 +17,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -80,6 +82,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -89,6 +92,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -122,8 +126,8 @@ fun SessionDetail(
     var confirmingDeletion by remember { mutableStateOf(false) }
     var acting by remember(sessionId) { mutableStateOf(false) }
     var stopping by remember(sessionId) { mutableStateOf(false) }
-    var loadingTimeline by remember(sessionId) { mutableStateOf(false) }
-    var timelineError by remember(sessionId) { mutableStateOf<String?>(null) }
+    var loadingTimeline by remember(sessionId, state.snapshotGeneration) { mutableStateOf(false) }
+    var timelineError by remember(sessionId, state.snapshotGeneration) { mutableStateOf<String?>(null) }
     var draft by rememberSaveable(sessionId) { mutableStateOf("") }
     var attachments by remember(sessionId) { mutableStateOf(emptyList<Uri>()) }
     val uploaded = remember(sessionId) { mutableStateMapOf<Uri, ImageAttachment>() }
@@ -172,8 +176,8 @@ fun SessionDetail(
         }
     }
 
-    LaunchedEffect(sessionId, connected) {
-        if (connected && state.timeline?.sessionId != sessionId) loadTimeline(older = false)
+    LaunchedEffect(sessionId, connected, state.snapshotGeneration) {
+        if (connected && state.needsTimeline(sessionId)) loadTimeline(older = false)
     }
     DisposableEffect(sessionId, hostKey, endpoint) {
         onDispose { endpoint.closeTimeline(sessionId, hostKey) }
@@ -227,11 +231,14 @@ fun SessionDetail(
                 }
             }
         }
-        OtherPendingBanner(state, sessionId, onOpenSession)
+        val approval = state.approvals[sessionId]
+        val question = state.questions[sessionId]
+        val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        if (!keyboardVisible || (approval == null && question == null)) OtherPendingBanner(state, sessionId, onOpenSession)
         ConnectionBanner(connection, onRetry)
 
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val controlMaxHeight = maxHeight * 0.58f
+            val controlMaxHeight = controlViewportHeight(maxHeight)
             Column(Modifier.fillMaxSize()) {
                 SessionTimeline(
                     window = state.timeline?.takeIf { it.sessionId == sessionId },
@@ -246,12 +253,10 @@ fun SessionDetail(
                     onLatest = { scope.launch { loadTimeline(older = false) } },
                     modifier = Modifier.weight(1f),
                 )
-                val approval = state.approvals[sessionId]
-                val question = state.questions[sessionId]
                 if (approval != null || question != null) {
                     Column(
                         Modifier.fillMaxWidth().heightIn(max = controlMaxHeight)
-                            .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
+                            .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = if (keyboardVisible) 3.dp else 8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         approval?.let { item ->
@@ -331,6 +336,8 @@ fun SessionDetail(
     }
 }
 
+internal fun controlViewportHeight(available: Dp): Dp = minOf(available, maxOf(80.dp, available * 0.58f))
+
 private fun compactTokens(amount: Long): String = when {
     amount < 1_000 -> amount.toString()
     amount < 1_000_000 -> "${(amount / 1000.0).roundToInt()}K"
@@ -361,7 +368,7 @@ internal fun ConversationHeader(
         ) {
             IconButton(onClick = onMenu) {
                 BadgedBox(badge = {
-                    if (pendingCount > 0) Badge(containerColor = palette.statusWarn, contentColor = palette.canvasBg) {
+                    if (pendingCount > 0) Badge(containerColor = palette.statusWarn, contentColor = palette.pendingBadgeForeground) {
                         Text(if (pendingCount > 99) "99+" else pendingCount.toString())
                     }
                 }) {

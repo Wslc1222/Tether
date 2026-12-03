@@ -251,6 +251,7 @@ data class Snapshot(
     @SerialName("workspace_groups") val workspaceGroups: List<WorkspaceGroup> = emptyList(),
     val sessions: List<Session> = emptyList(),
     @SerialName("session_total") val sessionTotal: Int? = null,
+    @SerialName("list_revision") val listRevision: Long = 0,
     @SerialName("workspace_session_totals") val workspaceSessionTotals: Map<String, Int> = emptyMap(),
     @SerialName("workspace_activity") val workspaceActivity: Map<String, WorkspaceActivity> = emptyMap(),
     val runners: List<RunnerInfo> = emptyList(),
@@ -281,6 +282,7 @@ data class SessionPage(
     val offset: Int,
     @SerialName("next_offset") val nextOffset: Int,
     @SerialName("has_more") val hasMore: Boolean,
+    val revision: Long = 0,
 )
 
 object PendingApprovalsSerializer : JsonTransformingSerializer<List<PendingApproval>>(
@@ -303,6 +305,14 @@ sealed interface EventPayload {
 
 @Serializable
 internal data class SessionUpdated(val session: Session) : EventPayload
+
+@Serializable
+internal data class MobileSummaryUpdated(
+    @SerialName("session_total") val sessionTotal: Int,
+    @SerialName("list_revision") val listRevision: Long,
+    @SerialName("workspace_session_totals") val workspaceSessionTotals: Map<String, Int>,
+    @SerialName("workspace_activity") val workspaceActivity: Map<String, WorkspaceActivity>,
+) : EventPayload
 
 @Serializable
 internal data class SessionDeleted(@SerialName("session_id") val sessionId: String) : EventPayload

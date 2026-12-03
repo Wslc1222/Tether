@@ -144,6 +144,7 @@ sealed interface AppFrame {
         @SerialName("device_token") val deviceToken: String,
         @SerialName("since_seq") val sinceSeq: Long,
         @EncodeDefault @SerialName("snapshot_mode") val snapshotMode: String = "compact",
+        @SerialName("stream_id") val streamId: String? = null,
     ) : AppFrame
 
     @Serializable
@@ -172,6 +173,7 @@ sealed interface AppFrame {
         @SerialName("missed_events")
         @Serializable(with = MissedEventsSerializer::class)
         val missedEvents: List<Event> = emptyList(),
+        @SerialName("stream_id") val streamId: String? = null,
     ) : AppFrame
 
     @Serializable
@@ -196,6 +198,7 @@ sealed interface AppFrame {
     data class Event(val seq: Long, val event: String, val data: JsonObject) : AppFrame {
         val payload: EventPayload by lazy(LazyThreadSafetyMode.NONE) {
             when (event) {
+                "mobile.summary_updated" -> deserializeData<MobileSummaryUpdated>()
                 "core.session_updated" -> deserializeData<SessionUpdated>()
                 "core.session_deleted" -> deserializeData<SessionDeleted>()
                 "core.session_event" -> deserializeData<SessionEventAppended>()

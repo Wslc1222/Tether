@@ -159,6 +159,24 @@ async fn phone_receive(relay: &mut Relay, conn_id: &str) -> Value {
     frame["payload"].clone()
 }
 
+async fn summary_after(relay: &mut Relay, conn_id: &str, event: &str, data: &Value) -> Value {
+    let original = relay_receive(relay).await;
+    assert_eq!(original["type"], "relay.broadcast");
+    assert_eq!(original["conn_ids"], json!([conn_id]));
+    assert_eq!(original["payload"]["event"], event);
+    assert_eq!(&original["payload"]["data"], data);
+
+    let summary = relay_receive(relay).await;
+    assert_eq!(summary["type"], "relay.broadcast");
+    assert_eq!(summary["conn_ids"], json!([conn_id]));
+    assert_eq!(summary["payload"]["event"], "mobile.summary_updated");
+    assert_eq!(
+        summary["payload"]["seq"],
+        original["payload"]["seq"].as_u64().unwrap() + 1
+    );
+    summary["payload"].clone()
+}
+
 #[tokio::test]
 async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     let data = tempfile::tempdir().unwrap();
@@ -357,9 +375,15 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     phone_send(&mut relay, "conn-1", hello.clone()).await;
     let accepted = phone_receive(&mut relay, "conn-1").await;
     assert_eq!(accepted["type"], "auth.ok");
+    let stream_id = accepted["stream_id"].as_str().unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(stream_id).unwrap().get_version_num(),
+        4
+    );
     assert_eq!(accepted["host_info"]["host_id"], host_id);
     assert_eq!(accepted["host_info"]["tether_version"], "9.1.2");
     assert_eq!(accepted["snapshot"]["workspaces"][0], json!({"id":"w1"}));
+    assert_eq!(accepted["snapshot"]["list_revision"], 1);
     assert_eq!(
         accepted["snapshot"]["sessions"].as_array().unwrap().len(),
         3
@@ -416,8 +440,10 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
             expected_count
         );
         assert_eq!(snapshot["session_total"], 3);
+        assert_eq!(snapshot["list_revision"], 1);
         assert_eq!(snapshot["host_info"]["host_id"], host_id);
         assert_eq!(snapshot["latest_seq"], accepted["latest_seq"]);
+        assert_eq!(snapshot["stream_id"], stream_id);
         assert_eq!(
             snapshot["workspace_activity"]["w1"],
             json!({"pending":1,"running":1,"latest_updated_at_ms":90})
@@ -442,8 +468,21 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         search["result"],
         json!({
             "sessions":[{"id":"archived","workspace_id":"w3","updated_at_ms":70,"usage":{"total":6}}],
-            "total":1,"offset":0,"next_offset":1,"has_more":false
+            "total":1,"offset":0,"next_offset":1,"has_more":false,"revision":1
         })
+    );
+    phone_send(
+        &mut relay,
+        "conn-1",
+        json!({
+            "type":"rpc.req","id":"invalid-offset","method":"mobile.list_sessions",
+            "params":{"offset":i64::from(i32::MAX)+1}
+        }),
+    )
+    .await;
+    assert_eq!(
+        phone_receive(&mut relay, "conn-1").await["error"]["code"],
+        "invalid_params"
     );
 
     phone_send(
@@ -492,16 +531,13 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
 
     let first = json!({"session":{"id":"s1","workspace_id":"w1","title":"在线修改","status":"running","updated_at_ms":91}});
     host.event("core.session_updated", first.clone()).await;
-    let live = relay_receive(&mut relay).await;
-    if live["type"] == "relay.broadcast" {
-        assert_eq!(live["conn_ids"], json!(["conn-1"]));
-    } else {
-        assert_eq!(live["type"], "relay.forward");
-        assert_eq!(live["conn_id"], "conn-1");
-    }
-    assert_eq!(live["payload"]["event"], "core.session_updated");
-    assert_eq!(live["payload"]["data"], first);
-    let since = live["payload"]["seq"].as_u64().unwrap();
+    let summary = summary_after(&mut relay, "conn-1", "core.session_updated", &first).await;
+    let since = summary["seq"].as_u64().unwrap();
+    assert_eq!(summary["data"]["list_revision"], 2);
+    assert_eq!(
+        summary["data"]["workspace_activity"]["w1"]["latest_updated_at_ms"],
+        91
+    );
     assert!(since > accepted["latest_seq"].as_u64().unwrap());
     relay_send(
         &mut relay,
@@ -522,22 +558,83 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         .await;
     hello["since_seq"] = json!(since);
     hello["snapshot_mode"] = json!("compact");
+    let mut old_hello = hello.clone();
+    old_hello["stream_id"] = json!(uuid::Uuid::new_v4().to_string());
+    phone_send(&mut relay, "conn-2", old_hello).await;
+    let reset = phone_receive(&mut relay, "conn-2").await;
+    assert_eq!(reset["type"], "auth.ok");
+    assert_eq!(reset["stream_id"], stream_id);
+    assert_eq!(reset["latest_seq"], since + 2);
+    assert_eq!(reset["snapshot"]["sessions"][0]["title"], "离线修改");
+    assert_eq!(reset["missed_events"], json!([]));
+
+    hello["stream_id"] = json!(stream_id);
     phone_send(&mut relay, "conn-2", hello.clone()).await;
     let resumed = phone_receive(&mut relay, "conn-2").await;
     assert_eq!(resumed["type"], "auth.ok");
-    assert_eq!(resumed["latest_seq"], since + 1);
+    assert_eq!(resumed["stream_id"], stream_id);
+    assert_eq!(resumed["latest_seq"], since + 2);
+    assert_eq!(resumed["snapshot"]["list_revision"], 3);
     assert_eq!(resumed["snapshot"]["sessions"][0]["title"], "离线修改");
     assert_eq!(resumed["snapshot"]["sessions"].as_array().unwrap().len(), 2);
     assert_eq!(
         resumed["missed_events"],
-        json!([{
-            "type": "event", "seq": since + 1, "event": "core.session_updated", "data": missed
-        }])
+        json!([
+            {"type":"event","seq":since+1,"event":"core.session_updated","data":missed},
+            {"type":"event","seq":since+2,"event":"mobile.summary_updated","data":{
+                "list_revision":3,"session_total":3,
+                "workspace_session_totals":resumed["snapshot"]["workspace_session_totals"],
+                "workspace_activity":resumed["snapshot"]["workspace_activity"],
+            }}
+        ])
     );
     host.find("one online phone after resuming", |frame| {
         online_summary(frame, "1 台手机在线 · Pixel")
     })
     .await;
+
+    let deleted = json!({"session_id":"archived"});
+    assert!(resumed["snapshot"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["id"] != "archived"));
+    host.event("core.session_deleted", deleted.clone()).await;
+    let summary = summary_after(&mut relay, "conn-2", "core.session_deleted", &deleted).await;
+    assert_eq!(
+        summary["data"],
+        json!({
+            "list_revision":4,"session_total":2,"workspace_session_totals":{"w1":1,"w2":1,"w3":0},
+            "workspace_activity":{
+                "w1":{"pending":1,"running":1,"latest_updated_at_ms":92},
+                "w2":{"pending":0,"running":0,"latest_updated_at_ms":80},
+                "w3":{"pending":0,"running":0,"latest_updated_at_ms":0},
+            }
+        })
+    );
+
+    let cascade = json!({"workspaces":[{"id":"w1"}],"workspace_groups":[]});
+    host.event("core.workspace_changed", cascade.clone()).await;
+    let summary = summary_after(&mut relay, "conn-2", "core.workspace_changed", &cascade).await;
+    assert_eq!(
+        summary["data"],
+        json!({
+            "list_revision":5,"session_total":1,"workspace_session_totals":{"w1":1},
+            "workspace_activity":{"w1":{"pending":1,"running":1,"latest_updated_at_ms":92}}
+        })
+    );
+    phone_send(
+        &mut relay,
+        "conn-2",
+        json!({
+            "type":"rpc.req","id":"after-deletion","method":"mobile.list_sessions","params":{}
+        }),
+    )
+    .await;
+    let page = phone_receive(&mut relay, "conn-2").await;
+    assert_eq!(page["result"]["revision"], summary["data"]["list_revision"]);
+    assert_eq!(page["result"]["total"], 1);
+    assert_eq!(page["result"]["sessions"][0]["id"], "s1");
 
     host.event("ui.action", json!({
         "action_id": "revoke_device:pixel", "slot": "settings_section", "source": "button", "payload": null

@@ -39,11 +39,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -64,13 +61,13 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 @Composable
 internal fun SessionDrawer(
     connection: EndpointState,
-    endpoint: SessionEndpoint,
+    endpoint: RelayMacEndpoint,
     visible: Boolean,
     currentSessionId: String?,
     currentWorkspaceId: String?,
@@ -86,7 +83,7 @@ internal fun SessionDrawer(
     val state = connection.sessionState
     val hostKey = connection.hostKey
     val connected = connection.phase == ConnectionPhase.CONNECTED
-    val scope = rememberCoroutineScope()
+    val pageLoads by endpoint.sessionPageLoads.collectAsStateWithLifecycle()
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
     val searchShape = RoundedCornerShape(11.dp)
@@ -101,17 +98,11 @@ internal fun SessionDrawer(
     val workspaces = state.workspaces.sortedBy(Workspace::sortOrder)
     val grouped = workspaces.groupBy { workspace -> workspace.groupId?.takeIf { id -> groups.any { it.id == id } } }
     val pendingIds = state.pendingSessionIds
-    val sessionOrder = remember(pendingIds) { drawerSessionOrder(pendingIds) }
     val workspaceNames = workspaces.associate { it.id to it.name }
     val runnerNames = state.runners.associate { it.id to it.displayName }
-    val failures = remember(connected) { mutableStateMapOf<SessionPageKey, String>() }
-    val loading = remember(connected) { mutableStateMapOf<SessionPageKey, Boolean>() }
-    // Keep membership from each RPC while reading the latest session and control data from state.
-    var searchIds by remember(search, filter, connected) { mutableStateOf(emptyList<String>()) }
-    var searchPage by remember(search, filter, connected) { mutableStateOf<SessionPage?>(null) }
-    var searchError by remember(search, filter, connected) { mutableStateOf<String?>(null) }
-    var searchOffset by remember(search, filter, connected) { mutableIntStateOf(0) }
-    var searchAttempt by remember(search, filter, connected) { mutableIntStateOf(0) }
+    val searchKey = SessionPageKey(null, filter, search.takeIf(String::isNotEmpty))
+    val searchPage = state.searchPages[searchKey]
+    val searchLoad = hostKey?.let { pageLoads[SessionPageRequestKey(it, searchKey)] }
     val now = System.currentTimeMillis()
 
     fun expanded(id: String) = expansion["workspace:$id"] ?: state.defaultWorkspaceExpanded(id, currentWorkspaceId)
@@ -120,28 +111,41 @@ internal fun SessionDrawer(
         expansion = next
         onExpansionChanged(next)
     }
-    suspend fun loadWorkspace(key: SessionPageKey, offset: Int) {
-        if (loading[key] == true) return
-        loading[key] = true
-        failures.remove(key)
-        try {
-            remoteAction({ failures[key] = it }) {
-                endpoint.listSessions(key.workspaceId, key.filter, offset = offset, expectedHostKey = hostKey)
-            }
-        } finally {
-            loading.remove(key)
+    val sections = grouped.mapValues { (_, entries) ->
+        entries.filter { filter == SessionFilter.All || state.workspaceFilterTotal(it.id, filter) > 0 }
+    }
+    val expandedKeys = if (!searching) sections.asSequence()
+        .filter { (groupId, _) -> groupId == null || groupExpanded(groupId) }
+        .flatMap { (_, entries) -> entries.asSequence() }
+        .filter { expanded(it.id) }
+        .map { SessionPageKey(it.id, filter) }
+        .toList() else emptyList()
+    val initialWorkspaces = expandedKeys.filter { key ->
+        val id = requireNotNull(key.workspaceId)
+        state.workspacePages[key] == null && !state.needsSessionPageRefresh(key) &&
+            state.workspaceFilterTotal(id, filter) > 0 && state.workspaceSeed(id, filter).isEmpty() &&
+            hostKey?.let { pageLoads[SessionPageRequestKey(it, key)]?.error } == null
+    }
+    LaunchedEffect(visible, connected, hostKey, state.snapshotGeneration, initialWorkspaces) {
+        if (visible && connected && hostKey != null) {
+            initialWorkspaces.forEach { endpoint.requestSessionPage(hostKey, it) }
         }
     }
-
-    LaunchedEffect(visible, connected, search, filter, searchOffset, searchAttempt) {
-        if (!visible || !connected || !searching) return@LaunchedEffect
-        if (searchPage != null && searchOffset == 0 && searchError == null) return@LaunchedEffect
-        searchError = null
-        if (searchOffset == 0) delay(300)
-        remoteAction({ searchError = it }) {
-            val page = endpoint.listSessions(filter = filter.wire, query = search, offset = searchOffset, expectedHostKey = hostKey)
-            searchIds = ((if (searchOffset == 0) emptyList() else searchIds) + page.sessions.map(Session::id)).distinct()
-            searchPage = page
+    LaunchedEffect(visible, connected, hostKey, searchKey, state.snapshotGeneration) {
+        if (visible && connected && hostKey != null && searching && searchPage == null && searchLoad?.error == null) {
+            delay(SESSION_REFRESH_DEBOUNCE_MS)
+            endpoint.requestSessionPage(hostKey, searchKey)
+        }
+    }
+    val refreshKeys = if (visible && connected && hostKey != null) {
+        visibleSessionRefreshes(state, if (searching) listOf(searchKey) else expandedKeys) { key ->
+            pageLoads[SessionPageRequestKey(hostKey, key)]
+        }
+    } else emptyList()
+    LaunchedEffect(hostKey, state.snapshotGeneration, state.listRevision, refreshKeys) {
+        if (hostKey != null && refreshKeys.isNotEmpty()) {
+            delay(SESSION_REFRESH_DEBOUNCE_MS)
+            refreshKeys.forEach { endpoint.requestSessionPage(hostKey, it, SessionPageLoad.Refresh) }
         }
     }
     LaunchedEffect(visible) {
@@ -256,42 +260,47 @@ internal fun SessionDrawer(
 
         LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp)) {
             if (searching) {
+                val busy = searchLoad?.loading == true || (searchPage == null && searchLoad?.error == null)
+                val stale = searchPage?.needsRefresh(state.listRevision) == true
                 item(key = "search-summary") {
                     Column(Modifier.padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         when {
                             !connected -> Text("连接主机后可搜索历史会话", color = palette.textSecondary, style = MaterialTheme.typography.bodySmall)
-                            searchPage == null && searchError == null -> CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            searchPage == null && busy -> CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                             else -> searchPage?.let { Text("${it.total} 个结果", color = palette.textSecondary, style = MaterialTheme.typography.bodySmall) }
                         }
                     }
                 }
-                items(searchIds.mapNotNull(state.sessions::get), key = { "search:${it.id}" }) { session ->
+                items(searchPage?.ids.orEmpty().mapNotNull(state.sessions::get), key = { "search:${it.id}" }) { session ->
                     DrawerSessionRow(session, session.id == currentSessionId, session.id in pendingIds,
                         runnerNames[session.runnerId], workspaceNames[session.workspaceId], now) { onOpenSession(session.id) }
                 }
-                if (searchError != null || searchPage?.hasMore == true) item(key = "search-more") {
-                    val busy = searchError == null && searchPage?.offset != searchOffset
+                if (searchLoad?.error != null || searchPage?.hasMore == true || (busy && searchPage != null)) item(key = "search-more") {
                     DrawerPageButton(
-                        label = searchError?.let { "搜索失败，点击重试" }
-                            ?: if (busy) "正在搜索…" else "更多搜索结果",
+                        label = when {
+                            searchLoad?.error != null -> "搜索失败，点击重试"
+                            busy -> "正在搜索…"
+                            searchPage?.hasMore == true -> "更多搜索结果"
+                            else -> "刷新搜索结果"
+                        },
                         enabled = connected && !busy,
-                        more = searchError == null,
+                        more = !busy && searchLoad?.error == null && searchPage?.hasMore == true,
                     ) {
-                        if (searchError != null) searchAttempt++ else searchPage?.let { searchOffset = it.nextOffset }
+                        if (hostKey != null) {
+                            val mode = when {
+                                searchPage == null -> SessionPageLoad.Initial
+                                (searchLoad?.error != null && stale) || !searchPage.hasMore -> SessionPageLoad.Refresh
+                                else -> SessionPageLoad.More
+                            }
+                            endpoint.requestSessionPage(hostKey, searchKey, mode)
+                        }
                     }
                 }
             } else {
-                val sections = groups.map { it.id to it.name } + (null to "")
+                val sectionLabels = groups.map { it.id to it.name } + (null to "")
                 var hasWorkspace = false
-                for ((groupId, name) in sections) {
-                    val entries = grouped[groupId].orEmpty().filter {
-                        val activity = state.activity(it.id)
-                        when (filter) {
-                            SessionFilter.All -> true
-                            SessionFilter.Pending -> activity.pending > 0
-                            SessionFilter.Running -> activity.running > 0
-                        }
-                    }
+                for ((groupId, name) in sectionLabels) {
+                    val entries = sections[groupId].orEmpty()
                     if (entries.isEmpty()) continue
                     hasWorkspace = true
                     if (groupId != null) {
@@ -315,21 +324,17 @@ internal fun SessionDrawer(
                     }
                     for (workspace in entries) {
                         val id = workspace.id
-                        val key = SessionPageKey(id, filter.wire)
+                        val key = SessionPageKey(id, filter)
                         val page = state.workspacePages[key]
                         val open = expanded(id)
                         val activity = state.activity(id)
-                        val total = when (filter) {
-                            SessionFilter.All -> state.workspaceTotal(id)
-                            SessionFilter.Pending -> activity.pending
-                            SessionFilter.Running -> activity.running
-                        }
-                        val error = failures[key]
-                        val busy = loading[key] == true
+                        val total = state.workspaceFilterTotal(id, filter)
+                        val load = hostKey?.let { pageLoads[SessionPageRequestKey(it, key)] }
+                        val error = load?.error
+                        val seed = if (page == null) state.workspaceSeed(id, filter) else emptyList()
+                        val busy = load?.loading == true || (connected && page == null && total > 0 && seed.isEmpty() && error == null)
+                        val stale = state.needsSessionPageRefresh(key)
                         item(key = "workspace:$id") {
-                            LaunchedEffect(visible, connected, key, open, page == null) {
-                                if (visible && connected && open && page == null && failures[key] == null) loadWorkspace(key, 0)
-                            }
                             Row(
                                 Modifier.fillMaxWidth().padding(top = 5.dp).clip(searchShape)
                                     .background(if (open) palette.sidebarBg else palette.surfaceBg)
@@ -362,31 +367,36 @@ internal fun SessionDrawer(
                             }
                         }
                         if (!open) continue
-                        val matches = state.sessions.values.filter { it.workspaceId == id && filter.matches(it, pendingIds) }
-                        val visibleSessions = if (page == null) matches.sortedWith(sessionOrder).take(SESSION_PAGE_SIZE) else {
-                            val loadedIds = page.ids.toSet()
-                            val boundary = page.ids.lastOrNull()?.let(state.sessions::get)
-                            (if (page.hasMore) matches.filter { session ->
-                                session.id in loadedIds || (boundary != null && sessionOrder.compare(session, boundary) < 0)
-                            } else matches).sortedWith(sessionOrder)
-                        }
+                        val visibleSessions = page?.ids?.mapNotNull(state.sessions::get)
+                            ?.filter { it.workspaceId == id && filter.matches(it, pendingIds) } ?: seed
                         items(visibleSessions, key = { "session:$id:${it.id}" }) { session ->
                             DrawerSessionRow(session, session.id == currentSessionId, session.id in pendingIds,
                                 runnerNames[session.runnerId], null, now) { onOpenSession(session.id) }
                         }
                         val remaining = (total - visibleSessions.size).coerceAtLeast(0)
-                        if (busy || error != null || page?.hasMore == true || remaining > 0) {
+                        val hasMore = page?.hasMore == true || remaining > 0
+                        if (busy || error != null || hasMore) {
                             item(key = "more:$id") {
                                 DrawerPageButton(
                                     label = when {
                                         error != null -> "加载失败，点击重试"
-                                        busy || (page == null && connected) -> "正在加载…"
+                                        busy -> "正在加载…"
                                         remaining > 0 -> "展开更多会话（还有 ${remaining} 条）"
-                                        else -> "展开更多会话"
+                                        hasMore -> "展开更多会话"
+                                        else -> "刷新会话列表"
                                     },
-                                    enabled = connected && !busy && (error != null || page != null),
-                                    more = !busy && error == null,
-                                ) { scope.launch { loadWorkspace(key, page?.nextOffset ?: 0) } }
+                                    enabled = connected && !busy,
+                                    more = !busy && error == null && hasMore,
+                                ) {
+                                    if (hostKey != null) {
+                                        val mode = when {
+                                            error != null && stale -> SessionPageLoad.Refresh
+                                            page != null || seed.isNotEmpty() -> SessionPageLoad.More
+                                            else -> SessionPageLoad.Initial
+                                        }
+                                        endpoint.requestSessionPage(hostKey, key, mode)
+                                    }
+                                }
                             }
                         }
                         if (page != null && visibleSessions.isEmpty() && !busy) item(key = "empty:$id") {

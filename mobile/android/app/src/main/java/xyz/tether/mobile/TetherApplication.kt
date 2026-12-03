@@ -61,7 +61,7 @@ internal class AppContainer(context: Context) {
 
     fun lastSession(hostKey: String): String? = preferences.getString("last-session:$hostKey", null)
 
-    fun rememberSession(hostKey: String, sessionId: String) {
+    fun rememberSession(hostKey: String, sessionId: String?) {
         preferences.edit().putString("last-session:$hostKey", sessionId).apply()
     }
 

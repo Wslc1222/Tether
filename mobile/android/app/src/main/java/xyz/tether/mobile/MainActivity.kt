@@ -40,6 +40,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
@@ -128,14 +129,17 @@ class MainActivity : ComponentActivity() {
         var draftWorkspace by rememberSaveable { mutableStateOf<String?>(null) }
         var draftVersion by rememberSaveable { mutableStateOf(0) }
         var resolvedTarget by rememberSaveable { mutableStateOf(false) }
-        var restoring by remember { mutableStateOf(false) }
         val hostKey = connection.hostKey
+        var restoring by remember(hostKey) { mutableStateOf(false) }
+        var restoreError by remember(hostKey) { mutableStateOf<String?>(null) }
+        var restoreAttempt by remember(hostKey) { mutableStateOf(0) }
         val state = connection.sessionState
 
         fun openSession(key: String, id: String) {
             selectionHost = key
             detailId = id
             resolvedTarget = true
+            restoreError = null
             page = HomePage.Conversation
             app.rememberSession(key, id)
             scope.launch { drawer.close() }
@@ -145,6 +149,7 @@ class MainActivity : ComponentActivity() {
             selectionHost = hostKey
             detailId = null
             resolvedTarget = true
+            restoreError = null
             draftWorkspace = workspaceId
             draftVersion++
             page = HomePage.Conversation
@@ -172,48 +177,50 @@ class MainActivity : ComponentActivity() {
                     resolvedTarget = false
                     navigate(HomePage.Conversation)
                 }
-            } else if (endpoint.state.value.hostKey == null && page != HomePage.Hosts && pairingLink == null) {
+            } else if (endpoint.state.value.hostKey == null && !page.isHostPicker && pairingLink == null) {
                 hosts.firstOrNull { it.key == app.selectedHostKey }?.let(app::connect)
             }
         }
 
         val selectedSessionLoaded = detailId != null && detailId in state.sessions
-        LaunchedEffect(hostKey, connection.phase, selectionHost, resolvedTarget, selectedSessionLoaded) {
+        LaunchedEffect(
+            hostKey, connection.phase, selectionHost, detailId, resolvedTarget,
+            selectedSessionLoaded, state.snapshotGeneration, restoreAttempt,
+        ) {
             if (hostKey == null || connection.phase != ConnectionPhase.CONNECTED) return@LaunchedEffect
-            if (selectionHost == hostKey && resolvedTarget) {
-                // A full resync can omit the selected session from a compact snapshot.
-                val id = detailId ?: return@LaunchedEffect
-                if (id in endpoint.state.value.sessionState.sessions) return@LaunchedEffect
-                remoteAction(onError) {
-                    if (endpoint.findSession(id, hostKey) == null) newSession(draftWorkspace)
-                }
-                return@LaunchedEffect
-            }
+            val sameHost = selectionHost == hostKey
+            if (sameHost && resolvedTarget && (detailId == null || selectedSessionLoaded)) return@LaunchedEffect
 
             restoring = true
+            restoreError = null
             try {
-                val saved = detailId.takeIf { selectionHost == hostKey } ?: app.lastSession(hostKey)
-                var remembered: Session? = null
-                if (saved != null) remoteAction(onError) { remembered = endpoint.findSession(saved, hostKey) }
-                val current = endpoint.state.value.sessionState
-                val pending = current.pendingSessionIds
-                val selected = remembered ?: current.sessions.values.minWithOrNull(drawerSessionOrder(pending))
-                selectionHost = hostKey
-                detailId = selected?.id
-                resolvedTarget = true
-                draftWorkspace = null
-                selected?.let { app.rememberSession(hostKey, it.id) }
+                remoteAction({ restoreError = it }) {
+                    val saved = detailId.takeIf { sameHost } ?: app.lastSession(hostKey)
+                    val selected = resolveHomeSession(
+                        state = endpoint.state.value.sessionState,
+                        rememberedId = saved,
+                        find = { endpoint.findSession(it, hostKey) },
+                        newest = { endpoint.newestSession(hostKey) },
+                    )
+                    selectionHost = hostKey
+                    detailId = selected?.id
+                    resolvedTarget = true
+                    draftWorkspace = null
+                    app.rememberSession(hostKey, selected?.id)
+                }
             } finally {
                 restoring = false
             }
         }
 
-        val showPicker = page == HomePage.Hosts || pairingLink != null || hostKey == null
+        val showPicker = page.isHostPicker || pairingLink != null || hostKey == null
         val currentDetail = detailId?.takeIf { selectionHost == hostKey && resolvedTarget }
-        BackHandler(enabled = hostKey != null && (showPicker || page != HomePage.Conversation || drawer.isOpen)) {
+        val drawerActive = drawerConsumesBack(drawer.currentValue, drawer.targetValue)
+        val exitPicker = { pairingLink = null; page = page.backFromHostPicker() }
+        BackHandler(enabled = hostKey != null && (showPicker || page != HomePage.Conversation || drawerActive)) {
             when {
-                drawer.isOpen -> scope.launch { drawer.close() }
-                showPicker -> { pairingLink = null; page = HomePage.Conversation }
+                drawerActive -> scope.launch { drawer.close() }
+                showPicker -> exitPicker()
                 else -> page = HomePage.Conversation
             }
         }
@@ -250,10 +257,10 @@ class MainActivity : ComponentActivity() {
                         ready = hostsLoaded,
                         storageError = storageError,
                         initialPairing = pairingLink,
-                        onPairingRead = { page = HomePage.Hosts; pairingLink = null },
+                        onPairingRead = { page = page.openHostPicker(); pairingLink = null },
                         onConnect = { host -> app.connect(host); page = HomePage.Conversation },
                         onError = onError,
-                        onBack = if (hostKey != null) ({ pairingLink = null; page = HomePage.Conversation }) else null,
+                        onBack = if (hostKey != null) exitPicker else null,
                     )
                     page == HomePage.Status -> Column(Modifier.fillMaxSize()) {
                         SecondaryHeader("主机状态与额度") { page = HomePage.Conversation }
@@ -268,7 +275,7 @@ class MainActivity : ComponentActivity() {
                                     else -> enableNotifications()
                                 }
                             },
-                            onPickHost = { navigate(HomePage.Hosts) },
+                            onPickHost = { navigate(page.openHostPicker()) },
                             onError = onError,
                             onReconnect = onReconnect,
                         )
@@ -292,6 +299,7 @@ class MainActivity : ComponentActivity() {
                         val otherPending = (state.pendingSessionIds - currentDetail).size
                         ModalNavigationDrawer(
                             drawerState = drawer,
+                            gesturesEnabled = drawer.isOpen,
                             drawerContent = {
                                 ModalDrawerSheet(
                                     drawerState = drawer,
@@ -303,14 +311,14 @@ class MainActivity : ComponentActivity() {
                                         SessionDrawer(
                                             connection = connection,
                                             endpoint = endpoint,
-                                            visible = drawer.currentValue == DrawerValue.Open || drawer.targetValue == DrawerValue.Open,
+                                            visible = drawerActive,
                                             currentSessionId = currentDetail,
                                             currentWorkspaceId = workspace ?: draftWorkspace,
                                             initialExpansion = { app.drawerExpansion(hostKey) },
                                             onExpansionChanged = { app.setDrawerExpansion(hostKey, it) },
                                             onOpenSession = { openSession(hostKey, it) },
                                             onNewSession = { newSession(it) },
-                                            onPickHost = { navigate(HomePage.Hosts) },
+                                            onPickHost = { navigate(page.openHostPicker()) },
                                             onStatus = { navigate(HomePage.Status) },
                                             onSettings = { navigate(HomePage.Settings) },
                                         )
@@ -319,11 +327,23 @@ class MainActivity : ComponentActivity() {
                             },
                         ) {
                             when {
-                                restoring || (connection.phase == ConnectionPhase.CONNECTED &&
+                                restoring || restoreError != null || (connection.phase == ConnectionPhase.CONNECTED &&
                                     (selectionHost != hostKey || !resolvedTarget)) -> Column(Modifier.fillMaxSize()) {
                                     ConversationHeader("会话", onMenu = onMenu, pendingCount = otherPending)
+                                    ConnectionBanner(connection, onReconnect)
                                     Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                        CircularProgressIndicator()
+                                        val error = restoreError
+                                        if (error == null) CircularProgressIndicator()
+                                        else Column(
+                                            Modifier.padding(20.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                        ) {
+                                            Text(error, color = TetherPalette.textSecondary, style = MaterialTheme.typography.bodyMedium)
+                                            TextButton(
+                                                enabled = connection.phase == ConnectionPhase.CONNECTED,
+                                                onClick = { restoreAttempt++ },
+                                            ) { Text("重试打开会话") }
+                                        }
                                     }
                                 }
                                 currentDetail != null -> savedContent.SaveableStateProvider("conversation:$hostKey:$currentDetail") {
@@ -359,7 +379,18 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class HomePage { Conversation, Hosts, Status, Settings }
+internal enum class HomePage {
+    Conversation, Hosts, HostsFromStatus, Status, Settings;
+
+    val isHostPicker: Boolean get() = this == Hosts || this == HostsFromStatus
+
+    fun openHostPicker(): HomePage = if (this == Status || this == HostsFromStatus) HostsFromStatus else Hosts
+
+    fun backFromHostPicker(): HomePage = if (this == Status || this == HostsFromStatus) Status else Conversation
+}
+
+internal fun drawerConsumesBack(current: DrawerValue, target: DrawerValue): Boolean =
+    current == DrawerValue.Open || target == DrawerValue.Open
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
