@@ -1,15 +1,16 @@
 use std::{
     borrow::Cow,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
-    path::PathBuf,
-    sync::LazyLock,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
 };
 
 use gpui_kit::{
     base::{
         h_flex,
         text::{
-            markdown_ast, MarkdownExtensions, MarkdownNode, MarkdownParseContext, TextView,
+            markdown_ast, Link, MarkdownExtensions, MarkdownNode, MarkdownParseContext, TextView,
             TextViewStyle,
         },
         v_flex, StyledExt,
@@ -190,6 +191,143 @@ fn parse_code_block(
     )
 }
 
+fn parse_wide_table(
+    node: &markdown_ast::Node,
+    cx: &MarkdownParseContext<'_>,
+) -> Option<MarkdownNode> {
+    use markdown_ast::{AlignKind, Node};
+
+    let Node::Table(table) = node else {
+        return None;
+    };
+    // 多列数据表保留横向滚动。普通对照表使用原生换行布局，避免
+    // gpui-kit 滚动表格的 160–480 px 列宽下限把右列推出阅读区。
+    if table.align.len() <= 4 {
+        return None;
+    }
+    let (header, rows) = table.children.split_first()?;
+    let mut source = cx.node_source(header)?.to_owned();
+    source.push_str("\n|");
+    for alignment in &table.align {
+        source.push_str(match alignment {
+            AlignKind::Left => " :--- |",
+            AlignKind::Right => " ---: |",
+            AlignKind::Center => " :---: |",
+            AlignKind::None => " --- |",
+        });
+    }
+    for row in rows {
+        source.push('\n');
+        source.push_str(cx.node_source(row)?);
+    }
+    let text = table
+        .children
+        .iter()
+        .filter_map(Node::children)
+        .map(|cells| {
+            cells
+                .iter()
+                .take(table.align.len())
+                .map(Node::to_string)
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut references = HashSet::new();
+    if source.contains('[') {
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            match node {
+                Node::LinkReference(link) => {
+                    references.insert(link.identifier.as_str());
+                }
+                Node::ImageReference(image) => {
+                    references.insert(image.identifier.as_str());
+                }
+                _ => {}
+            }
+            pending.extend(node.children().into_iter().flatten());
+        }
+    }
+    let mut render_source = source.clone();
+    if !references.is_empty() {
+        let mut options = markdown::ParseOptions::gfm();
+        options.constructs.html_flow = false;
+        options.constructs.html_text = false;
+        if let Ok(root) = markdown::to_mdast(cx.source(), &options) {
+            let mut pending = vec![&root];
+            while let Some(node) = pending.pop() {
+                if let Node::Definition(definition) = node {
+                    if references.remove(definition.identifier.as_str()) {
+                        let url = definition
+                            .url
+                            .replace('&', "&amp;")
+                            .replace('\\', "\\\\")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;");
+                        render_source
+                            .push_str(&format!("\n\n[{}]: <{url}>", definition.identifier));
+                        if let Some(title) = &definition.title {
+                            let title = title
+                                .replace('&', "&amp;")
+                                .replace('\\', "\\\\")
+                                .replace('"', "&quot;");
+                            render_source.push_str(&format!(" \"{title}\""));
+                        }
+                    }
+                }
+                pending.extend(node.children().into_iter().flatten().rev());
+            }
+        }
+    }
+    Some(
+        MarkdownNode::new("wide-table", SharedString::from(render_source))
+            .text(text)
+            .markdown(source),
+    )
+}
+
+fn reference_links(source: &str) -> HashMap<String, Link> {
+    if !source.contains("]:") {
+        return HashMap::new();
+    }
+    let mut options = markdown::ParseOptions::gfm();
+    options.constructs.html_flow = false;
+    options.constructs.html_text = false;
+    let Ok(document) = markdown::to_mdast(source, &options) else {
+        return HashMap::new();
+    };
+    let mut pending = vec![&document];
+    let mut definitions = HashMap::new();
+    let mut references = Vec::new();
+    while let Some(node) = pending.pop() {
+        match node {
+            markdown_ast::Node::Definition(definition) => {
+                definitions
+                    .entry(&definition.identifier)
+                    .or_insert(definition);
+            }
+            markdown_ast::Node::LinkReference(reference) => references.push(reference),
+            _ => {}
+        }
+        pending.extend(node.children().into_iter().flatten().rev());
+    }
+    references
+        .into_iter()
+        .filter_map(|reference| {
+            let label = reference.label.clone()?;
+            let definition = definitions.get(&reference.identifier)?;
+            let mut link = Link::new(definition.url.clone());
+            if let Some(title) = &definition.title {
+                link = link.title(title.clone());
+            }
+            Some((label, link))
+        })
+        .collect()
+}
+
 impl TetherWindow {
     pub(super) fn markdown(
         &self,
@@ -203,11 +341,36 @@ impl TetherWindow {
         let view = cx.weak_entity();
         let link_view = view.clone();
         let workspace = workspace.map(PathBuf::from);
+        let open_link =
+            move |href: &SharedString, event: &ClickEvent, _: &mut Window, cx: &mut App| {
+                let activate = match event {
+                    ClickEvent::Mouse(click) => {
+                        matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+                    }
+                    ClickEvent::Keyboard(_) => true,
+                    ClickEvent::Touch(touch) => !touch.long_press,
+                };
+                if !activate {
+                    return;
+                }
+                match link_target(href, workspace.as_deref()) {
+                    Some(LinkTarget::External(url)) => cx.open_url(url.as_str()),
+                    Some(LinkTarget::Local(path, anchor)) => {
+                        let _ = link_view.update(cx, |view, cx| {
+                            view.open_conversation_file(path, anchor, cx);
+                        });
+                    }
+                    None => {
+                        let _ = link_view.update(cx, |view, cx| {
+                            view.toast(ToastKind::Warning, "无法打开此链接", cx);
+                        });
+                    }
+                }
+            };
         let message_id = SharedString::from(message_id.to_owned());
-        let mut table = StyleRefinement::default()
+        let table = StyleRefinement::default()
             .rounded(px(8.))
             .bg(palette.canvas_bg);
-        table.overflow.x = Some(Overflow::Scroll);
         let style = TextViewStyle::from_theme(&gpui_kit::base::Theme::global(cx))
             .with_foreground(palette.text_body)
             .with_link(palette.md_link)
@@ -237,7 +400,7 @@ impl TetherWindow {
                     .py(px(2.))
                     .rounded(px(5.)),
             )
-            .with_table(table)
+            .with_table(table.clone())
             .with_table_head(
                 StyleRefinement::default()
                     .bg(palette.soft_bg)
@@ -252,6 +415,24 @@ impl TetherWindow {
                     .px(px(11.))
                     .py(px(7.)),
             );
+        let mut scrollable_table = table;
+        scrollable_table.overflow.x = Some(Overflow::Scroll);
+        let wide_style = style.clone().with_table(scrollable_table);
+        let wide_open_link = open_link.clone();
+        // gpui-kit 0.10 的 TextView 会把引用标签留在 title，绘制时可能丢失解析出的 URL。
+        let references = Arc::new(reference_links(text));
+        let resolve_link = move |link: &Link, _: &App| {
+            Some(if link.url.is_empty() {
+                link.title
+                    .as_deref()
+                    .and_then(|label| references.get(label))
+                    .unwrap_or(link)
+                    .clone()
+            } else {
+                link.clone()
+            })
+        };
+        let wide_resolve_link = resolve_link.clone();
         let extensions = code_cards(
             RichBlockRegistry::default_registry(),
             message_id.clone(),
@@ -264,7 +445,19 @@ impl TetherWindow {
         )
         // 原生粗体仍是可分行、可选择的文字。自定义内联块是不可拆分的，
         // 长粗体在窄列中会溢出，并被表格单元格的内容遮罩裁掉。
-        .raw_html(false);
+        .raw_html(false)
+        .block_parser(parse_wide_table)
+        .block_renderer("wide-table", move |node, _, _| {
+            let source = node
+                .data::<SharedString>()
+                .expect("宽表格来自 Markdown 解析");
+            let offset = node.source_range().map_or(0, |range| range.start);
+            TextView::markdown(("wide-table", offset), source.clone())
+                .style(wide_style.clone().with_paragraph_gap(rems(0.)))
+                .markdown_raw_html(false)
+                .link(wide_resolve_link.clone())
+                .on_link_click(wide_open_link.clone())
+        });
 
         div()
             .w_full()
@@ -276,25 +469,8 @@ impl TetherWindow {
                 TextView::markdown(message_id, normalize_embeds(text).into_owned())
                     .style(style)
                     .markdown_extensions(extensions)
-                    .on_link_click(move |href, event, _, cx| {
-                        let activate = match event {
-                            ClickEvent::Mouse(click) => {
-                                matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
-                            }
-                            ClickEvent::Keyboard(_) => true,
-                            ClickEvent::Touch(touch) => !touch.long_press,
-                        };
-                        if !activate {
-                            return;
-                        }
-                        if let Some(target) = link_target(href, workspace.as_deref()) {
-                            cx.open_url(target.as_str());
-                        } else {
-                            let _ = link_view.update(cx, |view, cx| {
-                                view.toast(ToastKind::Warning, "无法打开此链接", cx);
-                            });
-                        }
-                    }),
+                    .link(resolve_link)
+                    .on_link_click(open_link),
             )
     }
 }
@@ -487,21 +663,90 @@ pub(super) fn code_body(
         .into_any_element()
 }
 
-fn link_target(href: &str, workspace: Option<&std::path::Path>) -> Option<Url> {
-    match Url::parse(href) {
-        Ok(url) if matches!(url.scheme(), "http" | "https" | "mailto") => Some(url),
-        Ok(url) if url.scheme() == "file" => {
-            let workspace = workspace?.canonicalize().ok()?;
-            let path = url.to_file_path().ok()?.canonicalize().ok()?;
-            (path.is_file() && path.starts_with(workspace)).then_some(url)
+#[derive(Debug, PartialEq, Eq)]
+enum LinkTarget {
+    External(Url),
+    Local(PathBuf, Option<String>),
+}
+
+fn link_target(href: &str, workspace: Option<&Path>) -> Option<LinkTarget> {
+    static POSITION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r":([0-9]+)(?::([0-9]+))?$").expect("行列号语法有效"));
+    if href.is_empty() || href.starts_with(['#', '?']) {
+        return None;
+    }
+    let url = match Url::parse(href) {
+        Ok(url) if matches!(url.scheme(), "http" | "https" | "mailto") => {
+            return Some(LinkTarget::External(url));
         }
-        Err(ParseError::RelativeUrlWithoutBase) => {
-            let workspace = workspace?.canonicalize().ok()?;
-            let url = Url::from_directory_path(&workspace).ok()?.join(href).ok()?;
-            let path = url.to_file_path().ok()?.canonicalize().ok()?;
-            (path.is_file() && path.starts_with(workspace)).then_some(url)
+        Ok(url) if url.scheme() == "file" => url,
+        Ok(_) if POSITION.is_match(href) && !href.contains("://") => {
+            Url::from_directory_path(workspace?)
+                .ok()?
+                .join(&format!("./{href}"))
+                .ok()?
         }
-        _ => None,
+        Err(ParseError::RelativeUrlWithoutBase) if !href.starts_with("//") => {
+            let base = if href.starts_with('/') {
+                Path::new("/")
+            } else {
+                workspace?
+            };
+            Url::from_directory_path(base).ok()?.join(href).ok()?
+        }
+        _ => return None,
+    };
+    let path = url.to_file_path().ok()?;
+    let anchor = url.fragment().map(str::to_owned);
+    if path.exists() {
+        return Some(LinkTarget::Local(path, anchor));
+    }
+    let path_text = path.to_str()?;
+    let position = POSITION.captures(path_text)?;
+    let path = PathBuf::from(&path_text[..position.get(0)?.start()]);
+    let anchor = anchor.or_else(|| {
+        Some(match position.get(2) {
+            Some(column) => format!("L{}C{}", &position[1], column.as_str()),
+            None => format!("L{}", &position[1]),
+        })
+    });
+    path.exists().then_some(LinkTarget::Local(path, anchor))
+}
+
+pub(super) fn changed_file_target(path: &str, workspace: Option<&Path>) -> Option<PathBuf> {
+    let raw = Path::new(path);
+    let absolute = if raw.is_absolute() {
+        Some(raw.to_path_buf())
+    } else {
+        workspace.map(|workspace| workspace.join(raw))
+    };
+    if let Some(path) = absolute.filter(|path| path.exists()) {
+        return Some(path);
+    }
+    match link_target(path, workspace)? {
+        LinkTarget::Local(path, _) => Some(path),
+        LinkTarget::External(_) => None,
+    }
+}
+
+impl TetherWindow {
+    pub(super) fn open_conversation_file(
+        &mut self,
+        path: PathBuf,
+        anchor: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(worker) = &self.plugins.worker {
+            let handled = worker.open_file(path.clone(), anchor);
+            cx.spawn(async move |_, cx| {
+                if handled.await != Ok(true) {
+                    cx.update(|cx| cx.reveal_path(&path));
+                }
+            })
+            .detach();
+        } else {
+            cx.reveal_path(&path);
+        }
     }
 }
 

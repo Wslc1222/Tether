@@ -48,6 +48,25 @@ impl AgentRunner for TestRunner {
         true
     }
 
+    fn list_commands(
+        &self,
+        _: &std::path::Path,
+        _: Option<&str>,
+    ) -> Vec<tether_core::RunnerSlashCommand> {
+        [
+            ("code-review", "审查代码", "工作区", tether_core::RunnerSlashCommandKind::Skill),
+            ("compact", "压缩上下文", "内置", tether_core::RunnerSlashCommandKind::Command),
+        ]
+        .into_iter()
+        .map(|(name, description, source, kind)| tether_core::RunnerSlashCommand {
+            name: name.into(),
+            description: description.into(),
+            source: source.into(),
+            kind,
+        })
+        .collect()
+    }
+
     fn run(
         &self,
         request: RunnerRequest,
@@ -259,6 +278,7 @@ fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut Test
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, true);
+        view.plugins.right_panel_mode = tether_plugins::RightPanelMode::Docked;
         view.state = ConsoleState::load(&runtime).unwrap();
         view.state.runners = vec![runner, other_runner];
         view.runtime = Some(runtime);
@@ -598,6 +618,8 @@ fn initializes_draft_from_most_recent_updated_local_session_with_a_model(cx: &mu
         path: directory.path().to_owned(),
         access_mode: AccessMode::ReadOnly,
         default_runner: None,
+        group_id: None,
+        sort_order: 0,
     };
     store.create_workspace(&workspace).unwrap();
     for (id, origin, model, created, updated) in [
@@ -641,6 +663,7 @@ fn initializes_draft_from_most_recent_updated_local_session_with_a_model(cx: &mu
                 unread: false,
                 created_at_ms: created,
                 updated_at_ms: updated,
+                last_attention_at_ms: None,
             })
             .unwrap();
     }

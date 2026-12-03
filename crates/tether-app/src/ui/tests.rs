@@ -10,9 +10,9 @@ use crate::notifications::{NotificationAction, NotificationManager, WebNotificat
 
 use super::{
     bridge::BridgeState,
-    parse_rail_order, reorder_rail, serialize_rail_order,
+    merge_rail_order, parse_rail_order, reorder_rail, serialize_rail_order,
     settings::{parse_follow_up_mode, serialize_follow_up_mode},
-    TetherWindow, View, CHROME_TOP, DEFAULT_RAIL_ORDER,
+    RailItem, TetherWindow, View, CHROME_TOP,
 };
 
 #[test]
@@ -90,41 +90,64 @@ fn initial_view_uses_command_by_default_and_recognizes_navigation_pages() {
 }
 
 #[test]
-fn rail_reorder_inserts_into_the_target_slot() {
-    use super::BuiltInRailView::{BrainWeb, Command, Plugins, Settings};
+fn rail_reorder_merges_new_plugins_and_keeps_unavailable_plugins() {
+    use super::BuiltInRailView::{Command, Plugins, Settings};
 
-    for (dragged, slot, expected) in [
-        (Command, 2, [BrainWeb, Plugins, Command]),
-        (Plugins, 0, [Plugins, Command, BrainWeb]),
-        (BrainWeb, 2, [Command, Plugins, BrainWeb]),
-        (BrainWeb, 0, [BrainWeb, Command, Plugins]),
-        (BrainWeb, 1, DEFAULT_RAIL_ORDER),
-        (Command, 3, DEFAULT_RAIL_ORDER),
-        (Settings, 0, DEFAULT_RAIL_ORDER),
-    ] {
-        assert_eq!(reorder_rail(DEFAULT_RAIL_ORDER, dragged, slot), expected);
-    }
+    let mut order = merge_rail_order(
+        &parse_rail_order("command,plugin:offline,brain_web,plugins"),
+        ["alpha", "zeta"].into_iter(),
+    );
+    assert_eq!(
+        serialize_rail_order(&order),
+        "command,plugin:offline,brain_web,plugins,plugin:alpha,plugin:zeta"
+    );
+    let alpha = RailItem::Plugin("alpha".into());
+    let command = RailItem::BuiltIn(Command);
+    assert!(reorder_rail(&mut order, &alpha, &command));
+    assert_eq!(
+        serialize_rail_order(&order),
+        "plugin:alpha,command,plugin:offline,brain_web,plugins,plugin:zeta"
+    );
+    assert!(reorder_rail(
+        &mut order,
+        &command,
+        &RailItem::BuiltIn(Plugins)
+    ));
+    assert!(!reorder_rail(&mut order, &alpha, &alpha));
+    assert!(!reorder_rail(
+        &mut order,
+        &alpha,
+        &RailItem::BuiltIn(Settings)
+    ));
+    assert_eq!(
+        serialize_rail_order(&order),
+        "plugin:alpha,plugin:offline,brain_web,plugins,command,plugin:zeta"
+    );
+    assert_eq!(
+        merge_rail_order(&order, ["alpha", "offline", "zeta"].into_iter()),
+        order
+    );
 }
 
 #[test]
 fn rail_order_round_trips_and_repairs_saved_slots() {
-    use super::BuiltInRailView::{BrainWeb, Command, Plugins};
-
-    let order = [BrainWeb, Command, Plugins];
-    let serialized = serialize_rail_order(order);
-    assert_eq!(serialized, "brain_web,command,plugins");
-    assert_eq!(parse_rail_order(&serialized), order);
-
     for (raw, expected) in [
-        ("", DEFAULT_RAIL_ORDER),
-        ("unknown,settings", DEFAULT_RAIL_ORDER),
-        ("plugins", [Plugins, Command, BrainWeb]),
+        ("brain_web,command,plugins", "brain_web,command,plugins"),
+        ("", "command,brain_web,plugins"),
+        ("unknown,settings", "command,brain_web,plugins"),
+        ("plugins", "plugins,command,brain_web"),
         (
             " plugins,plugins, ,unknown, brain_web,settings ",
-            [Plugins, BrainWeb, Command],
+            "plugins,brain_web,command",
+        ),
+        (
+            "plugin:plugins,plugin:,command,plugin:bad id,plugin:plugins,plugin:Group_A",
+            "plugin:plugins,command,plugin:Group_A,brain_web,plugins",
         ),
     ] {
-        assert_eq!(parse_rail_order(raw), expected);
+        let order = parse_rail_order(raw);
+        assert_eq!(serialize_rail_order(&order), expected);
+        assert_eq!(parse_rail_order(expected), order);
     }
 }
 
@@ -149,8 +172,8 @@ fn chrome_top_bars_share_height_and_alignment(cx: &mut TestAppContext) {
     assert_top_bars(&mut visual, &["rail-chrome-top", "command-header"]);
     handle
         .update(&mut visual, |view, _, cx| {
-            view.plugin_panel_open = true;
-            cx.notify();
+            view.plugins.right_panel_mode = super::RightPanelMode::Docked;
+            view.set_plugin_panel_open(true, cx);
         })
         .unwrap();
     assert_top_bars(

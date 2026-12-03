@@ -15,6 +15,52 @@ const WAIT: Duration = Duration::from_secs(5);
 mod install;
 
 #[tokio::test]
+async fn file_handlers_receive_local_files_on_demand_and_can_decline() {
+    let root = tempfile::tempdir().unwrap();
+    let manifest = write_plugin(
+        root.path(),
+        "preview",
+        r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if request.get("method") != "ui.open_file":
+        continue
+    params = request["params"]
+    assert params["handler_id"] == "trace"
+    assert params["path"].startswith("/")
+    handled = params["path"].endswith("/accepted.Trace.JSON") and params["anchor"] == "L10C3"
+    print(json.dumps({"id":request["id"],"ok":True,"result":{"handled":handled}}), flush=True)
+"#,
+    );
+    let contents = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{contents}\nactivation = 'on_demand'\n[[file_handlers]]\nid = 'trace'\nlabel = '查看追踪'\nextensions = ['trace.json']\n"),
+    )
+    .unwrap();
+    let accepted = root.path().join("accepted.Trace.JSON");
+    let declined = root.path().join("declined.trace.json");
+    let unmatched = root.path().join("declined.json");
+    for path in [&accepted, &declined, &unmatched] {
+        fs::write(path, "").unwrap();
+    }
+    let directory = root.path().join("directory.trace.json");
+    fs::create_dir(&directory).unwrap();
+    let host = discover(runtime(), root.path(), [root.path()]);
+    assert!(host.discovery_issues().is_empty());
+    host.start_enabled_plugins().await;
+    assert!(!host.open_file(&unmatched, None).await);
+    assert!(!host.open_file(&directory, None).await);
+    assert!(host.snapshot("preview").unwrap().pid.is_none());
+    assert!(host.open_file(&accepted, Some("L10C3")).await);
+    assert!(!host.open_file(&declined, None).await);
+    host.set_plugin_enabled("preview", false).unwrap();
+    assert!(!host.open_file(&accepted, Some("L10C3")).await);
+    assert!(host.stop_all().await.is_empty());
+}
+
+#[tokio::test]
 async fn python_example_renders_updates_and_persists_disable_until_restart() {
     let directory = tempfile::tempdir().unwrap();
     let host = discover(runtime(), directory.path(), [example_root()]);
@@ -224,6 +270,68 @@ impl tether_plugins::HostBridge for TestBridge {
 }
 
 #[tokio::test]
+async fn right_panel_control_requires_a_declared_slot() {
+    use tether_plugins::settings::{MemorySecretStore, PluginSettingsStore};
+    let root = tempfile::tempdir().unwrap();
+    for (id, declared) in [("with-panel", true), ("without-panel", false)] {
+        let manifest = write_plugin(
+            root.path(),
+            id,
+            r#"
+import json, sys
+
+def emit(**frame):
+    print(json.dumps(frame), flush=True)
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame.get("event") == "host.init":
+        plugin_id = frame["params"]["plugin_id"]
+        params = dict(open=True, mode="docked")
+        emit(id=1, method="ui.set_right_panel", params=params)
+    elif frame.get("id") == 1:
+        if plugin_id == "with-panel":
+            assert frame["ok"] and frame["result"] == ["app", plugin_id, "ui.set_right_panel", params], frame
+        else:
+            assert not frame["ok"] and frame["error"]["code"] == "unavailable", frame
+        emit(event="app.log", params=dict(level="info", message="right-panel checked"))
+    elif frame.get("event") == "host.shutdown":
+        break
+"#,
+        );
+        if declared {
+            let source = fs::read_to_string(&manifest).unwrap();
+            fs::write(
+                &manifest,
+                source.replace("\"settings_section\"", "\"right_panel\""),
+            )
+            .unwrap();
+        }
+    }
+    let host = PluginHost::discover_in_with_settings_and_bridge(
+        runtime(),
+        [root.path()],
+        PluginSettingsStore::new(
+            root.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+        Arc::new(TestBridge::default()),
+    );
+    let mut changes = host.subscribe();
+    for id in ["with-panel", "without-panel"] {
+        host.start_plugin(id).await.unwrap();
+        wait_change(&mut changes, id, |change| *change == PluginChange::Logs).await;
+        assert!(host
+            .snapshot(id)
+            .unwrap()
+            .logs
+            .iter()
+            .any(|log| log.message == "right-panel checked"));
+    }
+    assert!(host.stop_all().await.is_empty());
+}
+
+#[tokio::test]
 async fn on_demand_plugin_tracks_subscriptions_visibility_and_host_services() {
     use tether_plugins::settings::{MemorySecretStore, PluginSettingsStore};
     let temp = tempfile::tempdir().unwrap();
@@ -242,13 +350,18 @@ def call(method, **params):
     return reply.get("result")
 
 seen=[]
+workspace_groups=None
 for line in sys.stdin:
     f=json.loads(line)
     name=f.get("method") or f["event"]
     p=f["params"]
     if name=="host.shutdown":
         break
-    if name=="ui.action":
+    if name=="host.init":
+        workspace_groups=p["snapshot"]["workspace_groups"]
+        assert len(workspace_groups)==1 and workspace_groups[0]["name"]=="分组", p
+        assert p["snapshot"]["workspaces"][0]["group_id"]==workspace_groups[0]["id"], p
+    elif name=="ui.action":
         if p["action_id"]=="open":
             for value in ["first","second"]:
                 assert call("app.secrets_set",key="token",value=value)["ok"]
@@ -276,13 +389,24 @@ for line in sys.stdin:
     elif name=="ui.slot_state":
         seen.append(name+":"+p["slot"]+":"+str(p["visible"]))
     elif name.startswith("core."):
+        if name=="core.workspace_changed":
+            assert p["workspace_groups"]==workspace_groups, p
+            assert p["workspaces"][0]["group_id"]==workspace_groups[0]["id"], p
         seen.append(name)
 "#,
     );
     fs::write(&manifest,fs::read_to_string(&manifest).unwrap()+"\nactivation='on_demand'\nrich_blocks=['trace']\n[[brains]]\nid='web'\ndisplay_name='网页'\n").unwrap();
     let bridge = Arc::new(TestBridge::default());
+    let runtime = runtime();
+    let workspace = runtime
+        .add_workspace(temp.path(), tether_core::AccessMode::ReadOnly)
+        .unwrap();
+    let group = runtime.create_workspace_group("分组").unwrap();
+    runtime
+        .move_workspace(&workspace.id, Some(&group.id), None)
+        .unwrap();
     let host = PluginHost::discover_in_with_settings_and_bridge(
-        runtime(),
+        runtime,
         [temp.path()],
         PluginSettingsStore::new(
             temp.path().join("settings.json"),

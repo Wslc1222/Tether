@@ -4,13 +4,14 @@ use crate::{
     storage::now_ms,
     AccessMode, AccountState, AgentRunner, ApprovalDecision, EventBus, ImageAttachment,
     PendingApproval, PendingUserQuestion, PermissionMode, RunnerAccountInfo, RunnerBrand,
-    RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest, RunnerSteer,
-    RuntimeEvent, Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus,
-    SessionUsage, SqliteStore, StoreError, UserQuestionResponse, Workspace,
+    RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest,
+    RunnerSlashCommand, RunnerSteer, RuntimeEvent, Session, SessionEvent, SessionEventKind,
+    SessionOrigin, SessionStatus, SessionUsage, SqliteStore, StoreError, UserQuestionResponse,
+    Workspace, WorkspaceGroup,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
@@ -28,12 +29,26 @@ mod tests;
 pub struct SessionUpdate {
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_option_update",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub model: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_option_update",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub thinking_level: Option<Option<String>>,
     #[serde(default)]
     pub unread: Option<bool>,
+}
+
+fn deserialize_option_update<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -52,6 +67,8 @@ pub struct QueuedPrompt {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +96,12 @@ pub enum RuntimeError {
     WorkspaceAlreadyAdded(PathBuf),
     #[error("工作区不存在: {0}")]
     WorkspaceNotFound(String),
+    #[error("工作区分组不存在: {0}")]
+    WorkspaceGroupNotFound(String),
+    #[error("工作区分组名称不能为空")]
+    EmptyWorkspaceGroupName,
+    #[error("工作区排序无效，必须提供目标区域中的有效位置或完整顺序")]
+    InvalidWorkspaceOrder,
     #[error("工作区有运行中的请求，请先取消: {0}")]
     WorkspaceBusy(String),
     #[error("Runner 未注册: {0}")]
@@ -143,6 +166,7 @@ struct RuntimeState {
     usages: HashMap<String, SessionUsage>,
     store: SqliteStore,
     permission_mode: PermissionMode,
+    runner_env: BTreeMap<String, String>,
     active: HashMap<String, ActiveRequest>,
     queues: HashMap<String, VecDeque<QueuedPrompt>>,
 }
@@ -154,6 +178,7 @@ struct ActiveRequest {
     pending_question: Option<PendingUserQuestion>,
     approvals: VecDeque<PendingApproval>,
     supports_steer: bool,
+    has_thinking_override: bool,
     interrupt_for_steer: bool,
     requeued_steers: usize,
     usage_updated: bool,
@@ -171,6 +196,7 @@ impl TetherRuntime {
                     store,
                     usages,
                     permission_mode: PermissionMode::default(),
+                    runner_env: BTreeMap::new(),
                     active: HashMap::new(),
                     queues: HashMap::new(),
                 }),
@@ -196,6 +222,18 @@ impl TetherRuntime {
 
     pub fn register_runner(&self, runner: Arc<dyn AgentRunner>) {
         self.install_runner(runner, None);
+    }
+
+    /// 注入传给后续执行器轮次的运行期环境变量（例如本地 Runner MCP 配置文件路径）。
+    pub fn set_runner_env(&self, key: impl Into<String>, value: impl Into<String>) {
+        let mut state = self.inner.state.lock().unwrap();
+        state.runner_env.insert(key.into(), value.into());
+    }
+
+    /// 移除已注入的执行器运行期环境变量。
+    pub fn remove_runner_env(&self, key: &str) {
+        let mut state = self.inner.state.lock().unwrap();
+        state.runner_env.remove(key);
     }
 
     /// 描述符已探测的执行器可立即在宿主中使用。
@@ -322,6 +360,33 @@ impl TetherRuntime {
         Self::runner_infos(&self.inner.runners.lock().unwrap())
     }
 
+    pub fn list_runner_commands(
+        &self,
+        runner_id: &str,
+        workspace_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<Vec<RunnerSlashCommand>, RuntimeError> {
+        let runner = self.runner(runner_id)?;
+        let (workspace, external_id) = {
+            let state = self.inner.state.lock().unwrap();
+            let workspace = state.workspace(workspace_id)?;
+            let external_id = if let Some(id) = session_id {
+                let session = state.session(id)?;
+                if session.workspace_id != workspace_id || session.runner_id != runner_id {
+                    return Err(RuntimeError::SessionNotFound(id.into()));
+                }
+                session.external_session_id
+            } else {
+                None
+            };
+            (workspace, external_id)
+        };
+        if canonical_directory(&workspace.path)? != workspace.path {
+            return Err(RuntimeError::WorkspacePathChanged(workspace.path));
+        }
+        Ok(runner.list_commands(&workspace.path, external_id.as_deref()))
+    }
+
     pub fn session_usage(&self, session_id: &str) -> Option<SessionUsage> {
         self.inner
             .state
@@ -431,10 +496,113 @@ impl TetherRuntime {
             path,
             access_mode,
             default_runner: None,
+            group_id: None,
+            sort_order: state.store.next_workspace_order()?,
         };
         state.store.create_workspace(&workspace)?;
         self.inner.bus.publish(RuntimeEvent::WorkspaceChanged);
         Ok(workspace)
+    }
+
+    pub fn list_workspace_groups(&self) -> Result<Vec<WorkspaceGroup>, RuntimeError> {
+        Ok(self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .store
+            .list_workspace_groups()?)
+    }
+
+    pub fn create_workspace_group(&self, name: &str) -> Result<WorkspaceGroup, RuntimeError> {
+        let name = workspace_group_name(name)?;
+        let state = self.inner.state.lock().unwrap();
+        let group = state
+            .store
+            .create_workspace_group(Uuid::new_v4().to_string(), name.into())?;
+        self.inner.bus.publish(RuntimeEvent::WorkspaceChanged);
+        Ok(group)
+    }
+
+    pub fn rename_workspace_group(&self, group_id: &str, name: &str) -> Result<(), RuntimeError> {
+        let name = workspace_group_name(name)?;
+        let state = self.inner.state.lock().unwrap();
+        if !state.store.rename_workspace_group(group_id, name)? {
+            return Err(RuntimeError::WorkspaceGroupNotFound(group_id.into()));
+        }
+        self.inner.bus.publish(RuntimeEvent::WorkspaceChanged);
+        Ok(())
+    }
+
+    pub fn delete_workspace_group(&self, group_id: &str) -> Result<(), RuntimeError> {
+        let state = self.inner.state.lock().unwrap();
+        if !state.store.delete_workspace_group(group_id)? {
+            return Err(RuntimeError::WorkspaceGroupNotFound(group_id.into()));
+        }
+        self.inner.bus.publish(RuntimeEvent::WorkspaceChanged);
+        Ok(())
+    }
+
+    pub fn move_workspace(
+        &self,
+        workspace_id: &str,
+        group_id: Option<&str>,
+        before_workspace_id: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        let state = self.inner.state.lock().unwrap();
+        let workspace = state.workspace(workspace_id)?;
+        state.ensure_workspace_group(group_id)?;
+        if before_workspace_id == Some(workspace_id) && workspace.group_id.as_deref() == group_id {
+            return Ok(());
+        }
+        let current = state.store.workspace_ids(group_id)?;
+        let mut order = current.clone();
+        order.retain(|id| id != workspace_id);
+        let position = match before_workspace_id {
+            Some(before) => order
+                .iter()
+                .position(|id| id == before)
+                .ok_or(RuntimeError::InvalidWorkspaceOrder)?,
+            None => order.len(),
+        };
+        order.insert(position, workspace.id);
+        if current != order {
+            state.store.reorder_workspaces(group_id, &order)?;
+            self.inner.bus.publish(RuntimeEvent::WorkspaceChanged);
+        }
+        Ok(())
+    }
+
+    pub fn reorder_workspaces(
+        &self,
+        group_id: Option<&str>,
+        workspace_ids: &[String],
+    ) -> Result<(), RuntimeError> {
+        let state = self.inner.state.lock().unwrap();
+        state.ensure_workspace_group(group_id)?;
+        let current = state.store.workspace_ids(group_id)?;
+        if current != workspace_ids {
+            ensure_workspace_order(workspace_ids, &current)?;
+            state.store.reorder_workspaces(group_id, workspace_ids)?;
+            self.inner.bus.publish(RuntimeEvent::WorkspaceChanged);
+        }
+        Ok(())
+    }
+
+    pub fn reorder_workspace_groups(&self, group_ids: &[String]) -> Result<(), RuntimeError> {
+        let state = self.inner.state.lock().unwrap();
+        let current: Vec<_> = state
+            .store
+            .list_workspace_groups()?
+            .into_iter()
+            .map(|group| group.id)
+            .collect();
+        if current != group_ids {
+            ensure_workspace_order(group_ids, &current)?;
+            state.store.reorder_workspace_groups(group_ids)?;
+            self.inner.bus.publish(RuntimeEvent::WorkspaceChanged);
+        }
+        Ok(())
     }
 
     pub fn set_workspace_access_mode(
@@ -539,6 +707,21 @@ impl TetherRuntime {
 
     pub fn list_sessions(&self) -> Result<Vec<Session>, RuntimeError> {
         Ok(self.inner.state.lock().unwrap().store.list_sessions(None)?)
+    }
+
+    pub fn list_session_changes(
+        &self,
+        cursor: u64,
+        limit: usize,
+        workspace_id: Option<&str>,
+    ) -> Result<crate::SessionChangesPage, RuntimeError> {
+        Ok(self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .store
+            .list_session_changes(cursor, limit, workspace_id)?)
     }
 
     pub fn get_session(&self, id: &str) -> Result<Option<Session>, RuntimeError> {
@@ -654,7 +837,26 @@ impl TetherRuntime {
         prompt: impl Into<String>,
         images: Vec<ImageAttachment>,
     ) -> Result<String, RuntimeError> {
-        match self.submit_prompt(session_id, sender.into(), prompt.into(), images, None)? {
+        self.send_prompt_with_options(session_id, sender, prompt, images, None)
+    }
+
+    /// 开始新轮次，可单独指定本轮思考档位。
+    pub fn send_prompt_with_options(
+        &self,
+        session_id: &str,
+        sender: impl Into<String>,
+        prompt: impl Into<String>,
+        images: Vec<ImageAttachment>,
+        thinking_level: Option<String>,
+    ) -> Result<String, RuntimeError> {
+        match self.submit_prompt(
+            session_id,
+            sender.into(),
+            prompt.into(),
+            images,
+            None,
+            thinking_level,
+        )? {
             FollowUpOutcome::Started { request_id } => Ok(request_id),
             _ => unreachable!("普通发送只启动新轮次"),
         }
@@ -668,7 +870,27 @@ impl TetherRuntime {
         images: Vec<ImageAttachment>,
         mode: FollowUpMode,
     ) -> Result<FollowUpOutcome, RuntimeError> {
-        self.submit_prompt(session_id, sender.into(), prompt.into(), images, Some(mode))
+        self.submit_follow_up_with_options(session_id, sender, prompt, images, mode, None)
+    }
+
+    /// 追加指令，指定思考档位时由新轮次执行。
+    pub fn submit_follow_up_with_options(
+        &self,
+        session_id: &str,
+        sender: impl Into<String>,
+        prompt: impl Into<String>,
+        images: Vec<ImageAttachment>,
+        mode: FollowUpMode,
+        thinking_level: Option<String>,
+    ) -> Result<FollowUpOutcome, RuntimeError> {
+        self.submit_prompt(
+            session_id,
+            sender.into(),
+            prompt.into(),
+            images,
+            Some(mode),
+            thinking_level,
+        )
     }
 
     fn submit_prompt(
@@ -678,6 +900,7 @@ impl TetherRuntime {
         text: String,
         mut images: Vec<ImageAttachment>,
         mode: Option<FollowUpMode>,
+        thinking_level: Option<String>,
     ) -> Result<FollowUpOutcome, RuntimeError> {
         if text.trim().is_empty() && images.is_empty() {
             return Err(RuntimeError::EmptyPrompt);
@@ -687,8 +910,21 @@ impl TetherRuntime {
             return Err(RuntimeError::SessionBusy(session_id.into()));
         }
         let (session, runner, workspace) = self.prepare_prompt(&state, session_id, &mut images)?;
+        let thinking_level = thinking_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|level| !level.is_empty())
+            .map(str::to_owned);
         let RuntimeState { active, queues, .. } = &mut *state;
         if let (Some(mode), Some(active)) = (mode, active.get_mut(session_id)) {
+            let mode = if mode == FollowUpMode::Steer
+                && (thinking_level.is_some()
+                    || runner.command_needs_new_turn(&workspace.path, &text))
+            {
+                FollowUpMode::Queue
+            } else {
+                mode
+            };
             if mode == FollowUpMode::Steer && active.supports_steer {
                 active.control.push_steer(RunnerSteer {
                     sender,
@@ -706,6 +942,7 @@ impl TetherRuntime {
                 sender,
                 text,
                 images,
+                thinking_level,
             };
             let queue = queues.entry(session_id.into()).or_default();
             let outcome = match mode {
@@ -733,6 +970,7 @@ impl TetherRuntime {
             sender,
             text,
             images,
+            thinking_level,
         };
         let request_id = self.start_request(&mut state, session, runner, workspace, prompt)?;
         Ok(FollowUpOutcome::Started { request_id })
@@ -832,7 +1070,8 @@ impl TetherRuntime {
             session_id: session_id.into(),
             approval_id: approval_id.into(),
         };
-        let active = state.active.get_mut(session_id).ok_or_else(not_pending)?;
+        let RuntimeState { active, store, .. } = &mut *state;
+        let active = active.get_mut(session_id).ok_or_else(not_pending)?;
         let approval = active
             .approvals
             .front()
@@ -846,7 +1085,7 @@ impl TetherRuntime {
             }
         }
         let resolved = active.control.resolve_approval(approval_id, decision);
-        self.remove_approval(active, session_id, approval_id);
+        self.remove_approval(store, active, session_id, approval_id)?;
         if resolved {
             Ok(())
         } else {
@@ -943,7 +1182,9 @@ impl TetherRuntime {
             sender,
             text,
             images,
+            thinking_level,
         } = prompt;
+        let has_thinking_override = thinking_level.is_some();
         let request = RunnerRequest {
             request_id: request_id.clone(),
             session_id: session_id.clone(),
@@ -952,9 +1193,10 @@ impl TetherRuntime {
             access_mode: workspace.access_mode,
             permission_mode: state.permission_mode,
             model: session.model.clone(),
-            thinking_level: session.thinking_level.clone(),
+            thinking_level: thinking_level.or_else(|| session.thinking_level.clone()),
             prompt: text.clone(),
             images: images.clone(),
+            env: state.runner_env.clone(),
         };
         let supports_steer = runner.supports_steer();
         let control = Arc::new(RunnerControl::with_previous_usage(
@@ -994,6 +1236,7 @@ impl TetherRuntime {
                 pending_question: None,
                 approvals: VecDeque::new(),
                 supports_steer,
+                has_thinking_override,
                 interrupt_for_steer: false,
                 requeued_steers: 0,
                 usage_updated: false,
@@ -1035,6 +1278,7 @@ impl TetherRuntime {
                     sender: steer.sender,
                     text: steer.prompt,
                     images: steer.images,
+                    thinking_level: None,
                 },
             );
             active.requeued_steers += 1;
@@ -1243,6 +1487,7 @@ impl TetherRuntime {
                 return Ok(());
             }
             RunnerEvent::QuestionRequested(request) => {
+                self.promote_session(&state.store, session_id)?;
                 let active = state.active.get_mut(session_id).unwrap();
                 let question = PendingUserQuestion {
                     question_id: request.question_id,
@@ -1266,7 +1511,8 @@ impl TetherRuntime {
                 return Ok(());
             }
             RunnerEvent::ApprovalRequested(request) => {
-                let active = state.active.get_mut(session_id).unwrap();
+                let RuntimeState { active, store, .. } = &mut *state;
+                let active = active.get_mut(session_id).unwrap();
                 if !active.control.cancellation().is_cancelled() {
                     let approval = PendingApproval {
                         approval_id: request.approval_id,
@@ -1277,6 +1523,7 @@ impl TetherRuntime {
                         options: request.options,
                     };
                     if active.approvals.is_empty() {
+                        self.promote_session(store, session_id)?;
                         self.inner.bus.publish(RuntimeEvent::ApprovalUpdated {
                             session_id: session_id.into(),
                             approval: Some(approval.clone()),
@@ -1287,8 +1534,9 @@ impl TetherRuntime {
                 return Ok(());
             }
             RunnerEvent::ApprovalResolved { approval_id } => {
-                let active = state.active.get_mut(session_id).unwrap();
-                self.remove_approval(active, session_id, &approval_id);
+                let RuntimeState { active, store, .. } = &mut *state;
+                let active = active.get_mut(session_id).unwrap();
+                self.remove_approval(store, active, session_id, &approval_id)?;
                 return Ok(());
             }
             event => event,
@@ -1323,7 +1571,10 @@ impl TetherRuntime {
                 thinking_level,
             } => {
                 let model = model.filter(|_| session.model.is_none());
-                let thinking_level = thinking_level.filter(|_| session.thinking_level.is_none());
+                let thinking_level = thinking_level.filter(|_| {
+                    session.thinking_level.is_none()
+                        && !state.active[session_id].has_thinking_override
+                });
                 if model.is_none() && thinking_level.is_none() {
                     return Ok(());
                 }
@@ -1354,22 +1605,48 @@ impl TetherRuntime {
         }
     }
 
-    fn remove_approval(&self, active: &mut ActiveRequest, session_id: &str, approval_id: &str) {
+    fn remove_approval(
+        &self,
+        store: &SqliteStore,
+        active: &mut ActiveRequest,
+        session_id: &str,
+        approval_id: &str,
+    ) -> Result<(), RuntimeError> {
         let Some(index) = active
             .approvals
             .iter()
             .position(|approval| approval.approval_id == approval_id)
         else {
-            return;
+            return Ok(());
         };
         active.approvals.remove(index);
         active.control.clear_approval(approval_id);
         if index == 0 {
+            let approval = active.approvals.front().cloned();
+            let promotion = approval
+                .as_ref()
+                .map(|_| self.promote_session(store, session_id))
+                .transpose();
             self.inner.bus.publish(RuntimeEvent::ApprovalUpdated {
                 session_id: session_id.into(),
-                approval: active.approvals.front().cloned(),
+                approval,
             });
+            promotion?;
         }
+        Ok(())
+    }
+
+    fn promote_session(&self, store: &SqliteStore, session_id: &str) -> Result<(), RuntimeError> {
+        let mut session = store
+            .get_session(session_id)?
+            .ok_or_else(|| RuntimeError::SessionNotFound(session_id.into()))?;
+        session.last_attention_at_ms =
+            Some(store.next_attention_at_ms(&session.workspace_id, now_ms())?);
+        store.update_session(&session)?;
+        self.inner
+            .bus
+            .publish(RuntimeEvent::SessionUpserted(session));
+        Ok(())
     }
 
     fn clear_pending_approvals(&self, active: &mut ActiveRequest) {
@@ -1408,6 +1685,10 @@ impl TetherRuntime {
                 SessionStatus::Completed | SessionStatus::Failed | SessionStatus::Cancelled
             ) {
                 session.updated_at_ms = timestamp_ms.max(session.updated_at_ms);
+            }
+            if matches!(status, SessionStatus::Completed | SessionStatus::Failed) {
+                session.last_attention_at_ms =
+                    Some(store.next_attention_at_ms(&session.workspace_id, timestamp_ms)?);
             }
             session.status = status;
             store.record_event(&session, &event, usage)?;
@@ -1461,6 +1742,15 @@ impl RuntimeState {
             .ok_or_else(|| RuntimeError::WorkspaceNotFound(id.into()))
     }
 
+    fn ensure_workspace_group(&self, id: Option<&str>) -> Result<(), RuntimeError> {
+        if let Some(id) = id {
+            if !self.store.contains_workspace_group(id)? {
+                return Err(RuntimeError::WorkspaceGroupNotFound(id.into()));
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_workspace_idle(&self, id: &str) -> Result<(), RuntimeError> {
         if self
             .active
@@ -1471,6 +1761,23 @@ impl RuntimeState {
         }
         Ok(())
     }
+}
+
+fn workspace_group_name(name: &str) -> Result<&str, RuntimeError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(RuntimeError::EmptyWorkspaceGroupName);
+    }
+    Ok(name)
+}
+
+fn ensure_workspace_order(requested: &[String], current: &[String]) -> Result<(), RuntimeError> {
+    if requested.len() != current.len()
+        || requested.iter().collect::<HashSet<_>>() != current.iter().collect::<HashSet<_>>()
+    {
+        return Err(RuntimeError::InvalidWorkspaceOrder);
+    }
+    Ok(())
 }
 
 fn canonical_directory(path: &Path) -> Result<PathBuf, RuntimeError> {

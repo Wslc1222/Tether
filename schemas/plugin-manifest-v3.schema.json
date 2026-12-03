@@ -25,12 +25,14 @@
             "icon": {"type": "string", "pattern": "\\S"},
             "label": {"type": "string", "pattern": "\\S"},
             "target": {"enum": ["main_view", "right_panel"]},
-            "sidebar_mode": {"enum": ["plugin", "sessions", "none"]}
+            "sidebar_mode": {"enum": ["plugin", "sessions", "none"]},
+            "main_layout": {"enum": ["scroll", "fixed"], "default": "scroll"},
+            "hide_host_header": {"type": "boolean", "default": false}
           },
           "additionalProperties": false,
           "required": ["icon", "label", "target"]
         },
-        "session_tags": {"type": "boolean"},
+        "session_tags": {"type": "boolean", "description": "声明插件通过 ui.set_session_tags 提供会话行图标或文字标签。"},
         "turn_annotations": {"type": "boolean"}
       },
       "additionalProperties": false
@@ -47,7 +49,9 @@
           "default_model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
           "supports_images": {"type": "boolean"},
           "supports_account": {"type": "boolean"},
-          "supports_steer": {"type": "boolean"}
+          "supports_steer": {"type": "boolean", "description": "支持在活跃轮次内实时插话。指定单轮思考档位的追加指令会排队启动新轮次。"},
+          "supports_commands": {"type": "boolean"},
+          "commands": {"type": "array", "items": {"$ref": "#/$defs/RunnerSlashCommand"}}
         },
         "required": ["id"],
         "additionalProperties": false
@@ -68,6 +72,7 @@
     "activation": {"enum": ["startup", "on_demand"]},
     "subscribe": {"type": "array", "items": {"type": "string"}},
     "rich_blocks": {"type": "array", "items": {"type": "string", "pattern": "\\S"}},
+    "file_handlers": {"type": "array", "items": {"$ref": "#/$defs/FileHandler"}},
     "menus": {
       "type": "object",
       "properties": {
@@ -142,7 +147,13 @@
           }
         }
       },
-      "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "right_panel"}}}}
+      "then": {
+        "required": ["slots"],
+        "properties": {
+          "slots": {"contains": {"const": "right_panel"}},
+          "entries": {"properties": {"rail": {"properties": {"main_layout": false, "hide_host_header": false}}}}
+        }
+      }
     },
     {
       "if": {
@@ -178,12 +189,39 @@
           "brains": {"minItems": 1, "items": {"properties": {"managed": {"const": false}}}},
           "slots": {"maxItems": 0},
           "runners": {"maxItems": 0},
+          "file_handlers": {"maxItems": 0},
           "mcp": false
         }
       }
     }
   ],
   "$defs": {
+    "FileHandler": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
+        "label": {"type": "string", "pattern": "\\S"},
+        "extensions": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)*$"}
+        }
+      },
+      "additionalProperties": false,
+      "required": ["id", "label", "extensions"]
+    },
+    "RunnerSlashCommand": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "pattern": "^[\\p{Alphabetic}\\p{Number}_.:@-]+$"},
+        "description": {"type": "string"},
+        "source": {"type": "string", "pattern": "\\S"},
+        "kind": {"enum": ["command", "skill"], "default": "command"}
+      },
+      "required": ["name", "description", "source"],
+      "additionalProperties": false
+    },
     "Slot": {"enum": ["left_sidebar", "main_view", "popover", "right_panel", "settings_section"]},
     "HeaderAction": {
       "type": "object",

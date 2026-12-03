@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use tether_core::{
     RunnerAccountInfo, RunnerInfo, Session, SessionOrigin, SessionStatus, SessionUsage, Workspace,
+    WorkspaceGroup,
 };
 
 pub mod bridge;
@@ -21,16 +22,16 @@ pub use host::{
     PluginState,
 };
 pub use manifest::{
-    ActivationMode, HeaderActionMode, HeaderActionSpec, MenuItemSpec, PluginBrainFieldSpec,
-    PluginBrainSpec, PluginBrainWebNotification, PluginBrainWebPresentation, PluginDiscoveryIssue,
-    PluginEntries, PluginManifest, PluginMcp, PluginMenus, PluginRunnerSpec, PopoverSize,
-    RailEntrySpec, RailTarget, SettingFieldSpec, SettingKind, SidebarMode,
+    ActivationMode, HeaderActionMode, HeaderActionSpec, MainLayout, MenuItemSpec,
+    PluginBrainFieldSpec, PluginBrainSpec, PluginBrainWebNotification, PluginBrainWebPresentation,
+    PluginDiscoveryIssue, PluginEntries, PluginManifest, PluginMcp, PluginMenus, PluginRunnerSpec,
+    PopoverSize, RailEntrySpec, RailTarget, SettingFieldSpec, SettingKind, SidebarMode,
 };
 pub use rpc::{RpcError, RpcFrame, RpcId};
 pub use runner::{ControlResponse, PluginTurnEvent};
 pub use ui::{
-    BadgeState, DialogSpec, KeyValueItem, ListItem, PluginSlot, RichBlockOutput, SelectOption,
-    StatusItem, TabItem, UiNode,
+    BadgeState, DialogSpec, KeyValueItem, ListItem, PluginSlot, RichBlockOutput, RightPanelMode,
+    SelectOption, SetRightPanelParams, StatusItem, TabItem, UiNode,
 };
 
 pub const PROTOCOL_VERSION: u32 = 3;
@@ -69,6 +70,8 @@ pub struct PluginSessionSummary {
     pub unread: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub last_attention_at_ms: Option<i64>,
     pub usage: Option<SessionUsage>,
 }
 
@@ -88,6 +91,7 @@ impl PluginSessionSummary {
             unread: session.unread,
             created_at_ms: session.created_at_ms,
             updated_at_ms: session.updated_at_ms,
+            last_attention_at_ms: session.last_attention_at_ms,
             usage,
         }
     }
@@ -99,4 +103,6 @@ pub struct PluginSnapshotData {
     pub runners: Vec<RunnerInfo>,
     pub accounts: Vec<RunnerAccountInfo>,
     pub workspaces: Vec<Workspace>,
+    #[serde(default)]
+    pub workspace_groups: Vec<WorkspaceGroup>,
 }

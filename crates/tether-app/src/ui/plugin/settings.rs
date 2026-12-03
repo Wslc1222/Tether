@@ -81,6 +81,7 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let palette = Palette::current(cx);
+        let right_panel_triggers = &self.plugins.right_panel_triggers;
         let mut groups = self
             .plugins
             .cards
@@ -88,7 +89,12 @@ impl TetherWindow {
             .filter_map(|card| {
                 let snapshot = card.snapshot.clone();
                 let manifest = &snapshot.manifest;
-                let custom = card.render_slot(PluginSlot::SettingsSection, window, cx);
+                let custom = card.render_slot(
+                    PluginSlot::SettingsSection,
+                    right_panel_triggers,
+                    window,
+                    cx,
+                );
                 if manifest.settings.is_empty() && custom.is_none() {
                     return None;
                 }

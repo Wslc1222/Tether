@@ -25,6 +25,18 @@ fn scripted_rpc(
     Vec<Value>,
     Vec<RunnerEvent>,
 ) {
+    scripted_rpc_with_models(request, script, &ModelOptions::default())
+}
+
+fn scripted_rpc_with_models(
+    request: &RunnerRequest,
+    script: &str,
+    models: &ModelOptions,
+) -> (
+    Result<RunnerOutcome, RunnerError>,
+    Vec<Value>,
+    Vec<RunnerEvent>,
+) {
     let (send, output) = mpsc::channel();
     for line in script.lines().filter(|line| !line.is_empty()) {
         send.send(Ok(line.into())).unwrap();
@@ -34,10 +46,11 @@ fn scripted_rpc(
     let mut events = Vec::new();
     let result = run_rpc(
         request,
-        &BTreeMap::new(),
+        models,
         &mut input,
         output,
         &RunnerControl::default(),
+        &commands::AcpCatalog::default(),
         &mut |event| {
             events.push(event);
             Ok(())
@@ -48,6 +61,33 @@ fn scripted_rpc(
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
         .collect();
     (result, messages, events)
+}
+
+#[test]
+fn acp_routes_space_prefixed_commands_and_keeps_leading_slashes_literal() {
+    let catalog = commands::AcpCatalog::default();
+    let dir = Path::new("/work");
+    catalog.update(
+        dir,
+        "native",
+        &json!({"availableCommands": [
+            {"name": "plugin:check", "description": "Workspace command"},
+            {"name": "bad/path", "description": "Not a command"}
+        ]}),
+    );
+    let mut reported = BTreeMap::new();
+    catalog.merge(dir, Some("native"), &mut reported);
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported["plugin:check"].description, "Workspace command");
+    assert_eq!(
+        prompt_text("请检查 /plugin:check --base main", &reported),
+        "/plugin:check --base main\n请检查"
+    );
+    assert_eq!(prompt_text(" /compact", &reported), "/compact");
+    assert_eq!(prompt_text("/plan", &reported), "\u{200b}/plan");
+    for path in ["/Users", "/Users/example/file.txt", "src/main.rs"] {
+        assert_eq!(prompt_text(path, &reported), path);
+    }
 }
 
 #[test]
@@ -135,10 +175,11 @@ fn text_session_handles_elicitation_answers_dismissal_and_cancellation() {
         request.thinking_level = None;
         run_rpc(
             &request,
-            &BTreeMap::new(),
+            &ModelOptions::default(),
             RpcInput::new(input),
             output,
             &worker_control,
+            &commands::AcpCatalog::default(),
             &mut |event| {
                 events.send(event).unwrap();
                 Ok(())
@@ -348,6 +389,39 @@ fn reports_effective_options_from_new_resume_and_model_selection() {
 }
 
 #[test]
+fn resumes_with_the_discovered_default_instead_of_the_previous_override() {
+    let mut request = request();
+    request.external_session_id = Some("native".into());
+    request.permission_mode = PermissionMode::CliDefault;
+    let models = super::super::model_options(
+        &["test-model-medium".into(), "test-model-high".into()],
+        None,
+    );
+    request.thinking_level = None;
+    let script = r#"
+{"id":1,"result":{}}
+{"id":2,"result":{"configOptions":[{"id":"model","currentValue":"test-model"},{"id":"thought_level","currentValue":"high"}]}}
+{"id":4,"result":{"configOptions":[{"id":"model","currentValue":"test-model"},{"id":"thought_level","currentValue":"high"}]}}
+{"id":5,"result":{}}
+{"id":6,"result":{"stopReason":"end_turn"}}
+"#;
+    let (outcome, messages, events) = scripted_rpc_with_models(&request, script, &models);
+    assert!(matches!(outcome.unwrap(), RunnerOutcome::Completed { .. }));
+    assert_eq!(messages[1]["method"], "session/resume");
+    assert_eq!(messages[3]["method"], "session/set_config_option");
+    assert_eq!(
+        messages[3]["params"],
+        json!({"sessionId":"native", "configId":"thought_level", "value":"medium"})
+    );
+    assert_eq!(messages[4]["method"], "session/prompt");
+    assert!(matches!(&events[..], [
+        RunnerEvent::ExternalSessionId(_),
+        RunnerEvent::ResolvedOptions { thinking_level: None, .. },
+        RunnerEvent::ResolvedOptions { thinking_level: Some(level), .. }
+    ] if level == "medium"));
+}
+
+#[test]
 fn falls_back_to_legacy_model_and_preserves_effort_only_for_base_ids() {
     let directory = tempfile::tempdir().unwrap();
     let mut request = image_request(directory.path());
@@ -527,7 +601,8 @@ printf '%s\n' '{"id":6,"result":{"stopReason":"end_turn"}}'
         let outcome = run_with_control(
             &binary,
             &request,
-            &BTreeMap::new(),
+            &ModelOptions::default(),
+            &commands::AcpCatalog::default(),
             &RunnerControl::default(),
             &mut |_| Ok(()),
         )
@@ -578,7 +653,8 @@ printf '%s\n' '{"id":6,"result":{"stopReason":"cancelled"}}'
     let result = run_with_control(
         &binary,
         &request,
-        &BTreeMap::new(),
+        &ModelOptions::default(),
+        &commands::AcpCatalog::default(),
         &control,
         &mut |event| {
             if matches!(
@@ -615,10 +691,11 @@ fn cli_default_preserves_the_session_mode_and_waits_for_permission_choices() {
     let worker = thread::spawn(move || {
         run_rpc(
             &request,
-            &BTreeMap::new(),
+            &ModelOptions::default(),
             RpcInput::new(input),
             output,
             &worker_control,
+            &commands::AcpCatalog::default(),
             &mut |event| {
                 events.send(event).unwrap();
                 Ok(())
@@ -726,10 +803,11 @@ fn uses_live_context_and_accumulates_only_reported_prompt_usage() {
     let mut updates = Vec::new();
     run_rpc(
         &request,
-        &BTreeMap::new(),
+        &ModelOptions::default(),
         Vec::new(),
         output,
         &control,
+        &commands::AcpCatalog::default(),
         &mut |event| {
             if let RunnerEvent::UsageUpdated(usage) = event {
                 updates.push(usage);
@@ -777,7 +855,13 @@ fn normalizes_agy_input_tokens_for_both_split_and_inclusive_reports() {
         Some(2_577_154)
     );
     assert_eq!(
-        normalize_input_tokens(Some(20_000), Some(50_000), Some(10_000), Some(5_000), Some(85_000)),
+        normalize_input_tokens(
+            Some(20_000),
+            Some(50_000),
+            Some(10_000),
+            Some(5_000),
+            Some(85_000)
+        ),
         Some(80_000)
     );
     // 若上游改为 inputTokens 已包含 cachedReadTokens，不应重复叠加。

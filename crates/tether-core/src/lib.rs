@@ -18,20 +18,23 @@ pub mod workspace;
 pub use bus::{EventBus, RuntimeEvent};
 pub use event::{ImageAttachment, SessionEvent, SessionEventKind};
 pub use runner::{
+    slash_completion_range,
     AgentRunner, ApprovalDecision, ApprovalOption, CancellationToken, PendingApproval,
     PendingUserQuestion, PermissionMode, RunnerApprovalRequest, RunnerBrand, RunnerControl,
     RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerQuestionRequest, RunnerRequest,
-    RunnerSteer, UserQuestion, UserQuestionAnswer, UserQuestionOption, UserQuestionResponse,
+    RunnerSlashCommand, RunnerSlashCommandKind, RunnerSlashInvocation, RunnerSteer, UserQuestion,
+    UserQuestionAnswer, UserQuestionOption, UserQuestionResponse,
 };
 pub use runtime::{
     FollowUpMode, FollowUpOutcome, QueuedPrompt, RuntimeError, SessionUpdate, TetherRuntime,
 };
 pub use session::{
-    is_brain_prompt_sender, is_local_prompt_sender, Session, SessionOrigin, SessionStatus,
+    is_brain_prompt_sender, is_local_prompt_sender, Session, SessionChange, SessionChangeKind,
+    SessionChangesPage, SessionOrigin, SessionStatus,
 };
 pub use storage::{SqliteStore, StoreError};
 pub use usage::{
     AccountLimit, AccountPlan, AccountState, ContextUsage, RunnerAccountInfo, SessionUsage,
     TokenBreakdown,
 };
-pub use workspace::{AccessMode, Workspace};
+pub use workspace::{AccessMode, Workspace, WorkspaceGroup};

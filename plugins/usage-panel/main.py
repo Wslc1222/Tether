@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 import sys
 import time
 
@@ -9,6 +10,7 @@ import time
 MISSING = "未提供"
 SUMMARY = "usage_summary"
 REFRESH = "refresh_accounts"
+GENERIC_LIMIT_LABELS = {"主要额度", "次要额度", "额度窗口"}
 
 
 def notify(event, **params):
@@ -101,7 +103,33 @@ def duration(minutes):
 
 def limit_label(limit):
     minutes = limit.get("window_minutes")
-    return duration(minutes) if minutes else limit.get("label") or "额度窗口"
+    label = (limit.get("label") or "").strip()
+    if " · " in label:
+        group, suffix = label.split(" · ", 1)
+        if suffix in GENERIC_LIMIT_LABELS and minutes:
+            return f"{group} · {duration(minutes)}"
+        return label
+    return duration(minutes) if minutes else label or "额度窗口"
+
+
+def label_tokens(text):
+    return {token for token in re.split(r"[^a-z0-9]+", (text or "").lower()) if len(token) >= 3}
+
+
+def pick_footer_limit(limits, model):
+    if not limits:
+        return None
+    if len(limits) == 1 or not model:
+        return limits[0]
+    model_tokens = label_tokens(model)
+    if not model_tokens:
+        return limits[0]
+    for limit in limits:
+        label = limit.get("label") or ""
+        group = label.split(" · ", 1)[0] if " · " in label else label
+        if model_tokens & label_tokens(group):
+            return limit
+    return limits[0]
 
 
 def limit_value(limit):
@@ -173,12 +201,16 @@ def accounts_card(runners, accounts):
         state = account.get("state")
         if state == "ok":
             plan = account.get("plan") or {}
-            items = [{"kind": "key_value", "items": [
-                {"key": "套餐", "value": plan.get("label") or MISSING},
-            ]}]
-            if not account.get("limits"):
+            plan_label = plan.get("label")
+            limits = account.get("limits") or []
+            items = []
+            if plan_label or not limits:
+                items.append({"kind": "key_value", "items": [
+                    {"key": "套餐", "value": plan_label or MISSING},
+                ]})
+            if not limits:
                 items.append(text(f"额度{MISSING}", "caption", "muted"))
-            for limit in account.get("limits") or []:
+            for limit in limits:
                 percent = limit.get("used_percent")
                 items.append(progress(
                     limit_label(limit), limit_value(limit), percent,
@@ -186,7 +218,10 @@ def accounts_card(runners, accounts):
                 ))
                 resets = limit.get("resets_at_ms")
                 if resets is None:
-                    reset_label = f"重置时间{MISSING}"
+                    if percent is not None and percent <= 0 and not limit.get("reached"):
+                        reset_label = "尚未使用（未开始计时）"
+                    else:
+                        reset_label = f"重置时间{MISSING}"
                 elif resets > now:
                     reset_label = f"{duration(math.ceil((resets - now) / 60_000))}后重置"
                 else:
@@ -290,11 +325,17 @@ class UsagePanel:
                      f"本轮缓存命中 {turn['cached_input_tokens']:,} / {turn_input:,}")
             limits = account.get("limits")
             if account.get("state") == "ok" and limits:
-                limit = limits[0]
+                limit = pick_footer_limit(limits, (session or {}).get("model"))
                 label, value = limit_label(limit), limit_value(limit)
+                if len(limits) > 1:
+                    tooltip = " · ".join(
+                        f"{limit_label(entry)} {limit_value(entry)}" for entry in limits
+                    )
+                else:
+                    tooltip = f"{label}套餐额度 · {value}"
                 item("account", f"{label} {value}", "clock",
                      "danger" if limit.get("reached") else risk(limit.get("used_percent")),
-                     f"{label}套餐额度 · {value}")
+                     tooltip)
         notify("ui.set_status_items", items=items)
 
         runners = dict(self.runners)

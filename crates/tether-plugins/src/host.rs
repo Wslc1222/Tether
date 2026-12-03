@@ -277,55 +277,50 @@ impl PluginHost {
                 let _ = self.start_plugin(&id).await;
             }
             for brain in brains {
-                let (on_connect, on_disconnect) = if brain.managed {
-                    let plugin_connect = plugin.clone();
-                    let brain_id_c = brain.id.clone();
-                    let connect: PluginBrainHook = Arc::new(move || {
-                        let plugin = plugin_connect.clone();
-                        let brain_id = brain_id_c.clone();
-                        Box::pin(async move {
-                            let rpc = plugin
-                                .view
-                                .data
-                                .lock()
-                                .unwrap()
-                                .rpc
-                                .clone()
-                                .ok_or_else(|| RpcError::unavailable("大脑插件未运行"))?;
-                            rpc.call(
-                                "brains.connect",
-                                json!({ "brain_id": brain_id }),
-                                Duration::from_secs(15),
-                            )
-                            .await
-                        })
-                    });
-                    let plugin_disconnect = plugin.clone();
-                    let brain_id_d = brain.id.clone();
-                    let disconnect: PluginBrainHook = Arc::new(move || {
-                        let plugin = plugin_disconnect.clone();
-                        let brain_id = brain_id_d.clone();
-                        Box::pin(async move {
-                            let rpc = plugin
-                                .view
-                                .data
-                                .lock()
-                                .unwrap()
-                                .rpc
-                                .clone()
-                                .ok_or_else(|| RpcError::unavailable("大脑插件未运行"))?;
-                            rpc.call(
-                                "brains.disconnect",
-                                json!({ "brain_id": brain_id }),
-                                Duration::from_secs(15),
-                            )
-                            .await
-                        })
-                    });
-                    (Some(connect), Some(disconnect))
-                } else {
-                    (None, None)
-                };
+                let (on_connect, on_disconnect) =
+                    if brain.managed {
+                        let plugin_connect = plugin.clone();
+                        let brain_id_c = brain.id.clone();
+                        let connect: PluginBrainHook =
+                            Arc::new(move || {
+                                let plugin = plugin_connect.clone();
+                                let brain_id = brain_id_c.clone();
+                                Box::pin(async move {
+                                    let rpc =
+                                        plugin.view.data.lock().unwrap().rpc.clone().ok_or_else(
+                                            || RpcError::unavailable("大脑插件未运行"),
+                                        )?;
+                                    rpc.call(
+                                        "brains.connect",
+                                        json!({ "brain_id": brain_id }),
+                                        Duration::from_secs(15),
+                                    )
+                                    .await
+                                })
+                            });
+                        let plugin_disconnect = plugin.clone();
+                        let brain_id_d = brain.id.clone();
+                        let disconnect: PluginBrainHook =
+                            Arc::new(move || {
+                                let plugin = plugin_disconnect.clone();
+                                let brain_id = brain_id_d.clone();
+                                Box::pin(async move {
+                                    let rpc =
+                                        plugin.view.data.lock().unwrap().rpc.clone().ok_or_else(
+                                            || RpcError::unavailable("大脑插件未运行"),
+                                        )?;
+                                    rpc.call(
+                                        "brains.disconnect",
+                                        json!({ "brain_id": brain_id }),
+                                        Duration::from_secs(15),
+                                    )
+                                    .await
+                                })
+                            });
+                        (Some(connect), Some(disconnect))
+                    } else {
+                        (None, None)
+                    };
                 if let Err(error) =
                     self.bridge
                         .register_plugin_brain(&id, brain, on_connect, on_disconnect)
@@ -339,7 +334,11 @@ impl PluginHost {
     }
 
     /// 持久化启停偏好（不热重载，重启 Tether 后生效）。
-    pub fn set_plugin_enabled(&self, plugin_id: &str, enabled: bool) -> Result<(), PluginHostError> {
+    pub fn set_plugin_enabled(
+        &self,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> Result<(), PluginHostError> {
         let plugin = self.plugin(plugin_id)?;
         plugin.set_enabled(&self.settings, enabled)?;
         Ok(())
@@ -492,10 +491,11 @@ impl PluginHost {
             RuntimeEvent::RunnerListUpdated(runners) => self.push_runners_updated(runners),
             RuntimeEvent::WorkspaceChanged => {
                 let workspaces = self.runtime.list_workspaces().unwrap_or_default();
+                let workspace_groups = self.runtime.list_workspace_groups().unwrap_or_default();
                 self.broadcast_topic(
                     &["workspaces"],
                     "core.workspace_changed",
-                    json!({ "workspaces": workspaces }),
+                    json!({ "workspaces": workspaces, "workspace_groups": workspace_groups }),
                 );
             }
             RuntimeEvent::SessionEventAppended(event) => {
@@ -608,6 +608,58 @@ impl PluginHost {
             .await
             .map_err(|error| error.message)?;
         serde_json::from_value(value).map_err(|error| format!("插件返回的富内容块无效：{error}"))
+    }
+
+    pub async fn open_file(&self, path: &Path, anchor: Option<&str>) -> bool {
+        if !path.is_absolute() || !path.is_file() {
+            return false;
+        }
+        let Some(filename) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_ascii_lowercase)
+        else {
+            return false;
+        };
+        let handler = self.plugins.read().unwrap().values().find_map(|plugin| {
+            let data = plugin.view.data.lock().unwrap();
+            let manifest = &data.snapshot.manifest;
+            data.snapshot.enabled.then_some(())?;
+            let handler = manifest.file_handlers.iter().find(|handler| {
+                handler.extensions.iter().any(|extension| {
+                    filename
+                        .strip_suffix(&extension.to_ascii_lowercase())
+                        .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
+                })
+            })?;
+            Some((manifest.id.clone(), handler.id.clone()))
+        });
+        let Some((plugin_id, handler_id)) = handler else {
+            return false;
+        };
+        if self.ensure_started(&plugin_id).await.is_err() {
+            return false;
+        }
+        let rpc = self
+            .plugin(&plugin_id)
+            .ok()
+            .and_then(|plugin| plugin.view.data.lock().unwrap().rpc.clone());
+        let Some(rpc) = rpc else {
+            return false;
+        };
+        #[derive(serde::Deserialize)]
+        struct OpenFileResult {
+            handled: bool,
+        }
+        rpc.call(
+            "ui.open_file",
+            json!({ "handler_id": handler_id, "path": path, "anchor": anchor }),
+            Duration::from_secs(3),
+        )
+        .await
+        .ok()
+        .and_then(|value| serde_json::from_value::<OpenFileResult>(value).ok())
+        .is_some_and(|result| result.handled)
     }
 
     pub fn save_plugin_settings(
@@ -791,6 +843,9 @@ impl Plugin {
                 accounts: runtime.accounts(),
                 runners: runtime.runners(),
                 workspaces,
+                workspace_groups: runtime
+                    .list_workspace_groups()
+                    .map_err(|error| error.to_string())?,
             };
             let init = RpcFrame::event(
                 "host.init",
@@ -857,8 +912,10 @@ impl Plugin {
         if !manifest.runners.is_empty() {
             if let RpcFrame::Event { params, .. } = &mut init {
                 if let Some(snapshot) = params.get_mut("snapshot") {
-                    snapshot["runners"] = serde_json::to_value(host.runtime.runners()).unwrap_or(Value::Null);
-                    snapshot["accounts"] = serde_json::to_value(host.runtime.accounts()).unwrap_or(Value::Null);
+                    snapshot["runners"] =
+                        serde_json::to_value(host.runtime.runners()).unwrap_or(Value::Null);
+                    snapshot["accounts"] =
+                        serde_json::to_value(host.runtime.accounts()).unwrap_or(Value::Null);
                 }
             }
         }
@@ -935,10 +992,7 @@ pub(super) struct PluginData {
 
 impl PluginData {
     fn subscribes_any(&self, candidates: &[&str]) -> bool {
-        self.topics.contains("*")
-            || candidates
-                .iter()
-                .any(|topic| self.topics.contains(*topic))
+        self.topics.contains("*") || candidates.iter().any(|topic| self.topics.contains(*topic))
     }
 }
 

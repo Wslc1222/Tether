@@ -17,3 +17,11 @@ authors = ["lc"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+
+# 控制开发/测试构建的磁盘占用与链接耗时：
+# 工作区代码保留行号表便于 panic 定位，第三方依赖关闭 debuginfo。
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

@@ -1,0 +1,74 @@
+package xyz.tether.mobile
+
+import android.app.Application
+import android.content.Context
+import android.os.Build
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+class TetherApplication : Application() {
+    internal val container by lazy { AppContainer(this) }
+}
+
+internal data class AppSettings(
+    val appearance: Appearance,
+    val deviceName: String,
+    val reconnectEnabled: Boolean,
+    val notificationsEnabled: Boolean,
+)
+
+internal class AppContainer(context: Context) {
+    private val preferences = context.getSharedPreferences("tether-settings", Context.MODE_PRIVATE)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val _settings = MutableStateFlow(
+        AppSettings(
+            appearance = Appearance.entries.firstOrNull { it.name == preferences.getString("appearance", null) }
+                ?: Appearance.System,
+            deviceName = preferences.getString("device-name", null) ?: Build.MODEL.ifBlank { "Android" },
+            reconnectEnabled = preferences.getBoolean("auto-reconnect", true),
+            notificationsEnabled = preferences.getBoolean("notifications-enabled", false),
+        ),
+    )
+    val settings = _settings.asStateFlow()
+    val selectedHostKey: String? get() = preferences.getString("selected-host", null)
+    val endpoint = RelayMacEndpoint(
+        context,
+        scope,
+        deviceName = { _settings.value.deviceName },
+        reconnectEnabled = { _settings.value.reconnectEnabled },
+    )
+    val notifications = SessionNotifications(context)
+
+    init {
+        scope.launch {
+            endpoint.liveEvents.collect { (hostKey, frame) ->
+                val connection = endpoint.state.value
+                if (_settings.value.notificationsEnabled && connection.hostKey == hostKey) {
+                    notifications.onEvent(connection, frame)
+                }
+            }
+        }
+    }
+
+    fun connect(host: SavedHost) {
+        preferences.edit().putString("selected-host", host.key).apply()
+        endpoint.connect(host)
+    }
+
+    fun updateSettings(update: (AppSettings) -> AppSettings) {
+        val previous = _settings.value
+        val next = update(previous)
+        if (previous == next) return
+        preferences.edit().putString("appearance", next.appearance.name)
+            .putString("device-name", next.deviceName)
+            .putBoolean("auto-reconnect", next.reconnectEnabled)
+            .putBoolean("notifications-enabled", next.notificationsEnabled)
+            .apply()
+        _settings.value = next
+        if (previous.notificationsEnabled && !next.notificationsEnabled) notifications.clear()
+    }
+}

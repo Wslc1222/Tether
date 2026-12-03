@@ -8,6 +8,8 @@ fn workspace(id: &str) -> Workspace {
         path: PathBuf::from(format!("/工作区/{id}")),
         access_mode: AccessMode::ReadOnly,
         default_runner: None,
+        group_id: None,
+        sort_order: 0,
     }
 }
 
@@ -28,6 +30,7 @@ fn session(id: &str, workspace_id: &str) -> Session {
         unread: false,
         created_at_ms: 10,
         updated_at_ms: 10,
+        last_attention_at_ms: None,
     }
 }
 
@@ -253,4 +256,168 @@ fn opens_a_database_created_before_session_usage() {
         .unwrap();
     let store = SqliteStore::initialize(database).unwrap();
     assert!(store.session_usages().unwrap().is_empty());
+}
+
+#[test]
+fn migrates_legacy_workspace_order_and_backfills_terminal_attention() {
+    let db = Connection::open_in_memory().unwrap();
+    let legacy = SCHEMA
+        .replace(
+            ",\n    group_id TEXT REFERENCES workspace_groups(id) ON DELETE SET NULL,\n    sort_order INTEGER NOT NULL DEFAULT 0",
+            "",
+        )
+        .replace(",\n    last_attention_at_ms INTEGER", "");
+    db.execute_batch(&legacy).unwrap();
+    db.execute_batch(
+        "INSERT INTO workspaces (id, name, path, access_mode)
+         VALUES ('z', 'Z', '/z', 'read_only'), ('a', 'A', '/a', 'auto_execute');
+         INSERT INTO sessions
+            (id, title, workspace_id, runner_id, origin, status, unread, created_at_ms, updated_at_ms)
+         VALUES ('old', '保留', 'z', 'agy', '{\"type\":\"local\"}', 'completed', 0, 5, 20);
+         INSERT INTO session_events (id, session_id, timestamp_ms, kind)
+         VALUES ('done', 'old', 10, '{\"type\":\"completed\",\"summary\":\"完成\"}');",
+    )
+    .unwrap();
+    let store = SqliteStore::initialize(db).unwrap();
+    assert_eq!(
+        store
+            .list_workspaces()
+            .unwrap()
+            .into_iter()
+            .map(|workspace| (workspace.id, workspace.group_id, workspace.sort_order))
+            .collect::<Vec<_>>(),
+        [("a".into(), None, 0), ("z".into(), None, 1)]
+    );
+    let old = store.get_session("old").unwrap().unwrap();
+    assert_eq!(old.last_attention_at_ms, Some(10));
+    assert_eq!(old.updated_at_ms, 20);
+    assert_eq!(store.next_attention_at_ms("z", 9).unwrap(), 11);
+    assert_eq!(store.next_attention_at_ms("a", 9).unwrap(), 9);
+}
+
+#[test]
+fn tracks_monotonic_session_changes_across_mutations_reopen_and_backfill() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("changes.db");
+    let first_ws = workspace("ws-a");
+    let second_ws = workspace("ws-b");
+
+    // 1. 模拟旧版数据库（尚无 change_counters / session_changes 行），验证升级自动回填
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute(
+            "INSERT INTO workspaces (id, name, path, access_mode, default_runner)
+             VALUES (?1, ?2, ?3, 'read_only', NULL)",
+            rusqlite::params![first_ws.id, first_ws.name, first_ws.path.to_str().unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions (id, title, workspace_id, runner_id, origin, status,
+                external_session_id, model, thinking_level, unread, created_at_ms, updated_at_ms)
+             VALUES ('legacy-1', '旧会话', 'ws-a', 'agy', '{\"type\":\"local\"}', 'completed',
+                NULL, NULL, NULL, 0, 100, 200)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let mut store = SqliteStore::open(&path).unwrap();
+    store.create_workspace(&second_ws).unwrap();
+
+    // 首次同步（cursor=0）应包含回填的旧会话
+    let page0 = store.list_session_changes(0, 50, None).unwrap();
+    assert_eq!(page0.cursor, 0);
+    assert_eq!(page0.latest_cursor, 1);
+    assert_eq!(page0.next_cursor, 1);
+    assert!(!page0.has_more);
+    assert_eq!(page0.changes.len(), 1);
+    assert_eq!(page0.changes[0].session_id, "legacy-1");
+    assert_eq!(page0.changes[0].kind, crate::SessionChangeKind::Updated);
+    assert_eq!(page0.changes[0].session.as_ref().unwrap().title, "旧会话");
+
+    // 2. 创建两个新会话，验证分页与 cursor 严格递增
+    let mut s1 = session("s1", "ws-a");
+    let s2 = session("s2", "ws-b");
+    store.create_session(&s1).unwrap();
+    store.create_session(&s2).unwrap();
+
+    let p1 = store
+        .list_session_changes(page0.next_cursor, 1, None)
+        .unwrap();
+    assert_eq!(p1.changes.len(), 1);
+    assert_eq!(p1.changes[0].session_id, "s1");
+    assert_eq!(p1.changes[0].kind, crate::SessionChangeKind::Created);
+    assert!(p1.has_more);
+    assert_eq!(p1.next_cursor, p1.changes[0].cursor);
+
+    let p2 = store.list_session_changes(p1.next_cursor, 1, None).unwrap();
+    assert_eq!(p2.changes.len(), 1);
+    assert_eq!(p2.changes[0].session_id, "s2");
+    assert!(!p2.has_more);
+    assert_eq!(p2.next_cursor, p2.latest_cursor);
+
+    // 3. 仅修改 unread 不产生伪变更
+    s1.unread = true;
+    assert!(store.update_session(&s1).unwrap());
+    let empty = store
+        .list_session_changes(p2.next_cursor, 50, None)
+        .unwrap();
+    assert!(empty.changes.is_empty());
+    assert_eq!(empty.next_cursor, p2.next_cursor);
+
+    // 4. 同一会话连续写入多条事件，聚合为 1 条最新变更且携带 latest_request_id
+    s1.status = SessionStatus::Running;
+    s1.updated_at_ms = 500;
+    store
+        .record_event(&s1, &event("ev-1", "s1", 500), None)
+        .unwrap();
+    s1.status = SessionStatus::Completed;
+    s1.updated_at_ms = 600;
+    let mut ev2 = event("ev-2", "s1", 600);
+    ev2.request_id = Some("req-latest".into());
+    store.record_event(&s1, &ev2, None).unwrap();
+
+    let after_events = store
+        .list_session_changes(p2.next_cursor, 50, None)
+        .unwrap();
+    assert_eq!(after_events.changes.len(), 1);
+    assert_eq!(after_events.changes[0].session_id, "s1");
+    assert_eq!(
+        after_events.changes[0].kind,
+        crate::SessionChangeKind::Updated
+    );
+    assert_eq!(
+        after_events.changes[0].latest_request_id.as_deref(),
+        Some("req-latest")
+    );
+    assert_eq!(
+        after_events.changes[0].session.as_ref().unwrap().status,
+        SessionStatus::Completed
+    );
+
+    // 5. 按工作区过滤（无匹配时仍推进 next_cursor 至 latest_cursor）
+    let ws_b_only = store
+        .list_session_changes(p2.next_cursor, 50, Some("ws-b"))
+        .unwrap();
+    assert!(ws_b_only.changes.is_empty());
+    assert_eq!(ws_b_only.next_cursor, after_events.latest_cursor);
+
+    // 6. 删除会话与级联删除工作区均产生 deleted 墓碑，且跨重开持久化
+    assert!(store.delete_session("s1").unwrap());
+    assert!(store.remove_workspace("ws-b").unwrap());
+    drop(store);
+
+    let reopened = SqliteStore::open(&path).unwrap();
+    let deletions = reopened
+        .list_session_changes(after_events.next_cursor, 50, None)
+        .unwrap();
+    assert_eq!(deletions.changes.len(), 2);
+    assert_eq!(deletions.changes[0].session_id, "s1");
+    assert_eq!(deletions.changes[0].kind, crate::SessionChangeKind::Deleted);
+    assert!(deletions.changes[0].session.is_none());
+    assert_eq!(deletions.changes[1].session_id, "s2");
+    assert_eq!(deletions.changes[1].workspace_id, "ws-b");
+    assert_eq!(deletions.changes[1].kind, crate::SessionChangeKind::Deleted);
+    assert!(deletions.changes[1].session.is_none());
 }

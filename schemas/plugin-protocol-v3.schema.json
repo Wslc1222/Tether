@@ -5,6 +5,193 @@
   "oneOf": [{"$ref": "#/$defs/Request"}, {"$ref": "#/$defs/Response"}, {"$ref": "#/$defs/Event"}],
   "allOf": [
     {
+      "if": {"required": ["method"], "properties": {"method": {"const": "core.list_workspace_groups"}}},
+      "then": {
+        "properties": {
+          "params": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "core.create_workspace_group"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "name": {"type": "string", "pattern": "\\S"}
+            },
+            "required": ["name"]
+          }
+        }
+      }
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "core.rename_workspace_group"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "group_id": {"type": "string"},
+              "name": {"type": "string", "pattern": "\\S"}
+            },
+            "required": ["group_id", "name"]
+          }
+        }
+      }
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "core.delete_workspace_group"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "group_id": {"type": "string"}
+            },
+            "required": ["group_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "core.move_workspace"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "workspace_id": {"type": "string"},
+              "group_id": {"type": ["string", "null"]},
+              "before_workspace_id": {"type": ["string", "null"]}
+            },
+            "required": ["workspace_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "core.reorder_workspaces"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "group_id": {"type": ["string", "null"]},
+              "workspace_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+            },
+            "required": ["workspace_ids"]
+          }
+        }
+      }
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "core.reorder_workspace_groups"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "group_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+            },
+            "required": ["group_ids"]
+          }
+        }
+      }
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "core.list_runner_commands"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "runner_id": {"type": "string"},
+              "workspace_id": {"type": "string"},
+              "session_id": {"type": ["string", "null"]}
+            },
+            "required": ["runner_id", "workspace_id"]
+          }
+        }
+      }
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "runner.list_commands"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "runner_id": {"type": "string"},
+              "workspace_path": {"type": "string"},
+              "external_session_id": {"type": ["string", "null"]}
+            },
+            "required": ["runner_id", "workspace_path"]
+          }
+        }
+      }
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "app.locate_active_session"}}},
+      "then": {
+        "properties": {
+          "params": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "ui.open_file"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "handler_id": {"type": "string"},
+              "path": {"type": "string", "pattern": "^/"},
+              "anchor": {"type": ["string", "null"]}
+            },
+            "required": ["handler_id", "path"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "ui.set_right_panel"}}},
+          {"required": ["event"], "properties": {"event": {"const": "ui.set_right_panel"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "open": {"type": "boolean"},
+              "mode": {"enum": ["overlay", "docked"]}
+            },
+            "additionalProperties": false,
+            "required": ["open"]
+          }
+        }
+      }
+    },
+    {
       "if": {
         "anyOf": [
           {"required": ["method"], "properties": {"method": {"const": "ui.render"}}},
@@ -113,6 +300,7 @@
             "properties": {
               "tags": {
                 "type": "array",
+                "description": "会话行标签。已识别的 item.icon 显示为小图标，其余显示为紧凑文字。悬停显示 item.tooltip 或 item.label，点击带 action_id 的标签会派发 session_tag 动作。",
                 "items": {
                   "type": "object",
                   "properties": {"session_id": {"type": "string"}, "item": {"$ref": "#/$defs/StatusItem"}},
@@ -356,6 +544,26 @@
     {
       "if": {
         "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.list_session_changes"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.list_session_changes"}}}
+        ]
+      },
+      "then": {
+        "properties": {
+          "params": {
+            "type": ["object", "null"],
+            "properties": {
+              "cursor": {"type": ["integer", "null"], "minimum": 0},
+              "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 100},
+              "workspace_id": {"type": ["string", "null"]}
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
           {"required": ["method"], "properties": {"method": {"const": "core.get_session"}}},
           {"required": ["event"], "properties": {"event": {"const": "core.get_session"}}}
         ]
@@ -509,7 +717,8 @@
               "session_id": {"type": "string"},
               "prompt": {"type": "string"},
               "sender": {"type": ["string", "null"]},
-              "images": {"type": "array", "items": {"$ref": "#/$defs/ImageAttachment"}}
+              "images": {"type": "array", "items": {"$ref": "#/$defs/ImageAttachment"}},
+              "thinking_level": {"type": ["string", "null"]}
             },
             "required": ["session_id", "prompt"]
           }
@@ -533,7 +742,8 @@
               "prompt": {"type": "string"},
               "sender": {"type": ["string", "null"]},
               "images": {"type": "array", "items": {"$ref": "#/$defs/ImageAttachment"}},
-              "mode": {"enum": ["steer", "queue"]}
+              "mode": {"enum": ["steer", "queue"]},
+              "thinking_level": {"type": ["string", "null"]}
             },
             "required": ["session_id", "prompt"]
           }
@@ -1239,7 +1449,10 @@
         "properties": {
           "params": {
             "type": "object",
-            "properties": {"workspaces": {"type": "array", "items": {"$ref": "#/$defs/Workspace"}}},
+            "properties": {
+              "workspaces": {"type": "array", "items": {"$ref": "#/$defs/Workspace"}},
+              "workspace_groups": {"type": "array", "items": {"$ref": "#/$defs/WorkspaceGroup"}}
+            },
             "required": ["workspaces"]
           }
         }
@@ -1305,7 +1518,7 @@
             "type": "object",
             "properties": {
               "session_id": {"type": "string"},
-              "queued": {"type": "array", "items": {"type": "object"}}
+              "queued": {"type": "array", "items": {"$ref": "#/$defs/QueuedPrompt"}}
             },
             "required": ["session_id", "queued"]
           }
@@ -1412,39 +1625,82 @@
   ],
   "$defs": {
     "UiNode": {
+      "$comment": "递归分支先匹配 kind，再校验子节点。各分支原有的 kind 约束保持一致。",
       "oneOf": [
-        {
+        {"if": {"required": ["kind"], "properties": {"kind": {"const": "row"}}}, "then": {
           "type": "object",
           "properties": {
             "kind": {"const": "row"},
             "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+            "gap": {"type": ["string", "null"]},
+            "align": {"type": ["string", "null"]},
+            "justify": {"type": ["string", "null"]},
+            "wrap": {"type": ["boolean", "null"]},
+            "grow": {"type": ["boolean", "null"]},
             "key": {"type": ["string", "null"]}
           },
           "additionalProperties": false,
           "required": ["kind", "children"]
-        },
-        {
+        }, "else": false},
+        {"if": {"required": ["kind"], "properties": {"kind": {"const": "column"}}}, "then": {
           "type": "object",
           "properties": {
             "kind": {"const": "column"},
             "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+            "gap": {"type": ["string", "null"]},
+            "align": {"type": ["string", "null"]},
+            "justify": {"type": ["string", "null"]},
+            "grow": {"type": ["boolean", "null"]},
             "key": {"type": ["string", "null"]}
           },
           "additionalProperties": false,
           "required": ["kind", "children"]
-        },
-        {
+        }, "else": false},
+        {"if": {"required": ["kind"], "properties": {"kind": {"const": "box"}}}, "then": {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "box"},
+            "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+            "direction": {"type": ["string", "null"]},
+            "surface": {"type": ["string", "null"], "description": "primary 使用高对比主题表面并设置继承的前景色。"},
+            "padding": {"type": ["string", "null"]},
+            "gap": {"type": ["string", "null"]},
+            "radius": {"type": ["string", "null"]},
+            "border": {"type": ["boolean", "null"]},
+            "tone": {"type": ["string", "null"]},
+            "accent_bar": {"type": ["boolean", "null"], "description": "在容器左侧显示强调色条。"},
+            "align": {"type": ["string", "null"]},
+            "justify": {"type": ["string", "null"]},
+            "wrap": {"type": ["boolean", "null"]},
+            "grow": {"type": ["boolean", "null"]},
+            "fit_content": {"type": ["boolean", "null"], "description": "按内容确定容器宽度。"},
+            "width": {"type": ["number", "null"]},
+            "min_width": {"type": ["number", "null"]},
+            "max_width": {"type": ["number", "null"]},
+            "min_height": {"type": ["number", "null"]},
+            "max_height": {"type": ["number", "null"]},
+            "action_id": {"type": ["string", "null"]},
+            "payload": {},
+            "right_panel_trigger": {"type": "boolean"},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "children"]
+        }, "else": false},
+        {"if": {"required": ["kind"], "properties": {"kind": {"const": "grid"}}}, "then": {
           "type": "object",
           "properties": {
             "kind": {"const": "grid"},
             "columns": {"type": "integer", "minimum": 1, "maximum": 4},
             "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+            "gap": {"type": ["string", "null"]},
+            "min_column_width": {"type": ["number", "null"]},
             "key": {"type": ["string", "null"]}
           },
           "additionalProperties": false,
           "required": ["kind", "columns", "children"]
-        },
-        {
+        }, "else": false},
+        {"if": {"required": ["kind"], "properties": {"kind": {"const": "card"}}}, "then": {
           "type": "object",
           "properties": {
             "kind": {"const": "card"},
@@ -1452,23 +1708,33 @@
             "title": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "subtitle": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "surface": {"type": ["string", "null"]},
+            "padding": {"type": ["string", "null"]},
+            "border": {"type": ["boolean", "null"]},
+            "action_id": {"type": ["string", "null"]},
+            "payload": {},
             "key": {"type": ["string", "null"]}
           },
           "additionalProperties": false,
           "required": ["kind", "children"]
-        },
-        {
+        }, "else": false},
+        {"if": {"required": ["kind"], "properties": {"kind": {"const": "section"}}}, "then": {
           "type": "object",
           "properties": {
             "kind": {"const": "section"},
             "title": {"type": "string"},
+            "surface": {"type": ["string", "null"]},
+            "icon": {"type": ["string", "null"]},
+            "badge": {"type": ["string", "null"]},
+            "tone": {"type": ["string", "null"]},
+            "padding": {"type": ["string", "null"]},
             "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
             "key": {"type": ["string", "null"]}
           },
           "additionalProperties": false,
           "required": ["kind", "title", "children"]
-        },
-        {
+        }, "else": false},
+        {"if": {"required": ["kind"], "properties": {"kind": {"const": "tabs"}}}, "then": {
           "type": "object",
           "properties": {
             "kind": {"const": "tabs"},
@@ -1490,7 +1756,7 @@
           },
           "additionalProperties": false,
           "required": ["kind", "tabs"]
-        },
+        }, "else": false},
         {
           "type": "object",
           "properties": {"kind": {"const": "divider"}, "key": {"type": ["string", "null"]}},
@@ -1514,6 +1780,8 @@
             "value": {"type": "string"},
             "style": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "truncate": {"type": ["boolean", "null"]},
+            "align": {"type": ["string", "null"]},
             "key": {"type": ["string", "null"]}
           },
           "additionalProperties": false,
@@ -1526,6 +1794,92 @@
             "label": {"type": "string"},
             "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "icon": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "dot": {"type": ["boolean", "null"]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "label"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "dot"},
+            "tone": {"type": ["string", "null"]},
+            "size": {"type": ["number", "null"]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "icon"},
+            "name": {"type": "string"},
+            "tone": {"type": ["string", "null"]},
+            "size": {"type": ["number", "null"]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "name"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "alert"},
+            "message": {"type": "string"},
+            "title": {"type": ["string", "null"]},
+            "tone": {"type": ["string", "null"]},
+            "banner": {"type": ["boolean", "null"]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "message"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "avatar"},
+            "name": {"type": "string"},
+            "size": {"type": ["string", "null"]},
+            "tone": {"type": ["string", "null"], "description": "头像配色，可用 accent、success、brain、info、warning、danger、muted。"},
+            "overlap": {"type": ["boolean", "null"], "description": "在横向排列中向前叠放头像并绘制分隔环，通常从第二个头像开始启用。"},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "name"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "spinner"},
+            "label": {"type": ["string", "null"]},
+            "tone": {"type": ["string", "null"]},
+            "size": {"type": ["string", "null"]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "kbd"},
+            "keys": {"type": "string"},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "keys"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "link"},
+            "label": {"type": "string"},
+            "action_id": {"type": ["string", "null"]},
+            "payload": {},
+            "url": {"type": ["string", "null"]},
+            "tone": {"type": ["string", "null"]},
             "key": {"type": ["string", "null"]}
           },
           "additionalProperties": false,
@@ -1643,10 +1997,29 @@
             "payload": {},
             "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "disabled": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+            "icon": {"type": ["string", "null"]},
+            "size": {"type": ["string", "null"]},
+            "full_width": {"type": ["boolean", "null"]},
+            "include_input_keys": {"type": ["array", "null"], "items": {"type": "string"}},
+            "right_panel_trigger": {"type": "boolean"},
             "key": {"type": ["string", "null"]}
           },
           "additionalProperties": false,
           "required": ["kind", "label", "action_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "checkbox"},
+            "label": {"type": "string"},
+            "checked": {"type": "boolean"},
+            "action_id": {"type": "string"},
+            "payload": {},
+            "disabled": {"type": ["boolean", "null"]},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "label", "checked", "action_id"]
         },
         {
           "type": "object",
@@ -1656,6 +2029,8 @@
             "action_id": {"type": "string"},
             "placeholder": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "grow": {"type": ["boolean", "null"]},
+            "width": {"type": ["number", "null"]},
             "key": {"type": ["string", "null"]}
           },
           "additionalProperties": false,
@@ -1693,24 +2068,27 @@
             "options": {"type": "array", "items": {"$ref": "#/$defs/SelectOption"}},
             "action_id": {"type": "string"},
             "selected": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "full_width": {"type": ["boolean", "null"]},
             "key": {"type": ["string", "null"]}
           },
           "additionalProperties": false,
           "required": ["kind", "options", "action_id"]
         },
-        {
+        {"if": {"required": ["kind"], "properties": {"kind": {"const": "scroll"}}}, "then": {
           "type": "object",
           "properties": {
             "kind": {"const": "scroll"},
             "key": {"type": ["string", "null"]},
             "direction": {"type": ["string", "null"]},
             "max_height": {"type": ["null", "number"]},
+            "grow": {"type": ["boolean", "null"]},
+            "stick_to_bottom": {"type": ["boolean", "null"]},
             "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}}
           },
           "additionalProperties": false,
           "required": ["kind", "children"]
-        },
-        {
+        }, "else": false},
+        {"if": {"required": ["kind"], "properties": {"kind": {"const": "collapsible"}}}, "then": {
           "type": "object",
           "properties": {
             "kind": {"const": "collapsible"},
@@ -1718,11 +2096,13 @@
             "title": {"type": "string"},
             "default_open": {"type": "boolean"},
             "badge": {"type": ["string", "null"]},
+            "tone": {"type": ["string", "null"]},
+            "icon": {"type": ["string", "null"]},
             "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}}
           },
           "additionalProperties": false,
           "required": ["kind", "title", "children"]
-        },
+        }, "else": false},
         {
           "type": "object",
           "properties": {
@@ -1742,12 +2122,40 @@
             "action_id": {"type": "string"},
             "placeholder": {"type": ["string", "null"]},
             "label": {"type": ["string", "null"]},
-            "rows": {"type": ["integer", "null"], "minimum": 0, "maximum": 255}
+            "rows": {"type": ["integer", "null"], "minimum": 0, "maximum": 255},
+            "max_rows": {"type": ["integer", "null"], "minimum": 0, "maximum": 255},
+            "borderless": {"type": ["boolean", "null"], "description": "隐藏编辑器自身的背景和边框。"},
+            "submit_on_enter": {"type": ["boolean", "null"]},
+            "emit_on_change": {"type": ["boolean", "null"]},
+            "revision": {"type": ["integer", "null"], "minimum": 0, "maximum": 18446744073709551615},
+            "completions": {"type": ["array", "null"], "items": {"$ref": "#/$defs/CompletionTrigger"}}
           },
           "additionalProperties": false,
           "required": ["kind", "value", "action_id"]
         }
       ]
+    },
+    "CompletionTrigger": {
+      "type": "object",
+      "properties": {
+        "trigger": {"type": "string"},
+        "title": {"type": ["string", "null"]},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/CompletionItem"}}
+      },
+      "additionalProperties": false,
+      "required": ["trigger", "items"]
+    },
+    "CompletionItem": {
+      "type": "object",
+      "properties": {
+        "value": {"type": "string"},
+        "label": {"type": "string"},
+        "detail": {"type": ["string", "null"]},
+        "badge": {"type": ["string", "null"]},
+        "tone": {"type": ["string", "null"]}
+      },
+      "additionalProperties": false,
+      "required": ["value", "label"]
     },
     "SelectOption": {
       "type": "object",
@@ -1845,6 +2253,7 @@
         "unread": {"type": "boolean"},
         "created_at_ms": {"type": "integer"},
         "updated_at_ms": {"type": "integer"},
+        "last_attention_at_ms": {"type": ["integer", "null"]},
         "model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "thinking_level": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "usage": {"anyOf": [{"$ref": "#/$defs/SessionUsage"}, {"type": "null"}]},
@@ -1878,6 +2287,7 @@
         "model_thinking_levels": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
         "supports_images": {"type": "boolean"},
         "supports_steer": {"type": "boolean"},
+        "commands": {"type": "array", "items": {"$ref": "#/$defs/RunnerSlashCommand"}},
         "brand": {
           "anyOf": [
             {
@@ -1927,10 +2337,22 @@
         "name": {"type": "string"},
         "path": {"type": "string"},
         "access_mode": {"enum": ["read_only", "auto_execute"]},
-        "default_runner": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        "default_runner": {"type": ["string", "null"]},
+        "group_id": {"type": ["string", "null"]},
+        "sort_order": {"type": "integer", "minimum": 0}
       },
       "additionalProperties": false,
       "required": ["id", "name", "path", "access_mode"]
+    },
+    "WorkspaceGroup": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "name": {"type": "string", "pattern": "\\S"},
+        "sort_order": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false,
+      "required": ["id", "name", "sort_order"]
     },
     "Origin": {
       "oneOf": [
@@ -2007,6 +2429,18 @@
       "additionalProperties": false,
       "required": ["path", "mime_type"]
     },
+    "QueuedPrompt": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "session_id": {"type": "string"},
+        "sender": {"type": "string"},
+        "text": {"type": "string"},
+        "images": {"type": "array", "items": {"$ref": "#/$defs/ImageAttachment"}},
+        "thinking_level": {"type": "string", "description": "此排队指令的单轮思考档位覆盖。"}
+      },
+      "required": ["id", "session_id", "sender", "text"]
+    },
     "RunnerRequest": {
       "type": "object",
       "properties": {
@@ -2017,12 +2451,44 @@
         "access_mode": {"enum": ["read_only", "auto_execute"]},
         "permission_mode": {"enum": ["cli_default", "read_only", "auto_execute"]},
         "prompt": {"type": "string"},
+        "slash_command": {"$ref": "#/$defs/RunnerSlashInvocation"},
         "images": {"type": "array", "items": {"$ref": "#/$defs/ImageAttachment"}},
         "model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-        "thinking_level": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        "thinking_level": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "env": {
+          "type": "object",
+          "additionalProperties": {"type": "string"},
+          "description": "宿主为本次执行注入的运行期环境变量（例如 TETHER_MCP_CONFIG）。"
+        }
       },
       "required": ["session_id", "request_id", "workspace_path", "access_mode", "prompt"],
       "additionalProperties": false
+    },
+    "RunnerSlashCommand": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "pattern": "^[\\p{Alphabetic}\\p{Number}_.:@-]+$"},
+        "description": {"type": "string"},
+        "source": {"type": "string", "pattern": "\\S"},
+        "kind": {"enum": ["command", "skill"], "default": "command"}
+      },
+      "required": ["name", "description", "source"],
+      "additionalProperties": false
+    },
+    "RunnerSlashInvocation": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "pattern": "^[\\p{Alphabetic}\\p{Number}_.:@-]+$"},
+        "arguments": {"type": "string"},
+        "prefix": {"type": "string"}
+      },
+      "required": ["name", "arguments", "prefix"],
+      "additionalProperties": false
+    },
+    "OpenFileResult": {
+      "type": "object",
+      "properties": {"handled": {"type": "boolean"}},
+      "required": ["handled"]
     },
     "QuestionAnswer": {
       "type": "object",
@@ -2204,6 +2670,7 @@
         "sessions": {"type": "array", "items": {"$ref": "#/$defs/SessionSummary"}},
         "accounts": {"type": "array", "items": {"$ref": "#/$defs/Account"}},
         "workspaces": {"type": "array", "items": {"$ref": "#/$defs/Workspace"}},
+        "workspace_groups": {"type": "array", "items": {"$ref": "#/$defs/WorkspaceGroup"}},
         "runners": {"type": "array", "items": {"$ref": "#/$defs/Runner"}}
       },
       "additionalProperties": false,

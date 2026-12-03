@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use tether_core::{
     is_brain_prompt_sender, ImageAttachment, PendingApproval, PendingUserQuestion, QueuedPrompt,
     RunnerBrand, RunnerInfo, RuntimeError, RuntimeEvent, Session, SessionEvent, SessionEventKind,
-    SessionOrigin, SessionStatus, TetherRuntime, Workspace,
+    SessionOrigin, SessionStatus, TetherRuntime, Workspace, WorkspaceGroup,
 };
 
 use crate::icons::register_runner_icon;
@@ -108,6 +108,7 @@ impl SessionTimeline {
 #[derive(Default)]
 pub(crate) struct ConsoleState {
     pub(crate) workspaces: Vec<Workspace>,
+    pub(crate) workspace_groups: Vec<WorkspaceGroup>,
     pub(crate) sessions: Vec<SessionTimeline>,
     pub(crate) runners: Vec<RunnerInfo>,
     pub(crate) runner_brands: BTreeMap<String, RunnerBrand>,
@@ -121,6 +122,7 @@ impl ConsoleState {
         let mut pending_approvals = runtime.pending_approvals();
         let mut state = Self {
             workspaces: runtime.list_workspaces()?,
+            workspace_groups: runtime.list_workspace_groups()?,
             sessions: runtime
                 .list_sessions()?
                 .into_iter()
@@ -198,6 +200,7 @@ impl ConsoleState {
                 .any(|workspace| workspace.id == session.workspace_id)
             {
                 self.workspaces = runtime.list_workspaces()?;
+                self.workspace_groups = runtime.list_workspace_groups()?;
             }
             self.sessions.insert(
                 0,
@@ -230,6 +233,9 @@ impl ConsoleState {
             // 未读取决于窗口当前显示的会话，运行时快照只更新会话数据。
             session.unread = row.session.unread;
             session.updated_at_ms = session.updated_at_ms.max(row.session.updated_at_ms);
+            session.last_attention_at_ms = session
+                .last_attention_at_ms
+                .max(row.session.last_attention_at_ms);
             session.has_brain_prompt |= row.session.has_brain_prompt;
             if session.status != SessionStatus::Running {
                 row.stopping = false;
@@ -281,6 +287,7 @@ impl ConsoleState {
             }
             RuntimeEvent::WorkspaceChanged => {
                 self.workspaces = runtime.list_workspaces()?;
+                self.workspace_groups = runtime.list_workspace_groups()?;
                 self.sessions.retain(|row| {
                     self.workspaces
                         .iter()

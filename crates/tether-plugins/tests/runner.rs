@@ -24,7 +24,14 @@ for line in sys.stdin:
     if method == "runner.detect":
         send(id=frame["id"], ok=True, result=dict(id="local", display_name="测试执行器", available=True,
              detected_models=["dynamic"], default_model="dynamic", default_thinking_level="high",
-             model_thinking_levels={"dynamic":["low","high"]}, supports_steer=True))
+             model_thinking_levels={"dynamic":["low","high"]}, supports_steer=True,
+             commands=[dict(name="diagnose", description="诊断", source="探测")]))
+    elif method == "runner.list_commands":
+        assert p["runner_id"] == "provider.demo" and p["workspace_path"].startswith("/")
+        if "external_session_id" in p:
+            assert p["external_session_id"] == "external"
+        send(id=frame["id"], ok=True, result=[
+            dict(name="inspect", description="检查", source="工作区", kind="skill")])
     elif method == "runner.probe_account":
         send(id=frame["id"], ok=True, result=dict(runner_id="local", state="ok", message="测试账号", limits=[]))
     elif method == "runner.terminal_handoff":
@@ -33,11 +40,21 @@ for line in sys.stdin:
         req = p["request"]
         ids = dict(runner_id=p["runner_id"], session_id=req["session_id"], request_id=req["request_id"])
         if req["prompt"] == "controls":
+            assert req["thinking_level"] == "high"
+            turn(ids, "resolved_options", thinking_level=req["thinking_level"])
             turn(ids, "usage_updated", usage=dict(context=dict(used_tokens=25,window_tokens=100),updated_at_ms=1))
             turn(ids, "question_requested", question=dict(question_id="q", questions=[
                 dict(id="name", prompt="名称？", allow_custom=True)]))
         elif req["prompt"] == "resume":
+            assert req["thinking_level"] == "high"
             turn(ids, "completed", summary="已恢复")
+        elif req["prompt"] == "请 /inspect --base main":
+            assert req["slash_command"] == dict(name="inspect", arguments="--base main", prefix="请")
+            assert req["thinking_level"] is None
+            turn(ids, "completed", summary="已调用原生命令")
+        elif req["prompt"] in ("/inspect", "查看 /home/user/path"):
+            assert "slash_command" not in req
+            turn(ids, "completed", summary="按正文发送")
     elif method == "runner.steer":
         assert p["steer"]["prompt"] == "change"
         turn(ids, "steer_accepted", steer=p["steer"])
@@ -95,6 +112,8 @@ assert extra in call("list_sessions")
 update = call("update_session", session_id=extra["id"], title="更新", model="dynamic", thinking_level="high", unread=True)
 assert update["unread"] and update["title"] == "更新"
 assert update == call("get_session", session_id=extra["id"])
+assert call("update_session", session_id=extra["id"], title="改名")["thinking_level"] == "high"
+assert call("update_session", session_id=extra["id"], thinking_level=None)["thinking_level"] is None
 assert call("terminal_handoff_command", session_id=extra["id"])["command"].endswith("demo resume external")
 assert call("delete_session", session_id=extra["id"])["ok"]
 assert call("get_session", session_id=extra["id"]) is None
@@ -105,42 +124,51 @@ info = call("detect_runners")[0]
 assert info["id"] == rid and info["detected_models"] == ["dynamic"]
 assert info["model_thinking_levels"]["dynamic"] == ["low","high"] and info["default_thinking_level"] == "high"
 assert info in call("list_runners")
+commands = call("list_runner_commands", **sid, workspace_id=session["workspace_id"], runner_id=rid)
+assert [(item["name"], item["source"], item["kind"]) for item in commands] == [
+    ("baseline", "清单", "command"), ("diagnose", "探测", "command"), ("inspect", "工作区", "skill")]
 account = call("refresh_account", runner_id=rid)
 assert account["runner_id"] == rid and account["message"] == "测试账号"
 assert account in call("list_accounts")
 assert call("set_permission_mode", mode="read_only")["mode"] == call("get_permission_mode") == "read_only"
 assert call("session_usage", **sid) is None and call("all_session_usages") == {}
 
-request = call("send_prompt", **sid, prompt="controls")["request_id"]
+request = call("send_prompt", **sid, prompt="controls", thinking_level=" high ")["request_id"]
 question = until(lambda: call("list_pending_questions").get(session["id"]))
 assert question["request_id"] == request
+assert call("get_session", **sid)["thinking_level"] is None
 assert call("submit_follow_up", **sid, prompt="change", mode="steer")["outcome"] == "steered"
 until(lambda: any(e["kind"].get("text") == "change" for e in call("list_session_events", **sid)))
 assert call("answer_question", **sid, question_id="q", answers=[dict(id="name",custom_text="Tether")])["ok"]
 approval = until(lambda: call("list_pending_approvals").get(session["id"]))
 assert approval["request_id"] == request
+assert call("submit_follow_up", **sid, prompt="请 /inspect --base main", mode="steer")["outcome"] == "queued"
 assert call("respond_approval", **sid, approval_id="a", option_id="yes")["ok"]
-until(lambda: call("get_session", **sid)["status"] == "completed")
+until(lambda: any(e["kind"].get("summary") == "已调用原生命令" for e in call("list_session_events", **sid)))
 usage = call("session_usage", **sid)
 assert usage["context"]["used_tokens"] == 25 and call("all_session_usages")[session["id"]] == usage
 timeline = call("session_timeline", **sid)
 assert timeline["session"]["id"] == session["id"] and timeline["events"] == call("list_session_events", **sid)
 assert "已批准" in json.dumps(timeline["events"],ensure_ascii=False)
 
-for cancel_method in ("cancel_request","cancel_session"):
+for cancel_method, follow_up_mode in (("cancel_request", "queue"), ("cancel_session", "steer")):
     held = call("send_prompt", **sid, prompt="hold")["request_id"]
-    for text in ("discard","resume"):
-        queued = call("submit_follow_up", **sid, prompt=text, mode="queue")
-        assert queued["outcome"] == "queued"
-        assert call("list_queue", **sid)[-1]["id"] == queued["queued_id"]
-        if text == "discard":
-            assert call("remove_queued", **sid, queued_id=queued["queued_id"])["removed"]
+    discarded = call("submit_follow_up", **sid, prompt="discard", mode="queue")["queued_id"]
+    assert "thinking_level" not in call("list_queue", **sid)[-1]
+    assert call("remove_queued", **sid, queued_id=discarded)["removed"]
+    queued = call("submit_follow_up", **sid, prompt="resume", mode=follow_up_mode, thinking_level=" high ")
+    assert queued["outcome"] == "queued"
+    item, = call("list_queue", **sid)
+    assert item["id"] == queued["queued_id"] and item["thinking_level"] == "high"
     args = sid if cancel_method == "cancel_session" else dict(request_id=held)
     assert call(cancel_method, **args)["cancelled"]
     until(lambda: call("get_session", **sid)["status"] == "cancelled")
     assert call("resume_queue", **sid)["request_id"]
     until(lambda: call("get_session", **sid)["status"] == "completed")
     assert call("list_queue", **sid) == []
+for text in ("/inspect", "查看 /home/user/path"):
+    request = call("send_prompt", **sid, prompt=text)["request_id"]
+    until(lambda: any(e["request_id"] == request and e["kind"].get("summary") == "按正文发送" for e in call("list_session_events", **sid)))
 print(json.dumps(dict(event="app.log",params=dict(level="info",message="全部往返完成"))),flush=True)
 for line in sys.stdin:
     if json.loads(line).get("event") == "host.shutdown":
@@ -154,7 +182,7 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
         (
             "provider",
             RUNNER,
-            "[[runners]]\nid='demo'\nsupports_account=true\nsupports_steer=true",
+            "[[runners]]\nid='demo'\nsupports_account=true\nsupports_steer=true\nsupports_commands=true\ncommands=[{name='baseline',description='静态指令',source='清单'}]",
         ),
         ("client", CLIENT, ""),
     ] {

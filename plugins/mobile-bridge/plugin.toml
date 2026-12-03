@@ -1,0 +1,45 @@
+protocol_version = 3
+id = "mobile-bridge"
+name = "手机远控"
+version = "0.1.0"
+entry = "./tether-mobile-bridge"
+activation = "startup"
+description = "通过中继将配对手机连接到这台 Mac。"
+icon = "smartphone"
+subscribe = ["*"]
+slots = ["right_panel", "settings_section"]
+
+[entries.rail]
+icon = "smartphone"
+label = "手机远控"
+target = "right_panel"
+
+[[brains]]
+id = "mobile"
+display_name = "手机"
+managed = false
+
+[[settings]]
+key = "relay_url"
+kind = "text"
+label = "中继地址"
+placeholder = "wss://relay.example.com"
+
+[[settings]]
+key = "relay_access_token"
+kind = "text"
+label = "中继访问令牌"
+secret = true
+
+[[settings]]
+key = "host_name"
+kind = "text"
+label = "Mac 显示名称"
+default = ""
+placeholder = "本机主机名"
+
+[[settings]]
+key = "auto_connect"
+kind = "boolean"
+label = "自动连接中继"
+default = true

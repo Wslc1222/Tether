@@ -9,6 +9,7 @@ mod plugin;
 mod reading_position;
 mod session;
 mod settings;
+mod slash_composer;
 mod toast;
 mod workspace;
 
@@ -16,7 +17,7 @@ mod workspace;
 mod tests;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     env, io, iter,
     sync::{mpsc, Arc},
     thread,
@@ -45,7 +46,7 @@ use tether_core::{
     FollowUpMode, ImageAttachment, PermissionMode, RuntimeError, RuntimeEvent, SessionEventKind,
     SqliteStore, TetherRuntime,
 };
-use tether_plugins::PluginHost;
+use tether_plugins::{PluginHost, RailTarget, RightPanelMode};
 
 use crate::{
     icons::AppIcon,
@@ -63,7 +64,7 @@ use self::{
     motion::quiet_button,
     new_session::{DraftOptions, SessionDraft},
     palette::Palette,
-    plugin::PluginsState,
+    plugin::{plugin_icon, PluginsState, RightPanelTrigger},
     reading_position::{ReadingAnchor, SessionReadingAnchors},
     session::{
         minimap::SessionViewport, question::SessionQuestionDraft, SessionSortMode,
@@ -71,13 +72,14 @@ use self::{
     },
     settings::SettingsSection,
     toast::{Toast, ToastKind},
+    workspace::{SidebarDragKind, WorkspaceGroupEdit},
 };
 
 const READING_WIDTH: f32 = 720.;
 const CHROME_TOP: f32 = 40.;
 const RAIL_WIDTH: f32 = 52.;
 const SIDEBAR_WIDTH: f32 = 236.;
-const PLUGIN_PANEL_WIDTH: f32 = 252.;
+const PLUGIN_PANEL_WIDTH: f32 = 280.;
 const DEFAULT_RAIL_ORDER: [BuiltInRailView; 3] = [
     BuiltInRailView::Command,
     BuiltInRailView::BrainWeb,
@@ -180,39 +182,86 @@ impl View {
     }
 }
 
-fn reorder_rail(
-    mut order: [BuiltInRailView; 3],
-    dragged: BuiltInRailView,
-    target_slot: usize,
-) -> [BuiltInRailView; 3] {
-    if target_slot >= order.len() {
-        return order;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RailItem {
+    BuiltIn(BuiltInRailView),
+    Plugin(String),
+}
+
+fn merge_rail_order<'a>(
+    saved: &[RailItem],
+    visible_plugins: impl Iterator<Item = &'a str>,
+) -> Vec<RailItem> {
+    let mut order = saved.to_vec();
+    for id in visible_plugins {
+        let item = RailItem::Plugin(id.to_owned());
+        if !order.contains(&item) {
+            order.push(item);
+        }
     }
-    let Some(source_slot) = order.iter().position(|&view| view == dragged) else {
-        return order;
+    order
+}
+
+fn reorder_rail(order: &mut [RailItem], dragged: &RailItem, target: &RailItem) -> bool {
+    let Some(source_slot) = order.iter().position(|item| item == dragged) else {
+        return false;
     };
+    let Some(target_slot) = order.iter().position(|item| item == target) else {
+        return false;
+    };
+    if source_slot == target_slot {
+        return false;
+    }
     if source_slot < target_slot {
         order[source_slot..=target_slot].rotate_left(1);
     } else {
         order[target_slot..=source_slot].rotate_right(1);
     }
+    true
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn serialize_rail_order(order: &[RailItem]) -> String {
     order
+        .iter()
+        .map(|item| match item {
+            RailItem::BuiltIn(view) => view.key().to_owned(),
+            RailItem::Plugin(id) => format!("plugin:{id}"),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn serialize_rail_order(order: [BuiltInRailView; 3]) -> String {
-    order.map(BuiltInRailView::key).join(",")
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn parse_rail_order(raw: &str) -> [BuiltInRailView; 3] {
-    let mut order = DEFAULT_RAIL_ORDER;
-    let mut next_slot = 0;
+fn parse_rail_order(raw: &str) -> Vec<RailItem> {
+    let built_ins = DEFAULT_RAIL_ORDER.map(RailItem::BuiltIn);
+    let mut order = Vec::new();
     for key in raw.split(',').map(str::trim) {
-        let remaining = &mut order[next_slot..];
-        if let Some(index) = remaining.iter().position(|view| view.key() == key) {
-            remaining[..=index].rotate_right(1);
-            next_slot += 1;
+        let item = if let Some(id) = key.strip_prefix("plugin:") {
+            // 和清单的插件 ID 格式一致，允许暂时未出现在目录中的插件。
+            if id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                continue;
+            }
+            RailItem::Plugin(id.to_owned())
+        } else if let Some(view) = DEFAULT_RAIL_ORDER
+            .into_iter()
+            .find(|view| view.key() == key)
+        {
+            RailItem::BuiltIn(view)
+        } else {
+            continue;
+        };
+        if !order.contains(&item) {
+            order.push(item);
+        }
+    }
+    for item in built_ins {
+        if !order.contains(&item) {
+            order.push(item);
         }
     }
     order
@@ -227,13 +276,23 @@ pub(crate) struct TetherWindow {
     state: ConsoleState,
     bridge: BridgeState,
     view: View,
-    rail_order: [BuiltInRailView; 3],
+    rail_order: Vec<RailItem>,
     session_draft: Option<SessionDraft>,
     last_draft_options: Option<DraftOptions>,
     workspace_path: Entity<InputState>,
     show_workspace_path: bool,
+    workspace_group_name: Entity<InputState>,
+    workspace_group_edit: Option<WorkspaceGroupEdit>,
+    active_sidebar_drag: Option<SidebarDragKind>,
     collapsed_workspaces: HashSet<String>,
+    collapsed_workspace_groups: HashSet<String>,
     workspace_session_limits: HashMap<String, usize>,
+    sidebar_scroll: ScrollHandle,
+    locate_scroll_target: Option<String>,
+    located_session: Option<String>,
+    locate_generation: usize,
+    locate_timer: Option<Task<()>>,
+    show_sessions_in_sidebar: bool,
     session_sort_mode: SessionSortMode,
     follow_up_mode: FollowUpMode,
     permission_mode: PermissionMode,
@@ -245,14 +304,17 @@ pub(crate) struct TetherWindow {
     open_overlays: HashSet<SharedString>,
     open_session_menu: Option<String>,
     open_workspace_menu: Option<String>,
+    open_workspace_group_menu: Option<String>,
     session_turn_limits: HashMap<String, usize>,
     drafts: HashMap<String, Entity<TextareaState>>,
+    slash_composer: slash_composer::SlashComposer,
     draft_images: HashMap<String, Vec<ImageAttachment>>,
     question_drafts: HashMap<String, SessionQuestionDraft>,
     expanded_events: HashSet<String>,
     session_viewports: HashMap<String, SessionViewport>,
     session_reading_anchors: SessionReadingAnchors,
     timeline_focus: FocusHandle,
+    _plugin_overlay_escape: Subscription,
     plugin_panel_open: bool,
     web_sessions_collapsed: bool,
     notifications: NotificationManager,
@@ -421,6 +483,24 @@ impl TetherWindow {
         view: View,
         plugin_panel_open: bool,
     ) -> Self {
+        // 纯展示插件页面也可以通过 Escape 关闭浮层，无需把焦点从主区移走。
+        let window_id = window.window_handle().window_id();
+        let weak_view = cx.weak_entity();
+        let plugin_overlay_escape = cx.intercept_keystrokes(move |event, window, cx| {
+            if event.keystroke.key != "escape" || window.window_handle().window_id() != window_id {
+                return;
+            }
+            let _ = weak_view.update(cx, |view, cx| {
+                if view.plugins.dialog.is_none()
+                    && ((!view.plugins.popover_pinned && view.close_plugin_popover(cx))
+                        || (view.open_overlays.contains("plugin-right-panel")
+                            && !view.right_panel_menu_open()
+                            && view.set_plugin_panel_open(false, cx)))
+                {
+                    cx.stop_propagation();
+                }
+            });
+        });
         let workspace_path = cx.new(|cx| InputState::new(window, cx).placeholder("输入目录路径"));
         cx.subscribe_in(
             &workspace_path,
@@ -433,6 +513,20 @@ impl TetherWindow {
                 } if view.show_workspace_path => {
                     view.add_typed_workspace(window, cx);
                 }
+                _ => {}
+            },
+        )
+        .detach();
+        let workspace_group_name = cx.new(|cx| InputState::new(window, cx).placeholder("分组名称"));
+        cx.subscribe_in(
+            &workspace_group_name,
+            window,
+            |view, _, event, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } => view.save_workspace_group(window, cx),
                 _ => {}
             },
         )
@@ -458,13 +552,23 @@ impl TetherWindow {
             state: ConsoleState::default(),
             bridge: BridgeState::default(),
             view,
-            rail_order: DEFAULT_RAIL_ORDER,
+            rail_order: DEFAULT_RAIL_ORDER.map(RailItem::BuiltIn).to_vec(),
             session_draft: None,
             last_draft_options: None,
             workspace_path,
             show_workspace_path: false,
+            workspace_group_name,
+            workspace_group_edit: None,
+            active_sidebar_drag: None,
             collapsed_workspaces: HashSet::new(),
+            collapsed_workspace_groups: HashSet::new(),
             workspace_session_limits: HashMap::new(),
+            sidebar_scroll: ScrollHandle::new(),
+            locate_scroll_target: None,
+            located_session: None,
+            locate_generation: 0,
+            locate_timer: None,
+            show_sessions_in_sidebar: false,
             session_sort_mode: SessionSortMode::default(),
             follow_up_mode: FollowUpMode::default(),
             permission_mode: PermissionMode::default(),
@@ -476,14 +580,17 @@ impl TetherWindow {
             open_overlays: HashSet::new(),
             open_session_menu: None,
             open_workspace_menu: None,
+            open_workspace_group_menu: None,
             session_turn_limits: HashMap::new(),
             drafts: HashMap::new(),
+            slash_composer: slash_composer::SlashComposer::default(),
             draft_images: HashMap::new(),
             question_drafts: HashMap::new(),
             expanded_events: HashSet::new(),
             session_viewports: HashMap::new(),
             session_reading_anchors: SessionReadingAnchors::new(),
             timeline_focus: cx.focus_handle(),
+            _plugin_overlay_escape: plugin_overlay_escape,
             plugin_panel_open,
             web_sessions_collapsed: false,
             notifications: NotificationManager::default(),
@@ -605,6 +712,9 @@ impl TetherWindow {
                 } => approval.as_ref().map(|_| session_id),
                 _ => None,
             };
+            if let Some(session_id) = notification_session {
+                order_changed |= self.promote_workspace_session(session_id);
+            }
             if let Some(session_id) = notification_session.filter(|session_id| {
                 should_notify_session(
                     self.notifications.enabled(),
@@ -752,6 +862,25 @@ impl TetherWindow {
                 self.open_workspace_menu = None;
             }
             self.collapsed_workspaces.retain(workspace_exists);
+            let group_exists = |id: &String| {
+                self.state
+                    .workspace_groups
+                    .iter()
+                    .any(|group| group.id == *id)
+            };
+            self.collapsed_workspace_groups.retain(group_exists);
+            if self
+                .open_workspace_group_menu
+                .as_ref()
+                .is_some_and(|id| !group_exists(id))
+            {
+                self.open_workspace_group_menu = None;
+            }
+            if let Some(WorkspaceGroupEdit::Rename(id)) = &self.workspace_group_edit {
+                if !group_exists(id) {
+                    self.workspace_group_edit = None;
+                }
+            }
             self.workspace_session_limits
                 .retain(|id, _| workspace_exists(id));
             self.session_turn_limits.retain(|id, _| session_exists(id));
@@ -817,6 +946,9 @@ impl TetherWindow {
     }
 
     fn session_list_visible(&self) -> bool {
+        if self.show_sessions_in_sidebar {
+            return true;
+        }
         match &self.view {
             View::Settings => false,
             View::Plugin(id) => {
@@ -868,17 +1000,26 @@ impl TetherWindow {
         if view == View::BrainWeb && self.view != View::BrainWeb {
             _window.blur(cx);
         }
-        if view != self.view {
+        if view == View::BrainWeb || (view != self.view && !self.plugins.popover_pinned) {
             self.close_plugin_popover(cx);
+        }
+        if view != self.view {
+            self.show_sessions_in_sidebar = false;
+            self.workspace_group_edit = None;
         }
         if view == View::BrainWeb {
             self.set_plugin_panel_open(false, cx);
         }
         self.view = view.clone();
-        self.open_overlays
-            .retain(|key| matches!(key.as_str(), "plugin-popover" | "plugin-dialog"));
+        self.open_overlays.retain(|key| {
+            matches!(
+                key.as_str(),
+                "plugin-popover" | "plugin-dialog" | "plugin-right-panel"
+            )
+        });
         self.open_session_menu = None;
         self.open_workspace_menu = None;
+        self.open_workspace_group_menu = None;
         #[cfg(any(target_os = "macos", test))]
         self.clear_active_brain_web_unread(_window, cx);
         #[cfg(target_os = "macos")]
@@ -886,6 +1027,16 @@ impl TetherWindow {
             self.brain_web.hide(_window, view);
         }
         cx.notify();
+    }
+
+    fn plugin_panel_visible(&self, window: &Window) -> bool {
+        self.plugin_panel_open
+            && self.view != View::BrainWeb
+            && (self.plugins.right_panel_mode == RightPanelMode::Overlay
+                || self.view != View::Settings
+                || window.viewport_size().width
+                    >= px(RAIL_WIDTH + SIDEBAR_WIDTH + PLUGIN_PANEL_WIDTH + 360.)
+                || self.plugins.panel_plugin.is_some())
     }
 
     fn show_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
@@ -926,14 +1077,12 @@ impl TetherWindow {
         }
     }
 
-    fn reorder_rail_item(
-        &mut self,
-        dragged: BuiltInRailView,
-        target_slot: usize,
-        cx: &mut Context<Self>,
-    ) {
-        let order = reorder_rail(self.rail_order, dragged, target_slot);
-        if order == self.rail_order {
+    fn reorder_rail_item(&mut self, dragged: &RailItem, target: &RailItem, cx: &mut Context<Self>) {
+        let mut order = merge_rail_order(
+            &self.rail_order,
+            self.plugins.rail_entries().map(|(id, _)| id),
+        );
+        if !reorder_rail(&mut order, dragged, target) {
             return;
         }
         self.rail_order = order;
@@ -941,7 +1090,7 @@ impl TetherWindow {
         // SAFETY: NSString 是 NSUserDefaults 支持的属性列表值。
         unsafe {
             NSUserDefaults::standardUserDefaults().setObject_forKey(
-                Some(&NSString::from_str(&serialize_rail_order(order))),
+                Some(&NSString::from_str(&serialize_rail_order(&self.rail_order))),
                 &NSString::from_str(RAIL_ORDER_KEY),
             );
         }
@@ -969,116 +1118,196 @@ impl TetherWindow {
     fn rail(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let compact_tooltips = self.view == View::BrainWeb && self.web_sessions_collapsed;
-        let entry =
-            |view: BuiltInRailView, pinned: bool, window: &mut Window, cx: &mut Context<Self>| {
-                let title = view.title();
-                let active = self.view == view.view();
-                let unread =
-                    view == BuiltInRailView::BrainWeb && !self.unread_brain_webs.is_empty();
-                let colors = if active {
-                    (palette.selection(), palette.accent)
-                } else {
-                    (gpui_kit::transparent_black(), palette.text_secondary)
-                };
-                let button = quiet_button(
-                    Button::new(title)
-                        .size(px(32.))
-                        .p_0()
-                        .child(
-                            h_flex()
-                                .relative()
-                                .size_full()
-                                .justify_center()
-                                .child(Icon::new(view.icon()).size(px(17.)))
-                                .when(unread, |content| {
-                                    content.child(
-                                        div()
-                                            .debug_selector(|| "rail-unread:brain_web".into())
-                                            .absolute()
-                                            .top(px(4.))
-                                            .right(px(4.))
-                                            .size(px(8.))
-                                            .rounded_full()
-                                            .bg(palette.unread_dot)
-                                            .border_1()
-                                            .border_color(palette.rail_bg),
-                                    )
-                                }),
-                        )
-                        .accessibility_label(if unread {
-                            "大脑网页（有未读提醒）"
-                        } else {
-                            title
-                        })
-                        .when(!compact_tooltips, |button| {
-                            button.tooltip(title).tooltip_placement(Placement::Right)
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            // 拖拽由外层槽位接管，鼠标回到原按钮时仍在拖拽中。
-                            if !cx.has_active_drag() {
-                                this.show_view(view.view(), window, cx);
-                            }
-                        })),
-                    ("rail", view as usize),
-                    colors,
-                    window,
-                    cx,
-                );
-                div()
-                    .id(title)
-                    .debug_selector(|| format!("rail-item:{}", view.key()))
-                    .when(compact_tooltips, |this| {
-                        this.tooltip(move |window, cx| {
-                            // 原生网页覆盖主区，收起会话栏时提示留在图标条内。
-                            let y = window.mouse_position().y + px(if pinned { -38. } else { 14. });
-                            let origin = point(px(2.), y);
-                            let tooltip = Tooltip::new(title)
-                                .m_0()
-                                .w(px(50.))
-                                .px_0p5()
-                                .text_size(px(10.))
-                                .build(window, cx);
-                            cx.new(|_| RailTooltip { origin, tooltip }).into()
-                        })
-                    })
-                    .child(button)
+        let plugins: BTreeMap<_, _> = self.plugins.rail_entries().collect();
+        let order = merge_rail_order(&self.rail_order, plugins.keys().copied());
+        let mut render_entry = |item: RailItem, slot: Option<usize>| {
+            let (selector, title, icon, active, panel_plugin, unread, count) = match &item {
+                RailItem::BuiltIn(view) => (
+                    format!("rail-item:{}", view.key()),
+                    SharedString::from(view.title()),
+                    view.icon(),
+                    self.view == view.view(),
+                    None,
+                    *view == BuiltInRailView::BrainWeb && !self.unread_brain_webs.is_empty(),
+                    0,
+                ),
+                RailItem::Plugin(id) => {
+                    let (entry, badge) = plugins[id.as_str()];
+                    let panel = entry.target == RailTarget::RightPanel;
+                    let active = if panel {
+                        self.plugin_panel_open && self.plugins.panel_plugin.as_ref() == Some(id)
+                    } else {
+                        matches!(&self.view, View::Plugin(current) if current == id)
+                    };
+                    (
+                        format!("plugin-rail:{id}"),
+                        SharedString::from(entry.label.clone()),
+                        plugin_icon(&entry.icon).unwrap_or(AppIcon::Blocks),
+                        active,
+                        panel.then(|| id.clone()),
+                        badge.is_some_and(|badge| badge.dot),
+                        badge.map_or(0, |badge| badge.count),
+                    )
+                }
             };
-        let settings = entry(BuiltInRailView::Settings, true, window, cx);
-        let top = self
-            .rail_order
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(slot_index, view)| {
+            let badge = if count > 0 {
+                Some(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .rounded_full()
+                        .bg(palette.unread_dot)
+                        .text_color(gpui_kit::white())
+                        .px_1()
+                        .text_size(px(9.))
+                        .line_height(px(12.))
+                        .child(count.to_string()),
+                )
+            } else if unread {
+                Some(
+                    div()
+                        .when(
+                            item == RailItem::BuiltIn(BuiltInRailView::BrainWeb),
+                            |dot| dot.debug_selector(|| "rail-unread:brain_web".into()),
+                        )
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(4.))
+                        .size(px(8.))
+                        .rounded_full()
+                        .bg(palette.unread_dot)
+                        .border_1()
+                        .border_color(palette.rail_bg),
+                )
+            } else {
+                None
+            };
+            let colors = if active {
+                (palette.selection(), palette.accent)
+            } else {
+                (gpui_kit::transparent_black(), palette.text_secondary)
+            };
+            let label = match &item {
+                RailItem::BuiltIn(BuiltInRailView::BrainWeb) if unread => {
+                    "大脑网页（有未读提醒）".into()
+                }
+                RailItem::Plugin(_) if count > 0 => format!("{title}（{count}）").into(),
+                _ => title.clone(),
+            };
+            let destination = match &item {
+                RailItem::BuiltIn(view) => view.view(),
+                RailItem::Plugin(id) => View::Plugin(id.clone()),
+            };
+            let panel = panel_plugin.is_some();
+            let button = quiet_button(
+                Button::new(selector.clone())
+                    .size(px(32.))
+                    .p_0()
+                    .child(
+                        h_flex()
+                            .size_full()
+                            .justify_center()
+                            .child(Icon::new(icon).size(px(17.))),
+                    )
+                    .accessibility_label(label)
+                    .when(!compact_tooltips, |button| {
+                        button
+                            .tooltip(title.clone())
+                            .tooltip_placement(Placement::Right)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !cx.has_active_drag() {
+                            if let Some(id) = &panel_plugin {
+                                if this.view == View::BrainWeb {
+                                    this.show_view(View::Plugins, window, cx);
+                                }
+                                this.plugins.panel_plugin = Some(id.clone());
+                                this.set_plugin_panel_open(true, cx);
+                            } else {
+                                this.show_view(destination.clone(), window, cx);
+                            }
+                        }
+                    })),
+                selector.clone(),
+                colors,
+                window,
+                cx,
+            )
+            .into_any_element();
+            let button = if panel {
+                RightPanelTrigger::wrap(button, &self.plugins.right_panel_triggers)
+            } else {
+                button
+            };
+            let pinned = slot.is_none();
+            let entry = div()
+                .id(format!("rail-entry:{selector}"))
+                .debug_selector(|| selector.clone())
+                .relative()
+                .flex_shrink_0()
+                .when(compact_tooltips, |this| {
+                    this.tooltip(move |window, cx| {
+                        // 原生网页覆盖主区，收起会话栏时提示留在图标条内。
+                        let y = window.mouse_position().y + px(if pinned { -38. } else { 14. });
+                        let origin = point(px(2.), y);
+                        let tooltip = Tooltip::new(title.clone())
+                            .m_0()
+                            .w(px(50.))
+                            .px_0p5()
+                            .text_size(px(10.))
+                            .build(window, cx);
+                        cx.new(|_| RailTooltip { origin, tooltip }).into()
+                    })
+                })
+                .child(button)
+                .children(badge);
+            if let Some(slot_index) = slot {
                 div()
-                    .id(("rail-slot", slot_index))
+                    .id(format!("rail-slot:{selector}"))
                     .debug_selector(|| format!("rail-slot:{slot_index}"))
-                    .w(px(32.))
-                    .h(px(32.))
+                    .size(px(32.))
                     .flex_shrink_0()
                     .rounded(px(8.))
                     .on_drag(
                         RailDrag {
-                            view,
-                            icon: view.icon(),
+                            item: item.clone(),
+                            icon,
                         },
-                        |drag, _, _, cx| cx.new(|_| RailDragPreview(*drag)),
+                        |drag, _, _, cx| cx.new(|_| RailDragPreview(drag.icon)),
                     )
-                    .drag_over::<RailDrag>(move |style, drag, _, _| {
-                        if drag.view == view {
-                            style
-                        } else {
-                            style
-                                .border_1()
-                                .border_color(palette.accent)
-                                .bg(palette.selection())
+                    .drag_over::<RailDrag>({
+                        let item = item.clone();
+                        move |style, drag, _, _| {
+                            if drag.item == item {
+                                style
+                            } else {
+                                style
+                                    .border_1()
+                                    .border_color(palette.accent)
+                                    .bg(palette.selection())
+                            }
                         }
                     })
                     .on_drop(cx.listener(move |this, drag: &RailDrag, _, cx| {
-                        this.reorder_rail_item(drag.view, slot_index, cx);
+                        this.reorder_rail_item(&drag.item, &item, cx);
                     }))
-                    .child(entry(view, false, window, cx))
-            });
+                    .child(entry)
+                    .into_any_element()
+            } else {
+                entry.into_any_element()
+            }
+        };
+        let entries: Vec<_> = order
+            .into_iter()
+            .filter(|item| match item {
+                RailItem::BuiltIn(_) => true,
+                RailItem::Plugin(id) => plugins.contains_key(id.as_str()),
+            })
+            .enumerate()
+            .map(|(slot, item)| render_entry(item, Some(slot)))
+            .collect();
+        let settings = render_entry(RailItem::BuiltIn(BuiltInRailView::Settings), None);
         v_flex()
             .w(px(RAIL_WIDTH))
             .flex_shrink_0()
@@ -1104,17 +1333,16 @@ impl TetherWindow {
                     .gap(px(11.))
                     .border_r_1()
                     .border_color(palette.hairline)
-                    .children(top)
                     .child(
                         v_flex()
-                            .id("plugin-rail-items")
+                            .id("rail-items")
                             .flex_1()
                             .min_h_0()
                             .w_full()
                             .items_center()
                             .gap(px(11.))
                             .overflow_y_scroll()
-                            .children(self.plugin_rail(cx)),
+                            .children(entries),
                     )
                     .child(settings),
             )
@@ -1193,13 +1421,12 @@ impl TetherWindow {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 struct RailDrag {
-    view: BuiltInRailView,
+    item: RailItem,
     icon: AppIcon,
 }
 
-struct RailDragPreview(RailDrag);
+struct RailDragPreview(AppIcon);
 
 impl Render for RailDragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1215,7 +1442,7 @@ impl Render for RailDragPreview {
             .bg(palette.surface_bg)
             .shadow_sm()
             .text_color(palette.accent)
-            .child(Icon::new(self.0.icon).size(px(17.)))
+            .child(Icon::new(self.0).size(px(17.)))
     }
 }
 
@@ -1237,18 +1464,70 @@ impl Render for TetherWindow {
             worker.push_app_state(app_state);
         }
         self.plugins.popover_triggers.borrow_mut().clear();
+        self.plugins.right_panel_triggers.borrow_mut().clear();
         let showing_web = self.view == View::BrainWeb;
-        let settings_fit_with_panel = window.viewport_size().width
-            >= px(RAIL_WIDTH + SIDEBAR_WIDTH + PLUGIN_PANEL_WIDTH + 360.);
-        let show_panel = self.plugin_panel_open
-            && !showing_web
-            && (self.view != View::Settings
-                || settings_fit_with_panel
-                || self.plugins.panel_plugin.is_some());
-        self.sync_plugin_visibility(show_panel);
+        let show_panel = self.plugin_panel_visible(window);
+        let overlay_panel = show_panel && self.plugins.right_panel_mode == RightPanelMode::Overlay;
+        self.set_overlay_open("plugin-right-panel", overlay_panel, cx);
         let panel = show_panel.then(|| self.plugin_panel(window, cx));
+        self.sync_plugin_visibility(show_panel);
+        let palette = Palette::current(cx);
+        let command_header_inset = overlay_panel && self.view == View::Command;
+        let (docked_panel, overlay_panel) = match panel {
+            Some(panel) if overlay_panel => {
+                let dismiss = |view: &mut Self, position: Point<Pixels>, cx: &mut Context<Self>| {
+                    if !view.right_panel_menu_open()
+                        && !view
+                            .plugins
+                            .right_panel_triggers
+                            .borrow()
+                            .iter()
+                            .any(|bounds| bounds.contains(&position))
+                    {
+                        view.set_plugin_panel_open(false, cx);
+                    }
+                };
+                (
+                    None,
+                    Some(deferred(
+                        panel
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .shadow_lg()
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(
+                                move |view, event: &MouseDownEvent, _, cx| {
+                                    // 顶栏控件在点击完成前保持原位。
+                                    if !command_header_inset
+                                        || event.button != MouseButton::Left
+                                        || event.position.y >= px(CHROME_TOP)
+                                    {
+                                        dismiss(view, event.position, cx);
+                                    }
+                                },
+                            ))
+                            .when(command_header_inset, |panel| {
+                                panel.on_mouse_up_out(
+                                    MouseButton::Left,
+                                    cx.listener(move |view, event: &MouseUpEvent, _, cx| {
+                                        if event.position.y < px(CHROME_TOP) {
+                                            dismiss(view, event.position, cx);
+                                        }
+                                    }),
+                                )
+                            }),
+                    )),
+                )
+            }
+            panel => (panel, None),
+        };
         let rail = self.rail(window, cx);
         let sessions = match &self.view {
+            _ if self.show_sessions_in_sidebar => {
+                Some(self.session_list(window, cx).into_any_element())
+            }
             View::Settings => Some(self.settings_sidebar(window, cx).into_any_element()),
             View::Plugin(id) => match self.plugins.sidebar_mode(id) {
                 tether_plugins::SidebarMode::None => None,
@@ -1269,7 +1548,6 @@ impl Render for TetherWindow {
                 .session_list_visible()
                 .then(|| self.session_list(window, cx).into_any_element()),
         };
-        let palette = Palette::current(cx);
         let has_composer = self.composer_id().is_some() && self.runtime.is_some();
         let toast = (!has_composer && !showing_web)
             .then(|| self.toast_element(false, window, cx))
@@ -1307,12 +1585,18 @@ impl Render for TetherWindow {
             }
         };
 
-        let popover = self.plugin_popover(window, cx);
+        let panel_width = px(if show_panel { PLUGIN_PANEL_WIDTH } else { 0. });
+        let popover = self.plugin_popover(panel_width, window, cx);
         let root = h_flex()
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape"
                     && (view.finish_plugin_dialog(false, window, cx)
-                        || view.close_plugin_popover(cx))
+                        || (view
+                            .workspace_group_name
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                            && view.cancel_workspace_group_edit(window, cx)))
                 {
                     cx.stop_propagation();
                 }
@@ -1326,9 +1610,11 @@ impl Render for TetherWindow {
         #[cfg(target_os = "macos")]
         let root = root.child({
             let host = self.embed_webviews.clone();
-            let overlay_open = !self.open_overlays.is_empty()
+            let overlay_open = (self.view == View::Command && self.slash_composer.is_open())
+                || !self.open_overlays.is_empty()
                 || self.open_session_menu.is_some()
-                || self.open_workspace_menu.is_some();
+                || self.open_workspace_menu.is_some()
+                || self.open_workspace_group_menu.is_some();
             canvas(
                 |_, _, _| (),
                 move |_, (), _, _| host.borrow_mut().begin_frame(overlay_open),
@@ -1336,6 +1622,7 @@ impl Render for TetherWindow {
             .absolute()
         });
         let root = root
+            .relative()
             .child(rail)
             .children(sessions)
             .child(
@@ -1345,7 +1632,10 @@ impl Render for TetherWindow {
                     .min_h_0()
                     .relative()
                     .when(self.view == View::Command, |this| {
-                        this.child(self.header(cx))
+                        this.child(
+                            self.header(cx)
+                                .when(command_header_inset, |header| header.mr(panel_width)),
+                        )
                     })
                     .child(
                         v_flex().flex_1().min_h_0().child(body).with_animation(
@@ -1359,7 +1649,8 @@ impl Render for TetherWindow {
                         toast.map(|toast| div().absolute().right(px(21.)).bottom_6().child(toast)),
                     ),
             )
-            .children(panel)
+            .children(docked_panel)
+            .children(overlay_panel)
             .children(popover)
             .children(self.plugin_dialog(window, cx));
         #[cfg(target_os = "macos")]

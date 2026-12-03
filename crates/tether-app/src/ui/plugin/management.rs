@@ -13,7 +13,7 @@ use tether_plugins::{PluginDiscoveryIssue, PluginSlot, PluginState};
 
 use crate::{icons::AppIcon, plugin_worker::PluginOperation};
 
-use super::{render_logs, PluginCard, TetherWindow};
+use super::{plugin_icon, render_logs, PluginCard, RightPanelTrigger, TetherWindow};
 use crate::ui::{
     details, palette::Palette, pill, settings_card, status_dot, toast::ToastKind, READING_WIDTH,
 };
@@ -50,7 +50,7 @@ impl TetherWindow {
                     .disabled(self.plugins.scan == 0 || pending.is_some())
                     .on_click(cx.listener(|view, _, _, cx| view.choose_plugin_archive(cx))),
             )
-            .child(
+            .child(RightPanelTrigger::wrap(
                 Button::new("preview-plugin-panel")
                     .outline()
                     .small()
@@ -63,8 +63,10 @@ impl TetherWindow {
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.plugins.panel_plugin = None;
                         view.set_plugin_panel_open(!view.plugin_panel_open, cx);
-                    })),
-            )
+                    }))
+                    .into_any_element(),
+                &self.plugins.right_panel_triggers,
+            ))
             .child(
                 Button::new("open-plugin-dir")
                     .outline()
@@ -209,6 +211,13 @@ impl TetherWindow {
                                 h_flex()
                                     .flex_wrap()
                                     .gap_2()
+                                    .children(manifest.icon.as_deref().and_then(plugin_icon).map(
+                                        |icon| {
+                                            Icon::new(icon)
+                                                .size(px(17.))
+                                                .text_color(Palette::current(cx).text_secondary)
+                                        },
+                                    ))
                                     .child(
                                         Label::new(manifest.name.clone()).min_w_0().font_semibold(),
                                     )

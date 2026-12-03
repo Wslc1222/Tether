@@ -32,8 +32,8 @@ use std::{
 use subtle::ConstantTimeEq;
 use tether_core::{
     brain_tools::{BrainAuditEvent, BrainResource, ResourceContent, ToolContent, ToolReply, ToolTarget},
-    RuntimeError, RuntimeEvent, Session, SessionEvent, SessionEventKind, SessionOrigin,
-    SessionStatus, TetherRuntime,
+    RuntimeError, RuntimeEvent, Session, SessionChangesPage, SessionEvent, SessionEventKind,
+    SessionOrigin, SessionStatus, TetherRuntime,
 };
 use tokio::{
     net::TcpListener,
@@ -396,6 +396,19 @@ struct ListSessions {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct ListSessionChanges {
+    /// 上次同步返回的游标序号；首次同步可省略或传 0
+    #[serde(default)]
+    cursor: Option<u64>,
+    /// 本页最多返回的变更条数（1-100，默认 50）
+    #[serde(default)]
+    limit: Option<usize>,
+    /// 可选：仅返回指定工作区内的会话变更
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct StartSession {
     workspace_id: String,
     runner_id: Option<String>,
@@ -541,6 +554,31 @@ fn session_list(sessions: Vec<Session>, workspace_id: Option<&str>) -> Value {
     json!({ "sessions": sessions })
 }
 
+fn session_changes_page(page: SessionChangesPage) -> Value {
+    let changes: Vec<_> = page
+        .changes
+        .iter()
+        .map(|change| {
+            json!({
+                "cursor": change.cursor,
+                "kind": change.kind,
+                "session_id": change.session_id,
+                "workspace_id": change.workspace_id,
+                "changed_at_ms": change.changed_at_ms,
+                "latest_request_id": change.latest_request_id,
+                "session": change.session.as_ref().map(session_metadata),
+            })
+        })
+        .collect();
+    json!({
+        "cursor": page.cursor,
+        "next_cursor": page.next_cursor,
+        "latest_cursor": page.latest_cursor,
+        "has_more": page.has_more,
+        "changes": changes,
+    })
+}
+
 fn session_history(session: &Session, events: Vec<SessionEvent>, limit: Option<usize>) -> Value {
     let limit = limit.unwrap_or(10).clamp(1, 50);
     let mut turns: Vec<Turn> = Vec::new();
@@ -609,6 +647,25 @@ impl TetherMcp {
                 sessions,
                 args.workspace_id.as_deref(),
             )))
+        })
+        .await
+    }
+
+    #[tool(description = "按持久化递增游标分页返回上次同步以来新增、更新或删除的 Tether 会话及 next_cursor，支持按 workspace_id 过滤")]
+    async fn list_session_changes(
+        &self,
+        Parameters(args): Parameters<ListSessionChanges>,
+    ) -> ToolResult {
+        self.with_runtime(move |state| {
+            let page = state
+                .runtime
+                .list_session_changes(
+                    args.cursor.unwrap_or(0),
+                    args.limit.unwrap_or(50),
+                    args.workspace_id.as_deref(),
+                )
+                .map_err(runtime_error)?;
+            Ok(CallToolResult::structured(session_changes_page(page)))
         })
         .await
     }

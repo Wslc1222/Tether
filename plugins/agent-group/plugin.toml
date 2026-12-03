@@ -1,0 +1,38 @@
+protocol_version = 3
+id = "agent-group"
+name = "智能体群聊"
+version = "0.1.0"
+entry = "python3 main.py"
+icon = "messages-square"
+activation = "startup"
+subscribe = ["sessions", "session_events", "queues", "controls", "usage", "runners", "workspaces"]
+slots = ["left_sidebar", "main_view", "right_panel"]
+
+[entries]
+session_tags = true
+
+[entries.rail]
+icon = "messages-square"
+label = "群聊"
+target = "main_view"
+sidebar_mode = "plugin"
+main_layout = "fixed"
+hide_host_header = true
+
+[mcp]
+targets = ["brains", "runners"]
+
+[[settings]]
+key = "context_warn_percent"
+kind = "number"
+label = "上下文占用提醒阈值（%）"
+default = 70
+min = 50
+max = 95
+step = 5
+
+[[settings]]
+key = "show_rail_badge"
+kind = "boolean"
+label = "显示群聊未读和待处理角标"
+default = true

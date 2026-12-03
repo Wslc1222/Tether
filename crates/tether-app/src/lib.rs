@@ -7,6 +7,7 @@ mod icons;
 mod notifications;
 mod permissions;
 mod plugin_worker;
+mod runner_mcp;
 mod state;
 mod terminal;
 #[cfg(test)]

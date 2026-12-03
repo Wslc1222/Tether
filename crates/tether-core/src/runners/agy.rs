@@ -1,8 +1,8 @@
 use super::{find_binary, shell_quote, ModelOptions};
 use crate::{
-    process::CliProcess, proxy::child_proxy_environment, AccountState, AgentRunner,
-    CancellationToken, RunnerAccountInfo, RunnerBrand, RunnerControl, RunnerError, RunnerEvent,
-    RunnerInfo, RunnerOutcome, RunnerRequest,
+    process::CliProcess, proxy::child_proxy_environment, AgentRunner, CancellationToken,
+    RunnerAccountInfo, RunnerBrand, RunnerControl, RunnerError, RunnerEvent, RunnerInfo,
+    RunnerOutcome, RunnerRequest, RunnerSlashCommand, RunnerSlashInvocation,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -12,19 +12,22 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{mpsc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 
+mod account;
 mod acp;
+mod commands;
 
 #[cfg(test)]
 mod tests;
 
 #[derive(Default)]
 pub struct AgyRunner {
-    model_thinking_levels: Mutex<BTreeMap<String, Vec<String>>>,
+    models: Mutex<Arc<ModelOptions>>,
+    commands: commands::AcpCatalog,
 }
 
 const MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -51,6 +54,22 @@ impl AgentRunner for AgyRunner {
         true
     }
 
+    fn list_commands(
+        &self,
+        workspace: &Path,
+        external_session_id: Option<&str>,
+    ) -> Vec<RunnerSlashCommand> {
+        let mut commands = commands::discover(workspace);
+        self.commands
+            .merge(workspace, external_session_id, &mut commands);
+        commands.into_values().collect()
+    }
+
+    fn command_needs_new_turn(&self, _workspace: &Path, prompt: &str) -> bool {
+        RunnerSlashInvocation::find(prompt, |name| commands::builtin_description(name).is_some())
+            .is_some()
+    }
+
     fn detect(&self) -> RunnerInfo {
         let binary_path = binary_path();
         let cache = env::var_os("XDG_CACHE_HOME")
@@ -63,14 +82,15 @@ impl AgentRunner for AgyRunner {
         });
         let settings =
             env::home_dir().map(|home| home.join(".gemini/antigravity-cli/settings.json"));
+        let models = model_options(&ids, settings.as_deref());
+        *self.models.lock().unwrap() = Arc::new(models.clone());
         let ModelOptions {
             detected_models,
             default_model,
             default_thinking_level,
             thinking_levels,
             model_thinking_levels,
-        } = model_options(&ids, settings.as_deref());
-        *self.model_thinking_levels.lock().unwrap() = model_thinking_levels.clone();
+        } = models;
         RunnerInfo {
             id: self.id().into(),
             display_name: "Antigravity".into(),
@@ -88,11 +108,7 @@ impl AgentRunner for AgyRunner {
     }
 
     fn probe_account(&self) -> Option<RunnerAccountInfo> {
-        Some(RunnerAccountInfo {
-            runner_id: self.id().into(),
-            state: AccountState::Unsupported,
-            ..RunnerAccountInfo::default()
-        })
+        Some(account::probe())
     }
 
     fn run(
@@ -111,8 +127,8 @@ impl AgentRunner for AgyRunner {
         emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
     ) -> Result<RunnerOutcome, RunnerError> {
         let binary = binary_path().ok_or_else(|| RunnerError::BinaryNotFound(self.id().into()))?;
-        let model_thinking_levels = self.model_thinking_levels.lock().unwrap().clone();
-        acp::run_with_control(&binary, &request, &model_thinking_levels, control, emit)
+        let models = self.models.lock().unwrap().clone();
+        acp::run_with_control(&binary, &request, &models, &self.commands, control, emit)
     }
 
     fn terminal_handoff_command(&self, external_session_id: &str) -> Option<String> {
@@ -247,6 +263,10 @@ fn probe_models(binary: &Path, timeout: Duration) -> Option<Vec<String>> {
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(Stdio::null())
         .args(["--output-format", "json", "models"]);
+    parse_model_output(&probe_output(command, timeout)?)
+}
+
+fn probe_output(command: Command, timeout: Duration) -> Option<Vec<u8>> {
     let start = Instant::now();
     let cancellation = CancellationToken::default();
     let mut process = CliProcess::spawn(command, &cancellation, Duration::ZERO).ok()??;
@@ -269,7 +289,7 @@ fn probe_models(binary: &Path, timeout: Duration) -> Option<Vec<String>> {
     if !status.success() {
         return None;
     }
-    parse_model_output(&output)
+    Some(output)
 }
 
 fn parse_model_output(output: &[u8]) -> Option<Vec<String>> {

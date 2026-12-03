@@ -13,6 +13,33 @@ pub enum PluginSlot {
     SettingsSection,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightPanelMode {
+    #[default]
+    Overlay,
+    Docked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetRightPanelParams {
+    pub open: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_right_panel_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mode: Option<RightPanelMode>,
+}
+
+fn deserialize_right_panel_mode<'de, D>(deserializer: D) -> Result<Option<RightPanelMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    RightPanelMode::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BadgeState {
     #[serde(default)]
@@ -65,18 +92,107 @@ pub struct ListItem {
     pub payload: Option<Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionTrigger {
+    pub trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub items: Vec<CompletionItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionItem {
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UiNode {
+    /// 通用弹性容器（参考 ChatKit Box），支持层级表面、内边距、圆角、对齐、尺寸与点击事件。
+    Box {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        children: Vec<UiNode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<String>,
+        /// `primary` 使用高对比主题表面并设置继承的前景色。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        padding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radius: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        border: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accent_bar: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        align: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        justify: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wrap: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grow: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fit_content: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_width: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_width: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_height: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_height: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Value>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        right_panel_trigger: bool,
+    },
     Row {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         children: Vec<UiNode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        align: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        justify: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wrap: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grow: Option<bool>,
     },
     Column {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         children: Vec<UiNode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        align: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        justify: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grow: Option<bool>,
     },
     Grid {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,6 +200,10 @@ pub enum UiNode {
         #[serde(deserialize_with = "grid_columns")]
         columns: u8,
         children: Vec<UiNode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_column_width: Option<f32>,
     },
     Scroll {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +212,10 @@ pub enum UiNode {
         direction: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_height: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grow: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stick_to_bottom: Option<bool>,
         children: Vec<UiNode>,
     },
     Collapsible {
@@ -102,6 +226,10 @@ pub enum UiNode {
         default_open: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         badge: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
         children: Vec<UiNode>,
     },
     List {
@@ -118,12 +246,32 @@ pub enum UiNode {
         subtitle: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        padding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        border: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Value>,
         children: Vec<UiNode>,
     },
     Section {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        badge: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        padding: Option<String>,
         children: Vec<UiNode>,
     },
     Tabs {
@@ -151,6 +299,10 @@ pub enum UiNode {
         style: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        truncate: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        align: Option<String>,
     },
     Badge {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +312,75 @@ pub enum UiNode {
         tone: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         icon: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dot: Option<bool>,
+    },
+    Dot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<f32>,
+    },
+    Icon {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<f32>,
+    },
+    Alert {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        banner: Option<bool>,
+    },
+    Avatar {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlap: Option<bool>,
+    },
+    Spinner {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<String>,
+    },
+    Kbd {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        keys: String,
+    },
+    Link {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
     },
     Stat {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +452,27 @@ pub enum UiNode {
         tone: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         disabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full_width: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_input_keys: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        right_panel_trigger: bool,
+    },
+    Checkbox {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        label: String,
+        checked: bool,
+        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disabled: Option<bool>,
     },
     Input {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +483,10 @@ pub enum UiNode {
         placeholder: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grow: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f32>,
     },
     Textarea {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,6 +499,18 @@ pub enum UiNode {
         label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rows: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_rows: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        borderless: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submit_on_enter: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emit_on_change: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completions: Option<Vec<CompletionTrigger>>,
     },
     Select {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -278,13 +536,16 @@ pub enum UiNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selected: Option<String>,
         action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full_width: Option<bool>,
     },
 }
 
 impl UiNode {
     pub fn key(&self) -> Option<&str> {
         match self {
-            Self::Row { key, .. }
+            Self::Box { key, .. }
+            | Self::Row { key, .. }
             | Self::Column { key, .. }
             | Self::Grid { key, .. }
             | Self::Scroll { key, .. }
@@ -297,6 +558,13 @@ impl UiNode {
             | Self::Spacer { key, .. }
             | Self::Text { key, .. }
             | Self::Badge { key, .. }
+            | Self::Dot { key, .. }
+            | Self::Icon { key, .. }
+            | Self::Alert { key, .. }
+            | Self::Avatar { key, .. }
+            | Self::Spinner { key, .. }
+            | Self::Kbd { key, .. }
+            | Self::Link { key, .. }
             | Self::Stat { key, .. }
             | Self::Progress { key, .. }
             | Self::KeyValue { key, .. }
@@ -306,6 +574,7 @@ impl UiNode {
             | Self::LogList { key, .. }
             | Self::EmptyState { key, .. }
             | Self::Button { key, .. }
+            | Self::Checkbox { key, .. }
             | Self::Input { key, .. }
             | Self::Textarea { key, .. }
             | Self::Select { key, .. }
@@ -321,7 +590,8 @@ impl UiNode {
             return true;
         }
         match self {
-            Self::Row { children, .. }
+            Self::Box { children, .. }
+            | Self::Row { children, .. }
             | Self::Column { children, .. }
             | Self::Grid { children, .. }
             | Self::Scroll { children, .. }
@@ -362,7 +632,8 @@ impl UiNode {
             return true;
         }
         match self {
-            Self::Row { children, .. }
+            Self::Box { children, .. }
+            | Self::Row { children, .. }
             | Self::Column { children, .. }
             | Self::Grid { children, .. }
             | Self::Scroll { children, .. }

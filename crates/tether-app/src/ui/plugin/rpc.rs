@@ -6,7 +6,10 @@ use crate::{
     ui::View,
 };
 use gpui_kit::base::FocusTrapElement;
-use tether_plugins::{DialogSpec, PluginAppState, PluginTheme, RpcError, SettingKind};
+use serde::Deserialize;
+use tether_plugins::{
+    DialogSpec, PluginAppState, PluginTheme, RpcError, SetRightPanelParams, SettingKind,
+};
 use tokio::sync::oneshot;
 
 pub(in crate::ui) struct Dialog {
@@ -131,7 +134,23 @@ impl TetherWindow {
         }
         let result = (|| {
             match method.as_str() {
-                "app.get_state" => return Ok(json!(self.plugin_app_state(cx))),
+                "app.get_state" => {
+                    let mut state = json!(self.plugin_app_state(cx));
+                    state["right_panel"] = json!({
+                        "open": self.plugin_panel_visible(window),
+                        "mode": self.plugins.right_panel_mode,
+                        "plugin_id": self.plugins.panel_plugin,
+                    });
+                    state["popover"] = json!(self.plugins.popover.as_ref().map(|(plugin, action)| {
+                        json!({"plugin_id": plugin, "action_id": action, "pinned": self.plugins.popover_pinned})
+                    }));
+                    return Ok(state);
+                }
+                "app.locate_active_session" => {
+                    if !self.locate_active_session(cx) {
+                        return Err(RpcError::unavailable("当前没有选中的会话"));
+                    }
+                }
                 "app.navigate" => {
                     let target = string("view")?;
                     let view = match target {
@@ -219,6 +238,29 @@ impl TetherWindow {
                         .is_some_and(|(owner, _)| owner == &plugin)
                     {
                         self.close_plugin_popover(cx);
+                    }
+                }
+                "ui.set_right_panel" => {
+                    if !params.is_object() {
+                        return Err(RpcError::invalid_params("右侧面板参数必须为对象"));
+                    }
+                    let SetRightPanelParams { open, mode } =
+                        SetRightPanelParams::deserialize(&params)
+                            .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+                    // 子进程路由已按调用方清单校验 right_panel 槽位。
+                    if open {
+                        self.plugins.panel_plugin = Some(plugin);
+                        if let Some(mode) = mode {
+                            self.plugins.right_panel_mode = mode;
+                        }
+                        self.set_plugin_panel_open(true, cx);
+                    } else if self
+                        .plugins
+                        .panel_plugin
+                        .as_ref()
+                        .is_none_or(|id| id == &plugin)
+                    {
+                        self.set_plugin_panel_open(false, cx);
                     }
                 }
                 "app.clipboard_read" => {

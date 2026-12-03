@@ -1,0 +1,385 @@
+//! 插件能力对齐结构测试（对应 `AGENTS.md` 铁律 6）。
+//!
+//! 新增 `TetherRuntime` / `BrainManager` 公开方法或 `UiNode` 原语时，
+//! 默认须同步暴露给 v3 插件并更新 `PLUGIN_CONTRACT.md` 与 Schema；
+//! 仅在符合安全/架构边界或纯内部实现时，才允许在下方豁免表显式登记理由。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+const CORE_RUNTIME_SRC: &str = include_str!("../../tether-core/src/runtime.rs");
+const CORE_RPC_SRC: &str = include_str!("../src/core_rpc.rs");
+const BRAIN_MANAGER_SRC: &str = include_str!("../../tether-brains/src/manager.rs");
+const APP_BRIDGE_SRC: &str = include_str!("../../tether-app/src/plugin_worker/bridge.rs");
+const UI_SRC: &str = include_str!("../src/ui.rs");
+const PLUGIN_CONTRACT_DOC: &str = include_str!("../../../PLUGIN_CONTRACT.md");
+const PROTOCOL_SCHEMA_SRC: &str = include_str!("../../../schemas/plugin-protocol-v3.schema.json");
+const MANIFEST_SCHEMA_SRC: &str = include_str!("../../../schemas/plugin-manifest-v3.schema.json");
+const APP_RPC_SRC: &str = include_str!("../../tether-app/src/ui/plugin/rpc.rs");
+const PLUGIN_HOST_SRC: &str = include_str!("../src/host.rs");
+const PLUGIN_RUNNER_SRC: &str = include_str!("../src/runner.rs");
+
+const RUNTIME_EXEMPTIONS: &[(&str, &str)] = &[
+    ("new", "宿主初始化构造器"),
+    ("open_default", "宿主初始化构造器"),
+    ("with_default_runners", "宿主初始化构造器"),
+    (
+        "subscribe",
+        "宿主事件总线订阅，插件通过 events.subscribe 与 push_runtime_event 接收",
+    ),
+    (
+        "register_runner",
+        "宿主执行器注册，插件通过清单 [[runners]] 声明注册",
+    ),
+    (
+        "register_available_runner",
+        "宿主执行器注册，插件通过清单 [[runners]] 声明注册",
+    ),
+    (
+        "unregister_runner",
+        "宿主执行器生命周期清理，由插件进程退出时自动撤销",
+    ),
+    ("register_default_runners", "宿主启动期注册内置执行器"),
+    (
+        "create_session",
+        "Rust 便捷重载，已由 core.create_session -> create_session_with_external_id 覆盖",
+    ),
+    (
+        "send_prompt",
+        "Rust 便捷重载，已由 core.send_prompt -> send_prompt_with_options 覆盖",
+    ),
+    (
+        "send_prompt_with_images",
+        "Rust 便捷重载，已由 core.send_prompt -> send_prompt_with_options 覆盖",
+    ),
+    (
+        "submit_follow_up",
+        "Rust 便捷重载，已由 core.submit_follow_up -> submit_follow_up_with_options 覆盖",
+    ),
+    (
+        "update_session_options",
+        "Rust 便捷重载，已由 core.update_session -> update_session 覆盖",
+    ),
+    (
+        "pending_question",
+        "单会话快捷读取，已由 core.list_pending_questions -> pending_questions 覆盖",
+    ),
+    (
+        "pending_approval",
+        "单会话快捷读取，已由 core.list_pending_approvals -> pending_approvals 覆盖",
+    ),
+    (
+        "runner_brands",
+        "探测前品牌快捷索引，已包含在 RunnerInfo.brand 并由 core.list_runners / host.init 暴露",
+    ),
+    (
+        "set_runner_env",
+        "宿主内部运行期环境变量注入（含本地 Runner MCP 凭据配置路径），不向插件开放篡改权限",
+    ),
+    (
+        "remove_runner_env",
+        "宿主内部运行期环境变量清理钩子，不向插件开放篡改权限",
+    ),
+];
+
+const BRAIN_MANAGER_EXEMPTIONS: &[(&str, &str)] = &[
+    ("open_default", "宿主初始化构造器"),
+    ("open", "宿主初始化构造器"),
+    ("default_config_path", "宿主本地配置文件路径解析"),
+    (
+        "descriptor",
+        "单大脑快捷读取，已由 brains.list 返回的全量 descriptors 覆盖",
+    ),
+    (
+        "web_url",
+        "桌面网页入口解析，相关配置已由 brains.list 与 brains.get_config 覆盖",
+    ),
+    (
+        "auto_connect",
+        "桌面启动自动连接偏好，已包含在 brains.get_config 中",
+    ),
+    (
+        "subscribe_status",
+        "宿主内部状态订阅，插件通过 brains 主题接收 brains.status_changed",
+    ),
+    (
+        "subscribe_all",
+        "宿主内部状态订阅，插件通过 brains 主题接收 brains.status_changed",
+    ),
+    ("subscribe_adapters", "宿主内部适配器变更监听"),
+    (
+        "status_events",
+        "宿主内部广播通道，由宿主转发为 brains.status_changed",
+    ),
+    ("disconnect_all_for_shutdown", "宿主进程退出清理钩子"),
+];
+
+fn extract_impl_pub_methods(source: &str, impl_header: &str) -> BTreeSet<String> {
+    let mut methods = BTreeSet::new();
+    let mut in_impl = false;
+    for line in source.lines() {
+        if !in_impl {
+            if line.trim_end() == impl_header {
+                in_impl = true;
+            }
+            continue;
+        }
+        if line == "}" {
+            break;
+        }
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix("pub fn ")
+            .or_else(|| trimmed.strip_prefix("pub async fn "))
+        {
+            if let Some(name) = rest
+                .split(['(', '<', ' '])
+                .next()
+                .filter(|name| !name.is_empty())
+            {
+                methods.insert(name.to_owned());
+            }
+        }
+    }
+    assert!(
+        !methods.is_empty(),
+        "未能从源码提取 `{impl_header}` 的公开方法，请检查解析规则"
+    );
+    methods
+}
+
+fn production_source(source: &str) -> &str {
+    source.split("\n#[cfg(test)]").next().unwrap_or(source)
+}
+
+fn is_method_called(source: &str, receiver: &str, method: &str) -> bool {
+    let compact: String = production_source(source)
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    compact.contains(&format!("{receiver}.{method}("))
+}
+
+fn extract_core_rpc_methods(source: &str) -> BTreeSet<String> {
+    let mut methods = BTreeSet::new();
+    for line in production_source(source).lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("\"core.") {
+            if let Some(name) = rest.split('"').next().filter(|name| !name.is_empty()) {
+                methods.insert(name.to_owned());
+            }
+        }
+    }
+    assert!(
+        !methods.is_empty(),
+        "未能从 core_rpc.rs 提取 core.* 方法，请检查解析规则"
+    );
+    methods
+}
+
+fn extract_ui_node_kinds(source: &str) -> BTreeSet<String> {
+    let mut kinds = BTreeSet::new();
+    let mut in_enum = false;
+    for line in source.lines() {
+        if !in_enum {
+            if line.trim_end() == "pub enum UiNode {" {
+                in_enum = true;
+            }
+            continue;
+        }
+        if line == "}" {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("    ") {
+            let first = rest.chars().next();
+            if first.is_some_and(|ch| ch.is_ascii_uppercase()) {
+                if let Some(variant) = rest
+                    .split([' ', '{', '('])
+                    .next()
+                    .filter(|name| !name.is_empty())
+                {
+                    kinds.insert(to_snake_case(variant));
+                }
+            }
+        }
+    }
+    assert!(
+        !kinds.is_empty(),
+        "未能从 ui.rs 提取 UiNode 原语，请检查解析规则"
+    );
+    kinds
+}
+
+fn to_snake_case(pascal: &str) -> String {
+    let mut out = String::with_capacity(pascal.len() + 4);
+    for (index, ch) in pascal.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if index > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn assert_exemption_map(exemptions: &[(&str, &str)], label: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for &(name, reason) in exemptions {
+        assert!(
+            !reason.trim().is_empty(),
+            "{label} 豁免项 `{name}` 必须填写非空理由（见 AGENTS.md 铁律 6）"
+        );
+        assert!(
+            map.insert(name.to_owned(), reason.to_owned()).is_none(),
+            "{label} 豁免表存在重复项 `{name}`"
+        );
+    }
+    map
+}
+
+#[test]
+fn tether_runtime_public_methods_are_exposed_or_explicitly_exempt() {
+    let methods = extract_impl_pub_methods(CORE_RUNTIME_SRC, "impl TetherRuntime {");
+    let exemptions = assert_exemption_map(RUNTIME_EXEMPTIONS, "RUNTIME_EXEMPTIONS");
+
+    let missing: Vec<_> = methods
+        .iter()
+        .filter(|name| {
+            !is_method_called(CORE_RPC_SRC, "runtime", name) && !exemptions.contains_key(*name)
+        })
+        .cloned()
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "发现未暴露给插件且未登记豁免的 TetherRuntime 公开方法：{missing:?}。\n\
+         按 AGENTS.md 铁律 6，请在 crates/tether-plugins/src/core_rpc.rs 同步暴露对应 core.* RPC\
+         （并更新 PLUGIN_CONTRACT.md 与 schemas/plugin-protocol-v3.schema.json），\
+         或仅在符合安全/架构边界时将其与理由加入本测试的 RUNTIME_EXEMPTIONS。"
+    );
+
+    let stale: Vec<_> = exemptions
+        .keys()
+        .filter(|name| !methods.contains(*name) || is_method_called(CORE_RPC_SRC, "runtime", name))
+        .cloned()
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "RUNTIME_EXEMPTIONS 中存在已失效或已被 core_rpc.rs 暴露的冗余条目：{stale:?}，请清理。"
+    );
+}
+
+#[test]
+fn core_rpc_methods_are_documented_in_plugin_contract() {
+    let methods = extract_core_rpc_methods(CORE_RPC_SRC);
+    let undocumented: Vec<_> = methods
+        .iter()
+        .filter(|name| !PLUGIN_CONTRACT_DOC.contains(&format!("`core.{name}`")))
+        .cloned()
+        .collect();
+    assert!(
+        undocumented.is_empty(),
+        "以下 core.* RPC 已在 core_rpc.rs 实现，但未写入 PLUGIN_CONTRACT.md：{undocumented:?}。\n\
+         按 AGENTS.md 铁律 6，请同步更新 PLUGIN_CONTRACT.md（以及需要参数校验时的 schemas/plugin-protocol-v3.schema.json）。"
+    );
+}
+
+#[test]
+fn brain_manager_public_methods_are_exposed_or_explicitly_exempt() {
+    let methods = extract_impl_pub_methods(BRAIN_MANAGER_SRC, "impl BrainManager {");
+    let exemptions = assert_exemption_map(BRAIN_MANAGER_EXEMPTIONS, "BRAIN_MANAGER_EXEMPTIONS");
+
+    let missing: Vec<_> = methods
+        .iter()
+        .filter(|name| {
+            !is_method_called(APP_BRIDGE_SRC, "manager", name) && !exemptions.contains_key(*name)
+        })
+        .cloned()
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "发现未通过 HostBridge 暴露给插件且未登记豁免的 BrainManager 公开方法：{missing:?}。\n\
+         按 AGENTS.md 铁律 6，请在 crates/tether-app/src/plugin_worker/bridge.rs 同步暴露对应 brains.* 能力\
+         （并更新 PLUGIN_CONTRACT.md 与 Schema），或仅在纯内部能力时将其与理由加入 BRAIN_MANAGER_EXEMPTIONS。"
+    );
+
+    let stale: Vec<_> = exemptions
+        .keys()
+        .filter(|name| {
+            !methods.contains(*name) || is_method_called(APP_BRIDGE_SRC, "manager", name)
+        })
+        .cloned()
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "BRAIN_MANAGER_EXEMPTIONS 中存在已失效或已被 bridge.rs 暴露的冗余条目：{stale:?}，请清理。"
+    );
+}
+
+#[test]
+fn ui_node_variants_are_synced_in_schema_and_contract() {
+    let kinds = extract_ui_node_kinds(UI_SRC);
+    let missing_in_schema: Vec<_> = kinds
+        .iter()
+        .filter(|kind| !PROTOCOL_SCHEMA_SRC.contains(&format!("\"const\": \"{kind}\"")))
+        .cloned()
+        .collect();
+    assert!(
+        missing_in_schema.is_empty(),
+        "以下 UiNode 原语未同步到 schemas/plugin-protocol-v3.schema.json：{missing_in_schema:?}。\n\
+         按 AGENTS.md 铁律 6，新增声明式 UI 原语必须同步更新协议 Schema。"
+    );
+
+    let missing_in_doc: Vec<_> = kinds
+        .iter()
+        .filter(|kind| !PLUGIN_CONTRACT_DOC.contains(&format!("`{kind}`")))
+        .cloned()
+        .collect();
+    assert!(
+        missing_in_doc.is_empty(),
+        "以下 UiNode 原语未同步到 PLUGIN_CONTRACT.md：{missing_in_doc:?}。\n\
+         按 AGENTS.md 铁律 6，新增声明式 UI 原语必须同步更新 PLUGIN_CONTRACT.md。"
+    );
+}
+
+#[test]
+fn workspace_and_native_interaction_contracts_are_synced() {
+    for (source, methods) in [
+        (
+            CORE_RPC_SRC,
+            &[
+                "core.list_workspace_groups",
+                "core.create_workspace_group",
+                "core.rename_workspace_group",
+                "core.delete_workspace_group",
+                "core.move_workspace",
+                "core.reorder_workspaces",
+                "core.reorder_workspace_groups",
+                "core.list_runner_commands",
+            ][..],
+        ),
+        (APP_RPC_SRC, &["app.locate_active_session"][..]),
+        (
+            PLUGIN_HOST_SRC,
+            &["ui.open_file", "core.workspace_changed"][..],
+        ),
+        (PLUGIN_RUNNER_SRC, &["runner.list_commands"][..]),
+    ] {
+        for method in methods {
+            assert!(
+                source.contains(&format!("\"{method}\"")),
+                "{method} 缺少实现"
+            );
+            assert!(PLUGIN_CONTRACT_DOC.contains(method), "{method} 缺少契约");
+            assert!(
+                PROTOCOL_SCHEMA_SRC.contains(&format!("\"const\": \"{method}\"")),
+                "{method} 缺少协议 Schema"
+            );
+        }
+    }
+    for field in ["file_handlers", "supports_commands", "commands"] {
+        assert!(MANIFEST_SCHEMA_SRC.contains(&format!("\"{field}\"")));
+        assert!(PLUGIN_CONTRACT_DOC.contains(field));
+    }
+}

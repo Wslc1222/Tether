@@ -5,20 +5,20 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         label::Label,
         tooltip::Tooltip,
-        Icon,
+        Icon, Selectable,
     },
     *,
 };
 use serde_json::Value;
-use tether_plugins::{HeaderActionMode, PluginSlot, PopoverSize};
+use tether_plugins::{ActivationMode, HeaderActionMode, PluginSlot, PopoverSize, RightPanelMode};
 
-use super::{tone_color, TetherWindow};
+use super::{icon_button, tone_color, PluginCard, TetherWindow};
 use crate::{
     icons::AppIcon,
     ui::{palette::Palette, CHROME_TOP, READING_WIDTH},
 };
 
-pub(super) fn plugin_icon(name: &str) -> Option<AppIcon> {
+pub(in crate::ui) fn plugin_icon(name: &str) -> Option<AppIcon> {
     AppIcon::ALL.iter().copied().find(|icon| {
         icon.path()
             .strip_prefix("icons/")
@@ -27,18 +27,20 @@ pub(super) fn plugin_icon(name: &str) -> Option<AppIcon> {
     })
 }
 
+impl PluginCard {
+    pub(super) fn popover_available(&self) -> bool {
+        self.startup_enabled
+            && (self.running() || self.snapshot.manifest.activation == ActivationMode::OnDemand)
+    }
+}
+
 impl TetherWindow {
     pub(in crate::ui) fn plugin_header_actions(&self, cx: &Context<Self>) -> Option<Div> {
         let buttons: Vec<_> = self
             .plugins
             .cards
             .values()
-            .filter(|card| {
-                card.running()
-                    || (card.startup_enabled
-                        && card.snapshot.manifest.activation
-                            == tether_plugins::ActivationMode::OnDemand)
-            })
+            .filter(|card| card.popover_available())
             .flat_map(|card| {
                 let plugin = &card.snapshot.manifest.id;
                 card.snapshot
@@ -62,6 +64,7 @@ impl TetherWindow {
                             .ghost()
                             .size(px(28.))
                             .p_0()
+                            .selected(selected)
                             .toggled(selected)
                             .text_color(Palette::current(cx).text_secondary)
                             .child(
@@ -71,16 +74,7 @@ impl TetherWindow {
                             .tooltip(action.label.clone())
                             .accessibility_label(action.label.clone())
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                if !popover || view.toggle_plugin_popover(&plugin, &id, cx) {
-                                    view.plugin_action(
-                                        &plugin,
-                                        &id,
-                                        Value::Null,
-                                        ("header_action", popover.then_some(PluginSlot::Popover)),
-                                        |_| {},
-                                        cx,
-                                    );
-                                }
+                                view.activate_plugin_header_action(&plugin, &id, popover, cx);
                             }));
                         div()
                             .relative()
@@ -214,6 +208,25 @@ impl TetherWindow {
         .inset_0()
     }
 
+    fn activate_plugin_header_action(
+        &mut self,
+        plugin: &str,
+        action: &str,
+        popover: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !popover || self.toggle_plugin_popover(plugin, action, cx) {
+            self.plugin_action(
+                plugin,
+                action,
+                Value::Null,
+                ("header_action", popover.then_some(PluginSlot::Popover)),
+                |_| {},
+                cx,
+            );
+        }
+    }
+
     fn toggle_plugin_popover(
         &mut self,
         plugin: &str,
@@ -229,7 +242,12 @@ impl TetherWindow {
             self.close_plugin_popover(cx);
             return false;
         }
-        self.plugin_panel_open = false;
+        if self.plugin_panel_open
+            && !self.plugins.popover_pinned
+            && self.plugins.right_panel_mode == RightPanelMode::Overlay
+        {
+            self.set_plugin_panel_open(false, cx);
+        }
         self.plugins.popover = Some((plugin.into(), trigger.into()));
         self.set_overlay_open("plugin-popover", true, cx);
         cx.notify();
@@ -237,6 +255,7 @@ impl TetherWindow {
     }
 
     pub(in crate::ui) fn close_plugin_popover(&mut self, cx: &mut Context<Self>) -> bool {
+        self.plugins.popover_pinned = false;
         if self.plugins.popover.take().is_none() {
             return false;
         }
@@ -245,36 +264,110 @@ impl TetherWindow {
         true
     }
 
-    pub(in crate::ui) fn set_plugin_panel_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if open {
+    pub(in crate::ui) fn set_plugin_panel_open(
+        &mut self,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if open && !self.plugins.popover_pinned {
             self.close_plugin_popover(cx);
         }
+        if !open {
+            self.set_overlay_open("plugin-right-panel", false, cx);
+        }
+        let changed = self.plugin_panel_open != open;
         self.plugin_panel_open = open;
         cx.notify();
+        changed
     }
 
     pub(in crate::ui) fn plugin_popover(
         &mut self,
+        right_panel_width: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Deferred> {
-        let (plugin, _) = self.plugins.popover.as_ref()?;
-        let card = self
+        let (plugin, trigger) = self.plugins.popover.as_ref()?;
+        let actions: Vec<_> = self
             .plugins
             .cards
-            .get_mut(plugin)
-            .filter(|card| card.running())?;
+            .iter()
+            .filter(|(_, card)| card.popover_available())
+            .flat_map(|(plugin, card)| {
+                card.snapshot
+                    .manifest
+                    .entries
+                    .header_actions
+                    .iter()
+                    .filter(|action| action.mode == HeaderActionMode::Popover)
+                    .map(move |action| (plugin, &action.id, &action.label))
+            })
+            .collect();
+        let Some(index) = actions
+            .iter()
+            .position(|(owner, action, _)| *owner == plugin && *action == trigger)
+        else {
+            self.close_plugin_popover(cx);
+            return None;
+        };
+        let count = actions.len();
+        let scroll_id = SharedString::from(format!("plugin-popover-scroll:{plugin}:{trigger}"));
+        let palette = Palette::current(cx);
+        let navigation = (count > 1).then(|| {
+            [
+                (
+                    (index + count - 1) % count,
+                    "plugin-popover-previous",
+                    "‹",
+                    "上一个浮卡",
+                ),
+                (
+                    (index + 1) % count,
+                    "plugin-popover-next",
+                    "›",
+                    "下一个浮卡",
+                ),
+            ]
+            .map(|(target, selector, glyph, label)| {
+                let (owner, action, _) = actions[target];
+                let (owner, action) = (owner.clone(), action.clone());
+                Button::new(selector)
+                    .debug_selector(move || selector.into())
+                    .ghost()
+                    .size(px(22.))
+                    .p_0()
+                    .text_color(palette.text_secondary)
+                    .child(glyph)
+                    .tooltip(label)
+                    .accessibility_label(label)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.activate_plugin_header_action(&owner, &action, true, cx);
+                    }))
+            })
+        });
+        let title = actions[index].2.clone();
+        let card = self.plugins.cards.get_mut(plugin)?;
         let width = match card.snapshot.manifest.popover_size {
             PopoverSize::Sm => 280.,
             PopoverSize::Md => 360.,
             PopoverSize::Lg => 480.,
         };
-        let name = card.snapshot.manifest.name.clone();
-        let content = card.render_slot(PluginSlot::Popover, window, cx);
-        let palette = Palette::current(cx);
+        let content = card.render_slot(
+            PluginSlot::Popover,
+            &self.plugins.right_panel_triggers,
+            window,
+            cx,
+        );
+        let pinned = self.plugins.popover_pinned;
+        let pin_label = if pinned {
+            "取消固定并关闭浮卡"
+        } else {
+            "固定浮卡"
+        };
         let triggers = self.plugins.popover_triggers.clone();
-        let menu_prefix = format!("plugin/Popover/{plugin}/");
-        let available_width = (window.viewport_size().width - px(24.)).max(px(0.));
+        let plugin = plugin.clone();
+        let right = right_panel_width + px(12.);
+        let available_width = (window.viewport_size().width - right - px(12.)).max(px(0.));
         let top = px(CHROME_TOP + 6.);
         // 浮卡滚动时也留出输入框底栏，保留状态胶囊的点击入口。
         let height = (window.viewport_size().height - top - px(56.)).max(px(0.));
@@ -284,10 +377,9 @@ impl TetherWindow {
                 .debug_selector(|| "plugin-popover".into())
                 .absolute()
                 .top(top)
-                .right(px(12.))
+                .right(right)
                 .w(px(width).min(available_width))
                 .max_h(height)
-                .p_3()
                 .rounded_lg()
                 .border_1()
                 .border_color(palette.control_border)
@@ -295,25 +387,93 @@ impl TetherWindow {
                 .shadow_lg()
                 .occlude()
                 .on_mouse_down_out(cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                    if !triggers
-                        .borrow()
-                        .iter()
-                        .any(|bounds| bounds.contains(&event.position))
-                        && !view
-                            .open_overlays
+                    if !view.plugins.popover_pinned
+                        && !triggers
+                            .borrow()
                             .iter()
-                            .any(|key| key.starts_with(&menu_prefix))
+                            .any(|bounds| bounds.contains(&event.position))
+                        && !view.plugin_slot_menu_open(PluginSlot::Popover, &plugin)
                     {
                         view.close_plugin_popover(cx);
                     }
                 }))
                 .child(
+                    h_flex()
+                        .debug_selector(|| "plugin-popover-header".into())
+                        .h(px(34.))
+                        .flex_shrink_0()
+                        .gap_1()
+                        .px_2()
+                        .border_b_1()
+                        .border_color(palette.hairline)
+                        .children(navigation.into_iter().flatten())
+                        .child(
+                            Label::new(title)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_medium(),
+                        )
+                        .when(count > 1, |header| {
+                            header.child(
+                                div()
+                                    .debug_selector(|| "plugin-popover-position".into())
+                                    .flex_shrink_0()
+                                    .child(
+                                        Label::new(format!("{}/{count}", index + 1))
+                                            .text_xs()
+                                            .text_color(palette.text_secondary),
+                                    ),
+                            )
+                        })
+                        .child(
+                            Button::new("plugin-popover-pin")
+                                .debug_selector(|| "plugin-popover-pin".into())
+                                .ghost()
+                                .selected(pinned)
+                                .toggled(pinned)
+                                .h(px(24.))
+                                .px_2()
+                                .flex_shrink_0()
+                                .tooltip(pin_label)
+                                .accessibility_label(pin_label)
+                                .child(
+                                    Label::new(if pinned { "已固定" } else { "固定" })
+                                        .text_xs()
+                                        .text_color(if pinned {
+                                            palette.accent
+                                        } else {
+                                            palette.text_secondary
+                                        }),
+                                )
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    if view.plugins.popover_pinned {
+                                        view.close_plugin_popover(cx);
+                                    } else {
+                                        view.plugins.popover_pinned = true;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            icon_button("close-plugin-popover", AppIcon::Close, "关闭浮卡")
+                                .debug_selector(|| "close-plugin-popover".into())
+                                .size(px(22.))
+                                .text_color(palette.text_secondary)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.close_plugin_popover(cx);
+                                })),
+                        ),
+                )
+                .child(
                     v_flex()
-                        .id("plugin-popover-scroll")
+                        .id(scroll_id)
                         .min_h_0()
+                        .p_3()
                         .overflow_y_scroll()
                         .child(content.unwrap_or_else(|| {
-                            Label::new(format!("{name} · 正在加载…"))
+                            Label::new("正在加载…")
                                 .text_sm()
                                 .text_color(palette.text_secondary)
                                 .into_any_element()
@@ -325,7 +485,7 @@ impl TetherWindow {
 
 use crate::ui::{View, SIDEBAR_WIDTH};
 use gpui_kit::prelude::FluentBuilder as _;
-use tether_plugins::{BadgeState, RailTarget, SidebarMode};
+use tether_plugins::{BadgeState, RailEntrySpec, SidebarMode};
 
 fn badge(state: Option<&BadgeState>, cx: &App) -> Option<Div> {
     let state = state.filter(|state| !state.is_empty())?;
@@ -359,71 +519,21 @@ impl super::PluginsState {
             })
             .unwrap_or(SidebarMode::Sessions)
     }
+
+    pub(in crate::ui) fn rail_entries(
+        &self,
+    ) -> impl Iterator<Item = (&str, (&RailEntrySpec, Option<&BadgeState>))> {
+        self.cards
+            .iter()
+            .filter(|(_, card)| card.startup_enabled)
+            .filter_map(|(id, card)| {
+                let entry = card.snapshot.manifest.entries.rail.as_ref()?;
+                Some((id.as_str(), (entry, card.snapshot.rail_badge.as_ref())))
+            })
+    }
 }
 
 impl TetherWindow {
-    pub(in crate::ui) fn plugin_rail(&self, cx: &Context<Self>) -> Vec<AnyElement> {
-        let mut entries = Vec::new();
-        for (id, card) in self.plugins.cards.iter().filter(|(_, c)| c.startup_enabled) {
-            let Some(rail) = &card.snapshot.manifest.entries.rail else {
-                continue;
-            };
-            if entries.is_empty() {
-                entries.push(
-                    div()
-                        .flex_shrink_0()
-                        .h(px(1.))
-                        .w(px(24.))
-                        .bg(Palette::current(cx).hairline)
-                        .into_any_element(),
-                );
-            }
-            let target = rail.target;
-            let selected = match target {
-                RailTarget::MainView => matches!(&self.view,View::Plugin(current) if current == id),
-                RailTarget::RightPanel => {
-                    self.plugin_panel_open && self.plugins.panel_plugin.as_ref() == Some(id)
-                }
-            };
-            let selector = format!("plugin-rail:{id}");
-            let id = id.clone();
-            entries.push(
-                div()
-                    .flex_shrink_0()
-                    .relative()
-                    .child(
-                        Button::new(SharedString::from(selector.clone()))
-                            .debug_selector(move || selector.clone())
-                            .ghost()
-                            .size(px(32.))
-                            .p_0()
-                            .toggled(selected)
-                            .icon(
-                                Icon::new(plugin_icon(&rail.icon).unwrap_or(AppIcon::Blocks))
-                                    .size(px(17.)),
-                            )
-                            .tooltip(rail.label.clone())
-                            .accessibility_label(rail.label.clone())
-                            .on_click(cx.listener(move |view, _, window, cx| match target {
-                                RailTarget::MainView => {
-                                    view.show_view(View::Plugin(id.clone()), window, cx)
-                                }
-                                RailTarget::RightPanel => {
-                                    if view.view == View::BrainWeb {
-                                        view.show_view(View::Plugins, window, cx);
-                                    }
-                                    view.plugins.panel_plugin = Some(id.clone());
-                                    view.set_plugin_panel_open(true, cx);
-                                }
-                            })),
-                    )
-                    .children(badge(card.snapshot.rail_badge.as_ref(), cx))
-                    .into_any_element(),
-            );
-        }
-        entries
-    }
-
     pub(in crate::ui) fn plugin_surface(
         &mut self,
         id: &str,
@@ -438,7 +548,31 @@ impl TetherWindow {
             .as_ref()
             .map(|c| c.snapshot.manifest.name.clone())
             .unwrap_or_default();
-        let content = card.and_then(|card| card.render_slot(slot, window, cx));
+        let fixed = card.as_ref().is_some_and(|card| card.fixed_main(slot));
+        let hide_header = slot == PluginSlot::MainView
+            && card
+                .as_ref()
+                .and_then(|card| card.snapshot.manifest.entries.rail.as_ref())
+                .is_some_and(|entry| entry.hides_host_header());
+        let content = card.and_then(|card| {
+            card.render_slot(slot, &self.plugins.right_panel_triggers, window, cx)
+        });
+        let content_id = if sidebar {
+            "plugin-sidebar-scroll"
+        } else if fixed {
+            "plugin-main-fixed"
+        } else {
+            "plugin-main-scroll"
+        };
+        let content = v_flex()
+            .id(content_id)
+            .debug_selector(move || content_id.into())
+            .min_h_0()
+            .flex_1()
+            .when(!(fixed && hide_header), |el| el.p_3())
+            .when(fixed, |el| el.overflow_hidden())
+            .when(!fixed, |el| el.overflow_y_scroll())
+            .children(content);
         v_flex()
             .debug_selector(move || {
                 if sidebar {
@@ -454,30 +588,23 @@ impl TetherWindow {
                     .bg(palette.sidebar_bg)
                     .border_r_1()
                     .border_color(palette.hairline)
+                    // 左侧次级栏顶部为 macOS 红绿灯留出安全区，避免与插件标题重叠。
+                    .child(div().h(px(CHROME_TOP)).flex_shrink_0())
             })
             .when(!sidebar, |el| el.flex_1().min_w_0())
-            .child(
-                h_flex()
-                    .h(px(CHROME_TOP))
-                    .px_4()
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(palette.hairline)
-                    .child(Label::new(title).text_sm().font_medium()),
-            )
-            .child(
-                v_flex()
-                    .id(if sidebar {
-                        "plugin-sidebar-scroll"
-                    } else {
-                        "plugin-main-scroll"
-                    })
-                    .min_h_0()
-                    .flex_1()
-                    .p_3()
-                    .overflow_y_scroll()
-                    .children(content),
-            )
+            .when(!sidebar && !hide_header, |el| {
+                el.child(
+                    h_flex()
+                        .debug_selector(|| "plugin-main-header".into())
+                        .h(px(CHROME_TOP))
+                        .px_4()
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(palette.hairline)
+                        .child(Label::new(title).text_sm().font_medium()),
+                )
+            })
+            .child(content)
     }
 
     pub(in crate::ui) fn sync_plugin_visibility(&mut self, panel: bool) {
@@ -494,7 +621,7 @@ impl TetherWindow {
                                 .plugins
                                 .panel_plugin
                                 .as_ref()
-                                .is_none_or(|selected| selected == id)
+                                .is_some_and(|selected| selected == id)
                     }
                     PluginSlot::Popover => self
                         .plugins
@@ -505,7 +632,8 @@ impl TetherWindow {
                     PluginSlot::MainView | PluginSlot::LeftSidebar => {
                         matches!(&self.view, View::Plugin(selected) if selected == id)
                             && (slot == PluginSlot::MainView
-                                || self.plugins.sidebar_mode(id) == SidebarMode::Plugin)
+                                || (!self.show_sessions_in_sidebar
+                                    && self.plugins.sidebar_mode(id) == SidebarMode::Plugin))
                     }
                 };
                 if show {
@@ -531,10 +659,11 @@ impl TetherWindow {
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let turn = request.map(|r| (session.to_owned(), r.to_owned()));
-        let source = if turn.is_some() {
-            "turn_annotation"
-        } else {
+        let session_tag = turn.is_none();
+        let source = if session_tag {
             "session_tag"
+        } else {
+            "turn_annotation"
         };
         self.plugins
             .cards
@@ -550,14 +679,49 @@ impl TetherWindow {
                         .map(std::slice::from_ref),
                 };
                 items.into_iter().flatten().map(move |item| {
-                    let chip = crate::ui::pill(item.label.clone(), cx);
+                    let id = SharedString::from(format!("{source}/{owner}/{}", item.id));
+                    let mut chip = if session_tag {
+                        let palette = Palette::current(cx);
+                        let icon = item.icon.as_deref().and_then(plugin_icon);
+                        let tooltip = item.tooltip.clone().unwrap_or_else(|| item.label.clone());
+                        let selector = format!("session-tag:{session}:{owner}:{}", item.id);
+                        let tag = if let Some(icon) = icon {
+                            h_flex()
+                                .size(px(19.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .child(
+                                    Icon::new(icon).size(px(13.)).text_color(
+                                        tone_color(item.tone.as_deref(), cx)
+                                            .unwrap_or(palette.text_secondary),
+                                    ),
+                                )
+                        } else {
+                            crate::ui::pill(item.label.clone(), cx).max_w(px(84.))
+                        };
+                        tag.id(id.clone())
+                            .debug_selector(move || selector.clone())
+                            .tooltip(move |window, cx| {
+                                let text = tooltip.clone();
+                                Tooltip::element(move |_, _| Label::new(text.clone()))
+                                    .max_w(px(320.))
+                                    .build(window, cx)
+                            })
+                    } else {
+                        crate::ui::pill(item.label.clone(), cx).id(id)
+                    };
                     let Some(action) = item.action_id.clone() else {
                         return chip.into_any_element();
                     };
                     let owner = owner.clone();
                     let payload = item.payload.clone().unwrap_or(Value::Null);
-                    chip.id(SharedString::from(format!("{source}/{owner}/{}", item.id)))
-                        .cursor_pointer()
+                    if session_tag {
+                        let palette = Palette::current(cx);
+                        chip = chip.hover(move |style| style.bg(palette.hover()));
+                    }
+                    chip.cursor_pointer()
                         .on_click(cx.listener(move |view, _, _, cx| {
                             cx.stop_propagation();
                             view.plugin_action(

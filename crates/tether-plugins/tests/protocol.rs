@@ -1,10 +1,22 @@
 use serde_json::{json, Value};
-use tether_plugins::{RpcError, RpcFrame, RpcId, UiNode};
+use tether_plugins::{
+    MainLayout, PluginManifest, RightPanelMode, RpcError, RpcFrame, RpcId, SetRightPanelParams,
+    UiNode,
+};
 
 #[test]
 fn all_ui_nodes_round_trip_with_stable_wire_names() {
     let text = json!({"kind": "text", "value": "在线"});
     let nodes = [
+        json!({"kind":"box","direction":"row","surface":"lane","padding":"md","gap":"sm","radius":"lg","border":true,"justify":"between","align":"center","grow":true,"children":[text.clone()]}),
+        json!({"kind":"alert","title":"提醒","message":"连接正常","tone":"info","banner":false}),
+        json!({"kind":"checkbox","label":"已完成","checked":true,"action_id":"check"}),
+        json!({"kind":"avatar","name":"Dot","size":"sm"}),
+        json!({"kind":"spinner","label":"加载中","tone":"info","size":"sm"}),
+        json!({"kind":"kbd","keys":"⌘K"}),
+        json!({"kind":"dot","tone":"success","size":7.0}),
+        json!({"kind":"icon","name":"layers","tone":"accent","size":14.0}),
+        json!({"kind":"link","label":"打开会话","action_id":"open","tone":"accent"}),
         json!({"kind":"list","items":[{"id":"w","title":"工作区","selected":true}]}),
         json!({"kind":"scroll","direction":"vertical","max_height":120.0,"children":[]}),
         json!({"kind":"collapsible","title":"详情","default_open":true,"children":[]}),
@@ -81,12 +93,20 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
     ))
     .unwrap();
     let manifests = jsonschema::draft202012::new(&manifest_schema).unwrap();
-    for source in [
-        include_str!("../../../plugins/hello-status/plugin.toml"),
-        include_str!("../../../plugins/usage-panel/plugin.toml"),
-    ] {
-        let mut manifest: Value = toml::from_str(source).unwrap();
-        manifests.validate(&manifest).unwrap();
+    let plugins = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let manifest_paths = std::fs::read_dir(plugins)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("plugin.toml"))
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    assert!(!manifest_paths.is_empty(), "未找到随仓库分发的插件清单");
+    for path in manifest_paths {
+        let source = std::fs::read_to_string(&path).unwrap();
+        let mut manifest: Value = toml::from_str(&source)
+            .unwrap_or_else(|error| panic!("{} 无法解析：{error}", path.display()));
+        manifests
+            .validate(&manifest)
+            .unwrap_or_else(|error| panic!("{} 不符合清单 Schema：{error}", path.display()));
         manifest["permissions"] = json!([]);
         assert!(!manifests.is_valid(&manifest));
     }
@@ -97,12 +117,63 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
     let frames = jsonschema::draft202012::new(&schema).unwrap();
     for frame in [
         RpcFrame::request("7", "core.list_sessions", json!({})),
+        RpcFrame::request(
+            "8",
+            "core.list_session_changes",
+            json!({"cursor": 0, "limit": 20, "workspace_id": "ws-1"}),
+        ),
+        RpcFrame::request("9", "core.list_session_changes", json!(null)),
+        RpcFrame::request(
+            "turn",
+            "core.send_prompt",
+            json!({"session_id":"s","prompt":"开始","thinking_level":"high"}),
+        ),
+        RpcFrame::request(
+            "follow-up",
+            "core.submit_follow_up",
+            json!({"session_id":"s","prompt":"继续","mode":"steer","thinking_level":null}),
+        ),
+        RpcFrame::event(
+            "core.queue_updated",
+            json!({"session_id":"s","queued":[
+                {"id":"q1","session_id":"s","sender":"plugin:group","text":"分析","thinking_level":"high"},
+                {"id":"q2","session_id":"s","sender":"plugin:group","text":"整理"}
+            ]}),
+        ),
         RpcFrame::ok(RpcId::Number(7), json!({"topics":["sessions"]})),
         RpcFrame::err(RpcId::String("7".into()), RpcError::not_found("未知方法")),
         RpcFrame::event(
             "ui.render",
             json!({"slot":"left_sidebar","root":{"kind":"list","items":[{"id":"s","title":"会话"}]}}),
         ),
+        RpcFrame::event(
+            "ui.render",
+            json!({"slot":"main_view","root":{"kind":"avatar","name":"成员","overlap":true}}),
+        ),
+        RpcFrame::request(
+            "tag",
+            "ui.set_session_tags",
+            json!({"tags":[{"session_id":"s","item":{
+                "id":"group","label":"群聊","icon":"message-square-code","tone":"info",
+                "tooltip":"群聊来源","action_id":"open","payload":{"group_id":"g"}
+            }}]}),
+        ),
+        RpcFrame::request(
+            "8",
+            "ui.open_file",
+            json!({"handler_id":"markdown","path":"/tmp/说明.md","anchor":"L10-L20"}),
+        ),
+        RpcFrame::request(
+            "9",
+            "core.move_workspace",
+            json!({"workspace_id":"w","group_id":null,"before_workspace_id":"w2"}),
+        ),
+        RpcFrame::request(
+            "10",
+            "runner.list_commands",
+            json!({"runner_id":"native","workspace_path":"/tmp/work","external_session_id":null}),
+        ),
+        RpcFrame::request("11", "app.locate_active_session", json!({})),
     ] {
         let encoded = serde_json::to_value(frame).unwrap();
         frames.validate(&encoded).unwrap();
@@ -114,12 +185,32 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         json!({
             "protocol_version":3,"host_version":"0.1.0","plugin_id":"usage-panel","settings":{},
             "data_dir":"/tmp","cache_dir":"/tmp","app":{"theme":"dark"},
-            "snapshot":{"workspaces":[],"sessions":[],"accounts":[],"runners":[]}
+            "snapshot":{
+                "workspaces":[{"id":"w","name":"项目","path":"/tmp/work","access_mode":"read_only","group_id":"g","sort_order":0}],
+                "workspace_groups":[{"id":"g","name":"工作","sort_order":0}],
+                "sessions":[],"accounts":[],"runners":[]
+            }
         }),
     );
     frames
         .validate(&serde_json::to_value(&init).unwrap())
         .unwrap();
+    assert!(!frames.is_valid(&json!({
+        "id":12,"method":"ui.open_file","params":{"handler_id":"markdown","path":"relative.md"}
+    })));
+    assert!(!frames.is_valid(&json!({
+        "id":13,"method":"core.reorder_workspaces","params":{"workspace_ids":["w","w"]}
+    })));
+    let mut extensions = json!({
+        "protocol_version":3,"id":"extension","name":"扩展","version":"1.0.0","entry":"python3 main.py",
+        "runners":[{"id":"runner","supports_commands":true,"commands":[
+            {"name":"code-review","description":"审查","source":"测试","kind":"skill"}
+        ]}],
+        "file_handlers":[{"id":"markdown","label":"预览 Markdown","extensions":["md","trace.json"]}]
+    });
+    manifests.validate(&extensions).unwrap();
+    extensions["file_handlers"][0]["extensions"] = json!([".md"]);
+    assert!(!manifests.is_valid(&extensions));
     let mut child = std::process::Command::new("python3")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -155,7 +246,258 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         json!({"method":"core.list_sessions"}),
         json!({"id":true,"ok":true}),
         json!({"event":"ui.render","params":{"slot":"left_sidebar","root":{"kind":"textarea"}}}),
+        json!({"id":"10","method":"core.list_session_changes","params":{"limit":0}}),
+        json!({"id":"turn","method":"core.send_prompt","params":{"session_id":"s","prompt":"开始","thinking_level":3}}),
+        json!({"id":"follow-up","method":"core.submit_follow_up","params":{"session_id":"s","prompt":"继续","thinking_level":false}}),
+        json!({"event":"core.queue_updated","params":{"session_id":"s","queued":[
+            {"id":"q","session_id":"s","sender":"plugin:group","text":"分析","thinking_level":[]}
+        ]}}),
     ] {
         assert!(!frames.is_valid(&invalid), "{invalid}");
+    }
+}
+
+#[test]
+fn manifest_schema_validates_main_layout_for_main_view() {
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-manifest-v3.schema.json"
+    ))
+    .unwrap();
+    let manifests = jsonschema::draft202012::new(&schema).unwrap();
+    let mut manifest = json!({
+        "protocol_version":3, "id":"layout", "name":"布局", "version":"1.0.0", "entry":"python3 main.py",
+        "slots":["main_view", "right_panel"],
+        "entries":{"rail":{"icon":"list", "label":"布局", "target":"main_view"}}
+    });
+    for (layout, effective) in [
+        (None, MainLayout::Scroll),
+        (Some("scroll"), MainLayout::Scroll),
+        (Some("fixed"), MainLayout::Fixed),
+    ] {
+        if let Some(layout) = layout {
+            manifest["entries"]["rail"]["main_layout"] = json!(layout);
+        }
+        manifests.validate(&manifest).unwrap();
+        let parsed: PluginManifest = serde_json::from_value(manifest.clone()).unwrap();
+        assert_eq!(
+            parsed.entries.rail.unwrap().effective_main_layout(),
+            effective
+        );
+    }
+    manifest["entries"]["rail"]["target"] = json!("right_panel");
+    assert!(!manifests.is_valid(&manifest));
+
+    manifest["entries"]["rail"]["target"] = json!("main_view");
+    manifest["entries"]["rail"]["main_layout"] = json!("floating");
+    assert!(!manifests.is_valid(&manifest));
+    assert!(serde_json::from_value::<PluginManifest>(manifest).is_err());
+}
+
+#[test]
+fn manifest_schema_only_allows_hide_host_header_for_main_view() {
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-manifest-v3.schema.json"
+    ))
+    .unwrap();
+    let manifests = jsonschema::draft202012::new(&schema).unwrap();
+    let right_panel = json!({
+        "protocol_version":3, "id":"header", "name":"顶栏", "version":"1.0.0", "entry":"python3 main.py",
+        "slots":["main_view", "right_panel"],
+        "entries":{"rail":{"icon":"list", "label":"顶栏", "target":"right_panel"}}
+    });
+    manifests.validate(&right_panel).unwrap();
+    for hide_header in [None, Some(false), Some(true)] {
+        let mut manifest = right_panel.clone();
+        if let Some(hide_header) = hide_header {
+            manifest["entries"]["rail"]["hide_host_header"] = json!(hide_header);
+            assert!(!manifests.is_valid(&manifest), "{manifest}");
+        }
+        manifest["entries"]["rail"]["target"] = json!("main_view");
+        manifests.validate(&manifest).unwrap();
+        let parsed: PluginManifest = serde_json::from_value(manifest).unwrap();
+        assert_eq!(
+            parsed.entries.rail.unwrap().hides_host_header(),
+            hide_header == Some(true)
+        );
+    }
+}
+
+#[test]
+fn frame_schema_validates_right_panel_control() {
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let frames = jsonschema::draft202012::new(&schema).unwrap();
+    for (params, mode) in [
+        (json!({"open":false}), None),
+        (
+            json!({"open":true,"mode":"overlay"}),
+            Some(RightPanelMode::Overlay),
+        ),
+        (
+            json!({"open":true,"mode":"docked"}),
+            Some(RightPanelMode::Docked),
+        ),
+    ] {
+        let request = RpcFrame::request("right-panel", "ui.set_right_panel", params.clone());
+        frames
+            .validate(&serde_json::to_value(request).unwrap())
+            .unwrap();
+        let parsed: SetRightPanelParams = serde_json::from_value(params.clone()).unwrap();
+        assert_eq!(parsed.mode, mode);
+        assert_eq!(serde_json::to_value(parsed).unwrap(), params);
+    }
+    assert!(!frames.is_valid(&json!({"id":1,"method":"ui.set_right_panel"})));
+    assert!(
+        !frames.is_valid(&json!({"id":1,"method":"ui.set_right_panel","params":[true,"overlay"]}))
+    );
+    for params in [
+        json!(null),
+        json!({"mode":"overlay"}),
+        json!({"open":"true"}),
+        json!({"open":true,"mode":null}),
+        json!({"open":true,"mode":"floating"}),
+        json!({"open":true,"plugin_id":"other"}),
+    ] {
+        assert!(
+            !frames.is_valid(&json!({"id":1,"method":"ui.set_right_panel","params":params})),
+            "{params}"
+        );
+        assert!(
+            serde_json::from_value::<SetRightPanelParams>(params.clone()).is_err(),
+            "{params}"
+        );
+    }
+
+    for mut node in [
+        json!({"kind":"button", "label":"成员与设置", "action_id":"open"}),
+        json!({"kind":"box", "children":[], "action_id":"open"}),
+    ] {
+        for value in [json!(true), json!(false), json!(null), json!("true")] {
+            node["right_panel_trigger"] = value.clone();
+            let frame =
+                json!({"id":1,"method":"ui.render","params":{"slot":"main_view","root":node}});
+            let parsed = serde_json::from_value::<UiNode>(node.clone());
+            assert_eq!(frames.is_valid(&frame), value.is_boolean(), "{frame}");
+            assert_eq!(parsed.is_ok(), value.is_boolean(), "{node}");
+        }
+    }
+}
+
+#[test]
+fn frame_schema_validates_scroll_and_form_extensions() {
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let frames = jsonschema::draft202012::new(&schema).unwrap();
+    let nodes = [
+        json!({"kind":"scroll", "key":"history", "grow":true, "stick_to_bottom":true, "children":[]}),
+        json!({"kind":"textarea", "key":"draft", "action_id":"edit", "value":"", "rows":3,
+            "max_rows":255, "submit_on_enter":true, "emit_on_change":false, "revision":u64::MAX}),
+        json!({"kind":"button", "key":"submit", "action_id":"send", "label":"发送", "include_input_keys":["draft"]}),
+    ];
+    frames
+        .validate(
+            &json!({"event":"ui.render", "params":{"slot":"main_view", "root":{
+                "kind":"column", "children":nodes
+            }}}),
+        )
+        .unwrap();
+    for node in &nodes {
+        let decoded: UiNode = serde_json::from_value(node.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), *node);
+        frames
+            .validate(&json!({"id":"patch", "method":"ui.render_patch", "params":{
+                "slot":"main_view", "key":node["key"], "node":node
+            }}))
+            .unwrap();
+    }
+    for (index, field, invalid) in [
+        (0, "grow", json!("true")),
+        (0, "stick_to_bottom", json!(1)),
+        (1, "max_rows", json!(-1)),
+        (1, "max_rows", json!(256)),
+        (1, "submit_on_enter", json!(1)),
+        (1, "emit_on_change", json!("false")),
+        (1, "revision", json!(-1)),
+        (1, "revision", json!(1.5)),
+        (
+            1,
+            "revision",
+            serde_json::from_str("18446744073709551616").unwrap(),
+        ),
+        (2, "include_input_keys", json!("draft")),
+        (2, "include_input_keys", json!(["draft", 1])),
+    ] {
+        let mut node = nodes[index].clone();
+        node[field] = invalid;
+        assert!(
+            !frames.is_valid(&json!({"event":"ui.render_patch", "params":{
+                "slot":"main_view", "key":node["key"], "node":node
+            }})),
+            "{node}"
+        );
+        assert!(serde_json::from_value::<UiNode>(node).is_err(), "{field}");
+    }
+}
+
+#[test]
+fn frame_schema_validates_box_avatar_and_textarea_completions() {
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let frames = jsonschema::draft202012::new(&schema).unwrap();
+    let nodes = [
+        json!({"kind":"box", "children":[], "surface":"primary", "fit_content":true, "accent_bar":true}),
+        json!({"kind":"avatar", "name":"成员", "tone":"brain", "overlap":true}),
+        json!({"kind":"textarea", "value":"", "action_id":"edit", "borderless":true, "completions":[
+            {"trigger":"@", "title":"成员", "items":[
+                {"value":"lead", "label":"负责人", "detail":"协调任务", "badge":"Lead", "tone":"accent"},
+                {"value":"reviewer", "label":"审查员"}
+            ]},
+            {"trigger":"/", "items":[{"value":"help", "label":"帮助"}]}
+        ]}),
+    ];
+    let minimal_nodes = [
+        json!({"kind":"box", "children":[]}),
+        json!({"kind":"avatar", "name":"成员"}),
+        json!({"kind":"textarea", "value":"", "action_id":"edit"}),
+    ];
+    for node in nodes.iter().chain(&minimal_nodes) {
+        frames
+            .validate(&json!({"event":"ui.render", "params":{"slot":"main_view", "root":node}}))
+            .unwrap();
+        let parsed: UiNode = serde_json::from_value(node.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), *node);
+    }
+
+    for (index, field, value) in [
+        (0, "/fit_content", json!("true")),
+        (0, "/accent_bar", json!(1)),
+        (1, "/tone", json!(true)),
+        (2, "/borderless", json!("true")),
+        (2, "/completions", json!({})),
+        (2, "/completions/0", json!({"trigger":"@"})),
+        (
+            2,
+            "/completions/0",
+            json!({"trigger":"@", "items":[], "extra":true}),
+        ),
+        (2, "/completions/0/items/0", json!({"value":"lead"})),
+        (
+            2,
+            "/completions/0/items/0",
+            json!({"value":"lead", "label":"负责人", "extra":true}),
+        ),
+        (2, "/completions/0/items/0/detail", json!(false)),
+    ] {
+        let mut node = nodes[index].clone();
+        *node.pointer_mut(field).unwrap() = value;
+        let frame = json!({"event":"ui.render", "params":{"slot":"main_view", "root":node}});
+        assert!(!frames.is_valid(&frame), "{node}");
+        assert!(serde_json::from_value::<UiNode>(node).is_err(), "{field}");
     }
 }

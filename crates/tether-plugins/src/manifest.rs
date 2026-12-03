@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tether_core::brain_tools::ToolTarget;
+use tether_core::RunnerSlashCommand;
 use thiserror::Error;
 
 /// 插件根目录 `plugin.toml` 清单定义（协议 v3，无权限限制）。
@@ -39,6 +40,8 @@ pub struct PluginManifest {
     pub menus: PluginMenus,
     #[serde(default)]
     pub rich_blocks: Vec<String>,
+    #[serde(default)]
+    pub file_handlers: Vec<FileHandlerSpec>,
     pub mcp: Option<PluginMcp>,
     #[serde(default)]
     pub runners: Vec<PluginRunnerSpec>,
@@ -46,6 +49,14 @@ pub struct PluginManifest {
     pub brains: Vec<PluginBrainSpec>,
     #[serde(default)]
     pub settings: Vec<SettingFieldSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileHandlerSpec {
+    pub id: String,
+    pub label: String,
+    pub extensions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +76,14 @@ pub enum SidebarMode {
     None,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MainLayout {
+    #[default]
+    Scroll,
+    Fixed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RailTarget {
@@ -80,6 +99,10 @@ pub struct RailEntrySpec {
     pub target: RailTarget,
     #[serde(default)]
     pub sidebar_mode: Option<SidebarMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_layout: Option<MainLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide_host_header: Option<bool>,
 }
 
 impl RailEntrySpec {
@@ -89,6 +112,14 @@ impl RailEntrySpec {
         } else {
             SidebarMode::Sessions
         })
+    }
+
+    pub fn effective_main_layout(&self) -> MainLayout {
+        self.main_layout.unwrap_or_default()
+    }
+
+    pub fn hides_host_header(&self) -> bool {
+        self.hide_host_header == Some(true)
     }
 }
 
@@ -136,6 +167,10 @@ pub struct PluginRunnerSpec {
     pub supports_account: bool,
     #[serde(default)]
     pub supports_steer: bool,
+    #[serde(default)]
+    pub supports_commands: bool,
+    #[serde(default)]
+    pub commands: Vec<RunnerSlashCommand>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +426,16 @@ pub(crate) fn read_manifest(
                 "sidebar_mode = \"plugin\" 需要同时声明 left_sidebar 槽位",
             ));
         }
+        if rail.target == RailTarget::RightPanel && rail.main_layout.is_some() {
+            return Err(ManifestError::Invalid(
+                "entries.rail.main_layout 仅适用于 target = \"main_view\"",
+            ));
+        }
+        if rail.target == RailTarget::RightPanel && rail.hide_host_header.is_some() {
+            return Err(ManifestError::Invalid(
+                "entries.rail.hide_host_header 仅适用于 target = \"main_view\"",
+            ));
+        }
     } else if slots.contains(&PluginSlot::MainView) || slots.contains(&PluginSlot::LeftSidebar) {
         return Err(ManifestError::Invalid(
             "声明 main_view 或 left_sidebar 槽位需要配置 entries.rail",
@@ -407,13 +452,23 @@ pub(crate) fn read_manifest(
                 .is_some_and(|name| name.trim().is_empty())
             || runner.models.iter().any(|model| model.trim().is_empty())
             || runner.models.iter().collect::<BTreeSet<_>>().len() != runner.models.len()
+            || runner.commands.iter().any(|command| {
+                !RunnerSlashCommand::valid_name(&command.name) || command.source.trim().is_empty()
+            })
+            || runner
+                .commands
+                .iter()
+                .map(|command| &command.name)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != runner.commands.len()
             || runner
                 .default_model
                 .as_ref()
                 .is_some_and(|model| !runner.models.is_empty() && !runner.models.contains(model))
         {
             return Err(ManifestError::Invalid(
-                "执行器需要唯一合法的 id，模型列表不能重复或为空白，默认模型须来自列表",
+                "执行器需要唯一合法的 id，默认模型须来自无重复的模型列表，指令名称须合法且唯一",
             ));
         }
     }
@@ -480,6 +535,24 @@ pub(crate) fn read_manifest(
         .any(|lang| lang.trim().is_empty())
     {
         return Err(ManifestError::Invalid("rich_blocks 语言标识不能为空"));
+    }
+
+    let mut handler_ids = BTreeSet::new();
+    for handler in &manifest.file_handlers {
+        let mut extensions = BTreeSet::new();
+        if !valid_id(&handler.id)
+            || !handler_ids.insert(&handler.id)
+            || handler.label.trim().is_empty()
+            || handler.extensions.is_empty()
+            || handler.extensions.iter().any(|extension| {
+                !extension.split('.').all(valid_id)
+                    || !extensions.insert(extension.to_ascii_lowercase())
+            })
+        {
+            return Err(ManifestError::Invalid(
+                "file_handlers 需要唯一合法的 id、非空 label 和不重复的文件扩展名",
+            ));
+        }
     }
 
     let mut keys = BTreeSet::new();
@@ -560,6 +633,7 @@ pub(crate) fn read_manifest(
                 || manifest.brains.iter().any(|brain| brain.managed)
                 || !manifest.runners.is_empty()
                 || !manifest.slots.is_empty()
+                || !manifest.file_handlers.is_empty()
                 || manifest.mcp.is_some()
             {
                 return Err(ManifestError::Invalid(
@@ -692,12 +766,24 @@ sidebar_mode = "plugin"
                 .effective_sidebar_mode(true),
             SidebarMode::Plugin
         );
+        assert_eq!(
+            manifest.entries.rail.unwrap().effective_main_layout(),
+            MainLayout::Scroll
+        );
 
         for (old, new) in [
             ("protocol_version = 3", "protocol_version = 2"),
             ("protocol_version = 3", "protocol_version = 3\npermissions = []"),
             ("id = \"demo\"", "id = '../demo'"),
             ("entry = 'python3 \"main script.py\"'", "entry = ' '"),
+            (
+                "target = \"main_view\"",
+                "target = \"right_panel\"\nmain_layout = \"fixed\"",
+            ),
+            (
+                "target = \"main_view\"",
+                "target = \"right_panel\"\nhide_host_header = false",
+            ),
         ] {
             fs::write(&path, MANIFEST.replace(old, new)).unwrap();
             assert!(read_manifest(&path).is_err(), "应拦截 {new:?}");

@@ -2,15 +2,16 @@ mod management;
 mod rpc;
 mod settings;
 mod surfaces;
-pub(super) use surfaces::append_plugin_menu;
+pub(super) use surfaces::{append_plugin_menu, plugin_icon};
 
 #[cfg(test)]
 mod tests;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{btree_map::Entry, BTreeMap, HashMap},
     io,
+    ops::Range,
     rc::Rc,
     sync::Arc,
 };
@@ -18,23 +19,31 @@ use std::{
 use gpui_kit::{
     base::{h_flex, v_flex, StyledExt},
     component::{
+        alert::Alert,
+        avatar::Avatar,
         button::{Button, ButtonVariants},
-        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        checkbox::Checkbox,
+        input::{
+            Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Textarea,
+            TextareaState,
+        },
         label::Label,
         menu::{DropdownMenu, PopupMenuItem},
         progress::Progress,
+        spinner::Spinner,
         switch::Switch,
         tab::{Tab, TabBar},
         text::{MarkdownExtensions, TextView},
         tooltip::Tooltip,
-        ActiveTheme, Disableable, Icon, Sizable,
+        ActiveTheme, Disableable, Icon, IconName, Sizable,
     },
     prelude::FluentBuilder as _,
     *,
 };
 use serde_json::{json, Value};
 use tether_plugins::{
-    PluginDiscoveryIssue, PluginSlot, PluginSnapshot, PluginState, SelectOption, TabItem, UiNode,
+    ui::CompletionTrigger, MainLayout, PluginDiscoveryIssue, PluginSlot, PluginSnapshot,
+    PluginState, RightPanelMode, SelectOption, TabItem, UiNode,
 };
 
 use crate::{
@@ -43,9 +52,12 @@ use crate::{
 };
 
 use super::{
-    icon_button, palette::Palette, pill, toast::ToastKind, TetherWindow, CHROME_TOP,
+    icon_button, palette::Palette, pill, toast::ToastKind, TetherWindow, View, CHROME_TOP,
     PLUGIN_PANEL_WIDTH,
 };
+
+type OverlayTriggers = Rc<RefCell<Vec<Bounds<Pixels>>>>;
+const PLUGIN_COMPLETION_CONTEXT: &str = "TetherPluginTextarea";
 
 #[derive(Default)]
 pub(super) struct PluginsState {
@@ -53,6 +65,8 @@ pub(super) struct PluginsState {
     cards: BTreeMap<String, PluginCard>,
     install_root: Option<std::path::PathBuf>,
     pub(super) panel_plugin: Option<String>,
+    pub(super) right_panel_mode: RightPanelMode,
+    pub(super) right_panel_triggers: OverlayTriggers,
     visible: std::collections::BTreeSet<(String, PluginSlot)>,
     pub(super) dialog: Option<rpc::Dialog>,
     issues: Arc<[PluginDiscoveryIssue]>,
@@ -60,7 +74,9 @@ pub(super) struct PluginsState {
     error: Option<SharedString>,
     pending: Option<PluginOperation>,
     popover: Option<(String, String)>,
-    pub(super) popover_triggers: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    pub(super) popover_pinned: bool,
+    pub(super) popover_triggers: OverlayTriggers,
+    completion_escape_installed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -83,6 +99,7 @@ struct PluginCard {
     startup_enabled: bool,
     snapshot: Arc<PluginSnapshot>,
     widgets: BTreeMap<Surface, PluginWidgets>,
+    popover_triggers: OverlayTriggers,
     logs_open: bool,
     settings: settings::PluginSettingsForm,
 }
@@ -90,20 +107,354 @@ struct PluginCard {
 #[derive(Default)]
 struct PluginWidgets {
     inputs: HashMap<SharedString, PluginInput>,
+    rendered_inputs: HashMap<SharedString, PluginInputKind>,
     tabs: HashMap<SharedString, String>,
     expanded: HashMap<SharedString, bool>,
+    scrolls: HashMap<SharedString, PluginScroll>,
     textareas: HashMap<SharedString, PluginTextarea>,
     selects: HashMap<SharedString, SelectChoice>,
     switches: HashMap<SharedString, (String, bool, bool)>,
+    checkboxes: HashMap<SharedString, (String, bool, bool)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PluginInputKind {
+    Input,
+    Textarea,
+}
+
+#[derive(Default)]
+struct PluginScroll {
+    handle: ScrollHandle,
+    laid_out_offset: Rc<Cell<Option<Pixels>>>,
+    browsing_history: bool,
 }
 
 struct PluginTextarea {
     rows: usize,
+    max_rows: usize,
     placeholder: String,
     action: String,
-    value: String,
+    declared: String,
+    revision: Option<u64>,
+    submit_on_enter: bool,
+    emit_on_change: bool,
     state: Entity<TextareaState>,
+    completions: Option<PluginTextareaCompletions>,
     _subscription: Subscription,
+}
+
+struct PluginTextareaCompletions {
+    menu: Rc<RefCell<PluginCompletionMenu>>,
+    _observers: [Subscription; 3],
+}
+
+#[derive(Default)]
+struct PluginCompletionMenu {
+    triggers: Vec<CompletionTrigger>,
+    token: Option<PluginCompletionToken>,
+    matches: Vec<usize>,
+    dismissed: bool,
+    selected: usize,
+    scroll: ScrollHandle,
+}
+
+#[derive(PartialEq, Eq)]
+struct PluginCompletionToken {
+    range: Range<usize>,
+    trigger: usize,
+    query: String,
+}
+
+#[derive(Clone, Copy)]
+enum PluginCompletionAction {
+    MoveUp,
+    MoveDown,
+    Dismiss,
+    Accept(Option<usize>),
+}
+
+impl PluginCompletionMenu {
+    fn refresh(&mut self, editor: &Entity<TextareaState>, window: &mut Window, cx: &mut App) {
+        let token = editor.update(cx, |input, cx| {
+            if !input.focus_handle(cx).is_focused(window)
+                || !input.selected_range().is_empty()
+                || input.marked_text_range(window, cx).is_some()
+            {
+                return None;
+            }
+            let text = input.value();
+            let cursor = input.cursor();
+            let before = &text[..cursor];
+            let start = before.rfind(char::is_whitespace).map_or(0, |offset| {
+                offset + before[offset..].chars().next().unwrap().len_utf8()
+            });
+            let word = &before[start..];
+            let (trigger, declaration) = self
+                .triggers
+                .iter()
+                .enumerate()
+                .filter(|(_, trigger)| {
+                    !trigger.trigger.is_empty() && word.starts_with(&trigger.trigger)
+                })
+                .max_by_key(|(_, trigger)| trigger.trigger.len())?;
+            let end = text[cursor..]
+                .find(char::is_whitespace)
+                .map_or(text.len(), |offset| cursor + offset);
+            Some(PluginCompletionToken {
+                range: start..end,
+                trigger,
+                query: word[declaration.trigger.len()..].to_owned(),
+            })
+        });
+        if self.token == token {
+            return;
+        }
+        self.token = token;
+        self.dismissed = false;
+        self.selected = 0;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.matches.clear();
+        if let Some(token) = &self.token {
+            let query = token.query.to_lowercase();
+            let score = |field: &str| {
+                let field = field.to_lowercase();
+                if field == query {
+                    Some(0)
+                } else if field.starts_with(&query) {
+                    Some(1)
+                } else {
+                    let mut letters = field.chars();
+                    query
+                        .chars()
+                        .all(|ch| letters.any(|letter| letter == ch))
+                        .then_some(2)
+                }
+            };
+            let mut matches: Vec<_> = self.triggers[token.trigger]
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    if query.is_empty() {
+                        return Some((0, index));
+                    }
+                    [
+                        Some(item.value.as_str()),
+                        Some(item.label.as_str()),
+                        item.detail.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(score)
+                    .min()
+                    .map(|score| (score, index))
+                })
+                .collect();
+            matches.sort_unstable();
+            self.matches
+                .extend(matches.into_iter().map(|(_, index)| index));
+        }
+    }
+
+    fn act(
+        &mut self,
+        action: PluginCompletionAction,
+        editor: &Entity<TextareaState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.refresh(editor, window, cx);
+        let Some(token) = self
+            .token
+            .as_ref()
+            .filter(|_| !self.dismissed && !self.matches.is_empty())
+        else {
+            return false;
+        };
+        let count = self.matches.len();
+        match action {
+            PluginCompletionAction::Dismiss => self.dismissed = true,
+            PluginCompletionAction::MoveDown | PluginCompletionAction::MoveUp => {
+                let step = if matches!(action, PluginCompletionAction::MoveDown) {
+                    1
+                } else {
+                    count - 1
+                };
+                self.selected = (self.selected + step) % count;
+                self.scroll.scroll_to_item(self.selected);
+            }
+            PluginCompletionAction::Accept(index) => {
+                let Some(index) = self.matches.get(index.unwrap_or(self.selected)) else {
+                    return false;
+                };
+                let trigger = &self.triggers[token.trigger];
+                let item = &trigger.items[*index];
+                editor.update(cx, |input, cx| {
+                    let text = input.value();
+                    let start = text[..token.range.start].encode_utf16().count();
+                    let len = text[token.range.clone()].encode_utf16().count();
+                    let suffix = if token.range.end == text.len() {
+                        " "
+                    } else {
+                        ""
+                    };
+                    input.replace_text_in_range(
+                        Some(start..start + len),
+                        &format!("{}{}{suffix}", trigger.trigger, item.value),
+                        window,
+                        cx,
+                    );
+                    input.focus(window, cx);
+                });
+                // 接受中间的词时，光标仍在触发词尾部，保持本次菜单关闭。
+                self.refresh(editor, window, cx);
+                self.dismissed = true;
+            }
+        }
+        true
+    }
+
+    fn popup(
+        &self,
+        window: &Window,
+        cx: &App,
+        popover_triggers: Option<OverlayTriggers>,
+        dispatch: impl Fn(PluginCompletionAction, &mut Window, &mut App) + Clone + 'static,
+    ) -> Option<Canvas<()>> {
+        let token = self
+            .token
+            .as_ref()
+            .filter(|_| !self.dismissed && !self.matches.is_empty())?;
+        let trigger = &self.triggers[token.trigger];
+        let palette = Palette::current(cx);
+        let mono = &cx.theme().mono_font_family;
+        let max_height = px(210.).min(window.viewport_size().height * 0.4);
+        let rows = v_flex()
+            .id("plugin-completion-rows")
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .children(self.matches.iter().enumerate().map(|(index, &item)| {
+                let item = &trigger.items[item];
+                let tint = tone_color(item.tone.as_deref(), cx);
+                let dispatch = dispatch.clone();
+                h_flex()
+                    .id(("plugin-completion", index))
+                    .debug_selector(|| format!("plugin-completion:{}", item.value))
+                    .role(Role::ListBoxOption)
+                    .aria_selected(index == self.selected)
+                    .min_w_0()
+                    .h(px(29.))
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .px_2()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(index == self.selected, |row| row.bg(palette.selection()))
+                    .hover(|row| row.bg(palette.selection()))
+                    .when_some(tint, |row, tint| {
+                        row.child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(tint))
+                    })
+                    .child(
+                        Label::new(item.label.clone())
+                            .text_sm()
+                            .font_medium()
+                            .text_color(palette.text_primary)
+                            .min_w_0()
+                            .max_w(relative(0.5))
+                            .truncate(),
+                    )
+                    .children(item.badge.as_ref().map(|badge| {
+                        Label::new(badge.clone())
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .min_w_0()
+                            .max_w(relative(0.26))
+                            .truncate()
+                            .px_1()
+                            .rounded(px(4.))
+                            .bg(palette.inset_bg)
+                    }))
+                    .child(div().flex_1())
+                    .when(item.value != item.label, |row| {
+                        row.child(
+                            Label::new(format!("{}{}", trigger.trigger, item.value))
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(palette.text_secondary)
+                                .min_w_0()
+                                .max_w(relative(0.38))
+                                .truncate(),
+                        )
+                    })
+                    .children(item.detail.as_ref().map(|detail| {
+                        Label::new(detail.clone())
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .min_w_0()
+                            .max_w(relative(0.36))
+                            .truncate()
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        dispatch(PluginCompletionAction::Accept(Some(index)), window, cx);
+                    })
+            }));
+        let title = trigger.title.clone();
+        Some(
+            canvas(
+                move |bounds, window, cx| {
+                    let viewport = window.viewport_size();
+                    let chrome = px(if title.is_some() { 36. } else { 10. });
+                    let above = bounds.top() - px(12.);
+                    let below = viewport.height - bounds.bottom() - px(12.);
+                    let open_above = above >= chrome + px(29.) || above >= below;
+                    let room = if open_above { above } else { below };
+                    let rows = rows.max_h(max_height.min((room - chrome).max(px(1.))));
+                    let width = bounds.size.width.min(px(super::READING_WIDTH));
+                    let mut popup = v_flex()
+                        .id("plugin-textarea-completions")
+                        .debug_selector(|| "plugin-textarea-completions".into())
+                        .role(Role::ListBox)
+                        .w(width)
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(palette.control_border)
+                        .bg(palette.surface_bg)
+                        .shadow_md()
+                        .occlude()
+                        .p_1()
+                        .children(title.map(|title| {
+                            h_flex().h(px(26.)).px_2().child(
+                                Label::new(title)
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                        }))
+                        .child(rows)
+                        .into_any_element();
+                    let size =
+                        popup.layout_as_root(viewport.map(AvailableSpace::Definite), window, cx);
+                    let y = if open_above {
+                        bounds.top() - size.height - px(6.)
+                    } else {
+                        bounds.bottom() + px(6.)
+                    };
+                    let origin = point(bounds.left(), y);
+                    if let Some(triggers) = popover_triggers {
+                        // 候选可伸出浮卡。把它登记为浮卡的关联点击区域。
+                        triggers.borrow_mut().push(Bounds::new(origin, size));
+                    }
+                    window.defer_draw(popup, origin, 3, None);
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
 }
 
 struct PluginInput {
@@ -126,6 +477,54 @@ pub(super) fn initial_panel_open(value: Option<&str>) -> bool {
 }
 
 impl TetherWindow {
+    fn install_completion_escape(&mut self, window_id: WindowId, cx: &mut Context<Self>) {
+        if self.plugins.completion_escape_installed {
+            return;
+        }
+        self.plugins.completion_escape_installed = true;
+        let weak_view = cx.weak_entity();
+        // 宿主的窗口级 Escape 先于编辑器 action。合并处理，让补全菜单先消费按键。
+        self._plugin_overlay_escape = cx.intercept_keystrokes(move |event, window, cx| {
+            if event.keystroke.key != "escape" || window.window_handle().window_id() != window_id {
+                return;
+            }
+            let _ = weak_view.update(cx, |view, cx| {
+                let dismissed = event
+                    .context_stack
+                    .iter()
+                    .any(|context| context.contains(PLUGIN_COMPLETION_CONTEXT))
+                    && view
+                        .plugins
+                        .cards
+                        .values()
+                        .flat_map(|card| card.widgets.values())
+                        .flat_map(|widgets| widgets.textareas.values())
+                        .any(|textarea| {
+                            textarea.completions.as_ref().is_some_and(|completions| {
+                                textarea.state.read(cx).focus_handle(cx).is_focused(window)
+                                    && completions.menu.borrow_mut().act(
+                                        PluginCompletionAction::Dismiss,
+                                        &textarea.state,
+                                        window,
+                                        cx,
+                                    )
+                            })
+                        });
+                if dismissed {
+                    cx.notify();
+                    cx.stop_propagation();
+                } else if view.plugins.dialog.is_none()
+                    && ((!view.plugins.popover_pinned && view.close_plugin_popover(cx))
+                        || (view.open_overlays.contains("plugin-right-panel")
+                            && !view.right_panel_menu_open()
+                            && view.set_plugin_panel_open(false, cx)))
+                {
+                    cx.stop_propagation();
+                }
+            });
+        });
+    }
+
     pub(super) fn attach_plugins(
         &mut self,
         startup: io::Result<PluginStartup>,
@@ -188,74 +587,164 @@ impl TetherWindow {
 
     fn sync_plugin_catalog(&mut self, catalog: PluginCatalog, cx: &mut Context<Self>) {
         self.plugins.sync(catalog);
-        if self
-            .plugins
-            .popover
-            .as_ref()
-            .is_some_and(|(id, _)| !self.plugins.cards.get(id).is_some_and(PluginCard::running))
-        {
+        if self.plugins.popover.as_ref().is_some_and(|(id, _)| {
+            !self
+                .plugins
+                .cards
+                .get(id)
+                .is_some_and(PluginCard::popover_available)
+        }) {
             self.close_plugin_popover(cx);
         }
         cx.notify();
     }
 
-    pub(super) fn plugin_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let selected = self.plugins.panel_plugin.as_ref();
-        let content: Vec<_> = self
+    pub(super) fn plugin_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let panels: Vec<_> = self
             .plugins
             .cards
-            .values_mut()
-            .filter(|card| selected.is_none_or(|id| id == &card.snapshot.manifest.id))
-            .filter_map(|card| {
-                let tree = card.render_slot(PluginSlot::RightPanel, window, cx)?;
-                let manifest = &card.snapshot.manifest;
-                let theme = cx.theme();
-                Some(
-                    v_flex()
-                        .id(SharedString::from(manifest.id.clone()))
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .gap_3()
-                        .p_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(theme.sidebar_border)
-                        .bg(theme.background)
-                        .child(
-                            h_flex().gap_2().child(
-                                Label::new(manifest.name.clone())
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_medium(),
-                            ),
-                        )
-                        .child(tree),
-                )
+            .iter()
+            .filter(|(_, card)| {
+                card.startup_enabled
+                    && card
+                        .snapshot
+                        .manifest
+                        .slots
+                        .contains(&PluginSlot::RightPanel)
             })
+            .map(|(id, _)| id.clone())
             .collect();
-        let empty = content.is_empty();
-        let theme = cx.theme();
+        let index = self
+            .plugins
+            .panel_plugin
+            .as_ref()
+            .and_then(|selected| panels.iter().position(|id| id == selected))
+            .or_else(|| match &self.view {
+                View::Plugin(active) => panels.iter().position(|id| id == active),
+                _ => None,
+            })
+            .or_else(|| (!panels.is_empty()).then_some(0));
+        // 插件可在 host.init 中打开面板，目录就绪前保留它选中的 ID。
+        if self.plugins.scan != 0 || index.is_some() {
+            self.plugins.panel_plugin = index.map(|index| panels[index].clone());
+        }
+        let card = index.and_then(|index| self.plugins.cards.get_mut(&panels[index]));
+        let title = card
+            .as_ref()
+            .map_or("插件面板", |card| &card.snapshot.manifest.name)
+            .to_owned();
+        let placeholder = if self.startup_error.is_some() || self.plugins.error.is_some() {
+            "插件宿主不可用"
+        } else if self.plugins.scan == 0 && card.is_none() {
+            "正在发现插件…"
+        } else {
+            match card.as_ref().map(|card| &card.snapshot.state) {
+                Some(PluginState::Crashed { .. }) => "插件面板不可用",
+                Some(_) => "正在加载面板…",
+                None => "暂无可用的插件面板",
+            }
+        };
+        let content = card.and_then(|card| {
+            card.render_slot(
+                PluginSlot::RightPanel,
+                &self.plugins.right_panel_triggers,
+                window,
+                cx,
+            )
+        });
         let palette = Palette::current(cx);
+        let count = panels.len();
+        let navigation = index.filter(|_| count > 1).map(|index| {
+            [
+                (
+                    (index + count - 1) % count,
+                    "plugin-panel-prev",
+                    "‹",
+                    "上一个面板",
+                ),
+                ((index + 1) % count, "plugin-panel-next", "›", "下一个面板"),
+            ]
+            .map(|(target, selector, glyph, label)| {
+                let plugin = panels[target].clone();
+                Button::new(selector)
+                    .debug_selector(move || selector.into())
+                    .ghost()
+                    .size(px(22.))
+                    .p_0()
+                    .text_color(palette.text_secondary)
+                    .child(glyph)
+                    .tooltip(label)
+                    .accessibility_label(label)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.plugins.panel_plugin = Some(plugin.clone());
+                        cx.notify();
+                    }))
+            })
+        });
+        let (next_mode, mode_label, mode_tooltip) = match self.plugins.right_panel_mode {
+            RightPanelMode::Overlay => (RightPanelMode::Docked, "停靠", "停靠右侧面板"),
+            RightPanelMode::Docked => (RightPanelMode::Overlay, "悬浮", "悬浮右侧面板"),
+        };
         v_flex()
+            .id("plugin-right-panel")
+            .debug_selector(|| "plugin-right-panel".into())
             .w(px(PLUGIN_PANEL_WIDTH))
             .flex_shrink_0()
-            .bg(palette.sidebar_bg)
             .border_l_1()
             .border_color(palette.hairline)
+            .bg(palette.sidebar_bg)
             .child(
                 h_flex()
                     .debug_selector(|| "plugin-panel-header".into())
                     .h(px(CHROME_TOP))
                     .flex_shrink_0()
-                    .px_4()
-                    .justify_between()
+                    .gap_1()
+                    .px_2()
                     .border_b_1()
                     .border_color(palette.hairline)
-                    .child(Label::new("插件面板").text_sm().font_semibold())
+                    .children(navigation.into_iter().flatten())
+                    .child(
+                        Label::new(title)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_medium(),
+                    )
+                    .when_some(index.filter(|_| count > 1), |header, index| {
+                        header.child(
+                            div()
+                                .debug_selector(|| "plugin-panel-position".into())
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(palette.text_secondary)
+                                .child(format!("{}/{count}", index + 1)),
+                        )
+                    })
+                    .child(
+                        Button::new("plugin-panel-mode")
+                            .debug_selector(|| "plugin-panel-mode".into())
+                            .ghost()
+                            .h(px(24.))
+                            .px_2()
+                            .text_xs()
+                            .flex_shrink_0()
+                            .child(mode_label)
+                            .tooltip(mode_tooltip)
+                            .accessibility_label(mode_tooltip)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.plugins.right_panel_mode = next_mode;
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         icon_button("close-plugin-panel", AppIcon::Close, "关闭插件面板")
+                            .debug_selector(|| "close-plugin-panel".into())
+                            .size(px(22.))
                             .text_color(palette.text_secondary)
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.set_plugin_panel_open(false, cx);
@@ -267,27 +756,29 @@ impl TetherWindow {
                     .id("plugin-content")
                     .flex_1()
                     .min_h_0()
-                    .px_4()
-                    .pb_4()
-                    .gap_3()
+                    .p_3()
                     .overflow_y_scroll()
-                    .children(content)
-                    .when(empty, |this| {
-                        this.child(
-                            Label::new(
-                                if self.startup_error.is_some() || self.plugins.error.is_some() {
-                                    "插件宿主不可用"
-                                } else if self.plugins.scan != 0 {
-                                    "暂无运行中的插件面板"
-                                } else {
-                                    "正在发现插件…"
-                                },
-                            )
+                    .child(content.unwrap_or_else(|| {
+                        Label::new(placeholder)
                             .text_sm()
-                            .text_color(theme.muted_foreground),
-                        )
-                    }),
+                            .text_color(palette.text_secondary)
+                            .into_any_element()
+                    })),
             )
+    }
+
+    fn plugin_slot_menu_open(&self, slot: PluginSlot, plugin: &str) -> bool {
+        let prefix = format!("plugin/{:?}/{plugin}/", Surface::Slot(slot));
+        self.open_overlays
+            .iter()
+            .any(|key| key.starts_with(&prefix))
+    }
+
+    pub(super) fn right_panel_menu_open(&self) -> bool {
+        self.plugins
+            .panel_plugin
+            .as_deref()
+            .is_some_and(|id| self.plugin_slot_menu_open(PluginSlot::RightPanel, id))
     }
 
     pub(super) fn plugin_status(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
@@ -353,11 +844,16 @@ impl TetherWindow {
         let tree = PluginRenderer {
             plugin,
             slot: surface,
+            fixed_main: false,
+            right_panel_triggers: &self.plugins.right_panel_triggers,
             widgets: card.widgets.entry(surface).or_default(),
             window,
             cx,
+            primary_foreground: None,
+            stretch_width: true,
+            popover_triggers: None,
         }
-        .node(&output.node, "root".into());
+        .root(&output.node);
         Some((
             output
                 .label
@@ -411,9 +907,21 @@ impl PluginCard {
         self.snapshot.state == PluginState::Running
     }
 
+    fn fixed_main(&self, slot: PluginSlot) -> bool {
+        slot == PluginSlot::MainView
+            && self
+                .snapshot
+                .manifest
+                .entries
+                .rail
+                .as_ref()
+                .is_some_and(|entry| entry.effective_main_layout() == MainLayout::Fixed)
+    }
+
     fn render_slot(
         &mut self,
         slot: PluginSlot,
+        right_panel_triggers: &OverlayTriggers,
         window: &mut Window,
         cx: &mut Context<TetherWindow>,
     ) -> Option<AnyElement> {
@@ -425,11 +933,16 @@ impl PluginCard {
             PluginRenderer {
                 plugin: &self.snapshot.manifest.id,
                 slot: Surface::Slot(slot),
+                fixed_main: self.fixed_main(slot),
+                right_panel_triggers,
                 widgets: self.widgets.entry(Surface::Slot(slot)).or_default(),
                 window,
                 cx,
+                primary_foreground: None,
+                stretch_width: true,
+                popover_triggers: (slot == PluginSlot::Popover).then_some(&self.popover_triggers),
             }
-            .node(root, "root".into()),
+            .root(root),
         )
     }
 }
@@ -474,6 +987,7 @@ impl PluginsState {
                         blocks: HashMap::new(),
                         snapshot,
                         widgets: BTreeMap::new(),
+                        popover_triggers: self.popover_triggers.clone(),
                         logs_open: false,
                         settings: settings::PluginSettingsForm::default(),
                     });
@@ -487,328 +1001,1104 @@ impl PluginsState {
     }
 }
 
+/// 记录触发控件的可见范围，沿用子元素的布局。
+pub(super) struct RightPanelTrigger {
+    child: AnyElement,
+    triggers: OverlayTriggers,
+}
+
+impl RightPanelTrigger {
+    pub(super) fn wrap(child: AnyElement, triggers: &OverlayTriggers) -> AnyElement {
+        Self {
+            child,
+            triggers: triggers.clone(),
+        }
+        .into_any()
+    }
+}
+
+impl IntoElement for RightPanelTrigger {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for RightPanelTrigger {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.triggers
+            .borrow_mut()
+            .push(bounds.intersect(&window.content_mask().bounds));
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
 struct PluginRenderer<'a, 'cx> {
     plugin: &'a str,
     slot: Surface,
+    fixed_main: bool,
+    right_panel_triggers: &'a OverlayTriggers,
     widgets: &'a mut PluginWidgets,
     window: &'a mut Window,
     cx: &'a mut Context<'cx, TetherWindow>,
+    primary_foreground: Option<Hsla>,
+    stretch_width: bool,
+    popover_triggers: Option<&'a OverlayTriggers>,
 }
 
 impl PluginRenderer<'_, '_> {
+    fn root(&mut self, node: &UiNode) -> AnyElement {
+        self.widgets.rendered_inputs.clear();
+        self.node(node, "root".into())
+    }
+
     fn node(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
-        let path = node
-            .key()
-            .map(|key| SharedString::from(format!("key/{key}")))
-            .unwrap_or(path);
-        let compact = self.slot == Surface::Slot(PluginSlot::Popover);
-        let theme = self.cx.theme();
+        let path = if let Some(key) = node.key() {
+            let path = SharedString::from(format!("key/{key}"));
+            let kind = match node {
+                UiNode::Input { .. } => Some(PluginInputKind::Input),
+                UiNode::Textarea { .. } => Some(PluginInputKind::Textarea),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                self.widgets.rendered_inputs.insert(path.clone(), kind);
+            }
+            path
+        } else {
+            path
+        };
         match node {
-            UiNode::Row { children, .. }
-            | UiNode::Column { children, .. }
-            | UiNode::Card { children, .. }
-            | UiNode::Section { children, .. } => {
-                let container = match node {
-                    UiNode::Row { .. } => h_flex().flex_wrap(),
-                    UiNode::Card {
-                        title,
-                        subtitle,
-                        tone,
-                        ..
-                    } => v_flex()
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(
-                            tone_color(tone.as_deref(), self.cx)
-                                .map_or(theme.border, |color| color.opacity(0.38)),
-                        )
-                        .children(
-                            title
-                                .as_ref()
-                                .map(|title| Label::new(title.clone()).text_sm().font_semibold()),
-                        )
-                        .children(subtitle.as_ref().map(|subtitle| {
-                            Label::new(subtitle.clone())
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                        })),
-                    UiNode::Section { title, .. } => v_flex()
-                        .pt_1()
-                        .child(Label::new(title.clone()).text_sm().font_semibold()),
-                    _ => v_flex(),
-                };
-                container
-                    .id(path.clone())
+            UiNode::Box { .. } => self.render_box(node, path),
+            UiNode::Row { .. } | UiNode::Column { .. } => self.render_stack(node, path),
+            UiNode::Card { .. } => self.render_card(node, path),
+            UiNode::Section { .. } => self.render_section(node, path),
+            UiNode::Grid { .. } => self.render_grid(node, path),
+            UiNode::List { .. } => self.render_list(node, path),
+            UiNode::Scroll { .. } => self.render_scroll(node, path),
+            UiNode::Collapsible { .. } => self.render_collapsible(node, path),
+            UiNode::Textarea { .. } => self.render_textarea(node, path),
+            UiNode::Tabs {
+                tabs, active_tab, ..
+            } => self.tabs(path, tabs, active_tab.as_deref()),
+            UiNode::Table { columns, rows, .. } => {
+                render_table(path, columns, rows, self.cx).into_any_element()
+            }
+            UiNode::LogList { entries, .. } => {
+                render_logs(path, entries.iter().cloned().map(Into::into), self.cx)
+                    .into_any_element()
+            }
+            UiNode::Select {
+                action_id,
+                options,
+                selected,
+                placeholder,
+                ..
+            } => self.select(
+                path,
+                action_id,
+                options,
+                selected.as_deref(),
+                placeholder.as_deref(),
+            ),
+            UiNode::Divider { .. }
+            | UiNode::Spacer { .. }
+            | UiNode::Text { .. }
+            | UiNode::Badge { .. }
+            | UiNode::Dot { .. }
+            | UiNode::Icon { .. }
+            | UiNode::Alert { .. }
+            | UiNode::Avatar { .. }
+            | UiNode::Spinner { .. }
+            | UiNode::Kbd { .. }
+            | UiNode::Link { .. } => self.render_display(node, path),
+            UiNode::Stat { .. }
+            | UiNode::Progress { .. }
+            | UiNode::KeyValue { .. }
+            | UiNode::Code { .. }
+            | UiNode::EmptyState { .. }
+            | UiNode::Markdown { .. } => self.render_data(node, path),
+            UiNode::Button { .. }
+            | UiNode::Checkbox { .. }
+            | UiNode::Input { .. }
+            | UiNode::Switch { .. }
+            | UiNode::Segmented { .. } => self.render_control(node, path),
+        }
+    }
+
+    fn compact(&self) -> bool {
+        self.slot == Surface::Slot(PluginSlot::Popover)
+    }
+
+    fn default_gap(&self) -> f32 {
+        if self.compact() {
+            6.
+        } else {
+            8.
+        }
+    }
+
+    fn render_children(&mut self, children: &[UiNode], path: &SharedString) -> Vec<AnyElement> {
+        self.render_aligned_children(children, path, true)
+    }
+
+    fn render_surface_children(
+        &mut self,
+        children: &[UiNode],
+        path: &SharedString,
+        background: Option<Hsla>,
+    ) -> Vec<AnyElement> {
+        let foreground = self.primary_foreground;
+        if background.is_some_and(|color| color.a == 1.) {
+            self.primary_foreground = None;
+        }
+        let rendered = self.render_children(children, path);
+        self.primary_foreground = foreground;
+        rendered
+    }
+
+    fn render_aligned_children(
+        &mut self,
+        children: &[UiNode],
+        path: &SharedString,
+        stretch_width: bool,
+    ) -> Vec<AnyElement> {
+        let previous = std::mem::replace(&mut self.stretch_width, stretch_width);
+        let children = children
+            .iter()
+            .enumerate()
+            .map(|(index, child)| self.node(child, format!("{path}/{index}").into()))
+            .collect();
+        self.stretch_width = previous;
+        children
+    }
+
+    #[inline(never)]
+    fn render_box(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+        let UiNode::Box {
+            children,
+            direction,
+            surface,
+            padding,
+            gap,
+            radius,
+            border,
+            accent_bar,
+            tone,
+            align,
+            justify,
+            wrap,
+            grow,
+            fit_content,
+            width,
+            min_width,
+            max_width,
+            min_height,
+            max_height,
+            action_id,
+            payload,
+            right_panel_trigger,
+            ..
+        } = node
+        else {
+            unreachable!()
+        };
+        let palette = Palette::current(self.cx);
+        let default_gap = self.default_gap();
+        let is_row = direction.as_deref() == Some("row");
+        let is_primary = surface.as_deref() == Some("primary");
+        let background = if is_primary {
+            Some(if palette.is_dark {
+                rgb(0x364685).into()
+            } else {
+                palette.accent
+            })
+        } else {
+            surface_color(surface.as_deref(), palette)
+        };
+        let foreground = self.primary_foreground;
+        let mut local_foreground = None;
+        if is_primary {
+            self.primary_foreground = tone_color(Some("on_primary"), self.cx);
+            local_foreground = self.primary_foreground;
+        } else if foreground.is_some() && background.is_some_and(|color| color.a == 1.) {
+            self.primary_foreground = None;
+            local_foreground = Some(palette.text_primary);
+        }
+        let rendered = self.render_aligned_children(
+            children,
+            &path,
+            !is_row && !matches!(align.as_deref(), Some("start" | "center" | "end")),
+        );
+        self.primary_foreground = foreground;
+        let padding = spacing_px(padding.as_deref(), 0.);
+        let has_accent_bar = *accent_bar == Some(true);
+        let fits_content = *fit_content == Some(true) && width.is_none();
+        let mut container = if is_row { h_flex() } else { v_flex() }
+            .id(path)
+            .debug_selector(|| "plugin-node:box".into())
+            .min_w_0()
+            .max_w_full()
+            .gap(spacing_px(gap.as_deref(), default_gap))
+            .p(padding)
+            .when(has_accent_bar, |el| el.pl(padding + px(7.)))
+            .rounded(radius_px(radius.as_deref(), 0.))
+            .when(is_row && *wrap == Some(true), |el| el.flex_wrap())
+            .when(*grow == Some(true), |el| {
+                el.flex_1().when(self.fixed_main, |el| el.min_h_0())
+            })
+            .when(fits_content && self.stretch_width, |el| el.self_start())
+            .when(
+                !fits_content && width.is_none() && max_width.is_some(),
+                |el| el.w_full(),
+            )
+            .when_some(*width, |el, w| el.w(px(w)).flex_shrink_0())
+            .when_some(*min_width, |el, w| el.min_w(px(w)))
+            .when_some(*max_width, |el, w| el.max_w(px(w)))
+            .when_some(*min_height, |el, h| el.min_h(px(h)))
+            .when_some(*max_height, |el, h| el.max_h(px(h)))
+            .when_some(background, |el, bg| el.bg(bg))
+            .when_some(local_foreground, |el, color| el.text_color(color))
+            .when(has_accent_bar, |el| {
+                let radius = radius_px(radius.as_deref(), 0.);
+                let color = tone_color(tone.as_deref(), self.cx).unwrap_or(palette.accent);
+                el.relative().child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            let clip = ContentMask {
+                                bounds: Bounds::new(
+                                    bounds.origin,
+                                    size(px(3.), bounds.size.height),
+                                ),
+                            };
+                            let corners =
+                                Corners::from(radius).clamp_radii_for_quad_size(bounds.size);
+                            window.with_content_mask(Some(clip), |window| {
+                                window.paint_quad(fill(bounds, color).corner_radii(corners));
+                            });
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
+            .when(*border == Some(true), |el| {
+                let color = tone_color(tone.as_deref(), self.cx)
+                    .map_or(palette.hairline, |c| c.opacity(0.42));
+                el.border_1().border_color(color)
+            });
+        container = apply_flex_alignment(container, align.as_deref(), justify.as_deref());
+        if let Some(action) = action_id.clone() {
+            let plugin = self.plugin.to_owned();
+            let slot = self.slot;
+            let payload = payload.clone().unwrap_or(Value::Null);
+            let hover = if is_primary {
+                background.unwrap_or(palette.accent).blend(palette.hover())
+            } else {
+                palette.hover()
+            };
+            container = container
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(self.cx.listener(move |view, _, _, cx| {
+                    view.plugin_action(
+                        &plugin,
+                        &action,
+                        payload.clone(),
+                        slot.origin(),
+                        |_| {},
+                        cx,
+                    );
+                }));
+        }
+        let container = container.children(rendered).into_any_element();
+        if action_id.is_some() && *right_panel_trigger {
+            RightPanelTrigger::wrap(container, self.right_panel_triggers)
+        } else {
+            container
+        }
+    }
+
+    #[inline(never)]
+    fn render_stack(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+        let default_gap = self.default_gap();
+        match node {
+            UiNode::Row {
+                children,
+                gap,
+                align,
+                justify,
+                wrap,
+                grow,
+                ..
+            } => {
+                let rendered = self.render_aligned_children(children, &path, false);
+                let mut container = h_flex()
+                    .id(path)
                     .min_w_0()
                     .max_w_full()
-                    .gap(if compact { px(6.) } else { px(8.) })
-                    .children(
-                        children.iter().enumerate().map(|(index, child)| {
-                            self.node(child, format!("{path}/{index}").into())
-                        }),
-                    )
-                    .into_any_element()
+                    .gap(spacing_px(gap.as_deref(), default_gap))
+                    .when(wrap.unwrap_or(true), |el| el.flex_wrap())
+                    .when(*grow == Some(true), |el| {
+                        el.flex_1().when(self.fixed_main, |el| el.min_h_0())
+                    });
+                container = apply_flex_alignment(container, align.as_deref(), justify.as_deref());
+                container.children(rendered).into_any_element()
             }
-            UiNode::Grid {
-                columns, children, ..
+            UiNode::Column {
+                children,
+                gap,
+                align,
+                justify,
+                grow,
+                ..
             } => {
-                let columns = usize::from(*columns);
-                v_flex()
-                    .id(path.clone())
-                    .debug_selector(|| "plugin-node:grid".into())
-                    .w_full()
-                    .min_w_0()
-                    .gap_2()
-                    .children(children.chunks(columns).enumerate().map(|(row, children)| {
-                        h_flex()
-                            .id(row)
-                            .items_stretch()
-                            .flex_wrap()
-                            .w_full()
-                            .gap_2()
-                            .children(children.iter().enumerate().map(|(index, child)| {
-                                div().flex_1().min_w(px(84.)).max_w_full().child(self.node(
-                                    child,
-                                    format!("{path}/{}", row * columns + index).into(),
-                                ))
-                            }))
-                    }))
-                    .into_any_element()
-            }
-            UiNode::List { items, .. } => {
-                let palette = Palette::current(self.cx);
-                v_flex()
+                let rendered = self.render_aligned_children(
+                    children,
+                    &path,
+                    !matches!(align.as_deref(), Some("start" | "center" | "end")),
+                );
+                let mut container = v_flex()
                     .id(path)
-                    .debug_selector(|| "plugin-node:list".into())
-                    .children(items.iter().map(|item| {
-                        let plugin = self.plugin.to_owned();
-                        let slot = self.slot;
-                        let payload = item.payload.clone().unwrap_or(Value::Null);
-                        h_flex()
-                            .id(SharedString::from(item.id.clone()))
-                            .px_2()
-                            .py_1()
-                            .gap_2()
-                            .rounded_md()
-                            .when(item.selected, |row| row.bg(palette.selection()))
-                            .children(
-                                item.icon
-                                    .as_deref()
-                                    .and_then(surfaces::plugin_icon)
-                                    .map(Icon::new),
-                            )
-                            .child(
-                                v_flex()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(Label::new(item.title.clone()).truncate())
-                                    .children(item.subtitle.as_ref().map(|text| {
-                                        Label::new(text.clone())
-                                            .text_xs()
-                                            .text_color(palette.text_secondary)
-                                    })),
-                            )
-                            .children(item.badge.as_ref().map(|b| pill(b.clone(), self.cx)))
-                            .when_some(item.action_id.clone(), |row, action| {
-                                row.cursor_pointer().on_click(self.cx.listener(
-                                    move |view, _, _, cx| {
-                                        view.plugin_action(
-                                            &plugin,
-                                            &action,
-                                            payload.clone(),
-                                            slot.origin(),
-                                            |_| {},
-                                            cx,
-                                        )
-                                    },
-                                ))
-                            })
-                    }))
-                    .into_any_element()
-            }
-            UiNode::Scroll {
-                direction,
-                max_height,
-                children,
-                ..
-            } => {
-                let horizontal = direction.as_deref() == Some("horizontal");
-                let layout = if horizontal {
-                    h_flex().id(path.clone()).overflow_x_scroll()
-                } else {
-                    v_flex().id(path.clone()).overflow_y_scroll()
-                };
-                layout
-                    .debug_selector(|| "plugin-node:scroll".into())
                     .min_w_0()
-                    .min_h_0()
-                    .when_some(*max_height, |el, h| el.max_h(px(h)))
-                    .children(
-                        children
-                            .iter()
-                            .enumerate()
-                            .map(|(i, c)| self.node(c, format!("{path}/{i}").into())),
-                    )
-                    .into_any_element()
+                    .max_w_full()
+                    .gap(spacing_px(gap.as_deref(), default_gap))
+                    .when(*grow == Some(true), |el| {
+                        el.flex_1().when(self.fixed_main, |el| el.min_h_0())
+                    });
+                container = apply_flex_alignment(container, align.as_deref(), justify.as_deref());
+                container.children(rendered).into_any_element()
             }
-            UiNode::Collapsible {
-                title,
-                badge,
-                default_open,
-                children,
-                ..
-            } => {
-                let open = self
-                    .widgets
-                    .expanded
-                    .get(&path)
-                    .copied()
-                    .unwrap_or(*default_open);
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn render_card(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+        let UiNode::Card {
+            title,
+            subtitle,
+            tone,
+            surface,
+            padding,
+            border,
+            action_id,
+            payload,
+            children,
+            ..
+        } = node
+        else {
+            unreachable!()
+        };
+        let palette = Palette::current(self.cx);
+        let default_gap = self.default_gap();
+        let bg = surface_color(Some(surface.as_deref().unwrap_or("surface")), palette);
+        let rendered = self.render_surface_children(children, &path, bg);
+        let theme = self.cx.theme();
+        let pad = spacing_px(padding.as_deref(), if self.compact() { 8. } else { 12. });
+        let mut card = v_flex()
+            .id(path)
+            .min_w_0()
+            .max_w_full()
+            .p(pad)
+            .gap(px(default_gap))
+            .rounded(px(9.))
+            .when_some(bg, |el, color| el.bg(color))
+            .when(border.unwrap_or(true), |el| {
+                el.border_1().border_color(
+                    tone_color(tone.as_deref(), self.cx)
+                        .map_or(palette.hairline, |color| color.opacity(0.42)),
+                )
+            })
+            .children(
+                title
+                    .as_ref()
+                    .map(|title| Label::new(title.clone()).text_sm().font_semibold()),
+            )
+            .children(subtitle.as_ref().map(|subtitle| {
+                Label::new(subtitle.clone())
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+            }));
+        if let Some(action) = action_id.clone() {
+            let plugin = self.plugin.to_owned();
+            let slot = self.slot;
+            let payload = payload.clone().unwrap_or(Value::Null);
+            card = card
+                .cursor_pointer()
+                .hover(|s| s.border_color(palette.control_border))
+                .on_click(self.cx.listener(move |view, _, _, cx| {
+                    view.plugin_action(
+                        &plugin,
+                        &action,
+                        payload.clone(),
+                        slot.origin(),
+                        |_| {},
+                        cx,
+                    );
+                }));
+        }
+        card.children(rendered).into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_section(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+        let UiNode::Section {
+            title,
+            surface,
+            icon,
+            badge,
+            tone,
+            padding,
+            children,
+            ..
+        } = node
+        else {
+            unreachable!()
+        };
+        let palette = Palette::current(self.cx);
+        let default_gap = self.default_gap();
+        let bg = surface_color(surface.as_deref(), palette);
+        let rendered = self.render_surface_children(children, &path, bg);
+        let accent = tone_color(tone.as_deref(), self.cx);
+        let pad = spacing_px(padding.as_deref(), if bg.is_some() { 10. } else { 0. });
+        let header = h_flex()
+            .items_center()
+            .gap_1p5()
+            .when(icon.as_deref() == Some("dot"), |row| {
+                row.child(
+                    div()
+                        .size(px(7.))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(accent.unwrap_or(palette.text_secondary)),
+                )
+            })
+            .when(icon.as_deref() != Some("dot"), |row| {
+                row.children(icon.as_deref().and_then(surfaces::plugin_icon).map(|i| {
+                    Icon::new(i)
+                        .size(px(13.))
+                        .flex_shrink_0()
+                        .text_color(accent.unwrap_or(palette.text_secondary))
+                }))
+            })
+            .child(
+                Label::new(title.clone())
+                    .text_sm()
+                    .font_semibold()
+                    .min_w_0()
+                    .truncate(),
+            )
+            .children(badge.as_ref().map(|b| {
+                Label::new(b.clone())
+                    .text_xs()
+                    .text_color(palette.text_secondary)
+            }));
+        v_flex()
+            .id(path)
+            .min_w_0()
+            .max_w_full()
+            .when(bg.is_none(), |el| el.pt_1())
+            .when_some(bg, |el, color| el.bg(color).rounded(px(10.)))
+            .p(pad)
+            .gap(px(default_gap))
+            .child(header)
+            .children(rendered)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_grid(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+        let UiNode::Grid {
+            columns,
+            children,
+            gap,
+            min_column_width,
+            ..
+        } = node
+        else {
+            unreachable!()
+        };
+        let rendered = self.render_children(children, &path);
+        let columns = usize::from(*columns);
+        let grid_gap = spacing_px(gap.as_deref(), 10.);
+        let min_w = min_column_width.unwrap_or(84.).max(40.);
+        let mut iter = rendered.into_iter();
+        let mut rows = Vec::new();
+        let mut row_idx = 0usize;
+        loop {
+            let chunk: Vec<AnyElement> = iter.by_ref().take(columns).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            rows.push(
+                h_flex()
+                    .id(row_idx)
+                    .items_stretch()
+                    .flex_wrap()
+                    .w_full()
+                    .gap(grid_gap)
+                    .children(
+                        chunk
+                            .into_iter()
+                            .map(|el| div().flex_1().min_w(px(min_w)).max_w_full().child(el)),
+                    ),
+            );
+            row_idx += 1;
+        }
+        v_flex()
+            .id(path)
+            .debug_selector(|| "plugin-node:grid".into())
+            .w_full()
+            .min_w_0()
+            .gap(grid_gap)
+            .children(rows)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_list(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+        let UiNode::List { items, .. } = node else {
+            unreachable!()
+        };
+        let palette = Palette::current(self.cx);
+        v_flex()
+            .id(path)
+            .debug_selector(|| "plugin-node:list".into())
+            .gap(px(2.))
+            .children(items.iter().map(|item| {
                 let plugin = self.plugin.to_owned();
                 let slot = self.slot;
-                let control = path.clone();
-                let button = Button::new("toggle")
-                    .ghost()
-                    .icon(Icon::new(if open {
-                        AppIcon::ChevronDown
-                    } else {
-                        AppIcon::ChevronRight
-                    }))
-                    .label(title.clone())
-                    .on_click(self.cx.listener(move |view, _, _, cx| {
-                        if let Some(widgets) = view.plugins.widgets_mut(&plugin, slot) {
-                            widgets.expanded.insert(control.clone(), !open);
-                            cx.notify();
-                        }
-                    }));
-                v_flex()
-                    .id(path.clone())
-                    .debug_selector(|| "plugin-node:collapsible".into())
-                    .child(
-                        h_flex()
-                            .child(button)
-                            .children(badge.as_ref().map(|b| pill(b.clone(), self.cx))),
-                    )
-                    .when(open, |el| {
-                        el.children(
-                            children
-                                .iter()
-                                .enumerate()
-                                .map(|(i, c)| self.node(c, format!("{path}/{i}").into())),
+                let payload = item.payload.clone().unwrap_or(Value::Null);
+                let item_tone = tone_color(item.tone.as_deref(), self.cx);
+                let is_dot = item.icon.as_deref() == Some("dot");
+                h_flex()
+                    .id(SharedString::from(item.id.clone()))
+                    .items_center()
+                    .px_2()
+                    .py_1p5()
+                    .gap_2()
+                    .rounded_md()
+                    .when(item.selected, |row| row.bg(palette.selection()))
+                    .when(is_dot, |row| {
+                        row.child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(item_tone.unwrap_or(palette.text_secondary)),
                         )
                     })
-                    .into_any_element()
-            }
-            UiNode::Textarea {
-                value,
-                action_id,
-                placeholder,
-                label,
-                rows,
-                ..
-            } => {
-                if self
-                    .widgets
-                    .textareas
-                    .get(&path)
-                    .is_some_and(|i| i.action != *action_id)
-                {
-                    self.widgets.textareas.remove(&path);
-                }
-                let rows = usize::from(rows.unwrap_or(3).max(1));
-                let placeholder = placeholder.as_deref().unwrap_or_default();
-                let input = self
-                    .widgets
-                    .textareas
-                    .entry(path.clone())
-                    .or_insert_with(|| {
-                        let state = self.cx.new(|cx| {
-                            TextareaState::new(self.window, cx)
-                                .auto_grow(rows, rows)
-                                .placeholder(placeholder.to_owned())
-                                .default_value(value.clone())
-                        });
-                        let plugin = self.plugin.to_owned();
-                        let slot = self.slot;
-                        let action = action_id.clone();
-                        let subscription =
-                            self.cx.subscribe(&state, move |view, input, event, cx| {
-                                if matches!(
-                                    event,
-                                    InputEvent::PressEnter {
-                                        secondary: true,
-                                        ..
-                                    } | InputEvent::Change
-                                ) {
-                                    view.plugin_action(
-                                        &plugin,
-                                        &action,
-                                        json!({"value": input.read(cx).value().as_str()}),
-                                        slot.origin(),
-                                        |_| {},
-                                        cx,
-                                    );
-                                }
-                            });
-                        PluginTextarea {
-                            rows,
-                            placeholder: placeholder.to_owned(),
-                            state,
-                            action: action_id.clone(),
-                            value: value.clone(),
-                            _subscription: subscription,
+                    .when(!is_dot, |row| {
+                        row.children(item.icon.as_deref().and_then(surfaces::plugin_icon).map(
+                            |icon| {
+                                Icon::new(icon)
+                                    .size(px(14.))
+                                    .flex_shrink_0()
+                                    .text_color(item_tone.unwrap_or(palette.text_secondary))
+                            },
+                        ))
+                    })
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .child(Label::new(item.title.clone()).text_sm().truncate())
+                            .children(item.subtitle.as_ref().map(|text| {
+                                Label::new(text.clone())
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(palette.text_secondary)
+                            })),
+                    )
+                    .children(item.badge.as_ref().map(|b| {
+                        let chip = pill(b.clone(), self.cx);
+                        if let Some(color) = item_tone {
+                            chip.bg(color.opacity(0.14)).text_color(color)
+                        } else {
+                            chip
                         }
-                    });
-                if input.rows != rows || input.placeholder != placeholder {
-                    input.rows = rows;
-                    input.placeholder = placeholder.to_owned();
-                    input.state.update(self.cx, |state, cx| {
-                        state.set_auto_grow(rows, rows, cx);
-                        state.set_placeholder(placeholder.to_owned(), self.window, cx);
-                    });
+                    }))
+                    .when_some(item.action_id.clone(), |row, action| {
+                        row.cursor_pointer()
+                            .when(!item.selected, |row| row.hover(|s| s.bg(palette.hover())))
+                            .on_click(self.cx.listener(move |view, _, _, cx| {
+                                view.plugin_action(
+                                    &plugin,
+                                    &action,
+                                    payload.clone(),
+                                    slot.origin(),
+                                    |_| {},
+                                    cx,
+                                )
+                            }))
+                    })
+            }))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_scroll(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+        let UiNode::Scroll {
+            direction,
+            max_height,
+            grow,
+            stick_to_bottom,
+            children,
+            ..
+        } = node
+        else {
+            unreachable!()
+        };
+        let rendered = self.render_children(children, &path);
+        let horizontal = direction.as_deref() == Some("horizontal");
+        let mut layout = if horizontal { h_flex() } else { v_flex() };
+        let handle = if !horizontal && *stick_to_bottom == Some(true) {
+            let scroll = self.widgets.scrolls.entry(path.clone()).or_default();
+            if let Some(previous) = scroll.laid_out_offset.get() {
+                let max = scroll.handle.max_offset().y;
+                let offset = scroll.handle.offset().y.clamp(-max, px(0.));
+                if offset == -max || (offset < previous && max + offset <= px(24.)) {
+                    scroll.browsing_history = false;
+                } else if offset > previous {
+                    // 连续的小幅上滑也要能离开底部。
+                    scroll.browsing_history = true;
                 }
-                if input.value != *value {
-                    input.value.clone_from(value);
-                    if input.state.read(self.cx).value().as_str() != value {
-                        input.state.update(self.cx, |state, cx| {
-                            state.set_value(value.clone(), self.window, cx)
-                        });
+            }
+            if !scroll.browsing_history {
+                // GPUI 在预绘制时按新内容高度应用贴底请求。
+                scroll.handle.scroll_to_bottom();
+            }
+            let handle = scroll.handle.clone();
+            let laid_out_offset = scroll.laid_out_offset.clone();
+            layout = layout.on_children_prepainted(move |_, _, _| {
+                laid_out_offset.set(Some(handle.offset().y));
+            });
+            Some(scroll.handle.clone())
+        } else {
+            self.widgets.scrolls.remove(&path);
+            None
+        };
+        let layout = layout.id(path);
+        let layout = if horizontal {
+            layout.overflow_x_scroll()
+        } else {
+            layout.overflow_y_scroll()
+        };
+        layout
+            .debug_selector(|| "plugin-node:scroll".into())
+            .min_w_0()
+            .min_h_0()
+            .when(*grow == Some(true), |el| el.flex_1())
+            .when_some(*max_height, |el, h| el.max_h(px(h)))
+            .when_some(handle, |el, handle| el.track_scroll(&handle))
+            .children(rendered)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_collapsible(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+        let UiNode::Collapsible {
+            title,
+            badge,
+            default_open,
+            tone,
+            icon,
+            children,
+            ..
+        } = node
+        else {
+            unreachable!()
+        };
+        let open = self
+            .widgets
+            .expanded
+            .get(&path)
+            .copied()
+            .unwrap_or(*default_open);
+        let rendered = if open {
+            self.render_children(children, &path)
+        } else {
+            Vec::new()
+        };
+        let palette = Palette::current(self.cx);
+        let plugin = self.plugin.to_owned();
+        let slot = self.slot;
+        let control = path.clone();
+        let accent = tone_color(tone.as_deref(), self.cx);
+        let button = Button::new("toggle")
+            .ghost()
+            .small()
+            .icon(Icon::new(if open {
+                AppIcon::ChevronDown
+            } else {
+                AppIcon::ChevronRight
+            }))
+            .label(title.clone())
+            .on_click(self.cx.listener(move |view, _, _, cx| {
+                if let Some(widgets) = view.plugins.widgets_mut(&plugin, slot) {
+                    widgets.expanded.insert(control.clone(), !open);
+                    cx.notify();
+                }
+            }));
+        v_flex()
+            .id(path)
+            .debug_selector(|| "plugin-node:collapsible".into())
+            .gap_1()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(icon.as_deref() == Some("dot"), |row| {
+                        row.child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(accent.unwrap_or(palette.text_secondary)),
+                        )
+                    })
+                    .when(icon.as_deref() != Some("dot"), |row| {
+                        row.children(icon.as_deref().and_then(surfaces::plugin_icon).map(|i| {
+                            Icon::new(i)
+                                .size(px(13.))
+                                .flex_shrink_0()
+                                .text_color(accent.unwrap_or(palette.text_secondary))
+                        }))
+                    })
+                    .child(button)
+                    .children(badge.as_ref().map(|b| pill(b.clone(), self.cx))),
+            )
+            .children(rendered)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_textarea(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+        let UiNode::Textarea {
+            value,
+            action_id,
+            placeholder,
+            label,
+            rows,
+            max_rows,
+            submit_on_enter,
+            emit_on_change,
+            revision,
+            borderless,
+            completions,
+            ..
+        } = node
+        else {
+            unreachable!()
+        };
+        if self
+            .widgets
+            .textareas
+            .get(&path)
+            .is_some_and(|i| i.action != *action_id)
+        {
+            self.widgets.textareas.remove(&path);
+        }
+        let rows = usize::from(rows.unwrap_or(3).max(1));
+        let max_rows = max_rows.map_or(rows, usize::from).max(rows);
+        let submit_on_enter = submit_on_enter.unwrap_or(false);
+        let emit_on_change = emit_on_change.unwrap_or(true);
+        let placeholder = placeholder.as_deref().unwrap_or_default();
+        let input = self
+            .widgets
+            .textareas
+            .entry(path.clone())
+            .or_insert_with(|| {
+                let state = self.cx.new(|cx| {
+                    TextareaState::new(self.window, cx)
+                        .auto_grow(rows, max_rows)
+                        .submit_on_enter(submit_on_enter)
+                        .placeholder(placeholder.to_owned())
+                        .default_value(value.clone())
+                });
+                let plugin = self.plugin.to_owned();
+                let slot = self.slot;
+                let action = action_id.clone();
+                let input_path = path.clone();
+                let subscription = self.cx.subscribe_in(
+                    &state,
+                    self.window,
+                    move |view, input, event, window, cx| {
+                        let Some(textarea) = view
+                            .plugins
+                            .widgets_mut(&plugin, slot)
+                            .and_then(|widgets| widgets.textareas.get(&input_path))
+                        else {
+                            return;
+                        };
+                        if textarea.completions.is_some() && matches!(event, InputEvent::Change) {
+                            cx.notify();
+                        }
+                        let submit = match event {
+                            InputEvent::PressEnter { secondary, shift }
+                                if textarea.submit_on_enter && (*secondary || !shift) =>
+                            {
+                                if input.update(cx, |input, cx| {
+                                    input.marked_text_range(window, cx).is_some()
+                                }) {
+                                    return;
+                                }
+                                true
+                            }
+                            InputEvent::PressEnter {
+                                secondary: true, ..
+                            } => false,
+                            InputEvent::Change if textarea.emit_on_change => false,
+                            _ => return,
+                        };
+                        let value = input.read(cx).value();
+                        view.plugin_action(
+                            &plugin,
+                            &action,
+                            if submit {
+                                json!({"value": value.as_str(), "trigger": "submit"})
+                            } else {
+                                json!({"value": value.as_str()})
+                            },
+                            slot.origin(),
+                            |_| {},
+                            cx,
+                        );
+                    },
+                );
+                PluginTextarea {
+                    rows,
+                    max_rows,
+                    placeholder: placeholder.to_owned(),
+                    state,
+                    action: action_id.clone(),
+                    declared: value.clone(),
+                    revision: *revision,
+                    submit_on_enter,
+                    emit_on_change,
+                    completions: None,
+                    _subscription: subscription,
+                }
+            });
+        if input.rows != rows || input.max_rows != max_rows {
+            input.rows = rows;
+            input.max_rows = max_rows;
+            input.state.update(self.cx, |state, cx| {
+                state.set_auto_grow(rows, max_rows, cx);
+            });
+        }
+        if input.placeholder != placeholder {
+            input.placeholder = placeholder.to_owned();
+            input.state.update(self.cx, |state, cx| {
+                state.set_placeholder(placeholder.to_owned(), self.window, cx);
+            });
+        }
+        if input.submit_on_enter != submit_on_enter {
+            input.submit_on_enter = submit_on_enter;
+            input.state.update(self.cx, |state, cx| {
+                state.set_submit_on_enter(submit_on_enter, cx);
+            });
+        }
+        input.emit_on_change = emit_on_change;
+        if input.revision != *revision
+            || (input.declared != *value && input.state.read(self.cx).value().as_str() != value)
+        {
+            input.state.update(self.cx, |state, cx| {
+                state.set_value(value.clone(), self.window, cx);
+            });
+        }
+        if input.declared != *value {
+            input.declared.clone_from(value);
+        }
+        input.revision = *revision;
+        let textarea = Textarea::new(&input.state)
+            .w_full()
+            .when(*borderless == Some(true), |el| {
+                el.appearance(false).bordered(false)
+            });
+        let field = v_flex()
+            .id(path)
+            .debug_selector(|| "plugin-node:textarea".into())
+            .when(submit_on_enter, |field| {
+                field.on_action(|action: &Enter, _, cx| {
+                    if action.secondary || !action.shift {
+                        // Textarea 已发出提交事件，消费按键以避免系统再插入换行。
+                        cx.stop_propagation();
+                    }
+                })
+            })
+            .children(label.clone().map(Label::new));
+        let Some(triggers) = completions.as_ref().filter(|triggers| !triggers.is_empty()) else {
+            input.completions = None;
+            return field.child(textarea).into_any_element();
+        };
+        let completions = input.completions.get_or_insert_with(|| {
+            let focus = input.state.read(self.cx).focus_handle(self.cx);
+            self.cx.defer_in(self.window, |view, window, cx| {
+                view.install_completion_escape(window.window_handle().window_id(), cx);
+            });
+            PluginTextareaCompletions {
+                menu: Rc::default(),
+                _observers: [
+                    self.cx
+                        .on_focus(&focus, self.window, |_, _, cx| cx.notify()),
+                    self.cx.on_blur(&focus, self.window, |_, _, cx| cx.notify()),
+                    self.cx.observe(&input.state, |_, _, cx| cx.notify()),
+                ],
+            }
+        });
+        let dispatch = {
+            let state = input.state.clone();
+            let menu = completions.menu.clone();
+            let view = self.cx.weak_entity();
+            move |action, window: &mut Window, cx: &mut App| {
+                if menu.borrow_mut().act(action, &state, window, cx) {
+                    cx.stop_propagation();
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                }
+            }
+        };
+        let popup = {
+            let mut menu = completions.menu.borrow_mut();
+            if menu.triggers != *triggers {
+                menu.triggers.clone_from(triggers);
+                menu.token = None;
+            }
+            menu.refresh(&input.state, self.window, self.cx);
+            menu.popup(
+                self.window,
+                self.cx,
+                self.popover_triggers.cloned(),
+                dispatch.clone(),
+            )
+        };
+        field
+            .key_context(PLUGIN_COMPLETION_CONTEXT)
+            .capture_action({
+                let dispatch = dispatch.clone();
+                move |_: &MoveUp, window, cx| dispatch(PluginCompletionAction::MoveUp, window, cx)
+            })
+            .capture_action({
+                let dispatch = dispatch.clone();
+                move |_: &MoveDown, window, cx| {
+                    dispatch(PluginCompletionAction::MoveDown, window, cx)
+                }
+            })
+            .capture_action({
+                let dispatch = dispatch.clone();
+                move |_: &Escape, window, cx| dispatch(PluginCompletionAction::Dismiss, window, cx)
+            })
+            .capture_action({
+                let dispatch = dispatch.clone();
+                move |action: &Enter, window, cx| {
+                    if !action.shift && !action.secondary {
+                        dispatch(PluginCompletionAction::Accept(None), window, cx);
                     }
                 }
-                v_flex()
-                    .id(path)
-                    .debug_selector(|| "plugin-node:textarea".into())
-                    .children(label.clone().map(Label::new))
-                    .child(Textarea::new(&input.state).w_full())
-                    .into_any_element()
-            }
+            })
+            .capture_action(move |_: &IndentInline, window, cx| {
+                dispatch(PluginCompletionAction::Accept(None), window, cx);
+            })
+            .child(div().relative().w_full().child(textarea).children(popup))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_display(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+        let theme = self.cx.theme();
+        let palette = Palette::current(self.cx);
+        match node {
             UiNode::Divider { .. } => div()
                 .id(path)
                 .w_full()
                 .h(px(1.))
                 .bg(theme.border)
                 .into_any_element(),
-            UiNode::Spacer { size, .. } => div()
-                .id(path)
-                .flex_shrink_0()
-                .size(px(match size.as_deref() {
-                    Some("xs") => 4.,
-                    Some("md") => 12.,
-                    Some("lg") => 20.,
-                    _ => 8.,
-                }))
-                .into_any_element(),
+            UiNode::Spacer { size, .. } => {
+                if size.as_deref() == Some("flex") {
+                    div().id(path).flex_1().into_any_element()
+                } else {
+                    div()
+                        .id(path)
+                        .flex_shrink_0()
+                        .size(px(match size.as_deref() {
+                            Some("xs") => 4.,
+                            Some("md") => 12.,
+                            Some("lg") => 20.,
+                            _ => 8.,
+                        }))
+                        .into_any_element()
+                }
+            }
             UiNode::Text {
-                value, tone, style, ..
+                value,
+                tone,
+                style,
+                truncate,
+                align,
+                ..
             } => {
                 let text = Label::new(value.clone())
                     .id(path)
                     .min_w_0()
                     .max_w_full()
-                    .when_some(tone_color(tone.as_deref(), self.cx), |text, color| {
-                        text.text_color(color)
-                    });
+                    // Stretch the text leaf to the label's resolved width so GPUI
+                    // can measure the ellipsis after the surrounding row shrinks.
+                    .when(*truncate == Some(true), |text| {
+                        text.flex().flex_col().truncate()
+                    })
+                    .when(align.as_deref() == Some("center"), |text| {
+                        text.text_center()
+                    })
+                    .when(align.as_deref() == Some("right"), |text| text.text_right())
+                    .when_some(
+                        tone_color(tone.as_deref(), self.cx).or(self.primary_foreground),
+                        |text, color| text.text_color(color),
+                    );
                 match style.as_deref() {
                     Some("heading") => text.text_size(px(18.)).font_semibold(),
                     Some("title") => text.text_base().font_semibold(),
@@ -820,26 +2110,288 @@ impl PluginRenderer<'_, '_> {
                 .into_any_element()
             }
             UiNode::Badge {
-                label, tone, icon, ..
-            } => h_flex()
+                label,
+                tone,
+                icon,
+                dot,
+                ..
+            } => {
+                let color = tone_color(tone.as_deref(), self.cx);
+                let fg = color.unwrap_or(palette.text_secondary);
+                h_flex()
+                    .id(path)
+                    .max_w_full()
+                    .min_w_0()
+                    .self_start()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .h(px(21.))
+                    .rounded(px(6.))
+                    .bg(color.unwrap_or(theme.muted_foreground).opacity(0.14))
+                    .text_color(fg)
+                    .when(*dot == Some(true), |row| {
+                        row.child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(fg))
+                    })
+                    .children(
+                        icon.as_deref().and_then(surfaces::plugin_icon).map(|icon| {
+                            Icon::new(icon).size(px(12.)).flex_shrink_0().text_color(fg)
+                        }),
+                    )
+                    .child(
+                        Label::new(label.clone())
+                            .text_xs()
+                            .text_color(fg)
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .into_any_element()
+            }
+            UiNode::Dot { tone, size, .. } => {
+                let diameter = size.unwrap_or(7.).clamp(4., 18.);
+                div()
+                    .id(path)
+                    .debug_selector(|| "plugin-node:dot".into())
+                    .size(px(diameter))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(tone_color(tone.as_deref(), self.cx).unwrap_or(palette.text_secondary))
+                    .into_any_element()
+            }
+            UiNode::Icon {
+                name, tone, size, ..
+            } => {
+                let icon = surfaces::plugin_icon(name).unwrap_or(AppIcon::Blocks);
+                let px_size = size.unwrap_or(14.).clamp(10., 32.);
+                div()
+                    .id(path)
+                    .debug_selector(|| "plugin-node:icon".into())
+                    .flex_shrink_0()
+                    .child(
+                        Icon::new(icon).size(px(px_size)).text_color(
+                            tone_color(tone.as_deref(), self.cx)
+                                .or(self.primary_foreground)
+                                .unwrap_or(palette.text_secondary),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            UiNode::Alert {
+                message,
+                title,
+                tone,
+                banner,
+                ..
+            } => {
+                let mut alert = match tone.as_deref() {
+                    Some("success") => Alert::success(path.clone(), message.clone()),
+                    Some("warning") => Alert::warning(path.clone(), message.clone()),
+                    Some("danger" | "error") => Alert::error(path.clone(), message.clone()),
+                    _ => Alert::info(path.clone(), message.clone()),
+                };
+                if let Some(title) = title.clone() {
+                    alert = alert.title(title);
+                }
+                if *banner == Some(true) {
+                    alert = alert.banner();
+                }
+                div()
+                    .debug_selector(|| "plugin-node:alert".into())
+                    .w_full()
+                    .min_w_0()
+                    .child(alert)
+                    .into_any_element()
+            }
+            UiNode::Avatar {
+                name,
+                size,
+                overlap,
+                tone,
+                ..
+            } => {
+                let wrapper = div()
+                    .id(path)
+                    .debug_selector(|| "plugin-node:avatar".into())
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .rounded_full();
+                if let Some(color) = tone_color(tone.as_deref(), self.cx) {
+                    let (diameter, text_size, overlap_margin) = match size.as_deref() {
+                        Some("xs") => (20., 9.5, -2.),
+                        Some("md") => (48., 14., -4.),
+                        Some("lg") => (80., 30., -6.),
+                        _ => (28., 11.5, -4.),
+                    };
+                    let mut words = name.split_whitespace();
+                    let mut first_word = words.next().unwrap_or_default().chars();
+                    let first = first_word.next();
+                    let second = words
+                        .next()
+                        .and_then(|word| word.chars().next())
+                        .or_else(|| first_word.next());
+                    let initials: String = first
+                        .into_iter()
+                        .chain(second.filter(|ch| {
+                            size.as_deref() != Some("xs")
+                                || (first.is_some_and(|ch| ch.is_ascii()) && ch.is_ascii())
+                        }))
+                        .flat_map(char::to_uppercase)
+                        .collect();
+                    let foreground = if !palette.is_dark
+                        && matches!(tone.as_deref(), Some("brain" | "warning" | "danger"))
+                    {
+                        Hsla { l: 0.34, ..color }
+                    } else {
+                        color
+                    };
+                    return wrapper
+                        .role(Role::Image)
+                        .aria_label(name.clone())
+                        .when(*overlap == Some(true), |el| {
+                            el.ml(px(overlap_margin)).p(px(1.5)).bg(palette.canvas_bg)
+                        })
+                        .child(
+                            h_flex()
+                                .size(px(diameter))
+                                .justify_center()
+                                .rounded_full()
+                                .bg(color.opacity(0.18))
+                                .text_color(foreground)
+                                .text_size(px(text_size))
+                                .font_semibold()
+                                .when(initials.is_empty(), |el| {
+                                    el.child(Icon::new(IconName::User).size(px(text_size)))
+                                })
+                                .when(!initials.is_empty(), |el| el.child(initials)),
+                        )
+                        .into_any_element();
+                }
+                let mut avatar = Avatar::new();
+                if size.as_deref() == Some("xs") {
+                    let mut words = name.split_whitespace();
+                    let mut chars = words.next().unwrap_or_default().chars();
+                    if let Some(first) = chars.next() {
+                        let second = words
+                            .next()
+                            .and_then(|word| word.chars().next())
+                            .or_else(|| chars.next());
+                        let mut initials = first.to_uppercase().take(1).collect::<String>();
+                        if first.is_ascii() {
+                            initials.extend(second.filter(char::is_ascii));
+                        }
+                        avatar = avatar.name(initials);
+                    }
+                } else {
+                    avatar = avatar.name(name.clone());
+                }
+                let avatar = match size.as_deref() {
+                    Some("xs") => avatar.xsmall(),
+                    Some("lg") => avatar.large(),
+                    Some("md") => avatar,
+                    _ => avatar.small(),
+                };
+                wrapper
+                    .when(*overlap == Some(true), |el| el.ml(px(-2.)))
+                    .child(avatar)
+                    .into_any_element()
+            }
+            UiNode::Spinner {
+                label, tone, size, ..
+            } => {
+                let mut spinner = Spinner::new();
+                if let Some(color) = tone_color(tone.as_deref(), self.cx) {
+                    spinner = spinner.color(color);
+                }
+                let spinner = match size.as_deref() {
+                    Some("xs") => spinner.xsmall(),
+                    Some("lg") => spinner.large(),
+                    Some("md") => spinner,
+                    _ => spinner.small(),
+                };
+                h_flex()
+                    .id(path)
+                    .debug_selector(|| "plugin-node:spinner".into())
+                    .items_center()
+                    .gap_1p5()
+                    .child(spinner)
+                    .children(label.as_ref().map(|text| {
+                        Label::new(text.clone())
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                    }))
+                    .into_any_element()
+            }
+            UiNode::Kbd { keys, .. } => h_flex()
                 .id(path)
-                .max_w_full()
-                .min_w_0()
+                .debug_selector(|| "plugin-node:kbd".into())
                 .self_start()
-                .gap_1()
-                .px_2()
-                .h(px(22.))
-                .rounded(px(6.))
-                .bg(tone_color(tone.as_deref(), self.cx)
-                    .unwrap_or(theme.muted_foreground)
-                    .opacity(0.12))
-                .children(
-                    icon.as_deref()
-                        .and_then(surfaces::plugin_icon)
-                        .map(|icon| Icon::new(icon).size(px(12.)).flex_shrink_0()),
+                .items_center()
+                .px_1p5()
+                .h(px(20.))
+                .rounded(px(5.))
+                .bg(palette.inset_bg)
+                .border_1()
+                .border_color(palette.control_border)
+                .child(
+                    Label::new(keys.clone())
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(palette.text_secondary),
                 )
-                .child(Label::new(label.clone()).text_xs().min_w_0().truncate())
                 .into_any_element(),
+            UiNode::Link {
+                label,
+                action_id,
+                payload,
+                url,
+                tone,
+                ..
+            } => {
+                let color = tone_color(tone.as_deref(), self.cx).unwrap_or(palette.accent);
+                let plugin = self.plugin.to_owned();
+                let slot = self.slot;
+                let action = action_id.clone();
+                let payload = payload.clone().unwrap_or(Value::Null);
+                let safe_url = url
+                    .as_deref()
+                    .and_then(|u| url::Url::parse(u).ok())
+                    .filter(|u| matches!(u.scheme(), "http" | "https"))
+                    .map(|u| u.to_string());
+                h_flex()
+                    .id(path)
+                    .debug_selector(|| "plugin-node:link".into())
+                    .self_start()
+                    .cursor_pointer()
+                    .child(
+                        Label::new(label.clone())
+                            .text_xs()
+                            .font_medium()
+                            .text_color(color),
+                    )
+                    .on_click(self.cx.listener(move |view, _, _, cx| {
+                        if let Some(action) = &action {
+                            view.plugin_action(
+                                &plugin,
+                                action,
+                                payload.clone(),
+                                slot.origin(),
+                                |_| {},
+                                cx,
+                            );
+                        } else if let Some(url) = &safe_url {
+                            cx.open_url(url);
+                        }
+                    }))
+                    .into_any_element()
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn render_data(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+        let theme = self.cx.theme();
+        match node {
             UiNode::Stat {
                 label,
                 value,
@@ -1007,44 +2559,167 @@ impl PluginRenderer<'_, '_> {
                         }),
                 )
                 .into_any_element(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn render_control(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+        let compact = self.compact();
+        let palette = Palette::current(self.cx);
+        match node {
             UiNode::Button {
                 label,
                 action_id,
                 payload,
+                include_input_keys,
                 disabled,
                 tone,
+                icon,
+                size,
+                full_width,
+                right_panel_trigger,
                 ..
             } => {
                 let slot = self.slot;
                 let payload = payload.clone().unwrap_or(Value::Null);
+                let input_keys = include_input_keys.clone().unwrap_or_default();
                 let plugin = self.plugin.to_owned();
                 let action_id = action_id.clone();
-                Button::new(path)
-                    .outline()
-                    .small()
+                let disabled = disabled.unwrap_or(false);
+                let mut button = Button::new(path)
                     .min_w_0()
                     .max_w_full()
-                    .self_start()
-                    .when(compact, |button| button.xsmall())
-                    .when(tone.as_deref() == Some("primary"), |button| {
-                        button.primary()
-                    })
-                    .when(tone.as_deref() == Some("danger"), |button| button.danger())
-                    .when(tone.as_deref() == Some("ghost"), |button| button.ghost())
-                    .disabled(disabled.unwrap_or(false))
+                    .disabled(disabled)
                     .tooltip(label.clone())
-                    .accessibility_label(label.clone())
+                    .accessibility_label(label.clone());
+                button = match tone.as_deref() {
+                    Some("primary") => button.primary(),
+                    Some("secondary") => button.secondary(),
+                    Some("danger") => button.danger(),
+                    Some("success") => button.success(),
+                    Some("warning") => button.warning(),
+                    Some("info") => button.info(),
+                    Some("ghost") => button.ghost(),
+                    _ => button.outline(),
+                };
+                button = match size.as_deref() {
+                    Some("xs") => button.xsmall(),
+                    Some("md") => button,
+                    _ if compact => button.xsmall(),
+                    _ => button.small(),
+                };
+                button = if *full_width == Some(true) {
+                    button.w_full()
+                } else {
+                    button.self_start()
+                };
+                if let Some(icon) = icon.as_deref().and_then(surfaces::plugin_icon) {
+                    button = button.icon(Icon::new(icon).size(px(13.)));
+                }
+                let button = button
                     .child(Label::new(label.clone()).min_w_0().truncate())
                     .on_click(self.cx.listener(move |view, _, _, cx| {
-                        view.plugin_action(
-                            &plugin,
-                            &action_id,
-                            payload.clone(),
-                            slot.origin(),
-                            |_| {},
-                            cx,
-                        );
+                        let mut payload = payload.clone();
+                        if !input_keys.is_empty() {
+                            let mut inputs = serde_json::Map::new();
+                            if let Some(widgets) = view
+                                .plugins
+                                .cards
+                                .get(&plugin)
+                                .and_then(|card| card.widgets.get(&slot))
+                            {
+                                for key in &input_keys {
+                                    let path = SharedString::from(format!("key/{key}"));
+                                    let value = match widgets.rendered_inputs.get(&path) {
+                                        Some(PluginInputKind::Input) => {
+                                            widgets.inputs[&path].state.read(cx).value()
+                                        }
+                                        Some(PluginInputKind::Textarea) => {
+                                            widgets.textareas[&path].state.read(cx).value()
+                                        }
+                                        None => continue,
+                                    };
+                                    inputs.insert(key.clone(), Value::String(value.to_string()));
+                                }
+                            }
+                            payload = match payload {
+                                Value::Object(mut object) => {
+                                    object.insert("inputs".into(), Value::Object(inputs));
+                                    Value::Object(object)
+                                }
+                                Value::Null => json!({"inputs": inputs}),
+                                value => json!({"value": value, "inputs": inputs}),
+                            };
+                        }
+                        view.plugin_action(&plugin, &action_id, payload, slot.origin(), |_| {}, cx);
                     }))
+                    .into_any_element();
+                if *right_panel_trigger && !disabled {
+                    RightPanelTrigger::wrap(button, self.right_panel_triggers)
+                } else {
+                    button
+                }
+            }
+            UiNode::Checkbox {
+                label,
+                checked,
+                action_id,
+                payload,
+                disabled,
+                ..
+            } => {
+                let declared = *checked;
+                let local = self
+                    .widgets
+                    .checkboxes
+                    .get(&path)
+                    .filter(|(action, previous, _)| action == action_id && *previous == declared)
+                    .map(|(_, _, value)| *value);
+                if local.is_none() {
+                    self.widgets.checkboxes.remove(&path);
+                }
+                let plugin = self.plugin.to_owned();
+                let action = action_id.clone();
+                let slot = self.slot;
+                let extra = payload.clone();
+                div()
+                    .id(path.clone())
+                    .debug_selector(|| "plugin-node:checkbox".into())
+                    .child(
+                        Checkbox::new("checkbox")
+                            .small()
+                            .label(label.clone())
+                            .checked(local.unwrap_or(declared))
+                            .disabled(disabled.unwrap_or(false))
+                            .on_click(self.cx.listener(move |view, next: &bool, _, cx| {
+                                let choice = (action.clone(), declared, *next);
+                                let owner = plugin.clone();
+                                let path = path.clone();
+                                let body = match &extra {
+                                    Some(Value::Object(map)) => {
+                                        let mut merged = map.clone();
+                                        merged.insert("checked".into(), json!(next));
+                                        Value::Object(merged)
+                                    }
+                                    _ => json!({ "checked": next }),
+                                };
+                                view.plugin_action(
+                                    &plugin,
+                                    &action,
+                                    body,
+                                    slot.origin(),
+                                    move |view| {
+                                        if let Some(widgets) =
+                                            view.plugins.widgets_mut(&owner, slot)
+                                        {
+                                            widgets.checkboxes.insert(path, choice);
+                                        }
+                                    },
+                                    cx,
+                                );
+                            })),
+                    )
                     .into_any_element()
             }
             UiNode::Input {
@@ -1052,6 +2727,8 @@ impl PluginRenderer<'_, '_> {
                 action_id,
                 value,
                 label,
+                grow,
+                width,
                 ..
             } => {
                 let placeholder = placeholder.as_deref().unwrap_or_default();
@@ -1117,7 +2794,7 @@ impl PluginRenderer<'_, '_> {
                     });
                     input.placeholder = placeholder.into();
                 }
-                Input::new(&input.state)
+                let field = Input::new(&input.state)
                     .small()
                     .min_w_0()
                     .w_full()
@@ -1128,32 +2805,20 @@ impl PluginRenderer<'_, '_> {
                             .or_else(|| (!placeholder.is_empty()).then_some(placeholder))
                             .unwrap_or("插件输入")
                             .to_owned(),
-                    ))
-                    .into_any_element()
+                    ));
+                if let Some(w) = *width {
+                    div()
+                        .w(px(w))
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .child(field)
+                        .into_any_element()
+                } else if *grow == Some(true) {
+                    div().flex_1().min_w_0().child(field).into_any_element()
+                } else {
+                    field.into_any_element()
+                }
             }
-            UiNode::Tabs {
-                tabs, active_tab, ..
-            } => self.tabs(path, tabs, active_tab.as_deref()),
-            UiNode::Table { columns, rows, .. } => {
-                render_table(path, columns, rows, self.cx).into_any_element()
-            }
-            UiNode::LogList { entries, .. } => {
-                render_logs(path, entries.iter().cloned().map(Into::into), self.cx)
-                    .into_any_element()
-            }
-            UiNode::Select {
-                action_id,
-                options,
-                selected,
-                placeholder,
-                ..
-            } => self.select(
-                path,
-                action_id,
-                options,
-                selected.as_deref(),
-                placeholder.as_deref(),
-            ),
             UiNode::Switch {
                 label,
                 checked,
@@ -1207,6 +2872,7 @@ impl PluginRenderer<'_, '_> {
                 options,
                 selected,
                 action_id,
+                full_width,
                 ..
             } => {
                 let (selected, choose) =
@@ -1226,11 +2892,18 @@ impl PluginRenderer<'_, '_> {
                 div()
                     .id(path)
                     .debug_selector(|| "plugin-node:segmented".into())
-                    .w_full()
                     .min_w_0()
+                    .p(px(2.))
+                    .rounded_md()
+                    .bg(palette.sidebar_bg)
+                    .border_1()
+                    .border_color(palette.hairline)
+                    .when(*full_width == Some(true), |el| el.w_full())
+                    .when(*full_width != Some(true), |el| el.flex_shrink_0())
                     .child(bar.on_click(move |index, _, cx| choose(&options[*index].value, cx)))
                     .into_any_element()
             }
+            _ => unreachable!(),
         }
     }
 
@@ -1414,15 +3087,81 @@ fn plugin_dropdown(
         })
 }
 
+fn spacing_px(size: Option<&str>, default: f32) -> Pixels {
+    px(match size {
+        Some("none") => 0.,
+        Some("xs") => 4.,
+        Some("sm") => 8.,
+        Some("md") => 12.,
+        Some("lg") => 16.,
+        Some("xl") => 20.,
+        _ => default,
+    })
+}
+
+fn radius_px(radius: Option<&str>, default: f32) -> Pixels {
+    px(match radius {
+        Some("none") => 0.,
+        Some("sm") => 6.,
+        Some("md") => 8.,
+        Some("lg") => 10.,
+        Some("full") => 999.,
+        _ => default,
+    })
+}
+
+fn surface_color(surface: Option<&str>, palette: Palette) -> Option<Hsla> {
+    match surface {
+        Some("canvas") => Some(palette.canvas_bg),
+        Some("lane") => Some(if palette.is_dark {
+            rgb(0x1B1C22).into()
+        } else {
+            palette.soft_bg
+        }),
+        Some("surface") => Some(palette.surface_bg),
+        Some("inset") => Some(palette.inset_bg),
+        Some("accent") => Some(palette.accent.opacity(0.14)),
+        Some("info") => Some(palette.tool_verb.opacity(0.14)),
+        Some("success") => Some(palette.status_ok.opacity(0.14)),
+        Some("warning") => Some(palette.status_warning.opacity(0.14)),
+        Some("danger") => Some(palette.status_error.opacity(0.14)),
+        Some("brain") => Some(palette.brain_accent.opacity(0.15)),
+        _ => None,
+    }
+}
+
+fn apply_flex_alignment(
+    mut el: Stateful<Div>,
+    align: Option<&str>,
+    justify: Option<&str>,
+) -> Stateful<Div> {
+    el = match align {
+        Some("start") => el.items_start(),
+        Some("center") => el.items_center(),
+        Some("end") => el.items_end(),
+        Some("stretch") => el.items_stretch(),
+        _ => el,
+    };
+    match justify {
+        Some("start") => el.justify_start(),
+        Some("center") => el.justify_center(),
+        Some("end") => el.justify_end(),
+        Some("between") => el.justify_between(),
+        _ => el,
+    }
+}
+
 fn tone_color(tone: Option<&str>, cx: &App) -> Option<Hsla> {
     let palette = Palette::current(cx);
     match tone {
         Some("accent") => Some(palette.accent),
         Some("info") => Some(palette.tool_verb),
         Some("muted") => Some(palette.text_secondary),
+        Some("on_primary") => Some(rgb(if palette.is_dark { 0xF3F6FF } else { 0xFFFFFF }).into()),
         Some("success") => Some(palette.status_ok),
-        Some("warning") => Some(palette.syntax_constant),
-        Some("danger") => Some(palette.md_strong),
+        Some("warning") => Some(palette.status_warning),
+        Some("danger") => Some(palette.status_error),
+        Some("brain") => Some(palette.brain_accent),
         _ => None,
     }
 }

@@ -1,11 +1,11 @@
-use super::{resolve_model, split_model_effort};
+use super::{commands, resolve_model, split_model_effort, ModelOptions};
 use crate::runners::ApprovalReplies;
 use crate::{
     process::CliProcess, proxy::child_proxy_environment, storage::now_ms, ApprovalDecision,
     ApprovalOption, ContextUsage, PermissionMode, RunnerApprovalRequest, RunnerControl,
     RunnerError, RunnerEvent, RunnerOutcome, RunnerQuestionRequest, RunnerRequest,
-    SessionEventKind, SessionUsage, TokenBreakdown, UserQuestion, UserQuestionOption,
-    UserQuestionResponse,
+    RunnerSlashCommand, RunnerSlashInvocation, SessionEventKind, SessionUsage, TokenBreakdown,
+    UserQuestion, UserQuestionOption, UserQuestionResponse,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -29,7 +29,8 @@ const CANCEL_GRACE: Duration = Duration::from_secs(2);
 pub(super) fn run_with_control(
     binary: &Path,
     request: &RunnerRequest,
-    model_thinking_levels: &BTreeMap<String, Vec<String>>,
+    models: &ModelOptions,
+    catalog: &commands::AcpCatalog,
     control: &RunnerControl,
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
@@ -43,6 +44,7 @@ pub(super) fn run_with_control(
         .current_dir(&request.workspace_path)
         .args(args)
         .envs(child_proxy_environment())
+        .envs(&request.env)
         .stdin(Stdio::piped());
     let Some(mut process) = CliProcess::spawn(command, cancellation, CANCEL_GRACE)? else {
         return Ok(RunnerOutcome::Cancelled);
@@ -58,10 +60,11 @@ pub(super) fn run_with_control(
     })?;
     let result = run_rpc(
         request,
-        model_thinking_levels,
+        models,
         BufWriter::new(process.stdin.as_mut().expect("已配置 stdin 管道")),
         output,
         control,
+        catalog,
         emit,
     );
     let exit = process.wait_for_exit(CANCEL_GRACE);
@@ -101,8 +104,8 @@ struct RpcError {
     message: String,
 }
 
-#[derive(Default)]
-struct ServerRequests {
+struct ServerRequests<'a> {
+    catalog: &'a commands::AcpCatalog,
     question: Option<PendingElicitation>,
     approvals: ApprovalReplies<AcpApproval>,
 }
@@ -341,22 +344,19 @@ fn parse_questions(params: &Value) -> (Vec<UserQuestion>, Vec<QuestionField>) {
 
 fn run_rpc(
     request: &RunnerRequest,
-    model_thinking_levels: &BTreeMap<String, Vec<String>>,
+    models: &ModelOptions,
     input: impl Write,
     output: mpsc::Receiver<io::Result<String>>,
     control: &RunnerControl,
+    catalog: &commands::AcpCatalog,
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
-    let mut requests = ServerRequests::default();
-    let result = drive_session(
-        request,
-        model_thinking_levels,
-        input,
-        output,
-        control,
-        &mut requests,
-        emit,
-    );
+    let mut requests = ServerRequests {
+        catalog,
+        approvals: ApprovalReplies::default(),
+        question: None,
+    };
+    let result = drive_session(request, models, input, output, control, &mut requests, emit);
     let question = requests
         .question
         .map_or(Ok(()), |pending| pending.resolve(control, emit));
@@ -366,11 +366,11 @@ fn run_rpc(
 
 fn drive_session(
     request: &RunnerRequest,
-    model_thinking_levels: &BTreeMap<String, Vec<String>>,
+    models: &ModelOptions,
     mut input: impl Write,
     output: mpsc::Receiver<io::Result<String>>,
     control: &RunnerControl,
-    requests: &mut ServerRequests,
+    requests: &mut ServerRequests<'_>,
     emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
 ) -> Result<RunnerOutcome, RunnerError> {
     let cancellation = control.cancellation();
@@ -379,6 +379,7 @@ fn drive_session(
         .to_str()
         .ok_or_else(|| RunnerError::Runtime("Antigravity 工作区路径必须是 UTF-8".into()))?;
     let model = request.model.as_deref();
+    let mut default_level = None;
     let mut pending = Request::Initialize;
     send_request(
         &mut input,
@@ -392,6 +393,18 @@ fn drive_session(
     )?;
 
     let mut session_id = request.external_session_id.clone();
+    let mut available_commands = if RunnerSlashInvocation::find(&request.prompt, |_| true).is_some()
+        || initial_slash_word(&request.prompt).is_some()
+    {
+        commands::discover(&request.workspace_path)
+    } else {
+        BTreeMap::new()
+    };
+    requests.catalog.merge(
+        &request.workspace_path,
+        session_id.as_deref(),
+        &mut available_commands,
+    );
     let mut turn = Turn {
         usage: control.previous_usage.clone().unwrap_or_default(),
         ..Turn::default()
@@ -548,13 +561,25 @@ fn drive_session(
                     }}),
                 )?;
             }
-            (Some("session/update"), None) if pending == Request::Prompt => {
+            (Some("session/update"), None) => {
                 let update = &message.params["update"];
                 let is_usage = update["sessionUpdate"] == "usage_update";
-                let belongs_to_session = message.params["sessionId"]
-                    .as_str()
-                    .is_none_or(|id| Some(id) == session_id.as_deref());
-                if belongs_to_session && (cancel_deadline.is_none() || is_usage) {
+                let update_sid = message.params["sessionId"].as_str();
+                let belongs_to_session = update_sid
+                    .is_none_or(|id| session_id.as_deref().is_none_or(|expected| id == expected));
+                if !belongs_to_session {
+                    continue;
+                }
+                if update["sessionUpdate"] == "available_commands_update" {
+                    if let Some(id) = update_sid.or(session_id.as_deref()) {
+                        requests.catalog.update(&request.workspace_path, id, update);
+                        requests.catalog.merge(
+                            &request.workspace_path,
+                            Some(id),
+                            &mut available_commands,
+                        );
+                    }
+                } else if pending == Request::Prompt && (cancel_deadline.is_none() || is_usage) {
                     turn.update(update, emit)?;
                 }
             }
@@ -566,6 +591,7 @@ fn drive_session(
                     }
                     continue;
                 }
+                let succeeded = message.error.is_none();
                 if let Some(error) = message.error {
                     let reason = error.message.to_ascii_lowercase();
                     let unsupported = error.code == -32601
@@ -625,19 +651,36 @@ fn drive_session(
                                 RunnerError::Runtime("Antigravity ACP 未返回会话 ID".into())
                             })?;
                             emit(RunnerEvent::ExternalSessionId(sid.into()))?;
-                            let (resolved_model, mut thinking_level) =
-                                resolved_options(&message.result, model_thinking_levels);
+                            let (resolved_model, mut resolved_level) =
+                                resolved_options(&message.result, &models.model_thinking_levels);
                             turn.usage.model = resolved_model.clone();
-                            if model.is_some_and(|requested| {
-                                resolved_model.as_deref() != Some(requested)
-                            }) {
-                                // 模型切换前的档位可能属于另一个模型。
-                                thinking_level = None;
+                            if request.thinking_level.is_none()
+                                && request.external_session_id.is_some()
+                            {
+                                // ACP 恢复的档位可能来自上一轮的临时覆盖。
+                                let levels = model
+                                    .or(resolved_model.as_deref())
+                                    .filter(|id| models.default_model.as_deref() == Some(id))
+                                    .and_then(|id| models.model_thinking_levels.get(id));
+                                default_level =
+                                    models.default_thinking_level.as_deref().filter(|level| {
+                                        levels.is_some_and(|levels| {
+                                            levels.iter().any(|available| available == level)
+                                        })
+                                    });
                             }
-                            if resolved_model.is_some() || thinking_level.is_some() {
+                            if default_level.is_some()
+                                || model.is_some_and(|requested| {
+                                    resolved_model.as_deref() != Some(requested)
+                                })
+                            {
+                                // 等所需的模型和档位设置完成后再回填会话配置。
+                                resolved_level = None;
+                            }
+                            if resolved_model.is_some() || resolved_level.is_some() {
                                 emit(RunnerEvent::ResolvedOptions {
                                     model: resolved_model,
-                                    thinking_level,
+                                    thinking_level: resolved_level,
                                 })?;
                             }
                             let mode = match request.permission_mode {
@@ -658,14 +701,24 @@ fn drive_session(
                         }
                         if matches!(pending, Request::Model | Request::LegacyModel) {
                             let (model, thinking_level) =
-                                resolved_options(&message.result, model_thinking_levels);
+                                resolved_options(&message.result, &models.model_thinking_levels);
                             turn.usage.model = model.clone().or_else(|| request.model.clone());
-                            if request.thinking_level.is_none() && thinking_level.is_some() {
+                            if default_level.is_none()
+                                && request.thinking_level.is_none()
+                                && thinking_level.is_some()
+                            {
                                 emit(RunnerEvent::ResolvedOptions {
                                     model,
                                     thinking_level,
                                 })?;
                             }
+                        } else if let (Request::ThoughtLevel, Some(level), true) =
+                            (pending, default_level, succeeded)
+                        {
+                            emit(RunnerEvent::ResolvedOptions {
+                                model: None,
+                                thinking_level: Some(level.to_owned()),
+                            })?;
                         }
                         let sid = session_id.as_deref().expect("已建立 ACP 会话");
                         let has_embedded_effort = pending == Request::LegacyModel
@@ -680,7 +733,8 @@ fn drive_session(
                             )?;
                         } else if let Some(level) = request
                             .thinking_level
-                            .as_ref()
+                            .as_deref()
+                            .or(default_level)
                             .filter(|_| pending != Request::ThoughtLevel && !has_embedded_effort)
                         {
                             pending = Request::ThoughtLevel;
@@ -693,7 +747,10 @@ fn drive_session(
                         } else {
                             let mut prompt = Vec::new();
                             if !request.prompt.trim().is_empty() {
-                                prompt.push(json!({"type": "text", "text": request.prompt}));
+                                prompt.push(json!({
+                                    "type": "text",
+                                    "text": prompt_text(&request.prompt, &available_commands)
+                                }));
                             }
                             for image in &request.images {
                                 if cancellation.is_cancelled() {
@@ -735,6 +792,34 @@ fn drive_session(
         Err(RunnerError::Runtime(
             "Antigravity ACP 在收到结果前结束输出".into(),
         ))
+    }
+}
+
+fn initial_slash_word(text: &str) -> Option<&str> {
+    let word = text.strip_prefix('/')?.split(char::is_whitespace).next()?;
+    RunnerSlashCommand::valid_name(word).then_some(word)
+}
+
+fn prompt_text(text: &str, available_commands: &BTreeMap<String, RunnerSlashCommand>) -> String {
+    let known = |name: &str| {
+        commands::builtin_description(name).is_some() || available_commands.contains_key(name)
+    };
+    if let Some(command) = RunnerSlashInvocation::find(text, known) {
+        let mut native = format!("/{}", command.name);
+        if !command.arguments.is_empty() {
+            native.push(' ');
+            native.push_str(command.arguments);
+        }
+        if !command.prefix.is_empty() {
+            native.push('\n');
+            native.push_str(command.prefix);
+        }
+        native
+    } else if initial_slash_word(text).is_some_and(known) {
+        // ACP 接收原生首词指令。不可见分隔符保留用户可见的字面文本。
+        format!("\u{200b}{text}")
+    } else {
+        text.into()
     }
 }
 
@@ -827,7 +912,13 @@ impl Turn {
         let output = usage["outputTokens"].as_u64();
         let total = usage["totalTokens"].as_u64();
         let last = TokenBreakdown {
-            input_tokens: normalize_input_tokens(raw_input, cached_input, cache_write, output, total),
+            input_tokens: normalize_input_tokens(
+                raw_input,
+                cached_input,
+                cache_write,
+                output,
+                total,
+            ),
             cached_input_tokens: cached_input,
             cache_write_tokens: cache_write,
             output_tokens: output,
@@ -952,7 +1043,9 @@ fn normalize_input_tokens(
     total: Option<u64>,
 ) -> Option<u64> {
     let input = raw_input?;
-    let extra_cache = cached_read.unwrap_or(0).checked_add(cached_write.unwrap_or(0))?;
+    let extra_cache = cached_read
+        .unwrap_or(0)
+        .checked_add(cached_write.unwrap_or(0))?;
     if extra_cache == 0 {
         return Some(input);
     }

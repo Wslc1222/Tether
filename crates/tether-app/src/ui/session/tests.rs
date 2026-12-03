@@ -109,6 +109,7 @@ fn running_composer_supports_default_and_alternate_actions_and_removes_queue_ite
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, true);
+        view.plugins.right_panel_mode = tether_plugins::RightPanelMode::Docked;
         view.state = ConsoleState::load(&runtime).unwrap();
         view.state.runners = vec![RunnerInfo {
             display_name: "测试一个名称很长的执行器".into(),
@@ -299,6 +300,7 @@ fn sidebar_session(id: &str, workspace: &str, title: &str) -> Session {
         unread: false,
         created_at_ms: 0,
         updated_at_ms: 0,
+        last_attention_at_ms: None,
     }
 }
 
@@ -363,6 +365,160 @@ fn sorts_sessions_and_recovers_from_invalid_preferences() {
 }
 
 #[gpui_kit::test]
+fn completed_failed_and_new_control_requests_promote_sessions_in_each_sort_mode(
+    cx: &mut TestAppContext,
+) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace(&Workspace {
+            id: "work".into(),
+            name: "项目".into(),
+            path: std::env::temp_dir(),
+            access_mode: AccessMode::ReadOnly,
+            default_runner: None,
+            group_id: None,
+            sort_order: 0,
+        })
+        .unwrap();
+    for id in ["completed", "failed", "question", "approval", "idle"] {
+        store
+            .create_session(&Session {
+                status: SessionStatus::Idle,
+                updated_at_ms: 100,
+                created_at_ms: 100,
+                ..sidebar_session(id, "work", id)
+            })
+            .unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime.clone());
+        view.session_sort_mode = SessionSortMode::Manual;
+        view.focus_composer(window, cx);
+        view.workspace_session_order.insert(
+            "work".into(),
+            ["idle", "completed", "failed", "question", "approval"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        view
+    });
+    let terminal = |id: &str, kind| {
+        RuntimeEvent::SessionEventAppended(SessionEvent {
+            id: format!("event-{id}"),
+            session_id: id.into(),
+            request_id: None,
+            timestamp_ms: 0,
+            kind,
+        })
+    };
+    let events = [
+        (
+            "completed",
+            terminal(
+                "completed",
+                SessionEventKind::Completed {
+                    summary: "完成".into(),
+                    changed_files: Vec::new(),
+                },
+            ),
+        ),
+        (
+            "failed",
+            terminal(
+                "failed",
+                SessionEventKind::Failed {
+                    message: "失败".into(),
+                },
+            ),
+        ),
+        (
+            "question",
+            RuntimeEvent::QuestionUpdated {
+                session_id: "question".into(),
+                question: Some(PendingUserQuestion {
+                    question_id: "q".into(),
+                    session_id: "question".into(),
+                    request_id: "request".into(),
+                    message: None,
+                    questions: Vec::new(),
+                }),
+            },
+        ),
+        (
+            "approval",
+            RuntimeEvent::ApprovalUpdated {
+                session_id: "approval".into(),
+                approval: Some(tether_core::PendingApproval {
+                    approval_id: "a".into(),
+                    session_id: "approval".into(),
+                    request_id: "request".into(),
+                    title: "确认".into(),
+                    detail: None,
+                    options: Vec::new(),
+                }),
+            },
+        ),
+    ];
+    for (timestamp, (id, event)) in events.into_iter().enumerate() {
+        handle
+            .update(cx, |view, window, cx| {
+                let mut session = runtime.get_session(id).unwrap().unwrap();
+                session.last_attention_at_ms = Some(timestamp as i64);
+                view.sync_events(
+                    [RuntimeEvent::SessionUpserted(session), event].into_iter(),
+                    window,
+                    cx,
+                );
+                assert_eq!(view.workspace_session_order["work"][0], id);
+                assert_eq!(view.session_sort_mode, SessionSortMode::Manual);
+                for mode in [
+                    SessionSortMode::Manual,
+                    SessionSortMode::RecentUpdated,
+                    SessionSortMode::RecentCreated,
+                    SessionSortMode::Title,
+                ] {
+                    let mut sessions: Vec<_> =
+                        view.state.sessions.iter().map(|row| &row.session).collect();
+                    sort_workspace_sessions(
+                        &mut sessions,
+                        mode,
+                        &view.workspace_session_order["work"],
+                    );
+                    assert_eq!(sessions[0].id, id, "{mode:?}");
+                }
+            })
+            .unwrap();
+    }
+    handle
+        .update(cx, |view, window, cx| {
+            view.sync_events(
+                [
+                    RuntimeEvent::QuestionUpdated {
+                        session_id: "question".into(),
+                        question: None,
+                    },
+                    RuntimeEvent::ApprovalUpdated {
+                        session_id: "approval".into(),
+                        approval: None,
+                    },
+                ]
+                .into_iter(),
+                window,
+                cx,
+            );
+            assert_eq!(
+                view.workspace_session_order["work"],
+                ["approval", "question", "failed", "completed", "idle"]
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
 fn session_badges_keep_the_brain_to_runner_chain_in_the_header_and_reveal_sidebar_source_on_hover(
     cx: &mut TestAppContext,
 ) {
@@ -373,6 +529,8 @@ fn session_badges_keep_the_brain_to_runner_chain_in_the_header_and_reveal_sideba
         path: std::env::temp_dir(),
         access_mode: AccessMode::ReadOnly,
         default_runner: None,
+        group_id: None,
+        sort_order: 0,
     };
     store.create_workspace(&workspace).unwrap();
     let runtime = Arc::new(TetherRuntime::with_default_runners(store).unwrap());
@@ -512,6 +670,8 @@ fn sidebar_workspace_spacing_and_session_content_are_consistent(cx: &mut TestApp
                 path: std::env::temp_dir().join(workspace_id),
                 access_mode: AccessMode::ReadOnly,
                 default_runner: None,
+                group_id: None,
+                sort_order: 0,
             })
             .unwrap();
         store
@@ -529,6 +689,7 @@ fn sidebar_workspace_spacing_and_session_content_are_consistent(cx: &mut TestApp
                 unread: false,
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                last_attention_at_ms: None,
             })
             .unwrap();
     }
@@ -600,6 +761,8 @@ fn sidebar_session_actions_copy_ids_and_restore_composer(cx: &mut TestAppContext
             path: std::env::temp_dir(),
             access_mode: AccessMode::ReadOnly,
             default_runner: None,
+            group_id: None,
+            sort_order: 0,
         })
         .unwrap();
     for (id, external_id, unread) in [
@@ -621,6 +784,7 @@ fn sidebar_session_actions_copy_ids_and_restore_composer(cx: &mut TestAppContext
                 unread,
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                last_attention_at_ms: None,
             })
             .unwrap();
     }
@@ -659,48 +823,42 @@ fn sidebar_session_actions_copy_ids_and_restore_composer(cx: &mut TestAppContext
     };
     let full_width = title_width(&mut visual);
 
-    for (label, expected, toast) in [
-        ("复制会话 ID", "other", "已复制会话 ID，关闭提示"),
-        (
-            "复制 CLI 原生 ID",
-            "cli:原生/42",
-            "已复制 CLI 原生 ID，关闭提示",
-        ),
-    ] {
-        visual.simulate_mouse_move(other.center(), None, Default::default());
-        let trigger = visual.debug_bounds(actions).unwrap();
-        assert_eq!(trigger.size, size(px(22.), px(22.)));
-        assert_eq!(trigger.center().y, other.center().y);
-        assert!(full_width - title_width(&mut visual) >= trigger.size.width);
-        visual.simulate_click(trigger.center(), Default::default());
-        let item = visual.update(|window, _| {
-            assert!(find(window, "复制会话 ID").is_some());
-            assert!(find(window, "复制 CLI 原生 ID").is_some());
-            find(window, label).unwrap().bounds().center()
-        });
-        assert!(!other.contains(&item));
-        visual.simulate_mouse_move(item, None, Default::default());
-        assert_eq!(visual.debug_bounds(actions), Some(trigger));
-        visual.simulate_click(item, Default::default());
-        assert!(visual.debug_bounds(actions).is_none());
-        assert_eq!(title_width(&mut visual), full_width);
-        handle
-            .update(&mut visual, |view, window, cx| {
-                assert_eq!(view.state.active().unwrap().session.id, "current");
-                assert!(view
-                    .state
-                    .sessions
-                    .iter()
-                    .any(|row| { row.session.id == "other" && row.session.unread }));
-                assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), expected);
-                assert!(find(window, toast).is_some());
-                assert!(view.drafts["current"]
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window));
-            })
-            .unwrap();
-    }
+    visual.simulate_mouse_move(other.center(), None, Default::default());
+    let trigger = visual.debug_bounds(actions).unwrap();
+    assert_eq!(trigger.size, size(px(22.), px(22.)));
+    assert_eq!(trigger.center().y, other.center().y);
+    assert!(full_width - title_width(&mut visual) >= trigger.size.width);
+    visual.simulate_click(trigger.center(), Default::default());
+    let item = visual.update(|window, _| {
+        assert!(find(window, "复制会话 ID").is_some());
+        assert!(find(window, "复制 CLI 原生 ID").is_none());
+        find(window, "复制会话 ID").unwrap().bounds().center()
+    });
+    assert!(!other.contains(&item));
+    visual.simulate_mouse_move(item, None, Default::default());
+    assert_eq!(visual.debug_bounds(actions), Some(trigger));
+    visual.simulate_click(item, Default::default());
+    assert!(visual.debug_bounds(actions).is_none());
+    assert_eq!(title_width(&mut visual), full_width);
+    handle
+        .update(&mut visual, |view, window, cx| {
+            assert_eq!(view.state.active().unwrap().session.id, "current");
+            assert!(view
+                .state
+                .sessions
+                .iter()
+                .any(|row| { row.session.id == "other" && row.session.unread }));
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().unwrap(),
+                "test-runner:cli:原生/42"
+            );
+            assert!(find(window, "已复制会话 ID，关闭提示").is_some());
+            assert!(view.drafts["current"]
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window));
+        })
+        .unwrap();
 
     for (external_id, escape) in [(None, true), (Some(String::new()), false)] {
         handle
@@ -715,15 +873,16 @@ fn sidebar_session_actions_copy_ids_and_restore_composer(cx: &mut TestAppContext
         let trigger = visual.debug_bounds("session-actions:current").unwrap();
         visual.simulate_click(trigger.center(), Default::default());
         visual.update(|window, _| {
-            assert!(find(window, "复制会话 ID").is_some());
+            assert!(find(window, "复制会话 ID").is_none());
             assert!(find(window, "复制 CLI 原生 ID").is_none());
+            assert!(find(window, "删除会话").is_some());
         });
         if escape {
             visual.simulate_keystrokes("escape");
         } else {
             visual.simulate_click(point(px(400.), px(130.)), Default::default());
         }
-        assert!(visual.update(|window, _| find(window, "复制会话 ID").is_none()));
+        assert!(visual.update(|window, _| find(window, "删除会话").is_none()));
         visual.simulate_input("x");
         handle
             .update(&mut visual, |view, window, cx| {
@@ -756,6 +915,8 @@ fn sidebar_marquee_scrolls_only_overflowing_hovered_titles_without_a_tooltip(
             path: std::env::temp_dir(),
             access_mode: AccessMode::ReadOnly,
             default_runner: None,
+            group_id: None,
+            sort_order: 0,
         })
         .unwrap();
     let long_title = "侧栏会话标题".repeat(6);
@@ -844,6 +1005,8 @@ fn sidebar_drag_reorders_only_within_the_workspace_and_preserves_clicks(cx: &mut
                 path: std::env::temp_dir().join(id),
                 access_mode: AccessMode::ReadOnly,
                 default_runner: None,
+                group_id: None,
+                sort_order: 0,
             })
             .unwrap();
     }
@@ -952,6 +1115,8 @@ fn sidebar_right_click_opens_actions_and_deleting_selects_the_next_composer(
             path: std::env::temp_dir(),
             access_mode: AccessMode::ReadOnly,
             default_runner: None,
+            group_id: None,
+            sort_order: 0,
         })
         .unwrap();
     for id in ["current", "next", "other"] {
@@ -1129,6 +1294,8 @@ fn session_notification_opens_a_collapsed_workspace_and_reveals_the_target_page(
             path: std::env::temp_dir(),
             access_mode: AccessMode::ReadOnly,
             default_runner: None,
+            group_id: None,
+            sort_order: 0,
         })
         .unwrap();
     for index in 0..=6 {
@@ -1178,6 +1345,288 @@ fn session_notification_opens_a_collapsed_workspace_and_reveals_the_target_page(
 }
 
 #[gpui_kit::test]
+fn locate_active_session_opens_groups_reveals_the_exact_row_and_keeps_the_main_view(
+    cx: &mut TestAppContext,
+) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    for id in ["top", "target"] {
+        store
+            .create_workspace(&Workspace {
+                id: id.into(),
+                name: id.into(),
+                path: std::env::temp_dir().join(id),
+                access_mode: AccessMode::ReadOnly,
+                default_runner: None,
+                group_id: None,
+                sort_order: 0,
+            })
+            .unwrap();
+        for index in 0..9 {
+            let name = format!("{id}-{index}");
+            store
+                .create_session(&sidebar_session(&name, id, &name))
+                .unwrap();
+        }
+    }
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    let group = runtime.create_workspace_group("项目分组").unwrap();
+    runtime
+        .move_workspace("target", Some(&group.id), None)
+        .unwrap();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(350.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::BrainWeb, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state.select(&runtime, "target-8").unwrap();
+        view.runtime = Some(runtime);
+        view.session_sort_mode = SessionSortMode::Title;
+        view.collapsed_workspaces.insert("target".into());
+        view.collapsed_workspace_groups.insert(group.id.clone());
+        cx.set_reduce_motion(true);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("session-row:target-8").is_none());
+    let locate = visual.debug_bounds("locate-active-session").unwrap();
+    assert!(locate.right() < visual.debug_bounds("session-sort").unwrap().left());
+    visual.simulate_click(locate.center(), Default::default());
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+
+    let row = visual.debug_bounds("session-row:target-8").unwrap();
+    let viewport = visual.debug_bounds("sidebar-scroll").unwrap();
+    assert!(row.top() >= viewport.top() && row.bottom() <= viewport.bottom());
+    assert!(visual.debug_bounds("session-locate-highlight").is_some());
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(view.view, View::BrainWeb);
+            assert_eq!(view.state.active().unwrap().session.id, "target-8");
+            assert!(!view.collapsed_workspace_groups.contains(&group.id));
+            assert!(!view.collapsed_workspaces.contains("target"));
+            assert_eq!(view.workspace_session_limits["target"], 10);
+            assert!(view.sidebar_scroll.offset().y < px(0.));
+        })
+        .unwrap();
+    visual.executor().advance_clock(Duration::from_secs(1));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("session-locate-highlight").is_none());
+
+    handle
+        .update(&mut visual, |view, _, cx| {
+            view.state.clear_selection();
+            cx.notify();
+            assert!(!view.locate_active_session(cx));
+        })
+        .unwrap();
+    visual.simulate_click(locate.center(), Default::default());
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert!(view.located_session.is_none())
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn workspace_and_group_drag_moves_and_reorders_the_sidebar(cx: &mut TestAppContext) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    for (sort_order, id) in ["a", "b", "c"].into_iter().enumerate() {
+        store
+            .create_workspace(&Workspace {
+                id: id.into(),
+                name: id.into(),
+                path: std::env::temp_dir().join(id),
+                access_mode: AccessMode::ReadOnly,
+                default_runner: None,
+                group_id: None,
+                sort_order: sort_order as i64,
+            })
+            .unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    let first = runtime.create_workspace_group("第一组").unwrap();
+    let second = runtime.create_workspace_group("第二组").unwrap();
+    let first_header = format!("workspace-group-header:{}", first.id).leak();
+    let second_header = format!("workspace-group-header:{}", second.id).leak();
+    let events = runtime.subscribe();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(560.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime.clone());
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let render = |visual: &mut VisualTestContext| {
+        handle
+            .update(visual, |view, window, cx| {
+                view.sync_events(events.try_iter(), window, cx)
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    render(&mut visual);
+    let (a, b, c) = (
+        "workspace-header:a",
+        "workspace-header:b",
+        "workspace-header:c",
+    );
+    let order = |visual: &mut VisualTestContext, first, second| {
+        assert!(
+            visual.debug_bounds(first).unwrap().top() < visual.debug_bounds(second).unwrap().top()
+        );
+    };
+    let drag = |visual: &mut VisualTestContext, source, target, vertical_offset| {
+        let from = visual.debug_bounds(source).unwrap().center();
+        visual.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(
+            from + point(px(0.), px(5.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        assert!(visual.update(|_, cx| cx.has_active_drag()));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("workspace-drag-preview").is_some());
+        let to = visual.debug_bounds(target).unwrap().center() + point(px(0.), px(vertical_offset));
+        visual.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        assert!(!visual.update(|_, cx| cx.has_active_drag()));
+        render(visual);
+    };
+
+    order(&mut visual, a, b);
+    drag(&mut visual, b, a, -6.);
+    order(&mut visual, b, a);
+
+    drag(&mut visual, a, first_header, 0.);
+    drag(&mut visual, c, first_header, 0.);
+    order(&mut visual, a, c);
+    drag(&mut visual, a, c, 6.);
+    order(&mut visual, c, a);
+
+    drag(&mut visual, a, second_header, 0.);
+    assert_eq!(
+        runtime
+            .list_workspaces()
+            .unwrap()
+            .into_iter()
+            .find(|workspace| workspace.id == "a")
+            .unwrap()
+            .group_id,
+        Some(second.id.clone())
+    );
+    drag(&mut visual, a, "workspace-drop-top-level", 0.);
+    order(&mut visual, b, a);
+    order(&mut visual, a, first_header);
+
+    drag(&mut visual, second_header, first_header, -6.);
+    order(&mut visual, second_header, first_header);
+    assert_eq!(runtime.list_workspace_groups().unwrap()[0].id, second.id);
+}
+
+#[gpui_kit::test]
+fn workspace_group_editor_and_context_menu_keep_member_sessions_when_deleted(
+    cx: &mut TestAppContext,
+) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace(&Workspace {
+            id: "work".into(),
+            name: "项目".into(),
+            path: std::env::temp_dir(),
+            access_mode: AccessMode::ReadOnly,
+            default_runner: None,
+            group_id: None,
+            sort_order: 0,
+        })
+        .unwrap();
+    store
+        .create_session(&sidebar_session("session", "work", "保留会话"))
+        .unwrap();
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    let events = runtime.subscribe();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime.clone());
+        view.focus_composer(window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let render = |visual: &mut VisualTestContext| {
+        handle
+            .update(visual, |view, window, cx| {
+                view.sync_events(events.try_iter(), window, cx)
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let label = |visual: &mut VisualTestContext, name| {
+        visual.update(|window, _| {
+            snapshots(window)
+                .into_iter()
+                .find(|item| item.visible() && item.label() == Some(name))
+                .map(|item| item.bounds())
+                .unwrap()
+        })
+    };
+    let context_menu = |visual: &mut VisualTestContext, selector| {
+        let position = visual.debug_bounds(selector).unwrap().center();
+        visual.simulate_mouse_down(position, MouseButton::Right, Default::default());
+        visual.simulate_mouse_up(position, MouseButton::Right, Default::default());
+    };
+    render(&mut visual);
+    let create = visual.debug_bounds("new-workspace-group").unwrap().center();
+    visual.simulate_click(create, Default::default());
+    visual.simulate_input("projects");
+    visual.simulate_keystrokes("enter");
+    render(&mut visual);
+    let group = runtime.list_workspace_groups().unwrap().remove(0);
+    assert_eq!(group.name, "projects");
+    let header = format!("workspace-group-header:{}", group.id).leak();
+    runtime
+        .move_workspace("work", Some(&group.id), None)
+        .unwrap();
+    render(&mut visual);
+    assert!(visual.debug_bounds("session-row:session").is_some());
+
+    context_menu(&mut visual, "workspace-header:work");
+    let move_out = label(&mut visual, "移出分组");
+    visual.simulate_click(move_out.center(), Default::default());
+    render(&mut visual);
+    assert!(runtime.list_workspaces().unwrap()[0].group_id.is_none());
+    runtime
+        .move_workspace("work", Some(&group.id), None)
+        .unwrap();
+    render(&mut visual);
+
+    context_menu(&mut visual, header);
+    let rename = label(&mut visual, "重命名分组");
+    visual.simulate_click(rename.center(), Default::default());
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.workspace_group_name.update(cx, |input, cx| {
+                assert!(input.focus_handle(cx).is_focused(window));
+                input.set_value("交付", window, cx);
+            });
+        })
+        .unwrap();
+    visual.simulate_keystrokes("enter");
+    render(&mut visual);
+    assert_eq!(runtime.list_workspace_groups().unwrap()[0].name, "交付");
+
+    context_menu(&mut visual, header);
+    let delete = label(&mut visual, "删除分组");
+    visual.simulate_click(delete.center(), Default::default());
+    render(&mut visual);
+    assert!(runtime.list_workspace_groups().unwrap().is_empty());
+    assert!(runtime.list_workspaces().unwrap()[0].group_id.is_none());
+    assert!(visual.debug_bounds(header).is_none());
+    assert!(visual.debug_bounds("session-row:session").is_some());
+}
+
+#[gpui_kit::test]
 fn local_message_supports_drag_selection_and_copies_its_original_text_on_hover(
     cx: &mut TestAppContext,
 ) {
@@ -1192,6 +1641,8 @@ fn local_message_supports_drag_selection_and_copies_its_original_text_on_hover(
             path: std::env::temp_dir(),
             access_mode: AccessMode::ReadOnly,
             default_runner: None,
+            group_id: None,
+            sort_order: 0,
         })
         .unwrap();
     let session = sidebar_session("session", "work", "会话");
@@ -1358,6 +1809,77 @@ fn timeline_groups_events_at_prompts_and_shows_the_latest_five_turns() {
 }
 
 #[gpui_kit::test]
+fn changed_file_capsules_open_a_finder_menu_and_report_missing_targets(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("known.md"), "").unwrap();
+    let store = SqliteStore::open_in_memory().unwrap();
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let (send, _) = mpsc::channel();
+    runtime.register_runner(Arc::new(TestRunner(send)));
+    runtime.detect_runners();
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            "test-runner",
+            SessionOrigin::Local,
+            "改动文件",
+            Some("test-model".into()),
+            Some("high".into()),
+        )
+        .unwrap();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(800.), px(520.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime.clone());
+        view.select_session(&session.id, window, cx);
+        view.state
+            .apply_event(
+                &runtime,
+                RuntimeEvent::SessionEventAppended(SessionEvent {
+                    id: "changed-event".into(),
+                    session_id: session.id.clone(),
+                    request_id: None,
+                    timestamp_ms: 0,
+                    kind: SessionEventKind::Completed {
+                        summary: "".into(),
+                        changed_files: vec!["known.md".into(), "missing.md".into()],
+                    },
+                }),
+                true,
+            )
+            .unwrap();
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw =
+        |visual: &mut VisualTestContext| visual.update(|window, cx| window.draw(cx).clear(cx));
+    draw(&mut visual);
+    let known = visual.debug_bounds("changed-file:0").unwrap().center();
+    let missing = visual.debug_bounds("changed-file:1").unwrap().center();
+    visual.simulate_mouse_down(known, MouseButton::Right, Default::default());
+    visual.simulate_mouse_up(known, MouseButton::Right, Default::default());
+    visual.run_until_parked();
+    draw(&mut visual);
+    visual.update(|window, _| {
+        assert!(snapshots(window)
+            .iter()
+            .any(|item| item.label() == Some("在 Finder 中显示") && item.visible()));
+    });
+    visual.simulate_keystrokes("escape");
+    visual.simulate_click(missing, Default::default());
+    draw(&mut visual);
+    visual.update(|window, _| {
+        assert!(texts(window)
+            .iter()
+            .any(|text| text.text() == "找不到此文件"));
+    });
+}
+
+#[gpui_kit::test]
 fn timeline_shows_thinking_until_progress_question_or_completion(cx: &mut TestAppContext) {
     let store = SqliteStore::open_in_memory().unwrap();
     store
@@ -1367,6 +1889,8 @@ fn timeline_shows_thinking_until_progress_question_or_completion(cx: &mut TestAp
             path: std::env::temp_dir(),
             access_mode: AccessMode::ReadOnly,
             default_runner: None,
+            group_id: None,
+            sort_order: 0,
         })
         .unwrap();
     let mut session = sidebar_session("session", "work", "会话");
@@ -1805,6 +2329,8 @@ fn timeline_discloses_brain_prompts_and_mixed_process_items_independently(cx: &m
         path: std::env::temp_dir(),
         access_mode: AccessMode::ReadOnly,
         default_runner: None,
+        group_id: None,
+        sort_order: 0,
     };
     store.create_workspace(&workspace).unwrap();
     let session = Session {
@@ -1823,6 +2349,7 @@ fn timeline_discloses_brain_prompts_and_mixed_process_items_independently(cx: &m
         unread: false,
         created_at_ms: 0,
         updated_at_ms: 0,
+        last_attention_at_ms: None,
     };
     store.create_session(&session).unwrap();
     let prompt = |text: &str| SessionEventKind::Prompt {
@@ -1988,6 +2515,8 @@ fn minimap_test_runtime(sessions: &[(&str, i64)]) -> Arc<TetherRuntime> {
         path: std::env::temp_dir(),
         access_mode: AccessMode::ReadOnly,
         default_runner: None,
+        group_id: None,
+        sort_order: 0,
     };
     store.create_workspace(&workspace).unwrap();
     for &(id, turns) in sessions {
@@ -2006,6 +2535,7 @@ fn minimap_test_runtime(sessions: &[(&str, i64)]) -> Arc<TetherRuntime> {
                 unread: false,
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                last_attention_at_ms: None,
             })
             .unwrap();
         for index in 0..turns {
@@ -2856,6 +3386,8 @@ fn brain_web_clears_sidebar_session_highlight_until_returning_to_command(cx: &mu
             path: std::env::temp_dir(),
             access_mode: AccessMode::ReadOnly,
             default_runner: None,
+            group_id: None,
+            sort_order: 0,
         })
         .unwrap();
     store
@@ -2873,6 +3405,7 @@ fn brain_web_clears_sidebar_session_highlight_until_returning_to_command(cx: &mu
             unread: false,
             created_at_ms: 0,
             updated_at_ms: 0,
+            last_attention_at_ms: None,
         })
         .unwrap();
     let runtime = Arc::new(TetherRuntime::new(store).unwrap());
@@ -2930,6 +3463,7 @@ fn session_indicator_rules_cover_all_four_states_mutually_exclusively() {
         unread,
         created_at_ms: 0,
         updated_at_ms: 0,
+        last_attention_at_ms: None,
     };
 
     let running_unread = make("running", SessionStatus::Running, true);
@@ -3035,6 +3569,8 @@ fn sidebar_session_rows_render_single_status_dot_for_running_failed_and_complete
             path: std::env::temp_dir(),
             access_mode: AccessMode::ReadOnly,
             default_runner: None,
+            group_id: None,
+            sort_order: 0,
         })
         .unwrap();
     for (id, status, unread) in [
@@ -3058,6 +3594,7 @@ fn sidebar_session_rows_render_single_status_dot_for_running_failed_and_complete
                 unread,
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                last_attention_at_ms: None,
             })
             .unwrap();
     }
@@ -3103,4 +3640,11 @@ fn sidebar_session_rows_render_single_status_dot_for_running_failed_and_complete
     assert!(visual.debug_bounds("session-unread-dot").is_none());
     assert!(visual.debug_bounds("session-running-dot").is_some());
     assert!(visual.debug_bounds("session-failed-dot").is_some());
+}
+
+#[test]
+fn test_format_copyable_session_id() {
+    assert_eq!(super::format_copyable_session_id("codex", "12345"), "codex:12345");
+    assert_eq!(super::format_copyable_session_id("agy", "abcde"), "agy:abcde");
+    assert_eq!(super::format_copyable_session_id("", "native-123"), "native-123");
 }

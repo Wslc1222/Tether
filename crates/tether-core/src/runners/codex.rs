@@ -4,8 +4,9 @@ use crate::{
     AccountPlan, AccountState, AgentRunner, ApprovalDecision, ApprovalOption, CancellationToken,
     ContextUsage, ImageAttachment, PermissionMode, RunnerAccountInfo, RunnerApprovalRequest,
     RunnerBrand, RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
-    RunnerQuestionRequest, RunnerRequest, RunnerSteer, SessionEventKind, SessionUsage,
-    TokenBreakdown, UserQuestion, UserQuestionOption, UserQuestionResponse,
+    RunnerQuestionRequest, RunnerRequest, RunnerSlashCommand, RunnerSlashInvocation, RunnerSteer,
+    SessionEventKind, SessionUsage, TokenBreakdown, UserQuestion, UserQuestionOption,
+    UserQuestionResponse,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -20,6 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+mod commands;
+use commands::NativeCommand;
 
 #[cfg(test)]
 mod tests;
@@ -53,6 +57,32 @@ impl AgentRunner for CodexRunner {
 
     fn supports_steer(&self) -> bool {
         true
+    }
+
+    fn list_commands(
+        &self,
+        workspace: &Path,
+        _external_session_id: Option<&str>,
+    ) -> Vec<RunnerSlashCommand> {
+        if binary_path().is_none() {
+            return Vec::new();
+        }
+        let mut commands = NativeCommand::builtin_catalog();
+        let mut names: HashSet<_> = commands
+            .iter()
+            .map(|command| command.name.clone())
+            .collect();
+        commands.extend(
+            commands::discover_skills(workspace)
+                .into_values()
+                .map(commands::Skill::catalog_entry)
+                .filter(|skill| names.insert(skill.name.clone())),
+        );
+        commands
+    }
+
+    fn command_needs_new_turn(&self, _workspace: &Path, prompt: &str) -> bool {
+        NativeCommand::find(prompt).is_some()
     }
 
     fn detect(&self) -> RunnerInfo {
@@ -137,6 +167,7 @@ impl AgentRunner for CodexRunner {
             .current_dir(&request.workspace_path)
             .args(["app-server", "--listen", "stdio://"])
             .envs(child_proxy_environment())
+            .envs(&request.env)
             .stdin(Stdio::piped());
         let Some(mut process) = CliProcess::spawn(command, cancellation, SHUTDOWN_GRACE)? else {
             return Ok(RunnerOutcome::Cancelled);
@@ -570,8 +601,64 @@ fn drive_server(
         .workspace_path
         .to_str()
         .ok_or_else(|| RunnerError::Runtime("Codex 工作区路径必须是 UTF-8".into()))?;
+    let native = NativeCommand::find(&request.prompt);
+    let mut thread_start = thread_request(request, cwd);
+    if let Some((command, invocation)) = native {
+        match command {
+            NativeCommand::New if invocation.arguments.is_empty() => {
+                thread_start["method"] = json!("thread/start");
+                thread_start["params"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("threadId");
+                thread_start["params"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("excludeTurns");
+                thread_start["params"]["ephemeral"] = json!(false);
+            }
+            NativeCommand::Resume if !invocation.arguments.is_empty() => {
+                thread_start["method"] = json!("thread/resume");
+                thread_start["params"]["threadId"] = json!(invocation.arguments.trim_end());
+                thread_start["params"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("ephemeral");
+                thread_start["params"]["excludeTurns"] = json!(true);
+            }
+            NativeCommand::New | NativeCommand::Compact if !invocation.arguments.is_empty() => {
+                return Err(RunnerError::Runtime(format!(
+                    "/{} 不接受参数",
+                    invocation.name
+                )));
+            }
+            NativeCommand::Resume => {
+                return Err(RunnerError::Runtime("/resume 需要线程 ID".into()))
+            }
+            NativeCommand::Compact
+            | NativeCommand::Fork
+            | NativeCommand::Undo
+            | NativeCommand::Rename
+                if request.external_session_id.is_none() =>
+            {
+                return Err(RunnerError::Runtime(format!(
+                    "/{} 需要现有 Codex 线程",
+                    invocation.name
+                )));
+            }
+            NativeCommand::Fork => {
+                thread_start["method"] = json!("thread/fork");
+                if !invocation.arguments.is_empty() {
+                    thread_start["params"]["lastTurnId"] = json!(invocation.arguments.trim_end());
+                }
+            }
+            _ => {}
+        }
+    }
     initialize(&mut input)?;
     let mut turn: Option<CodexTurn> = None;
+    let mut skills = None;
+    let mut wait_for_skills = false;
     let mut cancel_deadline = None;
     let mut interrupt_sent = false;
     let mut fork_attempted = false;
@@ -622,22 +709,39 @@ fn drive_server(
                 )?;
                 interrupt_sent = true;
             }
-        } else if steers.in_flight.is_none() {
+        } else if steers.in_flight.is_none() && !wait_for_skills {
             if let Some((turn, turn_id)) = turn
                 .as_ref()
                 .filter(|turn| turn.started)
                 .and_then(|turn| Some((turn, turn.turn_id.as_deref()?)))
             {
-                if let Some(steer) = steers.pending.pop_front() {
+                if steers.pending.front().is_some_and(|steer| {
+                    skills.is_none()
+                        && RunnerSlashInvocation::find(&steer.prompt, |_| true).is_some()
+                }) {
+                    send_rpc(&mut input, commands::skills_request(cwd))?;
+                    wait_for_skills = true;
+                } else if let Some(steer) = steers.pending.pop_front() {
                     steers.next_id += 1;
                     let id = format!("steer-{}", steers.next_id);
+                    let input_items = skills
+                        .as_ref()
+                        .and_then(|skills| commands::skill_input(&steer.prompt, skills))
+                        .map_or_else(
+                            || user_input(&steer.prompt, &steer.images),
+                            |(text, skill)| {
+                                let mut items = user_input(&text, &steer.images);
+                                items.push(skill);
+                                items
+                            },
+                        );
                     let message = json!({
                         "id": id,
                         "method": "turn/steer",
                         "params": {
                             "threadId": turn.thread_id,
                             "expectedTurnId": turn_id,
-                            "input": user_input(&steer.prompt, &steer.images),
+                            "input": input_items,
                         },
                     });
                     steers.in_flight = Some((id, steer));
@@ -749,6 +853,24 @@ fn drive_server(
                 }
             }
             (None, Some(id)) => {
+                if id.as_str() == Some("skills") {
+                    wait_for_skills = false;
+                    skills = Some(commands::parse_skills(message.result));
+                    if let Some(active_turn) = turn.as_ref().filter(|turn| !turn.sent) {
+                        let mut message = turn_request(request, cwd, &active_turn.thread_id);
+                        if let Some((text, skill)) = skills
+                            .as_ref()
+                            .and_then(|skills| commands::skill_input(&request.prompt, skills))
+                        {
+                            let mut items = user_input(&text, &request.images);
+                            items.push(skill);
+                            message["params"]["input"] = json!(items);
+                        }
+                        send_rpc(&mut input, message)?;
+                        turn.as_mut().unwrap().sent = true;
+                    }
+                    continue;
+                }
                 if steers
                     .in_flight
                     .as_ref()
@@ -764,7 +886,7 @@ fn drive_server(
                     continue;
                 }
                 if let Some(error) = message.error {
-                    if id.as_str() == Some("thread") {
+                    if id.as_str() == Some("thread") && native.is_none() {
                         if fork_attempted {
                             return Err(RunnerError::Runtime(format!(
                                 "该 Codex 会话正在系统终端中使用，自动分叉失败。请先退出终端中的 Codex 会话后重试。Codex: {}",
@@ -792,7 +914,7 @@ fn drive_server(
                 match id.as_str() {
                     Some("initialize") => {
                         send_rpc(&mut input, json!({"method": "initialized"}))?;
-                        send_rpc(&mut input, thread_request(request, cwd))?;
+                        send_rpc(&mut input, thread_start.clone())?;
                     }
                     Some("thread") => {
                         let response: ThreadResponse = serde_json::from_value(message.result)?;
@@ -811,13 +933,94 @@ fn drive_server(
                         if cancellation.is_cancelled() {
                             return Ok(RunnerOutcome::Cancelled);
                         }
-                        send_rpc(&mut input, turn_request(request, cwd, &thread_id))?;
+                        let mut sent = true;
+                        if let Some((command, invocation)) = native {
+                            let (id, method, params) = match command {
+                                NativeCommand::Fork
+                                | NativeCommand::New
+                                | NativeCommand::Resume => {
+                                    return Ok(command_outcome(invocation.name));
+                                }
+                                NativeCommand::Compact => (
+                                    "compact",
+                                    "thread/compact/start",
+                                    json!({"threadId": thread_id}),
+                                ),
+                                NativeCommand::Review => {
+                                    let instructions = invocation.context();
+                                    let target = if instructions.is_empty() {
+                                        json!({"type": "uncommittedChanges"})
+                                    } else {
+                                        json!({"type": "custom", "instructions": instructions})
+                                    };
+                                    (
+                                        "turn",
+                                        "review/start",
+                                        json!({"threadId": thread_id, "delivery": "inline", "target": target}),
+                                    )
+                                }
+                                NativeCommand::Undo if invocation.arguments.is_empty() => (
+                                    "undo_turns",
+                                    "thread/turns/list",
+                                    json!({"threadId": thread_id, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"}),
+                                ),
+                                NativeCommand::Undo => (
+                                    "undo",
+                                    "thread/revert",
+                                    json!({"threadId": thread_id, "beforeTurnId": invocation.arguments.trim_end()}),
+                                ),
+                                NativeCommand::Rename => {
+                                    let name = invocation.context();
+                                    if name.is_empty() {
+                                        return Err(RunnerError::Runtime(
+                                            "/rename 需要新线程名称".into(),
+                                        ));
+                                    }
+                                    (
+                                        "rename",
+                                        "thread/name/set",
+                                        json!({"threadId": thread_id, "name": name}),
+                                    )
+                                }
+                            };
+                            send_rpc(
+                                &mut input,
+                                json!({"id": id, "method": method, "params": params}),
+                            )?;
+                        } else if RunnerSlashInvocation::find(&request.prompt, |_| true).is_some() {
+                            sent = false;
+                            wait_for_skills = true;
+                            send_rpc(&mut input, commands::skills_request(cwd))?;
+                        } else {
+                            send_rpc(&mut input, turn_request(request, cwd, &thread_id))?;
+                        }
                         turn = Some(CodexTurn {
                             thread_id,
                             model,
+                            sent,
                             ..Default::default()
                         });
                     }
+                    Some("undo_turns") => {
+                        let before_turn =
+                            message.result["data"][0]["id"].as_str().ok_or_else(|| {
+                                RunnerError::Runtime("当前 Codex 线程没有可撤销的轮次".into())
+                            })?;
+                        let active_turn = turn.as_ref().expect("已建立 Codex 线程");
+                        send_rpc(
+                            &mut input,
+                            json!({
+                                "id": "undo", "method": "thread/revert",
+                                "params": {"threadId": active_turn.thread_id, "beforeTurnId": before_turn},
+                            }),
+                        )?;
+                    }
+                    Some("undo") => {
+                        let response: ThreadResponse = serde_json::from_value(message.result)?;
+                        emit(RunnerEvent::ExternalSessionId(response.thread.id))?;
+                        return Ok(command_outcome("undo"));
+                    }
+                    Some("rename") => return Ok(command_outcome("rename")),
                     Some("turn") => {
                         if let Some(turn) = &mut turn {
                             let response: TurnResponse = serde_json::from_value(message.result)?;
@@ -837,6 +1040,13 @@ fn drive_server(
         Err(RunnerError::Runtime(error.unwrap_or_else(|| {
             "Codex app-server 在收到 turn/completed 前结束输出".into()
         })))
+    }
+}
+
+fn command_outcome(name: &str) -> RunnerOutcome {
+    RunnerOutcome::Completed {
+        summary: format!("Codex 已执行 /{name}"),
+        changed_files: Vec::new(),
     }
 }
 
@@ -1195,6 +1405,7 @@ struct TurnResult {
 
 #[derive(Default)]
 struct CodexTurn {
+    sent: bool,
     thread_id: String,
     model: Option<String>,
     turn_id: Option<String>,

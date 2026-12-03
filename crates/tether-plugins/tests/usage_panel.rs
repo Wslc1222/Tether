@@ -117,6 +117,7 @@ async fn bundled_usage_panel_renders_reported_values_and_refreshes_the_active_ru
                 unread: false,
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                last_attention_at_ms: None,
                 usage: Some(SessionUsage {
                     context: Some(ContextUsage {
                         used_tokens: 91_200,
@@ -286,6 +287,7 @@ async fn bundled_usage_panel_normalizes_legacy_uncached_input_tokens() {
                 unread: false,
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                last_attention_at_ms: None,
                 usage: Some(SessionUsage {
                     last_turn: Some(TokenBreakdown {
                         input_tokens: Some(50_200),
@@ -347,6 +349,7 @@ async fn bundled_usage_panel_normalizes_legacy_uncached_input_tokens() {
                 unread: false,
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                last_attention_at_ms: None,
                 usage: Some(SessionUsage {
                     last_turn: Some(TokenBreakdown {
                         input_tokens: Some(60_000),
@@ -367,6 +370,140 @@ async fn bundled_usage_panel_normalizes_legacy_uncached_input_tokens() {
         tree["children"][1]["children"][1]["children"][1]["value"],
         "100k / 5k"
     );
+
+    send(&mut input, RpcFrame::event("host.shutdown", json!({}))).await;
+    assert!(timeout(WAIT, child.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+}
+
+#[tokio::test]
+async fn bundled_usage_panel_displays_grouped_limits_omits_missing_plan_and_tracks_active_model() {
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/usage-panel");
+    let mut child = Command::new("python3")
+        .arg("main.py")
+        .current_dir(plugin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let runner: RunnerInfo = serde_json::from_value(json!({
+        "id": "agy", "display_name": "Antigravity", "available": true, "detected_models": []
+    }))
+    .unwrap();
+    let make_session = |model: &str| PluginSessionSummary {
+        id: "session".into(),
+        title: "多分组会话".into(),
+        workspace_id: "workspace".into(),
+        runner_id: "agy".into(),
+        origin: SessionOrigin::Local,
+        has_brain_prompt: false,
+        external_session_id: None,
+        status: SessionStatus::Idle,
+        model: Some(model.into()),
+        thinking_level: None,
+        unread: false,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        last_attention_at_ms: None,
+        usage: None,
+    };
+    send(
+        &mut input,
+        RpcFrame::event(
+            "host.init",
+            json!({
+                "protocol_version": tether_plugins::PROTOCOL_VERSION,
+                "plugin_id": "usage-panel",
+                "host_version": "0.1.0",
+                "data_dir": "/tmp",
+                "cache_dir": "/tmp",
+                "app": PluginAppState {
+                    theme: PluginTheme::Dark,
+                    active_session_id: Some("session".into()),
+                    ..Default::default()
+                },
+                "snapshot": PluginSnapshotData {
+                    runners: vec![runner],
+                    sessions: vec![make_session("gemini-4-neon")],
+                    accounts: vec![RunnerAccountInfo {
+                        runner_id: "agy".into(),
+                        state: AccountState::Ok,
+                        plan: None,
+                        limits: vec![
+                            AccountLimit {
+                                id: "gemini-5h".into(),
+                                label: "Gemini · 5 小时".into(),
+                                used_percent: Some(5.2),
+                                used: None,
+                                limit: None,
+                                unit: None,
+                                window_minutes: Some(300),
+                                resets_at_ms: Some(4_102_444_800_000),
+                                reached: false,
+                            },
+                            AccountLimit {
+                                id: "gemini-weekly".into(),
+                                label: "Gemini · 7 天".into(),
+                                used_percent: Some(15.0),
+                                used: None,
+                                limit: None,
+                                unit: None,
+                                window_minutes: Some(10_080),
+                                resets_at_ms: Some(4_102_444_800_000),
+                                reached: false,
+                            },
+                            AccountLimit {
+                                id: "3p-5h".into(),
+                                label: "Claude / GPT · 5 小时".into(),
+                                used_percent: Some(0.0),
+                                used: None,
+                                limit: None,
+                                unit: None,
+                                window_minutes: Some(300),
+                                resets_at_ms: None,
+                                reached: false,
+                            },
+                        ],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                "settings": BTreeMap::<String, Value>::from([("show_footer".into(), json!(true))]),
+            }),
+        ),
+    )
+    .await;
+    let (items, tree) = views(&mut output).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].label, "Gemini · 5 小时 5%");
+    assert_eq!(
+        items[0].tooltip.as_deref(),
+        Some("Gemini · 5 小时 5% · Gemini · 7 天 15% · Claude / GPT · 5 小时 0%")
+    );
+    let account = &tree["children"][2]["children"][0]["children"];
+    // 无套餐名时不渲染多余的「套餐: 未提供」行，直接展示各分组进度条。
+    assert_eq!(account[0]["kind"], "progress");
+    assert_eq!(account[0]["label"], "Gemini · 5 小时");
+    assert_eq!(account[2]["label"], "Gemini · 7 天");
+    assert_eq!(account[4]["label"], "Claude / GPT · 5 小时");
+    assert_eq!(account[5]["value"], "尚未使用（未开始计时）");
+
+    send(
+        &mut input,
+        RpcFrame::event(
+            "core.session_updated",
+            json!({"session": make_session("claude-opus-5-5")}),
+        ),
+    )
+    .await;
+    let (items, _) = views(&mut output).await;
+    assert_eq!(items[0].label, "Claude / GPT · 5 小时 0%");
 
     send(&mut input, RpcFrame::event("host.shutdown", json!({}))).await;
     assert!(timeout(WAIT, child.wait())

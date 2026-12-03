@@ -1,0 +1,289 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::time::{interval_at, sleep, timeout, Instant, MissedTickBehavior};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
+use url::Url;
+
+const MAX_WIRE_BYTES: usize = 9 * 1024 * 1024; // 6 MiB in Base64 plus the JSON envelope.
+const OUTGOING_CAPACITY: usize = 64;
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Config {
+    pub url: Url,
+    pub host_id: String,
+    pub host_key: String,
+    pub access: String,
+}
+
+impl Config {
+    fn endpoint(&self) -> Url {
+        let mut url = self.url.clone();
+        url.set_path("/ws/host");
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("host_id", &self.host_id)
+                .append_pair("host_key", &self.host_key);
+            if !self.access.is_empty() {
+                query.append_pair("access", &self.access);
+            }
+        }
+        url
+    }
+}
+
+pub(crate) fn parse_url(value: &str) -> Option<Url> {
+    let url = Url::parse(value.trim()).ok()?;
+    let scheme_allowed = matches!(url.scheme(), "wss" | "ws") && url.host().is_some();
+    (scheme_allowed
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
+pub(crate) enum Event {
+    Ready { outgoing: mpsc::Sender<Value> },
+    Disconnected,
+    ClientDisconnected { conn_id: String },
+    Forward { conn_id: String, payload: Value },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum RelayFrame {
+    #[serde(rename = "relay.host_ready")]
+    Ready { host_id: String },
+    #[serde(rename = "relay.client_disconnected")]
+    ClientDisconnected { conn_id: String },
+    #[serde(rename = "relay.forward")]
+    Forward { conn_id: String, payload: Value },
+    #[serde(rename = "relay.ping")]
+    Ping { ts: u64 },
+    #[serde(other)]
+    Other,
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub(crate) async fn run(config: Config, incoming: mpsc::Sender<Event>) {
+    let endpoint = config.endpoint();
+    let websocket = WebSocketConfig::default()
+        .max_message_size(Some(MAX_WIRE_BYTES))
+        .max_frame_size(Some(MAX_WIRE_BYTES));
+    let mut retry = Duration::from_secs(1);
+
+    while !incoming.is_closed() {
+        let connection = timeout(IO_TIMEOUT, async {
+            let (mut socket, _) =
+                connect_async_with_config(endpoint.as_str(), Some(websocket), false)
+                    .await
+                    .ok()?;
+            while let Some(Ok(frame)) = socket.next().await {
+                match frame {
+                    Message::Text(text) => {
+                        if matches!(serde_json::from_str::<RelayFrame>(&text),
+                            Ok(RelayFrame::Ready { host_id }) if host_id == config.host_id)
+                        {
+                            return Some(socket);
+                        }
+                        return None;
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            None
+        });
+
+        if let Ok(Some(socket)) = connection.await {
+            let (outgoing, queued) = mpsc::channel(OUTGOING_CAPACITY);
+            if incoming.send(Event::Ready { outgoing }).await.is_err() {
+                return;
+            }
+            serve(socket, queued, &incoming).await;
+            if incoming.send(Event::Disconnected).await.is_err() {
+                return;
+            }
+            retry = Duration::from_secs(1);
+        }
+
+        tokio::select! {
+            _ = incoming.closed() => return,
+            _ = sleep(retry) => {}
+        }
+        retry = (retry * 2).min(Duration::from_secs(30));
+    }
+}
+
+async fn serve(
+    mut socket: Socket,
+    mut queued: mpsc::Receiver<Value>,
+    incoming: &mpsc::Sender<Event>,
+) {
+    let mut last_received = Instant::now();
+    let mut heartbeats = interval_at(last_received + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
+    heartbeats.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    while !queued.is_closed() {
+        let frame = tokio::select! {
+            _ = incoming.closed() => break,
+            _ = heartbeats.tick() => {
+                if last_received.elapsed() >= HEARTBEAT_TIMEOUT {
+                    break;
+                }
+                json!({"type": "relay.ping", "ts": timestamp_ms()})
+            }
+            value = queued.recv() => {
+                let Some(value) = value else { break };
+                if queued.is_closed() {
+                    break;
+                }
+                value
+            }
+            message = socket.next() => {
+                let Some(Ok(message)) = message else { break };
+                last_received = Instant::now();
+                let event = match message {
+                    Message::Text(text) => match serde_json::from_str(&text) {
+                        Ok(RelayFrame::Forward { conn_id, payload }) => Event::Forward { conn_id, payload },
+                        Ok(RelayFrame::ClientDisconnected { conn_id }) => Event::ClientDisconnected { conn_id },
+                        Ok(RelayFrame::Ping { ts }) => {
+                            let pong = json!({"type": "relay.pong", "ts": ts, "relay_ts": timestamp_ms()});
+                            if !send(&mut socket, pong).await {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    },
+                    Message::Ping(_) => {
+                        if !matches!(timeout(IO_TIMEOUT, socket.flush()).await, Ok(Ok(()))) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Message::Close(_) => {
+                        let _ = timeout(IO_TIMEOUT, socket.flush()).await;
+                        break;
+                    }
+                    _ => continue,
+                };
+                if !matches!(timeout(IO_TIMEOUT, incoming.send(event)).await, Ok(Ok(()))) {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        if !send(&mut socket, frame).await {
+            break;
+        }
+    }
+}
+
+async fn send(socket: &mut Socket, frame: Value) -> bool {
+    matches!(
+        timeout(
+            IO_TIMEOUT,
+            socket.send(Message::Text(frame.to_string().into()))
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+pub(crate) fn timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+
+    #[test]
+    fn endpoint_escapes_credentials_and_uses_the_relay_origin() {
+        let config = Config {
+            url: parse_url(" wss://relay.example:8443/ ").unwrap(),
+            host_id: "mac-test".into(),
+            host_key: "a b&c".into(),
+            access: "x/+?=".into(),
+        };
+        assert_eq!(
+            config.endpoint().as_str(),
+            "wss://relay.example:8443/ws/host?host_id=mac-test&host_key=a+b%26c&access=x%2F%2B%3F%3D"
+        );
+        assert!(parse_url("ws://[::1]:9000").is_some());
+        assert!(parse_url("ws://203.0.113.10:8787").is_some());
+        assert!(parse_url("http://relay.example").is_none());
+        assert!(parse_url("wss://alice:pass@relay.example").is_none());
+        assert!(parse_url("wss://relay.example/path").is_none());
+        assert!(parse_url("wss://relay.example?access=abc").is_none());
+    }
+
+    #[tokio::test]
+    async fn reconnect_drops_the_old_outgoing_channel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, mut events) = mpsc::channel(8);
+        let worker = tokio::spawn(run(
+            Config {
+                url: parse_url(&format!("ws://{}", listener.local_addr().unwrap())).unwrap(),
+                host_id: "mac-test".into(),
+                host_key: "test-key".into(),
+                access: String::new(),
+            },
+            tx,
+        ));
+
+        timeout(Duration::from_secs(8), async {
+            let mut old_outgoing: Option<mpsc::Sender<Value>> = None;
+            for reply in ["first", "second"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut relay = accept_async(stream).await.unwrap();
+                let ready = json!({"type": "relay.host_ready", "host_id": "mac-test"});
+                relay.send(Message::Text(ready.to_string().into())).await.unwrap();
+                let Some(Event::Ready { outgoing }) = events.recv().await else {
+                    panic!("expected ready on the new socket");
+                };
+                if let Some(old) = old_outgoing.as_ref() {
+                    assert!(!outgoing.same_channel(old));
+                    assert!(old.is_closed());
+                }
+                let request = json!({"type": "relay.forward", "conn_id": "conn", "payload": {"request": reply}});
+                relay.send(Message::Text(request.to_string().into())).await.unwrap();
+                let Some(Event::Forward { conn_id, payload }) = events.recv().await else {
+                    panic!("expected a forwarded payload");
+                };
+                assert_eq!(conn_id, "conn");
+                assert_eq!(payload, json!({"request": reply}));
+                let response = json!({"type": "relay.forward", "conn_id": "conn", "payload": {"response": reply}});
+                outgoing.send(response.clone()).await.unwrap();
+                assert_eq!(relay.next().await.unwrap().unwrap().into_text().unwrap(), response.to_string());
+                relay.send(Message::Close(None)).await.unwrap();
+                assert!(matches!(events.recv().await, Some(Event::Disconnected)));
+                assert!(outgoing.send(response).await.is_err());
+                old_outgoing = Some(outgoing);
+            }
+        })
+        .await
+        .expect("relay did not reconnect");
+
+        worker.abort();
+    }
+}

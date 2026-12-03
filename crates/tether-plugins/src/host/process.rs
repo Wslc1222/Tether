@@ -541,10 +541,11 @@ async fn handle_method(ctx: &DispatchContext, method: &str, params: Value) -> Re
             }
             Ok(json!({ "ok": true }))
         }
-        "ui.show_dialog" | "ui.pick_path" => {
-            ctx.bridge
-                .call_app(&ctx.manifest.id, method, params)
-                .await
+        "ui.set_right_panel" if !ctx.manifest.slots.contains(&PluginSlot::RightPanel) => {
+            Err(RpcError::unavailable("插件未声明 right_panel 槽位"))
+        }
+        "ui.show_dialog" | "ui.pick_path" | "ui.set_right_panel" => {
+            ctx.bridge.call_app(&ctx.manifest.id, method, params).await
         }
 
         // ---- 宿主运行时密钥与日志 ----

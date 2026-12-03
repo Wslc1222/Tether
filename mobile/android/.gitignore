@@ -1,0 +1,7 @@
+.gradle/
+.build-env/
+.impeccable-cache/
+.idea/
+.kotlin/
+**/build/
+local.properties

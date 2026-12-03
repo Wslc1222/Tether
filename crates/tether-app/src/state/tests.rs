@@ -456,6 +456,8 @@ fn sidebar_timestamps_advance_only_on_terminal_events() {
         path: std::env::temp_dir(),
         access_mode: AccessMode::ReadOnly,
         default_runner: None,
+        group_id: None,
+        sort_order: 0,
     };
     store.create_workspace(&workspace).unwrap();
     let running = |id: &str, timestamp| Session {
@@ -472,6 +474,7 @@ fn sidebar_timestamps_advance_only_on_terminal_events() {
         unread: false,
         created_at_ms: timestamp,
         updated_at_ms: timestamp,
+        last_attention_at_ms: None,
     };
     let a = running("A", 10);
     let b = running("B", 20);

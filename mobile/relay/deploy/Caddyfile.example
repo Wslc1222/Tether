@@ -1,0 +1,4 @@
+# 将域名指向 VPS，Caddy 自动签发证书并在 443 提供 HTTPS/WSS。
+relay.example.com {
+	reverse_proxy 127.0.0.1:8787
+}

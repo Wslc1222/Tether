@@ -1,0 +1,17 @@
+[Unit]
+Description=Tether Mobile Relay
+After=network.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+EnvironmentFile=/etc/tether-relay.env
+ExecStart=/usr/local/bin/tether-relay
+Restart=on-failure
+RestartSec=2s
+MemoryHigh=64M
+MemoryMax=128M
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

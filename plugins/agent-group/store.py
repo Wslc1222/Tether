@@ -1,0 +1,755 @@
+"""群聊公共消息、成员和接力状态的本地存储。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+
+JSON_COLUMNS = {
+    "mentions": "mentions_json",
+    "pending_queue": "pending_queue_json",
+}
+GROUP_FIELDS = {"name", "workspace_id", "description", "archived"}
+MEMBER_FIELDS = {
+    "display_name", "role_prompt", "is_lead", "can_edit_files",
+    "runner_id", "model", "thinking_level", "color_tone", "session_id",
+    "last_seen_msg_id", "prompt_seeded", "identity_prompt_hash", "sort_order", "max_concurrency",
+}
+EXECUTION_FIELDS = ("session_id", "last_seen_msg_id", "prompt_seeded", "identity_prompt_hash")
+MESSAGE_FIELDS = {
+    "content", "mentions", "relay_run_id", "request_id", "session_id", "status", "tool_hint", "thinking_level",
+}
+RUN_FIELDS = {"pending_queue", "status"}
+OPEN_RUNS = ("active", "paused_by_control")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS groups (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    lead_member_id TEXT REFERENCES group_members(id) ON DELETE SET NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    summary_until_msg_id INTEGER NOT NULL DEFAULT 0,
+    topic_start_msg_id INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    unread_count INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS group_members (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES groups(id),
+    display_name TEXT NOT NULL COLLATE NOCASE,
+    role_prompt TEXT NOT NULL DEFAULT '',
+    is_lead INTEGER NOT NULL DEFAULT 0,
+    can_edit_files INTEGER NOT NULL DEFAULT 0,
+    runner_id TEXT NOT NULL,
+    model TEXT,
+    thinking_level TEXT,
+    color_tone TEXT NOT NULL,
+    session_id TEXT UNIQUE,
+    last_seen_msg_id INTEGER NOT NULL DEFAULT 0,
+    prompt_seeded INTEGER NOT NULL DEFAULT 0,
+    identity_prompt_hash TEXT,
+    max_concurrency INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE(group_id, display_name)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_group_lead ON group_members(group_id) WHERE is_lead = 1;
+CREATE TABLE IF NOT EXISTS member_instances (
+    id TEXT PRIMARY KEY,
+    member_id TEXT NOT NULL REFERENCES group_members(id) ON DELETE CASCADE,
+    group_id TEXT NOT NULL REFERENCES groups(id),
+    slot_index INTEGER NOT NULL CHECK(slot_index >= 1),
+    session_id TEXT UNIQUE,
+    last_seen_msg_id INTEGER NOT NULL DEFAULT 0,
+    prompt_seeded INTEGER NOT NULL DEFAULT 0,
+    identity_prompt_hash TEXT,
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE(member_id, slot_index)
+);
+CREATE INDEX IF NOT EXISTS member_instances_member ON member_instances(member_id, slot_index);
+CREATE INDEX IF NOT EXISTS member_instances_group ON member_instances(group_id);
+CREATE TABLE IF NOT EXISTS group_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id TEXT NOT NULL REFERENCES groups(id),
+    relay_run_id TEXT REFERENCES relay_runs(id),
+    sender_type TEXT NOT NULL CHECK(sender_type IN ('user', 'member', 'brain', 'system')),
+    sender_id TEXT,
+    sender_name TEXT NOT NULL,
+    content TEXT NOT NULL,
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    reply_to_msg_id INTEGER REFERENCES group_messages(id),
+    request_id TEXT,
+    session_id TEXT,
+    status TEXT NOT NULL CHECK(status IN ('streaming', 'completed', 'failed', 'cancelled')),
+    tool_hint TEXT,
+    thinking_level TEXT,
+    instance_slot INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS group_message_cursor ON group_messages(group_id, id);
+CREATE TABLE IF NOT EXISTS relay_runs (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES groups(id),
+    trigger_msg_id INTEGER NOT NULL REFERENCES group_messages(id),
+    mode TEXT NOT NULL CHECK(mode IN ('targeted', 'round_robin')),
+    pending_queue_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL CHECK(status IN (
+        'active', 'paused_by_control', 'completed', 'stopped'
+    )),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS group_relay_runs ON relay_runs(group_id, status);
+"""
+
+
+def now_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def execution_key(member_id: str, slot: int | None = None) -> str:
+    return member_id if slot is None else f"{member_id}#{slot}"
+
+
+def execution_name(member: dict, slot: int | None = None) -> str:
+    return member["display_name"] if slot is None else f"{member['display_name']}-{slot}"
+
+
+def execution_member(member: dict, instance: dict) -> dict:
+    return {
+        **member, **{key: instance[key] for key in EXECUTION_FIELDS},
+        "instance_slot": instance["slot_index"], "instance_id": instance["id"],
+    }
+
+
+def _record(row: sqlite3.Row) -> dict[str, Any]:
+    record = {
+        key: row[key] for key in row.keys()
+        if key not in {"alias", "max_hops", "hops_used", "recent_speakers_json"}
+    }
+    for name, column in JSON_COLUMNS.items():
+        if column in record:
+            record[name] = json.loads(record.pop(column))
+    return record
+
+
+def _group_changes(changes: dict[str, Any]) -> None:
+    for field, label in (("name", "群名"), ("workspace_id", "工作区")):
+        if field in changes:
+            changes[field] = changes[field].strip()
+            if not changes[field]:
+                raise ValueError(f"{label}不能为空")
+
+
+class Store:
+    def __init__(self, data_dir: str | Path | None = None) -> None:
+        if data_dir is None:
+            path = ":memory:"
+        else:
+            directory = Path(data_dir)
+            directory.mkdir(parents=True, exist_ok=True)
+            path = str(directory / "groups.db")
+        self.connection = sqlite3.connect(path)
+        self.connection.row_factory = sqlite3.Row
+        self.connection.execute("PRAGMA journal_mode = WAL")
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        self.connection.executescript(SCHEMA)
+        for table, column, column_type in (
+            ("group_messages", "thinking_level", "TEXT"),
+            ("group_messages", "instance_slot", "INTEGER"),
+            ("group_members", "identity_prompt_hash", "TEXT"),
+            ("group_members", "max_concurrency", "INTEGER NOT NULL DEFAULT 1"),
+            ("groups", "topic_start_msg_id", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if not any(row["name"] == column for row in self.connection.execute(f"PRAGMA table_info({table})")):
+                self.connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
+        # 旧表的必填历史列没有默认值，插入时补值即可保留原表与外键。
+        self._legacy_hops_tables = {
+            table for table in ("groups", "relay_runs")
+            if any(column["name"] == "max_hops" for column in self.connection.execute(f"PRAGMA table_info({table})"))
+        }
+        self._legacy_alias_column = any(
+            column["name"] == "alias"
+            for column in self.connection.execute("PRAGMA table_info(group_members)")
+        )
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def _one(self, sql: str, params: tuple) -> dict[str, Any] | None:
+        row = self.connection.execute(sql, params).fetchone()
+        return _record(row) if row is not None else None
+
+    def _many(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+        return [_record(row) for row in self.connection.execute(sql, params)]
+
+    def _update(
+        self, table: str, row_id: str | int, changes: dict[str, Any], allowed: set[str],
+    ) -> None:
+        if not changes.keys() <= allowed:
+            raise ValueError("包含无法修改的字段")
+        fields = {
+            JSON_COLUMNS.get(name, name): json.dumps(value, ensure_ascii=False)
+            if name in JSON_COLUMNS else value
+            for name, value in changes.items()
+        }
+        if table not in {"group_members", "member_instances"}:
+            fields["updated_at_ms"] = now_ms()
+        if fields:
+            assignments = ", ".join(f"{name} = ?" for name in fields)
+            self.connection.execute(
+                f"UPDATE {table} SET {assignments} WHERE id = ?", (*fields.values(), row_id),
+            )
+
+    def create_group(
+        self, name: str, workspace_id: str, description: str = "",
+    ) -> dict[str, Any]:
+        group_id = uuid.uuid4().hex
+        fields = {"name": name, "workspace_id": workspace_id}
+        _group_changes(fields)
+        ts = now_ms()
+        legacy = "groups" in self._legacy_hops_tables
+        with self.connection:
+            self.connection.execute(
+                f"""INSERT INTO groups (id, name, workspace_id, description,
+                   created_at_ms, updated_at_ms{", max_hops" if legacy else ""})
+                   VALUES (?, ?, ?, ?, ?, ?{", 4" if legacy else ""})""",
+                (group_id, fields["name"], fields["workspace_id"], description.strip(), ts, ts),
+            )
+        return self.get_group(group_id)
+
+    def get_group(self, group_id: str) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM groups WHERE id = ?", (group_id,))
+
+    def list_groups(self, include_archived: bool = False) -> list[dict[str, Any]]:
+        return self._many(
+            """SELECT g.*, m.sender_name AS last_message_sender,
+                      substr(m.content, 1, 160) AS last_message_preview,
+                      m.created_at_ms AS last_message_at_ms,
+                      (SELECT count(*) FROM group_members WHERE group_id = g.id) AS member_count
+               FROM groups AS g
+               LEFT JOIN group_messages AS m ON m.id = (
+                   SELECT id FROM group_messages WHERE group_id = g.id ORDER BY id DESC LIMIT 1
+               )
+               WHERE g.archived = 0 OR ?
+               ORDER BY g.updated_at_ms DESC, g.rowid DESC""",
+            (include_archived,),
+        )
+
+    def update_group(self, group_id: str, **changes: Any) -> dict[str, Any]:
+        group = self.get_group(group_id)
+        if group is None:
+            raise KeyError(group_id)
+        _group_changes(changes)
+        with self.connection:
+            self._update("groups", group_id, changes, GROUP_FIELDS)
+            if any(field in changes and changes[field] != group[field] for field in ("name", "description")):
+                self._invalidate_roster(group_id)
+        return self.get_group(group_id)
+
+    def clear_group_summary(self, group_id: str) -> None:
+        with self.connection:
+            self.connection.execute(
+                """UPDATE groups SET summary = '', summary_until_msg_id = 0, updated_at_ms = ?
+                   WHERE id = ?""",
+                (now_ms(), group_id),
+            )
+
+    def topic_has_content(self, group: dict) -> bool:
+        return bool(group["summary"] or self._one(
+            """SELECT 1 WHERE EXISTS (
+                   SELECT 1 FROM group_messages WHERE group_id = ? AND id > ? AND sender_type != 'system'
+               ) OR EXISTS (
+                   SELECT 1 FROM group_members WHERE group_id = ? AND session_id IS NOT NULL
+               ) OR EXISTS (
+                   SELECT 1 FROM member_instances WHERE group_id = ? AND session_id IS NOT NULL
+               )""",
+            (group["id"], group["topic_start_msg_id"], group["id"], group["id"]),
+        ))
+
+    def start_new_topic(self, group_id: str, title: str = "") -> dict[str, Any]:
+        title = " ".join(title.split())[:80]
+        content = f"新话题：{title}" if title else "开启新话题"
+        ts = now_ms()
+        with self.connection:
+            separator = self.connection.execute(
+                """INSERT INTO group_messages (group_id, sender_type, sender_name, content,
+                   status, created_at_ms, updated_at_ms) VALUES (?, 'system', '系统', ?, 'completed', ?, ?)""",
+                (group_id, content, ts, ts),
+            ).lastrowid
+            self.connection.execute(
+                """UPDATE groups SET summary = '', summary_until_msg_id = 0,
+                   topic_start_msg_id = ?, updated_at_ms = ? WHERE id = ?""",
+                (separator, ts, group_id),
+            )
+            reset_sessions = 0
+            for table in ("group_members", "member_instances"):
+                reset_sessions += self.connection.execute(
+                    f"SELECT count(*) FROM {table} WHERE group_id = ? AND session_id IS NOT NULL",
+                    (group_id,),
+                ).fetchone()[0]
+                self.connection.execute(
+                    f"""UPDATE {table} SET session_id = NULL, prompt_seeded = 0,
+                       identity_prompt_hash = NULL, last_seen_msg_id = ? WHERE group_id = ?""",
+                    (separator, group_id),
+                )
+        return {"message": self.get_message(separator), "topic_start_msg_id": separator,
+                "reset_sessions": reset_sessions}
+
+    def validate_member_changes(self, group_id: str, member_id: str, changes: dict[str, Any]) -> None:
+        if "max_concurrency" in changes and (
+            type(changes["max_concurrency"]) is not int or not 1 <= changes["max_concurrency"] <= 5
+        ):
+            raise ValueError("并发上限须为 1 到 5")
+        if "display_name" in changes:
+            name = changes["display_name"].strip()
+            if not name or len(name) > 32:
+                raise ValueError("显示名须为 1 到 32 个字符")
+            if name.lower() == "all":
+                raise ValueError("all 为群发保留名称")
+            if self._one(
+                "SELECT id FROM group_members WHERE group_id = ? AND display_name = ? COLLATE NOCASE AND id <> ?",
+                (group_id, name, member_id),
+            ):
+                raise ValueError(f"成员 {name} 已存在")
+            changes["display_name"] = name
+        if "runner_id" in changes:
+            changes["runner_id"] = changes["runner_id"].strip()
+            if not changes["runner_id"]:
+                raise ValueError("执行器不能为空")
+        if changes.keys() & {"display_name", "max_concurrency"}:
+            current = self.get_member(member_id) or {}
+            name = changes.get("display_name", current.get("display_name"))
+            maximum = changes.get("max_concurrency", current.get("max_concurrency", 1))
+            names = {name.casefold(), *(f"{name}-{slot}".casefold() for slot in range(1, maximum + 1)
+                                        if maximum > 1)}
+            for member in self.list_members(group_id):
+                if member["id"] == member_id:
+                    continue
+                slots = range(1, member["max_concurrency"] + 1) if member["max_concurrency"] > 1 else ()
+                other_names = {member["display_name"].casefold(),
+                               *(execution_name(member, slot).casefold() for slot in slots)}
+                if names & other_names:
+                    raise ValueError(f"显示名或槽位点名与成员 {member['display_name']} 冲突")
+
+    def _invalidate_roster(self, group_id: str) -> None:
+        for table in ("group_members", "member_instances"):
+            self.connection.execute(
+                f"UPDATE {table} SET prompt_seeded = 0 WHERE group_id = ? AND prompt_seeded = 1",
+                (group_id,),
+            )
+
+    def _set_lead(self, group_id: str, member_id: str | None) -> None:
+        self.connection.execute(
+            "UPDATE group_members SET is_lead = 0 WHERE group_id = ? AND is_lead = 1", (group_id,),
+        )
+        if member_id is not None:
+            self.connection.execute("UPDATE group_members SET is_lead = 1 WHERE id = ?", (member_id,))
+        self.connection.execute(
+            "UPDATE groups SET lead_member_id = ?, updated_at_ms = ? WHERE id = ?",
+            (member_id, now_ms(), group_id),
+        )
+
+    def add_member(
+        self, group_id: str, display_name: str, runner_id: str,
+        *, role_prompt: str = "", is_lead: bool = False, can_edit_files: bool = False,
+        model: str | None = None, thinking_level: str | None = None, color_tone: str = "info",
+        max_concurrency: int = 1,
+    ) -> dict[str, Any]:
+        group = self.get_group(group_id)
+        if group is None:
+            raise KeyError(group_id)
+        member_id = uuid.uuid4().hex
+        fields = {"display_name": display_name, "runner_id": runner_id, "max_concurrency": max_concurrency}
+        self.validate_member_changes(group_id, member_id, fields)
+        alias = (fields["display_name"],) if self._legacy_alias_column else ()
+        with self.connection:
+            self.connection.execute(
+                f"""INSERT INTO group_members (id, group_id, {"alias," if alias else ""} display_name, role_prompt,
+                   can_edit_files, runner_id, model, thinking_level, color_tone, max_concurrency,
+                   last_seen_msg_id, sort_order, created_at_ms)
+                   VALUES (?, ?, {"?," if alias else ""} ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                       (SELECT coalesce(max(sort_order), -1) + 1 FROM group_members WHERE group_id = ?), ?)""",
+                (member_id, group_id, *alias, fields["display_name"], role_prompt, can_edit_files,
+                 fields["runner_id"], model, thinking_level, color_tone, max_concurrency,
+                 group["topic_start_msg_id"], group_id, now_ms()),
+            )
+            if is_lead:
+                self._set_lead(group_id, member_id)
+            self._invalidate_roster(group_id)
+        return self.get_member(member_id)
+
+    def get_member(self, member_id: str) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM group_members WHERE id = ?", (member_id,))
+
+    def member_for_session(self, session_id: str) -> dict[str, Any] | None:
+        member = self._one("SELECT * FROM group_members WHERE session_id = ?", (session_id,))
+        if member is not None:
+            return member
+        instance = self.get_instance_by_session(session_id)
+        return execution_member(self.get_member(instance["member_id"]), instance) if instance else None
+
+    def list_member_instances(self, group_id=None, *, member_id=None) -> list[dict[str, Any]]:
+        if member_id is not None:
+            return self._many("SELECT * FROM member_instances WHERE member_id = ? ORDER BY slot_index", (member_id,))
+        return self._many("SELECT * FROM member_instances WHERE group_id = ? ORDER BY slot_index", (group_id,))
+
+    def get_instance_by_session(self, session_id: str) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM member_instances WHERE session_id = ?", (session_id,))
+
+    def get_execution(self, member_id: str, slot: int | None) -> dict[str, Any] | None:
+        member = self.get_member(member_id)
+        if member is None or slot is None:
+            return member
+        instance = self._one(
+            "SELECT * FROM member_instances WHERE member_id = ? AND slot_index = ?", (member_id, slot),
+        )
+        return execution_member(member, instance) if instance else None
+
+    def get_or_create_instance(self, member_id: str, slot_index: int) -> dict[str, Any]:
+        member = self.get_member(member_id)
+        if member is None or not 1 <= slot_index <= member["max_concurrency"] or member["max_concurrency"] == 1:
+            raise ValueError("成员实例槽位不可用")
+        with self.connection:
+            self.connection.execute(
+                """INSERT INTO member_instances (id, member_id, group_id, slot_index, last_seen_msg_id, created_at_ms)
+                   VALUES (?, ?, ?, ?, (SELECT topic_start_msg_id FROM groups WHERE id = ?), ?)
+                   ON CONFLICT(member_id, slot_index) DO NOTHING""",
+                (uuid.uuid4().hex, member_id, member["group_id"], slot_index, member["group_id"], now_ms()),
+            )
+        return self._one(
+            "SELECT * FROM member_instances WHERE member_id = ? AND slot_index = ?", (member_id, slot_index),
+        )
+
+    def update_instance(self, instance_id: str, **changes: Any) -> dict[str, Any]:
+        if "session_id" in changes:
+            changes.update(prompt_seeded=False, identity_prompt_hash=None)
+        with self.connection:
+            self._update("member_instances", instance_id, changes, set(EXECUTION_FIELDS))
+        return self._one("SELECT * FROM member_instances WHERE id = ?", (instance_id,))
+
+    def update_execution(self, member: dict, **changes: Any) -> dict[str, Any]:
+        if member.get("instance_id"):
+            return execution_member(member, self.update_instance(member["instance_id"], **changes))
+        return self.update_member(member["id"], **changes)
+
+    def delete_member_instances(self, member_id: str, *, above_slot: int = 0) -> None:
+        with self.connection:
+            self.connection.execute(
+                "DELETE FROM member_instances WHERE member_id = ? AND slot_index > ?", (member_id, above_slot),
+            )
+
+    def list_members(self, group_id: str) -> list[dict[str, Any]]:
+        return self._many(
+            "SELECT * FROM group_members WHERE group_id = ? ORDER BY sort_order, rowid", (group_id,),
+        )
+
+    def update_member(self, member_id: str, **changes: Any) -> dict[str, Any]:
+        member = self.get_member(member_id)
+        if member is None:
+            raise KeyError(member_id)
+        self.validate_member_changes(member["group_id"], member_id, changes)
+        lead = changes.pop("is_lead", None)
+        lead_changed = lead is not None and lead != member["is_lead"]
+        changed = {field for field in changes if changes[field] != member.get(field)}
+        maximum = changes.get("max_concurrency", member["max_concurrency"])
+        topic_start = None
+        multi_config_changed = (
+            (member["max_concurrency"] > 1 or maximum > 1)
+            and bool(changed & {"runner_id", "model", "thinking_level"})
+        )
+        if multi_config_changed or "max_concurrency" in changed:
+            topic_start = self.get_group(member["group_id"])["topic_start_msg_id"]
+        with self.connection:
+            allowed = MEMBER_FIELDS | ({"alias"} if self._legacy_alias_column else set())
+            if self._legacy_alias_column and "display_name" in changes:
+                changes["alias"] = changes["display_name"]
+            if maximum == 1 < member["max_concurrency"]:
+                first = self.get_execution(member_id, 1)
+                changes.update(
+                    {key: first[key] for key in EXECUTION_FIELDS} if first else
+                    dict(session_id=None, last_seen_msg_id=topic_start, prompt_seeded=False, identity_prompt_hash=None)
+                )
+            if maximum < member["max_concurrency"]:
+                self.connection.execute(
+                    "DELETE FROM member_instances WHERE member_id = ? AND slot_index > ?",
+                    (member_id, maximum if maximum > 1 else 0),
+                )
+            if multi_config_changed:
+                changes.update(session_id=None, last_seen_msg_id=topic_start,
+                               prompt_seeded=False, identity_prompt_hash=None)
+                self.connection.execute(
+                    """UPDATE member_instances SET session_id = NULL, last_seen_msg_id = ?,
+                       prompt_seeded = 0, identity_prompt_hash = NULL WHERE member_id = ?""",
+                    (topic_start, member_id),
+                )
+            elif changed & {"role_prompt", "can_edit_files"}:
+                changes.update(prompt_seeded=False, identity_prompt_hash=None)
+                self.connection.execute(
+                    "UPDATE member_instances SET prompt_seeded = 0, identity_prompt_hash = NULL WHERE member_id = ?",
+                    (member_id,),
+                )
+            if "session_id" in changed:
+                changes.update(prompt_seeded=False, identity_prompt_hash=None)
+            self._update("group_members", member_id, changes, allowed)
+            if member["max_concurrency"] == 1 < maximum:
+                self.connection.execute(
+                    """INSERT INTO member_instances (id, member_id, group_id, slot_index, session_id,
+                       last_seen_msg_id, prompt_seeded, identity_prompt_hash, created_at_ms)
+                       SELECT ?, id, group_id, 1, session_id, last_seen_msg_id, prompt_seeded,
+                       identity_prompt_hash, ? FROM group_members WHERE id = ? AND session_id IS NOT NULL""",
+                    (uuid.uuid4().hex, now_ms(), member_id),
+                )
+                self._update("group_members", member_id, dict(
+                    session_id=None, last_seen_msg_id=topic_start, prompt_seeded=False, identity_prompt_hash=None,
+                ), allowed)
+            if lead_changed:
+                self._set_lead(member["group_id"], member_id if lead else None)
+            if lead_changed or changed & {"display_name", "sort_order"}:
+                self._invalidate_roster(member["group_id"])
+        return self.get_member(member_id)
+
+    def remove_member(self, member_id: str) -> dict[str, Any]:
+        member = self.get_member(member_id)
+        if member is None:
+            raise KeyError(member_id)
+        with self.connection:
+            self.connection.execute("DELETE FROM group_members WHERE id = ?", (member_id,))
+            self._invalidate_roster(member["group_id"])
+        return member
+
+    def reset_member_session(
+        self, member_id: str, summary: str, summary_until_msg_id: int, instance_slot: int | None = None,
+    ) -> dict[str, Any]:
+        member = self.get_execution(member_id, instance_slot)
+        if member is None:
+            raise KeyError(member_id)
+        with self.connection:
+            self.connection.execute(
+                """UPDATE groups SET summary = ?, summary_until_msg_id = ?, updated_at_ms = ?
+                   WHERE id = ? AND summary_until_msg_id <= ?""",
+                (summary, summary_until_msg_id, now_ms(), member["group_id"], summary_until_msg_id),
+            )
+            table = "member_instances" if instance_slot is not None else "group_members"
+            row_id = member.get("instance_id", member_id)
+            self._update(table, row_id, dict(session_id=None, prompt_seeded=False,
+                         identity_prompt_hash=None, last_seen_msg_id=summary_until_msg_id), set(EXECUTION_FIELDS))
+        return self.get_execution(member_id, instance_slot)
+
+    def reset_instance_session(self, member_id: str, slot_index: int, summary: str, summary_until_msg_id: int):
+        return self.reset_member_session(member_id, summary, summary_until_msg_id, slot_index)
+
+    def session_tags(self) -> dict[str, dict[str, str]]:
+        return {
+            row["session_id"]: {"group_id": row["group_id"], "label": row["label"]}
+            for row in self.connection.execute(
+                """SELECT m.session_id, m.group_id, g.name || ' · ' || m.display_name AS label
+                   FROM group_members AS m JOIN groups AS g ON g.id = m.group_id
+                   WHERE m.session_id IS NOT NULL AND g.archived = 0
+                   UNION ALL
+                   SELECT i.session_id, i.group_id, g.name || ' · ' || m.display_name || '-' || i.slot_index
+                   FROM member_instances AS i JOIN groups AS g ON g.id = i.group_id
+                   JOIN group_members AS m ON m.id = i.member_id
+                   WHERE i.session_id IS NOT NULL AND g.archived = 0""",
+            )
+        }
+
+    def group_session_ids(self, group_id: str) -> set[str]:
+        return {
+            row["session_id"]
+            for row in self.connection.execute(
+                """SELECT session_id FROM group_members WHERE group_id = ? AND session_id IS NOT NULL
+                   UNION
+                   SELECT session_id FROM member_instances WHERE group_id = ? AND session_id IS NOT NULL
+                   UNION
+                   SELECT session_id FROM group_messages WHERE group_id = ? AND session_id IS NOT NULL""",
+                (group_id, group_id, group_id),
+            )
+        }
+
+    def append_message(
+        self, group_id: str, sender_type: str, sender_name: str, content: str = "",
+        *, sender_id: str | None = None, relay_run_id: str | None = None,
+        mentions: tuple | list = (), reply_to_msg_id: int | None = None,
+        request_id: str | None = None, session_id: str | None = None,
+        status: str = "completed", tool_hint: str | None = None, thinking_level: str | None = None,
+        instance_slot: int | None = None,
+    ) -> dict[str, Any]:
+        if reply_to_msg_id is not None:
+            reply_to = self.get_message(reply_to_msg_id)
+            if reply_to is None or reply_to["group_id"] != group_id:
+                raise ValueError("引用的消息不在当前群聊中")
+        ts = now_ms()
+        with self.connection:
+            result = self.connection.execute(
+                """INSERT INTO group_messages (group_id, relay_run_id, sender_type, sender_id, sender_name,
+                   content, mentions_json, reply_to_msg_id, request_id, session_id, status, tool_hint,
+                   thinking_level, instance_slot, created_at_ms, updated_at_ms)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (group_id, relay_run_id, sender_type, sender_id, sender_name, content,
+                 json.dumps(mentions, ensure_ascii=False), reply_to_msg_id, request_id, session_id,
+                 status, tool_hint, thinking_level, instance_slot, ts, ts),
+            )
+            self.connection.execute("UPDATE groups SET updated_at_ms = ? WHERE id = ?", (ts, group_id))
+        return self.get_message(result.lastrowid)
+
+    def get_message(self, msg_id: int) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM group_messages WHERE id = ?", (msg_id,))
+
+    def session_in_previous_topic(self, group_id: str, session_id: str, topic_start: int) -> bool:
+        return topic_start > 0 and self._one(
+            "SELECT 1 FROM group_messages WHERE group_id = ? AND id < ? AND session_id = ? LIMIT 1",
+            (group_id, topic_start, session_id),
+        ) is not None
+
+    def list_messages(
+        self, group_id: str, after_id: int = 0, before_id: int | None = None,
+        limit: int | None = None, latest: bool = False, sender_name: str | None = None,
+        include_streaming: bool = True,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM group_messages WHERE group_id = ? AND id > ?"
+        params: list[Any] = [group_id, after_id]
+        if before_id is not None:
+            sql += " AND id < ?"
+            params.append(before_id)
+        if not include_streaming:
+            sql += " AND status != 'streaming'"
+        if sender_name is not None and sender_name.strip():
+            sql += " AND sender_name = ? COLLATE NOCASE"
+            params.append(sender_name.strip())
+        sql += " ORDER BY id DESC" if latest else " ORDER BY id"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        messages = self._many(sql, tuple(params))
+        return messages[::-1] if latest else messages
+
+    def search_messages(
+        self, group_id: str, query: str, *, sender_name: str | None = None, limit: int = 10,
+    ) -> tuple[list[dict[str, Any]], int]:
+        terms = [term.casefold() for term in query.split() if term.strip()]
+        if not terms:
+            return [], 0
+        sql = "SELECT * FROM group_messages WHERE group_id = ? AND status = 'completed'"
+        params: list[Any] = [group_id]
+        if sender_name is not None and sender_name.strip():
+            sql += " AND sender_name = ? COLLATE NOCASE"
+            params.append(sender_name.strip())
+        sql += " ORDER BY id DESC"
+        matched: list[dict[str, Any]] = []
+        total = 0
+        for row in self.connection.execute(sql, tuple(params)):
+            haystack = f"{row['sender_name']}\n{row['content']}".casefold()
+            if all(term in haystack for term in terms):
+                total += 1
+                if len(matched) < limit:
+                    matched.append(_record(row))
+        matched.reverse()
+        return matched, total
+
+    def run_context_messages(
+        self, group_id: str, relay_run_id: str, member_id: str, after_id: int, instance_slot: int | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._many(
+            """SELECT * FROM group_messages WHERE group_id = ? AND relay_run_id = ? AND id > ?
+               AND status = 'completed' AND NOT (sender_type = 'member' AND sender_id IS ? AND instance_slot IS ?)
+               ORDER BY id""",
+            (group_id, relay_run_id, after_id, member_id, instance_slot),
+        )
+
+    def context_messages(self, group_id: str, member_id: str, after_id: int) -> list[dict[str, Any]]:
+        return self._many(
+            """SELECT * FROM group_messages WHERE group_id = ? AND id > ? AND status = 'completed'
+               AND NOT (sender_type = 'member' AND sender_id IS ?) ORDER BY id""",
+            (group_id, after_id, member_id),
+        )
+
+    def context_watermark(
+        self, group_id: str, member_id: str, max_id: int, instance_slot: int | None = None,
+    ) -> int:
+        row = self.connection.execute(
+            """SELECT min(id) FROM group_messages WHERE group_id = ? AND id <= ?
+               AND status = 'streaming' AND NOT (sender_type = 'member' AND sender_id IS ? AND instance_slot IS ?)
+               AND id > (SELECT topic_start_msg_id FROM groups WHERE id = ?)""",
+            (group_id, max_id, member_id, instance_slot, group_id),
+        ).fetchone()
+        return max_id if row[0] is None else row[0] - 1
+
+    def update_message(self, msg_id: int, **changes: Any) -> dict[str, Any]:
+        with self.connection:
+            self._update("group_messages", msg_id, changes, MESSAGE_FIELDS)
+            message = self.get_message(msg_id)
+        if message is None:
+            raise KeyError(msg_id)
+        return message
+
+    def create_run(
+        self, group_id: str, trigger_msg_id: int, mode: str,
+        pending_queue: tuple | list = (),
+    ) -> dict[str, Any]:
+        message = self.get_message(trigger_msg_id)
+        if message is None or message["group_id"] != group_id:
+            raise ValueError("触发接力的消息不在当前群聊中")
+        run_id = uuid.uuid4().hex
+        ts = now_ms()
+        legacy = "relay_runs" in self._legacy_hops_tables
+        with self.connection:
+            self.connection.execute(
+                f"""INSERT INTO relay_runs (id, group_id, trigger_msg_id, mode,
+                   pending_queue_json, status, created_at_ms, updated_at_ms{", max_hops" if legacy else ""})
+                   VALUES (?, ?, ?, ?, ?, 'active', ?, ?{", 4" if legacy else ""})""",
+                (run_id, group_id, trigger_msg_id, mode, json.dumps(pending_queue, ensure_ascii=False), ts, ts),
+            )
+        return self.get_run(run_id)
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM relay_runs WHERE id = ?", (run_id,))
+
+    def list_runs(self, group_id: str | None = None, statuses: tuple | list = ()) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM relay_runs WHERE 1"
+        params = []
+        if group_id is not None:
+            sql += " AND group_id = ?"
+            params.append(group_id)
+        if statuses:
+            sql += " AND status IN (" + ", ".join("?" for _ in statuses) + ")"
+            params.extend(statuses)
+        return self._many(sql + " ORDER BY created_at_ms, rowid", tuple(params))
+
+    def update_run(self, run_id: str, **changes: Any) -> dict[str, Any]:
+        with self.connection:
+            self._update("relay_runs", run_id, changes, RUN_FIELDS)
+            run = self.get_run(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        return run
+
+    def add_unread(self, group_id: str) -> None:
+        with self.connection:
+            self.connection.execute("UPDATE groups SET unread_count = unread_count + 1 WHERE id = ?", (group_id,))
+
+    def mark_read(self, group_id: str) -> None:
+        with self.connection:
+            self.connection.execute("UPDATE groups SET unread_count = 0 WHERE id = ?", (group_id,))
+
+    def recover(self) -> None:
+        ts = now_ms()
+        with self.connection:
+            self.connection.execute(
+                """UPDATE group_messages SET status = 'failed', tool_hint = NULL, updated_at_ms = ?
+                   WHERE status = 'streaming'""", (ts,),
+            )
+            self.connection.execute(
+                """UPDATE relay_runs SET status = 'stopped', pending_queue_json = '[]', updated_at_ms = ?
+                   WHERE status NOT IN ('completed', 'stopped')""", (ts,),
+            )

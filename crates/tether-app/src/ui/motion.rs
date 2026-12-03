@@ -27,7 +27,12 @@ pub(super) fn quiet_button(
     let (background, foreground) =
         window.with_element_namespace(("hover-motion", hovered.entity_id()), |window| {
             let target = if *hovered.read(cx) {
-                colors.0.blend(palette.hover())
+                // blend 保留底色透明度，透明按钮直接使用悬停色。
+                if colors.0.is_transparent() {
+                    palette.hover()
+                } else {
+                    colors.0.blend(palette.hover())
+                }
             } else {
                 colors.0
             };

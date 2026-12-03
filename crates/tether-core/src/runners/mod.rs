@@ -68,6 +68,7 @@ impl<T> ApprovalReplies<T> {
     }
 }
 
+#[derive(Clone, Default)]
 struct ModelOptions {
     detected_models: Vec<String>,
     default_model: Option<String>,
@@ -115,6 +116,7 @@ fn request() -> crate::RunnerRequest {
         images: Vec::new(),
         model: Some("test-model".into()),
         thinking_level: Some("high".into()),
+        env: std::collections::BTreeMap::new(),
     }
 }
 

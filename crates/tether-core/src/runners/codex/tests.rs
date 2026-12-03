@@ -13,6 +13,108 @@ fn output_from(lines: &str) -> mpsc::Receiver<io::Result<String>> {
 }
 
 #[test]
+fn slash_commands_route_through_the_app_server_and_literal_slashes_stay_text() {
+    let start = r#"{"id":"initialize","result":{}}
+{"id":"thread","result":{"thread":{"id":"native"}}}"#;
+    let completed = r#"{"method":"turn/completed","params":{"threadId":"native","turn":{"id":"turn","status":"completed"}}}"#;
+    let cases = [
+        (
+            " /compact",
+            format!("{start}\n{{\"id\":\"compact\",\"result\":{{}}}}\n{completed}"),
+            "thread/compact/start",
+            json!({"threadId": "native"}),
+        ),
+        (
+            "帮忙 /review 检查边界",
+            format!("{start}\n{{\"id\":\"turn\",\"result\":{{\"turn\":{{\"id\":\"turn\"}}}}}}\n{completed}"),
+            "review/start",
+            json!({"threadId": "native", "delivery": "inline", "target": {"type": "custom", "instructions": "帮忙 检查边界"}}),
+        ),
+        (
+            " /undo",
+            format!("{start}\n{{\"id\":\"undo_turns\",\"result\":{{\"data\":[{{\"id\":\"last\"}}]}}}}\n{{\"id\":\"undo\",\"result\":{{\"thread\":{{\"id\":\"native\"}}}}}}"),
+            "thread/revert",
+            json!({"threadId": "native", "beforeTurnId": "last"}),
+        ),
+        (
+            " /fork earlier",
+            start.into(),
+            "thread/fork",
+            json!({"threadId": "native", "lastTurnId": "earlier"}),
+        ),
+    ];
+    let mut request = request();
+    request.external_session_id = Some("native".into());
+    let mut run = |prompt: &str, output: &str| {
+        request.prompt = prompt.into();
+        let mut messages = Vec::new();
+        let result = run_rpc(
+            &request,
+            &mut messages,
+            output_from(output),
+            &RunnerControl::default(),
+            &mut |_| Ok(()),
+        );
+        assert!(matches!(result.unwrap(), RunnerOutcome::Completed { .. }));
+        messages
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    for (prompt, output, method, params) in cases {
+        let messages = run(prompt, &output);
+        let message = messages
+            .iter()
+            .find(|value| value["method"] == method)
+            .unwrap();
+        for (key, val) in params.as_object().unwrap() {
+            assert_eq!(&message["params"][key], val);
+        }
+        assert!(messages.iter().all(|value| value["method"] != "turn/start"));
+    }
+    for literal in ["/compact", "/Users/example/file.txt", "src/main.rs"] {
+        let messages = run(literal, &format!("{start}\n{completed}"));
+        assert_eq!(messages[3]["method"], "turn/start");
+        assert_eq!(messages[3]["params"]["input"][0]["text"], literal);
+    }
+}
+
+#[test]
+fn skill_discovery_produces_native_skill_input_with_prompt_context() {
+    let mut request = request();
+    request.prompt = "请帮我 /code-review --base main".into();
+    let output = r#"{"id":"initialize","result":{}}
+{"id":"thread","result":{"thread":{"id":"native"}}}
+{"id":"skills","result":{"data":[{"skills":[{"name":"code-review","description":"审查改动","scope":"repo","enabled":true,"path":"/work/.agents/skills/code-review/SKILL.md"}]}]}}
+{"method":"turn/completed","params":{"threadId":"native","turn":{"id":"turn","status":"completed"}}}"#;
+    let mut messages = Vec::new();
+    run_rpc(
+        &request,
+        &mut messages,
+        output_from(output),
+        &RunnerControl::default(),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    let messages: Vec<Value> = messages
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert_eq!(messages[3]["method"], "skills/list");
+    assert_eq!(
+        messages[3]["params"]["cwds"],
+        json!([request.workspace_path])
+    );
+    assert_eq!(
+        messages[4]["params"]["input"],
+        json!([
+            {"type":"text","text":"请帮我 --base main","text_elements":[]},
+            {"type":"skill","name":"code-review","path":"/work/.agents/skills/code-review/SKILL.md"}
+        ])
+    );
+}
+
+#[test]
 fn turn_start_uses_native_local_images_with_or_without_text() {
     let mut request = request();
     request.images = vec![

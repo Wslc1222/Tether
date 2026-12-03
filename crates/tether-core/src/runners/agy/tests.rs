@@ -215,3 +215,118 @@ esac
     assert!(probe_models(&slow, Duration::from_millis(30)).is_none());
     assert!(now.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn account_usage_parses_grouped_buckets_orders_short_window_first_and_ignores_epoch_reset() {
+    let output = br#"Fetching usage...
+{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t85%\t2026-12-07T06:41:12Z\n","command":{"name":"usage","data":{"groups":[
+  {"name":"Gemini Models","buckets":[
+    {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.85,"reset_time":"2026-12-07T06:41:12Z"},
+    {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.95,"reset_time":"2026-12-01T07:34:17Z"}
+  ]},
+  {"name":"Claude and GPT models","buckets":[
+    {"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.0,"reset_time":"2026-12-07T06:41:12Z"},
+    {"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"}
+  ]}
+]}}}"#;
+
+    let info = account::parse_usage_output(output).unwrap();
+    assert_eq!(info.runner_id, "agy");
+    assert_eq!(info.state, crate::AccountState::Ok);
+    assert!(info.plan.is_none());
+    assert_eq!(info.limits.len(), 4);
+
+    assert_eq!(info.limits[0].id, "gemini-5h");
+    assert_eq!(info.limits[0].label, "Gemini · 5 小时");
+    assert_eq!(info.limits[0].window_minutes, Some(300));
+    assert!((info.limits[0].used_percent.unwrap() - 5.0).abs() < 1e-6);
+    assert_eq!(
+        info.limits[0].resets_at_ms,
+        account::parse_rfc3339_utc_ms("2026-12-01T07:34:17Z")
+    );
+    assert!(!info.limits[0].reached);
+
+    assert_eq!(info.limits[1].id, "gemini-weekly");
+    assert_eq!(info.limits[1].label, "Gemini · 7 天");
+    assert_eq!(info.limits[1].window_minutes, Some(10_080));
+    assert!((info.limits[1].used_percent.unwrap() - 15.0).abs() < 1e-6);
+
+    assert_eq!(info.limits[2].id, "3p-5h");
+    assert_eq!(info.limits[2].label, "Claude / GPT · 5 小时");
+    assert!((info.limits[2].used_percent.unwrap() - 0.0).abs() < 1e-6);
+    assert_eq!(info.limits[2].resets_at_ms, None);
+    assert!(!info.limits[2].reached);
+
+    assert_eq!(info.limits[3].id, "3p-weekly");
+    assert_eq!(info.limits[3].label, "Claude / GPT · 7 天");
+    assert!((info.limits[3].used_percent.unwrap() - 100.0).abs() < 1e-6);
+    assert!(info.limits[3].reached);
+}
+
+#[test]
+fn account_usage_falls_back_to_tab_separated_response_and_detects_signed_out() {
+    let tsv = br#"{"status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t80%\t2026-12-07T06:41:12Z\nGemini Models\tFive Hour Limit Remaining\t60%\t2026-12-01T07:34:17Z\n"}"#;
+    let info = account::parse_usage_output(tsv).unwrap();
+    assert_eq!(info.state, crate::AccountState::Ok);
+    assert_eq!(info.limits.len(), 2);
+    assert_eq!(info.limits[0].label, "5 小时");
+    assert!((info.limits[0].used_percent.unwrap() - 40.0).abs() < 1e-6);
+    assert_eq!(info.limits[1].label, "7 天");
+    assert!((info.limits[1].used_percent.unwrap() - 20.0).abs() < 1e-6);
+
+    let signed_out = br#"{"status":"ERROR","error":"User is not authenticated. Please sign in."}"#;
+    let info = account::parse_usage_output(signed_out).unwrap();
+    assert_eq!(info.state, crate::AccountState::SignedOut);
+}
+
+#[test]
+fn rfc3339_parser_handles_utc_fraction_offset_leap_day_and_invalid_inputs() {
+    assert_eq!(account::parse_rfc3339_utc_ms("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(
+        account::parse_rfc3339_utc_ms("2024-02-29T00:00:00.250Z"),
+        Some(1_709_164_800_250)
+    );
+    assert_eq!(
+        account::parse_rfc3339_utc_ms("2026-12-07T14:41:12+08:00"),
+        account::parse_rfc3339_utc_ms("2026-12-07T06:41:12Z")
+    );
+    assert_eq!(account::parse_rfc3339_utc_ms("2025-02-29T00:00:00Z"), None);
+    assert_eq!(account::parse_rfc3339_utc_ms("not-a-timestamp"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn account_probe_invokes_headless_usage_with_null_stdin_and_bounds_timeout() {
+    use super::super::executable;
+
+    let directory = tempfile::tempdir().unwrap();
+    let binary = executable(
+        directory.path(),
+        "agy-usage-fixture",
+        r#"#!/bin/sh
+if IFS= read -r input; then exit 9; fi
+[ "$NO_PROXY" = "$no_proxy" ] || exit 6
+[ "$AGY_CLI_DISABLE_AUTO_UPDATE" = true ] || exit 8
+[ "$1" = "-p" ] && [ "$2" = "/usage" ] && [ "$3" = "--output-format" ] && [ "$4" = "json" ] || exit 7
+printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.9,"reset_time":"2026-12-01T07:34:17Z"}]}]}}}'
+"#,
+    );
+    let info = account::probe_with_binary(&binary, Duration::from_secs(2));
+    assert_eq!(info.state, crate::AccountState::Ok);
+    assert_eq!(info.limits.len(), 1);
+    assert!((info.limits[0].used_percent.unwrap() - 10.0).abs() < 1e-6);
+
+    let slow = executable(
+        directory.path(),
+        "slow-usage-agy",
+        "#!/bin/sh\nsleep 10 & wait\n",
+    );
+    let now = Instant::now();
+    let timeout_info = account::probe_with_binary(&slow, Duration::from_millis(30));
+    assert_eq!(timeout_info.state, crate::AccountState::Error);
+    assert_eq!(
+        timeout_info.message.as_deref(),
+        Some("获取 Antigravity 额度超时")
+    );
+    assert!(now.elapsed() < Duration::from_secs(2));
+}

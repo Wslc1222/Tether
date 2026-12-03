@@ -26,6 +26,7 @@ Tether/
 │   ├── hello-status/           # Python NDJSON 示例插件
 │   └── usage-panel/            # 上下文、缓存命中率和账号额度
 └── scripts/
+    ├── dev-preview.sh          # 隔离沙箱快速预览（插件与界面自验，免打包安装）
     └── package-macos.sh        # macOS .app 打包、签名与安装
 ```
 
@@ -57,6 +58,14 @@ Tether/
 cargo run -p tether-app
 ```
 
+使用隔离沙箱快速预览插件或界面（不污染正式数据库与插件配置，默认复用现有二进制；改动了 Rust 代码时加 `--build`）：
+
+```sh
+./scripts/dev-preview.sh --plugin hello-status --open-plugins
+./scripts/dev-preview.sh --view plugins
+./scripts/dev-preview.sh --build --plugin usage-panel --open-plugins
+```
+
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -74,6 +83,7 @@ cargo test -p tether-app --test webview_focus
 | 环境变量 | 用途 |
 | --- | --- |
 | `TETHER_PLUGINS_DIR` | 非空时指定唯一插件扫描目录。默认依次扫描 `~/.config/tether/plugins/`、工作目录的 `plugins/`、应用包的 `Contents/Resources/plugins/`，同 ID 采用首个有效清单。 |
+| `TETHER_PLUGIN_SETTINGS_PATH` | 覆盖插件设置与启停状态 JSON 路径，并将插件数据与缓存隔离到同级 `plugin-data/`、`plugin-cache/`。 |
 | `TETHER_OPEN_PLUGINS=1` | 启动时展开右侧插件面板。进入大脑网页时面板自动隐藏。 |
 | `TETHER_DB_PATH` | 覆盖 SQLite 路径，并将导入图片保存在数据库同级的 `attachments/`。默认数据库为 `~/.local/share/tether/tether.db`，设置绝对路径 `XDG_DATA_HOME` 时使用其下的 `tether/tether.db`。 |
 | `TETHER_BRAINS_CONFIG_PATH` | 覆盖大脑的非凭据配置文件，默认为 `~/.local/share/tether/brains.json`。 |

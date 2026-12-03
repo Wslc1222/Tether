@@ -8,7 +8,7 @@ mod tests;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -23,7 +23,9 @@ use gpui_kit::{
     },
     component::{
         button::{Button, ButtonCustomVariant, ButtonVariants},
-        input::{Enter, InputEvent, Textarea, TextareaState},
+        input::{
+            Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState,
+        },
         label::Label,
         menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
         popover::Popover,
@@ -53,9 +55,11 @@ use super::{
     new_session::missing_composer_requirement,
     palette::Palette,
     reading_position::ReadingAnchor,
+    slash_composer::SlashAction,
     status_dot,
     toast::ToastKind,
-    TetherWindow, View, CHROME_TOP, READING_WIDTH, SIDEBAR_WIDTH,
+    RightPanelMode, TetherWindow, View, CHROME_TOP, PLUGIN_PANEL_WIDTH, RAIL_WIDTH, READING_WIDTH,
+    SIDEBAR_WIDTH,
 };
 
 const WORKSPACE_SESSION_PAGE: usize = 5;
@@ -65,6 +69,7 @@ const PROMPT_PREVIEW_CHARS: usize = 240;
 const TITLE_MARQUEE_INITIAL_PAUSE: f32 = 0.35;
 const TITLE_MARQUEE_END_PAUSE: f32 = 0.9;
 const TITLE_MARQUEE_SPEED: f32 = 36.;
+const SESSION_LOCATE_FLASH: Duration = Duration::from_millis(720);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SessionSortMode {
@@ -123,6 +128,14 @@ pub(super) fn parse_workspace_session_order(value: &str) -> WorkspaceSessionOrde
     serde_json::from_str(value).unwrap_or_default()
 }
 
+fn format_copyable_session_id(runner_id: &str, external_id: &str) -> String {
+    if runner_id.is_empty() {
+        external_id.to_string()
+    } else {
+        format!("{runner_id}:{external_id}")
+    }
+}
+
 fn sort_workspace_sessions(
     sessions: &mut [&Session],
     mode: SessionSortMode,
@@ -130,16 +143,40 @@ fn sort_workspace_sessions(
 ) {
     use std::cmp::Reverse;
 
+    let latest_attention = sessions
+        .iter()
+        .filter_map(|session| session.last_attention_at_ms)
+        .max();
+    let needs_attention = |session: &Session| {
+        session.last_attention_at_ms.is_some() && session.last_attention_at_ms == latest_attention
+    };
     match mode {
         SessionSortMode::RecentUpdated => {
-            sessions.sort_by_key(|&session| (Reverse(session.updated_at_ms), session.id.as_str()));
+            sessions.sort_by_key(|&session| {
+                (
+                    Reverse(session.last_attention_at_ms),
+                    Reverse(session.updated_at_ms),
+                    session.id.as_str(),
+                )
+            });
         }
         SessionSortMode::RecentCreated => {
-            sessions.sort_by_key(|&session| (Reverse(session.created_at_ms), session.id.as_str()));
+            sessions.sort_by_key(|&session| {
+                (
+                    Reverse(needs_attention(session)),
+                    Reverse(session.created_at_ms),
+                    session.id.as_str(),
+                )
+            });
         }
         SessionSortMode::Title => {
-            sessions
-                .sort_by_cached_key(|&session| (session.title.to_lowercase(), session.id.as_str()));
+            sessions.sort_by_cached_key(|&session| {
+                (
+                    Reverse(needs_attention(session)),
+                    session.title.to_lowercase(),
+                    session.id.as_str(),
+                )
+            });
         }
         SessionSortMode::Manual => {
             let ranks: HashMap<_, _> = manual_order
@@ -218,6 +255,77 @@ impl Render for SessionDragPreview {
 }
 
 impl TetherWindow {
+    pub(super) fn locate_active_session(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(row) = self.state.active() else {
+            return false;
+        };
+        let (id, workspace_id) = (row.session.id.clone(), row.session.workspace_id.clone());
+        self.expand_session_workspace(&workspace_id);
+        if self.view == View::BrainWeb {
+            self.web_sessions_collapsed = false;
+        } else if !self.session_list_visible() {
+            self.show_sessions_in_sidebar = true;
+        }
+        self.locate_scroll_target = Some(id.clone());
+        self.located_session = Some(id);
+        self.locate_generation = self.locate_generation.wrapping_add(1);
+        let timer = cx.background_executor().timer(SESSION_LOCATE_FLASH);
+        self.locate_timer = Some(cx.spawn(async move |view, cx| {
+            timer.await;
+            let _ = view.update(cx, |view, cx| {
+                view.located_session = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+        true
+    }
+
+    fn expand_session_workspace(&mut self, workspace_id: &str) {
+        self.collapsed_workspaces.remove(workspace_id);
+        if let Some(group_id) = self
+            .state
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == workspace_id)
+            .and_then(|workspace| workspace.group_id.as_ref())
+        {
+            self.collapsed_workspace_groups.remove(group_id);
+        }
+    }
+
+    pub(super) fn promote_workspace_session(&mut self, session_id: &str) -> bool {
+        let Some(workspace_id) = self
+            .state
+            .sessions
+            .iter()
+            .find(|row| row.session.id == session_id)
+            .map(|row| &row.session.workspace_id)
+        else {
+            return false;
+        };
+        let order = self
+            .workspace_session_order
+            .entry(workspace_id.clone())
+            .or_default();
+        let mut siblings: Vec<_> = self
+            .state
+            .sessions
+            .iter()
+            .map(|row| &row.session)
+            .filter(|session| &session.workspace_id == workspace_id && session.id != session_id)
+            .collect();
+        sort_workspace_sessions(&mut siblings, SessionSortMode::Manual, order);
+        let next: Vec<_> = std::iter::once(session_id.to_owned())
+            .chain(siblings.into_iter().map(|session| session.id.clone()))
+            .collect();
+        if next == *order {
+            return false;
+        }
+        *order = next;
+        true
+    }
+
     pub(super) fn session_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let selected = self.state.active().map(|row| &row.session);
@@ -260,81 +368,136 @@ impl TetherWindow {
                     .insert(id.clone(), visible_count);
             }
         }
-        let groups = self
-            .state
-            .workspaces
-            .iter()
-            .enumerate()
-            .map(|(index, workspace)| {
+        let mut rows = Vec::new();
+        let mut locate_index = None;
+        for group in std::iter::once(None).chain(self.state.workspace_groups.iter().map(Some)) {
+            let group_id = group.map(|group| group.id.as_str());
+            let indent = if group.is_some() { 10. } else { 0. };
+            if let Some(group) = group {
+                let collapsed = self.collapsed_workspace_groups.contains(&group.id);
+                rows.push(
+                    div()
+                        .when(!rows.is_empty(), |row| row.pt(px(14.)))
+                        .child(self.workspace_group_header(group, collapsed, window, cx))
+                        .into_any_element(),
+                );
+                if collapsed {
+                    continue;
+                }
+            }
+            let workspaces = self
+                .state
+                .workspaces
+                .iter()
+                .filter(|workspace| workspace.group_id.as_deref() == group_id);
+            for (index, workspace) in workspaces.enumerate() {
                 let id = &workspace.id;
                 let sessions = sessions_by_workspace
                     .get(id.as_str())
                     .map_or(&[][..], Vec::as_slice);
                 let collapsed = self.collapsed_workspaces.contains(id);
-                let activity = if collapsed {
-                    workspace_activity_indicator(
-                        sessions,
-                        &pending_sessions,
-                        &pending_approvals,
-                        palette,
-                    )
-                } else {
-                    None
+                let activity = collapsed
+                    .then(|| {
+                        workspace_activity_indicator(
+                            sessions,
+                            &pending_sessions,
+                            &pending_approvals,
+                            palette,
+                        )
+                    })
+                    .flatten();
+                let spacing = match (index, group.is_some()) {
+                    (0, false) => 0.,
+                    (0, true) => 4.,
+                    (_, false) => 16.,
+                    (_, true) => 10.,
                 };
-                let group = v_flex()
-                    .id(SharedString::from(id.clone()))
-                    .debug_selector(|| format!("workspace-group:{id}"))
-                    .gap(px(2.))
-                    .when(index > 0, |group| group.pt(px(10.)))
-                    .child(self.workspace_header(workspace, collapsed, activity, window, cx));
-                if collapsed || sessions.is_empty() {
-                    return group;
+                rows.push(
+                    div()
+                        .id(SharedString::from(id.clone()))
+                        .pl(px(indent))
+                        .pt(px(spacing))
+                        .child(self.workspace_header(workspace, collapsed, activity, window, cx))
+                        .into_any_element(),
+                );
+                if collapsed {
+                    continue;
                 }
                 let visible_count = self
                     .workspace_session_limits
                     .get(id)
                     .copied()
                     .unwrap_or(WORKSPACE_SESSION_PAGE);
-                let session_list = v_flex()
-                    .debug_selector(|| format!("workspace-sessions:{id}"))
-                    .pl(px(10.))
-                    .gap(px(2.))
-                    .children(sessions.iter().take(visible_count).map(|session| {
-                        self.session_row(
-                            session,
-                            highlight_selection && selected_id == Some(session.id.as_str()),
-                            pending_sessions.contains(session.id.as_str()),
-                            pending_approvals.contains(session.id.as_str()),
-                            window,
-                            cx,
-                        )
-                    }))
-                    .when(sessions.len() > visible_count, |list| {
-                        let remaining = sessions.len() - visible_count;
-                        let id = id.clone();
-                        list.child(
-                            Button::new("workspace-show-more")
-                                .ghost()
-                                .small()
-                                .self_start()
-                                .ml(px(4.))
-                                .text_color(palette.text_secondary)
-                                .accessibility_label(format!("展开更多（剩余 {remaining} 条）"))
-                                .child(
-                                    Label::new(format!("展开更多（剩余 {remaining} 条）"))
-                                        .text_size(px(11.5))
-                                        .text_color(palette.text_secondary),
-                                )
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.workspace_session_limits
-                                        .insert(id.clone(), visible_count + WORKSPACE_SESSION_PAGE);
-                                    cx.notify();
-                                })),
-                        )
-                    });
-                group.child(session_list)
-            })
-            .collect::<Vec<_>>();
+                for session in sessions.iter().take(visible_count) {
+                    if self.locate_scroll_target.as_deref() == Some(session.id.as_str()) {
+                        locate_index = Some(rows.len());
+                    }
+                    rows.push(
+                        div()
+                            .pl(px(indent + 10.))
+                            .pt(px(2.))
+                            .child(self.session_row(
+                                session,
+                                highlight_selection && selected_id == Some(session.id.as_str()),
+                                pending_sessions.contains(session.id.as_str()),
+                                pending_approvals.contains(session.id.as_str()),
+                                window,
+                                cx,
+                            ))
+                            .into_any_element(),
+                    );
+                }
+                if sessions.len() > visible_count {
+                    let remaining = sessions.len() - visible_count;
+                    let id = id.clone();
+                    let label = format!("展开更多（剩余 {remaining} 条）");
+                    rows.push(
+                        div()
+                            .id(SharedString::from(format!("workspace-page:{id}")))
+                            .pl(px(indent + 14.))
+                            .pt(px(2.))
+                            .child(
+                                Button::new("workspace-show-more")
+                                    .ghost()
+                                    .small()
+                                    .text_color(palette.text_secondary)
+                                    .accessibility_label(label.clone())
+                                    .child(
+                                        Label::new(label)
+                                            .text_size(px(11.5))
+                                            .text_color(palette.text_secondary),
+                                    )
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.workspace_session_limits.insert(
+                                            id.clone(),
+                                            visible_count + WORKSPACE_SESSION_PAGE,
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+            if group.is_none()
+                && !self.state.workspace_groups.is_empty()
+                && self.is_sidebar_dragging(super::workspace::SidebarDragKind::Workspace, cx)
+            {
+                rows.push(self.top_level_workspace_drop(cx).into_any_element());
+            }
+        }
+        if let Some(index) = locate_index {
+            self.locate_scroll_target = None;
+            if self.sidebar_scroll.bounds().size.height > Pixels::ZERO {
+                self.sidebar_scroll.scroll_to_item(index);
+            } else {
+                let scroll = self.sidebar_scroll.clone();
+                window.on_next_frame(move |window, _| {
+                    scroll.scroll_to_item(index);
+                    window.refresh();
+                });
+            }
+        }
         v_flex()
             .w(px(SIDEBAR_WIDTH))
             .flex_shrink_0()
@@ -348,11 +511,60 @@ impl TetherWindow {
                     .justify_between()
                     .px_4()
                     .pr(px(11.))
-                    .child(Label::new("会话").text_size(px(14.)).font_semibold())
+                    .child(
+                        h_flex()
+                            .when(self.show_sessions_in_sidebar, |title| {
+                                title.child(
+                                    icon_button(
+                                        "restore-sidebar",
+                                        AppIcon::PanelLeftClose,
+                                        "恢复侧栏",
+                                    )
+                                    .size(px(20.))
+                                    .on_click(cx.listener(
+                                        |view, _, _, cx| {
+                                            view.show_sessions_in_sidebar = false;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(Label::new("会话").text_size(px(14.)).font_semibold()),
+                    )
                     .child(
                         h_flex()
                             .gap_1()
+                            .child(
+                                icon_button(
+                                    "locate-active-session",
+                                    AppIcon::LocateFixed,
+                                    "定位当前会话",
+                                )
+                                .text_color(palette.text_secondary)
+                                .debug_selector(|| "locate-active-session".into())
+                                .disabled(selected_id.is_none())
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.locate_active_session(cx);
+                                    },
+                                )),
+                            )
                             .child(self.session_sort_control(cx))
+                            .child(
+                                icon_button(
+                                    "new-workspace-group",
+                                    AppIcon::Folders,
+                                    "新建工作区分组",
+                                )
+                                .text_color(palette.text_secondary)
+                                .debug_selector(|| "new-workspace-group".into())
+                                .disabled(self.runtime.is_none())
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.edit_workspace_group(None, window, cx);
+                                    },
+                                )),
+                            )
                             .child(
                                 icon_button("add-workspace", AppIcon::FolderPlus, "添加工作区")
                                     .text_color(palette.text_secondary)
@@ -377,17 +589,23 @@ impl TetherWindow {
                 self.show_workspace_path
                     .then(|| self.workspace_path_input(cx)),
             )
+            .children(
+                self.workspace_group_edit
+                    .as_ref()
+                    .map(|_| self.workspace_group_editor(cx)),
+            )
             .child(
                 v_flex()
                     .id("sessions")
+                    .debug_selector(|| "sidebar-scroll".into())
                     .flex_1()
                     .min_h_0()
                     .pt(px(8.))
-                    .gap(px(6.))
                     .px(px(6.))
                     .pb_3()
                     .overflow_y_scroll()
-                    .children(groups),
+                    .track_scroll(&self.sidebar_scroll)
+                    .children(rows),
             )
     }
 
@@ -504,10 +722,19 @@ impl TetherWindow {
             .copied()
             .chain(siblings[..index].iter().rev().copied())
             .chain(
-                self.state
-                    .workspaces
-                    .iter()
-                    .filter(|workspace| workspace.id != session.workspace_id)
+                std::iter::once(None)
+                    .chain(
+                        self.state
+                            .workspace_groups
+                            .iter()
+                            .map(|group| Some(group.id.as_str())),
+                    )
+                    .flat_map(|group_id| {
+                        self.state.workspaces.iter().filter(move |workspace| {
+                            workspace.group_id.as_deref() == group_id
+                                && workspace.id != session.workspace_id
+                        })
+                    })
                     .filter_map(|workspace| groups.get(workspace.id.as_str()))
                     .flatten()
                     .copied(),
@@ -630,6 +857,7 @@ impl TetherWindow {
         let show_actions = *hovered.read(cx) || menu_open;
         let show_brain = show_actions && Self::has_brain_source(session);
         let actions = show_actions.then(|| self.session_actions(session, menu_open, cx));
+        let located = self.located_session.as_deref() == Some(&session.id);
         let select_session = || {
             let id = id.clone();
             cx.listener(move |view, _: &ClickEvent, window, cx| {
@@ -707,6 +935,7 @@ impl TetherWindow {
             .bg(background)
             .border_1()
             .border_color(transparent_black())
+            .relative()
             .on_hover(move |next, _, cx| {
                 hovered.update(cx, |current, cx| {
                     if *current != *next {
@@ -757,7 +986,6 @@ impl TetherWindow {
                 }
             }))
             .child(select)
-            .children(self.plugin_tags(&session.id, None, cx))
             .when(indicator_dot.is_some() || show_actions, |row| {
                 row.child(
                     h_flex()
@@ -778,6 +1006,31 @@ impl TetherWindow {
                         .children(actions),
                 )
             })
+            .children(self.plugin_tags(&session.id, None, cx))
+            .when(located, |row| {
+                let highlight = div()
+                    .debug_selector(|| "session-locate-highlight".into())
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(palette.accent)
+                    .bg(palette.selection());
+                row.child(if cx.reduce_motion() {
+                    highlight.into_any_element()
+                } else {
+                    highlight
+                        .with_animation(
+                            ("locate-flash", self.locate_generation),
+                            Animation::new(SESSION_LOCATE_FLASH),
+                            |highlight, progress| {
+                                highlight
+                                    .opacity((1. - progress) * (0.8 + 0.2 * (progress * 9.).cos()))
+                            },
+                        )
+                        .into_any_element()
+                })
+            })
     }
 
     fn session_actions(
@@ -791,10 +1044,11 @@ impl TetherWindow {
             .external_session_id
             .clone()
             .filter(|id| !id.is_empty());
+        let runner_id = session.runner_id.clone();
         let disabled = self.runtime.is_none() || session.status == SessionStatus::Running;
         let entries = self.plugin_menu_entries(false);
         let menu_key = SharedString::from(format!(
-            "session-menu:{id}:{disabled}:{external_id:?}:{entries:?}"
+            "session-menu:{id}:{disabled}:{runner_id}:{external_id:?}:{entries:?}"
         ));
         let view = cx.weak_entity();
         let menu_id = id.clone();
@@ -865,16 +1119,16 @@ impl TetherWindow {
                                 "session_menu",
                                 &view,
                             );
-                            menu.item(copy_item("复制会话 ID", AppIcon::Copy, id.as_str()))
-                                .when_some(external_id.as_deref(), |menu, native_id| {
-                                    menu.item(copy_item(
-                                        "复制 CLI 原生 ID",
-                                        AppIcon::SquareTerminal,
-                                        native_id,
-                                    ))
-                                })
-                                .separator()
-                                .item(delete)
+                            let has_plugin_entries = !entries.is_empty();
+                            let menu = if let Some(native_id) = external_id.as_deref() {
+                                let copy_value = format_copyable_session_id(&runner_id, native_id);
+                                menu.item(copy_item("复制会话 ID", AppIcon::Copy, &copy_value))
+                            } else {
+                                menu
+                            };
+                            let has_above = has_plugin_entries || external_id.is_some();
+                            let menu = if has_above { menu.separator() } else { menu };
+                            menu.item(delete)
                         });
                         window
                             .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
@@ -898,7 +1152,11 @@ impl TetherWindow {
         let view = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             let _ = view.update(cx, |view, cx| {
-                if view.open_session_menu.is_none() && view.open_workspace_menu.is_none() {
+                if view.open_session_menu.is_none()
+                    && view.open_workspace_menu.is_none()
+                    && view.open_workspace_group_menu.is_none()
+                    && view.workspace_group_edit.is_none()
+                {
                     view.focus_composer(window, cx);
                 }
             });
@@ -1014,6 +1272,7 @@ impl TetherWindow {
                 let focus = input.read(cx).focus_handle(cx);
                 cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
                 cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
+                cx.observe(&input, |_, _, cx| cx.notify()).detach();
                 let id = id.to_owned();
                 cx.subscribe_in(&input, window, move |view, input, event, window, cx| {
                     if view.composer_id() != Some(id.as_str()) {
@@ -1053,8 +1312,12 @@ impl TetherWindow {
                 return;
             }
         };
-        if let Some(row) = self.state.active() {
-            self.collapsed_workspaces.remove(&row.session.workspace_id);
+        if let Some(workspace_id) = self
+            .state
+            .active()
+            .map(|row| row.session.workspace_id.clone())
+        {
+            self.expand_session_workspace(&workspace_id);
         }
         if unread {
             self.record_session_reading_anchor(id, ReadingAnchor::Latest);
@@ -1077,6 +1340,7 @@ impl TetherWindow {
 
     pub(super) fn conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.prepare_question_draft(window, cx);
+        self.refresh_slash_composer(window, cx);
         let viewport = self.state.active().map(|row| {
             let id = &row.session.id;
             self.session_viewports
@@ -1426,6 +1690,16 @@ impl TetherWindow {
         let minimap = viewport.as_ref().filter(|_| show_minimap);
         let view = cx.entity().downgrade();
         let toast = self.toast_element(false, window, cx);
+        let composer_gutter = if self.plugins.right_panel_mode == RightPanelMode::Docked
+            && self.plugin_panel_visible(window)
+        {
+            let main_width = window.viewport_size().width
+                - px(RAIL_WIDTH + SIDEBAR_WIDTH + PLUGIN_PANEL_WIDTH);
+            // 停靠后的窄主区优先给同一行的工作区和发送控件保留空间。
+            ((main_width - px(232.)) / 2.).clamp(px(10.), px(24.))
+        } else {
+            px(24.)
+        };
         let timeline = v_flex().relative().flex_1().min_h_0();
         #[cfg(target_os = "macos")]
         let timeline = timeline.child({
@@ -1483,7 +1757,7 @@ impl TetherWindow {
             )
             .child(
                 v_flex()
-                    .px_6()
+                    .px(composer_gutter)
                     .pb(px(28.))
                     .flex_shrink_0()
                     .max_h_full()
@@ -1500,104 +1774,134 @@ impl TetherWindow {
                             .map(|approval| self.approval_card(approval, palette, cx)),
                     )
                     .child(
-                        div().relative().w_full().flex_shrink_0().child(
-                            v_flex()
-                                .debug_selector(|| "composer".into())
-                                .w_full()
-                                .max_w(px(READING_WIDTH))
-                                .min_h(px(48.))
-                                .mx_auto()
-                                .pb(px(5.))
-                                .rounded(px(13.))
-                                .border_1()
-                                .border_color(if focused {
-                                    palette.accent
-                                } else {
-                                    palette.control_border
-                                })
-                                .bg(palette.surface_bg)
-                                .when(!cx.theme().is_dark(), |el| el.shadow_sm())
-                                .on_action(|action: &Enter, _, cx| {
-                                    if !action.secondary && !action.shift {
-                                        // Textarea 已发出提交事件，消费按键以避免系统再插入换行。
-                                        cx.stop_propagation();
-                                    }
-                                })
-                                .capture_action({
-                                    let session_id = id.to_owned();
-                                    move |_: &Paste, window, cx| {
-                                        let sources = attachments::from_clipboard(cx);
-                                        if !sources.is_empty()
-                                            && view
-                                                .update(cx, |view, cx| {
-                                                    view.import_images(
-                                                        session_id.clone(),
-                                                        sources,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })
-                                                .is_ok()
-                                        {
+                        div()
+                            .relative()
+                            .w_full()
+                            .flex_shrink_0()
+                            .child(
+                                v_flex()
+                                    .debug_selector(|| "composer".into())
+                                    .w_full()
+                                    .max_w(px(READING_WIDTH))
+                                    .min_h(px(48.))
+                                    .mx_auto()
+                                    .pb(px(5.))
+                                    .rounded(px(13.))
+                                    .border_1()
+                                    .border_color(if focused {
+                                        palette.accent
+                                    } else {
+                                        palette.control_border
+                                    })
+                                    .bg(palette.surface_bg)
+                                    .when(!cx.theme().is_dark(), |el| el.shadow_sm())
+                                    .capture_action(cx.listener(
+                                        |view, action: &Enter, window, cx| {
+                                            if !action.secondary && !action.shift {
+                                                view.slash_action(SlashAction::Accept, window, cx);
+                                            }
+                                        },
+                                    ))
+                                    .capture_action(cx.listener(
+                                        |view, _: &IndentInline, window, cx| {
+                                            view.slash_action(SlashAction::Accept, window, cx);
+                                        },
+                                    ))
+                                    .capture_action(cx.listener(|view, _: &MoveUp, window, cx| {
+                                        view.slash_action(SlashAction::MoveUp, window, cx);
+                                    }))
+                                    .capture_action(cx.listener(
+                                        |view, _: &MoveDown, window, cx| {
+                                            view.slash_action(SlashAction::MoveDown, window, cx);
+                                        },
+                                    ))
+                                    .capture_action(cx.listener(|view, _: &Escape, window, cx| {
+                                        view.slash_action(SlashAction::Dismiss, window, cx);
+                                    }))
+                                    .on_action(|action: &Enter, _, cx| {
+                                        if !action.secondary && !action.shift {
+                                            // Textarea 已发出提交事件，消费按键以避免系统再插入换行。
                                             cx.stop_propagation();
                                         }
-                                    }
-                                })
-                                .children(thumbnails)
-                                .child(
-                                    div()
-                                        .px(px(10.))
-                                        .pt(px(9.))
-                                        .pb(px(4.))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|view, _, window, cx| {
-                                                view.focus_composer(window, cx);
-                                            }),
-                                        )
-                                        .child(
-                                            Textarea::new(input)
-                                                .appearance(false)
-                                                .w_full()
-                                                .min_w_0()
-                                                .aria_label("输入消息"),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .px(px(10.))
-                                        .child(
-                                            h_flex()
-                                                .min_w_0()
-                                                .gap_1()
-                                                .child(attach.flex_shrink_0())
-                                                .children(
-                                                    session
-                                                        .is_none()
-                                                        .then(|| self.composer_workspace(id, cx))
-                                                        .flatten(),
-                                                ),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .min_w_0()
-                                                .gap_1()
-                                                .child(
-                                                    self.composer_options(id, session, runner, cx),
-                                                )
-                                                .children(extra_actions.into_iter().flatten())
-                                                .child(
-                                                    send.flex_shrink_0().debug_selector(|| {
-                                                        "composer-action".into()
-                                                    }),
-                                                ),
-                                        ),
-                                ),
-                        ),
+                                    })
+                                    .capture_action({
+                                        let session_id = id.to_owned();
+                                        move |_: &Paste, window, cx| {
+                                            let sources = attachments::from_clipboard(cx);
+                                            if !sources.is_empty()
+                                                && view
+                                                    .update(cx, |view, cx| {
+                                                        view.import_images(
+                                                            session_id.clone(),
+                                                            sources,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .is_ok()
+                                            {
+                                                cx.stop_propagation();
+                                            }
+                                        }
+                                    })
+                                    .children(thumbnails)
+                                    .child(
+                                        div()
+                                            .px(px(10.))
+                                            .pt(px(9.))
+                                            .pb(px(4.))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|view, _, window, cx| {
+                                                    view.focus_composer(window, cx);
+                                                }),
+                                            )
+                                            .child(
+                                                Textarea::new(input)
+                                                    .appearance(false)
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .aria_label("输入消息"),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .px(px(10.))
+                                            .child(
+                                                h_flex()
+                                                    .min_w_0()
+                                                    .gap_1()
+                                                    .child(attach.flex_shrink_0())
+                                                    .children(
+                                                        session
+                                                            .is_none()
+                                                            .then(|| {
+                                                                self.composer_workspace(id, cx)
+                                                            })
+                                                            .flatten(),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .min_w_0()
+                                                    .gap_1()
+                                                    .child(
+                                                        self.composer_options(
+                                                            id, session, runner, cx,
+                                                        ),
+                                                    )
+                                                    .children(extra_actions.into_iter().flatten())
+                                                    .child(send.flex_shrink_0().debug_selector(
+                                                        || "composer-action".into(),
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            .children(self.slash_popup(window, cx)),
                     )
                     .children(self.composer_footer(cx))
                     .relative()
@@ -1975,18 +2279,28 @@ impl TetherWindow {
                     el.child(h_flex().mt(px(14.)).gap(px(8.)).flex_wrap().children(
                         changed_files.iter().enumerate().map(|(index, path)| {
                             let full = SharedString::from(path.clone());
+                            let context_path = full.clone();
+                            let click_path = full.clone();
+                            let click_workspace = workspace.map(PathBuf::from);
+                            let menu_workspace = click_workspace.clone();
                             let name = Path::new(path)
                                 .file_name()
                                 .and_then(|name| name.to_str())
                                 .unwrap_or(path);
                             h_flex()
                                 .id(("changed-file", index))
+                                .debug_selector(|| format!("changed-file:{index}"))
                                 .gap_1p5()
                                 .max_w_full()
                                 .rounded(px(7.))
                                 .px(px(9.))
                                 .h(px(25.))
                                 .bg(palette.soft_bg)
+                                .cursor_pointer()
+                                .hover(|el| {
+                                    el.bg(palette.soft_bg.blend(palette.hover()))
+                                        .text_color(palette.text_primary)
+                                })
                                 .text_color(palette.text_secondary)
                                 .child(Icon::new(AppIcon::FileText).size(px(12.)))
                                 .child(
@@ -1998,6 +2312,31 @@ impl TetherWindow {
                                 )
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(full.clone()).build(window, cx)
+                                })
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    if let Some(path) = super::markdown::changed_file_target(
+                                        &click_path,
+                                        click_workspace.as_deref(),
+                                    ) {
+                                        view.open_conversation_file(path, None, cx);
+                                    } else {
+                                        view.toast(ToastKind::Warning, "找不到此文件", cx);
+                                    }
+                                }))
+                                .context_menu(move |menu, _, _| {
+                                    let path = super::markdown::changed_file_target(
+                                        &context_path,
+                                        menu_workspace.as_deref(),
+                                    );
+                                    menu.item(
+                                        PopupMenuItem::new("在 Finder 中显示")
+                                            .disabled(path.is_none())
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(path) = &path {
+                                                    cx.reveal_path(path);
+                                                }
+                                            }),
+                                    )
                                 })
                         }),
                     ))

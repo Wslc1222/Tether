@@ -20,12 +20,15 @@ fn runtime_err(error: tether_core::RuntimeError) -> RpcError {
     use tether_core::RuntimeError;
     let code = match &error {
         RuntimeError::WorkspaceNotFound(_)
+        | RuntimeError::WorkspaceGroupNotFound(_)
         | RuntimeError::SessionNotFound(_)
         | RuntimeError::RunnerNotRegistered(_)
         | RuntimeError::QuestionNotPending { .. }
         | RuntimeError::ApprovalNotPending { .. } => "not_found",
         RuntimeError::SessionBusy(_) | RuntimeError::WorkspaceBusy(_) => "busy",
         RuntimeError::EmptyPrompt
+        | RuntimeError::EmptyWorkspaceGroupName
+        | RuntimeError::InvalidWorkspaceOrder
         | RuntimeError::InvalidApprovalOption(_)
         | RuntimeError::NotDirectory(_)
         | RuntimeError::WorkspaceAlreadyAdded(_)
@@ -46,6 +49,84 @@ pub(crate) fn dispatch_core(
     match method {
         // ---- 工作区 ----
         "core.list_workspaces" => to_value(runtime.list_workspaces().map_err(runtime_err)?),
+        "core.list_workspace_groups" => {
+            to_value(runtime.list_workspace_groups().map_err(runtime_err)?)
+        }
+        "core.create_workspace_group" => {
+            #[derive(Deserialize)]
+            struct Params {
+                name: String,
+            }
+            let p: Params = parse(params)?;
+            to_value(
+                runtime
+                    .create_workspace_group(&p.name)
+                    .map_err(runtime_err)?,
+            )
+        }
+        "core.rename_workspace_group" => {
+            #[derive(Deserialize)]
+            struct Params {
+                group_id: String,
+                name: String,
+            }
+            let p: Params = parse(params)?;
+            runtime
+                .rename_workspace_group(&p.group_id, &p.name)
+                .map_err(runtime_err)?;
+            Ok(json!({ "ok": true }))
+        }
+        "core.delete_workspace_group" => {
+            #[derive(Deserialize)]
+            struct Params {
+                group_id: String,
+            }
+            let p: Params = parse(params)?;
+            runtime
+                .delete_workspace_group(&p.group_id)
+                .map_err(runtime_err)?;
+            Ok(json!({ "ok": true }))
+        }
+        "core.move_workspace" => {
+            #[derive(Deserialize)]
+            struct Params {
+                workspace_id: String,
+                group_id: Option<String>,
+                before_workspace_id: Option<String>,
+            }
+            let p: Params = parse(params)?;
+            runtime
+                .move_workspace(
+                    &p.workspace_id,
+                    p.group_id.as_deref(),
+                    p.before_workspace_id.as_deref(),
+                )
+                .map_err(runtime_err)?;
+            Ok(json!({ "ok": true }))
+        }
+        "core.reorder_workspaces" => {
+            #[derive(Deserialize)]
+            struct Params {
+                group_id: Option<String>,
+                workspace_ids: Vec<String>,
+            }
+            let p: Params = parse(params)?;
+            runtime
+                .reorder_workspaces(p.group_id.as_deref(), &p.workspace_ids)
+                .map_err(runtime_err)?;
+            Ok(json!({ "ok": true }))
+        }
+        "core.reorder_workspace_groups" => {
+            #[derive(Deserialize)]
+            struct Params {
+                group_ids: Vec<String>,
+            }
+            let p: Params = parse(params)?;
+            runtime
+                .reorder_workspace_groups(&p.group_ids)
+                .map_err(runtime_err)?;
+            Ok(json!({ "ok": true }))
+        }
         "core.add_workspace" => {
             #[derive(Deserialize)]
             struct Params {
@@ -103,6 +184,31 @@ pub(crate) fn dispatch_core(
 
         // ---- 会话 ----
         "core.list_sessions" => to_value(runtime.list_sessions().map_err(runtime_err)?),
+        "core.list_session_changes" => {
+            #[derive(Default, Deserialize)]
+            struct Params {
+                #[serde(default)]
+                cursor: Option<u64>,
+                #[serde(default)]
+                limit: Option<usize>,
+                #[serde(default)]
+                workspace_id: Option<String>,
+            }
+            let p: Params = if params.is_null() {
+                Params::default()
+            } else {
+                parse(params)?
+            };
+            to_value(
+                runtime
+                    .list_session_changes(
+                        p.cursor.unwrap_or(0),
+                        p.limit.unwrap_or(50),
+                        p.workspace_id.as_deref(),
+                    )
+                    .map_err(runtime_err)?,
+            )
+        }
         "core.get_session" => {
             #[derive(Deserialize)]
             struct Params {
@@ -210,11 +316,18 @@ pub(crate) fn dispatch_core(
                 sender: Option<String>,
                 #[serde(default)]
                 images: Vec<ImageAttachment>,
+                thinking_level: Option<String>,
             }
             let p: Params = parse(params)?;
             let sender = p.sender.unwrap_or_else(|| format!("plugin:{plugin_id}"));
             let request_id = runtime
-                .send_prompt_with_images(&p.session_id, sender, p.prompt, p.images)
+                .send_prompt_with_options(
+                    &p.session_id,
+                    sender,
+                    p.prompt,
+                    p.images,
+                    p.thinking_level,
+                )
                 .map_err(runtime_err)?;
             Ok(json!({ "request_id": request_id }))
         }
@@ -229,12 +342,20 @@ pub(crate) fn dispatch_core(
                 images: Vec<ImageAttachment>,
                 #[serde(default)]
                 mode: FollowUpMode,
+                thinking_level: Option<String>,
             }
             let p: Params = parse(params)?;
             let sender = p.sender.unwrap_or_else(|| format!("plugin:{plugin_id}"));
             to_value(
                 runtime
-                    .submit_follow_up(&p.session_id, sender, p.prompt, p.images, p.mode)
+                    .submit_follow_up_with_options(
+                        &p.session_id,
+                        sender,
+                        p.prompt,
+                        p.images,
+                        p.mode,
+                        p.thinking_level,
+                    )
                     .map_err(runtime_err)?,
             )
         }
@@ -342,6 +463,20 @@ pub(crate) fn dispatch_core(
             Ok(json!({ "command": runtime.terminal_handoff_command(&p.session_id) }))
         }
         "core.list_runners" => to_value(runtime.runners()),
+        "core.list_runner_commands" => {
+            #[derive(Deserialize)]
+            struct Params {
+                runner_id: String,
+                workspace_id: String,
+                session_id: Option<String>,
+            }
+            let p: Params = parse(params)?;
+            to_value(
+                runtime
+                    .list_runner_commands(&p.runner_id, &p.workspace_id, p.session_id.as_deref())
+                    .map_err(runtime_err)?,
+            )
+        }
         "core.detect_runners" => to_value(runtime.detect_runners()),
         "core.list_accounts" => to_value(runtime.accounts()),
         "core.refresh_account" => {
@@ -353,5 +488,170 @@ pub(crate) fn dispatch_core(
             to_value(runtime.refresh_account(&p.runner_id))
         }
         _ => Err(RpcError::not_found(format!("未知的内核方法 {method}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dispatch_core;
+    use serde_json::{json, Value};
+    use tether_core::{AccessMode, SessionOrigin, SqliteStore, TetherRuntime};
+
+    #[test]
+    fn workspace_group_rpcs_persist_moves_order_and_sessions_after_group_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tether.db");
+        let runtime = TetherRuntime::with_default_runners(SqliteStore::open(&db).unwrap()).unwrap();
+        let workspaces = ["first", "second", "third"].map(|name| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            runtime.add_workspace(path, AccessMode::ReadOnly).unwrap()
+        });
+        let [first, second, third] = workspaces.each_ref().map(|workspace| workspace.id.as_str());
+        let session = runtime
+            .create_session(second, "agy", SessionOrigin::Local, "保留", None, None)
+            .unwrap();
+
+        let call = |method, params| dispatch_core(&runtime, "test-plugin", method, params);
+        let group = call("core.create_workspace_group", json!({"name": " 分组 " })).unwrap();
+        let other = call("core.create_workspace_group", json!({"name": "另一个"})).unwrap();
+        let group_id = group["id"].as_str().unwrap();
+        let other_id = other["id"].as_str().unwrap();
+        assert_eq!(group["name"], "分组");
+        call(
+            "core.rename_workspace_group",
+            json!({"group_id": group_id, "name": "重命名"}),
+        )
+        .unwrap();
+        call(
+            "core.reorder_workspace_groups",
+            json!({"group_ids": [other_id, group_id]}),
+        )
+        .unwrap();
+        let groups = call("core.list_workspace_groups", json!({})).unwrap();
+        assert_eq!(groups[0]["id"], other_id);
+        assert_eq!(groups[1]["name"], "重命名");
+
+        call(
+            "core.move_workspace",
+            json!({"workspace_id": second, "group_id": group_id}),
+        )
+        .unwrap();
+        call(
+            "core.move_workspace",
+            json!({
+                "workspace_id": third, "group_id": group_id, "before_workspace_id": second,
+            }),
+        )
+        .unwrap();
+        let rows = call("core.list_workspaces", json!({})).unwrap();
+        assert_eq!(rows[1]["id"], third);
+        assert_eq!(rows[2]["id"], second);
+        assert_eq!(rows[1]["group_id"], group_id);
+        assert_eq!(rows[1]["sort_order"], 0);
+        let error = call(
+            "core.reorder_workspaces",
+            json!({
+                "group_id": group_id, "workspace_ids": [second, second],
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "invalid_params");
+        call(
+            "core.reorder_workspaces",
+            json!({
+                "group_id": group_id, "workspace_ids": [second, third],
+            }),
+        )
+        .unwrap();
+        drop(runtime);
+
+        let runtime = TetherRuntime::new(SqliteStore::open(&db).unwrap()).unwrap();
+        assert_eq!(runtime.list_workspace_groups().unwrap()[0].id, other_id);
+        let call = |method, params| dispatch_core(&runtime, "test-plugin", method, params);
+        call("core.delete_workspace_group", json!({"group_id": group_id})).unwrap();
+        let workspaces = runtime.list_workspaces().unwrap();
+        assert_eq!(
+            workspaces
+                .iter()
+                .map(|ws| (ws.id.as_str(), ws.group_id.as_deref(), ws.sort_order))
+                .collect::<Vec<_>>(),
+            [(first, None, 0), (second, None, 1), (third, None, 2)]
+        );
+        assert_eq!(
+            runtime
+                .get_session(&session.id)
+                .unwrap()
+                .unwrap()
+                .workspace_id,
+            second
+        );
+    }
+
+    #[test]
+    fn list_session_changes_supports_defaults_pagination_and_workspace_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_a_dir = dir.path().join("ws-a");
+        let ws_b_dir = dir.path().join("ws-b");
+        std::fs::create_dir_all(&ws_a_dir).unwrap();
+        std::fs::create_dir_all(&ws_b_dir).unwrap();
+
+        let runtime =
+            TetherRuntime::with_default_runners(SqliteStore::open_in_memory().unwrap()).unwrap();
+        let ws_a = runtime
+            .add_workspace(&ws_a_dir, AccessMode::ReadOnly)
+            .unwrap();
+        let ws_b = runtime
+            .add_workspace(&ws_b_dir, AccessMode::ReadOnly)
+            .unwrap();
+
+        let s1 = runtime
+            .create_session(&ws_a.id, "agy", SessionOrigin::Local, "会话一", None, None)
+            .unwrap();
+        let s2 = runtime
+            .create_session(
+                &ws_b.id,
+                "codex",
+                SessionOrigin::Local,
+                "会话二",
+                None,
+                None,
+            )
+            .unwrap();
+        runtime.delete_session(&s1.id).unwrap();
+
+        let first = dispatch_core(
+            &runtime,
+            "test-plugin",
+            "core.list_session_changes",
+            Value::Null,
+        )
+        .unwrap();
+        assert_eq!(first["cursor"], 0);
+        assert_eq!(first["has_more"], false);
+        assert_eq!(first["changes"].as_array().unwrap().len(), 2);
+
+        let filtered = dispatch_core(
+            &runtime,
+            "test-plugin",
+            "core.list_session_changes",
+            json!({ "cursor": 0, "limit": 1, "workspace_id": ws_b.id }),
+        )
+        .unwrap();
+        let changes = filtered["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["session_id"], s2.id);
+        assert_eq!(changes[0]["kind"], "created");
+        assert_eq!(filtered["has_more"], false);
+
+        let next_cursor = first["next_cursor"].as_u64().unwrap();
+        let empty = dispatch_core(
+            &runtime,
+            "test-plugin",
+            "core.list_session_changes",
+            json!({ "cursor": next_cursor }),
+        )
+        .unwrap();
+        assert!(empty["changes"].as_array().unwrap().is_empty());
     }
 }

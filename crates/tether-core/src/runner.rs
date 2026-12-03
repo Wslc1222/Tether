@@ -2,7 +2,8 @@ pub use crate::process::CancellationToken;
 use crate::{AccessMode, ImageAttachment, SessionEventKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 use thiserror::Error;
 
@@ -26,6 +27,81 @@ pub struct RunnerBrand {
     pub icon_svg: String,
     pub accent_light: u32,
     pub accent_dark: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerSlashCommandKind {
+    #[default]
+    Command,
+    Skill,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerSlashCommand {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    #[serde(default)]
+    pub kind: RunnerSlashCommandKind,
+}
+
+impl RunnerSlashCommand {
+    pub fn valid_name(name: &str) -> bool {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':' | '@'))
+    }
+}
+
+/// 返回光标所在指令词的 UTF-8 字节范围，供补全替换整个词。
+pub fn slash_completion_range(text: &str, caret: usize) -> Option<Range<usize>> {
+    let before = text.get(..caret)?;
+    let start = before
+        .char_indices()
+        .rev()
+        .find_map(|(i, ch)| ch.is_whitespace().then_some(i + ch.len_utf8()))?;
+    let end = text[caret..]
+        .find(char::is_whitespace)
+        .map_or(text.len(), |i| caret + i);
+    let name = text[start..end].strip_prefix('/')?;
+    (caret > start && (name.is_empty() || RunnerSlashCommand::valid_name(name)))
+        .then_some(start..end)
+}
+
+/// 只将当前执行器实际提供的命令识别为指令。其余内容继续按原样发送。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RunnerSlashInvocation<'a> {
+    pub name: &'a str,
+    pub arguments: &'a str,
+    pub prefix: &'a str,
+}
+
+impl<'a> RunnerSlashInvocation<'a> {
+    pub fn find(text: &'a str, mut known: impl FnMut(&str) -> bool) -> Option<Self> {
+        text.match_indices('/').find_map(|(start, _)| {
+            if !text[..start].ends_with(char::is_whitespace) {
+                return None;
+            }
+            let rest = &text[start + 1..];
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let name = &rest[..end];
+            (RunnerSlashCommand::valid_name(name) && known(name)).then(|| Self {
+                name,
+                arguments: rest[end..].trim_start(),
+                prefix: text[..start].trim(),
+            })
+        })
+    }
+
+    pub(crate) fn context(self) -> String {
+        [self.prefix, self.arguments]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 /// 自动探测到的本地 CLI 运行时信息（用于极简零手填下拉菜单）。
@@ -93,6 +169,9 @@ pub struct RunnerRequest {
     pub images: Vec<ImageAttachment>,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
+    /// 宿主为本次执行注入的运行期环境变量（例如 `TETHER_MCP_CONFIG`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +393,17 @@ pub enum RunnerOutcome {
 pub trait AgentRunner: Send + Sync {
     fn id(&self) -> &str;
     fn detect(&self) -> RunnerInfo;
+    fn list_commands(
+        &self,
+        _workspace: &Path,
+        _external_session_id: Option<&str>,
+    ) -> Vec<RunnerSlashCommand> {
+        Vec::new()
+    }
+    /// 单独执行只能在空闲时运行的原生指令。
+    fn command_needs_new_turn(&self, _workspace: &Path, _prompt: &str) -> bool {
+        false
+    }
     fn probe_account(&self) -> Option<crate::RunnerAccountInfo> {
         None
     }
@@ -348,6 +438,33 @@ pub trait AgentRunner: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slash_tokens_require_a_whitespace_prefix_and_do_not_match_paths() {
+        for text in [
+            "/plan",
+            "/Users/example/file.txt",
+            "src/main.rs",
+            "读取 /tmp/file.txt",
+            "a//plan",
+        ] {
+            assert_eq!(slash_completion_range(text, text.len()), None, "{text}");
+            assert_eq!(RunnerSlashInvocation::find(text, |_| true), None, "{text}");
+        }
+        assert_eq!(slash_completion_range(" /", 2), Some(1..2));
+        let text = "帮我\u{3000}/plug:skill 参数";
+        let caret = "帮我\u{3000}/plug".len();
+        let range = slash_completion_range(text, caret).unwrap();
+        assert_eq!(&text[range], "/plug:skill");
+        assert_eq!(
+            RunnerSlashInvocation::find(text, |name| name == "plug:skill"),
+            Some(RunnerSlashInvocation {
+                name: "plug:skill",
+                arguments: "参数",
+                prefix: "帮我",
+            }),
+        );
+    }
 
     #[test]
     fn thinking_levels_for_uses_model_options_and_falls_back_for_default_or_unknown_models() {

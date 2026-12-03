@@ -19,11 +19,12 @@ icon = "list"
 label = "笔记"
 target = "main_view"
 sidebar_mode = "plugin"
+main_layout = "scroll"
 ```
 
-启动期依次扫描用户配置目录、工作目录和应用资源中的 `plugins/`，同 ID 取首个有效清单。`TETHER_PLUGINS_DIR` 可指定唯一根目录。进程以当前用户身份运行，工作目录为清单所在目录。`entry` 按命令和参数拆分。仅声明非托管网页大脑、无槽位、执行器和 MCP 声明时可省略入口。
+启动期依次扫描用户配置目录、工作目录和应用资源中的 `plugins/`，同 ID 取首个有效清单。`TETHER_PLUGINS_DIR` 可指定唯一根目录。进程以当前用户身份运行，工作目录为清单所在目录。`entry` 按命令和参数拆分。纯声明式网页大脑可省略入口。
 
-默认激活方式为 `startup`。`start_enabled_plugins` 启动已启用的启动期插件，并登记已启用插件的 `[[brains]]`。`on_demand` 插件在动作投递、富内容渲染或显式调用 `ensure_started` 时启动。`set_slot_visible` 只更新可见性。`set_plugin_enabled` 保存启停偏好，现有进程继续运行，下次启动按保存值加载。
+默认激活方式为 `startup`。`start_enabled_plugins` 启动已启用的启动期插件，并登记已启用插件的 `[[brains]]`。`on_demand` 插件在动作投递、富内容渲染、匹配的文件打开请求或显式调用 `ensure_started` 时启动。`set_slot_visible` 只更新可见性。`set_plugin_enabled` 保存启停偏好，现有进程继续运行，下次启动按保存值加载。
 
 `install_plugin` 从 ZIP 根目录或一个一级目录读取清单，先在首个扫描根目录暂存并校验，再按插件 ID 安装。宿主拒绝越界路径、符号链接和已有 ID，新安装的插件默认为停用。迁移 v2 插件时移除 `permissions`，将版本改为 3，并改写消息收发。更新插件文件后重启 Tether 以加载新版本。
 
@@ -38,22 +39,32 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 {"event":"ui.render","params":{"slot":"main_view","root":{"kind":"text","key":"title","value":"会话笔记"}}}
 ```
 
-首个事件 `host.init` 提供 `protocol_version`、`plugin_id`、`host_version`、`data_dir`、`cache_dir`、`settings`、`app` 和 `snapshot`。快照始终包含 `sessions`、`runners`、`accounts`、`workspaces` 四个数组。会话摘要含可选原生会话 ID 和用量。宿主用 `app.changed` 同步主题及活动视图、工作区、会话，用 `settings.updated` 交付有效设置，停止时发送 `host.shutdown`。
+首个事件 `host.init` 提供 `protocol_version`、`plugin_id`、`host_version`、`data_dir`、`cache_dir`、`settings`、`app` 和 `snapshot`。当前宿主在快照中发送 `sessions`、`runners`、`accounts`、`workspaces` 和 `workspace_groups` 数组。读取旧版 v3 帧时，缺省 `workspace_groups` 表示空数组。会话摘要的 `last_attention_at_ms` 在完成、失败或产生待回答问题、待审批时推进，尚未发生上述事件时为 null。宿主用 `app.changed` 同步主题及活动视图、工作区、会话，用 `settings.updated` 交付有效设置，停止时发送 `host.shutdown`。
 
 ## 内核调用与订阅
 
-下表列出 `core.` 后的全部方法名。插件可以操作同一内核中的任意会话，包括由本地用户、其他插件或大脑创建的会话。
+下表列出全部内核方法。插件可以操作同一内核中的任意会话，包括由本地用户、其他插件或大脑创建的会话。
 
 | 对象 | 方法 |
 | --- | --- |
-| 工作区 | `list_workspaces`、`add_workspace`、`remove_workspace`、`set_workspace_access_mode`、`set_workspace_default_runner` |
-| 会话 | `list_sessions`、`get_session`、`create_session`、`update_session`、`delete_session` |
-| 历史与用量 | `list_session_events`、`session_timeline`、`session_usage`、`all_session_usages` |
-| 轮次与队列 | `send_prompt`、`submit_follow_up`、`list_queue`、`remove_queued`、`resume_queue`、`cancel_session`、`cancel_request` |
-| 用户控制 | `list_pending_questions`、`answer_question`、`list_pending_approvals`、`respond_approval` |
-| 执行环境 | `get_permission_mode`、`set_permission_mode`、`terminal_handoff_command`、`list_runners`、`detect_runners`、`list_accounts`、`refresh_account` |
+| 工作区 | `core.list_workspaces`、`core.add_workspace`、`core.remove_workspace`、`core.set_workspace_access_mode`、`core.set_workspace_default_runner`、`core.list_workspace_groups`、`core.create_workspace_group`、`core.rename_workspace_group`、`core.delete_workspace_group`、`core.move_workspace`、`core.reorder_workspaces`、`core.reorder_workspace_groups` |
+| 会话 | `core.list_sessions`、`core.list_session_changes`、`core.get_session`、`core.create_session`、`core.update_session`、`core.delete_session` |
+| 历史与用量 | `core.list_session_events`、`core.session_timeline`、`core.session_usage`、`core.all_session_usages` |
+| 轮次与队列 | `core.send_prompt`、`core.submit_follow_up`、`core.list_queue`、`core.remove_queued`、`core.resume_queue`、`core.cancel_session`、`core.cancel_request` |
+| 用户控制 | `core.list_pending_questions`、`core.answer_question`、`core.list_pending_approvals`、`core.respond_approval` |
+| 执行环境 | `core.get_permission_mode`、`core.set_permission_mode`、`core.terminal_handoff_command`、`core.list_runners`、`core.detect_runners`、`core.list_runner_commands`、`core.list_accounts`、`core.refresh_account` |
 
-创建会话传入 `workspace_id`、`runner_id`、`title`，可同时传 `origin`、`external_session_id`、`model`、`thinking_level`。更新时将 `title`、`model`、`thinking_level`、`unread` 中需要修改的字段与 `session_id` 平铺。`send_prompt` 返回 `request_id`。追加指令可带图片，`submit_follow_up` 支持 `steer` 和 `queue`，返回的 `outcome` 区分启动、实时插话与排队。问答按 `session_id + question_id` 提交 `answers`，传 null 表示关闭。审批按 `session_id + approval_id` 提交 `option_id`，传 null 表示拒绝。
+`core.list_workspace_groups({})` 返回按 `sort_order` 排列的 `{id,name,sort_order}` 数组。`core.create_workspace_group({name})` 返回新分组，`core.rename_workspace_group({group_id,name})` 改名，`core.delete_workspace_group({group_id})` 把成员移回顶层。工作区有可空的 `group_id` 和组内 `sort_order`。
+
+`core.move_workspace({workspace_id,group_id?,before_workspace_id?})` 将工作区放到同组目标之前，省略目标或传 null 时追加到组尾。省略 `group_id` 或传 null 表示顶层。`core.reorder_workspaces({group_id?,workspace_ids})` 和 `core.reorder_workspace_groups({group_ids})` 接受对应范围内全部 ID 的有序排列。重命名、删除、移动和排序成功时返回 `{ok:true}`。`core.workspace_changed` 同时携带 `workspaces` 和 `workspace_groups`。
+
+`core.list_runner_commands({runner_id,workspace_id,session_id?})` 查询指定工作区和可选现有会话的斜杠命令目录。每项包含 `name`（省略开头的 `/`）、`description`、`source` 及 `kind`（`command` 或 `skill`，默认 `command`）。
+
+`list_session_changes` 按递增游标分页返回新增、更新或删除的会话变更，支持可选 `cursor`（默认 0）、`limit`（1–100，默认 50）与 `workspace_id`。创建会话传入 `workspace_id`、`runner_id`、`title`，可同时传 `origin`、`external_session_id`、`model`、`thinking_level`。更新时将 `title`、`model`、`thinking_level`、`unread` 中需要修改的字段与 `session_id` 平铺。`model` 和 `thinking_level` 传 null 清除对应的会话值，省略则沿用现值。
+
+`core.send_prompt({session_id,prompt,sender?,images?,thinking_level?})` 启动轮次并返回 `request_id`。`core.submit_follow_up({session_id,prompt,sender?,images?,mode?,thinking_level?})` 支持 `steer`（默认）和 `queue`，返回的 `outcome` 区分启动、实时插话与排队。`thinking_level` 去除首尾空白后只覆盖该轮，省略、传 null 或空白字符串时沿用会话档位。会话档位为空时由执行器解析默认档位。活跃轮次收到带档位覆盖的追加指令时，指令进入队尾并在新轮次生效，即使 `mode` 为 `steer`。`core.list_queue` 的返回数组及 `core.queue_updated` 的 `queued` 数组中，每条排队指令包含 `id`、`session_id`、`sender`、`text`，并按需携带 `images` 和本轮的 `thinking_level`。
+
+问答按 `session_id + question_id` 提交 `answers`，传 null 表示关闭。审批按 `session_id + approval_id` 提交 `option_id`，传 null 表示拒绝。
 
 清单 `subscribe` 设置初始主题。`events.subscribe({topics})` 整体替换订阅，空数组停止推送主题事件，`*` 接收全部。初始化快照独立于订阅。
 
@@ -69,12 +80,13 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 
 ## 执行器、大脑与宿主
 
-每项 `[[runners]]` 注册为 `<插件 ID>.<执行器 ID>`。清单可声明模型与默认模型、图片、实时插话和账号探测能力。
+每项 `[[runners]]` 注册为 `<插件 ID>.<执行器 ID>`。清单可声明模型与默认模型、图片、实时插话和账号探测能力，也可用 `commands` 声明静态斜杠命令，或通过 `supports_commands = true` 启用动态发现。
 
 | 方向及帧 | 方法或事件 | 数据 |
 | --- | --- | --- |
-| 宿主请求 | `runner.detect` | 接收 `runner_id`，返回 `RunnerInfo`，含模型、默认思考档位与 `model_thinking_levels`。探测失败时回退至清单信息 |
-| 宿主事件 | `runner.run_turn` | `runner_id` 和完整 `request`，含会话、请求、工作区、权限、指令、图片及模型选项 |
+| 宿主请求 | `runner.detect` | 接收 `runner_id`，返回 `RunnerInfo`，含模型、默认思考档位与 `model_thinking_levels`，可附 `commands` 数组。探测失败时回退至清单信息 |
+| 宿主请求 | `runner.list_commands` | 接收 `runner_id`、`workspace_path` 和可选 `external_session_id`。返回该上下文的命令数组 |
+| 宿主事件 | `runner.run_turn` | `runner_id` 和完整 `request`，含会话、请求、工作区、权限、原始指令、图片、模型选项及可选运行期环境变量 `request.env`（如 `TETHER_MCP_CONFIG`）。匹配本执行器已知命令时包含 `request.slash_command`，字段为 `{name,arguments,prefix}` |
 | 宿主事件 | `runner.steer`、`runner.cancel_turn` | 按执行器、会话、请求定位轮次。插话包含 `steer`，插件可回报 `steer_accepted` |
 | 插件请求或事件 | `runner.turn_event` | 三个定位 ID 加带 `type` 的 `event`，可报告原生会话 ID、模型选项、流式内容、工具、用量、账号、问答、审批和终态 |
 | 宿主事件 | `runner.control_response` | `response.type` 为 `question` 或 `approval`，附对应 ID 和答复 |
@@ -84,7 +96,11 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 
 `app.secrets_set({key,value})`、`app.secrets_get({key})`、`app.secrets_delete({key})`、`app.secrets_list({})` 按插件 ID 隔离运行时密钥；读取返回 `{value}`，枚举返回 `{keys}`。托管设置 `[[settings]]` 支持文本、多行文本、数字、开关、选项、执行器、工作区和大脑。密钥值交给密钥存储，设置文件记录普通设置与运行时密钥的键名。插件应避免向 `app.log` 或 stderr 输出密钥。
 
-`app.log({level,message})` 进入插件日志。其余 `app.*`（如内置面板调用的 `app.toast`）以及 `ui.show_dialog`、`ui.pick_path` 交给 `HostBridge::call_app`。具体桌面动作由注入的桥接实现决定，默认桥接返回 `unavailable`。
+`app.log({level,message})` 进入插件日志。其余 `app.*`（如内置面板调用的 `app.toast`）以及 `ui.show_dialog`、`ui.pick_path`、`ui.set_right_panel` 交给 `HostBridge::call_app`。具体桌面动作由注入的桥接实现决定，默认桥接返回 `unavailable`。
+
+`app.locate_active_session({})` 在侧栏展开并定位活动会话，主区维持当前视图。当前无活动会话时返回 `unavailable`。
+
+桌面宿主的 `app.get_state({})` 还返回 `right_panel: {open, mode, plugin_id}` 和 `popover`。`right_panel.open` 表示右侧面板当前是否可见，`mode` 为 `overlay` 或 `docked`，无选定插件时 `plugin_id` 为 null。`popover` 打开时为 `{plugin_id, action_id, pinned}`，关闭时为 null。
 
 ## MCP 工具与资源
 
@@ -96,9 +112,44 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 
 ## GPUI 视图与微型入口
 
-五个槽位是 `left_sidebar`、`main_view`、`popover`、`right_panel` 和 `settings_section`。`entries.rail.target` 指向主区或右侧面板；`sidebar_mode` 可取 `plugin`、`sessions`、`none`，缺省时有 `left_sidebar` 槽位即使用插件侧栏，否则使用会话列表。左右栏与主区均由宿主绘制。`menus.session` 和 `menus.message` 可声明上下文菜单。
+五个槽位是 `left_sidebar`、`main_view`、`popover`、`right_panel` 和 `settings_section`。`entries.rail.target` 指向主区或右侧面板。`sidebar_mode` 可取 `plugin`、`sessions`、`none`，缺省时有 `left_sidebar` 槽位即使用插件侧栏，否则使用会话列表。`main_layout` 和 `hide_host_header` 仅在 `target = "main_view"` 时允许配置。默认布局 `scroll` 由宿主提供外层滚动，`fixed` 让主内容铺满视口并由内部 `scroll` 节点管理滚动。`hide_host_header = true` 隐藏宿主的插件标题栏，配合 `fixed` 时同时移除外层内边距。省略或设为 `false` 时保留宿主标题栏和原有内边距。`menus.session` 和 `menus.message` 可声明上下文菜单。
+
+右侧面板在两种模式下均贴齐窗口右缘、占满窗口高度，宽度为 280px。默认 `overlay` 模式覆盖主区正文，点击面板及其关联菜单、触发区以外的位置或按 Escape 会关闭。`docked` 模式为面板预留布局空间，可在操作主区时保持打开。顶栏可切换模式或关闭面板。多个启用插件声明 `right_panel` 时，顶栏按插件 ID 顺序提供前后切换，选中的 `on_demand` 插件按需启动。当前选择无效或为空时优先使用活动主区插件，其次使用列表第一项。
+
+声明 `right_panel` 的插件可调用 `ui.set_right_panel({open, mode?})`。未声明该槽位时返回 `unavailable`。`open` 为必填布尔值，`mode` 可设为 `overlay` 或 `docked`。`open: true` 选中调用方并打开面板，省略 `mode` 时沿用当前模式。打开右侧面板会收起未固定的 `popover`。`open: false` 在当前选中调用方或没有选定插件时关闭面板，模式保持原值。
+
+打开或切换右侧面板的 `button` 和可点击 `box` 可声明 `right_panel_trigger: true`（默认 `false`）。宿主将该控件视为关联触发区，点击时保留悬浮面板的当前状态，并照常向插件发出 `ui.action`。插件可在处理动作时调用 `ui.set_right_panel`。禁用的按钮和省略 `action_id` 的 `box` 按普通外部区域处理。
+
+右上角 `popover` 顶栏可按插件 ID 与清单内动作顺序切换已启用插件的 `mode = "popover"` 入口。宿主向切换后的目标派发 `source = "header_action"`、`slot = "popover"` 的 `ui.action`。固定浮卡后，点击外部和 Escape 会保留浮卡，切换入口也会沿用固定状态。取消固定、点击关闭、再次点击当前触发入口、进入大脑网页或通过 `ui.show_dialog` 打开表单时，浮卡关闭并重置固定状态。
 
 - `ui.render({slot,root})` 替换已声明槽位的整棵树。`ui.render_patch({slot,key,node})` 替换首次匹配的子树，替换节点必须带相同的 key。找不到节点时返回 `not_found`。
-- 27 个原语使用蛇形 `kind`。布局包括 `row`、`column`、`grid`、`scroll`、`collapsible`、`list`、`card`、`section`、`tabs`、`divider`、`spacer`。内容包括 `text`、`badge`、`stat`、`progress`、`key_value`、`markdown`、`code`、`table`、`log_list`、`empty_state`。交互包括 `button`、`input`、`textarea`、`select`、`switch`、`segmented`。
+- 36 个原语使用蛇形 `kind`。布局包括 `box`（通用弹性容器，支持 `direction`、`surface`、`padding`、`gap`、`radius`、`border`、`accent_bar`、`align`、`justify`、`grow`、`fit_content`、宽高与点击）、`row`、`column`、`grid`、`scroll`、`collapsible`、`list`、`card`、`section`、`tabs`、`divider`、`spacer`（支持 `size = "flex"`）。内容包括 `text`、`badge`、`dot`、`icon`、`alert`、`avatar`、`spinner`、`kbd`、`link`、`stat`、`progress`、`key_value`、`markdown`、`code`、`table`、`log_list`、`empty_state`。交互包括 `button`（支持 `primary`/`secondary`/`success`/`warning`/`info`/`danger`/`ghost`、`icon`、`size`、`full_width`）、`checkbox`、`input`、`textarea`、`select`、`switch`、`segmented`。
+- `box` 设置 `max_width` 且省略 `width` 时，默认填满可用空间，最大为 `max_width`。`fit_content: true` 按内容确定宽度，显式宽度及宽度上下限继续生效。父容器可通过 `align: "center"` 居中子容器，用于宽度受限的阅读区。`accent_bar: true` 在容器左侧显示 3px 宽的竖条，优先使用 `tone`，缺省使用主题强调色。
+- `box.surface` 可设为 `primary`。浅色主题背景为强调色 `#4A5DB5`，深色主题背景为 `#364685`。默认前景色为 `on_primary`，浅色主题为 `#FFFFFF`，深色主题为 `#F3F6FF`。`text` 和 `icon` 也可通过 `tone: "on_primary"` 显式使用该前景色。
+- `avatar.tone` 支持 `accent`、`success`、`brain`、`info`、`warning`、`danger`、`muted`。设定色调后，背景使用 0.15 不透明度的语义色，前景使用清晰可读的同色系文字。横向排列时，可在无间距的 `row` 中从第二个带色调的头像开始设置 `overlap: true`，让头像向左叠放 4px，并绘制 1.5px 的分隔环。省略色调时沿用原有头像样式。
+- `scroll.grow` 为 `true` 时占用父容器的剩余空间。在 `fixed` 主区内，根 `column` 或 `box` 和内部 `scroll` 均可设置 `grow: true`，让滚动区与固定控件共享视口。纵向 `scroll` 可设置 `stick_to_bottom` 为 `true`，首次显示时定位到底部，用户靠近底部时跟随内容增长，向上滚动查阅内容时暂停跟随，回到附近后恢复。
+- `textarea.rows` 默认 3，至少为 1。`max_rows` 缺省时等于 `rows`，设置后可随内容增高至指定行数，下限为有效的 `rows`。`submit_on_enter` 默认 `false`，Cmd+Enter 沿用 `{"value":"当前文本"}` 载荷。启用后，Enter 或 Cmd+Enter 发送 `ui.action`，载荷为 `{"value":"当前文本","trigger":"submit"}`，Shift+Enter 插入换行。`emit_on_change` 默认 `true`，编辑时发送载荷 `{"value":"当前文本"}`，设为 `false` 可关闭编辑事件。
+- `textarea.borderless: true` 隐藏编辑器自身的背景、边框和焦点环，由外层 `box` 提供输入区域的样式。
+- `textarea.completions` 接收触发组数组。每组包含 `trigger`、可选 `title` 和 `items`。候选包含待插入的 `value`、显示用的 `label`，以及可选的 `detail`、`badge` 和 `tone`。输入框聚焦、无选区且输入法未在组字时，光标前以行首或空白字符分隔的触发词可打开候选。候选浮层贴在输入框上方，上方放不下一项时可贴在下方。候选按 `value`、`label`、`detail` 进行不区分大小写的匹配，完整匹配和前缀匹配优先于模糊匹配。
+- 候选打开时，上下方向键移动选中项，Escape 关闭本次补全。Enter、Tab 或点击接受候选，将光标所在词原位替换为 `trigger` 和 `value`，并在文本末尾自动补一个空格。用于接受候选的 Enter 由补全处理，不会提交输入框。输入变化仍遵循 `emit_on_change`。
+- `textarea.value` 或可选的无符号 64 位整数 `revision` 发生变化时，`ui.render` 和 `ui.render_patch` 都会将声明值同步到编辑器。两者保持相同时保留本地编辑。提交后可递增 `revision` 并发送 `value: ""`，即使上一次声明值也是空字符串，也会清空编辑器。
+- `button.include_input_keys` 接收键名数组。数组非空时，点击会读取同插件、同槽位当前渲染的 `input` 或 `textarea` 的实时字符串值，按 `key` 匹配并略过未找到的键。`ui.action.payload` 的 `inputs` 对象保存这些值。原载荷为对象时以采集结果覆盖其 `inputs` 字段，省略原载荷或传 null 时只发送 `inputs`，为其他类型时原载荷放入 `value` 字段。省略此属性或传空数组时直接使用原载荷。
 - `ui.set_status_items({items})` 更新输入区状态项，最多 6 个。`ui.set_session_tags({tags})` 替换会话标签集合。`ui.set_turn_annotations({session_id,request_id,items})` 更新指定轮次的注释，最多 4 项，空数组清除。`ui.set_badge` 设置 `rail` 或 `header` 的点状或计数角标，后者需要 `action_id`。
+- 会话标签由 `{session_id,item}` 提供，`item` 为 `StatusItem`。会话行右侧将宿主识别的 `icon` 渲染为按 `tone` 着色的小图标。缺少图标或图标名无法识别时，显示限宽的 `label` 文字标签。悬停优先显示 `tooltip`，缺省时显示 `label`。点击带 `action_id` 的标签会派发 `source: "session_tag"`、`slot: null` 的 `ui.action`，透传 `payload`，并保持当前会话选择。
 - 宿主事件 `ui.slot_state({slot,visible})` 反映可见性变化。`ui.action` 提供 `action_id`、`source`、`slot`、`payload`。对于 `rich_blocks` 声明的语言，宿主可请求 `ui.render_block({language,code})`，插件返回 `{node,label?}`。
+
+带进程入口的插件可用 `[[file_handlers]]` 声明会话文件处理器。每项包含唯一的 `id`、`label` 和 `extensions`（如 `["md", "trace.json"]`，省略开头的点，匹配时忽略大小写）。用户点击匹配的现有本地文件时，宿主按插件 ID 和清单顺序选取首个已启用的匹配项，发送 `ui.open_file({handler_id,path,anchor})`。其中 `path` 为绝对路径，`anchor` 为行列锚点或 null。插件可打开文件，也可用 `ui.render` 和 `app.navigate` 展示声明式预览，接管后返回 `{handled:true}`。插件拒绝、失败或超时时，宿主在 Finder 显示目标。改动文件的右键菜单可直接在 Finder 中定位，插件也可调用 `app.reveal_in_finder({path})`。
+
+## 能力对齐与演进约束
+
+遵循 [AGENTS.md](AGENTS.md) 铁律 6：凡在 `tether-core`、`tether-brains`、`tether-app` 新增用户可见或可编排能力，默认须同步暴露到 v3 插件协议（`core.*` / `brains.*` / `app.*` / `runner.*` / `mcp.*` / `ui.*` 或事件主题），仅安全红线或纯内部实现可显式豁免。每次协议或清单扩展必须同步更新本契约文档、对应 Draft 2020-12 JSON Schema 及 `crates/tether-plugins/tests/` 中的契约与对齐测试。
+
+## 本地沙箱预览与验收
+
+开发插件时无需打包或覆盖安装 `/Applications/Tether.app`。先运行 `cargo test -p tether-plugins` 验证协议与行为，再用隔离沙箱脚本拉起真实窗口核对声明式 UI 与交互：
+
+```sh
+./scripts/dev-preview.sh --plugin <插件名或目录> --open-plugins
+```
+
+脚本默认复用现有 `tether-app` 二进制（只改插件脚本时无需重新编译 Rust），并自动隔离数据库、插件设置/数据/缓存与大脑配置。更多选项见 `./scripts/dev-preview.sh --help` 与 [AGENTS.md](AGENTS.md) 第 5 节。

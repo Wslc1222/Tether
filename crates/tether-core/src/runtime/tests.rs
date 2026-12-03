@@ -333,6 +333,61 @@ fn persists_and_broadcasts_resolved_options_without_overwriting_explicit_choices
 }
 
 #[test]
+fn per_turn_thinking_level_does_not_change_session_defaults_or_backfill_override() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("test.db");
+    let runtime = TetherRuntime::new(SqliteStore::open(&database).unwrap()).unwrap();
+    let (started, calls) = mpsc::channel();
+    runtime.register_runner(Arc::new(MockRunner(started, false, false)));
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let events = runtime.subscribe();
+
+    for default_level in [Some("medium".to_owned()), None] {
+        let session = runtime
+            .create_session(
+                &workspace.id,
+                "mock",
+                SessionOrigin::Local,
+                "单轮档位",
+                None,
+                default_level.clone(),
+            )
+            .unwrap();
+        runtime
+            .send_prompt_with_options(
+                &session.id,
+                "你",
+                "深度检查",
+                vec![],
+                Some(" xhigh \n".into()),
+            )
+            .unwrap();
+        let call = calls.recv_timeout(WAIT).unwrap();
+        assert_eq!(call.request.thinking_level.as_deref(), Some("xhigh"));
+        call.finish.send(Finish::Success).unwrap();
+        wait_status(&events, &session.id, SessionStatus::Completed);
+
+        let stored = SqliteStore::open(&database)
+            .unwrap()
+            .get_session(&session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.model.as_deref(), Some("resolved-model"));
+        assert_eq!(stored.thinking_level, default_level);
+
+        runtime
+            .send_prompt_with_options(&session.id, "你", "继续检查", vec![], Some(" \t".into()))
+            .unwrap();
+        let call = calls.recv_timeout(WAIT).unwrap();
+        assert_eq!(call.request.thinking_level, default_level);
+        call.finish.send(Finish::Success).unwrap();
+        wait_status(&events, &session.id, SessionStatus::Completed);
+    }
+}
+
+#[test]
 fn rejects_updates_while_active_or_marked_running() {
     let (runtime, calls) = runtime();
     let directory = tempfile::tempdir().unwrap();
@@ -474,6 +529,12 @@ fn queries_pending_questions_and_delivers_one_matching_answer() {
     runtime.send_prompt(&session.id, "你", "继续").unwrap();
     let call = calls.recv_timeout(WAIT).unwrap();
     let (question, answers) = ask_question(&call, &events);
+    let requested_at = runtime
+        .get_session(&session.id)
+        .unwrap()
+        .unwrap()
+        .last_attention_at_ms;
+    assert!(requested_at.is_some());
     assert_eq!(question.message.as_deref(), Some("确认参数"));
     assert_eq!(question.questions[0].prompt, "补充说明");
     assert_eq!(
@@ -508,6 +569,14 @@ fn queries_pending_questions_and_delivers_one_matching_answer() {
         RuntimeEvent::QuestionUpdated { session_id, question: None } if session_id == session.id
     ));
     assert!(runtime.pending_questions().is_empty());
+    assert_eq!(
+        runtime
+            .get_session(&session.id)
+            .unwrap()
+            .unwrap()
+            .last_attention_at_ms,
+        requested_at
+    );
     assert!(matches!(
         runtime.answer_question(&session.id, &question.question_id, reply),
         Err(RuntimeError::QuestionNotPending { session_id, question_id })
@@ -604,13 +673,20 @@ fn queued_follow_ups_run_in_order_and_can_be_removed() {
         .unwrap();
     let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
     let events = runtime.subscribe();
-    let submit = |text| {
+    let submit = |text, level: Option<&str>| {
         runtime
-            .submit_follow_up(&session.id, "你", text, vec![], FollowUpMode::Queue)
+            .submit_follow_up_with_options(
+                &session.id,
+                "你",
+                text,
+                vec![],
+                FollowUpMode::Queue,
+                level.map(str::to_owned),
+            )
             .unwrap()
     };
 
-    let FollowUpOutcome::Started { request_id } = submit("第一轮") else {
+    let FollowUpOutcome::Started { request_id } = submit("第一轮", None) else {
         panic!("会话应立即启动")
     };
     let first = calls.recv_timeout(WAIT).unwrap();
@@ -619,23 +695,26 @@ fn queued_follow_ups_run_in_order_and_can_be_removed() {
         runtime.send_prompt(&session.id, "你", "旧接口"),
         Err(RuntimeError::SessionBusy(_))
     ));
-    let FollowUpOutcome::Queued { queued_id } = submit("将被移除") else {
+    let FollowUpOutcome::Queued { queued_id } = submit("将被移除", None) else {
         panic!("应入队")
     };
-    submit("第二轮");
-    submit("第三轮");
+    submit("第二轮", Some("low"));
+    submit("第三轮", Some(" xhigh "));
     assert!(runtime.remove_queued_prompt(&session.id, &queued_id));
     assert!(!runtime.remove_queued_prompt(&session.id, &queued_id));
     next_event(&events, |event| {
         matches!(event, RuntimeEvent::QueueUpdated { session_id, queued }
-        if session_id == &session.id && queued.len() == 2 && queued[0].text == "第二轮")
+        if session_id == &session.id && queued.len() == 2 && queued[0].text == "第二轮"
+            && queued[0].thinking_level.as_deref() == Some("low")
+            && queued[1].thinking_level.as_deref() == Some("xhigh"))
     });
     assert!(calls.try_recv().is_err());
 
     first.finish.send(Finish::Success).unwrap();
-    for prompt in ["第二轮", "第三轮"] {
+    for (prompt, level) in [("第二轮", "low"), ("第三轮", "xhigh")] {
         let call = calls.recv_timeout(WAIT).unwrap();
         assert_eq!(call.request.prompt, prompt);
+        assert_eq!(call.request.thinking_level.as_deref(), Some(level));
         assert_eq!(
             call.request.external_session_id.as_deref(),
             Some(format!("native-{}", session.id).as_str())
@@ -659,6 +738,46 @@ fn queued_follow_ups_run_in_order_and_can_be_removed() {
             .count(),
         0
     );
+}
+
+#[test]
+fn steer_with_an_explicit_thinking_level_waits_for_a_new_turn() {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let (started, calls) = mpsc::channel();
+    runtime.register_runner(Arc::new(MockRunner(started, false, true)));
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+    let first_id = runtime.send_prompt(&session.id, "你", "开始").unwrap();
+    let first = calls.recv_timeout(WAIT).unwrap();
+
+    let outcome = runtime
+        .submit_follow_up_with_options(
+            &session.id,
+            "你",
+            "换一档继续",
+            vec![],
+            FollowUpMode::Steer,
+            Some("low".into()),
+        )
+        .unwrap();
+    let FollowUpOutcome::Queued { queued_id } = outcome else {
+        panic!("指定档位的插话应排队");
+    };
+    assert_ne!(queued_id, first_id);
+    first.finish.send(Finish::Success).unwrap();
+    let next = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(next.request.request_id, queued_id);
+    assert_eq!(next.request.thinking_level.as_deref(), Some("low"));
+    next.finish.send(Finish::Success).unwrap();
+    next_event(&events, |event| {
+        matches!(event, RuntimeEvent::SessionEventAppended(event)
+            if event.request_id.as_deref() == Some(queued_id.as_str())
+                && matches!(event.kind, SessionEventKind::Completed { .. }))
+    });
 }
 
 #[test]
@@ -1033,6 +1152,11 @@ fn parallel_sessions_only_reorder_when_a_request_ends() {
         assert_eq!(updated.id, first.id);
         assert_eq!(updated.status, terminal);
         assert_eq!(updated.updated_at_ms, event.timestamp_ms);
+        if terminal == SessionStatus::Cancelled {
+            assert_eq!(updated.last_attention_at_ms, None);
+        } else {
+            assert_eq!(updated.last_attention_at_ms, Some(event.timestamp_ms));
+        }
         let sessions = runtime.list_sessions().unwrap();
         assert_eq!(sessions[0].id, first.id);
         assert_eq!(sessions[0].updated_at_ms, event.timestamp_ms);
@@ -1211,6 +1335,12 @@ fn validates_approval_decisions_and_surfaces_the_next_pending_request() {
     assert_eq!(session_id, session.id);
     assert_eq!(approval.approval_id, "first");
     assert_eq!(approval.request_id, request_id);
+    let first_requested_at = runtime
+        .get_session(&session.id)
+        .unwrap()
+        .unwrap()
+        .last_attention_at_ms;
+    assert!(first_requested_at.is_some());
     assert_eq!(
         runtime.pending_approvals(),
         HashMap::from([(session.id.clone(), approval.clone())])
@@ -1232,6 +1362,10 @@ fn validates_approval_decisions_and_surfaces_the_next_pending_request() {
         .respond_approval(&session.id, "first", response.clone())
         .unwrap();
     assert_eq!(first.recv_timeout(WAIT).unwrap(), response);
+    let RuntimeEvent::SessionUpserted(promoted) = events.recv_timeout(WAIT).unwrap() else {
+        panic!("应先广播更新后的会话排序时间");
+    };
+    assert!(promoted.last_attention_at_ms > first_requested_at);
     assert!(matches!(events.recv_timeout(WAIT).unwrap(),
         RuntimeEvent::ApprovalUpdated { approval: Some(approval), .. } if approval.approval_id == "second"
     ));

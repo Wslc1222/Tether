@@ -1,5 +1,6 @@
 use crate::{
-    AccessMode, Session, SessionEvent, SessionOrigin, SessionStatus, SessionUsage, Workspace,
+    AccessMode, Session, SessionChange, SessionChangeKind, SessionChangesPage, SessionEvent,
+    SessionOrigin, SessionStatus, SessionUsage, Workspace, WorkspaceGroup,
 };
 use rusqlite::{params, types::Type, Connection, OptionalExtension, Row};
 use serde::de::{value::StrDeserializer, DeserializeOwned};
@@ -34,12 +35,19 @@ pub struct SqliteStore {
 }
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS workspace_groups (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    sort_order INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
     path TEXT NOT NULL UNIQUE,
     access_mode TEXT NOT NULL,
-    default_runner TEXT
+    default_runner TEXT,
+    group_id TEXT REFERENCES workspace_groups(id) ON DELETE SET NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY NOT NULL,
@@ -54,7 +62,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     unread INTEGER NOT NULL,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
-    usage_json TEXT
+    usage_json TEXT,
+    last_attention_at_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at_ms DESC, id);
 CREATE INDEX IF NOT EXISTS sessions_workspace_updated
@@ -70,16 +79,46 @@ CREATE TABLE IF NOT EXISTS session_events (
 );
 CREATE INDEX IF NOT EXISTS session_events_request ON session_events(session_id, request_id, sequence);
 CREATE INDEX IF NOT EXISTS session_events_order ON session_events(session_id, sequence);
+
+CREATE TABLE IF NOT EXISTS change_counters (
+    name TEXT PRIMARY KEY NOT NULL,
+    value INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_changes (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    workspace_id TEXT NOT NULL,
+    change_seq INTEGER NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    changed_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS session_changes_seq ON session_changes(change_seq);
+CREATE INDEX IF NOT EXISTS session_changes_workspace_seq
+    ON session_changes(workspace_id, change_seq);
 ";
 
-const WORKSPACE_COLUMNS: &str = "id, name, path, access_mode, default_runner";
+const WORKSPACE_COLUMNS: &str = "id, name, path, access_mode, default_runner, group_id, sort_order";
 const SESSION_COLUMNS: &str = "id, title, workspace_id, runner_id, origin, status,
-    external_session_id, model, thinking_level, unread, created_at_ms, updated_at_ms";
+    external_session_id, model, thinking_level, unread, created_at_ms, updated_at_ms,
+    last_attention_at_ms";
+const SESSION_COLUMNS_S: &str = "s.id, s.title, s.workspace_id, s.runner_id, s.origin, s.status,
+    s.external_session_id, s.model, s.thinking_level, s.unread, s.created_at_ms, s.updated_at_ms,
+    s.last_attention_at_ms";
 
 // SQLite 的 trim 默认只去掉空格。指定 Unicode 空白字符以对齐 Rust 的 str::trim。
 const HAS_BRAIN_PROMPT: &str = "EXISTS(
     SELECT 1 FROM session_events e
     WHERE e.session_id = sessions.id
+      AND json_extract(e.kind, '$.type') = 'prompt'
+      AND COALESCE(json_extract(e.kind, '$.sender'), '') NOT GLOB 'plugin:*'
+      AND lower(trim(COALESCE(json_extract(e.kind, '$.sender'), ''),
+          char(9, 10, 11, 12, 13, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196,
+               8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)))
+          NOT IN ('', '你', '本地', 'local', 'user')
+)";
+const HAS_BRAIN_PROMPT_S: &str = "EXISTS(
+    SELECT 1 FROM session_events e
+    WHERE e.session_id = s.id
       AND json_extract(e.kind, '$.type') = 'prompt'
       AND COALESCE(json_extract(e.kind, '$.sender'), '') NOT GLOB 'plugin:*'
       AND lower(trim(COALESCE(json_extract(e.kind, '$.sender'), ''),
@@ -120,6 +159,40 @@ impl SqliteStore {
         db.pragma_update(None, "foreign_keys", true)?;
         db.execute_batch(SCHEMA)?;
         let transaction = db.unchecked_transaction()?;
+        let has_workspace_groups: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspaces') WHERE name = 'group_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_workspace_groups {
+            transaction.execute_batch(
+                "ALTER TABLE workspaces ADD COLUMN group_id TEXT
+                    REFERENCES workspace_groups(id) ON DELETE SET NULL;
+                 ALTER TABLE workspaces ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+                 WITH old_order AS (
+                    SELECT id, ROW_NUMBER() OVER (ORDER BY name, id) - 1 AS position FROM workspaces
+                 )
+                 UPDATE workspaces SET sort_order = (
+                    SELECT position FROM old_order WHERE old_order.id = workspaces.id
+                 );",
+            )?;
+        }
+        let has_attention: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions')
+                           WHERE name = 'last_attention_at_ms')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_attention {
+            transaction.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN last_attention_at_ms INTEGER;
+                 UPDATE sessions SET last_attention_at_ms = (
+                    SELECT MAX(e.timestamp_ms) FROM session_events e
+                    WHERE e.session_id = sessions.id
+                      AND json_extract(e.kind, '$.type') IN ('completed', 'failed')
+                 );",
+            )?;
+        }
         let has_usage: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'usage_json')",
             [],
@@ -128,6 +201,42 @@ impl SqliteStore {
         if !has_usage {
             transaction.execute("ALTER TABLE sessions ADD COLUMN usage_json TEXT", [])?;
         }
+        let has_session_counter: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM change_counters WHERE name = 'session')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_session_counter {
+            let existing: Vec<(String, String, i64)> = {
+                let mut query = transaction.prepare(
+                    "SELECT id, workspace_id, updated_at_ms
+                     FROM sessions ORDER BY updated_at_ms ASC, id ASC",
+                )?;
+                let rows =
+                    query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                rows.collect::<Result<_, _>>()?
+            };
+            let mut seq = 0i64;
+            for (session_id, workspace_id, updated_at_ms) in existing {
+                seq += 1;
+                transaction.execute(
+                    "INSERT INTO session_changes
+                        (session_id, workspace_id, change_seq, kind, changed_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        session_id,
+                        workspace_id,
+                        seq,
+                        change_kind_text(SessionChangeKind::Updated),
+                        updated_at_ms,
+                    ],
+                )?;
+            }
+            transaction.execute(
+                "INSERT INTO change_counters (name, value) VALUES ('session', ?1)",
+                [seq],
+            )?;
+        }
         transaction.commit()?;
 
         Ok(Self { db })
@@ -135,13 +244,17 @@ impl SqliteStore {
 
     pub fn create_workspace(&self, workspace: &Workspace) -> Result<(), StoreError> {
         self.db.execute(
-            &format!("INSERT INTO workspaces ({WORKSPACE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5)"),
+            &format!(
+                "INSERT INTO workspaces ({WORKSPACE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+            ),
             params![
                 workspace.id,
                 workspace.name,
                 path_text(&workspace.path)?,
                 access_mode_text(workspace.access_mode),
                 workspace.default_runner,
+                workspace.group_id,
+                workspace.sort_order,
             ],
         )?;
         Ok(())
@@ -163,10 +276,29 @@ impl SqliteStore {
 
     /// 删除工作区及其会话和事件。
     pub fn remove_workspace(&self, id: &str) -> Result<bool, StoreError> {
-        Ok(self
-            .db
-            .execute("DELETE FROM workspaces WHERE id = ?1", [id])?
-            != 0)
+        let transaction = self.db.unchecked_transaction()?;
+        let sessions: Vec<String> = {
+            let mut query = transaction.prepare(
+                "SELECT id FROM sessions WHERE workspace_id = ?1 ORDER BY updated_at_ms ASC, id ASC",
+            )?;
+            let rows = query.query_map([id], |row| row.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let deleted = transaction.execute("DELETE FROM workspaces WHERE id = ?1", [id])? != 0;
+        if deleted {
+            let ts = now_ms();
+            for session_id in sessions {
+                record_session_change(
+                    &transaction,
+                    &session_id,
+                    id,
+                    SessionChangeKind::Deleted,
+                    ts,
+                )?;
+            }
+        }
+        transaction.commit()?;
+        Ok(deleted)
     }
 
     pub fn get_workspace(&self, id: &str) -> Result<Option<Workspace>, StoreError> {
@@ -182,10 +314,123 @@ impl SqliteStore {
 
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>, StoreError> {
         let mut query = self.db.prepare(&format!(
-            "SELECT {WORKSPACE_COLUMNS} FROM workspaces ORDER BY name, id"
+            "SELECT {WORKSPACE_COLUMNS} FROM workspaces
+             ORDER BY group_id IS NOT NULL, group_id, sort_order, name, id"
         ))?;
         let rows = query.query_map([], read_workspace)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn next_workspace_order(&self) -> Result<i64, StoreError> {
+        Ok(self.db.query_row(
+            "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM workspaces WHERE group_id IS NULL",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn workspace_ids(&self, group_id: Option<&str>) -> Result<Vec<String>, StoreError> {
+        let mut query = self.db.prepare(
+            "SELECT id FROM workspaces WHERE group_id IS ?1 ORDER BY sort_order, name, id",
+        )?;
+        let rows = query.query_map([group_id], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn reorder_workspaces(
+        &self,
+        group_id: Option<&str>,
+        workspace_ids: &[String],
+    ) -> Result<(), StoreError> {
+        let transaction = self.db.unchecked_transaction()?;
+        {
+            let mut update = transaction
+                .prepare("UPDATE workspaces SET group_id = ?1, sort_order = ?2 WHERE id = ?3")?;
+            for (position, id) in workspace_ids.iter().enumerate() {
+                update.execute(params![group_id, position as i64, id])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn list_workspace_groups(&self) -> Result<Vec<WorkspaceGroup>, StoreError> {
+        let mut query = self
+            .db
+            .prepare("SELECT id, name, sort_order FROM workspace_groups ORDER BY sort_order, id")?;
+        let rows = query.query_map([], |row| {
+            Ok(WorkspaceGroup {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                sort_order: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn create_workspace_group(
+        &self,
+        id: String,
+        name: String,
+    ) -> Result<WorkspaceGroup, StoreError> {
+        let sort_order = self.db.query_row(
+            "INSERT INTO workspace_groups (id, name, sort_order)
+             SELECT ?1, ?2, COALESCE(MAX(sort_order) + 1, 0) FROM workspace_groups
+             RETURNING sort_order",
+            params![id, name],
+            |row| row.get(0),
+        )?;
+        Ok(WorkspaceGroup {
+            id,
+            name,
+            sort_order,
+        })
+    }
+
+    pub(crate) fn contains_workspace_group(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_groups WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn rename_workspace_group(&self, id: &str, name: &str) -> Result<bool, StoreError> {
+        Ok(self.db.execute(
+            "UPDATE workspace_groups SET name = ?2 WHERE id = ?1",
+            params![id, name],
+        )? != 0)
+    }
+
+    pub(crate) fn delete_workspace_group(&self, id: &str) -> Result<bool, StoreError> {
+        let transaction = self.db.unchecked_transaction()?;
+        let first_position = self.next_workspace_order()?;
+        transaction.execute(
+            "WITH group_order AS MATERIALIZED (
+                SELECT id, ROW_NUMBER() OVER (ORDER BY sort_order, name, id) - 1 AS position
+                FROM workspaces WHERE group_id = ?1
+             )
+             UPDATE workspaces SET sort_order = ?2 + (
+                SELECT position FROM group_order WHERE group_order.id = workspaces.id
+             ) WHERE group_id = ?1",
+            params![id, first_position],
+        )?;
+        let deleted = transaction.execute("DELETE FROM workspace_groups WHERE id = ?1", [id])? != 0;
+        transaction.commit()?;
+        Ok(deleted)
+    }
+
+    pub(crate) fn reorder_workspace_groups(&self, group_ids: &[String]) -> Result<(), StoreError> {
+        let transaction = self.db.unchecked_transaction()?;
+        {
+            let mut update =
+                transaction.prepare("UPDATE workspace_groups SET sort_order = ?1 WHERE id = ?2")?;
+            for (position, id) in group_ids.iter().enumerate() {
+                update.execute(params![position as i64, id])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     pub(crate) fn contains_workspace_path(&self, path: &Path) -> Result<bool, StoreError> {
@@ -197,18 +442,101 @@ impl SqliteStore {
     }
 
     pub fn create_session(&self, session: &Session) -> Result<(), StoreError> {
-        insert_session(&self.db, session)
+        let transaction = self.db.unchecked_transaction()?;
+        insert_session(&transaction, session)?;
+        record_session_change(
+            &transaction,
+            &session.id,
+            &session.workspace_id,
+            SessionChangeKind::Created,
+            session.updated_at_ms,
+        )?;
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn update_session(&self, session: &Session) -> Result<bool, StoreError> {
-        write_session_update(&self.db, session)
+        struct SessionSnapshot {
+            workspace_id: String,
+            title: String,
+            status: String,
+            external_session_id: Option<String>,
+            model: Option<String>,
+            thinking_level: Option<String>,
+            updated_at_ms: i64,
+            last_attention_at_ms: Option<i64>,
+        }
+        let transaction = self.db.unchecked_transaction()?;
+        let previous = transaction
+            .query_row(
+                "SELECT workspace_id, title, status, external_session_id, model, thinking_level,
+                        updated_at_ms, last_attention_at_ms
+                 FROM sessions WHERE id = ?1",
+                [&session.id],
+                |row| {
+                    Ok(SessionSnapshot {
+                        workspace_id: row.get(0)?,
+                        title: row.get(1)?,
+                        status: row.get(2)?,
+                        external_session_id: row.get(3)?,
+                        model: row.get(4)?,
+                        thinking_level: row.get(5)?,
+                        updated_at_ms: row.get(6)?,
+                        last_attention_at_ms: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(previous) = previous else {
+            return Ok(false);
+        };
+        let updated = write_session_update(&transaction, session)?;
+        let substantive_changed = previous.title != session.title
+            || previous.status != status_text(session.status)
+            || previous.external_session_id != session.external_session_id
+            || previous.model != session.model
+            || previous.thinking_level != session.thinking_level
+            || previous.updated_at_ms != session.updated_at_ms
+            || previous.last_attention_at_ms != session.last_attention_at_ms;
+        if updated && substantive_changed {
+            record_session_change(
+                &transaction,
+                &session.id,
+                &previous.workspace_id,
+                SessionChangeKind::Updated,
+                session
+                    .updated_at_ms
+                    .max(session.last_attention_at_ms.unwrap_or(0)),
+            )?;
+        }
+        transaction.commit()?;
+        Ok(updated)
     }
 
     pub fn delete_session(&self, id: &str) -> Result<bool, StoreError> {
-        Ok(self
-            .db
-            .execute("DELETE FROM sessions WHERE id = ?1", [id])?
-            != 0)
+        let transaction = self.db.unchecked_transaction()?;
+        let workspace_id: Option<String> = transaction
+            .query_row(
+                "SELECT workspace_id FROM sessions WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(workspace_id) = workspace_id else {
+            return Ok(false);
+        };
+        let deleted = transaction.execute("DELETE FROM sessions WHERE id = ?1", [id])? != 0;
+        if deleted {
+            record_session_change(
+                &transaction,
+                id,
+                &workspace_id,
+                SessionChangeKind::Deleted,
+                now_ms(),
+            )?;
+        }
+        transaction.commit()?;
+        Ok(deleted)
     }
 
     pub fn get_session(&self, id: &str) -> Result<Option<Session>, StoreError> {
@@ -224,6 +552,19 @@ impl SqliteStore {
             .optional()?)
     }
 
+    pub(crate) fn next_attention_at_ms(
+        &self,
+        workspace_id: &str,
+        timestamp_ms: i64,
+    ) -> Result<i64, StoreError> {
+        Ok(self.db.query_row(
+            "SELECT MAX(?2, COALESCE(MAX(last_attention_at_ms) + 1, ?2))
+             FROM sessions WHERE workspace_id = ?1",
+            params![workspace_id, timestamp_ms],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn list_sessions(&self, workspace_id: Option<&str>) -> Result<Vec<Session>, StoreError> {
         let filter = if workspace_id.is_some() {
             "WHERE workspace_id = ?1"
@@ -236,6 +577,98 @@ impl SqliteStore {
         ))?;
         let rows = query.query_map(rusqlite::params_from_iter(workspace_id), read_session)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn list_session_changes(
+        &self,
+        cursor: u64,
+        limit: usize,
+        workspace_id: Option<&str>,
+    ) -> Result<SessionChangesPage, StoreError> {
+        let limit = limit.clamp(1, 100);
+        let workspace_id = workspace_id.map(str::trim).filter(|id| !id.is_empty());
+        let cursor_i64 = i64::try_from(cursor).unwrap_or(i64::MAX);
+        let latest_cursor = self
+            .db
+            .query_row(
+                "SELECT value FROM change_counters WHERE name = 'session'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0)
+            .max(0) as u64;
+
+        let fetch_limit = (limit + 1) as i64;
+        let mut changes = if let Some(ws) = workspace_id {
+            let mut query = self.db.prepare(&format!(
+                "SELECT
+                    c.change_seq,
+                    c.kind,
+                    c.session_id,
+                    c.workspace_id,
+                    c.changed_at_ms,
+                    (
+                        SELECT e.request_id
+                        FROM session_events e
+                        WHERE e.session_id = c.session_id AND e.request_id IS NOT NULL
+                        ORDER BY e.sequence DESC
+                        LIMIT 1
+                    ),
+                    {SESSION_COLUMNS_S},
+                    CASE WHEN s.id IS NOT NULL THEN {HAS_BRAIN_PROMPT_S} ELSE 0 END
+                 FROM session_changes c
+                 LEFT JOIN sessions s ON s.id = c.session_id
+                 WHERE c.change_seq > ?1 AND c.workspace_id = ?2
+                 ORDER BY c.change_seq ASC
+                 LIMIT ?3"
+            ))?;
+            let rows =
+                query.query_map(params![cursor_i64, ws, fetch_limit], read_session_change)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut query = self.db.prepare(&format!(
+                "SELECT
+                    c.change_seq,
+                    c.kind,
+                    c.session_id,
+                    c.workspace_id,
+                    c.changed_at_ms,
+                    (
+                        SELECT e.request_id
+                        FROM session_events e
+                        WHERE e.session_id = c.session_id AND e.request_id IS NOT NULL
+                        ORDER BY e.sequence DESC
+                        LIMIT 1
+                    ),
+                    {SESSION_COLUMNS_S},
+                    CASE WHEN s.id IS NOT NULL THEN {HAS_BRAIN_PROMPT_S} ELSE 0 END
+                 FROM session_changes c
+                 LEFT JOIN sessions s ON s.id = c.session_id
+                 WHERE c.change_seq > ?1
+                 ORDER BY c.change_seq ASC
+                 LIMIT ?2"
+            ))?;
+            let rows = query.query_map(params![cursor_i64, fetch_limit], read_session_change)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let has_more = changes.len() > limit;
+        if has_more {
+            changes.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            changes.last().map_or(cursor, |item| item.cursor)
+        } else {
+            latest_cursor.max(cursor)
+        };
+        Ok(SessionChangesPage {
+            cursor,
+            next_cursor,
+            latest_cursor,
+            has_more,
+            changes,
+        })
     }
 
     pub fn append_event(&self, event: &SessionEvent) -> Result<(), StoreError> {
@@ -260,15 +693,41 @@ impl SqliteStore {
     }
 
     pub(crate) fn recover_interrupted_sessions(&self) -> Result<usize, StoreError> {
-        Ok(self.db.execute(
+        let transaction = self.db.unchecked_transaction()?;
+        let interrupted: Vec<(String, String, i64)> = {
+            let mut query = transaction.prepare(
+                "SELECT id, workspace_id, updated_at_ms
+                 FROM sessions WHERE status = ?1 ORDER BY updated_at_ms ASC, id ASC",
+            )?;
+            let rows = query.query_map([status_text(SessionStatus::Running)], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        if interrupted.is_empty() {
+            return Ok(0);
+        }
+        let ts = now_ms();
+        let count = transaction.execute(
             "UPDATE sessions SET status = ?1, updated_at_ms = MAX(updated_at_ms, ?2)
              WHERE status = ?3",
             params![
                 status_text(SessionStatus::Cancelled),
-                now_ms(),
+                ts,
                 status_text(SessionStatus::Running),
             ],
-        )?)
+        )?;
+        for (session_id, workspace_id, previous_updated) in interrupted {
+            record_session_change(
+                &transaction,
+                &session_id,
+                &workspace_id,
+                SessionChangeKind::Updated,
+                previous_updated.max(ts),
+            )?;
+        }
+        transaction.commit()?;
+        Ok(count)
     }
 
     pub(crate) fn session_usages(&self) -> Result<HashMap<String, SessionUsage>, StoreError> {
@@ -294,6 +753,16 @@ impl SqliteStore {
                 params![session.id, serde_json::to_string(usage)?],
             )?;
         }
+        record_session_change(
+            &transaction,
+            &session.id,
+            &session.workspace_id,
+            SessionChangeKind::Updated,
+            session
+                .updated_at_ms
+                .max(event.timestamp_ms)
+                .max(session.last_attention_at_ms.unwrap_or(0)),
+        )?;
         transaction.commit()?;
         Ok(())
     }
@@ -321,6 +790,54 @@ fn status_text(status: SessionStatus) -> &'static str {
     }
 }
 
+fn change_kind_text(kind: SessionChangeKind) -> &'static str {
+    match kind {
+        SessionChangeKind::Created => "created",
+        SessionChangeKind::Updated => "updated",
+        SessionChangeKind::Deleted => "deleted",
+    }
+}
+
+fn next_session_change_seq(db: &Connection) -> Result<i64, StoreError> {
+    db.execute(
+        "INSERT INTO change_counters (name, value) VALUES ('session', 1)
+         ON CONFLICT(name) DO UPDATE SET value = value + 1",
+        [],
+    )?;
+    Ok(db.query_row(
+        "SELECT value FROM change_counters WHERE name = 'session'",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn record_session_change(
+    db: &Connection,
+    session_id: &str,
+    workspace_id: &str,
+    kind: SessionChangeKind,
+    changed_at_ms: i64,
+) -> Result<(), StoreError> {
+    let seq = next_session_change_seq(db)?;
+    db.execute(
+        "INSERT INTO session_changes (session_id, workspace_id, change_seq, kind, changed_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(session_id) DO UPDATE SET
+             workspace_id = excluded.workspace_id,
+             change_seq = excluded.change_seq,
+             kind = excluded.kind,
+             changed_at_ms = excluded.changed_at_ms",
+        params![
+            session_id,
+            workspace_id,
+            seq,
+            change_kind_text(kind),
+            changed_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
 fn read_json<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
     let text = row.get_ref(index)?.as_str()?;
     serde_json::from_str(text).map_err(|error| {
@@ -342,33 +859,66 @@ fn read_workspace(row: &Row<'_>) -> rusqlite::Result<Workspace> {
         path: PathBuf::from(row.get::<_, String>(2)?),
         access_mode: read_enum(row, 3)?,
         default_runner: row.get(4)?,
+        group_id: row.get(5)?,
+        sort_order: row.get(6)?,
     })
 }
 
 fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
-    let origin = read_json(row, 4)?;
+    read_session_at(row, 0)
+}
+
+fn read_session_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<Session> {
+    let origin = read_json(row, offset + 4)?;
     Ok(Session {
-        id: row.get(0)?,
-        title: row.get(1)?,
-        workspace_id: row.get(2)?,
-        runner_id: row.get(3)?,
+        id: row.get(offset)?,
+        title: row.get(offset + 1)?,
+        workspace_id: row.get(offset + 2)?,
+        runner_id: row.get(offset + 3)?,
         has_brain_prompt: matches!(origin, SessionOrigin::Brain { .. })
-            || row.get::<_, bool>(12)?,
+            || row.get::<_, bool>(offset + 13)?,
         origin,
-        status: read_enum(row, 5)?,
-        external_session_id: row.get(6)?,
-        model: row.get(7)?,
-        thinking_level: row.get(8)?,
-        unread: row.get(9)?,
-        created_at_ms: row.get(10)?,
-        updated_at_ms: row.get(11)?,
+        status: read_enum(row, offset + 5)?,
+        external_session_id: row.get(offset + 6)?,
+        model: row.get(offset + 7)?,
+        thinking_level: row.get(offset + 8)?,
+        unread: row.get(offset + 9)?,
+        created_at_ms: row.get(offset + 10)?,
+        updated_at_ms: row.get(offset + 11)?,
+        last_attention_at_ms: row.get(offset + 12)?,
+    })
+}
+
+fn read_session_change(row: &Row<'_>) -> rusqlite::Result<SessionChange> {
+    let cursor = row.get::<_, i64>(0)?.max(0) as u64;
+    let mut kind: SessionChangeKind = read_enum(row, 1)?;
+    let session_id: String = row.get(2)?;
+    let workspace_id: String = row.get(3)?;
+    let changed_at_ms: i64 = row.get(4)?;
+    let latest_request_id: Option<String> = row.get(5)?;
+    let has_session = row.get::<_, Option<String>>(6)?.is_some();
+    let (session, latest_request_id) = if kind == SessionChangeKind::Deleted || !has_session {
+        kind = SessionChangeKind::Deleted;
+        (None, None)
+    } else {
+        (Some(read_session_at(row, 6)?), latest_request_id)
+    };
+    Ok(SessionChange {
+        cursor,
+        kind,
+        session_id,
+        workspace_id,
+        changed_at_ms,
+        latest_request_id,
+        session,
     })
 }
 
 fn write_session_update(db: &Connection, session: &Session) -> Result<bool, StoreError> {
     Ok(db.execute(
         "UPDATE sessions SET title = ?2, status = ?3, external_session_id = ?4,
-         model = ?5, thinking_level = ?6, unread = ?7, updated_at_ms = ?8 WHERE id = ?1",
+         model = ?5, thinking_level = ?6, unread = ?7, updated_at_ms = ?8,
+         last_attention_at_ms = ?9 WHERE id = ?1",
         params![
             session.id,
             session.title,
@@ -378,6 +928,7 @@ fn write_session_update(db: &Connection, session: &Session) -> Result<bool, Stor
             session.thinking_level,
             session.unread,
             session.updated_at_ms,
+            session.last_attention_at_ms,
         ],
     )? != 0)
 }
@@ -386,7 +937,7 @@ fn insert_session(db: &Connection, session: &Session) -> Result<(), StoreError> 
     db.execute(
         &format!(
             "INSERT INTO sessions ({SESSION_COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
         ),
         params![
             session.id,
@@ -401,6 +952,7 @@ fn insert_session(db: &Connection, session: &Session) -> Result<(), StoreError> 
             session.unread,
             session.created_at_ms,
             session.updated_at_ms,
+            session.last_attention_at_ms,
         ],
     )?;
     Ok(())

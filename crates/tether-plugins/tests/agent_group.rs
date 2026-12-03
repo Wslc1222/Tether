@@ -1,0 +1,1500 @@
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs,
+    path::Path,
+    sync::{mpsc as sync_mpsc, Arc, Mutex, OnceLock, Weak},
+    time::Duration,
+};
+use tether_core::{
+    brain_tools::ToolTarget, AccessMode, AgentRunner, ApprovalDecision, ApprovalOption,
+    CancellationToken, RunnerApprovalRequest, RunnerControl, RunnerError, RunnerEvent, RunnerInfo,
+    RunnerOutcome, RunnerRequest, SessionEventKind, SessionStatus, SqliteStore, TetherRuntime,
+};
+use tether_plugins::{
+    settings::{MemorySecretStore, PluginSettingsStore},
+    BridgeFuture, DialogSpec, HostBridge, MainLayout, PluginAppState, PluginHost, PluginSlot,
+    PluginSlot::{LeftSidebar, MainView, RightPanel},
+    PluginState, RpcFrame, SetRightPanelParams, UiNode,
+};
+use tokio::{
+    sync::{mpsc, oneshot, Notify},
+    time::timeout,
+};
+
+const PLUGIN: &str = "agent-group";
+const GROUP: &str = "发布协作";
+const RUNNER: &str = "synthetic";
+const ALT_RUNNER: &str = "synthetic-alt";
+const BRAIN: &str = "synthetic-brain";
+const WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct AppBridge {
+    dialog_replies: Mutex<VecDeque<(&'static str, Value)>>,
+    host: OnceLock<Weak<PluginHost>>,
+    panel_calls: Mutex<Vec<SetRightPanelParams>>,
+    panel_changed: Notify,
+}
+
+impl HostBridge for AppBridge {
+    fn call_app(&self, plugin_id: &str, method: &str, params: Value) -> BridgeFuture {
+        assert_eq!(plugin_id, PLUGIN);
+        let result = match method {
+            "ui.show_dialog" => {
+                let dialog: DialogSpec =
+                    serde_json::from_value(params).expect("桌面宿主必须能解析表单");
+                let (title, values) = self.dialog_replies.lock().unwrap().pop_front().unwrap();
+                assert_eq!(dialog.title, title);
+                for field in values.as_object().unwrap().keys() {
+                    assert!(
+                        dialog.fields.iter().any(|spec| &spec.key == field),
+                        "{field}"
+                    );
+                }
+                json!({"submitted": true, "values": values})
+            }
+            "ui.set_right_panel" => {
+                let params: SetRightPanelParams = serde_json::from_value(params).unwrap();
+                self.host
+                    .get()
+                    .unwrap()
+                    .upgrade()
+                    .unwrap()
+                    .set_slot_visible(plugin_id, RightPanel, params.open)
+                    .unwrap();
+                self.panel_calls.lock().unwrap().push(params);
+                self.panel_changed.notify_one();
+                json!({})
+            }
+            "app.toast" => json!({}),
+            _ => panic!("未预期的桌面调用 {method}：{params}"),
+        };
+        Box::pin(async move { Ok(result) })
+    }
+
+    fn call_brains(&self, plugin_id: &str, method: &str, params: Value) -> BridgeFuture {
+        assert_eq!(
+            (plugin_id, method, params),
+            (PLUGIN, "brains.list", json!({}))
+        );
+        Box::pin(async { Ok(json!({"brains": [{"id": BRAIN, "display_name": "合成大脑"}]})) })
+    }
+}
+
+enum RunnerStep {
+    Delta(&'static str),
+    Approve(oneshot::Sender<ApprovalDecision>),
+    Complete,
+}
+
+struct Turn {
+    request: RunnerRequest,
+    steps: sync_mpsc::Sender<RunnerStep>,
+}
+
+impl Turn {
+    fn delta(&self, text: &'static str) {
+        self.steps.send(RunnerStep::Delta(text)).unwrap();
+    }
+
+    fn complete(self) {
+        self.steps.send(RunnerStep::Complete).unwrap();
+    }
+}
+
+struct SyntheticRunner {
+    info: RunnerInfo,
+    turns: mpsc::UnboundedSender<Turn>,
+}
+
+impl AgentRunner for SyntheticRunner {
+    fn id(&self) -> &str {
+        &self.info.id
+    }
+
+    fn detect(&self) -> RunnerInfo {
+        self.info.clone()
+    }
+
+    fn run(
+        &self,
+        request: RunnerRequest,
+        cancellation: &CancellationToken,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<RunnerOutcome, RunnerError> {
+        self.run_with_control(request, &RunnerControl::new(cancellation.clone()), emit)
+    }
+
+    fn run_with_control(
+        &self,
+        request: RunnerRequest,
+        control: &RunnerControl,
+        emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+    ) -> Result<RunnerOutcome, RunnerError> {
+        let (steps, commands) = sync_mpsc::channel();
+        self.turns.send(Turn { request, steps }).unwrap();
+        while !control.cancellation().is_cancelled() {
+            match commands.recv_timeout(Duration::from_millis(10)) {
+                Ok(RunnerStep::Delta(text)) => {
+                    emit(RunnerEvent::Progress(SessionEventKind::AssistantDelta {
+                        text: text.into(),
+                    }))?;
+                }
+                Ok(RunnerStep::Approve(reply)) => {
+                    let decisions = control.register_approval("write-review");
+                    emit(RunnerEvent::ApprovalRequested(RunnerApprovalRequest {
+                        approval_id: "write-review".into(),
+                        title: "确认写入发布说明".into(),
+                        detail: Some("release.md".into()),
+                        options: vec![ApprovalOption {
+                            id: "allow".into(),
+                            label: "允许一次".into(),
+                            allow: true,
+                        }],
+                    }))?;
+                    let decision = decisions
+                        .recv_timeout(WAIT)
+                        .map_err(|err| RunnerError::Runtime(err.to_string()))?;
+                    let _ = reply.send(decision);
+                }
+                Ok(RunnerStep::Complete) => {
+                    return Ok(RunnerOutcome::Completed {
+                        summary: "完成".into(),
+                        changed_files: Vec::new(),
+                    });
+                }
+                Err(sync_mpsc::RecvTimeoutError::Timeout) => {}
+                Err(sync_mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(RunnerOutcome::Cancelled)
+    }
+
+    fn terminal_handoff_command(&self, _: &str) -> Option<String> {
+        None
+    }
+}
+
+struct AgentGroup {
+    host: Arc<PluginHost>,
+    runtime: Arc<TetherRuntime>,
+    temp: tempfile::TempDir,
+    bridge: Arc<AppBridge>,
+    turns: mpsc::UnboundedReceiver<Turn>,
+    workspace_id: String,
+}
+
+impl AgentGroup {
+    async fn start() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+        let workspace = runtime
+            .add_workspace(&workspace, AccessMode::ReadOnly)
+            .unwrap();
+        let (started, turns) = mpsc::unbounded_channel();
+        for (id, display_name, model, thinking_levels) in [
+            (RUNNER, "合成执行器", "test-model", &["high", "xhigh"][..]),
+            (ALT_RUNNER, "备用执行器", "alt-model", &["low"][..]),
+        ] {
+            let runner = Arc::new(SyntheticRunner {
+                info: RunnerInfo {
+                    id: id.into(),
+                    display_name: display_name.into(),
+                    binary_path: None,
+                    available: true,
+                    detected_models: vec![model.into()],
+                    thinking_levels: thinking_levels
+                        .iter()
+                        .map(|level| (*level).into())
+                        .collect(),
+                    default_model: None,
+                    default_thinking_level: None,
+                    model_thinking_levels: BTreeMap::new(),
+                    supports_images: false,
+                    supports_steer: false,
+                    brand: None,
+                },
+                turns: started.clone(),
+            });
+            runtime.register_available_runner(runner.clone(), runner.detect());
+        }
+
+        let settings_path = temp.path().join("settings.json");
+        let settings =
+            || PluginSettingsStore::new(&settings_path, Arc::new(MemorySecretStore::default()));
+        let bridge = Arc::new(AppBridge::default());
+        let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        let discovered = PluginHost::discover_in_with_settings_and_bridge(
+            runtime.clone(),
+            [plugins.clone()],
+            settings(),
+            bridge.clone(),
+        );
+        assert!(
+            discovered.discovery_issues().is_empty(),
+            "{:?}",
+            discovered.discovery_issues()
+        );
+        let original = discovered.snapshot(PLUGIN).expect("发现 agent-group 清单");
+        let rail = original.manifest.entries.rail.unwrap();
+        assert_eq!(rail.main_layout, Some(MainLayout::Fixed));
+        assert_eq!(rail.hide_host_header, Some(true));
+        assert!(original.manifest.slots.contains(&RightPanel));
+
+        // 仅在测试目录改写入口，记录原始帧，再交给真实宿主。执行的仍是仓库中的 main.py。
+        let recorded = temp.path().join(PLUGIN);
+        fs::create_dir(&recorded).unwrap();
+        let manifest = fs::read_to_string(original.manifest_path).unwrap();
+        let manifest_json: Value = toml::from_str(&manifest).unwrap();
+        let schema = serde_json::from_str(include_str!(
+            "../../../schemas/plugin-manifest-v3.schema.json"
+        ))
+        .unwrap();
+        jsonschema::draft202012::new(&schema)
+            .unwrap()
+            .validate(&manifest_json)
+            .expect("agent-group 清单必须符合 v3 Schema");
+        let entry = r#"entry = "python3 main.py""#;
+        assert!(manifest.contains(entry));
+        fs::write(
+            recorded.join("plugin.toml"),
+            manifest.replace(entry, r#"entry = "python3 -B record.py""#),
+        )
+        .unwrap();
+        fs::write(
+            recorded.join("record.py"),
+            format!(
+                r#"from pathlib import Path
+import runpy
+import sys
+
+main = {}
+sys.path.insert(0, str(Path(main).parent))
+stdout = sys.stdout
+
+with open("wire.ndjson", "w", encoding="utf-8") as wire:
+    class RecordingStdout:
+        def write(self, line):
+            wire.write(line)
+            wire.flush()
+            return stdout.write(line)
+
+        def flush(self):
+            stdout.flush()
+
+    sys.stdout = RecordingStdout()
+    runpy.run_path(main, run_name="__main__")
+"#,
+                json!(plugins.join(PLUGIN).join("main.py")),
+            ),
+        )
+        .unwrap();
+
+        let host = Arc::new(PluginHost::discover_in_with_settings_and_bridge(
+            runtime.clone(),
+            [temp.path()],
+            settings(),
+            bridge.clone(),
+        ));
+        assert!(bridge.host.set(Arc::downgrade(&host)).is_ok());
+        assert!(
+            host.discovery_issues().is_empty(),
+            "{:?}",
+            host.discovery_issues()
+        );
+        host.push_app_state(PluginAppState {
+            active_view: Some(format!("plugin:{PLUGIN}")),
+            active_workspace_id: Some(workspace.id.clone()),
+            ..PluginAppState::default()
+        });
+
+        let events = runtime.subscribe();
+        let weak_host = Arc::downgrade(&host);
+        std::thread::spawn(move || {
+            while let (Ok(event), Some(host)) = (events.recv(), weak_host.upgrade()) {
+                host.push_runtime_event(event);
+            }
+        });
+        host.start_plugin(PLUGIN).await.unwrap();
+
+        let fixture = Self {
+            host,
+            runtime,
+            temp,
+            bridge,
+            turns,
+            workspace_id: workspace.id,
+        };
+        fixture
+            .wait_view(LeftSidebar, |view| action(view, "new_group").is_some())
+            .await;
+        fixture
+            .wait_main(|view| action(view, "new_group").is_some())
+            .await;
+        fixture
+            .wait_view(RightPanel, |view| has_text(view, "先在左侧选择一个群聊"))
+            .await;
+        timeout(WAIT, async {
+            while fixture
+                .runtime
+                .brain_tools
+                .get_for(ToolTarget::Brains, "agent-group.list_groups")
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("等待 agent-group 注册 MCP 工具超时");
+        assert_eq!(
+            fixture.host.snapshot(PLUGIN).unwrap().state,
+            PluginState::Running
+        );
+        fixture
+    }
+
+    async fn wait_main(&self, predicate: impl Fn(&Value) -> bool) -> Value {
+        self.wait_view(MainView, predicate).await
+    }
+
+    async fn wait_view(&self, slot: PluginSlot, predicate: impl Fn(&Value) -> bool) -> Value {
+        let mut changes = self.host.subscribe();
+        timeout(WAIT, async {
+            loop {
+                let snapshot = self.host.snapshot(PLUGIN).unwrap();
+                if let Some(root) = snapshot.views.get(&slot) {
+                    let view = serde_json::to_value(root).unwrap();
+                    if predicate(&view) {
+                        return view;
+                    }
+                }
+                changes.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "等待 {slot:?} 渲染超时：{:?}",
+                self.host.snapshot(PLUGIN).unwrap().logs
+            )
+        })
+    }
+
+    async fn click(&self, action_id: &str) {
+        self.click_from(action_id, MainView, None).await;
+    }
+
+    async fn click_from(&self, action_id: &str, slot: PluginSlot, inputs: Option<Value>) {
+        let view = self
+            .wait_view(slot, |view| action(view, action_id).is_some())
+            .await;
+        let button = action(&view, action_id).unwrap();
+        let mut payload = button["payload"].clone();
+        if let Some(inputs) = inputs {
+            let input_keys = button["include_input_keys"].as_array().unwrap();
+            let values = inputs.as_object().unwrap();
+            assert_eq!(input_keys.len(), values.len());
+            for key in input_keys {
+                let key = key.as_str().unwrap();
+                assert!(values[key].is_string());
+                let field = keyed(&view, key).unwrap();
+                assert!(matches!(field["kind"].as_str(), Some("input" | "textarea")));
+            }
+            payload["inputs"] = inputs;
+        }
+        self.host
+            .dispatch_action_from(PLUGIN, action_id, payload, "slot", Some(slot))
+            .await
+            .unwrap();
+    }
+
+    async fn select_panel(&self, action_id: &str, value: &str) -> Value {
+        let control = |node: &Value| {
+            node["action_id"] == action_id
+                && matches!(node["kind"].as_str(), Some("select" | "segmented"))
+        };
+        let panel = self
+            .wait_view(RightPanel, |panel| find_node(panel, &control).is_some())
+            .await;
+        let field = find_node(&panel, &control).unwrap();
+        assert_ne!(field["selected"], value);
+        assert!(
+            field["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|option| option["value"] == value),
+            "{action_id} 未提供选项 {value}：{field}"
+        );
+        self.host
+            .dispatch_action_from(
+                PLUGIN,
+                action_id,
+                json!({"value": value}),
+                "slot",
+                Some(RightPanel),
+            )
+            .await
+            .unwrap();
+        self.wait_view(RightPanel, |panel| {
+            find_node(panel, &control).is_some_and(|field| field["selected"] == value)
+        })
+        .await
+    }
+
+    async fn expect_panel_calls(&self, expected: &[bool]) {
+        timeout(WAIT, async {
+            loop {
+                {
+                    let calls = self.bridge.panel_calls.lock().unwrap();
+                    if calls.len() >= expected.len() {
+                        assert!(calls.iter().all(|call| call.mode.is_none()));
+                        let opened: Vec<_> = calls.iter().map(|call| call.open).collect();
+                        assert_eq!(opened, expected);
+                        return;
+                    }
+                }
+                self.bridge.panel_changed.notified().await;
+            }
+        })
+        .await
+        .expect("未收到插件的右侧面板请求");
+    }
+
+    async fn send(&self, text: &str) {
+        self.click_from("send", MainView, Some(json!({"composer_input": text})))
+            .await;
+    }
+
+    async fn create_group(&self) -> String {
+        self.bridge.dialog_replies.lock().unwrap().push_back((
+            "新建群聊",
+            json!({"name": GROUP, "description": "内核与群聊对接", "workspace_id": self.workspace_id}),
+        ));
+        self.click_from("new_group", LeftSidebar, None).await;
+        self.expect_panel_calls(&[true]).await;
+        let panel = self
+            .wait_view(RightPanel, |view| action(view, "add_member").is_some())
+            .await;
+        let tabs = keyed(&panel, "panel-tab").unwrap();
+        assert_eq!(tabs["kind"], "segmented");
+        assert_eq!(tabs["selected"], "members");
+        assert_eq!(tabs["options"][1]["value"], "settings");
+        let group_id = action(&panel, "add_member").unwrap()["payload"]["group_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let blank = self.group_state(&group_id).await;
+        assert_eq!(blank["members"], json!([]));
+
+        for name in ["成员 A", "成员 B"] {
+            self.click_from("add_member", RightPanel, None).await;
+            let panel = self
+                .wait_view(RightPanel, |view| action(view, "save_member").is_some())
+                .await;
+            let form = keyed(&panel, "panel-member-form").unwrap();
+            assert_eq!(keyed(form, "mf_runner").unwrap()["selected"], RUNNER);
+            assert!(keyed(form, "mf_alias").is_none());
+            self.select_panel("mf_model", "test-model").await;
+            self.select_panel("mf_thinking_level", "high").await;
+            if name == "成员 B" {
+                let panel = self.select_panel("mf_runner", ALT_RUNNER).await;
+                for (key, option) in [("mf_model", "alt-model"), ("mf_thinking_level", "low")] {
+                    let field = keyed(&panel, key).unwrap();
+                    assert_eq!(field["selected"], "__runner_default__");
+                    assert_eq!(
+                        field["options"],
+                        json!([
+                            {"value": "__runner_default__", "label": "使用默认值"},
+                            {"value": option, "label": option},
+                        ])
+                    );
+                }
+                self.select_panel("mf_model", "alt-model").await;
+                self.select_panel("mf_thinking_level", "low").await;
+            }
+            self.click_from(
+                "save_member",
+                RightPanel,
+                Some(json!({
+                    "mf_display_name": name,
+                    "mf_role_prompt": format!("处理 {name} 的分工"),
+                })),
+            )
+            .await;
+            self.wait_view(RightPanel, |view| {
+                keyed(view, "panel-member-form").is_none() && has_text(view, name)
+            })
+            .await;
+            self.wait_main(|view| {
+                keyed(view, "composer_input").is_some_and(|composer| {
+                    composer["borderless"] == true
+                        && composer["completions"].as_array().is_some_and(|triggers| {
+                            triggers.iter().any(|trigger| {
+                                trigger["trigger"] == "@"
+                                    && trigger["items"].as_array().is_some_and(|items| {
+                                        items.iter().any(|item| item["value"] == name)
+                                    })
+                            })
+                        })
+                })
+            })
+            .await;
+        }
+
+        let group = self.group_state(&group_id).await;
+        assert!(group["group"]["lead_member_id"].is_null());
+        let members = group["members"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        for (member, (name, runner, model, thinking)) in members.iter().zip([
+            ("成员 A", RUNNER, "test-model", "high"),
+            ("成员 B", ALT_RUNNER, "alt-model", "low"),
+        ]) {
+            assert!(member.get("alias").is_none());
+            assert_eq!(member["display_name"], name);
+            assert_eq!(member["role_prompt"], format!("处理 {name} 的分工"));
+            assert_eq!(member["runner_id"], runner);
+            assert_eq!(member["model"], model);
+            assert_eq!(member["thinking_level"], thinking);
+            assert!(member["session_id"].is_null());
+        }
+        assert!(self.runtime.list_sessions().unwrap().is_empty());
+        group_id
+    }
+
+    async fn next_turn(&mut self, name: &str) -> Turn {
+        let thinking = if name == "成员 A" { "high" } else { "low" };
+        self.next_turn_with_level(name, thinking).await
+    }
+
+    async fn next_turn_with_level(&mut self, name: &str, thinking: &str) -> Turn {
+        let turn = timeout(WAIT, self.turns.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "等待 {name} 启动超时：{:?}",
+                    self.host.snapshot(PLUGIN).unwrap().logs
+                )
+            })
+            .unwrap();
+        let session = self
+            .runtime
+            .get_session(&turn.request.session_id)
+            .unwrap()
+            .unwrap();
+        let (runner, model) = if name == "成员 A" {
+            (RUNNER, "test-model")
+        } else {
+            (ALT_RUNNER, "alt-model")
+        };
+        assert_eq!(session.runner_id, runner);
+        assert_eq!(turn.request.model.as_deref(), Some(model));
+        assert_eq!(turn.request.thinking_level.as_deref(), Some(thinking));
+        turn
+    }
+
+    async fn no_turn(&mut self) {
+        if let Ok(Some(turn)) = timeout(Duration::from_millis(100), self.turns.recv()).await {
+            panic!("不应触发新的成员轮次：{:?}", turn.request);
+        }
+    }
+
+    async fn group_state(&self, group_id: &str) -> Value {
+        self.tool(
+            ToolTarget::Brains,
+            "get_group",
+            json!({"group_id": group_id}),
+        )
+        .await
+    }
+
+    async fn tool(&self, target: ToolTarget, name: &str, args: Value) -> Value {
+        let tool = self
+            .runtime
+            .brain_tools
+            .get_for(target, &format!("{PLUGIN}.{name}"))
+            .unwrap_or_else(|| panic!("{target:?} 未注册 {name}"));
+        let caller = match target {
+            ToolTarget::Brains => BRAIN,
+            ToolTarget::Runners => RUNNER,
+        };
+        let result = timeout(
+            WAIT,
+            (tool.call)(caller.into(), args.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap_or_else(|err| panic!("{target:?} 调用 {name} 失败：{err:?}"));
+        Value::Object(result.structured.unwrap())
+    }
+
+    fn wire_frames(&self) -> Vec<Value> {
+        fs::read_to_string(self.temp.path().join(PLUGIN).join("wire.ndjson"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    async fn finish(self) {
+        self.finish_with_dialogs(1).await;
+    }
+
+    async fn finish_with_dialogs(self, dialog_count: usize) {
+        assert!(self.bridge.dialog_replies.lock().unwrap().is_empty());
+        assert!(self.host.stop_all().await.is_empty());
+        let snapshot = self.host.snapshot(PLUGIN).unwrap();
+        assert!(
+            snapshot
+                .logs
+                .iter()
+                .all(|log| !matches!(log.level.as_str(), "warning" | "error")),
+            "{:?}",
+            snapshot.logs,
+        );
+        let schema = serde_json::from_str(include_str!(
+            "../../../schemas/plugin-protocol-v3.schema.json"
+        ))
+        .unwrap();
+        let validator = jsonschema::draft202012::new(&schema).unwrap();
+        let frames = self.wire_frames();
+        for frame in &frames {
+            serde_json::from_value::<RpcFrame>(frame.clone()).unwrap();
+            validator
+                .validate(frame)
+                .unwrap_or_else(|err| panic!("NDJSON 帧不符合 v3 Schema：{err}\n{frame}"));
+            let node = match frame["method"].as_str() {
+                Some("ui.render") => Some(&frame["params"]["root"]),
+                Some("ui.render_patch") => Some(&frame["params"]["node"]),
+                _ => None,
+            };
+            if let Some(node) = node {
+                serde_json::from_value::<UiNode>(node.clone())
+                    .unwrap_or_else(|err| panic!("宿主无法解析 UI 节点：{err}\n{node}"));
+            }
+            assert!(
+                frame["event"] != "app.toast"
+                    || !matches!(frame["params"]["tone"].as_str(), Some("warning" | "error")),
+                "群聊操作返回告警：{frame}"
+            );
+        }
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame["method"] == "ui.show_dialog")
+                .count(),
+            dialog_count,
+            "宿主对话框数量不符"
+        );
+        for slot in ["left_sidebar", "main_view"] {
+            let initial = frames
+                .iter()
+                .find(|frame| frame["method"] == "ui.render" && frame["params"]["slot"] == slot)
+                .unwrap();
+            assert!(
+                find_node(&initial["params"]["root"], &|node| node["action_id"]
+                    == "new_group")
+                .is_some()
+            );
+        }
+        let initial_panel = frames
+            .iter()
+            .find(|frame| {
+                frame["method"] == "ui.render" && frame["params"]["slot"] == "right_panel"
+            })
+            .unwrap();
+        assert!(has_text(
+            &initial_panel["params"]["root"],
+            "先在左侧选择一个群聊"
+        ));
+    }
+}
+
+fn find_node<'a>(root: &'a Value, predicate: &impl Fn(&Value) -> bool) -> Option<&'a Value> {
+    if predicate(root) {
+        return Some(root);
+    }
+    root["children"]
+        .as_array()?
+        .iter()
+        .find_map(|child| find_node(child, predicate))
+}
+
+fn action<'a>(root: &'a Value, id: &str) -> Option<&'a Value> {
+    find_node(root, &|node| {
+        matches!(node["kind"].as_str(), Some("button" | "box"))
+            && node["action_id"] == id
+            && node["disabled"] != true
+    })
+}
+
+fn keyed<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
+    find_node(root, &|node| node["key"] == key)
+}
+
+fn has_text(root: &Value, text: &str) -> bool {
+    find_node(root, &|node| {
+        node["value"] == text || node["content"] == text
+    })
+    .is_some()
+}
+
+#[tokio::test]
+async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
+    let mut group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+
+    let view = group.wait_main(|view| action(view, "send").is_some()).await;
+    let header = keyed(&view, "group-header").unwrap();
+    assert_eq!(header["direction"], "row");
+    assert_eq!(header["wrap"], false);
+    let overview = action(header, "toggle_right_panel").unwrap();
+    assert_eq!(overview["right_panel_trigger"], true);
+    let avatars = &overview["children"][0];
+    assert_eq!(avatars["gap"], "none");
+    for (index, avatar) in avatars["children"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(avatar["kind"], "avatar");
+        assert_eq!(avatar["overlap"] == true, index > 0);
+        assert!(avatar["tone"].is_string());
+    }
+    assert_eq!(keyed(&view, "chat-flow").unwrap()["max_width"], 720.0);
+    group.click("toggle_right_panel").await;
+    group.expect_panel_calls(&[true, false]).await;
+    group.click("toggle_right_panel").await;
+    group.expect_panel_calls(&[true, false, true]).await;
+
+    let panel = group.select_panel("switch_panel_tab", "settings").await;
+    assert!(keyed(&panel, "panel-member-form").is_none());
+    let settings = keyed(&panel, "panel-group-settings").unwrap();
+    assert_eq!(
+        keyed(settings, "gs_desc").unwrap()["value"],
+        "内核与群聊对接"
+    );
+    let description = "发布前先评审群聊与内核的对接";
+    group
+        .click_from(
+            "save_group_settings",
+            RightPanel,
+            Some(json!({"gs_name": GROUP, "gs_desc": description})),
+        )
+        .await;
+    group
+        .wait_view(RightPanel, |panel| {
+            keyed(panel, "gs_desc").is_some_and(|field| field["value"] == description)
+        })
+        .await;
+    let settings = group.group_state(&group_id).await;
+    assert_eq!(settings["group"]["description"], description);
+
+    let composer = keyed(&view, "composer_input").unwrap();
+    assert_eq!(composer["kind"], "textarea");
+    assert_eq!(composer["submit_on_enter"], true);
+    let revision = composer["revision"].as_u64().unwrap();
+
+    let old_context = format!("仅同步旧背景{}", "旧".repeat(450));
+    group.send(&old_context).await;
+    let view = group.wait_main(|view| has_text(view, &old_context)).await;
+    let composer = keyed(&view, "composer_input").unwrap();
+    assert_eq!(composer["revision"], revision + 1);
+    assert_eq!(composer["value"], "");
+    group.no_turn().await;
+    assert!(group.runtime.list_sessions().unwrap().is_empty());
+
+    group.send("@成员 A 准备发布说明").await;
+    let a = group.next_turn("成员 A").await;
+    let a_session = a.request.session_id.clone();
+    assert!(a.request.prompt.contains(description));
+    assert!(a.request.prompt.contains("处理 成员 A 的分工"));
+    assert!(
+        !a.request.prompt.contains(&old_context),
+        "定向消息不应自动回灌早先无关旧背景"
+    );
+    assert_eq!(
+        group
+            .runtime
+            .get_session(&a_session)
+            .unwrap()
+            .unwrap()
+            .title,
+        "准备发布说明"
+    );
+    assert_eq!(group.runtime.list_sessions().unwrap().len(), 1);
+    let mut changes = group.host.subscribe();
+    timeout(WAIT, async {
+        loop {
+            let snapshot = group.host.snapshot(PLUGIN).unwrap();
+            if let Some(tag) = snapshot.session_tags.get(&a_session) {
+                assert_eq!(tag.label, format!("{GROUP} · 成员 A"));
+                assert_eq!(tag.tooltip.as_deref(), Some("群聊：发布协作 · 成员 A"));
+                assert_eq!(tag.icon.as_deref(), Some("messages-square"));
+                assert_eq!(tag.action_id.as_deref(), Some("open_group"));
+                assert_eq!(tag.payload, Some(json!({"group_id": group_id})));
+                assert_eq!(snapshot.session_tags.len(), 1);
+                break;
+            }
+            changes.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("A 的惰性会话未获得群聊标签");
+    group.no_turn().await;
+    a.delta("给用户看的选型对比表。\n\n---\n\n@成员 B 首次交接发布说明");
+    a.complete();
+
+    let b = group.next_turn("成员 B").await;
+    let b_session = b.request.session_id.clone();
+    assert_eq!(
+        b.request.prompt.matches("@成员 B 首次交接发布说明").count(),
+        1
+    );
+    assert!(!b.request.prompt.contains("给用户看的选型对比表"));
+    assert!(!b.request.prompt.contains("仅同步旧背景"));
+    b.delta("@成员 A 请复核变更");
+    b.complete();
+
+    let a = group.next_turn("成员 A").await;
+    assert_eq!(a.request.session_id, a_session);
+    assert!(a.request.prompt.contains("@成员 A 请复核变更"));
+    a.delta("@成员 B 二次交接仅含新增变更");
+    a.complete();
+    let b = group.next_turn("成员 B").await;
+    assert_eq!(b.request.session_id, b_session);
+    assert_eq!(
+        b.request
+            .prompt
+            .matches("@成员 B 二次交接仅含新增变更")
+            .count(),
+        1
+    );
+    for old in ["仅同步旧背景", "准备发布说明", "首次交接发布说明"] {
+        assert!(!b.request.prompt.contains(old), "B 收到重复群消息：{old}");
+    }
+    b.delta("@成员 A 复核新增变更");
+    b.complete();
+
+    let a = group.next_turn("成员 A").await;
+    assert_eq!(a.request.session_id, a_session);
+    assert!(a.request.prompt.contains("@成员 A 复核新增变更"));
+    a.delta("@成员 B 确认最终版本");
+    a.complete();
+    let b = group.next_turn("成员 B").await;
+    assert_eq!(b.request.prompt, "[成员 A] @成员 B 确认最终版本");
+    group
+        .wait_main(|view| {
+            has_text(view, "@成员 B 确认最终版本") && action(view, "stop_group").is_some()
+        })
+        .await;
+    group.click("stop_group").await;
+    group
+        .wait_main(|view| action(view, "stop_group").is_none())
+        .await;
+    let stopped = group.group_state(&group_id).await;
+    assert_eq!(stopped["relay_runs"], json!([]));
+    group.no_turn().await;
+    group.finish().await;
+}
+
+#[tokio::test]
+async fn round_robin_streams_with_keyed_patches_and_waits_for_approval() {
+    let mut group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    group.send("@all 评审发布说明").await;
+    let a = group.next_turn("成员 A").await;
+    let a_session = a.request.session_id.clone();
+    group
+        .wait_main(|view| {
+            keyed(view, "member-overview").is_some_and(|overview| {
+                find_node(overview, &|node| node["kind"] == "dot").is_some()
+            })
+        })
+        .await;
+    group.no_turn().await;
+
+    a.delta("已读发布");
+    group.wait_main(|view| has_text(view, "已读发布")).await;
+    a.delta("说明");
+    group.wait_main(|view| has_text(view, "已读发布说明")).await;
+    let frames = group.wire_frames();
+    let patch_key = |content| {
+        let patch = frames
+            .iter()
+            .find(|frame| {
+                frame["method"] == "ui.render_patch"
+                    && frame["params"]["slot"] == "main_view"
+                    && has_text(&frame["params"]["node"], content)
+            })
+            .expect("流式正文必须使用 ui.render_patch");
+        assert_eq!(patch["params"]["node"]["key"], patch["params"]["key"]);
+        patch["params"]["key"].as_str().unwrap()
+    };
+    assert_eq!(patch_key("已读发布"), patch_key("已读发布说明"));
+
+    let (reply, decision) = oneshot::channel();
+    a.steps.send(RunnerStep::Approve(reply)).unwrap();
+    let approval = group
+        .wait_main(|view| action(view, "respond_approval").is_some())
+        .await;
+    let dock = approval["children"].as_array().unwrap().last().unwrap();
+    assert_eq!(dock["key"], "composer-dock");
+    assert_eq!(dock["align"], "center");
+    let stack = &dock["children"][0];
+    assert_eq!(stack["max_width"], 720.0);
+    assert_eq!(stack["children"][0]["key"], "composer-banners");
+    assert_eq!(stack["children"][1]["key"], "group-composer");
+    let card = keyed(&stack["children"][0], "approval-write-review").unwrap();
+    assert!(has_text(card, "确认写入发布说明"));
+    assert_eq!(
+        action(card, "respond_approval").unwrap()["label"],
+        "允许一次"
+    );
+    let pending = group
+        .runtime
+        .pending_approval(&a.request.session_id)
+        .unwrap();
+    assert_eq!(pending.approval_id, "write-review");
+    let paused = group.group_state(&group_id).await;
+    assert_eq!(paused["relay_runs"][0]["status"], "paused_by_control");
+    assert_eq!(
+        paused["relay_runs"][0]["pending_queue"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    group.no_turn().await;
+
+    group.click("respond_approval").await;
+    assert_eq!(
+        timeout(WAIT, decision).await.unwrap().unwrap(),
+        ApprovalDecision::Selected("allow".into())
+    );
+    group
+        .wait_main(|view| action(view, "respond_approval").is_none())
+        .await;
+    assert!(group.runtime.pending_approval(&a_session).is_none());
+    let resumed = group.group_state(&group_id).await;
+    assert_eq!(resumed["relay_runs"][0]["status"], "active");
+    group.no_turn().await;
+    a.complete();
+    let b = group.next_turn("成员 B").await;
+    let b_session = b.request.session_id.clone();
+    assert!(b.request.prompt.contains("已读发布说明"));
+    b.delta("评审结束");
+    b.complete();
+    group
+        .wait_main(|view| has_text(view, "评审结束") && action(view, "stop_group").is_none())
+        .await;
+
+    group.send("@all 请汇报本轮进展").await;
+    let a = group.next_turn("成员 A").await;
+    assert_eq!(a.request.session_id, a_session);
+    assert!(a.request.prompt.contains("[你] @all 请汇报本轮进展"));
+    group.no_turn().await;
+    a.delta("A 的本轮发言");
+    a.complete();
+    let b = group.next_turn("成员 B").await;
+    assert_eq!(b.request.session_id, b_session);
+    assert!(b.request.prompt.contains("A 的本轮发言"));
+    b.delta("依次发言结束");
+    b.complete();
+    group
+        .wait_main(|view| has_text(view, "依次发言结束") && action(view, "stop_group").is_none())
+        .await;
+    group.finish().await;
+}
+
+#[tokio::test]
+async fn planner_and_broadcast_apply_only_supported_thinking_levels_for_one_turn() {
+    let mut group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    group.send("@成员 B 为发布说明分派审核").await;
+    let planner = group.next_turn("成员 B").await;
+    assert!(planner
+        .request
+        .prompt
+        .contains("@成员 A（思考档位：high/xhigh，默认：high）"));
+    assert!(planner.request.prompt.contains("用 @显示名[档位]"));
+    planner.delta("@成员 A【 XHIGH 】 审核发布说明");
+    planner.complete();
+
+    let executor = group.next_turn_with_level("成员 A", "xhigh").await;
+    let executor_session_id = executor.request.session_id.clone();
+    let session = group
+        .runtime
+        .get_session(&executor_session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.title, "审核发布说明");
+    assert_eq!(session.thinking_level.as_deref(), Some("high"));
+    executor.delta("深度审核完成");
+    executor.complete();
+    group
+        .wait_main(|view| action(view, "stop_group").is_none() && has_text(view, "深度审核完成"))
+        .await;
+
+    let history = group
+        .tool(
+            ToolTarget::Brains,
+            "read_group_messages",
+            json!({"group_id": group_id}),
+        )
+        .await;
+    let reply = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["content"] == "深度审核完成")
+        .unwrap();
+    assert_eq!(reply["thinking_level"], "xhigh");
+    let reply_key = format!("msg-{}", reply["id"]);
+    group
+        .wait_main(|view| {
+            keyed(view, &reply_key).is_some_and(|card| {
+                find_node(card, &|node| {
+                    node["kind"] == "badge" && node["label"] == "xhigh"
+                })
+                .is_some()
+            })
+        })
+        .await;
+    group
+        .wait_view(RightPanel, |view| {
+            has_text(view, "合成执行器 · test-model · high")
+        })
+        .await;
+
+    group.send("@all[XhIgH] 依次复核").await;
+    let executor = group.next_turn_with_level("成员 A", "xhigh").await;
+    assert_eq!(executor.request.session_id, executor_session_id);
+    let round_robin = group.group_state(&group_id).await;
+    let pending = &round_robin["relay_runs"][0]["pending_queue"];
+    assert_eq!(pending[0]["member_id"], round_robin["members"][1]["id"]);
+    assert_eq!(pending[0].get("thinking_level"), Some(&Value::Null));
+    executor.delta("已复核");
+    executor.complete();
+    let planner = group.next_turn("成员 B").await;
+    planner.delta("以默认档位复核完毕");
+    planner.complete();
+    group
+        .wait_main(|view| {
+            action(view, "stop_group").is_none() && has_text(view, "以默认档位复核完毕")
+        })
+        .await;
+
+    group.send("@成员 A 检查默认档位").await;
+    let executor = group.next_turn("成员 A").await;
+    assert_eq!(executor.request.session_id, executor_session_id);
+    assert!(!executor.request.prompt.contains("规则：直接回复群聊"));
+    executor.delta("以原默认档位完成");
+    executor.complete();
+    group
+        .wait_main(|view| {
+            action(view, "stop_group").is_none() && has_text(view, "以原默认档位完成")
+        })
+        .await;
+
+    group.click_from("edit_member", RightPanel, None).await;
+    group.select_panel("mf_thinking_level", "xhigh").await;
+    group
+        .click_from(
+            "save_member",
+            RightPanel,
+            Some(json!({
+                "mf_display_name": "成员 A",
+                "mf_role_prompt": "处理 成员 A 的分工",
+            })),
+        )
+        .await;
+    group
+        .wait_view(RightPanel, |view| {
+            has_text(view, "合成执行器 · test-model · xhigh")
+        })
+        .await;
+    let members = group.group_state(&group_id).await;
+    assert_eq!(members["members"][0]["session_id"], executor_session_id);
+    let session = group
+        .runtime
+        .get_session(&executor_session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.thinking_level.as_deref(), Some("xhigh"));
+    assert_eq!(group.runtime.list_sessions().unwrap().len(), 2);
+
+    group.send("@成员 A 核对名册").await;
+    let executor = group.next_turn_with_level("成员 A", "xhigh").await;
+    assert_eq!(executor.request.session_id, executor_session_id);
+    assert!(executor
+        .request
+        .prompt
+        .contains("@成员 A（思考档位：high/xhigh，默认：xhigh）"));
+    executor.delta("名册已更新");
+    executor.complete();
+    group
+        .wait_main(|view| action(view, "stop_group").is_none() && has_text(view, "名册已更新"))
+        .await;
+    group.finish().await;
+}
+
+#[tokio::test]
+async fn mcp_tools_and_resources_are_callable_by_both_targets() {
+    let mut group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    let group_args = json!({"group_id": group_id});
+
+    for (target, caller, sender, content) in [
+        (ToolTarget::Brains, BRAIN, "brain", "@成员 A 大脑发起接力"),
+        (ToolTarget::Runners, RUNNER, "member", "执行器同步进展"),
+    ] {
+        let listed = group.tool(target, "list_groups", json!({})).await;
+        assert_eq!(listed["groups"][0]["id"], group_id);
+        let queried = group.tool(target, "get_group", group_args.clone()).await;
+        assert_eq!(queried["group"]["id"], group_id);
+        assert_eq!(queried["members"].as_array().unwrap().len(), 2);
+
+        let posted = group
+            .tool(
+                target,
+                "post_group_message",
+                json!({"group_id": group_id, "content": content}),
+            )
+            .await;
+        assert_eq!(posted["message"]["sender_type"], sender);
+        assert_eq!(posted["message"]["sender_id"], caller);
+        assert_eq!(posted["message"]["content"], content);
+        let messages = group.tool(
+            target,
+            "read_group_messages",
+            json!({"group_id": group_id, "after_id": posted["message"]["id"].as_u64().unwrap() - 1, "limit": 1.0}),
+        ).await;
+        assert!(messages["messages"]
+            .as_array()
+            .unwrap()
+            .contains(&posted["message"]));
+        assert_eq!(messages["next_after_id"], posted["message"]["id"]);
+        let searched = group
+            .tool(
+                target,
+                "search_group_messages",
+                json!({"group_id": group_id, "query": content, "limit": 5}),
+            )
+            .await;
+        assert!(searched["messages"]
+            .as_array()
+            .unwrap()
+            .contains(&posted["message"]));
+
+        if target == ToolTarget::Runners {
+            group.no_turn().await;
+            group.send("@成员 A 执行器将停止此轮").await;
+        }
+        let active = group.next_turn("成员 A").await;
+        let stopped = group
+            .tool(target, "stop_group_relay", group_args.clone())
+            .await;
+        assert_eq!(stopped["stopped"], 1);
+        timeout(WAIT, async {
+            while group
+                .runtime
+                .get_session(&active.request.session_id)
+                .unwrap()
+                .unwrap()
+                .status
+                != SessionStatus::Cancelled
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("停止接力应取消真实内核轮次");
+        assert_eq!(
+            group.tool(target, "get_group", group_args.clone()).await["relay_runs"],
+            json!([])
+        );
+
+        let summary_uri = format!("agent-group://group/{group_id}/summary");
+        for (uri, key) in [("agent-group://groups", "groups"), (&summary_uri, "name")] {
+            let resource = group
+                .runtime
+                .brain_tools
+                .get_resource_for(target, uri)
+                .unwrap_or_else(|| panic!("{target:?} 未注册 {uri}"));
+            let contents = timeout(WAIT, (resource.read)(caller.into(), uri.into()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(contents.len(), 1);
+            assert_eq!(contents[0].uri, uri);
+            assert_eq!(contents[0].mime_type.as_deref(), Some("application/json"));
+            let data: Value = serde_json::from_str(contents[0].text.as_deref().unwrap()).unwrap();
+            if key == "groups" {
+                assert_eq!(data[key][0]["id"], group_id);
+            } else {
+                assert_eq!(data["id"], group_id);
+                assert_eq!(data[key], GROUP);
+                assert_eq!(data["summary"], "");
+                assert_eq!(data["summary_until_msg_id"], 0);
+            }
+        }
+    }
+    group.finish().await;
+}
+
+#[tokio::test]
+async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
+    let mut group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    let member_id = group.group_state(&group_id).await["members"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    group.click_from("edit_member", RightPanel, None).await;
+    let form = group
+        .wait_view(RightPanel, |view| keyed(view, "mf_allow_multi").is_some())
+        .await;
+    let switch = keyed(&form, "mf_allow_multi").unwrap();
+    assert_eq!(switch["kind"], "switch");
+    assert_eq!(switch["checked"], false);
+    group
+        .host
+        .dispatch_action_from(
+            PLUGIN,
+            "mf_allow_multi",
+            json!({"checked": true}),
+            "slot",
+            Some(RightPanel),
+        )
+        .await
+        .unwrap();
+    let form = group
+        .wait_view(RightPanel, |view| {
+            keyed(view, "mf_max_concurrency").is_some()
+        })
+        .await;
+    assert_eq!(keyed(&form, "mf_max_concurrency").unwrap()["selected"], "3");
+    group.select_panel("mf_max_concurrency", "2").await;
+    group
+        .click_from(
+            "save_member",
+            RightPanel,
+            Some(json!({"mf_display_name": "执行者", "mf_role_prompt": "处理分派任务"})),
+        )
+        .await;
+    let card_key = format!("panel-member-{member_id}");
+    group
+        .wait_view(RightPanel, |view| {
+            keyed(view, &card_key)
+                .is_some_and(|card| find_node(card, &|node| node["label"] == "多开 ×2").is_some())
+        })
+        .await;
+    assert_eq!(
+        group.group_state(&group_id).await["members"][0]["instances"],
+        json!([])
+    );
+    group
+        .send("@执行者[high] 编译应用\n@执行者【xhigh】检查文档")
+        .await;
+    let first = timeout(WAIT, group.turns.recv()).await.unwrap().unwrap();
+    let second = timeout(WAIT, group.turns.recv()).await.unwrap().unwrap();
+    let (slot1, slot2) = if first.request.prompt.contains("你是「执行者-1」") {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    for (turn, slot, level, task, other) in [
+        (&slot1, 1, "high", "编译应用", "检查文档"),
+        (&slot2, 2, "xhigh", "检查文档", "编译应用"),
+    ] {
+        assert!(turn
+            .request
+            .prompt
+            .contains(&format!("你是「执行者-{slot}」")));
+        assert!(turn.request.prompt.contains(task));
+        assert!(!turn.request.prompt.contains(other));
+        assert_eq!(turn.request.thinking_level.as_deref(), Some(level));
+    }
+    let first_session = slot1.request.session_id.clone();
+    let second_session = slot2.request.session_id.clone();
+    assert_ne!(first_session, second_session);
+    let view = group
+        .wait_main(|view| {
+            has_text(view, "2 位并发中")
+                && keyed(view, "composer_input").is_some_and(|composer| {
+                    composer["completions"][0]["items"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item["value"] == "执行者-2"))
+                })
+        })
+        .await;
+    let children = keyed(&view, "concurrent-runners").unwrap()["children"]
+        .as_array()
+        .unwrap();
+    assert_eq!(children.len(), 3);
+    assert_eq!(
+        action(&children[1], "stop_member").unwrap()["payload"]["instance_slot"],
+        1
+    );
+    assert_eq!(
+        action(&children[2], "stop_member").unwrap()["payload"]["instance_slot"],
+        2
+    );
+    let (reply, _decision) = oneshot::channel();
+    slot1.steps.send(RunnerStep::Approve(reply)).unwrap();
+    group
+        .wait_main(|view| {
+            keyed(view, "approval-write-review")
+                .is_some_and(|card| has_text(card, "执行者-1 · 待审批"))
+        })
+        .await;
+    let panel = group
+        .wait_view(RightPanel, |panel| {
+            keyed(panel, &format!("panel-instance-{member_id}#1"))
+                .is_some_and(|row| has_text(row, "待审批"))
+        })
+        .await;
+    let first_row = keyed(&panel, &format!("panel-instance-{member_id}#1")).unwrap();
+    let stop = action(first_row, "stop_member").unwrap();
+    group
+        .host
+        .dispatch_action_from(
+            PLUGIN,
+            "stop_member",
+            stop["payload"].clone(),
+            "slot",
+            Some(RightPanel),
+        )
+        .await
+        .unwrap();
+    group
+        .wait_main(|view| {
+            has_text(view, "已停止") && keyed(view, "approval-write-review").is_none()
+        })
+        .await;
+    assert_eq!(
+        group
+            .runtime
+            .get_session(&second_session)
+            .unwrap()
+            .unwrap()
+            .status,
+        SessionStatus::Running
+    );
+    slot2.delta("文档核对完成");
+    slot2.complete();
+    group
+        .wait_view(RightPanel, |view| {
+            keyed(view, &format!("panel-instance-{member_id}#2"))
+                .is_some_and(|row| action(row, "reset_member").is_some())
+        })
+        .await;
+    let messages = group
+        .tool(
+            ToolTarget::Brains,
+            "read_group_messages",
+            json!({"group_id": group_id}),
+        )
+        .await;
+    let rows = messages["messages"].as_array().unwrap();
+    assert!(rows.iter().any(|row| {
+        row["instance_slot"] == 1
+            && row["session_id"] == first_session
+            && row["status"] == "cancelled"
+    }));
+    assert!(rows.iter().any(|row| {
+        row["instance_slot"] == 2
+            && row["session_id"] == second_session
+            && row["content"] == "文档核对完成"
+    }));
+    group.finish().await;
+}
+
+#[tokio::test]
+async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic() {
+    let mut group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    group.send("@成员 A 旧话题任务").await;
+    let old = group.next_turn("成员 A").await;
+    let old_session = old.request.session_id.clone();
+    old.delta("旧话题历史回复");
+    group
+        .wait_main(|view| has_text(view, "旧话题历史回复") && action(view, "new_topic").is_some())
+        .await;
+    group.bridge.dialog_replies.lock().unwrap().push_back((
+        "开启新话题？（将停止当前回复）",
+        json!({"title": "发布验收"}),
+    ));
+    group.click("new_topic").await;
+    let view = group
+        .wait_main(|view| {
+            find_node(view, &|node| node["label"] == "新话题：发布验收").is_some()
+                && action(view, "stop_group").is_none()
+        })
+        .await;
+    let original = action(&view, "open_session").unwrap();
+    assert_eq!(original["payload"]["session_id"], old_session);
+    assert!(action(&view, "new_topic").is_none());
+    timeout(WAIT, async {
+        while group
+            .runtime
+            .get_session(&old_session)
+            .unwrap()
+            .unwrap()
+            .status
+            != SessionStatus::Cancelled
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("开启话题应取消旧会话轮次");
+    let state = group.group_state(&group_id).await;
+    let separator = state["group"]["topic_start_msg_id"].clone();
+    assert_eq!(state["members"][0]["session_id"], Value::Null);
+    assert_eq!(state["members"][0]["last_seen_msg_id"], separator);
+    assert_eq!(state["relay_runs"], json!([]));
+
+    group.send("@成员 A 新话题任务").await;
+    let fresh = group.next_turn("成员 A").await;
+    assert_ne!(fresh.request.session_id, old_session);
+    assert!(fresh.request.prompt.contains("新话题任务"));
+    assert!(!fresh.request.prompt.contains("旧话题"));
+    fresh.delta("新话题回复");
+    fresh.complete();
+    group
+        .wait_main(|view| has_text(view, "新话题回复") && action(view, "stop_group").is_none())
+        .await;
+    let page = group
+        .tool(
+            ToolTarget::Brains,
+            "read_group_messages",
+            json!({"group_id": group_id, "current_topic_only": true, "latest": true}),
+        )
+        .await;
+    assert_eq!(page["messages"][0]["id"], separator);
+    assert_eq!(page["messages"][0]["sender_type"], "system");
+    assert_eq!(page["messages"][2]["content"], "新话题回复");
+    let next = group
+        .tool(
+            ToolTarget::Runners,
+            "start_new_topic",
+            json!({"group_id": group_id}),
+        )
+        .await;
+    assert_eq!(next["message"]["content"], "开启新话题");
+    assert_eq!(next["stopped_runs"], 0);
+    assert_eq!(next["reset_sessions"], 1);
+
+    let frames = group.wire_frames();
+    let dialog = frames
+        .iter()
+        .find(|frame| {
+            frame["method"] == "ui.show_dialog"
+                && frame["params"]["title"] == "开启新话题？（将停止当前回复）"
+        })
+        .unwrap();
+    assert_eq!(dialog["params"]["submit_label"], "停止并开启");
+    assert_eq!(dialog["params"]["fields"][0]["required"], false);
+    group.finish_with_dialogs(2).await;
+}

@@ -27,6 +27,7 @@ mod tests;
 
 mod bridge;
 use bridge::DesktopBridge;
+use crate::runner_mcp::RunnerMcpHandle;
 use tether_brains::BrainManager;
 
 pub(crate) struct AppCall {
@@ -76,6 +77,7 @@ enum Request {
         String,
         oneshot::Sender<Result<RichBlockOutput, String>>,
     ),
+    OpenFile(PathBuf, Option<String>, oneshot::Sender<bool>),
     Runtime(RuntimeEvent),
     App(PluginAppState),
 }
@@ -110,12 +112,22 @@ impl PluginWorker {
             .name("tether-plugins".into())
             .spawn(move || {
                 executor.block_on(async move {
+                    let runner_mcp = match RunnerMcpHandle::start(runtime.clone()).await {
+                        Ok(handle) => Some(handle),
+                        Err(error) => {
+                            eprintln!("启动本地 Runner MCP 服务失败：{error}");
+                            None
+                        }
+                    };
                     let mut audit = runtime.brain_tools.subscribe_audit();
                     let mut statuses = manager.as_ref().map(|manager| manager.status_events());
                     let bridge = Arc::new(DesktopBridge { manager, calls: calls_send });
                     let host = match discover(runtime, bridge) {
                         Ok(host) => Arc::new(host),
                         Err(error) => {
+                            if let Some(handle) = runner_mcp {
+                                handle.shutdown().await;
+                            }
                             send.send_modify(|catalog| catalog.error = Some(format!("发现插件失败：{error}")));
                             return;
                         }
@@ -190,6 +202,12 @@ impl PluginWorker {
                                             let _ = reply.send(host.render_rich_block(&plugin, &language, &code).await);
                                         });
                                     }
+                                    Request::OpenFile(path, anchor, reply) => {
+                                        let host = host.clone();
+                                        tokio::spawn(async move {
+                                            let _ = reply.send(host.open_file(&path, anchor.as_deref()).await);
+                                        });
+                                    }
                                     Request::SaveSettings(plugin, values, reply) => {
                                         let host = host.clone();
                                         tokio::task::spawn_blocking(move || {
@@ -207,6 +225,9 @@ impl PluginWorker {
                                     Request::Runtime(event) => host.push_runtime_event(event),
                                     Request::App(state) => host.push_app_state(state),
                                 }
+                    }
+                    if let Some(handle) = runner_mcp {
+                        handle.shutdown().await;
                     }
                     let _ = host.stop_all().await;
                 });
@@ -247,6 +268,18 @@ impl PluginWorker {
         operation: PluginOperation,
     ) -> Option<oneshot::Receiver<RequestResult>> {
         self.request(|reply| Request::Manage(operation, reply))
+    }
+
+    pub(crate) fn open_file(
+        &self,
+        path: PathBuf,
+        anchor: Option<String>,
+    ) -> oneshot::Receiver<bool> {
+        let (reply, receive) = oneshot::channel();
+        let _ = self
+            .requests
+            .try_send(Request::OpenFile(path, anchor, reply));
+        receive
     }
 
     pub(crate) fn dispatch_action(

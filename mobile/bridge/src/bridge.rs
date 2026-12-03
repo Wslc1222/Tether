@@ -1,0 +1,932 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+    process::Command,
+    time::Duration,
+};
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::{
+    sync::mpsc,
+    task::{JoinHandle, JoinSet},
+    time::Instant,
+};
+use url::Url;
+
+use crate::{
+    auth::{self, Device, Identity, PairCode},
+    feed::Feed,
+    relay,
+    snapshot::{Snapshot, QUERIES},
+    ui,
+    upload::Upload,
+    wire::{Error, Frame, Id},
+};
+
+const IDENTITY_KEY: &str = "host_identity";
+const DEVICES_KEY: &str = "paired_devices";
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const SLOTS: [&str; 2] = ["right_panel", "settings_section"];
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Settings {
+    relay_url: String,
+    relay_access_token: String,
+    host_name: String,
+    auto_connect: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Init {
+    data_dir: PathBuf,
+    settings: Settings,
+    snapshot: Value,
+    host_version: String,
+}
+
+#[derive(Deserialize)]
+struct SettingsUpdate {
+    settings: Settings,
+}
+
+#[derive(Deserialize)]
+struct UiAction {
+    action_id: String,
+}
+
+#[derive(Deserialize)]
+struct SlotState {
+    slot: String,
+    visible: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum MobileFrame {
+    #[serde(rename = "auth.pair")]
+    Pair {
+        pair_code: String,
+        device_id: String,
+        device_name: String,
+    },
+    #[serde(rename = "auth.hello")]
+    Hello {
+        device_id: String,
+        device_token: String,
+        #[serde(default)]
+        since_seq: u64,
+    },
+    #[serde(rename = "rpc.req")]
+    Rpc {
+        id: Id,
+        method: String,
+        #[serde(default)]
+        params: Value,
+    },
+}
+
+#[derive(Clone)]
+pub(crate) struct Target {
+    conn_id: String,
+    socket: u64,
+}
+
+enum DeviceWrite {
+    Pair { target: Target, device: Device },
+    Revoke { id: String },
+}
+
+impl DeviceWrite {
+    fn id(&self) -> &str {
+        match self {
+            Self::Pair { device, .. } => &device.id,
+            Self::Revoke { id } => id,
+        }
+    }
+}
+
+enum SnapshotReply {
+    Hello {
+        target: Target,
+        device_id: String,
+        since_seq: u64,
+    },
+    Rpc {
+        target: Target,
+        id: Id,
+    },
+}
+
+impl SnapshotReply {
+    fn target(&self) -> &Target {
+        match self {
+            Self::Hello { target, .. } | Self::Rpc { target, .. } => target,
+        }
+    }
+}
+
+enum Call {
+    LoadIdentity,
+    SaveIdentity(Identity),
+    LoadDevices,
+    SaveDevices(DeviceWrite),
+    Snapshot {
+        method: &'static str,
+        after: u64,
+    },
+    Mobile {
+        target: Target,
+        id: Id,
+        method: String,
+    },
+}
+
+type Uploads = JoinSet<(Target, Id, Result<Value, Error>)>;
+
+pub(crate) struct Bridge {
+    pub outbox: Vec<Frame>,
+    pub relay_events: mpsc::Receiver<relay::Event>,
+    pub uploads: Uploads,
+    settings: Settings,
+    data_dir: PathBuf,
+    host_version: String,
+    default_name: String,
+    os_version: String,
+    initialized: bool,
+    snapshot: Snapshot,
+    feed: Feed,
+    snapshot_queries: usize,
+    snapshot_waiters: Vec<SnapshotReply>,
+    next_call: u64,
+    pending: BTreeMap<u64, (Instant, Call)>,
+    identity: Option<Identity>,
+    devices: Option<Vec<Device>>,
+    saving_device: Option<String>,
+    pair: Option<PairCode>,
+    notice: Option<&'static str>,
+    relay_config: Option<relay::Config>,
+    relay_task: Option<JoinHandle<()>>,
+    outgoing: Option<mpsc::Sender<Value>>,
+    socket: u64,
+    authenticated: HashMap<String, String>,
+    badge: Option<usize>,
+}
+
+impl Default for Bridge {
+    fn default() -> Self {
+        let os_version = Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| format!("macOS {}", String::from_utf8_lossy(&output.stdout).trim()))
+            .unwrap_or_else(|| std::env::consts::OS.into());
+        Self {
+            outbox: Vec::new(),
+            relay_events: mpsc::channel(1).1,
+            uploads: JoinSet::new(),
+            settings: Settings::default(),
+            data_dir: PathBuf::new(),
+            host_version: env!("CARGO_PKG_VERSION").into(),
+            default_name: rustix::system::uname()
+                .nodename()
+                .to_string_lossy()
+                .into_owned(),
+            os_version,
+            initialized: false,
+            snapshot: Snapshot::default(),
+            feed: Feed::default(),
+            snapshot_queries: 0,
+            snapshot_waiters: Vec::new(),
+            next_call: 0,
+            pending: BTreeMap::new(),
+            identity: None,
+            devices: None,
+            saving_device: None,
+            pair: None,
+            notice: None,
+            relay_config: None,
+            relay_task: None,
+            outgoing: None,
+            socket: 0,
+            authenticated: HashMap::new(),
+            badge: None,
+        }
+    }
+}
+
+impl Bridge {
+    fn call(&mut self, method: &str, params: Value, call: Call) {
+        self.next_call += 1;
+        self.pending
+            .insert(self.next_call, (Instant::now() + RPC_TIMEOUT, call));
+        self.outbox.push(Frame::Request {
+            id: Id::String(format!("mobile-bridge-{}", self.next_call)),
+            method: method.into(),
+            params,
+        });
+    }
+
+    fn load_secret(&mut self, key: &str, call: Call) {
+        self.call("app.secrets_get", json!({"key": key}), call);
+    }
+
+    fn save_secret(&mut self, key: &str, value: &impl Serialize, call: Call) {
+        let value = serde_json::to_string(value).expect("Keychain record serializes to JSON");
+        self.call("app.secrets_set", json!({"key": key, "value": value}), call);
+    }
+
+    pub(crate) fn host_frame(&mut self, frame: Frame) -> bool {
+        match frame {
+            Frame::Event { event, params } => return self.host_event(event, params),
+            Frame::Request { id, .. } => self.outbox.push(Frame::Response {
+                id,
+                ok: false,
+                result: None,
+                error: Some(Error::new("not_found", "手机远控未提供此宿主 RPC")),
+            }),
+            Frame::Response {
+                id: Id::String(id),
+                ok,
+                result,
+                error,
+            } => {
+                if let Some(id) = id
+                    .strip_prefix("mobile-bridge-")
+                    .and_then(|id| id.parse().ok())
+                {
+                    if let Some((_, call)) = self.pending.remove(&id) {
+                        let result = if ok {
+                            Ok(result.unwrap_or(Value::Null))
+                        } else {
+                            Err(error
+                                .unwrap_or_else(|| Error::new("internal_error", "宿主 RPC 失败")))
+                        };
+                        self.call_finished(call, result);
+                    }
+                }
+            }
+            Frame::Response { .. } => {}
+        }
+        false
+    }
+
+    fn host_event(&mut self, event: String, params: Value) -> bool {
+        match event.as_str() {
+            "host.init" if !self.initialized => {
+                if let Ok(init) = serde_json::from_value::<Init>(params) {
+                    self.initialized = true;
+                    self.data_dir = init.data_dir;
+                    self.host_version = init.host_version;
+                    self.settings = init.settings;
+                    self.snapshot.initialize(init.snapshot);
+                    self.load_secret(IDENTITY_KEY, Call::LoadIdentity);
+                    self.load_secret(DEVICES_KEY, Call::LoadDevices);
+                    self.refresh_snapshot(None);
+                    self.render();
+                }
+            }
+            "settings.updated" => {
+                if let Ok(update) = serde_json::from_value::<SettingsUpdate>(params) {
+                    self.settings = update.settings;
+                    self.update_relay();
+                    self.render();
+                }
+            }
+            "ui.action" => {
+                if let Ok(action) = serde_json::from_value::<UiAction>(params) {
+                    self.ui_action(&action.action_id);
+                }
+            }
+            "ui.slot_state" => {
+                if let Ok(state) = serde_json::from_value::<SlotState>(params) {
+                    if state.visible && SLOTS.contains(&state.slot.as_str()) {
+                        let root = self.panel();
+                        self.outbox.push(Frame::event(
+                            "ui.render",
+                            json!({"slot": state.slot, "root": root}),
+                        ));
+                    }
+                }
+            }
+            "host.shutdown" => return true,
+            _ if event.starts_with("core.") || event.starts_with("brains.") => {
+                self.snapshot.apply_event(&event, &params);
+                let event = self.feed.push(event, params);
+                if !self.authenticated.is_empty() {
+                    let conn_ids: Vec<_> = self.authenticated.keys().collect();
+                    let frame =
+                        json!({"type": "relay.broadcast", "conn_ids": conn_ids, "payload": event});
+                    self.send(frame);
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn call_finished(&mut self, call: Call, reply: Result<Value, Error>) {
+        match call {
+            Call::LoadIdentity => match read_secret(reply) {
+                Ok(Some(identity)) => {
+                    self.identity = Some(identity);
+                    self.update_relay();
+                    self.render();
+                }
+                Ok(None) => match Identity::generate() {
+                    Ok(identity) => self.save_secret(
+                        IDENTITY_KEY,
+                        &identity,
+                        Call::SaveIdentity(identity.clone()),
+                    ),
+                    Err(_) => self.show_notice("无法生成主机身份。"),
+                },
+                Err(()) => self.show_notice("无法从钥匙串读取主机身份。"),
+            },
+            Call::SaveIdentity(identity) => {
+                if reply.is_ok() {
+                    self.identity = Some(identity);
+                    self.update_relay();
+                    self.render();
+                } else {
+                    self.show_notice("无法将主机身份保存到钥匙串。");
+                }
+            }
+            Call::LoadDevices => match read_secret::<Vec<Device>>(reply) {
+                Ok(devices) => {
+                    self.devices = Some(devices.unwrap_or_default());
+                    self.update_relay();
+                    self.render();
+                }
+                Err(()) => self.show_notice("无法从钥匙串读取已配对手机。"),
+            },
+            Call::SaveDevices(change) => {
+                self.saving_device = None;
+                if reply.is_ok() {
+                    self.revoke_live_connections(change.id());
+                    let devices = self
+                        .devices
+                        .as_mut()
+                        .expect("devices loaded before pairing");
+                    devices.retain(|device| device.id != change.id());
+                    if let DeviceWrite::Pair { target, device } = change {
+                        self.forward(
+                            &target,
+                            json!({
+                                "type":"auth.paired", "device_id": device.id,
+                                "device_token": device.token, "host_info": self.host_info()
+                            }),
+                        );
+                        self.devices.as_mut().unwrap().push(device);
+                    }
+                } else {
+                    if let DeviceWrite::Pair { target, .. } = change {
+                        self.auth_error(&target, "unavailable", "无法保存配对记录");
+                    }
+                    self.notice = Some("无法将已配对手机保存到钥匙串。");
+                }
+                self.render();
+            }
+            Call::Snapshot { method, after } => {
+                if let Ok(value) = reply {
+                    self.snapshot.apply_query(method, value);
+                    for event in self.feed.after(after) {
+                        if Snapshot::affected_query(&event.event) == Some(method) {
+                            self.snapshot.apply_event(&event.event, &event.data);
+                        }
+                    }
+                }
+                self.snapshot_queries -= 1;
+                if self.snapshot_queries == 0 {
+                    for reply in std::mem::take(&mut self.snapshot_waiters) {
+                        self.answer_snapshot(reply);
+                    }
+                }
+            }
+            Call::Mobile { target, id, method } => {
+                if method == "core.set_permission_mode" {
+                    if let Ok(result) = &reply {
+                        self.snapshot.apply_query(&method, result.clone());
+                    }
+                }
+                self.upload_result(target, id, reply);
+            }
+        }
+    }
+
+    fn refresh_snapshot(&mut self, reply: Option<SnapshotReply>) {
+        if let Some(reply) = reply {
+            self.snapshot_waiters.push(reply);
+        }
+        if self.snapshot_queries > 0 {
+            return;
+        }
+        self.snapshot_queries = QUERIES.len();
+        let after = self.feed.latest();
+        for &method in QUERIES {
+            self.call(method, json!({}), Call::Snapshot { method, after });
+        }
+    }
+
+    fn answer_snapshot(&mut self, reply: SnapshotReply) {
+        match reply {
+            SnapshotReply::Hello {
+                target,
+                device_id,
+                since_seq,
+            } => {
+                if self.outgoing.is_none()
+                    || target.socket != self.socket
+                    || !self
+                        .devices
+                        .as_ref()
+                        .is_some_and(|devices| devices.iter().any(|device| device.id == device_id))
+                    || self.saving_device.as_deref() == Some(device_id.as_str())
+                {
+                    return;
+                }
+                let response = json!({
+                    "type": "auth.ok",
+                    "host_info": self.host_info(),
+                    "latest_seq": self.feed.latest(),
+                    "snapshot": self.snapshot.value(),
+                    "missed_events": self.feed.missed(since_seq)
+                });
+                if self.forward(&target, response) {
+                    self.authenticated.insert(target.conn_id, device_id);
+                    self.render();
+                }
+            }
+            SnapshotReply::Rpc { target, id } => {
+                if self.is_authenticated(&target) {
+                    let mut snapshot = self.snapshot.value();
+                    snapshot["host_info"] = self.host_info();
+                    snapshot["latest_seq"] = json!(self.feed.latest());
+                    self.rpc_result(&target, id, Ok(snapshot));
+                }
+            }
+        }
+    }
+
+    fn update_relay(&mut self) {
+        let config = if self.settings.auto_connect.unwrap_or(true) && self.devices.is_some() {
+            self.identity.as_ref().and_then(|identity| {
+                Some(relay::Config {
+                    url: relay::parse_url(&self.settings.relay_url)?,
+                    host_id: identity.host_id.clone(),
+                    host_key: identity.host_key.clone(),
+                    access: self.settings.relay_access_token.clone(),
+                })
+            })
+        } else {
+            None
+        };
+        if config == self.relay_config {
+            return;
+        }
+        if let Some(task) = self.relay_task.take() {
+            task.abort();
+        }
+        self.clear_socket();
+        self.pair = None;
+        self.relay_config = config.clone();
+        self.relay_task = config.map(|config| {
+            let (sender, receiver) = mpsc::channel(8);
+            self.relay_events = receiver;
+            tokio::spawn(relay::run(config, sender))
+        });
+        if self.relay_task.is_none() {
+            self.relay_events = mpsc::channel(1).1;
+        }
+    }
+
+    fn clear_socket(&mut self) {
+        self.outgoing = None;
+        self.authenticated.clear();
+        self.snapshot_waiters.clear();
+    }
+
+    pub(crate) fn relay_event(&mut self, event: relay::Event) {
+        match event {
+            relay::Event::Ready { outgoing } => {
+                self.clear_socket();
+                self.socket += 1;
+                self.outgoing = Some(outgoing);
+                self.render();
+            }
+            relay::Event::Disconnected => {
+                self.clear_socket();
+                self.render();
+            }
+            relay::Event::ClientDisconnected { conn_id } => {
+                self.snapshot_waiters
+                    .retain(|reply| reply.target().conn_id != conn_id);
+                if self.authenticated.remove(&conn_id).is_some() {
+                    self.render();
+                }
+            }
+            relay::Event::Forward { conn_id, payload } => {
+                if self.outgoing.is_some() {
+                    let target = Target {
+                        conn_id,
+                        socket: self.socket,
+                    };
+                    self.mobile_frame(target, payload);
+                }
+            }
+        }
+    }
+
+    fn mobile_frame(&mut self, target: Target, payload: Value) {
+        match serde_json::from_value::<MobileFrame>(payload) {
+            Ok(MobileFrame::Pair {
+                pair_code,
+                device_id,
+                device_name,
+            }) => {
+                self.pair_device(target, &pair_code, device_id, device_name);
+            }
+            Ok(MobileFrame::Hello {
+                device_id,
+                device_token,
+                since_seq,
+            }) => {
+                self.snapshot_waiters.retain(|reply| {
+                    !matches!(reply, SnapshotReply::Hello { target: queued, .. } if queued.conn_id == target.conn_id)
+                });
+                if self.authenticated.remove(&target.conn_id).is_some() {
+                    self.render();
+                }
+                let valid = self.saving_device.as_deref() != Some(device_id.as_str())
+                    && self.devices.as_ref().is_some_and(|devices| {
+                        devices
+                            .iter()
+                            .any(|device| device.authenticates(&device_id, &device_token))
+                    });
+                if valid {
+                    self.refresh_snapshot(Some(SnapshotReply::Hello {
+                        target,
+                        device_id,
+                        since_seq,
+                    }));
+                } else {
+                    self.auth_error(&target, "invalid_device_token", "手机令牌无效或已被吊销");
+                }
+            }
+            Ok(MobileFrame::Rpc { id, method, params }) => {
+                self.mobile_rpc(target, id, method, params)
+            }
+            Err(_) => self.auth_error(&target, "invalid_frame", "手机请求格式无效"),
+        }
+    }
+
+    fn pair_device(&mut self, target: Target, code: &str, id: String, name: String) {
+        if id.is_empty()
+            || id.len() > 128
+            || id.chars().any(char::is_control)
+            || name.trim().is_empty()
+            || name.len() > 256
+            || name.chars().any(char::is_control)
+        {
+            self.auth_error(&target, "invalid_params", "手机 ID 或名称无效");
+            return;
+        }
+        if self.saving_device.is_some() {
+            self.auth_error(&target, "unavailable", "手机配对记录正在更新");
+            return;
+        }
+        if !PairCode::consume(&mut self.pair, code, Instant::now()) {
+            self.auth_error(&target, "invalid_pair_code", "配对码无效或已过期");
+            return;
+        }
+        let Ok(token) = auth::token() else {
+            self.auth_error(&target, "unavailable", "无法生成手机令牌");
+            self.render();
+            return;
+        };
+        self.apply_device_change(DeviceWrite::Pair {
+            target,
+            device: Device { id, name, token },
+        });
+    }
+
+    fn apply_device_change(&mut self, change: DeviceWrite) {
+        let Some(mut updated) = self.devices.clone() else {
+            return;
+        };
+        updated.retain(|device| device.id != change.id());
+        if let DeviceWrite::Pair { device, .. } = &change {
+            updated.push(device.clone());
+        }
+        self.notice = None;
+        self.saving_device = Some(change.id().into());
+        self.save_secret(DEVICES_KEY, &updated, Call::SaveDevices(change));
+        self.render();
+    }
+
+    fn revoke_live_connections(&mut self, device_id: &str) {
+        self.snapshot_waiters.retain(
+            |reply| !matches!(reply, SnapshotReply::Hello { device_id: id, .. } if id == device_id),
+        );
+        let connections = self
+            .authenticated
+            .iter()
+            .filter_map(|(conn_id, id)| (id == device_id).then_some(conn_id.clone()))
+            .collect::<Vec<_>>();
+        for conn_id in connections {
+            self.authenticated.remove(&conn_id);
+            let target = Target {
+                conn_id,
+                socket: self.socket,
+            };
+            self.auth_error(&target, "invalid_device_token", "手机令牌已被吊销");
+        }
+    }
+
+    fn mobile_rpc(&mut self, target: Target, id: Id, method: String, mut params: Value) {
+        if !self.is_authenticated(&target) {
+            self.rpc_result(
+                &target,
+                id,
+                Err(Error::new("unauthorized", "请先验证手机身份")),
+            );
+            return;
+        }
+        match method.as_str() {
+            "mobile.get_snapshot" => self.refresh_snapshot(Some(SnapshotReply::Rpc { target, id })),
+            "mobile.ping" => {
+                let reply = params["ts"]
+                    .as_u64()
+                    .map(|ts| json!({"ts": ts, "host_ts": relay::timestamp_ms()}))
+                    .ok_or_else(|| Error::new("invalid_params", "缺少有效的 ts"));
+                self.rpc_result(&target, id, reply);
+            }
+            "mobile.upload_image" => match serde_json::from_value::<Upload>(params) {
+                Ok(upload) => {
+                    let data_dir = self.data_dir.clone();
+                    self.uploads
+                        .spawn_blocking(move || (target, id, upload.save(&data_dir)));
+                }
+                Err(_) => self.rpc_result(
+                    &target,
+                    id,
+                    Err(Error::new("invalid_params", "图片参数无效")),
+                ),
+            },
+            _ if method.starts_with("core.") || method == "brains.list" => {
+                if let Some(fields) = params.as_object_mut() {
+                    match method.as_str() {
+                        "core.create_session" => {
+                            fields
+                                .entry("origin")
+                                .or_insert_with(|| json!({"type": "brain", "brain_id": "mobile"}));
+                        }
+                        "core.send_prompt" | "core.submit_follow_up" => {
+                            fields.entry("sender").or_insert_with(|| json!("mobile"));
+                        }
+                        _ => {}
+                    }
+                }
+                self.call(
+                    &method,
+                    params,
+                    Call::Mobile {
+                        target,
+                        id,
+                        method: method.clone(),
+                    },
+                );
+            }
+            _ => self.rpc_result(
+                &target,
+                id,
+                Err(Error::new("not_found", "手机端不支持此 RPC 方法")),
+            ),
+        }
+    }
+
+    pub(crate) fn upload_result(&mut self, target: Target, id: Id, result: Result<Value, Error>) {
+        if self.is_authenticated(&target) {
+            self.rpc_result(&target, id, result);
+        }
+    }
+
+    fn is_authenticated(&self, target: &Target) -> bool {
+        self.outgoing.is_some()
+            && self.socket == target.socket
+            && self
+                .authenticated
+                .get(&target.conn_id)
+                .is_some_and(|id| Some(id) != self.saving_device.as_ref())
+    }
+
+    fn send(&mut self, frame: Value) -> bool {
+        let Some(outgoing) = &self.outgoing else {
+            return false;
+        };
+        if outgoing.try_send(frame).is_ok() {
+            true
+        } else {
+            self.clear_socket();
+            self.render();
+            false
+        }
+    }
+
+    fn forward(&mut self, target: &Target, payload: Value) -> bool {
+        target.socket == self.socket
+            && self.send(json!({
+                "type": "relay.forward", "conn_id": target.conn_id, "payload": payload
+            }))
+    }
+
+    fn rpc_result(&mut self, target: &Target, id: Id, result: Result<Value, Error>) {
+        let response = match result {
+            Ok(result) => json!({"type": "rpc.res", "id": id, "ok": true, "result": result}),
+            Err(error) => json!({"type": "rpc.res", "id": id, "ok": false, "error": error}),
+        };
+        self.forward(target, response);
+    }
+
+    fn auth_error(&mut self, target: &Target, code: &str, message: &str) {
+        self.forward(
+            target,
+            json!({"type": "auth.error", "code": code, "message": message}),
+        );
+    }
+
+    fn ui_action(&mut self, action: &str) {
+        match action {
+            ui::GENERATE_ACTION if self.outgoing.is_some() && self.saving_device.is_none() => {
+                match PairCode::generate(Instant::now()) {
+                    Ok(pair) => {
+                        self.pair = Some(pair);
+                        self.notice = None;
+                        self.render();
+                    }
+                    Err(_) => self.show_notice("无法生成一次性配对码。"),
+                }
+            }
+            ui::COPY_ACTION => {
+                if let Some((_, link)) = self.pair_link() {
+                    self.outbox.push(Frame::event(
+                        "app.clipboard_write",
+                        json!({"text": link.as_str()}),
+                    ));
+                }
+            }
+            _ => {
+                if let Some(id) = action.strip_prefix(ui::REVOKE_PREFIX) {
+                    if self.saving_device.is_none()
+                        && self
+                            .devices
+                            .as_ref()
+                            .is_some_and(|devices| devices.iter().any(|device| device.id == id))
+                    {
+                        self.apply_device_change(DeviceWrite::Revoke { id: id.into() });
+                    }
+                }
+            }
+        }
+    }
+
+    fn pair_link(&self) -> Option<(&str, Url)> {
+        let code = self.pair.as_ref()?.live(Instant::now())?;
+        let config = self.relay_config.as_ref()?;
+        let mut url = Url::parse("tether://pair").unwrap();
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("relay", config.url.as_str().trim_end_matches('/'))
+                .append_pair("host_id", &config.host_id)
+                .append_pair("code", code)
+                .append_pair("name", self.host_name());
+            if !config.access.is_empty() {
+                query.append_pair("access", &config.access);
+            }
+        }
+        Some((code, url))
+    }
+
+    fn host_name(&self) -> &str {
+        let configured = self.settings.host_name.trim();
+        if configured.is_empty() {
+            &self.default_name
+        } else {
+            configured
+        }
+    }
+
+    fn host_info(&self) -> Value {
+        json!({
+            "host_id": self.identity.as_ref().map(|identity| &identity.host_id),
+            "host_name": self.host_name(),
+            "os_version": self.os_version,
+            "tether_version": self.host_version,
+            "transport": "自建中继"
+        })
+    }
+
+    fn online_devices(&self) -> HashSet<&str> {
+        self.authenticated.values().map(String::as_str).collect()
+    }
+
+    fn panel(&self) -> Value {
+        let online = self.online_devices();
+        let status = if self.outgoing.is_some() {
+            "在线"
+        } else if self.settings.relay_url.trim().is_empty() {
+            "未配置"
+        } else if relay::parse_url(&self.settings.relay_url).is_none() {
+            "地址无效"
+        } else if !self.settings.auto_connect.unwrap_or(true) {
+            "已暂停"
+        } else if self.relay_config.is_none() {
+            "等待初始化"
+        } else {
+            "重连中"
+        };
+        let pair = self.pair_link();
+        ui::Panel {
+            status,
+            host_id: self
+                .identity
+                .as_ref()
+                .map(|identity| identity.host_id.as_str()),
+            online_count: online.len(),
+            can_pair: self.outgoing.is_some() && self.saving_device.is_none(),
+            pair: pair.as_ref().map(|(code, link)| (*code, link.as_str())),
+            devices: self
+                .devices
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|device| ui::Device {
+                    id: &device.id,
+                    name: &device.name,
+                    online: online.contains(device.id.as_str()),
+                    revoking: self.saving_device.as_deref() == Some(device.id.as_str()),
+                })
+                .collect(),
+            notice: self
+                .notice
+                .or_else(|| (status == "地址无效").then_some("请输入有效的 wss:// 或 ws:// 中继根地址。")),
+        }
+        .root()
+    }
+
+    fn show_notice(&mut self, notice: &'static str) {
+        self.notice = Some(notice);
+        self.render();
+    }
+
+    fn render(&mut self) {
+        let root = self.panel();
+        for slot in SLOTS {
+            self.outbox.push(Frame::event(
+                "ui.render",
+                json!({"slot": slot, "root": root}),
+            ));
+        }
+        let count = self.online_devices().len();
+        if self.badge != Some(count) {
+            self.badge = Some(count);
+            self.outbox.push(Frame::event(
+                "ui.set_badge",
+                json!({"target": "rail", "count": count}),
+            ));
+        }
+    }
+
+    pub(crate) fn tick(&mut self) {
+        let now = Instant::now();
+        if self
+            .pair
+            .as_ref()
+            .is_some_and(|pair| pair.live(now).is_none())
+        {
+            self.pair = None;
+            self.render();
+        }
+        while let Some(entry) = self.pending.first_entry() {
+            if entry.get().0 > now {
+                break;
+            }
+            let (_, call) = entry.remove();
+            self.call_finished(call, Err(Error::new("timeout", "宿主 RPC 超时")));
+        }
+    }
+}
+
+fn read_secret<T: DeserializeOwned>(reply: Result<Value, Error>) -> Result<Option<T>, ()> {
+    #[derive(Deserialize)]
+    struct Secret {
+        value: Option<String>,
+    }
+    let Secret { value } = serde_json::from_value(reply.map_err(|_| ())?).map_err(|_| ())?;
+    value
+        .map(|value| serde_json::from_str(&value).map_err(|_| ()))
+        .transpose()
+}

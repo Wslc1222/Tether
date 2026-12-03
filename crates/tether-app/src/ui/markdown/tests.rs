@@ -4,11 +4,18 @@ use std::{
 };
 
 use gpui_kit::{
-    base::text::{MarkdownExtensions, TextView},
-    div, px, size, Context, ParentElement, Render, TestAppContext, Window,
+    base::{
+        test_support::{begin_frame, texts},
+        text::{MarkdownExtensions, TextView},
+    },
+    component::{Theme, ThemeMode},
+    div, px, size, AppContext, Context, Entity, ParentElement, Render, TestAppContext,
+    VisualTestContext, Window,
 };
 
-use super::{link_target, normalize_embeds, parse_code_block, CodeBlock};
+use super::{
+    changed_file_target, link_target, normalize_embeds, parse_code_block, CodeBlock, LinkTarget,
+};
 
 struct MarkdownSample(Arc<Mutex<Vec<(String, String)>>>);
 
@@ -51,33 +58,33 @@ fn native_markdown_parses_gfm_and_hands_fenced_blocks_to_code_cards(cx: &mut Tes
         .any(|block| block.0 == "rust" && block.1.contains("let fence = \"```\";")));
 }
 
+struct TableSample {
+    view: Entity<super::TetherWindow>,
+    source: String,
+}
+
+impl Render for TableSample {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        self.view.update(cx, |view, cx| {
+            view.markdown("table-sample", &self.source, None, cx)
+        })
+    }
+}
+
 #[gpui_kit::test]
 fn markdown_tables_wrap_long_chinese_and_inline_code_and_scroll_to_the_last_column(
     cx: &mut TestAppContext,
 ) {
-    use gpui_kit::{
-        base::test_support::{begin_frame, texts},
-        component::{Theme, ThemeMode},
-        point, AppContext, Entity, ScrollDelta, ScrollEvent, VisualTestContext,
-    };
-
-    struct TableSample {
-        view: Entity<super::TetherWindow>,
-        source: String,
-    }
-
-    impl Render for TableSample {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
-            self.view.update(cx, |view, cx| {
-                view.markdown("table-sample", &self.source, None, cx)
-            })
-        }
-    }
+    use gpui_kit::{point, ScrollDelta, ScrollEvent};
 
     let chinese = "中文内容，完整保留。".repeat(9);
     let code = "long_module::".repeat(17) + "final_symbol";
     let headers = (0..12)
-        .map(|i| format!("字段 {i:02}"))
+        .map(|i| match i {
+            0 => "[字段 00](https://example.com/start)".into(),
+            11 => "[字段 11][doc]".into(),
+            _ => format!("字段 {i:02}"),
+        })
         .collect::<Vec<_>>()
         .join(" | ");
     let delimiter = ["---"; 12].join(" | ");
@@ -87,7 +94,7 @@ fn markdown_tables_wrap_long_chinese_and_inline_code_and_scroll_to_the_last_colu
     let handle = cx.open_window(size(width, height), |window, cx| TableSample {
         view: cx.new(|cx| super::TetherWindow::loading(window, cx, super::super::View::Command, false)),
         source: format!(
-            "| 说明 |\n| --- |\n| **{chinese}** |\n\n| 代码 |\n| --- |\n| `{code}` |\n\n| {headers} |\n| {delimiter} |"
+            "| 说明 |\n| --- |\n| **{chinese}** |\n\n| 代码 |\n| --- |\n| `{code}` |\n\n| {headers} |\n| {delimiter} |\n\n[doc]: https://example.com/docs"
         ),
     });
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
@@ -135,6 +142,12 @@ fn markdown_tables_wrap_long_chinese_and_inline_code_and_scroll_to_the_last_colu
             .iter()
             .find(|text| text.text() == "字段 00" && text.visible())
             .unwrap();
+        let at = point(first.bounds().left() + px(12.), first.bounds().center().y);
+        visual.simulate_click(at, Default::default());
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://example.com/start")
+        );
         scroll_at = Some(first.bounds().center());
     }
     visual.simulate_event(ScrollEvent {
@@ -148,27 +161,141 @@ fn markdown_tables_wrap_long_chinese_and_inline_code_and_scroll_to_the_last_colu
         .find(|text| text.text() == "字段 11" && text.visible())
         .unwrap();
     assert!(last.bounds().right() <= width);
+    visual.simulate_click(
+        point(last.bounds().left() + px(12.), last.bounds().center().y),
+        Default::default(),
+    );
+    assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/docs"));
+}
+
+#[gpui_kit::test]
+fn markdown_three_column_report_fits_the_reading_width(cx: &mut TestAppContext) {
+    let width = px(520.);
+    let code = "国际订单号：334563579492（非本单）；国内订单号：daw260808195228174";
+    let right = concat!(
+        "保留备注原文和解析结果。需要回溯时可核对证据，且不丢失用于外部对账的原始信息。",
+        "这一列还记录跨系统追溯时应核对的时间、上下游单号以及原始字段的出处。",
+        "核对人可以按实际订单逐项复查，确认重复单号来自其他分支并保留结论和记录。",
+    );
+    let source = format!(
+        "| 方案 | 做法 | 优点 |\n| --- | --- | --- |\n\
+         | **推荐** | `{code}` 分开保存在 `备注原文` 和 `识别订单号`。 | **{right}** |\n\
+         | 另一方案 | 取 `EvidenceRecord.text`，另查 `EvidenceRecord.metadata`。对当前订单逐项回看备注发生变更时和日志同步完成时对应的原始记录，保留关联证据。 | 既能排查来源，也能完整关闭这条关联核对记录。 |"
+    );
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(width, px(500.)), |window, cx| TableSample {
+        view: cx
+            .new(|cx| super::TetherWindow::loading(window, cx, super::super::View::Command, false)),
+        source,
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        visual.update(|window, cx| {
+            Theme::change(mode, None, cx);
+            begin_frame(window);
+            window.draw(cx).clear(cx);
+            let drawn = texts(window);
+            for text in ["方案", "做法", "优点", "EvidenceRecord.metadata", right] {
+                let draw = drawn
+                    .iter()
+                    .find(|draw| draw.text() == text)
+                    .unwrap_or_else(|| panic!("找不到 {text:?}，实际绘制内容为 {drawn:?}"));
+                assert!(draw.visible() && draw.bounds().right() <= width, "{draw:?}");
+                if text == right {
+                    assert!(draw.bounds().size.height > px(20.), "{draw:?}");
+                }
+            }
+            let code_lines: Vec<_> = drawn
+                .iter()
+                .filter(|draw| code.contains(draw.text()))
+                .collect();
+            assert!(code_lines.len() > 1);
+            assert_eq!(
+                code_lines
+                    .iter()
+                    .map(|draw| draw.text())
+                    .collect::<String>(),
+                code
+            );
+            assert!(code_lines
+                .iter()
+                .all(|draw| draw.visible() && draw.bounds().right() <= width));
+        });
+    }
 }
 
 #[test]
-fn markdown_opens_web_links_and_files_within_the_workspace() {
+fn markdown_routes_external_links_and_resolves_existing_local_files_and_directories() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
     fs::write(workspace.join("设计 说明.md"), "").unwrap();
     fs::write(temp.path().join("outside.md"), "").unwrap();
-    let opened = link_target(
-        "%E8%AE%BE%E8%AE%A1%20%E8%AF%B4%E6%98%8E.md",
-        Some(&workspace),
-    )
-    .unwrap();
+    let inside = workspace.join("设计 说明.md");
+    let outside = temp.path().join("outside.md");
+    let file_url = url::Url::from_file_path(&outside).unwrap();
+    for (href, base, expected, anchor) in [
+        (
+            "%E8%AE%BE%E8%AE%A1%20%E8%AF%B4%E6%98%8E.md#L10-L20".to_owned(),
+            Some(workspace.as_path()),
+            &inside,
+            Some("L10-L20"),
+        ),
+        (
+            "设计 说明.md:12:8".to_owned(),
+            Some(workspace.as_path()),
+            &inside,
+            Some("L12C8"),
+        ),
+        (format!("{file_url}#L5C3"), None, &outside, Some("L5C3")),
+        (
+            "../outside.md".to_owned(),
+            Some(workspace.as_path()),
+            &outside,
+            None,
+        ),
+        (
+            "outside.md:13".to_owned(),
+            Some(temp.path()),
+            &outside,
+            Some("L13"),
+        ),
+        (workspace.display().to_string(), None, &workspace, None),
+    ] {
+        assert_eq!(
+            link_target(&href, base),
+            Some(LinkTarget::Local(
+                expected.clone(),
+                anchor.map(str::to_owned)
+            )),
+            "{href}"
+        );
+    }
+    for href in [
+        "javascript:void(0)",
+        "missing.md",
+        "#L10",
+        "file://remote/example",
+    ] {
+        assert!(link_target(href, Some(&workspace)).is_none(), "{href}");
+    }
+    for href in [
+        "https://example.com",
+        "http://example.com",
+        "mailto:team@example.com",
+    ] {
+        assert!(matches!(
+            link_target(href, None),
+            Some(LinkTarget::External(_))
+        ));
+    }
+    let literal = workspace.join("改动?#.rs");
+    fs::write(&literal, "").unwrap();
     assert_eq!(
-        opened.to_file_path().unwrap(),
-        workspace.canonicalize().unwrap().join("设计 说明.md")
+        changed_file_target("改动?#.rs", Some(&workspace)),
+        Some(literal)
     );
-    assert!(link_target("../outside.md", Some(&workspace)).is_none());
-    assert!(link_target("javascript:void(0)", Some(&workspace)).is_none());
-    assert!(link_target("https://example.com", None).is_some());
+    assert_eq!(changed_file_target("missing.md", Some(&workspace)), None);
 }
 
 #[test]
@@ -343,6 +470,8 @@ fn saved_visualize_directive_renders_a_card_and_copies_the_html_fragment(cx: &mu
             path: directory.path().into(),
             access_mode: AccessMode::ReadOnly,
             default_runner: None,
+            group_id: None,
+            sort_order: 0,
         })
         .unwrap();
     let session = Session {
@@ -359,6 +488,7 @@ fn saved_visualize_directive_renders_a_card_and_copies_the_html_fragment(cx: &mu
         unread: false,
         created_at_ms: 0,
         updated_at_ms: 0,
+        last_attention_at_ms: None,
     };
     store.create_session(&session).unwrap();
     store.append_event(&SessionEvent {

@@ -17,4 +17,16 @@ pub struct Workspace {
     pub path: PathBuf,
     pub access_mode: AccessMode,
     pub default_runner: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub sort_order: i64,
+}
+
+/// 工作区侧栏中的单层分组。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGroup {
+    pub id: String,
+    pub name: String,
+    pub sort_order: i64,
 }

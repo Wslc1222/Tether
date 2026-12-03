@@ -1,0 +1,218 @@
+package xyz.tether.mobile
+
+import java.net.URI
+import java.net.URLDecoder
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonTransformingSerializer
+import kotlinx.serialization.json.jsonObject
+
+val WireJson = Json { ignoreUnknownKeys = true }
+
+class PairingRequest private constructor(
+    val relay: String,
+    val hostId: String,
+    val code: String,
+    val name: String?,
+    val access: String?,
+) {
+    companion object {
+        private val hostPattern = Regex("[A-Za-z0-9_-]{6,64}")
+        private val codePattern = Regex("[A-Za-z0-9]{6,8}")
+
+        fun parse(value: String): PairingRequest {
+            val uri = runCatching { URI(value.trim()) }.getOrNull()
+            require(
+                uri != null && uri.scheme.equals("tether", ignoreCase = true) &&
+                    uri.rawAuthority.equals("pair", ignoreCase = true) &&
+                    uri.rawPath.isNullOrEmpty() && uri.rawFragment == null,
+            ) { "配对链接应以 tether://pair? 开头" }
+            val params = mutableMapOf<String, String>()
+            for (param in uri.rawQuery.orEmpty().split('&').filter(String::isNotEmpty)) {
+                val parts = param.split('=', limit = 2)
+                require(parts.size == 2) { "配对链接参数格式无效" }
+                val key = URLDecoder.decode(parts[0], "UTF-8")
+                require(key.isNotEmpty() && key !in params) { "配对链接包含无效或重复的参数" }
+                params[key] = URLDecoder.decode(parts[1], "UTF-8")
+            }
+            return manual(
+                params["relay"].orEmpty(),
+                params["host_id"].orEmpty(),
+                params["code"].orEmpty(),
+                params["name"],
+                params["access"],
+            )
+        }
+
+        fun manual(
+            relay: String,
+            hostId: String,
+            code: String,
+            name: String? = null,
+            access: String? = null,
+        ): PairingRequest {
+            val root = relay.trim().removeSuffix("/")
+            val uri = runCatching { URI(root) }.getOrNull()
+            val scheme = uri?.scheme?.lowercase()
+            require(
+                uri != null && (scheme == "wss" || scheme == "ws") &&
+                    uri.host != null && uri.rawUserInfo == null && uri.rawQuery == null &&
+                    uri.rawFragment == null && uri.rawPath.isNullOrEmpty() &&
+                    (uri.port == -1 || uri.port in 1..65535),
+            ) { "请输入 wss:// 或 ws:// 开头的中继根地址" }
+            val id = hostId.trim()
+            val validatedCode = code.trim()
+            require(hostPattern.matches(id)) { "主机 ID 需要 6–64 位字母、数字、下划线或连字符" }
+            require(codePattern.matches(validatedCode)) { "配对码需要 6–8 位字母或数字" }
+            return PairingRequest(
+                scheme + root.substring(uri.scheme.length),
+                id,
+                validatedCode,
+                name?.trim()?.takeIf(String::isNotEmpty),
+                access?.takeIf(String::isNotEmpty),
+            )
+        }
+    }
+}
+
+@Serializable
+sealed interface RelayFrame {
+    @Serializable
+    @SerialName("relay.ping")
+    data class Ping(val ts: Long) : RelayFrame
+
+    @Serializable
+    @SerialName("relay.pong")
+    data class Pong(val ts: Long, @SerialName("relay_ts") val relayTs: Long) : RelayFrame
+
+    @Serializable
+    @SerialName("relay.host_status")
+    data class HostStatus(@SerialName("host_id") val hostId: String, val online: Boolean) : RelayFrame
+
+    @Serializable
+    @SerialName("relay.host_ready")
+    data class HostReady(@SerialName("host_id") val hostId: String) : RelayFrame
+
+    @Serializable
+    @SerialName("relay.client_connected")
+    data class ClientConnected(@SerialName("conn_id") val connId: String) : RelayFrame
+
+    @Serializable
+    @SerialName("relay.client_disconnected")
+    data class ClientDisconnected(@SerialName("conn_id") val connId: String) : RelayFrame
+
+    @Serializable
+    @SerialName("relay.forward")
+    data class Forward(val payload: AppFrame, @SerialName("conn_id") val connId: String? = null) : RelayFrame
+
+    @Serializable
+    @SerialName("relay.broadcast")
+    data class Broadcast(val payload: AppFrame, @SerialName("conn_ids") val connIds: List<String>? = null) : RelayFrame
+}
+
+@Serializable
+sealed interface AppFrame {
+    @Serializable
+    @SerialName("auth.pair")
+    data class Pair(
+        @SerialName("pair_code") val pairCode: String,
+        @SerialName("device_id") val deviceId: String,
+        @SerialName("device_name") val deviceName: String,
+    ) : AppFrame
+
+    @Serializable
+    @SerialName("auth.paired")
+    data class Paired(
+        @SerialName("device_id") val deviceId: String,
+        @SerialName("device_token") val deviceToken: String,
+        @SerialName("host_info") val hostInfo: HostInfo,
+    ) : AppFrame
+
+    @Serializable
+    @SerialName("auth.hello")
+    data class Hello(
+        @SerialName("device_id") val deviceId: String,
+        @SerialName("device_token") val deviceToken: String,
+        @SerialName("since_seq") val sinceSeq: Long,
+    ) : AppFrame
+
+    @Serializable
+    @SerialName("auth.ok")
+    data class Ok(
+        @SerialName("host_info") val hostInfo: HostInfo,
+        @SerialName("latest_seq") val latestSeq: Long,
+        val snapshot: Snapshot,
+        @SerialName("missed_events")
+        @Serializable(with = MissedEventsSerializer::class)
+        val missedEvents: List<Event> = emptyList(),
+    ) : AppFrame
+
+    @Serializable
+    @SerialName("auth.error")
+    data class AuthError(val code: String, val message: String) : AppFrame
+
+    @Serializable
+    @SerialName("rpc.req")
+    data class RpcRequest(val id: String, val method: String, val params: JsonObject) : AppFrame
+
+    @Serializable
+    @SerialName("rpc.res")
+    data class RpcResponse(
+        val id: String,
+        val ok: Boolean,
+        val result: JsonElement? = null,
+        val error: RpcError? = null,
+    ) : AppFrame
+
+    @Serializable
+    @SerialName("event")
+    data class Event(val seq: Long, val event: String, val data: JsonObject) : AppFrame {
+        val payload: EventPayload by lazy(LazyThreadSafetyMode.NONE) {
+            when (event) {
+                "core.session_updated" -> deserializeData<SessionUpdated>()
+                "core.session_deleted" -> deserializeData<SessionDeleted>()
+                "core.session_event" -> deserializeData<SessionEventAppended>()
+                "core.usage_updated" -> deserializeData<UsageUpdated>()
+                "core.account_updated" -> deserializeData<AccountUpdated>()
+                "core.runners_updated" -> deserializeData<RunnersUpdated>()
+                "core.workspace_changed" -> deserializeData<WorkspaceChanged>()
+                "core.approval_updated" -> deserializeData<ApprovalUpdated>()
+                "core.question_updated" -> deserializeData<QuestionUpdated>()
+                "brains.status_changed" -> deserializeData<BrainStatusChanged>()
+                // Queue updates have no Android surface. Their sequences still advance the cursor.
+                else -> EventPayload.Ignored
+            }
+        }
+
+        private inline fun <reified T : EventPayload> deserializeData(): T =
+            WireJson.decodeFromJsonElement(kotlinx.serialization.serializer(), data)
+
+        inline fun <reified T : EventPayload> decodeData(): T = payload as T
+    }
+}
+
+object MissedEventsSerializer : JsonTransformingSerializer<List<AppFrame.Event>>(
+    ListSerializer(AppFrame.Event.serializer()),
+) {
+    override fun transformSerialize(element: JsonElement): JsonElement = JsonArray(
+        (element as JsonArray).map { JsonObject(mapOf("type" to JsonPrimitive("event")) + it.jsonObject) },
+    )
+}
+
+@Serializable
+data class RpcError(val code: String, val message: String)
+
+@Serializable
+data class HostInfo(
+    @SerialName("host_id") val hostId: String,
+    @SerialName("host_name") val hostName: String,
+    @SerialName("os_version") val osVersion: String = "",
+    @SerialName("tether_version") val tetherVersion: String = "",
+    val transport: String = "自建中继",
+)

@@ -380,6 +380,7 @@ fn test_session(id: &str, workspace_id: &str) -> Session {
         unread: false,
         created_at_ms: 1,
         updated_at_ms: 2,
+        last_attention_at_ms: None,
     }
 }
 
@@ -862,6 +863,117 @@ async fn start_session_prefills_defaults_only_when_compatible_with_the_selected_
 }
 
 #[tokio::test]
+async fn list_session_changes_returns_paginated_deltas_and_tombstones() {
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let ws_a = runtime
+        .add_workspace(first_dir.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let ws_b = runtime
+        .add_workspace(second_dir.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let (started, _calls) = async_mpsc::unbounded_channel();
+    runtime.register_runner(Arc::new(MockRunner {
+        id: "synthetic",
+        started,
+    }));
+    let handler = TetherMcp::new(runtime.clone(), "synthetic-brain");
+
+    let s1 = runtime
+        .create_session(&ws_a.id, "synthetic", SessionOrigin::Local, "任务一", None, None)
+        .unwrap();
+    let s2 = runtime
+        .create_session(&ws_b.id, "synthetic", SessionOrigin::Local, "任务二", None, None)
+        .unwrap();
+
+    let first_page = handler
+        .list_session_changes(Parameters(ListSessionChanges {
+            cursor: None,
+            limit: Some(1),
+            workspace_id: None,
+        }))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(first_page["has_more"], true);
+    assert_eq!(first_page["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(first_page["changes"][0]["kind"], "created");
+    assert_eq!(first_page["changes"][0]["session_id"], s1.id);
+    assert_eq!(first_page["changes"][0]["session"]["title"], "任务一");
+
+    let cursor1 = first_page["next_cursor"].as_u64().unwrap();
+    let second_page = handler
+        .list_session_changes(Parameters(ListSessionChanges {
+            cursor: Some(cursor1),
+            limit: Some(10),
+            workspace_id: None,
+        }))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(second_page["has_more"], false);
+    assert_eq!(second_page["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(second_page["changes"][0]["session_id"], s2.id);
+
+    let cursor2 = second_page["next_cursor"].as_u64().unwrap();
+    runtime
+        .update_session(
+            &s1.id,
+            tether_core::SessionUpdate {
+                title: Some("任务一（已更新）".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    runtime.delete_session(&s2.id).unwrap();
+
+    let ws_a_delta = handler
+        .list_session_changes(Parameters(ListSessionChanges {
+            cursor: Some(cursor2),
+            limit: Some(10),
+            workspace_id: Some(ws_a.id.clone()),
+        }))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(ws_a_delta["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(ws_a_delta["changes"][0]["kind"], "updated");
+    assert_eq!(ws_a_delta["changes"][0]["session"]["title"], "任务一（已更新）");
+
+    let all_delta = handler
+        .list_session_changes(Parameters(ListSessionChanges {
+            cursor: Some(cursor2),
+            limit: Some(10),
+            workspace_id: None,
+        }))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(all_delta["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(all_delta["changes"][1]["kind"], "deleted");
+    assert_eq!(all_delta["changes"][1]["session_id"], s2.id);
+    assert!(all_delta["changes"][1]["session"].is_null());
+
+    let caught_up = handler
+        .list_session_changes(Parameters(ListSessionChanges {
+            cursor: all_delta["next_cursor"].as_u64(),
+            limit: Some(10),
+            workspace_id: None,
+        }))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert!(caught_up["changes"].as_array().unwrap().is_empty());
+    assert_eq!(caught_up["has_more"], false);
+}
+
+#[tokio::test]
 async fn streamable_http_runs_a_brain_session_and_local_user_resumes_it() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = Workspace {
@@ -870,6 +982,8 @@ async fn streamable_http_runs_a_brain_session_and_local_user_resumes_it() {
         path: directory.path().canonicalize().unwrap(),
         access_mode: AccessMode::ReadOnly,
         default_runner: Some("preferred".into()),
+        group_id: None,
+        sort_order: 0,
     };
     let store = SqliteStore::open_in_memory().unwrap();
     store.create_workspace(&workspace).unwrap();
@@ -913,6 +1027,7 @@ async fn streamable_http_runs_a_brain_session_and_local_user_resumes_it() {
             "list_workspaces",
             "list_runners",
             "list_sessions",
+            "list_session_changes",
             "start_session",
             "send_message",
             "get_request_result",

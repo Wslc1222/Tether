@@ -1,0 +1,47 @@
+protocol_version = 3
+id = "task-board"
+name = "任务面板"
+version = "1.0.0"
+entry = "python3 main.py"
+description = "面向大脑与本地协作的任务看板，支持 MCP 增删改查、看板/列表双视图切换与一键跳转关联会话。"
+icon = "square-kanban"
+activation = "startup"
+subscribe = ["sessions", "workspaces"]
+slots = ["left_sidebar", "main_view"]
+
+[entries.rail]
+icon = "square-kanban"
+label = "任务面板"
+target = "main_view"
+sidebar_mode = "plugin"
+
+[mcp]
+targets = ["brains", "runners"]
+
+[[settings]]
+key = "default_view"
+kind = "select"
+label = "默认视图模式"
+description = "启动任务面板时默认展示看板视图或 Linear 风格分组列表。"
+default = "kanban"
+
+[[settings.options]]
+value = "kanban"
+label = "看板视图（四列）"
+
+[[settings.options]]
+value = "list"
+label = "分组列表（Linear 风格）"
+
+[[settings]]
+key = "show_rail_badge"
+kind = "boolean"
+label = "在左侧导航栏显示活跃任务角标"
+description = "统计「进行中」与「待确认」任务数量并展示在左侧栏图标上。"
+default = true
+
+[[settings]]
+key = "confirm_clear_done"
+kind = "boolean"
+label = "清理已完成任务前弹出确认框"
+default = true

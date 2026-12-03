@@ -4,14 +4,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
 use tether_core::{
     AccountState, AgentRunner, ApprovalDecision, CancellationToken, RunnerAccountInfo,
     RunnerApprovalRequest, RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
-    RunnerQuestionRequest, RunnerRequest, RunnerSteer, SessionEventKind, SessionUsage,
-    TetherRuntime, UserQuestionAnswer, UserQuestionResponse,
+    RunnerQuestionRequest, RunnerRequest, RunnerSlashCommand, RunnerSlashInvocation, RunnerSteer,
+    SessionEventKind, SessionUsage, TetherRuntime, UserQuestionAnswer, UserQuestionResponse,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +108,8 @@ impl RegisteredRunners {
                 id: format!("{}.{}", manifest.id, spec.id),
                 spec: spec.clone(),
                 bridge: bridge.clone(),
+                detected_commands: Mutex::default(),
+                workspace_commands: Mutex::default(),
             });
             let initial = runner.fallback_info(true);
             runtime.register_available_runner(runner.clone(), initial);
@@ -157,6 +160,8 @@ struct PluginRunner {
     id: String,
     spec: PluginRunnerSpec,
     bridge: Arc<Bridge>,
+    detected_commands: Mutex<Vec<RunnerSlashCommand>>,
+    workspace_commands: Mutex<HashMap<PathBuf, Vec<RunnerSlashCommand>>>,
 }
 
 impl PluginRunner {
@@ -213,12 +218,76 @@ impl AgentRunner for PluginRunner {
             json!({ "runner_id": self.id }),
             Duration::from_secs(3),
         ) {
-            if let Ok(mut info) = serde_json::from_value::<RunnerInfo>(value) {
+            #[derive(Deserialize)]
+            struct Detection {
+                #[serde(flatten)]
+                info: RunnerInfo,
+                #[serde(default)]
+                commands: Vec<RunnerSlashCommand>,
+            }
+            if let Ok(Detection { mut info, commands }) = serde_json::from_value(value) {
+                *self.detected_commands.lock().unwrap() = commands;
                 info.id = self.id.clone();
                 return info;
             }
         }
         self.fallback_info(true)
+    }
+
+    fn list_commands(
+        &self,
+        workspace: &Path,
+        external_session_id: Option<&str>,
+    ) -> Vec<RunnerSlashCommand> {
+        let detected = self.detected_commands.lock().unwrap().clone();
+        let mut commands = BTreeMap::new();
+        for command in self.spec.commands.iter().cloned().chain(detected) {
+            if RunnerSlashCommand::valid_name(&command.name) && !command.source.trim().is_empty() {
+                commands.insert(command.name.clone(), command);
+            }
+        }
+        if self.spec.supports_commands {
+            let mut params = json!({"runner_id": self.id, "workspace_path": workspace});
+            if let Some(id) = external_session_id {
+                params["external_session_id"] = json!(id);
+            }
+            if let Ok(value) = self.bridge.rpc.blocking_call(
+                "runner.list_commands",
+                params,
+                Duration::from_secs(3),
+            ) {
+                if let Ok(dynamic) = serde_json::from_value::<Vec<RunnerSlashCommand>>(value) {
+                    for command in dynamic {
+                        if RunnerSlashCommand::valid_name(&command.name)
+                            && !command.source.trim().is_empty()
+                        {
+                            commands.insert(command.name.clone(), command);
+                        }
+                    }
+                }
+            }
+        }
+        let commands: Vec<_> = commands.into_values().collect();
+        self.workspace_commands
+            .lock()
+            .unwrap()
+            .insert(workspace.to_path_buf(), commands.clone());
+        commands
+    }
+
+    fn command_needs_new_turn(&self, workspace: &Path, prompt: &str) -> bool {
+        let detected = self.detected_commands.lock().unwrap();
+        let workspace_commands = self.workspace_commands.lock().unwrap();
+        let commands = self
+            .spec
+            .commands
+            .iter()
+            .chain(detected.iter())
+            .chain(workspace_commands.get(workspace).into_iter().flatten());
+        RunnerSlashInvocation::find(prompt, |name| {
+            commands.clone().any(|command| command.name == name)
+        })
+        .is_some()
     }
 
     fn probe_account(&self) -> Option<RunnerAccountInfo> {
@@ -323,13 +392,25 @@ impl AgentRunner for PluginRunner {
                 .map_err(|_| disconnected())
         };
         let mut run = || {
+            let mut payload = json!(request);
+            if RunnerSlashInvocation::find(&request.prompt, |_| true).is_some() {
+                let commands = self.list_commands(
+                    &request.workspace_path,
+                    request.external_session_id.as_deref(),
+                );
+                if let Some(command) = RunnerSlashInvocation::find(&request.prompt, |name| {
+                    commands.iter().any(|command| command.name == name)
+                }) {
+                    payload["slash_command"] = json!(command);
+                }
+            }
             self.bridge
                 .rpc
                 .blocking_notify(
                     "runner.run_turn",
                     json!({
                         "runner_id": self.id,
-                        "request": request,
+                        "request": payload,
                     }),
                 )
                 .map_err(|_| disconnected())?;

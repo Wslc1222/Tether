@@ -39,6 +39,9 @@ pub struct Session {
     pub unread: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// 最近完成、失败或出现待处理控制请求的侧栏排序时间。
+    #[serde(default)]
+    pub last_attention_at_ms: Option<i64>,
 }
 
 impl Session {
@@ -65,8 +68,40 @@ impl Session {
             unread: false,
             created_at_ms: now,
             updated_at_ms: now,
+            last_attention_at_ms: None,
         }
     }
+}
+
+/// 会话变更类型（供远程大脑增量同步）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionChangeKind {
+    Created,
+    Updated,
+    Deleted,
+}
+
+/// 单条会话增量变更记录（按会话聚合到最新序号）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionChange {
+    pub cursor: u64,
+    pub kind: SessionChangeKind,
+    pub session_id: String,
+    pub workspace_id: String,
+    pub changed_at_ms: i64,
+    pub latest_request_id: Option<String>,
+    pub session: Option<Session>,
+}
+
+/// 会话增量同步分页结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionChangesPage {
+    pub cursor: u64,
+    pub next_cursor: u64,
+    pub latest_cursor: u64,
+    pub has_more: bool,
+    pub changes: Vec<SessionChange>,
 }
 
 pub fn is_local_prompt_sender(sender: &str) -> bool {
