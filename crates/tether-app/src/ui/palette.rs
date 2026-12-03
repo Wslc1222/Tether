@@ -179,7 +179,7 @@ impl Palette {
         self.text_secondary.opacity(0.10)
     }
 
-    fn apply(self, cx: &mut App) {
+    pub(super) fn apply(self, cx: &mut App) {
         Theme::update(cx, |theme| {
             theme.radius = px(8.);
             theme.background = self.canvas_bg;
@@ -227,6 +227,24 @@ impl Palette {
             theme.link = self.accent;
             theme.link_hover = theme.primary_hover;
             theme.link_active = theme.primary_active;
+            theme.tab_bar = if self.is_dark {
+                self.sidebar_bg
+            } else {
+                self.inset_bg
+            };
+            theme.tab_bar_segmented = if self.is_dark {
+                self.canvas_bg
+            } else {
+                self.inset_bg
+            };
+            theme.tab = self.soft_bg;
+            theme.tab_foreground = self.text_secondary;
+            theme.tab_active = if self.is_dark {
+                rgb(0x424957).into()
+            } else {
+                self.surface_bg
+            };
+            theme.tab_active_foreground = self.text_primary;
             theme.success = self.status_ok;
             theme.success_foreground = self.accent_foreground;
             theme.info = self.accent;
@@ -399,17 +417,34 @@ mod tests {
                     };
                     0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
                 };
+                let contrast = |first, second| {
+                    let (first, second) = (luminance(first), luminance(second));
+                    (first.max(second) + 0.05) / (first.min(second) + 0.05)
+                };
                 for (text, background) in [
                     (palette.text_primary, palette.canvas_bg),
                     (palette.text_secondary, palette.surface_bg),
                     (palette.text_secondary, palette.sidebar_bg),
                     (palette.accent, palette.canvas_bg),
                     (palette.accent_foreground, palette.accent),
+                    (theme.tab_foreground, theme.tab),
+                    (theme.tab_foreground, theme.tab_bar),
+                    (theme.tab_foreground, theme.tab_bar_segmented),
+                    (theme.tab_active_foreground, theme.tab_active),
+                    (
+                        theme.tab_active_foreground,
+                        theme.tab_bar_segmented.blend(palette.hover()),
+                    ),
                 ] {
-                    let (text, background) = (luminance(text), luminance(background));
-                    let contrast = (text.max(background) + 0.05) / (text.min(background) + 0.05);
-                    assert!(contrast >= 4.5, "{mode:?}: {contrast}");
+                    let ratio = contrast(text, background);
+                    assert!(ratio >= 4.5, "{mode:?}: {ratio}");
                 }
+                let track = theme.tab_bar_segmented;
+                let indicator = theme.tab_active;
+                let edge = indicator.blend(theme.tab_foreground.opacity(0.8));
+                assert!(luminance(indicator) > luminance(track));
+                assert!(contrast(edge, track) >= 3., "{mode:?}: 分段选中态描边");
+                assert!(contrast(theme.tab_active, theme.tab_bar) >= 1.1);
             }
         });
     }

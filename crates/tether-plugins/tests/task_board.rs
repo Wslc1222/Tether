@@ -11,8 +11,8 @@ use tether_core::{
 };
 use tether_plugins::{
     settings::{MemorySecretStore, PluginSettingsStore},
-    BridgeFuture, HostBridge, PluginChange, PluginHost, PluginHostEvent, PluginSlot, PluginState,
-    RpcFrame,
+    BridgeFuture, HostBridge, PluginAppState, PluginChange, PluginHost, PluginHostEvent,
+    PluginSlot, PluginState, RpcFrame,
 };
 use tokio::{sync::broadcast, time::timeout};
 
@@ -56,6 +56,16 @@ impl HostBridge for RecordingBridge {
 
 fn plugins_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")
+}
+
+fn objects(value: &Value) -> Box<dyn Iterator<Item = &Value> + '_> {
+    match value {
+        Value::Object(fields) => {
+            Box::new(std::iter::once(value).chain(fields.values().flat_map(objects)))
+        }
+        Value::Array(items) => Box::new(items.iter().flat_map(objects)),
+        _ => Box::new(std::iter::empty()),
+    }
 }
 
 async fn wait_for_change(
@@ -127,7 +137,10 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
 
     let mut changes = host.subscribe();
     host.start_plugin(TASK_BOARD).await.unwrap();
-    wait_for_change(&mut changes, |c| *c == PluginChange::Render(PluginSlot::MainView)).await;
+    wait_for_change(&mut changes, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
 
     // 1. 验证大脑与执行器双目标均已注册全部 MCP 工具与资源
     for target in [ToolTarget::Brains, ToolTarget::Runners] {
@@ -159,9 +172,12 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         json!({ "title": "旧版标题字段" }),
     ] {
         assert!(
-            (create.call)("dot".into(), serde_json::from_value(rejected.clone()).unwrap())
-                .await
-                .is_err(),
+            (create.call)(
+                "dot".into(),
+                serde_json::from_value(rejected.clone()).unwrap()
+            )
+            .await
+            .is_err(),
             "create_task 应拒绝 {rejected}"
         );
     }
@@ -189,7 +205,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     assert_eq!(created_data["task"]["session"]["title"], "修复登录状态机");
     assert_eq!(created_data["counts"]["todo"], 1);
 
-    // 推进到进行中，验证活跃角标
+    // 进入面板前，创建和更新分别累加一次未读。
     let update = runtime
         .brain_tools
         .get_for(ToolTarget::Brains, "task-board.update_task")
@@ -205,19 +221,39 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     .await
     .unwrap();
 
-    wait_for_change(&mut changes, |c| *c == PluginChange::Render(PluginSlot::MainView)).await;
-    wait_for_change(&mut changes, |c| *c == PluginChange::Render(PluginSlot::MainView)).await;
+    wait_for_change(&mut changes, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
+    wait_for_change(&mut changes, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
     let snap = host.snapshot(TASK_BOARD).unwrap();
-    assert_eq!(snap.rail_badge.unwrap().count, 1);
+    assert_eq!(snap.rail_badge.unwrap().count, 2);
     let main_json = serde_json::to_value(&snap.views[&PluginSlot::MainView]).unwrap();
-    assert!(main_json.to_string().contains("重构 OAuth 回调超时重试与状态清理"));
+    assert!(main_json
+        .to_string()
+        .contains("重构 OAuth 回调超时重试与状态清理"));
     assert!(main_json.to_string().contains("修复登录状态机"));
 
     // 3. 验证实时会话状态更新只展示徽标、不擅自修改任务所在列
     let mut completed_session = session.clone();
     completed_session.status = SessionStatus::Completed;
     host.push_runtime_event(RuntimeEvent::SessionUpserted(completed_session));
-    wait_for_change(&mut changes, |c| *c == PluginChange::Render(PluginSlot::MainView)).await;
+    wait_for_change(&mut changes, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
+    assert_eq!(
+        host.snapshot(TASK_BOARD).unwrap().rail_badge.unwrap().count,
+        3
+    );
+
+    host.set_slot_visible(TASK_BOARD, PluginSlot::MainView, true)
+        .unwrap();
+    wait_for_change(&mut changes, |c| *c == PluginChange::Badge).await;
+    assert!(host.snapshot(TASK_BOARD).unwrap().rail_badge.is_none());
 
     let get = runtime
         .brain_tools
@@ -248,9 +284,24 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     assert_eq!(updated_data["task"]["status"], "done");
     assert_eq!(updated_data["counts"]["done"], 1);
     assert_eq!(updated_data["counts"]["active"], 0);
-    wait_for_change(&mut changes, |c| *c == PluginChange::Render(PluginSlot::MainView)).await;
+    wait_for_change(&mut changes, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
+    let board =
+        serde_json::to_value(&host.snapshot(TASK_BOARD).unwrap().views[&PluginSlot::MainView])
+            .unwrap();
+    let card_badge = objects(&board)
+        .find(|node| node["action_id"] == "open_session")
+        .expect("看板上的关联会话徽章");
+    assert_eq!(card_badge["kind"], "badge");
+    assert_eq!(card_badge["payload"]["session_id"], session.id);
+    let workspace_badge = objects(&board)
+        .find(|node| node["kind"] == "badge" && node["tooltip"] == "demo-repo")
+        .expect("看板上的工作区徽章");
+    assert_eq!(workspace_badge["label"], "demo-repo");
 
-    // 5. 切到列表视图，点击已完成任务直接触发 app.navigate 跳转会话
+    // 5. 点击已完成任务后显示选中条，只有会话徽章触发跳转。
     host.dispatch_action_from(
         TASK_BOARD,
         "set_view",
@@ -260,18 +311,67 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     )
     .await
     .unwrap();
-    wait_for_change(&mut changes, |c| *c == PluginChange::Render(PluginSlot::MainView)).await;
-
-    let list_json =
-        serde_json::to_value(&host.snapshot(TASK_BOARD).unwrap().views[&PluginSlot::MainView])
-            .unwrap();
-    assert!(list_json.to_string().contains("跳转会话 ↗"));
+    wait_for_change(&mut changes, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
 
     bridge.take_calls();
     host.dispatch_action_from(
         TASK_BOARD,
         "select_task",
         json!({ "task_id": task_id }),
+        "slot",
+        Some(PluginSlot::MainView),
+    )
+    .await
+    .unwrap();
+    wait_for_change(&mut changes, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
+    assert!(bridge.take_calls().is_empty());
+    let list_json =
+        serde_json::to_value(&host.snapshot(TASK_BOARD).unwrap().views[&PluginSlot::MainView])
+            .unwrap();
+    let selected = objects(&list_json)
+        .find(|node| node["key"] == format!("selected-detail-{task_id}"))
+        .unwrap();
+    let session_badge = objects(selected)
+        .find(|node| node["action_id"] == "open_session")
+        .unwrap();
+    assert_eq!(session_badge["kind"], "badge");
+    assert_eq!(session_badge["icon"], "external-link");
+    assert_eq!(session_badge["tooltip"], "点击跳转到关联会话");
+    let status = objects(selected)
+        .find(|node| node["action_id"] == "change_selected_status")
+        .unwrap();
+    assert_eq!(status["kind"], "select");
+    assert_eq!(status["selected"], "done");
+    assert!(objects(&list_json).any(|node| node["kind"] == "scroll" && node["grow"] == true));
+    assert!(objects(&list_json).all(|node| node["tone"] != "brain" && node["label"] != "dot"));
+    assert!(objects(&list_json)
+        .filter_map(|node| node["subtitle"].as_str())
+        .all(|subtitle| !subtitle.contains("dot")));
+    for (action, icon, label) in [
+        ("edit_task", "pencil", "编辑"),
+        ("delete_task", "trash-2", "删除"),
+    ] {
+        let button = objects(selected)
+            .find(|node| node["action_id"] == action)
+            .unwrap();
+        assert_eq!(button["kind"], "button");
+        assert_eq!(button["icon"], icon);
+        assert_eq!(button["label"], label);
+        assert_eq!(button["icon_only"], true);
+        assert_eq!(button["tone"], "ghost");
+        assert_eq!(button["size"], "xs");
+    }
+
+    host.dispatch_action_from(
+        TASK_BOARD,
+        "open_session",
+        session_badge["payload"].clone(),
         "slot",
         Some(PluginSlot::MainView),
     )
@@ -294,7 +394,31 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         }
     })
     .await
-    .expect("点击已完成任务未触发 app.navigate 跳转会话");
+    .expect("点击会话徽章未触发 app.navigate");
+
+    host.dispatch_action_from(
+        TASK_BOARD,
+        "change_selected_status",
+        json!({ "value": "needs_input" }),
+        "slot",
+        Some(PluginSlot::MainView),
+    )
+    .await
+    .unwrap();
+    wait_for_change(&mut changes, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
+    let after_select = (get.call)(
+        "dot".into(),
+        serde_json::from_value(json!({ "task_id": task_id })).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        after_select.structured.unwrap()["task"]["status"],
+        "needs_input"
+    );
 
     // 6. 验证新建弹窗只包含 content + workspace_id（不暴露负责方/关联会话/标签/状态）
     bridge.take_calls();
@@ -304,7 +428,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         "new_task",
         json!(null),
         "slot",
-        Some(PluginSlot::LeftSidebar),
+        Some(PluginSlot::MainView),
     )
     .await
     .unwrap();
@@ -348,7 +472,10 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     )
     .await
     .unwrap();
-    wait_for_change(&mut changes, |c| *c == PluginChange::Render(PluginSlot::MainView)).await;
+    wait_for_change(&mut changes, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
     let after_edit = (get.call)(
         "dot".into(),
         serde_json::from_value(json!({ "task_id": task_id })).unwrap(),
@@ -374,6 +501,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
 
     let store_path = data_dir.join(TASK_BOARD).join("tasks.json");
     let persisted: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
+    assert_eq!(persisted["unread_count"], 0);
     assert_eq!(persisted["tasks"].as_array().unwrap().len(), 1);
     assert!(persisted["tasks"][0].get("events").is_none());
     assert!(persisted["tasks"][0].get("messages").is_none());
@@ -389,8 +517,14 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     );
     let mut changes2 = host2.subscribe();
     host2.start_plugin(TASK_BOARD).await.unwrap();
-    wait_for_change(&mut changes2, |c| *c == PluginChange::Render(PluginSlot::MainView)).await;
-    assert_eq!(host2.snapshot(TASK_BOARD).unwrap().state, PluginState::Running);
+    wait_for_change(&mut changes2, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
+    assert_eq!(
+        host2.snapshot(TASK_BOARD).unwrap().state,
+        PluginState::Running
+    );
     wait_for_tool(&runtime, ToolTarget::Brains, "task-board.list_tasks").await;
 
     let list = runtime
@@ -404,8 +538,23 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         .brain_tools
         .get_for(ToolTarget::Brains, "task-board.clear_completed")
         .unwrap();
-    let cleared = (clear.call)("dot".into(), Default::default()).await.unwrap();
+    let cleared = (clear.call)("dot".into(), Default::default())
+        .await
+        .unwrap();
     assert_eq!(cleared.structured.unwrap()["removed_count"], 1);
+    wait_for_change(&mut changes2, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
+    assert_eq!(
+        host2
+            .snapshot(TASK_BOARD)
+            .unwrap()
+            .rail_badge
+            .unwrap()
+            .count,
+        1
+    );
 
     let create2 = runtime
         .brain_tools
@@ -433,19 +582,123 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     .await
     .unwrap();
     assert_eq!(deleted.structured.unwrap()["deleted"], true);
+    for _ in 0..2 {
+        wait_for_change(&mut changes2, |c| {
+            *c == PluginChange::Render(PluginSlot::MainView)
+        })
+        .await;
+    }
+    assert_eq!(
+        host2
+            .snapshot(TASK_BOARD)
+            .unwrap()
+            .rail_badge
+            .unwrap()
+            .count,
+        3
+    );
+    host2.push_app_state(PluginAppState {
+        active_view: Some(format!("plugin:{TASK_BOARD}")),
+        ..Default::default()
+    });
+    wait_for_change(&mut changes2, |c| *c == PluginChange::Badge).await;
+    assert!(host2.snapshot(TASK_BOARD).unwrap().rail_badge.is_none());
 
     assert!(host2.stop_all().await.is_empty());
 }
 
-#[tokio::test]
-async fn task_board_frames_conform_to_v3_schema_and_handle_quick_add_and_deleted_session() {
-    let schema: Value = serde_json::from_str(include_str!(
+fn run_task_board(frames: &[Value], validator: &jsonschema::Validator) -> Vec<Value> {
+    use std::io::Write;
+
+    let mut child = std::process::Command::new("python3")
+        .arg(plugins_root().join("task-board/main.py"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let shutdown = json!({"event": "host.shutdown", "params": {}});
+        for frame in frames.iter().chain(std::iter::once(&shutdown)) {
+            validator.validate(frame).unwrap();
+            writeln!(stdin, "{frame}").unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let wire: Value = serde_json::from_str(line).unwrap();
+            serde_json::from_value::<RpcFrame>(wire.clone())
+                .unwrap_or_else(|err| panic!("帧无法解析为 v3 RpcFrame：{err}\n{wire}"));
+            validator
+                .validate(&wire)
+                .unwrap_or_else(|err| panic!("帧不符合 v3 Schema：{err}\n{wire}"));
+            assert_ne!(wire["event"], "app.log", "{wire}");
+            wire
+        })
+        .collect()
+}
+
+fn roots<'a>(frames: &'a [Value], slot: &'static str) -> impl Iterator<Item = &'a Value> {
+    frames
+        .iter()
+        .filter(move |frame| frame["event"] == "ui.render" && frame["params"]["slot"] == slot)
+        .map(|frame| &frame["params"]["root"])
+}
+
+fn lane<'a>(root: &'a Value, status: &str) -> &'a Value {
+    objects(root)
+        .find(|node| node["key"] == format!("kanban-col-{status}"))
+        .unwrap()
+}
+
+fn lane_task_ids<'a>(root: &'a Value, status: &str) -> Vec<&'a str> {
+    objects(lane(root, status))
+        .filter_map(|node| node["drag_payload"]["task_id"].as_str())
+        .collect()
+}
+
+#[test]
+fn task_board_wave_two_frames_and_lane_order_survive_restart() {
+    let manifest_schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-manifest-v3.schema.json"
+    ))
+    .unwrap();
+    let manifest: Value =
+        toml::from_str(include_str!("../../../plugins/task-board/plugin.toml")).unwrap();
+    jsonschema::draft202012::new(&manifest_schema)
+        .unwrap()
+        .validate(&manifest)
+        .unwrap();
+    assert_eq!(manifest["entries"]["rail"]["main_layout"], "fixed");
+
+    let schema = serde_json::from_str(include_str!(
         "../../../schemas/plugin-protocol-v3.schema.json"
     ))
     .unwrap();
     let validator = jsonschema::draft202012::new(&schema).unwrap();
-
     let temp = tempfile::tempdir().unwrap();
+    let store_path = temp.path().join("tasks.json");
+    let legacy_tasks = json!({
+        "schema_version": 1,
+        "tasks": [
+            {"id":"a","content":"待办 A","status":"todo","assignee":"dot","updated_at_ms":1},
+            {"id":"b","content":"进行中 B","status":"in_progress","updated_at_ms":2},
+            {"id":"c","content":"进行中 C","status":"in_progress","updated_at_ms":1},
+            {"id":"d","content":"待办 D","status":"todo","source":"mcp:隐藏来源","updated_at_ms":2},
+            {"id":"e","content":"待确认 E","status":"needs_input","session_id":"linked-session","updated_at_ms":1},
+            {"id":"f","content":"已完成 F","status":"done","session_id":"missing-session","updated_at_ms":1}
+        ]
+    });
+    fs::write(&store_path, legacy_tasks.to_string()).unwrap();
     let init = json!({
         "event": "host.init",
         "params": {
@@ -456,103 +709,212 @@ async fn task_board_frames_conform_to_v3_schema_and_handle_quick_add_and_deleted
             "data_dir": temp.path().to_string_lossy(),
             "cache_dir": temp.path().to_string_lossy(),
             "app": { "theme": "dark" },
-            "snapshot": { "workspaces": [], "sessions": [], "accounts": [], "runners": [] }
+            "snapshot": {
+                "workspaces": [],
+                "sessions": [{
+                    "id": "linked-session", "title": "关联合成会话", "workspace_id": "ws",
+                    "runner_id": "codex", "origin": {"type":"local"}, "has_brain_prompt": false,
+                    "status": "running", "unread": false, "created_at_ms": 1, "updated_at_ms": 1
+                }],
+                "accounts": [],
+                "runners": []
+            }
         }
     });
-    validator.validate(&init).unwrap();
+    let action = |id, payload: Value| {
+        json!({
+            "event": "ui.action",
+            "params": { "action_id": id, "source": "slot", "slot": "main_view", "payload": payload }
+        })
+    };
+    let drop = |task, status, before: Option<&str>| {
+        action(
+            "move_task_drop",
+            json!({
+                "drag": { "task_id": task },
+                "drop": { "status": status, "before_task_id": before }
+            }),
+        )
+    };
 
-    let mut child = std::process::Command::new("python3")
-        .arg(plugins_root().join("task-board/main.py"))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        use std::io::Write;
-        let mut stdin = child.stdin.take().unwrap();
-        writeln!(stdin, "{}", serde_json::to_string(&init).unwrap()).unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({
-                "event": "ui.action",
-                "params": {
-                    "action_id": "quick_add",
-                    "source": "slot",
-                    "slot": "main_view",
-                    "payload": { "value": "验证协议帧校验" }
-                }
-            })
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({
-                "event": "ui.action",
-                "params": {
-                    "action_id": "open_session",
-                    "source": "slot",
-                    "slot": "main_view",
-                    "payload": { "session_id": "missing-session" }
-                }
-            })
-        )
-        .unwrap();
-        writeln!(stdin, "{}", json!({"event": "host.shutdown", "params": {}})).unwrap();
-    }
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+    let frames = run_task_board(
+        &[
+            init.clone(),
+            drop("a", "in_progress", Some("c")),
+            drop("d", "in_progress", None),
+            drop("d", "in_progress", Some("b")),
+            drop("b", "in_progress", None),
+            drop("c", "in_progress", Some("c")),
+            action("quick_add", json!({"value":"验证协议帧校验"})),
+            action("filter_status", json!({"status":"in_progress"})),
+            action("filter_status", json!({"status":"all"})),
+            action("set_view", json!({"value":"list"})),
+            action("select_task", json!({"task_id":"f"})),
+            action("open_session", json!({"session_id":"linked-session"})),
+            action("open_session", json!({"session_id":"missing-session"})),
+        ],
+        &validator,
     );
 
-    let mut saw_register_tools = false;
-    let mut saw_register_resources = false;
-    let mut saw_missing_toast = false;
-    let mut saw_quick_added = false;
-    for line in output
-        .stdout
-        .split(|b| *b == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        let wire: Value = serde_json::from_slice(line).unwrap();
-        let parsed: RpcFrame = serde_json::from_value(wire.clone())
-            .unwrap_or_else(|err| panic!("帧无法解析为 v3 RpcFrame：{err}\n{wire}"));
-        let is_deep_main_view = wire.get("event").and_then(Value::as_str) == Some("ui.render")
-            && wire["params"]["slot"] == "main_view";
-        if is_deep_main_view {
-            serde_json::from_value::<tether_plugins::UiNode>(wire["params"]["root"].clone())
-                .unwrap_or_else(|err| panic!("main_view UiNode 无效：{err}\n{wire}"));
-        } else {
-            validator
-                .validate(&wire)
-                .unwrap_or_else(|err| panic!("帧不符合 v3 Schema：{err}\n{wire}"));
-        }
-        assert!(serde_json::to_value(&parsed).unwrap().is_object());
-        if wire.get("method").and_then(Value::as_str) == Some("mcp.register_tools") {
-            saw_register_tools = true;
-        }
-        if wire.get("method").and_then(Value::as_str) == Some("mcp.register_resources") {
-            saw_register_resources = true;
-        }
-        if wire.get("event").and_then(Value::as_str) == Some("app.toast")
-            && wire["params"]["message"]
+    for method in ["mcp.register_tools", "mcp.register_resources"] {
+        assert!(frames.iter().any(|frame| frame["method"] == method));
+    }
+    assert!(frames.iter().any(|frame| {
+        frame["event"] == "app.toast"
+            && frame["params"]["message"]
                 .as_str()
-                .is_some_and(|m| m.contains("已不存在"))
-        {
-            saw_missing_toast = true;
-        }
-        if wire.get("event").and_then(Value::as_str) == Some("ui.render")
-            && wire["params"]["slot"] == "main_view"
-            && wire.to_string().contains("验证协议帧校验")
-        {
-            saw_quick_added = true;
+                .unwrap()
+                .contains("已不存在")
+    }));
+    assert!(frames.iter().any(|frame| frame["method"] == "app.navigate"
+        && frame["params"] == json!({"view":"command","session_id":"linked-session"})));
+    let main_views: Vec<_> = roots(&frames, "main_view").collect();
+    assert_eq!(main_views.len(), 10, "拖到自身卡片时应忽略");
+    let board = main_views[0];
+    assert_eq!(board["kind"], "column");
+    assert_eq!(board["grow"], true);
+    let toolbar = &board["children"][0];
+    let grid = &board["children"][1];
+    assert_eq!(grid["columns"], 4);
+    assert_eq!(grid["min_column_width"], 168.0);
+    assert_eq!(grid["grow"], true);
+
+    for (status, tone) in [
+        ("todo", "muted"),
+        ("in_progress", "info"),
+        ("needs_input", "warning"),
+        ("done", "success"),
+    ] {
+        let lane = lane(board, status);
+        assert_eq!(lane["kind"], "box");
+        assert_eq!(lane["surface"], "lane");
+        assert_eq!(lane["grow"], true);
+        assert_eq!(lane["border"], true);
+        assert_eq!(lane["tone"], tone);
+        assert_eq!(lane["drop_accept"], "task_card");
+        assert_eq!(lane["drop_action_id"], "move_task_drop");
+        assert_eq!(
+            lane["drop_payload"],
+            json!({"status": status, "before_task_id": null})
+        );
+        assert!(
+            objects(lane).any(|node| node["key"] == format!("kanban-scroll-{status}")
+                && node["kind"] == "scroll"
+                && node["grow"] == true)
+        );
+
+        for card in objects(lane).filter(|node| node["drag_type"] == "task_card") {
+            let id = &card["drag_payload"]["task_id"];
+            assert_eq!(card["drop_accept"], "task_card");
+            assert_eq!(card["drop_action_id"], "move_task_drop");
+            assert_eq!(
+                card["drop_payload"],
+                json!({"status": status, "before_task_id": id})
+            );
+            assert_eq!(card["height"], 112.0);
+            assert!(card["action_id"].is_null());
+            assert_eq!(card["children"][0]["kind"], "text");
+            assert_eq!(card["children"][0]["max_lines"], 2);
+            if status == "needs_input" {
+                assert_eq!(card["tone"], "warning");
+            }
+            let buttons: Vec<_> = objects(card)
+                .filter(|node| node["kind"] == "button")
+                .collect();
+            assert_eq!(buttons.len(), 2);
+            for (button, (action, icon, label)) in buttons.into_iter().zip([
+                ("edit_task", "pencil", "编辑"),
+                ("delete_task", "trash-2", "删除"),
+            ]) {
+                assert_eq!(button["action_id"], action);
+                assert_eq!(button["icon"], icon);
+                assert_eq!(button["label"], label);
+                assert_eq!(button["tone"], "ghost");
+                assert_eq!(button["size"], "xs");
+                assert_eq!(button["icon_only"], true);
+            }
         }
     }
-    assert!(saw_register_tools);
-    assert!(saw_register_resources);
-    assert!(saw_quick_added);
-    assert!(saw_missing_toast);
+    for root in main_views.iter().copied() {
+        assert_eq!(
+            objects(root)
+                .filter(|node| node["action_id"] == "new_task")
+                .count(),
+            1
+        );
+        assert!(objects(root).all(|node| node["action_id"] != "move_status"
+            && node["tone"] != "brain"
+            && node["label"] != "dot"
+            && node["label"] != "隐藏来源"));
+        assert!(objects(root)
+            .filter(|node| node["action_id"] == "open_session")
+            .all(
+                |node| node["kind"] == "badge" && node["payload"]["session_id"] == "linked-session"
+            ));
+    }
+    assert!(roots(&frames, "left_sidebar")
+        .all(|root| objects(root).all(|node| node["action_id"] != "new_task")));
+    let toolbar_actions = &toolbar["children"][1]["children"];
+    assert_eq!(toolbar_actions[0]["action_id"], "search");
+    let add = &toolbar_actions[1];
+    assert_eq!(add["action_id"], "new_task");
+    assert_eq!(add["icon"], "plus");
+    assert_eq!(add["icon_only"], true);
+    assert_eq!(add["label"], "新建待办");
+    assert_eq!(add["tone"], "primary");
+
+    assert_eq!(lane_task_ids(board, "todo"), ["d", "a"]);
+    assert_eq!(lane_task_ids(main_views[1], "in_progress"), ["b", "a", "c"]);
+    assert_eq!(
+        lane_task_ids(main_views[2], "in_progress"),
+        ["b", "a", "c", "d"]
+    );
+    assert_eq!(
+        lane_task_ids(main_views[3], "in_progress"),
+        ["d", "b", "a", "c"]
+    );
+    assert_eq!(
+        lane_task_ids(main_views[4], "in_progress"),
+        ["d", "a", "c", "b"]
+    );
+    assert!(lane_task_ids(main_views[4], "todo").is_empty());
+    assert!(main_views[5].to_string().contains("验证协议帧校验"));
+    assert_eq!(
+        main_views[6]["children"][1]["key"],
+        "kanban-col-in_progress"
+    );
+    assert!(objects(main_views[6])
+        .any(|node| node["key"] == "kanban-scroll-in_progress" && node["grow"] == true));
+    for view in [board, main_views[9]] {
+        let deleted = objects(view)
+            .find(|node| node["kind"] == "badge" && node["label"] == "会话已删除")
+            .unwrap();
+        assert_eq!(deleted["tone"], "warning");
+        assert!(deleted["action_id"].is_null());
+    }
+
+    let persisted: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
+    assert_eq!(persisted["unread_count"], 5);
+    let restarted = run_task_board(
+        &[
+            init,
+            json!({"event":"settings.updated","params":{"settings":{"show_rail_badge":false}}}),
+            json!({"event":"settings.updated","params":{"settings":{"show_rail_badge":true}}}),
+            json!({"event":"ui.slot_state","params":{"slot":"main_view","visible":true}}),
+        ],
+        &validator,
+    );
+    let restored_board = roots(&restarted, "main_view").next().unwrap();
+    assert_eq!(
+        lane_task_ids(restored_board, "in_progress"),
+        ["d", "a", "c", "b"]
+    );
+    let badge_counts: Vec<_> = restarted
+        .iter()
+        .filter(|frame| frame["event"] == "ui.set_badge")
+        .map(|frame| frame["params"]["count"].as_u64().unwrap())
+        .collect();
+    assert_eq!(badge_counts, [5, 0, 5, 0]);
+    let persisted: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
+    assert_eq!(persisted["unread_count"], 0);
 }

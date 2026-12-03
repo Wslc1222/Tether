@@ -3,9 +3,11 @@ use serde_json::{json, Value};
 pub(crate) const GENERATE_ACTION: &str = "generate_pair_code";
 pub(crate) const COPY_ACTION: &str = "copy_pair_link";
 pub(crate) const REVOKE_PREFIX: &str = "revoke_device:";
+pub(crate) const STATUS_ACTION: &str = "mobile_status";
+pub(crate) const SETTINGS_ACTION: &str = "open_settings";
 
 pub(crate) struct Panel<'a> {
-    pub status: &'a str,
+    pub status: Status,
     pub host_id: Option<&'a str>,
     pub online_count: usize,
     pub can_pair: bool,
@@ -21,17 +23,77 @@ pub(crate) struct Device<'a> {
     pub revoking: bool,
 }
 
-impl Panel<'_> {
-    pub(crate) fn root(&self) -> Value {
-        let status_tone = match self.status {
-            "在线" => "success",
-            "重连中" => "warning",
+#[derive(Clone, Copy)]
+pub(crate) enum Status {
+    Online,
+    Unconfigured,
+    InvalidAddress,
+    Paused,
+    Initializing,
+    Reconnecting,
+}
+
+impl Status {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Online => "中继在线",
+            Self::Unconfigured => "未配置",
+            Self::InvalidAddress => "地址无效",
+            Self::Paused => "已暂停",
+            Self::Initializing => "等待初始化",
+            Self::Reconnecting => "重连中",
+        }
+    }
+
+    fn tone(self) -> &'static str {
+        match self {
+            Self::Online => "success",
+            Self::InvalidAddress | Self::Reconnecting => "warning",
             _ => "muted",
+        }
+    }
+}
+
+impl Panel<'_> {
+    pub(crate) fn popover(&self) -> Value {
+        let summary = match (self.status, self.online_count) {
+            (Status::Unconfigured, _) => "在设置中配置中继".into(),
+            (_, 0) => "暂无在线手机".into(),
+            (_, 1) => match self.devices.iter().find(|device| device.online) {
+                Some(device) => format!("1 台手机在线 · {}", device.name),
+                None => "1 台手机在线".into(),
+            },
+            (_, count) => format!("{count} 台手机在线"),
         };
+        json!({
+            "kind": "column", "key": "mobile-status", "gap": "xs",
+            "children": [
+                {
+                    "kind": "row", "align": "center", "gap": "sm", "wrap": false,
+                    "children": [
+                        {"kind": "dot", "key": "status-dot", "tone": self.status.tone(), "size": 7},
+                        {"kind": "text", "key": "relay-status", "value": self.status.label()},
+                        {"kind": "spacer", "size": "flex"},
+                        {
+                            "kind": "button", "key": "settings", "label": "设置与配对",
+                            "tooltip": "打开设置与配对", "icon": "settings", "icon_only": true,
+                            "tone": "ghost", "size": "xs", "action_id": SETTINGS_ACTION
+                        }
+                    ]
+                },
+                {
+                    "kind": "text", "key": "online-summary", "value": summary,
+                    "style": "caption", "tone": "muted", "truncate": true
+                }
+            ]
+        })
+    }
+
+    pub(crate) fn settings_section(&self) -> Value {
         let mut children = vec![json!({
             "kind": "key_value", "key": "connection",
             "items": [
-                {"key": "中继状态", "value": self.status, "tone": status_tone},
+                {"key": "中继状态", "value": self.status.label(), "tone": self.status.tone()},
                 {"key": "主机 ID", "value": self.host_id.unwrap_or("待初始化"), "mono": true},
                 {"key": "在线手机", "value": self.online_count.to_string()}
             ]
@@ -39,8 +101,8 @@ impl Panel<'_> {
         if let Some(notice) = self.notice {
             children.push(json!({"kind": "alert", "key": "notice", "message": notice}));
         } else if let Some(hint) = match self.status {
-            "未配置" => Some("在插件设置中填写中继地址后即可配对。"),
-            "已暂停" => Some("在插件设置中开启自动连接中继后即可配对。"),
+            Status::Unconfigured => Some("填写中继地址后即可配对。"),
+            Status::Paused => Some("开启自动连接中继后即可配对。"),
             _ => None,
         } {
             children.push(json!({
@@ -52,7 +114,7 @@ impl Panel<'_> {
         let mut pairing = vec![json!({
             "kind": "button", "key": "generate",
             "label": if self.pair.is_some() {"重新生成配对码"} else {"生成一次性配对码"},
-            "action_id": GENERATE_ACTION, "tone": "primary", "disabled": !self.can_pair
+            "action_id": GENERATE_ACTION, "tone": "primary", "size": "sm", "disabled": !self.can_pair
         })];
         if let Some((code, link)) = self.pair {
             pairing.extend([
@@ -97,7 +159,7 @@ impl Panel<'_> {
                         {
                             "kind": "button", "label": if device.revoking {"吊销中"} else {"吊销"},
                             "action_id": format!("{REVOKE_PREFIX}{}", device.id),
-                            "tone": "danger", "size": "sm", "disabled": device.revoking
+                            "icon": "trash-2", "tone": "danger", "size": "xs", "disabled": device.revoking
                         }
                     ]
                 })
@@ -121,14 +183,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn panel_states_match_the_v3_ui_schema() {
+    fn both_surfaces_match_the_v3_ui_schema() {
         let schema = serde_json::from_str(include_str!(
             "../../../schemas/plugin-protocol-v3.schema.json"
         ))
         .unwrap();
         let validator = jsonschema::draft202012::new(&schema).unwrap();
         let empty = Panel {
-            status: "未配置",
+            status: Status::Unconfigured,
             host_id: None,
             online_count: 0,
             can_pair: false,
@@ -137,7 +199,7 @@ mod tests {
             notice: None,
         };
         let paired = Panel {
-            status: "在线",
+            status: Status::Online,
             host_id: Some("mac-123456"),
             online_count: 1,
             can_pair: true,
@@ -158,11 +220,15 @@ mod tests {
             ],
             notice: Some("无法保存配对记录"),
         };
-        for (slot, panel) in [("right_panel", empty), ("settings_section", paired)] {
-            let root = panel.root();
-            let frame = json!({"event": "ui.render", "params": {"slot": slot, "root": root}});
-            validator.validate(&frame).unwrap();
-            serde_json::from_value::<tether_plugins::UiNode>(root).unwrap();
+        for panel in [empty, paired] {
+            for (slot, root) in [
+                ("popover", panel.popover()),
+                ("settings_section", panel.settings_section()),
+            ] {
+                let frame = json!({"event": "ui.render", "params": {"slot": slot, "root": root}});
+                validator.validate(&frame).unwrap();
+                serde_json::from_value::<tether_plugins::UiNode>(root).unwrap();
+            }
         }
     }
 }

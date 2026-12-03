@@ -13,6 +13,11 @@ fn plugin_icon_resolves_bundled_rail_icons() {
         ("messages-square", AppIcon::MessagesSquare),
         ("smartphone", AppIcon::Smartphone),
         ("square-kanban", AppIcon::SquareKanban),
+        ("pencil", AppIcon::Pencil),
+        ("pin", AppIcon::Pin),
+        ("pin-off", AppIcon::PinOff),
+        ("reply", AppIcon::Reply),
+        ("grip-vertical", AppIcon::GripVertical),
     ] {
         assert!(super::plugin_icon(name) == Some(icon), "{name}");
     }
@@ -465,7 +470,7 @@ fn empty_plugin_page_imports_a_zip_after_cancelling_the_picker(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn right_panel_switches_layouts_and_plugins_and_accepts_owner_rpc(cx: &mut TestAppContext) {
+fn right_panel_resizes_and_accepts_owner_rpc_only_in_scope(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     for (id, name, activation, slots, target) in [
         (
@@ -568,12 +573,21 @@ for line in sys.stdin:
     }
     let handle = start_panel_fixture(cx, directory.path(), View::Plugin("zeta".into()));
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let threshold = px(crate::ui::RAIL_WIDTH + crate::ui::PLUGIN_PANEL_WIDTH + 640.);
+    let resize = |visual: &mut VisualTestContext, width| {
+        visual.simulate_resize(size(width, px(600.)));
+        draw(visual);
+    };
+    resize(&mut visual, threshold - px(1.));
     wait_for_plugin_text(&mut visual, "参考正文");
     let main = visual.debug_bounds("plugin-main-view").unwrap();
     assert!(visual.debug_bounds("plugin-right-panel").is_none());
     handle
-        .update(&mut visual, |view, _, cx| {
-            assert_eq!(view.plugins.right_panel_mode, RightPanelMode::Overlay);
+        .update(&mut visual, |view, window, cx| {
+            assert_eq!(
+                view.effective_right_panel_mode(window),
+                RightPanelMode::Overlay
+            );
             assert_eq!(
                 view.plugins.cards["alpha"].snapshot.state,
                 PluginState::Stopped
@@ -587,7 +601,7 @@ for line in sys.stdin:
             .try_recv()
             .unwrap()
     };
-    let assert_panel = |visual: &mut VisualTestContext, open, mode, plugin_id| {
+    let assert_panel = |visual: &mut VisualTestContext, open, mode, plugin_id: Option<&str>| {
         draw(visual);
         let app = call(visual, "zeta", "app.get_state", json!({})).unwrap();
         assert_eq!(
@@ -606,7 +620,7 @@ for line in sys.stdin:
     let wait_for_panel_change = |visual: &mut VisualTestContext, revision, open| {
         let visibility = if open { "打开" } else { "关闭" };
         wait_for_plugin_text(visual, &format!("面板状态 {revision} · {visibility}"));
-        assert_panel(visual, open, "overlay", "zeta");
+        assert_panel(visual, open, "overlay", Some("zeta"));
     };
     wait_for_plugin_text(&mut visual, "zeta 内容已可见");
     wait_for_panel_change(&mut visual, 1, true);
@@ -636,13 +650,13 @@ for line in sys.stdin:
         position
     };
     let press = press_in_main(&mut visual, "打开成员");
-    assert_panel(&mut visual, true, "overlay", "zeta");
+    assert_panel(&mut visual, true, "overlay", Some("zeta"));
     visual.simulate_mouse_up(press, MouseButton::Left, Default::default());
     wait_for_plugin_text(&mut visual, "成员面板持续可见");
-    assert_panel(&mut visual, true, "overlay", "zeta");
+    assert_panel(&mut visual, true, "overlay", Some("zeta"));
 
     let press = press_in_main(&mut visual, "切换面板");
-    assert_panel(&mut visual, true, "overlay", "zeta");
+    assert_panel(&mut visual, true, "overlay", Some("zeta"));
     visual.simulate_mouse_up(press, MouseButton::Left, Default::default());
     wait_for_panel_change(&mut visual, 2, false);
 
@@ -651,7 +665,7 @@ for line in sys.stdin:
         visual.simulate_mouse_up(press, MouseButton::Left, Default::default());
         wait_for_panel_change(&mut visual, revision, true);
         let press = press_in_main(&mut visual, label);
-        assert_panel(&mut visual, false, "overlay", "zeta");
+        assert_panel(&mut visual, false, "overlay", Some("zeta"));
         visual.simulate_mouse_up(press, MouseButton::Left, Default::default());
         wait_for_panel_change(&mut visual, revision + 1, false);
     }
@@ -659,49 +673,41 @@ for line in sys.stdin:
     visual.simulate_mouse_up(press, MouseButton::Left, Default::default());
     wait_for_panel_change(&mut visual, 7, true);
 
-    click(&mut visual, "plugin-panel-mode");
-    assert_panel(&mut visual, true, "docked", "zeta");
+    resize(&mut visual, threshold);
+    assert_panel(&mut visual, true, "docked", Some("zeta"));
     let docked = visual.debug_bounds("plugin-right-panel").unwrap();
-    assert_eq!(docked, overlay);
-    assert_eq!(
-        visual.debug_bounds("plugin-panel-header"),
-        Some(overlay_header)
-    );
+    assert_eq!(docked.size, overlay.size);
     assert_eq!(
         visual.debug_bounds("plugin-main-view").unwrap().right(),
-        main.right() - docked.size.width
+        docked.left()
     );
+    for removed in [
+        "plugin-panel-mode",
+        "plugin-panel-prev",
+        "plugin-panel-next",
+        "plugin-panel-position",
+    ] {
+        assert!(visual.debug_bounds(removed).is_none(), "{removed}");
+    }
     visual.simulate_click(main.center(), Default::default());
     visual.simulate_keystrokes("escape");
-    assert_panel(&mut visual, true, "docked", "zeta");
-
-    click(&mut visual, "plugin-panel-prev");
-    wait_for_plugin_text(&mut visual, "alpha 内容已可见");
-    assert_panel(&mut visual, true, "docked", "alpha");
-    let header = visual.debug_bounds("plugin-panel-header").unwrap();
-    visual.update(|window, _| {
-        let positions: Vec<_> = texts(window)
-            .into_iter()
-            .filter(|text| text.visible() && text.text() == "条目面板")
-            .map(|text| text.bounds().center())
-            .collect();
-        assert!(!positions.is_empty());
-        assert!(positions.iter().all(|position| header.contains(position)));
-    });
-    click(&mut visual, "plugin-panel-next");
-    assert_panel(&mut visual, true, "docked", "zeta");
+    assert_panel(&mut visual, true, "docked", Some("zeta"));
 
     let set = "ui.set_right_panel";
     call(
         &mut visual,
-        "alpha",
+        "zeta",
         set,
         json!({"open":true,"mode":"overlay"}),
     )
     .unwrap();
-    assert_panel(&mut visual, true, "overlay", "alpha");
-    call(&mut visual, "zeta", set, json!({"open":false})).unwrap();
-    assert_panel(&mut visual, true, "overlay", "alpha");
+    assert_panel(&mut visual, true, "docked", Some("zeta"));
+    assert_eq!(
+        call(&mut visual, "alpha", set, json!({"open":true}))
+            .unwrap_err()
+            .code,
+        "unavailable"
+    );
     assert_eq!(
         call(
             &mut visual,
@@ -713,21 +719,40 @@ for line in sys.stdin:
         .code,
         "invalid_params"
     );
-    call(&mut visual, "alpha", set, json!({"open":false})).unwrap();
-    assert_panel(&mut visual, false, "overlay", "alpha");
-
+    resize(&mut visual, threshold - px(1.));
+    assert_panel(&mut visual, true, "overlay", Some("zeta"));
+    for has_stale_focus in [false, true] {
+        call(&mut visual, "zeta", set, json!({"open":true})).unwrap();
+        handle
+            .update(&mut visual, |view, window, cx| {
+                if has_stale_focus {
+                    view.timeline_focus.focus(window, cx);
+                } else {
+                    window.blur(cx);
+                }
+            })
+            .unwrap();
+        draw(&mut visual);
+        visual.simulate_keystrokes("escape");
+        assert_panel(&mut visual, false, "overlay", Some("zeta"));
+    }
     call(&mut visual, "zeta", set, json!({"open":true})).unwrap();
-    assert_panel(&mut visual, true, "overlay", "zeta");
-    let trigger = visual.debug_bounds("plugin-rail:alpha").unwrap().center();
-    visual.simulate_mouse_down(trigger, MouseButton::Left, Default::default());
-    handle
-        .read_with(&visual, |view, _| {
-            assert!(view.plugin_panel_open);
-            assert_eq!(view.plugins.panel_plugin.as_deref(), Some("zeta"));
-        })
-        .unwrap();
-    visual.simulate_mouse_up(trigger, MouseButton::Left, Default::default());
-    assert_panel(&mut visual, true, "overlay", "alpha");
+    click(&mut visual, "rail-item:settings");
+    assert_panel(&mut visual, false, "overlay", None);
+    assert_eq!(
+        call(&mut visual, "zeta", set, json!({"open":true}))
+            .unwrap_err()
+            .code,
+        "unavailable"
+    );
+    click(&mut visual, "plugin-rail:zeta");
+    assert_panel(&mut visual, false, "overlay", None);
+
+    click(&mut visual, "plugin-rail:alpha");
+    wait_for_plugin_text(&mut visual, "alpha 内容已可见");
+    assert_panel(&mut visual, true, "overlay", Some("alpha"));
+    call(&mut visual, "zeta", set, json!({"open":false})).unwrap();
+    assert_panel(&mut visual, true, "overlay", Some("alpha"));
     let select = visual.update(|window, _| {
         snapshots(window)
             .into_iter()
@@ -747,27 +772,12 @@ for line in sys.stdin:
     assert!(menu.contains(&menu_item) && !overlay.contains(&menu_item));
     visual.simulate_click(menu_item, Default::default());
     wait_for_plugin_text(&mut visual, "已选择宽菜单选项");
-    assert_panel(&mut visual, true, "overlay", "alpha");
+    assert_panel(&mut visual, true, "overlay", Some("alpha"));
     assert!(!handle
         .read_with(&visual, |view, _| view.right_panel_menu_open())
         .unwrap());
     visual.simulate_click(main.center(), Default::default());
-    assert_panel(&mut visual, false, "overlay", "alpha");
-    for has_stale_focus in [false, true] {
-        call(&mut visual, "zeta", set, json!({"open":true})).unwrap();
-        handle
-            .update(&mut visual, |view, window, cx| {
-                if has_stale_focus {
-                    view.timeline_focus.focus(window, cx);
-                } else {
-                    window.blur(cx);
-                }
-            })
-            .unwrap();
-        draw(&mut visual);
-        visual.simulate_keystrokes("escape");
-        assert_panel(&mut visual, false, "overlay", "zeta");
-    }
+    assert_panel(&mut visual, false, "overlay", Some("alpha"));
     call(
         &mut visual,
         "alpha",
@@ -775,8 +785,9 @@ for line in sys.stdin:
         json!({"open":true,"mode":"docked"}),
     )
     .unwrap();
+    assert_panel(&mut visual, true, "overlay", Some("alpha"));
     click(&mut visual, "close-plugin-panel");
-    assert_panel(&mut visual, false, "docked", "alpha");
+    assert_panel(&mut visual, false, "overlay", Some("alpha"));
 }
 
 #[gpui_kit::test]
@@ -877,7 +888,8 @@ label = "打开"
     click(&mut visual, "plugin-status-item:sample:context");
     draw(&mut visual);
     let popover = visual.debug_bounds("plugin-popover").unwrap();
-    assert_eq!(popover.size.width, px(360.));
+    assert_eq!(popover.size.width, px(288.));
+    assert_eq!(popover.size.height, px(420.));
     assert!(popover.bottom() < visual.debug_bounds("composer-footer").unwrap().top());
     assert!(visual.debug_bounds("plugin-panel-header").is_none());
     for selector in [
@@ -945,8 +957,13 @@ label = "打开"
     click(&mut visual, "plugin-header-action:sample:open");
     assert!(overlay(&mut visual));
     visual.simulate_keystrokes("escape");
+    assert!(overlay(&mut visual));
+    click(&mut visual, "plugin-popover-pin");
+    assert!(overlay(&mut visual));
+    visual.simulate_keystrokes("escape");
     assert!(!overlay(&mut visual));
     click(&mut visual, "plugin-header-action:sample:open");
+    click(&mut visual, "plugin-popover-pin");
     visual.simulate_click(point(px(400.), px(100.)), Default::default());
     assert!(!overlay(&mut visual));
 
@@ -956,20 +973,11 @@ label = "打开"
             view.set_plugin_panel_open(true, cx)
         })
         .unwrap();
-    assert!(!overlay(&mut visual));
-    draw(&mut visual);
-    assert!(visual.debug_bounds("plugin-panel-header").is_some());
-
-    let trigger = visual
-        .debug_bounds("plugin-header-action:sample:open")
-        .unwrap()
-        .center();
-    visual.simulate_mouse_down(trigger, MouseButton::Left, Default::default());
-    draw(&mut visual);
-    visual.simulate_mouse_up(trigger, MouseButton::Left, Default::default());
     assert!(overlay(&mut visual));
     draw(&mut visual);
-    assert!(visual.debug_bounds("plugin-panel-header").is_none());
+    let panel = visual.debug_bounds("plugin-right-panel").unwrap();
+    let popover = visual.debug_bounds("plugin-popover").unwrap();
+    assert_eq!(popover.right() + px(12.), panel.left());
     handle
         .update(&mut visual, |view, window, cx| {
             view.set_view(View::BrainWeb, window, cx)
@@ -1102,12 +1110,10 @@ for line in sys.stdin:
             .unwrap()
             .size
             .height,
-        px(34.)
+        px(32.)
     );
     wait_for_plugin_text(&mut visual, "最近活动");
-    click(&mut visual, pin);
     assert_pinned(&mut visual, "first", "activity");
-    wait_for_plugin_text(&mut visual, "已固定");
     let composer = visual.debug_bounds("composer").unwrap();
     visual.simulate_click(
         point(composer.left() + px(90.), composer.top() + px(18.)),
@@ -1135,16 +1141,29 @@ for line in sys.stdin:
     assert_pinned(&mut visual, "first", "archive");
 
     click(&mut visual, pin);
+    let assert_unpinned = |visual: &mut VisualTestContext, action| {
+        let state = plugin_call(handle, visual, "first", "app.get_state", json!({}))
+            .try_recv()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state["popover"],
+            json!({"plugin_id":"first","action_id":action,"pinned":false})
+        );
+    };
+    assert_unpinned(&mut visual, "archive");
+    click(&mut visual, first);
+    wait_for_plugin_text(&mut visual, "activity / header_action / popover");
+    assert_unpinned(&mut visual, "activity");
+    visual.simulate_keystrokes("escape");
     closed(&mut visual);
     for close in ["close-plugin-popover", first] {
         click(&mut visual, first);
-        click(&mut visual, pin);
         click(&mut visual, close);
         closed(&mut visual);
     }
 
     click(&mut visual, first);
-    click(&mut visual, pin);
     let mut reply = plugin_call(
         handle,
         &mut visual,
@@ -1157,7 +1176,6 @@ for line in sys.stdin:
     assert_eq!(reply.try_recv().unwrap().unwrap()["submitted"], false);
 
     click(&mut visual, first);
-    click(&mut visual, pin);
     handle
         .update(&mut visual, |view, window, cx| {
             view.set_view(View::BrainWeb, window, cx)
@@ -1206,13 +1224,14 @@ for line in sys.stdin:
     if frame.get("event") == "host.init":
         render("ui.render", root=node)
     if frame.get("event") == "ui.action":
-        payload = frame["params"]["payload"]
-        actions.append(payload)
+        params = frame["params"]
+        payload = params["payload"]
+        actions.append({"action_id": params["action_id"], "payload": payload})
         with open("actions.json", "w", encoding="utf-8") as output:
             json.dump(actions, output)
         if payload.get("trigger") == "submit":
             if "revision" not in node:
-                node["revision"] = 1
+                node.update(revision=1, action_id="edit-next")
                 render("ui.render_patch", key="draft", node=node)
             else:
                 node.update(value="@arch ", submit_on_enter=False)
@@ -1262,18 +1281,19 @@ for line in sys.stdin:
     wait(&mut visual, &mut |visual| {
         visual.debug_bounds(selector).is_some()
     });
-    let value = |visual: &mut VisualTestContext| {
+    let field = |visual: &mut VisualTestContext| {
         handle
-            .update(visual, |view, _, cx| {
-                view.plugins.cards["textarea-test"].widgets
+            .read_with(visual, |view, cx| {
+                let state = &view.plugins.cards["textarea-test"].widgets
                     [&super::Surface::Slot(PluginSlot::MainView)]
                     .textareas["key/draft"]
-                    .state
-                    .read(cx)
-                    .value()
+                    .state;
+                (state.entity_id(), state.read(cx).value())
             })
             .unwrap()
     };
+    let value = |visual: &mut VisualTestContext| field(visual).1;
+    let editor = field(&mut visual).0;
     let actions = || -> Vec<serde_json::Value> {
         fs::read(plugin.join("actions.json"))
             .ok()
@@ -1295,7 +1315,8 @@ for line in sys.stdin:
     assert_eq!(value(&mut visual), "draft\n\n\n");
     visual.simulate_keystrokes("enter");
     wait(&mut visual, &mut |visual| value(visual).is_empty());
-    let first = json!({"value":"draft\n\n\n", "trigger":"submit"});
+    assert_eq!(field(&mut visual).0, editor);
+    let first = json!({"action_id":"edit", "payload":{"value":"draft\n\n\n", "trigger":"submit"}});
     assert_eq!(actions().as_slice(), std::slice::from_ref(&first));
 
     visual.simulate_input("second");
@@ -1308,14 +1329,14 @@ for line in sys.stdin:
     });
     visual.simulate_keystrokes(secondary_enter);
     wait(&mut visual, &mut |visual| value(visual) == "@arch ");
-    let second = json!({"value":"second", "trigger":"submit"});
+    let second = json!({"action_id":"edit-next", "payload":{"value":"second", "trigger":"submit"}});
     assert_eq!(actions(), [first.clone(), second.clone()]);
 
     visual.simulate_keystrokes("enter");
     let draft = value(&mut visual);
     assert!(draft.contains('\n'));
     wait(&mut visual, &mut |_| actions().len() >= 3);
-    let legacy = json!({"value": draft.as_str()});
+    let legacy = json!({"action_id":"edit-next", "payload":{"value": draft.as_str()}});
     assert_eq!(actions(), [first.clone(), second.clone(), legacy.clone()]);
     visual.simulate_keystrokes(secondary_enter);
     wait(&mut visual, &mut |_| actions().len() >= 4);
@@ -1390,6 +1411,7 @@ for line in sys.stdin:
     .unwrap();
     let handle = start_panel_fixture(cx, directory.path(), View::Plugin("completion-test".into()));
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.simulate_resize(size(px(950.), px(600.)));
     wait_for_plugin_text(&mut visual, "未提交");
     let menu = "plugin-textarea-completions";
     assert!(visual.debug_bounds(menu).is_none());
@@ -2813,4 +2835,559 @@ sidebar_mode = "plugin"
                 .any(|quad| quad.border_widths.left.0 > 0. || quad.background == input_bg));
         });
     }
+}
+
+#[gpui_kit::test]
+fn plugin_drop_and_image_submission_use_the_declared_action_payloads(cx: &mut TestAppContext) {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use gpui_kit::{
+        component::{ActiveTheme, Theme, ThemeMode},
+        Keystroke, MouseUpEvent, PlatformInput,
+    };
+    use tether_core::ImageAttachment;
+
+    let directory = tempfile::tempdir().unwrap();
+    let plugin = directory.path().join("interaction-test");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+id = "interaction-test"
+name = "交互验收"
+version = "1"
+protocol_version = 3
+entry = "python3 main.py"
+slots = ["main_view"]
+[entries.rail]
+icon = "blocks"
+label = "交互"
+target = "main_view"
+sidebar_mode = "none"
+main_layout = "fixed"
+hide_host_header = true
+"#,
+    )
+    .unwrap();
+    let image_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0i0AAAAASUVORK5CYII=";
+    let image = directory.path().join("test.png");
+    fs::write(&image, STANDARD.decode(image_base64).unwrap()).unwrap();
+    let extra_images = [
+        ("portrait.png", "iVBORw0KGgoAAAANSUhEUgAAAAYAAAAYCAIAAABWchv0AAAAE0lEQVR4nGMI6DiAhhhGhYaeEAA0vOWByCdiuAAAAABJRU5ErkJggg=="),
+        ("landscape.png", "iVBORw0KGgoAAAANSUhEUgAAABgAAAAGCAIAAABWyclEAAAAFElEQVR4nGMI6DhAFcQwahD9DAIAIrLlgQRr1MwAAAAASUVORK5CYII="),
+    ]
+    .map(|(name, png)| {
+        let path = directory.path().join(name);
+        fs::write(&path, STANDARD.decode(png).unwrap()).unwrap();
+        ImageAttachment {
+            path,
+            name: Some(name.into()),
+            mime_type: "image/png".into(),
+        }
+    });
+    let content = json!({
+        "kind":"column","grow":true,"children":[
+            {"kind":"box","width":300,"children":[
+                {"kind":"segmented","full_width":true,"selected":"one","action_id":"choose",
+                 "options":[{"label":"第一项","value":"one"},{"label":"较长的第二项","value":"two"}]}
+            ]},
+            {"kind":"grid","grow":true,"columns":2,"children":[
+                {"kind":"box","surface":"lane","tone":"info","padding":"sm","children":[
+                    {"kind":"card","height":60,"title":"拖动任务","drag_type":"task",
+                     "drag_payload":{"task":"one"},"children":[]}
+                ]},
+                {"kind":"box","surface":"lane","tone":"success","padding":"sm","drop_accept":"task",
+                 "drop_action_id":"lane","children":[
+                    {"kind":"card","height":80,"title":"目标卡片","drop_accept":"task",
+                     "drop_action_id":"drop","drop_payload":{"after":"two"},"children":[]}
+                ]}
+            ]},
+            {"kind":"box","action_id":"parent","children":[
+                {"kind":"badge","label":"筛选标签","action_id":"badge","payload":{"tag":4}}
+            ]},
+            {"kind":"textarea","key":"draft","placeholder":"附件输入","value":"","action_id":"enter",
+             "rows":1,"submit_on_enter":true,"emit_on_change":false,"allow_images":true,"revision":1},
+            {"kind":"button","label":"发送附件","icon":"arrow-up","icon_only":true,
+             "action_id":"send","payload":{"existing":true},"include_input_keys":["draft"]},
+            {"kind":"button","label":"重置附件","action_id":"reset"},
+            {"kind":"image","path":image,"alt":"示例图","width":44,"height":30,"radius":4}
+        ]
+    });
+    fs::write(plugin.join("ui.json"), content.to_string()).unwrap();
+    fs::write(plugin.join("main.py"), r#"
+import json, sys
+
+with open("ui.json") as source:
+    root = json.load(source)
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    event = frame.get("event")
+    if event == "host.init":
+        print(json.dumps({"event":"ui.render","params":{"slot":"main_view","root":root}}), flush=True)
+    elif event == "ui.action":
+        params = frame["params"]
+        with open("actions.txt", "a") as actions:
+            actions.write(json.dumps(params) + "\n")
+        if params["action_id"] == "reset":
+            draft = next(child for child in root["children"] if child.get("key") == "draft")
+            draft["revision"] += 1
+            print(json.dumps({"event":"ui.render_patch",
+                              "params":{"slot":"main_view","key":"draft","node":draft}}), flush=True)
+    elif event == "host.shutdown":
+        break
+"#).unwrap();
+    let handle = start_panel_fixture(
+        cx,
+        directory.path(),
+        View::Plugin("interaction-test".into()),
+    );
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "拖动任务");
+    let track = visual.debug_bounds("plugin-node:segmented").unwrap();
+    let segments = ["plugin-segment:0", "plugin-segment:1"]
+        .map(|selector| visual.debug_bounds(selector).unwrap());
+    assert_eq!(track.size.width, px(300.));
+    assert_eq!(segments[0].size.width, segments[1].size.width);
+    assert_eq!(segments[0].left(), track.left() + px(3.));
+    assert_eq!(segments[1].right(), track.right() - px(3.));
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        visual.update(|_, cx| {
+            Theme::change(mode, None, cx);
+            super::Palette::current(cx).apply(cx);
+        });
+        draw(&mut visual);
+        visual.update(|window, cx| {
+            let theme = cx.theme();
+            let edge = theme.tab_active.blend(theme.tab_foreground.opacity(0.8));
+            let scale = window.scale_factor();
+            let quads = window.painted_quads();
+            assert!(quads.iter().any(|quad| {
+                quad.bounds == track.scale(scale)
+                    && quad.background == theme.tab_bar_segmented.into()
+            }));
+            assert!(quads.iter().any(|quad| {
+                quad.bounds == segments[0].scale(scale)
+                    && quad.background == theme.tab_active.into()
+            }));
+            assert!(quads.iter().any(|quad| {
+                quad.bounds == segments[0].scale(scale) && quad.border_color == edge
+            }));
+            assert!(!quads.iter().any(|quad| {
+                quad.bounds == segments[1].scale(scale)
+                    && quad.background == theme.tab_active.into()
+            }));
+        });
+    }
+    visual.simulate_click(segments[1].center(), Default::default());
+    let text_at = |visual: &mut VisualTestContext, label: &str| {
+        visual.update(|window, _| {
+            texts(window)
+                .into_iter()
+                .find(|item| item.visible() && item.text() == label)
+                .unwrap()
+                .bounds()
+                .center()
+        })
+    };
+    let from = text_at(&mut visual, "拖动任务");
+    let to = text_at(&mut visual, "目标卡片");
+    visual.simulate_mouse_down(from, MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(
+        from + point(px(6.), px(0.)),
+        MouseButton::Left,
+        Default::default(),
+    );
+    assert!(visual.update(|_, cx| cx.has_active_drag()));
+    visual.simulate_mouse_move(to, MouseButton::Left, Default::default());
+    draw(&mut visual);
+    visual.simulate_mouse_up(to, MouseButton::Left, Default::default());
+    let badge = text_at(&mut visual, "筛选标签");
+    visual.simulate_click(badge, Default::default());
+
+    let path = image.clone();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            let widgets = view
+                .plugins
+                .widgets_mut(
+                    "interaction-test",
+                    super::Surface::Slot(PluginSlot::MainView),
+                )
+                .unwrap();
+            let field = widgets.textareas.get_mut("key/draft").unwrap();
+            field.attachments.extend(extra_images);
+            field.attachments.push(ImageAttachment {
+                path,
+                name: Some("test.png".into()),
+                mime_type: "image/png".into(),
+            });
+            field.state.update(cx, |state, cx| state.focus(window, cx));
+            cx.notify();
+        })
+        .unwrap();
+    draw(&mut visual);
+    assert!(visual.debug_bounds("plugin-node:image").is_some());
+    let thumbnails = ["plugin-attachment:0", "plugin-attachment:1"]
+        .map(|selector| visual.debug_bounds(selector).unwrap());
+    assert!(thumbnails[0].right() < thumbnails[1].left());
+    let (editor, remove) = visual.update(|window, _| {
+        let fields = snapshots(window);
+        let editor = fields
+            .iter()
+            .find(|item| item.placeholder() == Some("附件输入"))
+            .unwrap()
+            .bounds();
+        let remove = thumbnails.map(|thumb| {
+            fields
+                .iter()
+                .find(|item| {
+                    item.label() == Some("移除图片") && thumb.contains(&item.bounds().center())
+                })
+                .unwrap()
+                .bounds()
+        });
+        (editor, remove)
+    });
+    for (thumb, button) in thumbnails.into_iter().zip(remove) {
+        assert_eq!(thumb.size, size(px(52.), px(52.)));
+        assert!(thumb.bottom() <= editor.top());
+        assert_eq!(thumb.intersect(&button), button);
+    }
+    visual.update(|window, cx| {
+        let palette = super::Palette::current(cx);
+        let scale = window.scale_factor();
+        let quads = window.painted_quads();
+        for (thumb, button) in thumbnails.into_iter().zip(remove) {
+            assert!(quads.iter().any(|quad| {
+                quad.bounds == thumb.scale(scale)
+                    && quad.background == palette.inset_bg.into()
+                    && quad.corner_radii.top_left == px(6.).scale(scale)
+            }));
+            assert!(
+                quads.iter().any(|quad| {
+                    quad.bounds == button.scale(scale)
+                        && quad.content_mask.bounds == thumb.scale(scale)
+                }),
+                "缩略图子元素应裁切在自己的容器内"
+            );
+        }
+    });
+    for button in remove.into_iter().rev() {
+        visual.simulate_click(button.center(), Default::default());
+        draw(&mut visual);
+    }
+    assert!(visual.debug_bounds("plugin-attachment:1").is_none());
+    assert!(visual.update(|window, _| {
+        !texts(window)
+            .iter()
+            .any(|item| item.text() == "发送附件" && item.visible())
+    }));
+    visual.simulate_keystrokes("enter");
+    let send = visual.update(|window, _| {
+        snapshots(window)
+            .into_iter()
+            .find(|item| item.label() == Some("发送附件"))
+            .unwrap()
+            .bounds()
+    });
+    assert_eq!(send.size, size(px(24.), px(24.)));
+    visual.simulate_click(send.center(), Default::default());
+
+    let action_log = plugin.join("actions.txt");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let actions: Vec<serde_json::Value> = loop {
+        visual.run_until_parked();
+        let wire = fs::read_to_string(&action_log).unwrap_or_default();
+        if wire.lines().count() >= 5 {
+            break wire
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        }
+        assert!(Instant::now() < deadline, "缺少插件动作：{wire}");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(actions.len(), 5, "{actions:?}");
+    let action = |id| {
+        actions
+            .iter()
+            .find(|entry| entry["action_id"] == id)
+            .unwrap()
+    };
+    assert_eq!(action("drop")["slot"], "main_view");
+    assert_eq!(
+        action("drop")["payload"],
+        json!({"drag":{"task":"one"},"drop":{"after":"two"}})
+    );
+    assert_eq!(action("badge")["payload"], json!({"tag":4}));
+    assert_eq!(action("choose")["payload"], json!({"value":"two"}));
+    let image_wire = json!({"media_type":"image/png","data_base64":image_base64,"filename":"test.png","path":image});
+    assert_eq!(
+        action("enter")["payload"],
+        json!({"value":"","trigger":"submit","images":[image_wire]})
+    );
+    assert_eq!(
+        action("send")["payload"],
+        json!({"existing":true,"inputs":{"draft":""},"input_images":{"draft":[image_wire]}})
+    );
+
+    let reset = text_at(&mut visual, "重置附件");
+    visual.simulate_click(reset, Default::default());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        visual.run_until_parked();
+        draw(&mut visual);
+        let cleared = handle
+            .read_with(&visual, |view, _| {
+                let widgets = &view.plugins.cards["interaction-test"].widgets
+                    [&super::Surface::Slot(PluginSlot::MainView)];
+                let field = &widgets.textareas["key/draft"];
+                field.revision == Some(2) && field.attachments.is_empty()
+            })
+            .unwrap();
+        if cleared {
+            break;
+        }
+        assert!(Instant::now() < deadline, "轮次更新后仍保留附件");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // 绕过会自动执行任务队列的测试输入方法，让重渲染先于图片编码回调。
+    let surface = super::Surface::Slot(PluginSlot::MainView);
+    for (via_button, revision) in [(false, 10), (true, 11)] {
+        handle
+            .update(&mut visual, |view, window, cx| {
+                let widgets = view
+                    .plugins
+                    .widgets_mut("interaction-test", surface)
+                    .unwrap();
+                let field = widgets.textareas.get_mut("key/draft").unwrap();
+                field.attachments.push(ImageAttachment {
+                    path: image.clone(),
+                    name: Some("test.png".into()),
+                    mime_type: "image/png".into(),
+                });
+                field.state.update(cx, |state, cx| state.focus(window, cx));
+                cx.notify();
+            })
+            .unwrap();
+        draw(&mut visual);
+        if via_button {
+            let position = visual.update(|window, _| {
+                snapshots(window)
+                    .into_iter()
+                    .find(|item| item.label() == Some("发送附件"))
+                    .unwrap()
+                    .bounds()
+                    .center()
+            });
+            visual.simulate_mouse_down(position, MouseButton::Left, Default::default());
+            visual.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Default::default(),
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+            });
+        } else {
+            visual.update(|window, cx| {
+                assert!(window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx));
+            });
+        }
+        let mut draft = content["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["key"] == "draft")
+            .unwrap()
+            .clone();
+        draft["revision"] = json!(revision);
+        handle
+            .update(&mut visual, |view, _, cx| {
+                let card = view.plugins.cards.get_mut("interaction-test").unwrap();
+                let root = Arc::make_mut(&mut card.snapshot)
+                    .views
+                    .get_mut(&PluginSlot::MainView)
+                    .unwrap();
+                assert!(root.patch_by_key("draft", serde_json::from_value(draft).unwrap()));
+                cx.notify();
+            })
+            .unwrap();
+        draw(&mut visual);
+        assert!(visual.debug_bounds("plugin-attachment:0").is_none());
+        visual.run_until_parked();
+    }
+
+    // 同一插件进程收到第二次 reset 后，日志已包含任何更早派发的动作。
+    let reset = text_at(&mut visual, "重置附件");
+    visual.simulate_click(reset, Default::default());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        visual.run_until_parked();
+        let wire = fs::read_to_string(&action_log).unwrap();
+        let later_actions: Vec<_> = wire
+            .lines()
+            .skip(actions.len())
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect();
+        assert!(
+            later_actions
+                .iter()
+                .all(|action| action["action_id"] == "reset"),
+            "过期的带图动作已发出：{later_actions:?}"
+        );
+        if later_actions.len() == 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "等待插件确认最后一次操作超时");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[gpui_kit::test]
+fn fixed_main_view_side_by_side_track_rail_and_chat_column_stay_bounded(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("group-split");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("plugin.toml"),
+        r#"protocol_version = 3
+id = "group-split"
+name = "并行轨道布局"
+version = "0.1.0"
+entry = "python3 -c pass"
+slots = ["main_view"]
+[entries.rail]
+icon = "blocks"
+label = "并行轨道"
+target = "main_view"
+sidebar_mode = "none"
+main_layout = "fixed"
+hide_host_header = true
+"#,
+    )
+    .unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let host = PluginHost::discover_in_with_settings(
+        runtime,
+        [dir.path()],
+        PluginSettingsStore::new(
+            dir.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    );
+    assert!(host.discovery_issues().is_empty());
+    let mut snapshot = host.snapshot("group-split").unwrap();
+    snapshot.state = PluginState::Running;
+    let rail_items: Vec<_> = (0..25)
+        .map(|i| {
+            json!({
+                "kind": "box", "key": format!("track-t{i}"), "padding": "xs", "radius": "md",
+                "surface": "surface", "border": true, "gap": "xs",
+                "children": [
+                    {"kind": "text", "value": format!("执行者-{i}"), "style": "label", "truncate": true},
+                    {"kind": "text", "value": format!("正在处理轨道 {i} 的任务"), "style": "caption", "tone": "muted", "truncate": true}
+                ]
+            })
+        })
+        .collect();
+    let chat_items: Vec<_> = (0..25)
+        .map(|i| {
+            json!({
+                "kind": "box", "min_height": 40,
+                "children": [{"kind": "text", "value": format!("消息正文 {i}")}]
+            })
+        })
+        .collect();
+    let rail = json!({
+        "kind": "box", "key": "track-rail", "width": 244, "surface": "lane",
+        "padding": "sm", "gap": "sm", "border": false,
+        "children": [
+            {"kind": "box", "key": "track-all", "padding": "xs", "children": [{"kind": "text", "value": "全部群聊", "style": "label"}]},
+            {"kind": "scroll", "key": "track_scroll", "grow": true, "children": [{"kind": "column", "gap": "xs", "children": rail_items}]}
+        ]
+    });
+    let chat_scroll = json!({
+        "kind": "scroll", "key": "chat_scroll", "grow": true, "stick_to_bottom": true,
+        "children": [{
+            "kind": "box", "key": "chat-lane", "align": "center", "padding": "md",
+            "children": [{"kind": "box", "key": "chat-flow", "max_width": 720, "gap": "md", "children": chat_items}]
+        }]
+    });
+    let composer = json!({
+        "kind": "box", "key": "composer-dock", "align": "center", "padding": "sm",
+        "children": [{
+            "kind": "box", "key": "composer-stack", "max_width": 720,
+            "children": [{"kind": "textarea", "key": "composer_input", "rows": 1, "action_id": "send", "placeholder": "发给 执行者-0", "value": ""}]
+        }]
+    });
+    let chat_column = json!({
+        "kind": "column", "key": "chat-column", "grow": true, "gap": "none",
+        "children": [
+            {"kind": "box", "key": "track-focus-bar", "padding": "xs", "surface": "inset", "children": [{"kind": "text", "value": "聚焦：执行者-0", "style": "label"}]},
+            {"kind": "divider"},
+            chat_scroll,
+            composer
+        ]
+    });
+    snapshot.views.insert(
+        PluginSlot::MainView,
+        serde_json::from_value(json!({
+            "kind": "column", "key": "main-root", "grow": true, "gap": "none",
+            "children": [
+                {
+                    "kind": "box", "key": "group-header", "direction": "row", "align": "center",
+                    "justify": "between", "padding": "sm", "min_height": 44, "wrap": false,
+                    "children": [{"kind": "text", "value": "并行研发群", "style": "title"}]
+                },
+                {"kind": "divider"},
+                {
+                    "kind": "box", "key": "main-body", "direction": "row", "align": "stretch",
+                    "grow": true, "gap": "none", "wrap": false,
+                    "children": [rail, chat_column]
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    let catalog = PluginCatalog {
+        scan: 1,
+        plugins: BTreeMap::from([("group-split".into(), Arc::new(snapshot))]),
+        ..Default::default()
+    };
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(size(px(1280.), px(720.)), |window, cx| {
+        let mut view =
+            TetherWindow::loading(window, cx, View::Plugin("group-split".into()), false);
+        view.sync_plugin_catalog(catalog, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    draw(&mut visual);
+    let viewport = visual.debug_bounds("plugin-main-fixed").unwrap();
+    assert_eq!(viewport.bottom(), px(720.));
+    let text_at = |visual: &mut VisualTestContext, label: &str| {
+        visual.update(|window, _| {
+            texts(window)
+                .into_iter()
+                .find(|item| item.visible() && item.text() == label)
+                .unwrap()
+                .bounds()
+                .center()
+        })
+    };
+    let all_label = text_at(&mut visual, "全部群聊");
+    let focus_label = text_at(&mut visual, "聚焦：执行者-0");
+    let input = visual.debug_bounds("plugin-node:textarea").unwrap();
+    // 左侧轨道栏在左边 244px 内，右侧聚焦栏与输入框在其右侧且完全不溢出窗口底部
+    assert!(all_label.x < viewport.left() + px(244.));
+    assert!(focus_label.x >= viewport.left() + px(244.));
+    assert!(input.left() >= viewport.left() + px(244.));
+    assert!(input.bottom() <= viewport.bottom());
+    assert!(input.bottom() >= viewport.bottom() - px(40.));
 }

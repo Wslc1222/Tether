@@ -48,6 +48,11 @@ async fn run_host(
     mut events: mpsc::Receiver<Value>,
     observed: mpsc::UnboundedSender<Value>,
 ) {
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
     let mut stdout = BufReader::new(stdout).lines();
     let mut secrets = HashMap::new();
     loop {
@@ -59,6 +64,10 @@ async fn run_host(
             line = stdout.next_line() => {
                 let Some(line) = line.unwrap() else { break };
                 let frame: Value = serde_json::from_str(&line).unwrap();
+                validator.validate(&frame).unwrap();
+                if frame["event"] == "ui.render" {
+                    assert!(matches!(frame["params"]["slot"].as_str(), Some("popover" | "settings_section")));
+                }
                 observed.send(frame.clone()).unwrap();
                 let Some(method) = frame["method"].as_str() else { continue };
                 let id = &frame["id"];
@@ -73,7 +82,12 @@ async fn run_host(
                     }
                     "brains.list" => json!({"brains": [{"id": "mobile", "display_name": "手机"}], "statuses": []}),
                     "core.list_pending_approvals" => json!({"s1": {"session_id": "s1", "id": "approve"}}),
-                    "core.list_pending_questions" | "core.all_session_usages" => json!({}),
+                    "core.list_pending_questions" => json!({}),
+                    "core.all_session_usages" => json!({"s1": {"total": 2}, "archived": {"total": 6}}),
+                    "core.list_session_events" => {
+                        assert_eq!(params, &json!({"session_id":"s1","before_id":"e2","limit":1}));
+                        json!({"events":[{"id":"e1"}],"has_older":false,"has_newer":true})
+                    }
                     "core.get_permission_mode" => json!("read_only"),
                     "core.create_session" => json!({"id": "s2", "title": params["title"], "origin": params["origin"]}),
                     _ => json!({"ok": true}),
@@ -102,10 +116,14 @@ fn node<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
         .find_map(|child| node(child, key))
 }
 
-fn badge(frame: &Value, count: u64) -> bool {
-    (frame["event"] == "ui.set_badge" || frame["method"] == "ui.set_badge")
-        && frame["params"]["target"] == "rail"
-        && frame["params"]["count"] == count
+fn render(frame: &Value, slot: &str) -> bool {
+    frame["event"] == "ui.render" && frame["params"]["slot"] == slot
+}
+
+fn online_summary(frame: &Value, summary: &str) -> bool {
+    render(frame, "popover")
+        && node(&frame["params"]["root"], "online-summary")
+            .is_some_and(|node| node["value"] == summary)
 }
 
 type Relay = WebSocketStream<TcpStream>;
@@ -170,15 +188,17 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         "app": {},
         "settings": {"relay_url": relay_url, "host_name": "开发 Mac", "relay_access_token": "a b?c", "auto_connect": true},
         "snapshot": {
-            "workspaces": [{"id": "w1"}], "workspace_groups": [], "runners": [{"id": "codex"}],
-            "accounts": [], "sessions": [{"id": "s1", "workspace_id": "w1", "title": "初始会话"}]
+            "workspaces": [{"id":"w1"},{"id":"w2"},{"id":"w3","name":"Archives"}],
+            "workspace_groups": [], "runners": [{"id":"codex"},{"id":"agy"}], "accounts": [],
+            "sessions": [
+                {"id":"s1","workspace_id":"w1","title":"初始会话","status":"running","updated_at_ms":90},
+                {"id":"recent","workspace_id":"w2","updated_at_ms":80},
+                {"id":"archived","workspace_id":"w3","updated_at_ms":70},
+            ]
         }
     })).await;
-    host.event(
-        "ui.slot_state",
-        json!({"slot": "right_panel", "visible": true}),
-    )
-    .await;
+    host.event("ui.slot_state", json!({"slot": "popover", "visible": true}))
+        .await;
     let persisted = host
         .find("new Keychain identity", |frame| {
             frame["method"] == "app.secrets_set" && frame["params"]["key"] == "host_identity"
@@ -201,20 +221,56 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         json!({"type": "relay.host_ready", "host_id": host_id}),
     )
     .await;
-    host.find("online right panel", |frame| {
-        frame["event"] == "ui.render"
-            && frame["params"]["slot"] == "right_panel"
+    host.find("online settings section", |frame| {
+        render(frame, "settings_section")
             && node(&frame["params"]["root"], "connection")
-                .is_some_and(|n| n["items"][0]["value"] == "在线")
+                .is_some_and(|n| n["items"][0]["value"] == "中继在线")
     })
     .await;
 
     host.event("ui.action", json!({
-        "action_id": "generate_pair_code", "slot": "right_panel", "source": "button", "payload": null
+        "action_id": "mobile_status", "slot": "popover", "source": "header_action", "payload": null
+    })).await;
+    let popover = host
+        .find("popover after header action", |frame| {
+            online_summary(frame, "暂无在线手机")
+        })
+        .await;
+    let root = &popover["params"]["root"];
+    assert_eq!(node(root, "relay-status").unwrap()["value"], "中继在线");
+    assert_eq!(node(root, "status-dot").unwrap()["tone"], "success");
+    let settings = node(root, "settings").unwrap();
+    assert_eq!(settings["icon"], "settings");
+    assert_eq!(settings["icon_only"], true);
+    for key in ["connection", "pairing", "devices"] {
+        assert!(node(root, key).is_none());
+    }
+    host.find("settings section after header action", |frame| {
+        render(frame, "settings_section")
+    })
+    .await;
+
+    host.event("ui.action", json!({
+        "action_id": settings["action_id"], "slot": "popover", "source": "button", "payload": null
+    })).await;
+    let navigate = host
+        .find("settings navigation request", |frame| {
+            frame["method"] == "app.navigate"
+        })
+        .await;
+    assert_eq!(navigate["params"], json!({"view": "settings"}));
+    host.find("popover dismissal after navigation", |frame| {
+        frame["event"] == "app.dismiss_popover"
+    })
+    .await;
+
+    host.event("ui.action", json!({
+        "action_id": "generate_pair_code", "slot": "settings_section", "source": "button", "payload": null
     })).await;
     let panel = host
         .find("pairing link", |frame| {
-            node(&frame["params"]["root"], "pair-link").is_some()
+            render(frame, "settings_section")
+                && node(&frame["params"]["root"], "pair-link").is_some()
         })
         .await;
     let link = node(&panel["params"]["root"], "pair-link").unwrap();
@@ -227,6 +283,15 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     assert_eq!(query["name"], "开发 Mac");
     let code = &query["code"];
     assert_eq!(code.len(), 6);
+    host.event("ui.action", json!({
+        "action_id": "copy_pair_link", "slot": "settings_section", "source": "button", "payload": null
+    })).await;
+    let copied = host
+        .find("copy pairing link", |frame| {
+            frame["event"] == "app.clipboard_write"
+        })
+        .await;
+    assert_eq!(copied["params"]["text"], link.as_str());
 
     let pair = json!({"type": "auth.pair", "pair_code": code, "device_id": "pixel", "device_name": "Pixel"});
     phone_send(&mut relay, "conn-1", pair.clone()).await;
@@ -248,6 +313,45 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     assert_eq!(reused["type"], "auth.error");
     assert_eq!(reused["code"], "invalid_pair_code");
 
+    phone_send(
+        &mut relay,
+        "probe",
+        json!({
+            "type":"auth.probe","device_id":"pixel","device_token":"invalid"
+        }),
+    )
+    .await;
+    let rejected = phone_receive(&mut relay, "probe").await;
+    assert_eq!(rejected["type"], "auth.error");
+    assert_eq!(rejected["code"], "invalid_device_token");
+    phone_send(
+        &mut relay,
+        "probe",
+        json!({
+            "type":"auth.probe","device_id":"pixel","device_token":token
+        }),
+    )
+    .await;
+    assert_eq!(
+        phone_receive(&mut relay, "probe").await,
+        json!({
+            "type":"auth.probe_ok","host_info":paired["host_info"],"runner_ids":["codex","agy"],
+            "pending_count":1,"running_count":1,"session_total":3
+        })
+    );
+    phone_send(
+        &mut relay,
+        "probe",
+        json!({
+            "type":"rpc.req","id":"probe-list","method":"mobile.list_sessions"
+        }),
+    )
+    .await;
+    assert_eq!(
+        phone_receive(&mut relay, "probe").await["error"]["code"],
+        "unauthorized"
+    );
+
     let mut hello =
         json!({"type": "auth.hello", "device_id": "pixel", "device_token": token, "since_seq": 0});
     phone_send(&mut relay, "conn-1", hello.clone()).await;
@@ -255,7 +359,15 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     assert_eq!(accepted["type"], "auth.ok");
     assert_eq!(accepted["host_info"]["host_id"], host_id);
     assert_eq!(accepted["host_info"]["tether_version"], "9.1.2");
-    assert_eq!(accepted["snapshot"]["workspaces"], json!([{"id": "w1"}]));
+    assert_eq!(accepted["snapshot"]["workspaces"][0], json!({"id":"w1"}));
+    assert_eq!(
+        accepted["snapshot"]["sessions"].as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(
+        accepted["snapshot"]["workspace_session_totals"],
+        json!({"w1":1,"w2":1,"w3":1})
+    );
     assert_eq!(accepted["snapshot"]["permission_mode"], "read_only");
     assert_eq!(accepted["snapshot"]["brains"][0]["id"], "mobile");
     assert_eq!(
@@ -263,8 +375,16 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         "approve"
     );
     assert_eq!(accepted["missed_events"], json!([]));
-    host.find("one online phone badge", |frame| badge(frame, 1))
-        .await;
+    host.find("one online phone in popover", |frame| {
+        online_summary(frame, "1 台手机在线 · Pixel")
+    })
+    .await;
+    host.find("one online phone in settings", |frame| {
+        render(frame, "settings_section")
+            && node(&frame["params"]["root"], "connection")
+                .is_some_and(|node| node["items"][2]["value"] == "1")
+    })
+    .await;
 
     phone_send(
         &mut relay,
@@ -276,6 +396,71 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     assert_eq!(ping["id"], "ping");
     assert_eq!(ping["result"]["ts"], 123);
     assert!(ping["result"]["host_ts"].as_u64().unwrap() >= 123);
+
+    for (params, expected_count) in [
+        (Value::Null, 3),
+        (json!({"mode":"full"}), 3),
+        (json!({"mode":"compact"}), 2),
+    ] {
+        phone_send(
+            &mut relay,
+            "conn-1",
+            json!({
+                "type":"rpc.req","id":"snapshot","method":"mobile.get_snapshot","params":params
+            }),
+        )
+        .await;
+        let snapshot = phone_receive(&mut relay, "conn-1").await["result"].clone();
+        assert_eq!(
+            snapshot["sessions"].as_array().unwrap().len(),
+            expected_count
+        );
+        assert_eq!(snapshot["session_total"], 3);
+        assert_eq!(snapshot["host_info"]["host_id"], host_id);
+        assert_eq!(snapshot["latest_seq"], accepted["latest_seq"]);
+        assert_eq!(
+            snapshot["workspace_activity"]["w1"],
+            json!({"pending":1,"running":1,"latest_updated_at_ms":90})
+        );
+        assert_eq!(
+            snapshot["usages"].get("archived").is_some(),
+            expected_count == 3
+        );
+    }
+
+    phone_send(
+        &mut relay,
+        "conn-1",
+        json!({
+            "type":"rpc.req","id":"search","method":"mobile.list_sessions",
+            "params":{"workspace_id":"w3","filter":"all","query":"ARCHIVES","offset":0,"limit":1}
+        }),
+    )
+    .await;
+    let search = phone_receive(&mut relay, "conn-1").await;
+    assert_eq!(
+        search["result"],
+        json!({
+            "sessions":[{"id":"archived","workspace_id":"w3","updated_at_ms":70,"usage":{"total":6}}],
+            "total":1,"offset":0,"next_offset":1,"has_more":false
+        })
+    );
+
+    phone_send(
+        &mut relay,
+        "conn-1",
+        json!({
+            "type":"rpc.req","id":"timeline","method":"core.list_session_events",
+            "params":{"session_id":"s1","before_id":"e2","limit":1}
+        }),
+    )
+    .await;
+    assert_eq!(
+        phone_receive(&mut relay, "conn-1").await["result"],
+        json!({
+            "events":[{"id":"e1"}],"has_older":false,"has_newer":true
+        })
+    );
 
     phone_send(
         &mut relay,
@@ -305,7 +490,7 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         })
     );
 
-    let first = json!({"session": {"id": "s1", "title": "在线修改"}});
+    let first = json!({"session":{"id":"s1","workspace_id":"w1","title":"在线修改","status":"running","updated_at_ms":91}});
     host.event("core.session_updated", first.clone()).await;
     let live = relay_receive(&mut relay).await;
     if live["type"] == "relay.broadcast" {
@@ -323,11 +508,11 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         json!({"type": "relay.client_disconnected", "conn_id": "conn-1"}),
     )
     .await;
-    host.find("empty online badge after disconnect", |frame| {
-        badge(frame, 0)
+    host.find("empty online summary after disconnect", |frame| {
+        online_summary(frame, "暂无在线手机")
     })
     .await;
-    let missed = json!({"session": {"id": "s1", "title": "离线修改"}});
+    let missed = json!({"session":{"id":"s1","workspace_id":"w1","title":"离线修改","status":"running","updated_at_ms":92}});
     host.event("core.session_updated", missed.clone()).await;
     host.send
         .send(json!({"id": "sync", "method": "test.sync", "params": {}}))
@@ -336,22 +521,26 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     host.find("event processing barrier", |frame| frame["id"] == "sync")
         .await;
     hello["since_seq"] = json!(since);
+    hello["snapshot_mode"] = json!("compact");
     phone_send(&mut relay, "conn-2", hello.clone()).await;
     let resumed = phone_receive(&mut relay, "conn-2").await;
     assert_eq!(resumed["type"], "auth.ok");
     assert_eq!(resumed["latest_seq"], since + 1);
     assert_eq!(resumed["snapshot"]["sessions"][0]["title"], "离线修改");
+    assert_eq!(resumed["snapshot"]["sessions"].as_array().unwrap().len(), 2);
     assert_eq!(
         resumed["missed_events"],
         json!([{
             "type": "event", "seq": since + 1, "event": "core.session_updated", "data": missed
         }])
     );
-    host.find("one online phone after resuming", |frame| badge(frame, 1))
-        .await;
+    host.find("one online phone after resuming", |frame| {
+        online_summary(frame, "1 台手机在线 · Pixel")
+    })
+    .await;
 
     host.event("ui.action", json!({
-        "action_id": "revoke_device:pixel", "slot": "right_panel", "source": "button", "payload": null
+        "action_id": "revoke_device:pixel", "slot": "settings_section", "source": "button", "payload": null
     })).await;
     let persisted = host
         .find("revoked devices persisted", |frame| {
@@ -362,8 +551,12 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         .as_str()
         .unwrap()
         .contains(token));
-    host.find("empty online badge after revocation", |frame| {
-        badge(frame, 0)
+    host.find("empty online summary after revocation", |frame| {
+        online_summary(frame, "暂无在线手机")
+    })
+    .await;
+    host.find("empty paired devices after revocation", |frame| {
+        render(frame, "settings_section") && node(&frame["params"]["root"], "empty").is_some()
     })
     .await;
     let revoked = phone_receive(&mut relay, "conn-2").await;

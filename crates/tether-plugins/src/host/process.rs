@@ -24,6 +24,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+// 六张 20 MiB 附件以 Base64 回传，另留 2 MiB 给文本和帧元数据。
+const MAX_IMAGE_LINE_BYTES: usize = 162 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(350);
@@ -237,15 +239,15 @@ async fn read_stdout(stdout: ChildStdout, ctx: DispatchContext) -> io::Result<()
     loop {
         line.clear();
         let count = (&mut stdout)
-            .take((MAX_LINE_BYTES + 1) as u64)
+            .take((MAX_IMAGE_LINE_BYTES + 1) as u64)
             .read_until(b'\n', &mut line)
             .await?;
         if count == 0 {
             return Ok(());
         }
-        if discarding || count > MAX_LINE_BYTES {
+        if discarding || count > MAX_IMAGE_LINE_BYTES {
             if !discarding {
-                ctx.view.log("error", "插件 NDJSON 行超过 2 MiB");
+                ctx.view.log("error", "插件 NDJSON 行超过 162 MiB");
             }
             discarding = !line.ends_with(b"\n");
             continue;
@@ -253,7 +255,24 @@ async fn read_stdout(stdout: ChildStdout, ctx: DispatchContext) -> io::Result<()
         if !line.ends_with(b"\n") {
             return Ok(());
         }
-        match serde_json::from_slice::<RpcFrame>(&line) {
+        let frame = serde_json::from_slice::<RpcFrame>(&line);
+        if count > MAX_LINE_BYTES {
+            line = Vec::new();
+            let method = match &frame {
+                Ok(RpcFrame::Request { method, .. } | RpcFrame::Event { event: method, .. }) => {
+                    method.as_str()
+                }
+                _ => "",
+            };
+            if !matches!(
+                method,
+                "core.send_prompt" | "core.submit_follow_up" | "ui.render" | "ui.render_patch"
+            ) {
+                ctx.view.log("error", "插件 NDJSON 行超过 2 MiB");
+                continue;
+            }
+        }
+        match frame {
             Ok(RpcFrame::Response {
                 id,
                 ok,
@@ -302,9 +321,10 @@ async fn handle_method(ctx: &DispatchContext, method: &str, params: Value) -> Re
     if method.starts_with("core.") {
         let runtime = ctx.runtime.clone();
         let plugin_id = ctx.manifest.id.clone();
+        let data_dir = ctx.settings.data_dir.join(&plugin_id);
         let method = method.to_owned();
         return tokio::task::spawn_blocking(move || {
-            dispatch_core(&runtime, &plugin_id, &method, params)
+            dispatch_core(&runtime, &plugin_id, &data_dir, &method, params)
         })
         .await
         .map_err(|_| RpcError::internal("内核调用任务异常退出"))?;

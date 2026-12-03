@@ -6,8 +6,8 @@ entry = "python3 main.py"
 description = "显示当前会话的上下文占用、缓存命中率与执行器套餐额度。"
 icon = "gauge"
 subscribe = ["sessions", "usage", "runners", "accounts"]
-slots = ["popover", "right_panel"]
-popover_size = "md"
+slots = ["popover"]
+popover_size = "sm"
 
 [entries]
 composer_footer = true

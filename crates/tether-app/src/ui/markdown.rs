@@ -330,7 +330,6 @@ fn reference_links(source: &str) -> HashMap<String, Link> {
 
 impl TetherWindow {
     pub(super) fn markdown(
-        &self,
         message_id: &str,
         text: &str,
         workspace: Option<&std::path::Path>,
@@ -433,6 +432,7 @@ impl TetherWindow {
             })
         };
         let wide_resolve_link = resolve_link.clone();
+        let table_view = view.clone();
         let extensions = code_cards(
             RichBlockRegistry::default_registry(),
             message_id.clone(),
@@ -447,16 +447,39 @@ impl TetherWindow {
         // 长粗体在窄列中会溢出，并被表格单元格的内容遮罩裁掉。
         .raw_html(false)
         .block_parser(parse_wide_table)
-        .block_renderer("wide-table", move |node, _, _| {
+        .block_renderer("wide-table", move |node, _, cx| {
             let source = node
                 .data::<SharedString>()
                 .expect("宽表格来自 Markdown 解析");
             let offset = node.source_range().map_or(0, |range| range.start);
-            TextView::markdown(("wide-table", offset), source.clone())
-                .style(wide_style.clone().with_paragraph_gap(rems(0.)))
-                .markdown_raw_html(false)
-                .link(wide_resolve_link.clone())
-                .on_link_click(wide_open_link.clone())
+            let copy_source = source.clone();
+            let table_view = table_view.clone();
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .child(
+                    h_flex().justify_end().child(
+                        icon_button(("copy-table", offset), AppIcon::Copy, "复制表格")
+                            .debug_selector(|| "copy-table".into())
+                            .size(px(20.))
+                            .text_color(Palette::current(cx).text_secondary)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_source.to_string(),
+                                ));
+                                let _ = table_view.update(cx, |view, cx| {
+                                    view.toast(ToastKind::Success, "已复制表格", cx);
+                                });
+                            }),
+                    ),
+                )
+                .child(
+                    TextView::markdown(("wide-table", offset), source.clone())
+                        .style(wide_style.clone().with_paragraph_gap(rems(0.)))
+                        .markdown_raw_html(false)
+                        .link(wide_resolve_link.clone())
+                        .on_link_click(wide_open_link.clone()),
+                )
         });
 
         div()

@@ -276,9 +276,9 @@ fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut Test
         ..runner.clone()
     };
     cx.update(gpui_kit::init);
-    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+    let handle = cx.open_window(size(px(1208.), px(540.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, true);
-        view.plugins.right_panel_mode = tether_plugins::RightPanelMode::Docked;
+        view.load_test_right_panel(cx);
         view.state = ConsoleState::load(&runtime).unwrap();
         view.state.runners = vec![runner, other_runner];
         view.runtime = Some(runtime);

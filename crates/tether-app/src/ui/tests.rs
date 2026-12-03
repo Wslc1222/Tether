@@ -172,7 +172,7 @@ fn chrome_top_bars_share_height_and_alignment(cx: &mut TestAppContext) {
     assert_top_bars(&mut visual, &["rail-chrome-top", "command-header"]);
     handle
         .update(&mut visual, |view, _, cx| {
-            view.plugins.right_panel_mode = super::RightPanelMode::Docked;
+            view.load_test_right_panel(cx);
             view.set_plugin_panel_open(true, cx);
         })
         .unwrap();

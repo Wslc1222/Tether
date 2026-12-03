@@ -15,7 +15,7 @@ use tether_plugins::{
     settings::{MemorySecretStore, PluginSettingsStore},
     BridgeFuture, DialogSpec, HostBridge, MainLayout, PluginAppState, PluginHost, PluginSlot,
     PluginSlot::{LeftSidebar, MainView, RightPanel},
-    PluginState, RpcFrame, SetRightPanelParams, UiNode,
+    PluginState, RightPanelScope, RpcFrame, SetRightPanelParams, UiNode,
 };
 use tokio::{
     sync::{mpsc, oneshot, Notify},
@@ -117,6 +117,10 @@ impl AgentRunner for SyntheticRunner {
         self.info.clone()
     }
 
+    fn supports_images(&self) -> bool {
+        self.info.supports_images
+    }
+
     fn run(
         &self,
         request: RunnerRequest,
@@ -213,7 +217,7 @@ impl AgentGroup {
                     default_model: None,
                     default_thinking_level: None,
                     model_thinking_levels: BTreeMap::new(),
-                    supports_images: false,
+                    supports_images: id == RUNNER,
                     supports_steer: false,
                     brand: None,
                 },
@@ -239,6 +243,10 @@ impl AgentGroup {
             discovered.discovery_issues()
         );
         let original = discovered.snapshot(PLUGIN).expect("发现 agent-group 清单");
+        assert_eq!(
+            original.manifest.right_panel_scope.as_deref(),
+            Some(&[RightPanelScope::OwnMainView][..]),
+        );
         let rail = original.manifest.entries.rail.unwrap();
         assert_eq!(rail.main_layout, Some(MainLayout::Fixed));
         assert_eq!(rail.hide_host_header, Some(true));
@@ -482,7 +490,13 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
         let tabs = keyed(&panel, "panel-tab").unwrap();
         assert_eq!(tabs["kind"], "segmented");
         assert_eq!(tabs["selected"], "members");
-        assert_eq!(tabs["options"][1]["value"], "settings");
+        let tab_values: Vec<_> = tabs["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(tab_values, ["members", "templates", "settings"]);
         let group_id = action(&panel, "add_member").unwrap()["payload"]["group_id"]
             .as_str()
             .unwrap()
@@ -674,6 +688,34 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             if let Some(node) = node {
                 serde_json::from_value::<UiNode>(node.clone())
                     .unwrap_or_else(|err| panic!("宿主无法解析 UI 节点：{err}\n{node}"));
+                assert!(
+                    find_node(node, &|button| {
+                        button["kind"] == "button"
+                            && button["icon"].is_string()
+                            && (button["icon_only"] != true || button["tooltip"] != button["label"])
+                    })
+                    .is_none(),
+                    "图标按钮应提供可读的标签和提示：{node}",
+                );
+                for obsolete in [
+                    "惰性待命",
+                    "实际文件权限仍由执行器设置决定",
+                    "每个槽位有独立会话",
+                    "暂无上下文用量",
+                    "云端大脑 · MCP",
+                    "允许并发多开",
+                    "滚动摘要",
+                ] {
+                    assert!(
+                        find_node(node, &|item| ["label", "value"].iter().any(|field| {
+                            item[*field]
+                                .as_str()
+                                .is_some_and(|text| text.contains(obsolete))
+                        }))
+                        .is_none(),
+                        "仍有待清理文案 {obsolete}",
+                    );
+                }
             }
             assert!(
                 frame["event"] != "app.toast"
@@ -1028,7 +1070,7 @@ async fn planner_and_broadcast_apply_only_supported_thinking_levels_for_one_turn
         .unwrap()
         .unwrap();
     assert_eq!(session.title, "审核发布说明");
-    assert_eq!(session.thinking_level.as_deref(), Some("high"));
+    assert_eq!(session.thinking_level.as_deref(), Some("xhigh"));
     executor.delta("深度审核完成");
     executor.complete();
     group
@@ -1087,6 +1129,16 @@ async fn planner_and_broadcast_apply_only_supported_thinking_levels_for_one_turn
     group.send("@成员 A 检查默认档位").await;
     let executor = group.next_turn("成员 A").await;
     assert_eq!(executor.request.session_id, executor_session_id);
+    assert_eq!(
+        group
+            .runtime
+            .get_session(&executor_session_id)
+            .unwrap()
+            .unwrap()
+            .thinking_level
+            .as_deref(),
+        Some("high")
+    );
     assert!(!executor.request.prompt.contains("规则：直接回复群聊"));
     executor.delta("以原默认档位完成");
     executor.complete();
@@ -1243,6 +1295,207 @@ async fn mcp_tools_and_resources_are_callable_by_both_targets() {
 }
 
 #[tokio::test]
+async fn composer_images_reach_the_lead_and_follow_handoffs_and_quotes() {
+    let mut group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    let sidebar = group
+        .wait_view(LeftSidebar, |view| action(view, "new_group").is_some())
+        .await;
+    let new_group = action(&sidebar, "new_group").unwrap();
+    assert_eq!(new_group["label"], "新建群聊");
+    assert_eq!(new_group["icon"], "plus");
+    group.click_from("edit_member", RightPanel, None).await;
+    let form = group
+        .wait_view(RightPanel, |view| keyed(view, "mf_is_lead").is_some())
+        .await;
+    assert_eq!(keyed(&form, "mf_is_lead").unwrap()["label"], "设为群 Lead");
+    group
+        .host
+        .dispatch_action_from(
+            PLUGIN,
+            "mf_is_lead",
+            json!({"checked": true}),
+            "slot",
+            Some(RightPanel),
+        )
+        .await
+        .unwrap();
+    group
+        .click_from(
+            "save_member",
+            RightPanel,
+            Some(json!({"mf_display_name": "成员 A", "mf_role_prompt": "协调发布"})),
+        )
+        .await;
+    group
+        .wait_view(RightPanel, |panel| {
+            find_node(panel, &|node| {
+                node["kind"] == "badge" && node["label"] == "Lead"
+            })
+            .is_some()
+        })
+        .await;
+
+    let view = group.wait_main(|view| action(view, "send").is_some()).await;
+    let composer = keyed(&view, "group-composer").unwrap();
+    assert_eq!(composer["surface"], "surface");
+    assert_eq!(composer["radius"], "lg");
+    assert_eq!(composer["border"], true);
+    let textarea = &composer["children"][0];
+    assert_eq!(textarea["key"], "composer_input");
+    assert_eq!(textarea["borderless"], true);
+    assert_eq!(textarea["allow_images"], true);
+    let revision = textarea["revision"].as_u64().unwrap();
+    let tools = keyed(composer, "composer-actions").unwrap();
+    let picker = &tools["children"][0];
+    assert_eq!(picker["pick_images_for_key"], "composer_input");
+    assert_eq!(picker["icon"], "image");
+    assert!(picker.get("action_id").is_none());
+    let send = action(tools, "send").unwrap();
+    assert_eq!(send["include_input_keys"], json!(["composer_input"]));
+    assert_eq!(send["icon"], "arrow-up");
+    assert_eq!(send["tone"], "primary");
+    assert_eq!(send["payload"]["topic_start_msg_id"], 0);
+
+    let png = json!({
+        "media_type": "image/png",
+        "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD1sAAAAASUVORK5CYII=",
+        "filename": "截图.png", "width": 1, "height": 1,
+    });
+    group
+        .host
+        .dispatch_action_from(
+            PLUGIN,
+            textarea["action_id"].as_str().unwrap(),
+            json!({"value": "", "trigger": "submit", "images": [png]}),
+            "slot",
+            Some(MainView),
+        )
+        .await
+        .unwrap();
+    let lead = group.next_turn("成员 A").await;
+    let [attachment] = lead.request.images.as_slice() else {
+        panic!("仅发图片也应触发 Lead 轮次");
+    };
+    let attachment = attachment.clone();
+    let path = attachment.path.to_str().unwrap();
+    assert_eq!(attachment.mime_type, "image/png");
+    assert_eq!(attachment.name.as_deref(), Some("截图.png"));
+    assert!(attachment.path.parent().unwrap().ends_with("attachments"));
+    assert!(fs::read(&attachment.path)
+        .unwrap()
+        .starts_with(b"\x89PNG\r\n\x1a\n"));
+    let view = group
+        .wait_main(|view| {
+            keyed(view, "composer_input").is_some_and(|field| field["revision"] == revision + 1)
+                && find_node(view, &|node| {
+                    node["kind"] == "image" && node["path"] == path
+                })
+                .is_some()
+        })
+        .await;
+    let thumbnail = find_node(&view, &|node| node["kind"] == "image").unwrap();
+    assert_eq!(thumbnail["radius"], "md");
+    assert_eq!(thumbnail["max_width"], 220.0);
+    assert_eq!(thumbnail["max_height"], 160.0);
+    assert!(thumbnail.get("data_base64").is_none());
+    let bubble = find_node(&view, &|node| {
+        node["kind"] == "box"
+            && node["surface"] == "inset"
+            && find_node(node, &|child| child["path"] == path).is_some()
+    })
+    .unwrap();
+    assert_eq!(bubble["border"], true);
+    assert_eq!(bubble["radius"], "lg");
+    assert_eq!(bubble["padding"], "sm");
+    group
+        .wait_view(LeftSidebar, |view| has_text(view, "你：[图片]"))
+        .await;
+
+    lead.delta("前置分析。\n\n@成员 B 核对截图");
+    lead.complete();
+    let text_only = group.next_turn("成员 B").await;
+    assert!(text_only.request.images.is_empty());
+    assert!(text_only
+        .request
+        .prompt
+        .contains(&format!("[图片: 截图.png] {path}")));
+    assert!(!text_only.request.prompt.contains("前置分析"));
+    text_only.delta("@成员 A 请继续核对");
+    text_only.complete();
+    let continued = group.next_turn("成员 A").await;
+    assert_eq!(continued.request.images, std::slice::from_ref(&attachment));
+    continued.complete();
+
+    let history = group
+        .tool(
+            ToolTarget::Brains,
+            "read_group_messages",
+            json!({"group_id": group_id, "limit": 1}),
+        )
+        .await;
+    let first = &history["messages"][0];
+    assert_eq!(first["content"], format!("[图片: 截图.png] {path}"));
+    assert_eq!(
+        first["images"][0],
+        json!({"path": path, "media_type": "image/png", "filename": "截图.png", "width": 1, "height": 1}),
+    );
+    group
+        .host
+        .dispatch_action_from(
+            PLUGIN,
+            "reply",
+            json!({"group_id": group_id, "msg_id": first["id"]}),
+            "slot",
+            Some(MainView),
+        )
+        .await
+        .unwrap();
+    let quote = group
+        .wait_main(|view| keyed(view, "composer-reply").is_some())
+        .await;
+    assert!(has_text(
+        keyed(&quote, "composer-reply").unwrap(),
+        "回复：[图片]"
+    ));
+    let mut second = png;
+    second["filename"] = json!("补充.png");
+    group
+        .host
+        .dispatch_action_from(
+            PLUGIN,
+            "send",
+            json!({
+                "group_id": group_id,
+                "inputs": {"composer_input": "@成员 A 比较两张图"},
+                "input_images": {"composer_input": [second]},
+            }),
+            "slot",
+            Some(MainView),
+        )
+        .await
+        .unwrap();
+    let mixed = group.next_turn("成员 A").await;
+    assert!(mixed.request.prompt.contains("比较两张图"));
+    assert_eq!(mixed.request.images.len(), 2);
+    assert_eq!(mixed.request.images[0], attachment);
+    assert_eq!(mixed.request.images[1].name.as_deref(), Some("补充.png"));
+    group
+        .wait_view(LeftSidebar, |view| {
+            has_text(view, "你：[图片] @成员 A 比较两张图")
+        })
+        .await;
+    let view = group
+        .wait_main(|view| has_text(view, "@成员 A 比较两张图"))
+        .await;
+    assert!(find_node(&view, &|node| node["kind"] == "image"
+        && node["alt"] == "补充.png")
+    .is_some());
+    mixed.complete();
+    group.finish().await;
+}
+
+#[tokio::test]
 async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     let mut group = AgentGroup::start().await;
     let group_id = group.create_group().await;
@@ -1286,7 +1539,7 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     group
         .wait_view(RightPanel, |view| {
             keyed(view, &card_key)
-                .is_some_and(|card| find_node(card, &|node| node["label"] == "多开 ×2").is_some())
+                .is_some_and(|card| find_node(card, &|node| node["label"] == "×2").is_some())
         })
         .await;
     assert_eq!(
@@ -1320,7 +1573,7 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     assert_ne!(first_session, second_session);
     let view = group
         .wait_main(|view| {
-            has_text(view, "2 位并发中")
+            has_text(view, "2 位处理中")
                 && keyed(view, "composer_input").is_some_and(|composer| {
                     composer["completions"][0]["items"]
                         .as_array()
@@ -1328,7 +1581,17 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
                 })
         })
         .await;
-    let children = keyed(&view, "concurrent-runners").unwrap()["children"]
+    let rail = keyed(&view, "track-rail").unwrap();
+    let track1 = keyed(rail, &format!("track-{member_id}#1")).unwrap();
+    let track2 = keyed(rail, &format!("track-{member_id}#2")).unwrap();
+    assert_eq!(action(track1, "stop_member").unwrap()["payload"]["instance_slot"], 1);
+    assert_eq!(action(track2, "stop_member").unwrap()["payload"]["instance_slot"], 2);
+    assert!(keyed(&view, "concurrent-runners").is_none());
+    group.click("toggle_track_rail").await;
+    let collapsed = group
+        .wait_main(|view| keyed(view, "concurrent-runners").is_some())
+        .await;
+    let children = keyed(&collapsed, "concurrent-runners").unwrap()["children"]
         .as_array()
         .unwrap();
     assert_eq!(children.len(), 3);
@@ -1340,6 +1603,8 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         action(&children[2], "stop_member").unwrap()["payload"]["instance_slot"],
         2
     );
+    group.click("toggle_track_rail").await;
+    group.wait_main(|view| keyed(view, "track-rail").is_some()).await;
     let (reply, _decision) = oneshot::channel();
     slot1.steps.send(RunnerStep::Approve(reply)).unwrap();
     group
@@ -1432,9 +1697,16 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
                 && action(view, "stop_group").is_none()
         })
         .await;
-    let original = action(&view, "open_session").unwrap();
-    assert_eq!(original["payload"]["session_id"], old_session);
+    assert!(!has_text(&view, "旧话题历史回复"));
+    assert!(action(&view, "open_session").is_none());
+    assert!(action(&view, "toggle_topic").is_some());
     assert!(action(&view, "new_topic").is_none());
+    group.click("toggle_topic").await;
+    let expanded = group
+        .wait_main(|view| has_text(view, "旧话题历史回复"))
+        .await;
+    let original = action(&expanded, "open_session").unwrap();
+    assert_eq!(original["payload"]["session_id"], old_session);
     timeout(WAIT, async {
         while group
             .runtime

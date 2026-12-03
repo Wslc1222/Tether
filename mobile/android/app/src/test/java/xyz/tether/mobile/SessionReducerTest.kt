@@ -2,6 +2,7 @@ package xyz.tether.mobile
 
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -67,7 +68,7 @@ class SessionReducerTest {
     }
 
     @Test
-    fun timelineRetainsOnlyNewestWindowAndDeduplicatesLiveHistoryOverlap() {
+    fun timelineKeepsLoadedEventsAndDeduplicatesLiveHistoryOverlap() {
         val prior = List(TIMELINE_WINDOW_SIZE) { entry(it) }
         val latest = prior.indices.fold(SessionState(timeline = TimelineWindow(first.id))) { state, i ->
             SessionReducer.apply(state, frame(i + 1L, "core.session_event", SessionEventAppended(prior[i])))
@@ -78,14 +79,14 @@ class SessionReducerTest {
         val append = frame(TIMELINE_WINDOW_SIZE + 3L, "core.session_event", SessionEventAppended(newestEntry))
         val reduced = listOf(duplicate, ignoredSession, append).fold(latest, SessionReducer::apply)
         val window = requireNotNull(reduced.timeline)
-        assertEquals(prior.drop(1) + newestEntry, window.events)
-        assertTrue(window.hasOlder)
+        assertEquals(prior + newestEntry, window.events)
+        assertFalse(window.hasOlder)
         assertFalse(window.hasNewer)
         assertEquals(window, SessionReducer.mergeNewestTimeline(window, TimelineWindow(first.id, prior)))
     }
 
     @Test
-    fun olderTimelineUsesExclusiveCursorWithoutRetainingNewestEntries() {
+    fun legacyTimelineSlicesExclusiveCursorAndMergedPagesStillAcceptLiveEvents() {
         val entries = List(5) { entry(it) }
         val wire = JsonArray(entries.map { WireJson.encodeToJsonElement(it) })
         val newest = decodeTimelineWindow(wire, first.id, size = 2)
@@ -98,11 +99,114 @@ class SessionReducerTest {
         assertEquals(entries.take(1), firstPage.events)
         assertTrue(firstPage.hasNewer)
         assertFalse(firstPage.hasOlder)
+        val merged = SessionReducer.prependTimeline(SessionReducer.prependTimeline(newest, older), firstPage)
         val result = SessionReducer.apply(
-            SessionState(timeline = firstPage),
+            SessionState(timeline = merged),
             frame(1, "core.session_event", SessionEventAppended(entry(5))),
         )
-        assertSame(firstPage, result.timeline)
+        assertEquals(TimelineWindow(first.id, entries + entry(5)), result.timeline)
+    }
+
+    @Test
+    fun serverTimelinePageTrustsFlagsAndDoesNotSearchForCursorInResponse() {
+        val events = listOf(entry(3), entry(4))
+        val response = JsonObject(mapOf(
+            "events" to JsonArray(events.map { WireJson.encodeToJsonElement(it) }),
+            "has_older" to JsonPrimitive(true),
+            "has_newer" to JsonPrimitive(true),
+        ))
+        val older = decodeTimelineWindow(response, first.id, beforeId = entry(5).id)
+        assertEquals(TimelineWindow(first.id, events, hasOlder = true, hasNewer = true), older)
+        val newest = TimelineWindow(first.id, listOf(entry(4), entry(5)), hasOlder = true)
+        assertEquals(
+            TimelineWindow(first.id, listOf(entry(3), entry(4), entry(5)), hasOlder = true),
+            SessionReducer.prependTimeline(newest, older),
+        )
+    }
+
+    @Test
+    fun workspacePagesAppendDistinctSummariesAndRetainFresherLiveRevisions() {
+        val live = first.copy(title = "新标题", updatedAtMs = 40)
+        val inline = SessionUsage(context = ContextUsage(24, 50), updatedAtMs = 30)
+        val snapshot = Snapshot(sessions = listOf(live, second), sessionTotal = 22, workspaceSessionTotals = mapOf("w1" to 21))
+        val initial = SessionReducer.replaceSnapshot(SessionState(), snapshot, 10)
+        val key = SessionPageKey("w1", "all")
+        val entry = Session("extra", "旧会话", "w1", "codex", usage = inline)
+        val firstPage = SessionReducer.mergeSessionPage(initial, SessionPage(listOf(first), 21, 0, 1, true), key)
+        val next = SessionReducer.mergeSessionPage(firstPage, SessionPage(listOf(first, entry), 21, 1, 3, true), key)
+        assertEquals(setOf("s1", "s2", "extra"), next.sessions.keys)
+        assertEquals(live, next.sessions[first.id])
+        assertEquals(inline, next.usages[entry.id])
+        assertEquals(LoadedSessions(listOf(first.id, entry.id), 21, 3, true), next.workspacePages[key])
+        assertEquals(21, next.workspaceTotal("w1"))
+        assertEquals(22, next.totalSessions)
+    }
+
+    @Test
+    fun compactActivityExpandsUnloadedWorkspacesAndOldSnapshotsDeriveActivityLocally() {
+        val historical = first.copy(workspaceId = "cold", title = "已归档", updatedAtMs = 100)
+        val running = second.copy(status = SessionStatus.Running)
+        val approval = PendingApproval("a1", second.id, "r1", "审批")
+        val compact = Snapshot(
+            sessions = listOf(running),
+            sessionTotal = 28,
+            workspaceSessionTotals = mapOf("cold" to 18),
+            workspaceActivity = mapOf("cold" to WorkspaceActivity(), "busy" to WorkspaceActivity(pending = 2)),
+        )
+        val state = SessionReducer.replaceSnapshot(SessionState(), compact, 1)
+        assertFalse(state.defaultWorkspaceExpanded("cold", null))
+        assertTrue(state.defaultWorkspaceExpanded("cold", "cold"))
+        assertTrue(state.defaultWorkspaceExpanded("busy", null))
+        assertTrue(state.defaultWorkspaceExpanded("w2", null))
+        assertEquals(18, state.workspaceTotal("cold"))
+        val legacy = SessionReducer.replaceSnapshot(
+            SessionState(), Snapshot(sessions = listOf(historical, running), pendingApprovals = listOf(approval)), 1,
+        )
+        assertEquals(2, legacy.totalSessions)
+        assertEquals(WorkspaceActivity(1, 1), legacy.activity("w2"))
+        assertEquals(listOf(running), legacy.localSessionPage(null, SessionFilter.Pending, null, 0, 10).sessions)
+        assertEquals(listOf(running), legacy.localSessionPage(null, SessionFilter.Running, null, 0, 10).sessions)
+        assertEquals(listOf(historical), legacy.localSessionPage(null, SessionFilter.All, "归档", 0, 10).sessions)
+        assertEquals(listOf(running), legacy.localSessionPage(null, SessionFilter.All, null, 0, 1).sessions)
+    }
+
+    @Test
+    fun compactActivityCountsPendingSessionsOnceAcrossApprovalAndQuestionEvents() {
+        val approval = PendingApproval("a1", first.id, "r1", "审批")
+        val question = PendingUserQuestion("q1", first.id, "r1", questions = emptyList())
+        val initial = SessionReducer.replaceSnapshot(
+            SessionState(), Snapshot(sessions = listOf(first), workspaceActivity = mapOf("w1" to WorkspaceActivity())), 1,
+        )
+        val events = listOf(
+            frame(2, "core.approval_updated", ApprovalUpdated(first.id, approval)),
+            frame(3, "core.question_updated", QuestionUpdated(first.id, question)),
+            frame(4, "core.approval_updated", ApprovalUpdated(first.id)),
+        )
+        val updated = events.fold(initial, SessionReducer::apply)
+        assertEquals(1, updated.activity("w1").pending)
+        val cleared = SessionReducer.apply(updated, frame(5, "core.question_updated", QuestionUpdated(first.id)))
+        assertFalse(cleared.defaultWorkspaceExpanded("w1", null))
+    }
+
+    @Test
+    fun timelineGroupsThoughtAndToolStepsUntilReplyOrTurnChanges() {
+        val events = listOf(
+            entry(1).copy(kind = SessionEventKind.ThoughtDelta("检查")),
+            entry(2).copy(kind = SessionEventKind.ThoughtDelta("状态")),
+            entry(3).copy(kind = SessionEventKind.ToolCall("exec", "git status", true)),
+            entry(4).copy(kind = SessionEventKind.ToolCall("read", "Endpoint.kt", true)),
+            entry(5).copy(kind = SessionEventKind.ThoughtDelta("检查测试")),
+            entry(6).copy(requestId = "r2", kind = SessionEventKind.ToolCall("exec", "gradlew", false)),
+            entry(7).copy(requestId = "r2", kind = SessionEventKind.AssistantDelta("已完成")),
+            entry(8).copy(requestId = "r2", kind = SessionEventKind.Completed("已完成")),
+        )
+        val entries = aggregateTimeline(events)
+        assertEquals(listOf("event-1", "event-6", "event-7", "event-8"), entries.map { it.event.id })
+        assertEquals(listOf("event-1", "event-3", "event-4", "event-5"), entries[0].steps.map { it.event.id })
+        assertEquals("检查状态", entries[0].steps.first().mergedText)
+        assertEquals(1, entries[1].steps.size)
+        assertEquals("已完成", entries[2].mergedText)
+        assertNull(entries[3].mergedText)
     }
 
     @Test

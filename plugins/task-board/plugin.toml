@@ -14,6 +14,7 @@ icon = "square-kanban"
 label = "任务面板"
 target = "main_view"
 sidebar_mode = "plugin"
+main_layout = "fixed"
 
 [mcp]
 targets = ["brains", "runners"]
@@ -36,8 +37,8 @@ label = "分组列表（Linear 风格）"
 [[settings]]
 key = "show_rail_badge"
 kind = "boolean"
-label = "在左侧导航栏显示活跃任务角标"
-description = "统计「进行中」与「待确认」任务数量并展示在左侧栏图标上。"
+label = "显示未读任务角标"
+description = "有未读任务变更时在左侧导航栏显示红色角标，进入任务面板后自动清除。"
 default = true
 
 [[settings]]

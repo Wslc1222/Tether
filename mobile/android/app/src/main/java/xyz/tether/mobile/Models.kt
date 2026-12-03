@@ -250,6 +250,9 @@ data class Snapshot(
     val workspaces: List<Workspace> = emptyList(),
     @SerialName("workspace_groups") val workspaceGroups: List<WorkspaceGroup> = emptyList(),
     val sessions: List<Session> = emptyList(),
+    @SerialName("session_total") val sessionTotal: Int? = null,
+    @SerialName("workspace_session_totals") val workspaceSessionTotals: Map<String, Int> = emptyMap(),
+    @SerialName("workspace_activity") val workspaceActivity: Map<String, WorkspaceActivity> = emptyMap(),
     val runners: List<RunnerInfo> = emptyList(),
     val accounts: List<RunnerAccountInfo> = emptyList(),
     val brains: List<BrainDescriptor> = emptyList(),
@@ -262,6 +265,22 @@ data class Snapshot(
     val pendingQuestions: List<PendingUserQuestion> = emptyList(),
     val usages: Map<String, SessionUsage> = emptyMap(),
     @SerialName("permission_mode") val permissionMode: PermissionMode = PermissionMode.CliDefault,
+)
+
+@Serializable
+data class WorkspaceActivity(
+    val pending: Int = 0,
+    val running: Int = 0,
+    @SerialName("latest_updated_at_ms") val latestUpdatedAtMs: Long = 0,
+)
+
+@Serializable
+data class SessionPage(
+    val sessions: List<Session>,
+    val total: Int,
+    val offset: Int,
+    @SerialName("next_offset") val nextOffset: Int,
+    @SerialName("has_more") val hasMore: Boolean,
 )
 
 object PendingApprovalsSerializer : JsonTransformingSerializer<List<PendingApproval>>(

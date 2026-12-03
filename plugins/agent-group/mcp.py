@@ -2,7 +2,7 @@
 
 import json
 
-from store import OPEN_RUNS, execution_name
+from store import IMAGE_EXTENSIONS, OPEN_RUNS, execution_name, message_text
 
 
 GROUPS_URI = "agent-group://groups"
@@ -49,9 +49,24 @@ TOOLS = [
     _tool("post_group_message", "发送群公共消息。可用 @成员、@成员-槽位 或 @all 指定接力对象，"
           "并在点名后加 [档位] 指定本轮思考档位。", {
         "group_id": GROUP_ID,
-        "content": {"type": "string", "minLength": 1},
+        "content": {"type": "string", "description": "消息正文，可与图片一起发送"},
+        "images": {
+            "type": "array", "maxItems": 6,
+            "description": "内嵌图片。转发群里已有的图片时使用 reply_to_msg_id 引用对应消息。",
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["media_type", "data_base64"],
+                "properties": {
+                    "media_type": {"enum": list(IMAGE_EXTENSIONS)},
+                    "data_base64": {"type": "string", "minLength": 1},
+                    "filename": {"type": "string"},
+                    "width": {"type": "integer", "minimum": 1},
+                    "height": {"type": "integer", "minimum": 1},
+                },
+            },
+        },
         "reply_to_msg_id": {"type": "integer", "minimum": 1},
-    }, ("group_id", "content")),
+    }, ("group_id",)),
     _tool("start_new_topic", "在原群聊中开启新话题，停止当前回复并让成员下次被点名时开启新会话。", {
         "group_id": GROUP_ID,
         "title": {"type": "string", "description": "可选的话题标题"},
@@ -62,6 +77,10 @@ TOOLS = [
     }, ("group_id",)),
 ]
 TOOL_NAMES = {tool["name"] for tool in TOOLS}
+
+
+def _public_message(message):
+    return {**message, "content": message_text(message)}
 
 
 def register_tools(app):
@@ -132,6 +151,7 @@ def call_tool(app, params):
             remaining_bytes = 350_000
             if latest:
                 for message in reversed(window):
+                    message = _public_message(message)
                     size = len(json.dumps(message, ensure_ascii=False).encode("utf-8"))
                     if size > remaining_bytes and messages:
                         break
@@ -140,6 +160,7 @@ def call_tool(app, params):
                 messages.reverse()
             else:
                 for message in window:
+                    message = _public_message(message)
                     size = len(json.dumps(message, ensure_ascii=False).encode("utf-8"))
                     if size > remaining_bytes and messages:
                         break
@@ -162,6 +183,7 @@ def call_tool(app, params):
             messages = []
             remaining_bytes = 350_000
             for message in reversed(matched):
+                message = _public_message(message)
                 size = len(json.dumps(message, ensure_ascii=False).encode("utf-8"))
                 if size > remaining_bytes and messages:
                     break
@@ -187,10 +209,11 @@ def call_tool(app, params):
                     raise ValueError("原会话已与当前话题解绑，请在群聊中重新点名")
                 sender_type, sender_id, sender_name = "member", caller, f"执行器 · {caller}"
             message = app.orchestrator.post_message(
-                group_id, args["content"], sender_type=sender_type, sender_id=sender_id,
+                group_id, args.get("content", ""), sender_type=sender_type, sender_id=sender_id,
                 sender_name=sender_name, reply_to_msg_id=args.get("reply_to_msg_id"), instance_slot=instance_slot,
+                images=args.get("images"),
             )
-            result = {"message": message}
+            result = {"message": _public_message(message)}
         elif tool == "start_new_topic":
             result = app.orchestrator.start_new_topic(group_id, args.get("title", ""))
             app.reset_topic_view(group_id)

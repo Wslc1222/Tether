@@ -1,6 +1,6 @@
 use crate::{
     AccessMode, Session, SessionChange, SessionChangeKind, SessionChangesPage, SessionEvent,
-    SessionOrigin, SessionStatus, SessionUsage, Workspace, WorkspaceGroup,
+    SessionEventsPage, SessionOrigin, SessionStatus, SessionUsage, Workspace, WorkspaceGroup,
 };
 use rusqlite::{params, types::Type, Connection, OptionalExtension, Row};
 use serde::de::{value::StrDeserializer, DeserializeOwned};
@@ -27,6 +27,11 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("工作区路径不是有效的 UTF-8: {0:?}")]
     InvalidPath(PathBuf),
+    #[error("会话 {session_id} 中不存在事件游标 {before_id}")]
+    SessionEventCursorNotFound {
+        session_id: String,
+        before_id: String,
+    },
 }
 
 /// 只存储通过 Tether 管理的工作区、会话和事件。
@@ -680,16 +685,55 @@ impl SqliteStore {
             "SELECT id, session_id, request_id, timestamp_ms, kind
              FROM session_events WHERE session_id = ?1 ORDER BY sequence",
         )?;
-        let rows = query.query_map([session_id], |row| {
-            Ok(SessionEvent {
-                id: row.get(0)?,
-                session_id: row.get(1)?,
-                request_id: row.get(2)?,
-                timestamp_ms: row.get(3)?,
-                kind: read_json(row, 4)?,
-            })
-        })?;
+        let rows = query.query_map([session_id], read_session_event)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn list_session_events_page(
+        &self,
+        session_id: &str,
+        before_id: Option<&str>,
+        limit: usize,
+    ) -> Result<SessionEventsPage, StoreError> {
+        let limit = limit.clamp(1, 200);
+        let fetch = (limit + 1) as i64;
+        let mut events: Vec<_> = if let Some(before_id) = before_id {
+            let anchor: i64 = self
+                .db
+                .query_row(
+                    "SELECT sequence FROM session_events WHERE session_id = ?1 AND id = ?2",
+                    params![session_id, before_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::SessionEventCursorNotFound {
+                    session_id: session_id.into(),
+                    before_id: before_id.into(),
+                })?;
+            let mut query = self.db.prepare(
+                "SELECT id, session_id, request_id, timestamp_ms, kind
+                 FROM session_events WHERE session_id = ?1 AND sequence < ?2
+                 ORDER BY sequence DESC LIMIT ?3",
+            )?;
+            let rows = query.query_map(params![session_id, anchor, fetch], read_session_event)?;
+            rows.collect::<Result<_, _>>()?
+        } else {
+            let mut query = self.db.prepare(
+                "SELECT id, session_id, request_id, timestamp_ms, kind
+                 FROM session_events WHERE session_id = ?1 ORDER BY sequence DESC LIMIT ?2",
+            )?;
+            let rows = query.query_map(params![session_id, fetch], read_session_event)?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let has_older = events.len() > limit;
+        events.truncate(limit);
+        events.reverse();
+        Ok(SessionEventsPage {
+            events,
+            has_older,
+            // 有效锚点本身就是 sequence >= anchor 的第一条事件。
+            has_newer: before_id.is_some(),
+        })
     }
 
     pub(crate) fn recover_interrupted_sessions(&self) -> Result<usize, StoreError> {
@@ -956,6 +1000,16 @@ fn insert_session(db: &Connection, session: &Session) -> Result<(), StoreError> 
         ],
     )?;
     Ok(())
+}
+
+fn read_session_event(row: &Row<'_>) -> rusqlite::Result<SessionEvent> {
+    Ok(SessionEvent {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        request_id: row.get(2)?,
+        timestamp_ms: row.get(3)?,
+        kind: read_json(row, 4)?,
+    })
 }
 
 fn insert_event(db: &Connection, event: &SessionEvent) -> Result<(), StoreError> {

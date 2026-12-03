@@ -16,7 +16,7 @@ mod usage;
 pub mod workspace;
 
 pub use bus::{EventBus, RuntimeEvent};
-pub use event::{ImageAttachment, SessionEvent, SessionEventKind};
+pub use event::{ImageAttachment, SessionEvent, SessionEventKind, SessionEventsPage};
 pub use runner::{
     slash_completion_range,
     AgentRunner, ApprovalDecision, ApprovalOption, CancellationToken, PendingApproval,

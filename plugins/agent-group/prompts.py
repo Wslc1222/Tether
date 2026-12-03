@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from store import message_text
 from ui import member_default_thinking_level, member_thinking_levels
 
 
@@ -33,17 +34,19 @@ def build_identity_prompt(
         name = " ".join(item["display_name"].split())
         details = ["Lead"] if item["is_lead"] else []
         if item.get("max_concurrency", 1) > 1:
-            details.append(f"并发多开 1..{item['max_concurrency']}，可用 @{name}-1、@{name}-2 并行派单")
+            details.append(f"最多 {item['max_concurrency']} 个任务，可用 @{name}-1、@{name}-2 分派")
         runner = runners.get(item.get("runner_id"), {})
         session = sessions.get(item.get("session_id"), {})
         model = session.get("model", item.get("model"))
         levels = member_thinking_levels(runner, model)
         if levels:
             details.append(f"思考档位：{'/'.join(levels)}")
-            default = session.get("thinking_level", item.get("thinking_level"))
+            default = item.get("thinking_level")
             if default not in levels:
                 default = member_default_thinking_level(runner, model)
-            if default:
+            if default not in levels:
+                default = session.get("thinking_level")
+            if default in levels:
                 details.append(f"默认：{default}")
         roster.append(f"@{name}（{'，'.join(details)}）" if details else f"@{name}")
     return "\n".join([
@@ -56,7 +59,7 @@ def build_identity_prompt(
 
 def _format_message(message: dict[str, Any]) -> str:
     prefix = f"引用 {message['sender_name']}" if message.get("quoted") else message["sender_name"]
-    return f"[{prefix}] {message['content']}"
+    return f"[{prefix}] {message_text(message)}"
 
 
 def build_prompt(messages: list[dict[str, Any]], identity: str = "") -> str:

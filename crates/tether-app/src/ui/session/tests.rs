@@ -107,9 +107,9 @@ fn running_composer_supports_default_and_alternate_actions_and_removes_queue_ite
     calls.recv_timeout(Duration::from_secs(3)).unwrap();
 
     cx.update(gpui_kit::init);
-    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+    let handle = cx.open_window(size(px(1208.), px(540.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, true);
-        view.plugins.right_panel_mode = tether_plugins::RightPanelMode::Docked;
+        view.load_test_right_panel(cx);
         view.state = ConsoleState::load(&runtime).unwrap();
         view.state.runners = vec![RunnerInfo {
             display_name: "测试一个名称很长的执行器".into(),

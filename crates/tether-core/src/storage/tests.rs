@@ -215,6 +215,58 @@ fn preserves_append_order_and_rolls_back_session_update_on_event_conflict() {
 }
 
 #[test]
+fn pages_session_events_by_sequence_and_checks_anchor_ownership() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store.create_workspace(&workspace("work")).unwrap();
+    store.create_session(&session("main", "work")).unwrap();
+    store.create_session(&session("other", "work")).unwrap();
+    let empty = store.list_session_events_page("main", None, 10).unwrap();
+    assert!(empty.events.is_empty() && !empty.has_older && !empty.has_newer);
+
+    for index in 0..203 {
+        store
+            .append_event(&event(&format!("main-{index}"), "main", 300 - index / 2))
+            .unwrap();
+        store
+            .append_event(&event(&format!("other-{index}"), "other", 300 - index / 2))
+            .unwrap();
+    }
+    let newest = store
+        .list_session_events_page("main", None, usize::MAX)
+        .unwrap();
+    assert_eq!(newest.events.len(), 200);
+    assert_eq!(newest.events.first().unwrap().id, "main-3");
+    assert_eq!(newest.events.last().unwrap().id, "main-202");
+    assert!(newest.has_older && !newest.has_newer);
+
+    store.append_event(&event("new", "main", 10)).unwrap();
+    let previous = store
+        .list_session_events_page("main", Some("main-3"), 3)
+        .unwrap();
+    let ids: Vec<_> = previous
+        .events
+        .iter()
+        .map(|event| event.id.as_str())
+        .collect();
+    assert_eq!(ids, ["main-0", "main-1", "main-2"]);
+    assert!(!previous.has_older && previous.has_newer);
+
+    let oldest = store
+        .list_session_events_page("main", Some("main-0"), 5)
+        .unwrap();
+    assert!(oldest.events.is_empty() && !oldest.has_older && oldest.has_newer);
+    let clamped = store.list_session_events_page("main", None, 0).unwrap();
+    assert_eq!(clamped.events.len(), 1);
+    assert_eq!(clamped.events[0].id, "new");
+    for id in ["other-3", "missing"] {
+        assert!(matches!(
+            store.list_session_events_page("main", Some(id), 3),
+            Err(StoreError::SessionEventCursorNotFound { before_id, .. }) if before_id == id
+        ));
+    }
+}
+
+#[test]
 fn reopens_wal_database_and_recovers_only_running_sessions() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("data/tether.db");

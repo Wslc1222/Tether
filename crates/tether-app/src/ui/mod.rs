@@ -1006,9 +1006,8 @@ impl TetherWindow {
         if view != self.view {
             self.show_sessions_in_sidebar = false;
             self.workspace_group_edit = None;
-        }
-        if view == View::BrainWeb {
             self.set_plugin_panel_open(false, cx);
+            self.plugins.panel_plugin = None;
         }
         self.view = view.clone();
         self.open_overlays.retain(|key| {
@@ -1029,14 +1028,21 @@ impl TetherWindow {
         cx.notify();
     }
 
-    fn plugin_panel_visible(&self, window: &Window) -> bool {
-        self.plugin_panel_open
-            && self.view != View::BrainWeb
-            && (self.plugins.right_panel_mode == RightPanelMode::Overlay
-                || self.view != View::Settings
-                || window.viewport_size().width
-                    >= px(RAIL_WIDTH + SIDEBAR_WIDTH + PLUGIN_PANEL_WIDTH + 360.)
-                || self.plugins.panel_plugin.is_some())
+    fn effective_right_panel_mode(&self, window: &Window) -> RightPanelMode {
+        let sidebar = self.session_list_visible()
+            || self.view == View::Settings
+            || matches!(&self.view, View::Plugin(id)
+                if self.plugins.sidebar_mode(id) == tether_plugins::SidebarMode::Plugin);
+        let left_chrome = RAIL_WIDTH + if sidebar { SIDEBAR_WIDTH } else { 0. };
+        if window.viewport_size().width - px(left_chrome + PLUGIN_PANEL_WIDTH) >= px(640.) {
+            RightPanelMode::Docked
+        } else {
+            RightPanelMode::Overlay
+        }
+    }
+
+    fn plugin_panel_visible(&self, _window: &Window) -> bool {
+        self.plugin_panel_open && self.plugins.right_panel_target(&self.view).is_some()
     }
 
     fn show_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
@@ -1135,7 +1141,8 @@ impl TetherWindow {
                     let (entry, badge) = plugins[id.as_str()];
                     let panel = entry.target == RailTarget::RightPanel;
                     let active = if panel {
-                        self.plugin_panel_open && self.plugins.panel_plugin.as_ref() == Some(id)
+                        self.plugin_panel_visible(window)
+                            && self.plugins.panel_plugin.as_ref() == Some(id)
                     } else {
                         matches!(&self.view, View::Plugin(current) if current == id)
                     };
@@ -1219,8 +1226,14 @@ impl TetherWindow {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !cx.has_active_drag() {
                             if let Some(id) = &panel_plugin {
-                                if this.view == View::BrainWeb {
-                                    this.show_view(View::Plugins, window, cx);
+                                if !this.plugins.right_panel_allowed(id, &this.view) {
+                                    let destination = [View::Command, View::Plugin(id.clone())]
+                                        .into_iter()
+                                        .find(|view| this.plugins.right_panel_allowed(id, view));
+                                    let Some(destination) = destination else {
+                                        return;
+                                    };
+                                    this.show_view(destination, window, cx);
                                 }
                                 this.plugins.panel_plugin = Some(id.clone());
                                 this.set_plugin_panel_open(true, cx);
@@ -1467,7 +1480,14 @@ impl Render for TetherWindow {
         self.plugins.right_panel_triggers.borrow_mut().clear();
         let showing_web = self.view == View::BrainWeb;
         let show_panel = self.plugin_panel_visible(window);
-        let overlay_panel = show_panel && self.plugins.right_panel_mode == RightPanelMode::Overlay;
+        if show_panel && self.plugins.panel_plugin.is_none() {
+            self.plugins.panel_plugin = self
+                .plugins
+                .right_panel_target(&self.view)
+                .map(str::to_owned);
+        }
+        let overlay_panel =
+            show_panel && self.effective_right_panel_mode(window) == RightPanelMode::Overlay;
         self.set_overlay_open("plugin-right-panel", overlay_panel, cx);
         let panel = show_panel.then(|| self.plugin_panel(window, cx));
         self.sync_plugin_visibility(show_panel);

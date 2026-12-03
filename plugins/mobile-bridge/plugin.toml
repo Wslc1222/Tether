@@ -7,12 +7,14 @@ activation = "startup"
 description = "通过中继将配对手机连接到这台 Mac。"
 icon = "smartphone"
 subscribe = ["*"]
-slots = ["right_panel", "settings_section"]
+slots = ["popover", "settings_section"]
+popover_size = "sm"
 
-[entries.rail]
+[[entries.header_actions]]
+id = "mobile_status"
 icon = "smartphone"
 label = "手机远控"
-target = "right_panel"
+mode = "popover"
 
 [[brains]]
 id = "mobile"

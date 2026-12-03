@@ -138,7 +138,7 @@ impl TetherWindow {
                     let mut state = json!(self.plugin_app_state(cx));
                     state["right_panel"] = json!({
                         "open": self.plugin_panel_visible(window),
-                        "mode": self.plugins.right_panel_mode,
+                        "mode": self.effective_right_panel_mode(window),
                         "plugin_id": self.plugins.panel_plugin,
                     });
                     state["popover"] = json!(self.plugins.popover.as_ref().map(|(plugin, action)| {
@@ -244,15 +244,15 @@ impl TetherWindow {
                     if !params.is_object() {
                         return Err(RpcError::invalid_params("右侧面板参数必须为对象"));
                     }
-                    let SetRightPanelParams { open, mode } =
+                    let SetRightPanelParams { open, .. } =
                         SetRightPanelParams::deserialize(&params)
                             .map_err(|error| RpcError::invalid_params(error.to_string()))?;
                     // 子进程路由已按调用方清单校验 right_panel 槽位。
                     if open {
-                        self.plugins.panel_plugin = Some(plugin);
-                        if let Some(mode) = mode {
-                            self.plugins.right_panel_mode = mode;
+                        if !self.plugins.right_panel_allowed(&plugin, &self.view) {
+                            return Err(RpcError::unavailable("插件右侧面板在当前视图不可用"));
                         }
+                        self.plugins.panel_plugin = Some(plugin);
                         self.set_plugin_panel_open(true, cx);
                     } else if self
                         .plugins

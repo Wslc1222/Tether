@@ -207,7 +207,7 @@ async fn assert_example_render(
         matches!(&rendered.views[&PluginSlot::RightPanel], UiNode::Card { children, .. }
         if matches!(&children[..],
             [UiNode::Text { value, .. }, UiNode::Button { action_id, .. }]
-            if value == &format!("已收到会话事件：{count} 条") && action_id == "refresh"))
+            if value == &format!("已收到会话事件：{count} 条") && action_id.as_deref() == Some("refresh")))
     );
     assert_eq!(rendered.status_items.len(), 1);
     assert_eq!(

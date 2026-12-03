@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap, HashSet},
+};
 
 pub(crate) const QUERIES: &[&str] = &[
     "brains.list",
@@ -10,7 +13,61 @@ pub(crate) const QUERIES: &[&str] = &[
     "core.get_permission_mode",
 ];
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SnapshotMode {
+    #[default]
+    Full,
+    Compact,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct SessionListParams {
+    workspace_id: Option<String>,
+    filter: SessionFilter,
+    query: Option<String>,
+    offset: usize,
+    limit: Option<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SessionFilter {
+    #[default]
+    All,
+    Pending,
+    Running,
+}
+
+#[derive(Default, Serialize)]
+struct WorkspaceActivity {
+    pending: usize,
+    running: usize,
+    latest_updated_at_ms: u64,
+}
+
+struct SessionRow<'a> {
+    session: &'a Value,
+    id: &'a str,
+    workspace_id: Option<&'a str>,
+    pending: bool,
+    running: bool,
+    activity_ms: u64,
+}
+
+impl<'a> SessionRow<'a> {
+    fn sort_key(&self) -> (Reverse<bool>, Reverse<bool>, Reverse<u64>, &'a str) {
+        (
+            Reverse(self.pending),
+            Reverse(self.running),
+            Reverse(self.activity_ms),
+            self.id,
+        )
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(default)]
 pub(crate) struct Snapshot {
     workspaces: Vec<Value>,
@@ -72,7 +129,6 @@ impl Snapshot {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn replay_query_event(&mut self, event: &str, params: &Value) {
         match event {
             // Only the usage map was replaced by the query. The live sessions already reflect
@@ -230,8 +286,202 @@ impl Snapshot {
         }
     }
 
-    pub(crate) fn value(&self) -> Value {
-        json!(self)
+    fn session_rows(&self) -> impl Iterator<Item = SessionRow<'_>> {
+        let pending: HashSet<_> = self
+            .pending_approvals
+            .iter()
+            .chain(&self.pending_questions)
+            .filter_map(|control| control["session_id"].as_str())
+            .collect();
+        self.sessions.iter().filter_map(move |session| {
+            let id = session["id"].as_str()?;
+            Some(SessionRow {
+                session,
+                id,
+                workspace_id: session["workspace_id"].as_str(),
+                pending: pending.contains(id),
+                running: session["status"] == "running",
+                activity_ms: ["created_at_ms", "updated_at_ms", "last_attention_at_ms"]
+                    .into_iter()
+                    .filter_map(|key| session[key].as_u64())
+                    .max()
+                    .unwrap_or(0),
+            })
+        })
+    }
+
+    fn session_with_usage(&self, row: &SessionRow<'_>) -> Value {
+        let mut session = row.session.clone();
+        if let Some(usage) = self.usages.get(row.id) {
+            session["usage"] = usage.clone();
+        } else if session.get("usage").is_none() {
+            session["usage"] = Value::Null;
+        }
+        session
+    }
+
+    pub(crate) fn value(&self, mode: SnapshotMode) -> Value {
+        let workspace_ids = self
+            .workspaces
+            .iter()
+            .filter_map(|workspace| workspace["id"].as_str());
+        let mut workspace_session_totals: BTreeMap<_, usize> =
+            workspace_ids.clone().map(|id| (id, 0)).collect();
+        let mut workspace_activity: BTreeMap<_, WorkspaceActivity> = workspace_ids
+            .map(|id| (id, WorkspaceActivity::default()))
+            .collect();
+        let mut rows = Vec::new();
+        for row in self.session_rows() {
+            if let Some(workspace_id) = row.workspace_id {
+                *workspace_session_totals.entry(workspace_id).or_default() += 1;
+                let activity = workspace_activity.entry(workspace_id).or_default();
+                activity.pending += usize::from(row.pending);
+                activity.running += usize::from(row.running);
+                activity.latest_updated_at_ms = activity.latest_updated_at_ms.max(row.activity_ms);
+            }
+            if matches!(mode, SnapshotMode::Compact) {
+                rows.push(row);
+            }
+        }
+
+        let (sessions, usages) = match mode {
+            SnapshotMode::Full => (json!(self.sessions), json!(self.usages)),
+            SnapshotMode::Compact => {
+                let mut recent: Vec<_> = workspace_activity.iter().collect();
+                recent.sort_unstable_by_key(|(&id, activity)| {
+                    (Reverse(activity.latest_updated_at_ms), id)
+                });
+                let mut shown: HashMap<_, usize> = recent
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(index, (_, activity))| {
+                        *index < 2 || activity.pending > 0 || activity.running > 0
+                    })
+                    .map(|(_, (&id, _))| (id, 0))
+                    .collect();
+                rows.retain(|row| {
+                    row.pending
+                        || row.running
+                        || row.workspace_id.is_some_and(|id| shown.contains_key(id))
+                });
+                rows.sort_unstable_by_key(SessionRow::sort_key);
+                let mut sessions = Vec::new();
+                let mut usages = Map::new();
+                for row in rows {
+                    let active = row.pending || row.running;
+                    if let Some(count) = row.workspace_id.and_then(|id| shown.get_mut(id)) {
+                        if *count >= 5 && !active {
+                            continue;
+                        }
+                        *count += 1;
+                    }
+                    let session = self.session_with_usage(&row);
+                    if !session["usage"].is_null() {
+                        usages.insert(row.id.into(), session["usage"].clone());
+                    }
+                    sessions.push(session);
+                }
+                (Value::Array(sessions), Value::Object(usages))
+            }
+        };
+
+        let mut snapshot = json!({
+            "workspaces": self.workspaces,
+            "workspace_groups": self.workspace_groups,
+            "runners": self.runners,
+            "accounts": self.accounts,
+            "brains": self.brains,
+            "brain_statuses": self.brain_statuses,
+            "pending_approvals": self.pending_approvals,
+            "pending_questions": self.pending_questions,
+            "permission_mode": self.permission_mode,
+            "session_total": self.sessions.len(),
+            "workspace_session_totals": workspace_session_totals,
+            "workspace_activity": workspace_activity,
+        });
+        snapshot["sessions"] = sessions;
+        snapshot["usages"] = usages;
+        snapshot
+    }
+
+    pub(crate) fn list_sessions(&self, params: SessionListParams) -> Value {
+        let workspaces: HashMap<_, _> = self
+            .workspaces
+            .iter()
+            .filter_map(|workspace| Some((workspace["id"].as_str()?, workspace["name"].as_str()?)))
+            .collect();
+        let brains: HashMap<_, _> = self
+            .brains
+            .iter()
+            .filter_map(|brain| Some((brain["id"].as_str()?, brain["display_name"].as_str()?)))
+            .collect();
+        let query = params.query.as_deref().map(str::to_lowercase);
+        let mut rows: Vec<_> = self
+            .session_rows()
+            .filter(|row| {
+                params
+                    .workspace_id
+                    .as_deref()
+                    .is_none_or(|id| Some(id) == row.workspace_id)
+                    && match params.filter {
+                        SessionFilter::All => true,
+                        SessionFilter::Pending => row.pending,
+                        SessionFilter::Running => row.running,
+                    }
+                    && query.as_deref().is_none_or(|query| {
+                        query.is_empty()
+                            || [
+                                row.session["title"].as_str(),
+                                row.session["runner_id"].as_str(),
+                                row.session["model"].as_str(),
+                                row.workspace_id.and_then(|id| workspaces.get(id).copied()),
+                                row.session["origin"]["brain_id"]
+                                    .as_str()
+                                    .and_then(|id| brains.get(id).copied()),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .any(|field| field.to_lowercase().contains(query))
+                    })
+            })
+            .collect();
+        rows.sort_unstable_by_key(SessionRow::sort_key);
+        let limit = params.limit.unwrap_or(10).clamp(1, 50);
+        let sessions: Vec<_> = rows
+            .iter()
+            .skip(params.offset)
+            .take(limit)
+            .map(|row| self.session_with_usage(row))
+            .collect();
+        let next_offset = params.offset + sessions.len();
+        json!({
+            "sessions": sessions,
+            "total": rows.len(),
+            "offset": params.offset,
+            "next_offset": next_offset,
+            "has_more": next_offset < rows.len(),
+        })
+    }
+
+    pub(crate) fn probe(&self, host_info: Value) -> Value {
+        let (mut pending_count, mut running_count) = (0, 0);
+        for row in self.session_rows() {
+            pending_count += usize::from(row.pending);
+            running_count += usize::from(row.running);
+        }
+        let runner_ids: Vec<_> = self
+            .runners
+            .iter()
+            .filter_map(|runner| runner["id"].as_str())
+            .collect();
+        json!({
+            "type": "auth.probe_ok",
+            "host_info": host_info,
+            "runner_ids": runner_ids,
+            "pending_count": pending_count,
+            "running_count": running_count,
+            "session_total": self.sessions.len(),
+        })
     }
 }
 
@@ -264,6 +514,143 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_keeps_active_sessions_and_limits_history_to_expanded_workspaces() {
+        let mut snapshot = Snapshot::default();
+        let mut sessions = Vec::new();
+        for (workspace, count, base) in [
+            ("newest", 7, 200),
+            ("recent", 7, 100),
+            ("busy", 8, 0),
+            ("archive", 1, 50),
+        ] {
+            for index in 0..count {
+                sessions.push(json!({
+                    "id": format!("{workspace}-{index}"), "workspace_id": workspace,
+                    "status": if workspace == "busy" && index < 6 { "running" } else { "completed" },
+                    "created_at_ms": base, "updated_at_ms": base + index,
+                    "last_attention_at_ms": if workspace == "busy" { Some(20) } else { None },
+                    "usage": {"total": index},
+                }));
+            }
+        }
+        snapshot.initialize(json!({
+            "sessions": sessions,
+            "workspaces":[{"id":"newest"},{"id":"recent"},{"id":"archive"},{"id":"busy"},{"id":"empty"}],
+            "workspace_groups":[{"id":"group"}], "accounts":[{"runner_id":"agy"}],
+            "runners":[{"id":"agy"}], "brains":[{"id":"mobile"}], "brain_statuses":[{"brain_id":"mobile"}],
+            "pending_approvals":[{"session_id":"busy-0"}],
+            "pending_questions":[{"session_id":"busy-0"},{"session_id":"busy-6"}],
+            "permission_mode":"auto_execute",
+        }));
+        let compact = snapshot.value(SnapshotMode::Compact);
+        let full = snapshot.value(SnapshotMode::Full);
+        for key in [
+            "workspaces",
+            "workspace_groups",
+            "accounts",
+            "runners",
+            "brains",
+            "brain_statuses",
+            "pending_approvals",
+            "pending_questions",
+            "permission_mode",
+            "session_total",
+            "workspace_session_totals",
+            "workspace_activity",
+        ] {
+            assert_eq!(compact[key], full[key], "{key}");
+        }
+        assert_eq!(full["sessions"].as_array().unwrap().len(), 23);
+        assert_eq!(compact["session_total"], 23);
+        assert_eq!(
+            compact["workspace_session_totals"],
+            json!({"newest":7,"recent":7,"busy":8,"archive":1,"empty":0})
+        );
+        assert_eq!(
+            compact["workspace_activity"]["busy"],
+            json!({"pending":2,"running":6,"latest_updated_at_ms":20})
+        );
+        assert_eq!(
+            compact["workspace_activity"]["empty"],
+            json!({"pending":0,"running":0,"latest_updated_at_ms":0})
+        );
+        let rows = compact["sessions"].as_array().unwrap();
+        let ids: Vec<_> = rows
+            .iter()
+            .map(|session| session["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "busy-0", "busy-6", "busy-1", "busy-2", "busy-3", "busy-4", "busy-5", "newest-6",
+                "newest-5", "newest-4", "newest-3", "newest-2", "recent-6", "recent-5", "recent-4",
+                "recent-3", "recent-2",
+            ]
+        );
+        assert_eq!(compact["usages"].as_object().unwrap().len(), ids.len());
+        for (row, id) in rows.iter().zip(ids) {
+            assert_eq!(row["usage"], compact["usages"][id]);
+        }
+    }
+
+    #[test]
+    fn lists_global_search_matches_with_stable_offsets_and_filters() {
+        let mut snapshot = Snapshot::default();
+        snapshot.initialize(json!({
+            "workspaces": [{"id":"w1","name":"Studio"},{"id":"w2","name":"Archives"}],
+            "brains": [{"id":"dot","display_name":"OpenAI Dot"}],
+            "pending_approvals": [{"session_id":"pending"}],
+            "sessions": [
+                {"id":"b","workspace_id":"w2","title":"Review","runner_id":"agy","last_attention_at_ms":25},
+                {"id":"pending","workspace_id":"w1","title":"Approval","status":"completed"},
+                {"id":"working","workspace_id":"w1","status":"running","updated_at_ms":10},
+                {"id":"a","workspace_id":"w2","model":"Model-X","origin":{"type":"brain","brain_id":"dot"},"created_at_ms":25,"usage":{"total":9}},
+            ],
+        }));
+        let list = |params| snapshot.list_sessions(serde_json::from_value(params).unwrap());
+        let id = |result: Value| result["sessions"][0]["id"].clone();
+        let first = list(json!({"limit":2}));
+        assert_eq!(first["sessions"][0]["id"], "pending");
+        assert_eq!(first["sessions"][1]["id"], "working");
+        assert_eq!(first["next_offset"], 2);
+        assert_eq!(first["has_more"], true);
+        let second = list(json!({"offset":first["next_offset"],"limit":2}));
+        assert_eq!(second["sessions"][0]["id"], "a");
+        assert_eq!(second["sessions"][0]["usage"], json!({"total":9}));
+        assert_eq!(second["sessions"][1]["id"], "b");
+        assert_eq!(second["total"], 4);
+        assert_eq!(second["has_more"], false);
+        assert_eq!(
+            id(list(json!({"filter":"pending","query":"STUDIO"}))),
+            "pending"
+        );
+        assert_eq!(
+            id(list(json!({"filter":"running","workspace_id":"w1"}))),
+            "working"
+        );
+        assert_eq!(
+            list(json!({"filter":"pending","workspace_id":"w2"}))["total"],
+            0
+        );
+        for (query, expected) in [
+            ("REVIEW", "b"),
+            ("AGY", "b"),
+            ("MODEL-X", "a"),
+            ("oPENai doT", "a"),
+        ] {
+            assert_eq!(id(list(json!({"query":query}))), expected);
+        }
+        let zero = list(json!({"query":"ARCHIVES","limit":0}));
+        assert_eq!(zero["total"], 2);
+        assert_eq!(zero["next_offset"], 1);
+        let past_end = list(json!({"offset":10}));
+        assert_eq!(
+            past_end,
+            json!({"sessions":[],"total":4,"offset":10,"next_offset":10,"has_more":false})
+        );
+    }
+
+    #[test]
     fn supplements_the_initial_snapshot_and_applies_live_control_changes() {
         let mut snapshot = Snapshot::default();
         snapshot.initialize(json!({"sessions":[{"id":"s1","usage":{"total":1}}]}));
@@ -287,7 +674,7 @@ mod tests {
             }),
         );
         snapshot.apply_query("core.get_permission_mode", json!("read_only"));
-        let data = snapshot.value();
+        let data = snapshot.value(SnapshotMode::Full);
         assert_eq!(data["workspace_groups"], json!([]));
         assert_eq!(data["usages"]["s1"], json!({"total":1}));
         assert_eq!(data["brains"][0]["display_name"], "手机");
@@ -316,7 +703,7 @@ mod tests {
             &json!({"session_id":"s1","usage":{"total":2}}),
         );
         snapshot.apply_query("core.set_permission_mode", json!({"mode":"auto_execute"}));
-        let data = snapshot.value();
+        let data = snapshot.value(SnapshotMode::Full);
         assert_eq!(data["pending_questions"], json!([]));
         assert_eq!(
             data["pending_approvals"],
@@ -351,7 +738,7 @@ mod tests {
                 "workspaces":[{"id":"keep"}],"workspace_groups":[{"id":"group"}],
             }),
         );
-        let data = snapshot.value();
+        let data = snapshot.value(SnapshotMode::Full);
         assert_eq!(data["workspaces"], json!([{"id":"keep"}]));
         assert_eq!(data["workspace_groups"], json!([{"id":"group"}]));
         assert_eq!(
@@ -361,7 +748,7 @@ mod tests {
         assert_eq!(data["usages"], json!({"s2":{"total":2}}));
 
         snapshot.apply_event("core.session_deleted", &json!({"session_id":"s2"}));
-        let data = snapshot.value();
+        let data = snapshot.value(SnapshotMode::Full);
         assert_eq!(data["sessions"], json!([]));
         assert_eq!(data["usages"], json!({}));
     }
@@ -386,7 +773,7 @@ mod tests {
         snapshot.replay_query_event("core.workspace_changed", &deletion);
         snapshot.replay_query_event("core.workspace_changed", &addition);
 
-        let data = snapshot.value();
+        let data = snapshot.value(SnapshotMode::Full);
         assert_eq!(data["workspaces"], json!([{"id":"new"}]));
         assert_eq!(
             data["sessions"],

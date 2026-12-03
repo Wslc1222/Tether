@@ -25,7 +25,8 @@ pub use manifest::{
     ActivationMode, HeaderActionMode, HeaderActionSpec, MainLayout, MenuItemSpec,
     PluginBrainFieldSpec, PluginBrainSpec, PluginBrainWebNotification, PluginBrainWebPresentation,
     PluginDiscoveryIssue, PluginEntries, PluginManifest, PluginMcp, PluginMenus, PluginRunnerSpec,
-    PopoverSize, RailEntrySpec, RailTarget, SettingFieldSpec, SettingKind, SidebarMode,
+    PopoverSize, RailEntrySpec, RailTarget, RightPanelScope, SettingFieldSpec, SettingKind,
+    SidebarMode,
 };
 pub use rpc::{RpcError, RpcFrame, RpcId};
 pub use runner::{ControlResponse, PluginTurnEvent};

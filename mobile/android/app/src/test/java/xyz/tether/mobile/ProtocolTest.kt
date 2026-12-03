@@ -12,6 +12,40 @@ import org.junit.Test
 
 class ProtocolTest {
     @Test
+    fun helloExplicitlyRequestsCompactAndProbeUsesDedicatedFrames() {
+        val hello = WireJson.encodeToString<AppFrame>(AppFrame.Hello("phone", "token", 7))
+        val fields = WireJson.parseToJsonElement(hello).jsonObject
+        assertEquals("compact", fields.getValue("snapshot_mode").jsonPrimitive.content)
+        assertEquals("7", fields.getValue("since_seq").jsonPrimitive.content)
+        val probe = WireJson.encodeToString<AppFrame>(AppFrame.Probe("phone", "token"))
+        assertEquals(
+            WireJson.parseToJsonElement("""{"type":"auth.probe","device_id":"phone","device_token":"token"}"""),
+            WireJson.parseToJsonElement(probe),
+        )
+        val info = WireJson.decodeFromString<AppFrame>(
+            """{"type":"auth.probe_ok","host_info":{"host_id":"mac-dev","host_name":"Mac"},"runner_ids":["codex"],"pending_count":2,"running_count":4,"session_total":30}""",
+        ) as AppFrame.ProbeOk
+        assertEquals(AppFrame.ProbeOk(HostInfo("mac-dev", "Mac"), listOf("codex"), 2, 4, 30), info)
+    }
+
+    @Test
+    fun compactSnapshotAndPageDecodeTotalsActivityAndInlineUsage() {
+        val snapshot = WireJson.decodeFromString<Snapshot>(
+            """{"session_total":30,"workspace_session_totals":{"w1":20},"workspace_activity":{"w1":{"pending":2,"latest_updated_at_ms":90},"w2":{"running":3}}}""",
+        )
+        assertTrue(snapshot.sessions.isEmpty())
+        assertEquals(30, snapshot.sessionTotal)
+        assertEquals(20, snapshot.workspaceSessionTotals["w1"])
+        assertEquals(WorkspaceActivity(pending = 2, latestUpdatedAtMs = 90), snapshot.workspaceActivity["w1"])
+        assertEquals(WorkspaceActivity(running = 3), snapshot.workspaceActivity["w2"])
+        val page = WireJson.decodeFromString<SessionPage>(
+            """{"sessions":[{"id":"s1","title":"修复","workspace_id":"w1","runner_id":"codex","usage":{"context":{"used_tokens":2000,"window_tokens":10000}}}],"total":20,"offset":10,"next_offset":11,"has_more":true}""",
+        )
+        assertEquals(ContextUsage(2000, 10000), page.sessions.single().usage?.context)
+        assertEquals(SessionPage(page.sessions, 20, 10, 11, true), page)
+    }
+
+    @Test
     fun authOkDecodesSnapshotAndReencodesMissedEventEnvelope() {
         val frame = WireJson.decodeFromString<RelayFrame>(
             """
@@ -38,6 +72,9 @@ class ProtocolTest {
         assertEquals(PermissionMode.ReadOnly, auth.snapshot.permissionMode)
         assertEquals("dot", auth.snapshot.sessions.single().origin.brainId)
         assertEquals("a1", auth.snapshot.pendingApprovals.single().approvalId)
+        assertNull(auth.snapshot.sessionTotal)
+        assertTrue(auth.snapshot.workspaceSessionTotals.isEmpty())
+        assertTrue(auth.snapshot.workspaceActivity.isEmpty())
         val encoded = WireJson.encodeToString<RelayFrame>(frame)
         assertTrue(encoded.contains(""""missed_events":[{"type":"event""""))
         assertEquals(frame, WireJson.decodeFromString<RelayFrame>(encoded))

@@ -69,3 +69,15 @@
 3. **控制 Rust 编译缓存体积**
    - 根目录 [Cargo.toml](Cargo.toml) 已通过 `[profile.dev]`（`line-tables-only`）与 `[profile.dev.package."*"]`（`debug = 0`）压缩开发构建体积；不要为预览额外新建独立宿主 crate 或自定义 profile。
    - 构建 `release` 时保持 `MACOSX_DEPLOYMENT_TARGET=14.0`（与 [package-macos.sh](scripts/package-macos.sh) 一致），避免重复编译缓存；若 `target/debug` 历史缓存膨胀，可执行 `cargo clean --profile dev` 单独清理而不影响 `target/release`。
+
+## 6. 验收完成后的交付收尾（提交、推送与本地安装）
+
+完成一项新功能、插件或改动，并通过本地测试与验收后（除非用户明确指示暂不提交/安装），应默认完成以下收尾动作：
+
+1. **提交并推送代码**
+   - 检查 `git status` / `git diff` 确认仅包含本次预期改动，使用简体中文提交信息 `git commit`，并执行 `git push` 推送到远端仓库。
+2. **直接安装到 `/Applications/Tether.app`**
+   - 执行 `./scripts/package-macos.sh --install` 将最新版本直接安装到 `/Applications/Tether.app`。
+3. **严禁关闭或重启当前运行进程**
+   - 安装前后**禁止**关闭、杀掉或重启用户当前正在运行的正式 `Tether` 进程（如禁止对其执行 `pkill`、`killall`、`osascript ... quit` 或自动 `open -a /Applications/Tether.app` 抢占重启），让用户在合适的时机自行重启生效。
+   - （注：上述限制仅针对正式运行的 `Tether` 进程；第 5 节由 `dev-preview.sh` 启动的隔离沙箱预览进程仍应在验收完成后正常清理。）

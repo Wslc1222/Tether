@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use tether_core::{SqliteStore, TetherRuntime};
 use tether_plugins::{
     settings::{MemorySecretStore, PluginSettingsStore},
-    ActivationMode, PluginHost, PluginSlot, RailTarget, SettingKind,
+    ActivationMode, HeaderActionMode, PluginHost, PluginSlot, PopoverSize, SettingKind,
 };
 
 #[test]
@@ -51,11 +51,26 @@ fn bundled_manifest_is_valid_and_discoverable() {
     assert_eq!(manifest.subscribe, ["*"]);
     assert_eq!(
         manifest.slots,
-        [PluginSlot::RightPanel, PluginSlot::SettingsSection]
+        [PluginSlot::Popover, PluginSlot::SettingsSection]
     );
+    assert_eq!(manifest.popover_size, PopoverSize::Sm);
+    assert!(manifest.entries.rail.is_none());
+    let [action] = manifest.entries.header_actions.as_slice() else {
+        panic!("应只声明一个手机远控浮卡入口");
+    };
     assert_eq!(
-        manifest.entries.rail.unwrap().target,
-        RailTarget::RightPanel
+        (
+            action.id.as_str(),
+            action.icon.as_str(),
+            action.label.as_str(),
+            action.mode
+        ),
+        (
+            "mobile_status",
+            "smartphone",
+            "手机远控",
+            HeaderActionMode::Popover
+        )
     );
     let [brain] = manifest.brains.as_slice() else {
         panic!("应只声明手机来源");

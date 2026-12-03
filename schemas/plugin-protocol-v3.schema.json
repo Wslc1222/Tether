@@ -183,7 +183,7 @@
             "type": "object",
             "properties": {
               "open": {"type": "boolean"},
-              "mode": {"enum": ["overlay", "docked"]}
+              "mode": {"enum": ["overlay", "docked"], "description": "兼容旧插件的可选字段，宿主按窗口宽度决定布局。"}
             },
             "additionalProperties": false,
             "required": ["open"]
@@ -659,7 +659,12 @@
         "properties": {
           "params": {
             "type": "object",
-            "properties": {"session_id": {"type": "string"}},
+            "description": "Pass before_id or limit to receive the SessionEventsPage result. With neither set, the result is an array of SessionEvent objects.",
+            "properties": {
+              "session_id": {"type": "string"},
+              "before_id": {"type": ["string", "null"], "description": "Exclusive event ID cursor scoped to this session."},
+              "limit": {"type": ["integer", "null"], "minimum": 0, "description": "Clamped to 1–200. Defaults to 50 when before_id is set."}
+            },
             "required": ["session_id"]
           }
         }
@@ -717,7 +722,7 @@
               "session_id": {"type": "string"},
               "prompt": {"type": "string"},
               "sender": {"type": ["string", "null"]},
-              "images": {"type": "array", "items": {"$ref": "#/$defs/ImageAttachment"}},
+              "images": {"type": "array", "items": {"anyOf": [{"$ref": "#/$defs/ImageAttachment"}, {"$ref": "#/$defs/PromptImage"}]}},
               "thinking_level": {"type": ["string", "null"]}
             },
             "required": ["session_id", "prompt"]
@@ -741,7 +746,7 @@
               "session_id": {"type": "string"},
               "prompt": {"type": "string"},
               "sender": {"type": ["string", "null"]},
-              "images": {"type": "array", "items": {"$ref": "#/$defs/ImageAttachment"}},
+              "images": {"type": "array", "items": {"anyOf": [{"$ref": "#/$defs/ImageAttachment"}, {"$ref": "#/$defs/PromptImage"}]}},
               "mode": {"enum": ["steer", "queue"]},
               "thinking_level": {"type": ["string", "null"]}
             },
@@ -1178,7 +1183,7 @@
             "type": "object",
             "properties": {
               "action_id": {"type": "string"},
-              "payload": {},
+              "payload": {"description": "插件定义的动作数据。拖放、图片提交等宿主载荷见 UiActionPayload。", "examples": [{"drag": {"task": "t1"}, "drop": {"lane": "done"}}, {"value": "", "trigger": "submit", "images": [{"media_type": "image/png", "data_base64": "AA=="}]}, {"inputs": {"draft": ""}, "input_images": {"draft": [{"media_type": "image/png", "data_base64": "AA=="}]}}]},
               "source": {"type": "string"},
               "slot": {"anyOf": [{"$ref": "#/$defs/Slot"}, {"type": "null"}]}
             },
@@ -1660,6 +1665,13 @@
           "type": "object",
           "properties": {
             "kind": {"const": "box"},
+            "height": {"type": ["number", "null"]},
+            "tooltip": {"type": ["string", "null"]},
+            "drag_type": {"type": ["string", "null"]},
+            "drag_payload": {},
+            "drop_accept": {"type": ["string", "null"]},
+            "drop_action_id": {"type": ["string", "null"]},
+            "drop_payload": {},
             "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
             "direction": {"type": ["string", "null"]},
             "surface": {"type": ["string", "null"], "description": "primary 使用高对比主题表面并设置继承的前景色。"},
@@ -1691,6 +1703,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "grid"},
+            "grow": {"type": ["boolean", "null"]},
             "columns": {"type": "integer", "minimum": 1, "maximum": 4},
             "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
             "gap": {"type": ["string", "null"]},
@@ -1704,6 +1717,13 @@
           "type": "object",
           "properties": {
             "kind": {"const": "card"},
+            "height": {"type": ["number", "null"]},
+            "tooltip": {"type": ["string", "null"]},
+            "drag_type": {"type": ["string", "null"]},
+            "drag_payload": {},
+            "drop_accept": {"type": ["string", "null"]},
+            "drop_action_id": {"type": ["string", "null"]},
+            "drop_payload": {},
             "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
             "title": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "subtitle": {"anyOf": [{"type": "string"}, {"type": "null"}]},
@@ -1777,6 +1797,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "text"},
+            "max_lines": {"type": ["integer", "null"], "minimum": 0, "maximum": 255},
             "value": {"type": "string"},
             "style": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
@@ -1791,6 +1812,9 @@
           "type": "object",
           "properties": {
             "kind": {"const": "badge"},
+            "action_id": {"type": ["string", "null"]},
+            "payload": {},
+            "tooltip": {"type": ["string", "null"]},
             "label": {"type": "string"},
             "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "icon": {"anyOf": [{"type": "string"}, {"type": "null"}]},
@@ -1938,6 +1962,25 @@
         {
           "type": "object",
           "properties": {
+            "kind": {"const": "image"},
+            "key": {"type": ["string", "null"]},
+            "path": {"type": ["string", "null"]},
+            "data_url": {"type": ["string", "null"]},
+            "media_type": {"type": ["string", "null"]},
+            "data_base64": {"type": ["string", "null"]},
+            "alt": {"type": ["string", "null"]},
+            "width": {"type": ["number", "null"]},
+            "height": {"type": ["number", "null"]},
+            "max_width": {"type": ["number", "null"]},
+            "max_height": {"type": ["number", "null"]},
+            "radius": {"type": ["number", "string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind"]
+        },
+        {
+          "type": "object",
+          "properties": {
             "kind": {"const": "markdown"},
             "content": {"type": "string"},
             "key": {"type": ["string", "null"]}
@@ -1992,8 +2035,11 @@
           "type": "object",
           "properties": {
             "kind": {"const": "button"},
+            "icon_only": {"type": ["boolean", "null"]},
+            "tooltip": {"type": ["string", "null"]},
+            "pick_images_for_key": {"type": ["string", "null"]},
             "label": {"type": "string"},
-            "action_id": {"type": "string"},
+            "action_id": {"type": ["string", "null"]},
             "payload": {},
             "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "disabled": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
@@ -2005,7 +2051,11 @@
             "key": {"type": ["string", "null"]}
           },
           "additionalProperties": false,
-          "required": ["kind", "label", "action_id"]
+          "required": ["kind", "label"],
+          "anyOf": [
+            {"required": ["action_id"], "properties": {"action_id": {"type": "string"}}},
+            {"required": ["pick_images_for_key"], "properties": {"pick_images_for_key": {"type": "string"}}}
+          ]
         },
         {
           "type": "object",
@@ -2117,6 +2167,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "textarea"},
+            "allow_images": {"type": ["boolean", "null"]},
             "key": {"type": ["string", "null"]},
             "value": {"type": "string"},
             "action_id": {"type": "string"},
@@ -2239,6 +2290,28 @@
       },
       "additionalProperties": false,
       "required": ["theme"]
+    },
+    "SessionEventsPage": {
+      "type": "object",
+      "properties": {
+        "events": {"type": "array", "items": {"$ref": "#/$defs/SessionEvent"}, "maxItems": 200},
+        "has_older": {"type": "boolean"},
+        "has_newer": {"type": "boolean"}
+      },
+      "additionalProperties": false,
+      "required": ["events", "has_older", "has_newer"]
+    },
+    "SessionEvent": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "session_id": {"type": "string"},
+        "request_id": {"type": ["string", "null"]},
+        "timestamp_ms": {"type": "integer"},
+        "kind": {"type": "object", "properties": {"type": {"type": "string"}}, "required": ["type"]}
+      },
+      "additionalProperties": false,
+      "required": ["id", "session_id", "request_id", "timestamp_ms", "kind"]
     },
     "SessionSummary": {
       "type": "object",
@@ -2418,6 +2491,45 @@
       },
       "additionalProperties": false,
       "required": ["updated_at_ms"]
+    },
+    "UiActionPayload": {
+      "description": "协议内建载荷示例。普通 ui.action 仍可透传任意 JSON，包括同名字段。",
+      "anyOf": [
+        {"type": "object", "required": ["drag", "drop"], "properties": {"drag": {}, "drop": {}}},
+        {
+          "type": "object",
+          "required": ["value", "trigger"],
+          "properties": {
+            "value": {"type": "string"},
+            "trigger": {"const": "submit"},
+            "images": {"type": "array", "items": {"$ref": "#/$defs/PromptImage"}}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["inputs"],
+          "properties": {
+            "inputs": {"type": "object", "additionalProperties": {"type": "string"}},
+            "input_images": {
+              "type": "object",
+              "additionalProperties": {"type": "array", "items": {"$ref": "#/$defs/PromptImage"}}
+            }
+          }
+        }
+      ]
+    },
+    "PromptImage": {
+      "type": "object",
+      "properties": {
+        "media_type": {"type": "string"},
+        "data_base64": {"type": "string", "contentEncoding": "base64"},
+        "filename": {"type": ["string", "null"]},
+        "width": {"type": ["integer", "null"], "minimum": 0, "maximum": 4294967295},
+        "height": {"type": ["integer", "null"], "minimum": 0, "maximum": 4294967295},
+        "path": {"type": ["string", "null"]}
+      },
+      "required": ["media_type", "data_base64"],
+      "additionalProperties": false
     },
     "ImageAttachment": {
       "type": "object",

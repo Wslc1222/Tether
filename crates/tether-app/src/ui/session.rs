@@ -1690,11 +1690,11 @@ impl TetherWindow {
         let minimap = viewport.as_ref().filter(|_| show_minimap);
         let view = cx.entity().downgrade();
         let toast = self.toast_element(false, window, cx);
-        let composer_gutter = if self.plugins.right_panel_mode == RightPanelMode::Docked
+        let composer_gutter = if self.effective_right_panel_mode(window) == RightPanelMode::Docked
             && self.plugin_panel_visible(window)
         {
-            let main_width = window.viewport_size().width
-                - px(RAIL_WIDTH + SIDEBAR_WIDTH + PLUGIN_PANEL_WIDTH);
+            let main_width =
+                window.viewport_size().width - px(RAIL_WIDTH + SIDEBAR_WIDTH + PLUGIN_PANEL_WIDTH);
             // 停靠后的窄主区优先给同一行的工作区和发送控件保留空间。
             ((main_width - px(232.)) / 2.).clamp(px(10.), px(24.))
         } else {
@@ -2039,12 +2039,7 @@ impl TetherWindow {
             return;
         };
         let session_id = id.to_owned();
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("添加图片".into()),
-        });
+        let picker = cx.prompt_for_paths(attachments::picker_options());
         cx.spawn_in(window, async move |view, cx| {
             let result = picker
                 .await
@@ -2095,28 +2090,7 @@ impl TetherWindow {
             self.toast(ToastKind::Warning, "每条消息最多添加 6 张图片", cx);
             return;
         }
-        let save = cx.background_spawn(async move {
-            let mut images = Vec::new();
-            let mut warning = None;
-            match attachments::directory() {
-                Ok(directory) => {
-                    for source in sources {
-                        if images.len() == remaining {
-                            warning.get_or_insert("每条消息最多添加 6 张图片".into());
-                            break;
-                        }
-                        match source.save(&directory) {
-                            Ok(image) => images.push(image),
-                            Err(error) => {
-                                warning.get_or_insert(error.to_string());
-                            }
-                        }
-                    }
-                }
-                Err(error) => warning = Some(error.to_string()),
-            }
-            (images, warning)
-        });
+        let save = cx.background_spawn(async move { attachments::save_images(sources, remaining) });
         cx.spawn_in(window, async move |view, cx| {
             let (mut images, mut warning) = save.await;
             let _ = view.update_in(cx, |view, _, cx| {
@@ -2260,10 +2234,11 @@ impl TetherWindow {
             } => self
                 .prompt(&event.id, sender, text, images, workspace, cx)
                 .into_any_element(),
-            SessionEventKind::AssistantDelta { text } => self
-                .markdown(&event.id, text, workspace, cx)
-                .when(!position.first, |el| el.mt(px(12.)))
-                .into_any_element(),
+            SessionEventKind::AssistantDelta { text } => {
+                Self::markdown(&event.id, text, workspace, cx)
+                    .when(!position.first, |el| el.mt(px(12.)))
+                    .into_any_element()
+            }
             SessionEventKind::ThoughtDelta { .. } | SessionEventKind::ToolCall { .. } => {
                 unreachable!("思考与工具调用由过程组渲染")
             }
@@ -2273,7 +2248,7 @@ impl TetherWindow {
             } => v_flex()
                 .when(!position.has_reply && !summary.trim().is_empty(), |el| {
                     el.mt_3()
-                        .child(self.markdown(&event.id, summary, workspace, cx))
+                        .child(Self::markdown(&event.id, summary, workspace, cx))
                 })
                 .when(!changed_files.is_empty(), |el| {
                     el.child(h_flex().mt(px(14.)).gap(px(8.)).flex_wrap().children(
@@ -2490,7 +2465,7 @@ impl TetherWindow {
                                     .child(format!("{excerpt}…")),
                             )
                         } else {
-                            el.child(self.markdown(id, text, workspace, cx))
+                            el.child(Self::markdown(id, text, workspace, cx))
                         }
                     })
             })

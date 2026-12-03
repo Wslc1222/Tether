@@ -59,6 +59,22 @@ internal class AppContainer(context: Context) {
         endpoint.connect(host)
     }
 
+    fun lastSession(hostKey: String): String? = preferences.getString("last-session:$hostKey", null)
+
+    fun rememberSession(hostKey: String, sessionId: String) {
+        preferences.edit().putString("last-session:$hostKey", sessionId).apply()
+    }
+
+    fun drawerExpansion(hostKey: String): Map<String, Boolean> =
+        preferences.getStringSet("drawer-expansion:$hostKey", emptySet()).orEmpty().associate {
+            it.drop(1) to (it.startsWith("+"))
+        }
+
+    fun setDrawerExpansion(hostKey: String, expansion: Map<String, Boolean>) {
+        val entries = expansion.mapTo(mutableSetOf()) { (key, expanded) -> (if (expanded) "+" else "-") + key }
+        preferences.edit().putStringSet("drawer-expansion:$hostKey", entries).apply()
+    }
+
     fun updateSettings(update: (AppSettings) -> AppSettings) {
         val previous = _settings.value
         val next = update(previous)

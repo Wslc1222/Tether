@@ -50,6 +50,15 @@ interface SessionEndpoint {
     fun connect(host: SavedHost)
     fun disconnect()
 
+    suspend fun listSessions(
+        workspaceId: String? = null,
+        filter: String = "all",
+        query: String? = null,
+        offset: Int = 0,
+        limit: Int = 10,
+        expectedHostKey: String? = null,
+    ): SessionPage
+
     suspend fun createSession(
         workspaceId: String,
         runnerId: String,
@@ -120,6 +129,8 @@ data class HostStatus(
     val rttMs: Long? = null,
     val runnerIds: List<String> = emptyList(),
     val pendingCount: Int? = null,
+    val runningCount: Int? = null,
+    val sessionTotal: Int? = null,
 )
 
 internal data class HostEvent(val hostKey: String, val frame: AppFrame.Event)
@@ -405,6 +416,7 @@ class RelayMacEndpoint(
         val socket = openRelay(host.relay, host.hostId, host.access)
         var status = previous.copy(online = null, rttMs = null)
         var snapshotReceived = false
+        var legacy = false
         try {
             val ping = socket.ping()
             withTimeoutOrNull(4_000) {
@@ -413,21 +425,37 @@ class RelayMacEndpoint(
                         is RelayFrame.HostStatus -> {
                             if (frame.hostId != host.hostId) continue
                             status = status.copy(online = frame.online)
-                            if (frame.online) socket.send(AppFrame.Hello(deviceId, host.deviceToken, 0))
+                            if (frame.online && !snapshotReceived) {
+                                socket.send(if (legacy) AppFrame.Hello(deviceId, host.deviceToken, 0) else AppFrame.Probe(deviceId, host.deviceToken))
+                            }
                         }
                         is RelayFrame.Pong -> if (frame.ts == ping.ts) {
                             status = status.copy(rttMs = SystemClock.elapsedRealtime() - ping.startedAt)
                         }
                         is RelayFrame.Forward -> when (val payload = frame.payload) {
+                            is AppFrame.ProbeOk -> if (payload.hostInfo.hostId == host.hostId) {
+                                status = status.copy(
+                                    runnerIds = payload.runnerIds,
+                                    pendingCount = payload.pendingCount,
+                                    runningCount = payload.runningCount,
+                                    sessionTotal = payload.sessionTotal,
+                                )
+                                snapshotReceived = true
+                            }
                             is AppFrame.Ok -> if (payload.hostInfo.hostId == host.hostId) {
                                 val summary = SessionReducer.replaceSnapshot(SessionState(), payload.snapshot, payload.latestSeq)
                                 status = status.copy(
                                     runnerIds = summary.runners.filter { it.available }.map { it.id },
                                     pendingCount = summary.pendingCount,
+                                    runningCount = summary.workspaces.sumOf { summary.activity(it.id).running },
+                                    sessionTotal = summary.totalSessions,
                                 )
                                 snapshotReceived = true
                             }
-                            is AppFrame.AuthError -> snapshotReceived = true
+                            is AppFrame.AuthError -> if (!legacy && payload.code == "invalid_frame") {
+                                legacy = true
+                                socket.send(AppFrame.Hello(deviceId, host.deviceToken, 0))
+                            } else snapshotReceived = true
                             else -> Unit
                         }
                         else -> Unit
@@ -487,6 +515,57 @@ class RelayMacEndpoint(
         val TERMINAL_ERRORS = setOf("invalid_device_token", "invalid_token", "unauthorized", "relay_access_denied")
     }
 
+    override suspend fun listSessions(
+        workspaceId: String?,
+        filter: String,
+        query: String?,
+        offset: Int,
+        limit: Int,
+        expectedHostKey: String?,
+    ): SessionPage = withContext(Dispatchers.Main.immediate) {
+        val hostKey = requireConnected(expectedHostKey)
+        val selection = SessionFilter.entries.first { it.wire == filter }
+        require(offset >= 0 && limit > 0)
+        val search = query?.trim()?.takeIf(String::isNotEmpty)
+        val page = try {
+            val response = rpc("mobile.list_sessions", hostKey, buildJsonObject {
+                workspaceId?.let { put("workspace_id", it) }
+                put("filter", filter)
+                search?.let { put("query", it) }
+                put("offset", offset)
+                put("limit", limit)
+            })
+            WireJson.decodeFromJsonElement<SessionPage>(response)
+        } catch (error: RemoteCallException) {
+            if (error.code != "not_found" || _state.value.sessionState.sessionTotal != null) throw error
+            _state.value.sessionState.localSessionPage(workspaceId, selection, search, offset, limit)
+        }
+        val key = workspaceId?.takeIf { search == null }?.let { SessionPageKey(it, filter) }
+        val current = _state.value
+        _state.value = current.copy(sessionState = SessionReducer.mergeSessionPage(current.sessionState, page, key))
+        page
+    }
+
+    internal suspend fun findSession(sessionId: String, expectedHostKey: String): Session? = withContext(Dispatchers.Main.immediate) {
+        _state.value.sessionState.sessions[sessionId]?.let { return@withContext it }
+        val result = try {
+            rpc("core.get_session", expectedHostKey, buildJsonObject { put("session_id", sessionId) })
+        } catch (error: RemoteCallException) {
+            if (error.code != "not_found" && error.code != "session_not_found") throw error
+            return@withContext null
+        }
+        if (result == JsonNull) return@withContext null
+        val session = WireJson.decodeFromJsonElement<Session>(result)
+        val usage = if (session.usage == null && _state.value.sessionState.usages[sessionId] == null) {
+            WireJson.decodeFromJsonElement<SessionUsage?>(rpc("core.session_usage", expectedHostKey,
+                buildJsonObject { put("session_id", sessionId) }))
+        } else session.usage
+        val current = _state.value
+        val page = SessionPage(listOf(session.copy(usage = usage)), 1, 0, 1, false)
+        _state.value = current.copy(sessionState = SessionReducer.mergeSessionPage(current.sessionState, page))
+        session
+    }
+
     override suspend fun createSession(
         workspaceId: String,
         runnerId: String,
@@ -506,7 +585,7 @@ class RelayMacEndpoint(
         // The event may arrive before the RPC result, with a more recent revision.
         val current = _state.value.sessionState
         if (session.id !in current.sessions) {
-            _state.value = _state.value.copy(sessionState = current.copy(sessions = current.sessions + (session.id to session)))
+            _state.value = _state.value.copy(sessionState = SessionReducer.upsertLiveSession(current, session))
         }
         session
     }
@@ -615,7 +694,10 @@ class RelayMacEndpoint(
         if (current.timeline?.sessionId != sessionId) {
             _state.value = _state.value.copy(sessionState = current.copy(timeline = TimelineWindow(sessionId)))
         }
-        val response = rpc("core.list_session_events", hostKey, buildJsonObject { put("session_id", sessionId) })
+        val response = rpc("core.list_session_events", hostKey, buildJsonObject {
+            put("session_id", sessionId)
+            put("limit", TIMELINE_WINDOW_SIZE)
+        })
         val page = withContext(Dispatchers.Default) { decodeTimelineWindow(response, sessionId) }
         val latest = _state.value.sessionState
         if (timelineGeneration == ownRequest && latest.timeline?.sessionId == sessionId) {
@@ -631,11 +713,16 @@ class RelayMacEndpoint(
         if (current.sessionId != sessionId || !current.hasOlder) return@withContext
         val before = current.events.firstOrNull()?.id ?: return@withContext
         val ownRequest = ++timelineGeneration
-        val response = rpc("core.list_session_events", hostKey, buildJsonObject { put("session_id", sessionId) })
+        val response = rpc("core.list_session_events", hostKey, buildJsonObject {
+            put("session_id", sessionId)
+            put("before_id", before)
+            put("limit", TIMELINE_WINDOW_SIZE)
+        })
         val page = withContext(Dispatchers.Default) { decodeTimelineWindow(response, sessionId, before) }
         val latest = _state.value.sessionState
-        if (timelineGeneration == ownRequest && latest.timeline?.sessionId == sessionId) {
-            _state.value = _state.value.copy(sessionState = latest.copy(timeline = page))
+        val timeline = latest.timeline
+        if (timelineGeneration == ownRequest && timeline?.sessionId == sessionId) {
+            _state.value = _state.value.copy(sessionState = latest.copy(timeline = SessionReducer.prependTimeline(timeline, page)))
         }
     }
 

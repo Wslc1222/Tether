@@ -38,22 +38,22 @@ async fn views(output: &mut Lines<BufReader<ChildStdout>>) -> (Vec<StatusItem>, 
     };
     assert_eq!(event, "ui.set_status_items");
     let items = serde_json::from_value(params["items"].clone()).unwrap();
-    let mut views = Vec::new();
-    for expected in [PluginSlot::Popover, PluginSlot::RightPanel] {
-        let RpcFrame::Event { event, params } = read(output).await else {
-            panic!("缺少渲染事件")
-        };
-        assert_eq!(event, "ui.render");
-        assert_eq!(params["slot"], json!(expected));
-        views.push(serde_json::from_value::<UiNode>(params["root"].clone()).unwrap());
-    }
-    assert_eq!(views[0], views[1]);
-    (items, serde_json::to_value(&views[0]).unwrap())
+    let RpcFrame::Event { event, params } = read(output).await else {
+        panic!("缺少渲染事件")
+    };
+    assert_eq!(event, "ui.render");
+    assert_eq!(params["slot"], json!(PluginSlot::Popover));
+    let root: UiNode = serde_json::from_value(params["root"].clone()).unwrap();
+    (items, serde_json::to_value(root).unwrap())
 }
 
 #[tokio::test]
 async fn bundled_usage_panel_renders_reported_values_and_refreshes_the_active_runner() {
     let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/usage-panel");
+    let manifest: tether_plugins::PluginManifest =
+        toml::from_str(&std::fs::read_to_string(plugin.join("plugin.toml")).unwrap()).unwrap();
+    assert_eq!(manifest.slots, [PluginSlot::Popover]);
+    assert_eq!(manifest.popover_size, tether_plugins::PopoverSize::Sm);
     let mut child = Command::new("python3")
         .arg("main.py")
         .current_dir(plugin)
@@ -98,6 +98,19 @@ async fn bundled_usage_panel_renders_reported_values_and_refreshes_the_active_ru
     let (items, tree) = views(&mut output).await;
     assert!(items.is_empty());
     assert!(tree.to_string().contains("尚未获取"));
+    assert!(!tree.to_string().contains("用量面板"));
+    let cards = tree["children"].as_array().unwrap();
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0]["title"], "当前会话");
+    assert_eq!(cards[1]["kind"], "card");
+    let header = &cards[1]["children"][0];
+    assert_eq!(header["kind"], "row");
+    assert_eq!(header["justify"], "between");
+    assert_eq!(header["children"][0]["value"], "执行器套餐与额度");
+    let refresh = &header["children"][1];
+    assert_eq!(refresh["label"], "刷新额度");
+    assert_eq!(refresh["icon"], "refresh-cw");
+    assert_eq!(refresh["icon_only"], true);
 
     send(
         &mut input,
@@ -153,11 +166,11 @@ async fn bundled_usage_panel_renders_reported_values_and_refreshes_the_active_ru
         .iter()
         .all(|item| item.action_id.as_deref() == Some("usage_summary")));
     assert_eq!(
-        tree["children"][1]["children"][0]["value_label"],
+        tree["children"][0]["children"][0]["value_label"],
         "91.2k / 272k (34%)"
     );
     assert_eq!(
-        tree["children"][1]["children"][2]["children"][0]["items"][3]["value"],
+        tree["children"][0]["children"][2]["children"][0]["items"][3]["value"],
         "未提供"
     );
 
@@ -190,7 +203,7 @@ async fn bundled_usage_panel_renders_reported_values_and_refreshes_the_active_ru
     .await;
     let (items, tree) = views(&mut output).await;
     assert_eq!(items[2].label, "5 小时 42%");
-    let account = &tree["children"][2]["children"][0]["children"];
+    let account = &tree["children"][1]["children"][1]["children"];
     assert_eq!(account[0]["items"][0]["value"], "Pro");
     assert_eq!(account[1]["value"], 0.42);
     assert_eq!(account[2]["value"], "重置时间未提供");
@@ -318,15 +331,15 @@ async fn bundled_usage_panel_normalizes_legacy_uncached_input_tokens() {
         Some("本轮缓存命中 882,000 / 932,200")
     );
     assert_eq!(
-        tree["children"][1]["children"][1]["children"][0]["value"],
+        tree["children"][0]["children"][1]["children"][0]["value"],
         "95"
     );
     assert_eq!(
-        tree["children"][1]["children"][1]["children"][1]["value"],
+        tree["children"][0]["children"][1]["children"][1]["value"],
         "932.2k / 8.2k"
     );
     assert_eq!(
-        tree["children"][1]["children"][2]["children"][0]["items"][0]["value"],
+        tree["children"][0]["children"][2]["children"][0]["items"][0]["value"],
         "2,577,154"
     );
 
@@ -367,7 +380,7 @@ async fn bundled_usage_panel_normalizes_legacy_uncached_input_tokens() {
     let (items, tree) = views(&mut output).await;
     assert_eq!(items[0].label, "缓存 40%");
     assert_eq!(
-        tree["children"][1]["children"][1]["children"][1]["value"],
+        tree["children"][0]["children"][1]["children"][1]["value"],
         "100k / 5k"
     );
 
@@ -486,7 +499,7 @@ async fn bundled_usage_panel_displays_grouped_limits_omits_missing_plan_and_trac
         items[0].tooltip.as_deref(),
         Some("Gemini · 5 小时 5% · Gemini · 7 天 15% · Claude / GPT · 5 小时 0%")
     );
-    let account = &tree["children"][2]["children"][0]["children"];
+    let account = &tree["children"][1]["children"][1]["children"];
     // 无套餐名时不渲染多余的「套餐: 未提供」行，直接展示各分组进度条。
     assert_eq!(account[0]["kind"], "progress");
     assert_eq!(account[0]["label"], "Gemini · 5 小时");

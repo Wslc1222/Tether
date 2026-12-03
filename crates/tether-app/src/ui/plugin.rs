@@ -1,3 +1,4 @@
+mod images;
 mod management;
 mod rpc;
 mod settings;
@@ -17,15 +18,15 @@ use std::{
 };
 
 use gpui_kit::{
-    base::{h_flex, v_flex, StyledExt},
+    base::{self, h_flex, v_flex, LogicalStyledExt, StyledExt},
     component::{
         alert::Alert,
         avatar::Avatar,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         input::{
-            Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Textarea,
-            TextareaState,
+            Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Paste,
+            Textarea, TextareaState,
         },
         label::Label,
         menu::{DropdownMenu, PopupMenuItem},
@@ -33,7 +34,6 @@ use gpui_kit::{
         spinner::Spinner,
         switch::Switch,
         tab::{Tab, TabBar},
-        text::{MarkdownExtensions, TextView},
         tooltip::Tooltip,
         ActiveTheme, Disableable, Icon, IconName, Sizable,
     },
@@ -41,12 +41,14 @@ use gpui_kit::{
     *,
 };
 use serde_json::{json, Value};
+use tether_core::ImageAttachment;
 use tether_plugins::{
     ui::CompletionTrigger, MainLayout, PluginDiscoveryIssue, PluginSlot, PluginSnapshot,
-    PluginState, RightPanelMode, SelectOption, TabItem, UiNode,
+    PluginState, RightPanelScope, SelectOption, TabItem, UiNode,
 };
 
 use crate::{
+    attachments::{self, AttachmentSource},
     icons::AppIcon,
     plugin_worker::{PluginCatalog, PluginOperation, PluginStartup, PluginWorker},
 };
@@ -65,7 +67,6 @@ pub(super) struct PluginsState {
     cards: BTreeMap<String, PluginCard>,
     install_root: Option<std::path::PathBuf>,
     pub(super) panel_plugin: Option<String>,
-    pub(super) right_panel_mode: RightPanelMode,
     pub(super) right_panel_triggers: OverlayTriggers,
     visible: std::collections::BTreeSet<(String, PluginSlot)>,
     pub(super) dialog: Option<rpc::Dialog>,
@@ -91,6 +92,44 @@ impl Surface {
             Self::Slot(slot) => ("slot", Some(slot)),
             Self::Block(_) => ("rich_block", None),
         }
+    }
+}
+
+struct PluginDragPayload {
+    plugin_id: String,
+    slot: PluginSlot,
+    drag_type: String,
+    payload: Value,
+    preview_label: Option<String>,
+}
+
+struct PluginDragPreview(Option<String>);
+
+impl Render for PluginDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::current(cx);
+        h_flex()
+            .gap_2()
+            .max_w(px(220.))
+            .px_2()
+            .py_1()
+            .rounded(px(8.))
+            .bg(palette.surface_bg.opacity(0.92))
+            .border_1()
+            .border_color(palette.accent.opacity(0.45))
+            .shadow_md()
+            .child(
+                Icon::new(AppIcon::GripVertical)
+                    .size(px(14.))
+                    .text_color(palette.text_secondary),
+            )
+            .children(self.0.clone().map(|label| {
+                Label::new(label)
+                    .text_sm()
+                    .text_color(palette.text_body)
+                    .min_w_0()
+                    .truncate()
+            }))
     }
 }
 
@@ -139,6 +178,8 @@ struct PluginTextarea {
     revision: Option<u64>,
     submit_on_enter: bool,
     emit_on_change: bool,
+    allow_images: bool,
+    attachments: Vec<ImageAttachment>,
     state: Entity<TextareaState>,
     completions: Option<PluginTextareaCompletions>,
     _subscription: Subscription,
@@ -545,10 +586,22 @@ impl TetherWindow {
         };
         worker.observe_app_quit(stopped, cx);
         self.plugins.worker = Some(worker);
+        let mut discovery = updates.clone();
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(call) = calls.recv().await {
+                // host.init 可以早于首次目录快照，等待清单后才能判断面板作用域。
+                let catalog = if call.method == "ui.set_right_panel" && discovery.borrow().scan == 0 {
+                    discovery.wait_for(|catalog| catalog.scan != 0).await.ok().map(|catalog| catalog.clone())
+                } else if call.method == "ui.set_right_panel" {
+                    Some(discovery.borrow().clone())
+                } else {
+                    None
+                };
                 if view
                     .update_in(cx, |view, window, cx| {
+                        if let Some(catalog) = catalog.filter(|catalog| catalog.scan != view.plugins.scan) {
+                            view.sync_plugin_catalog(catalog, cx);
+                        }
                         view.handle_plugin_call(call, window, cx)
                     })
                     .is_err()
@@ -599,40 +652,69 @@ impl TetherWindow {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(super) fn load_test_right_panel(&mut self, cx: &mut Context<Self>) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("panel");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.toml"),
+            r#"
+protocol_version = 3
+id = "panel"
+name = "测试面板"
+version = "1"
+entry = "python3 main.py"
+slots = ["right_panel"]
+"#,
+        )
+        .unwrap();
+        let runtime = Arc::new(
+            tether_core::TetherRuntime::new(tether_core::SqliteStore::open_in_memory().unwrap())
+                .unwrap(),
+        );
+        let host = tether_plugins::PluginHost::discover_in_with_settings(
+            runtime,
+            [root.path()],
+            tether_plugins::settings::PluginSettingsStore::new(
+                root.path().join("settings.json"),
+                Arc::new(tether_plugins::settings::MemorySecretStore::default()),
+            ),
+        );
+        self.sync_plugin_catalog(
+            PluginCatalog {
+                scan: 1,
+                plugins: BTreeMap::from([(
+                    "panel".into(),
+                    Arc::new(host.snapshot("panel").unwrap()),
+                )]),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    fn plugin_markdown_workspace(&self) -> Option<std::path::PathBuf> {
+        self.state
+            .active()
+            .and_then(|row| {
+                self.state
+                    .workspaces
+                    .iter()
+                    .find(|workspace| workspace.id == row.session.workspace_id)
+            })
+            .or_else(|| self.draft_workspace())
+            .map(|workspace| workspace.path.clone())
+    }
+
     pub(super) fn plugin_panel(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let panels: Vec<_> = self
-            .plugins
-            .cards
-            .iter()
-            .filter(|(_, card)| {
-                card.startup_enabled
-                    && card
-                        .snapshot
-                        .manifest
-                        .slots
-                        .contains(&PluginSlot::RightPanel)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        let index = self
-            .plugins
-            .panel_plugin
-            .as_ref()
-            .and_then(|selected| panels.iter().position(|id| id == selected))
-            .or_else(|| match &self.view {
-                View::Plugin(active) => panels.iter().position(|id| id == active),
-                _ => None,
-            })
-            .or_else(|| (!panels.is_empty()).then_some(0));
-        // 插件可在 host.init 中打开面板，目录就绪前保留它选中的 ID。
-        if self.plugins.scan != 0 || index.is_some() {
-            self.plugins.panel_plugin = index.map(|index| panels[index].clone());
-        }
-        let card = index.and_then(|index| self.plugins.cards.get_mut(&panels[index]));
+        let workspace = self.plugin_markdown_workspace();
+        let id = self.plugins.panel_plugin.clone();
+        let card = id.as_ref().and_then(|id| self.plugins.cards.get_mut(id));
         let title = card
             .as_ref()
             .map_or("插件面板", |card| &card.snapshot.manifest.name)
@@ -651,44 +733,13 @@ impl TetherWindow {
         let content = card.and_then(|card| {
             card.render_slot(
                 PluginSlot::RightPanel,
+                workspace.as_deref(),
                 &self.plugins.right_panel_triggers,
                 window,
                 cx,
             )
         });
         let palette = Palette::current(cx);
-        let count = panels.len();
-        let navigation = index.filter(|_| count > 1).map(|index| {
-            [
-                (
-                    (index + count - 1) % count,
-                    "plugin-panel-prev",
-                    "‹",
-                    "上一个面板",
-                ),
-                ((index + 1) % count, "plugin-panel-next", "›", "下一个面板"),
-            ]
-            .map(|(target, selector, glyph, label)| {
-                let plugin = panels[target].clone();
-                Button::new(selector)
-                    .debug_selector(move || selector.into())
-                    .ghost()
-                    .size(px(22.))
-                    .p_0()
-                    .text_color(palette.text_secondary)
-                    .child(glyph)
-                    .tooltip(label)
-                    .accessibility_label(label)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.plugins.panel_plugin = Some(plugin.clone());
-                        cx.notify();
-                    }))
-            })
-        });
-        let (next_mode, mode_label, mode_tooltip) = match self.plugins.right_panel_mode {
-            RightPanelMode::Overlay => (RightPanelMode::Docked, "停靠", "停靠右侧面板"),
-            RightPanelMode::Docked => (RightPanelMode::Overlay, "悬浮", "悬浮右侧面板"),
-        };
         v_flex()
             .id("plugin-right-panel")
             .debug_selector(|| "plugin-right-panel".into())
@@ -706,7 +757,6 @@ impl TetherWindow {
                     .px_2()
                     .border_b_1()
                     .border_color(palette.hairline)
-                    .children(navigation.into_iter().flatten())
                     .child(
                         Label::new(title)
                             .flex_1()
@@ -714,32 +764,6 @@ impl TetherWindow {
                             .truncate()
                             .text_sm()
                             .font_medium(),
-                    )
-                    .when_some(index.filter(|_| count > 1), |header, index| {
-                        header.child(
-                            div()
-                                .debug_selector(|| "plugin-panel-position".into())
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(palette.text_secondary)
-                                .child(format!("{}/{count}", index + 1)),
-                        )
-                    })
-                    .child(
-                        Button::new("plugin-panel-mode")
-                            .debug_selector(|| "plugin-panel-mode".into())
-                            .ghost()
-                            .h(px(24.))
-                            .px_2()
-                            .text_xs()
-                            .flex_shrink_0()
-                            .child(mode_label)
-                            .tooltip(mode_tooltip)
-                            .accessibility_label(mode_tooltip)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.plugins.right_panel_mode = next_mode;
-                                cx.notify();
-                            })),
                     )
                     .child(
                         icon_button("close-plugin-panel", AppIcon::Close, "关闭插件面板")
@@ -807,6 +831,7 @@ impl TetherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(SharedString, AnyElement)> {
+        let workspace = self.plugin_markdown_workspace();
         let card = self.plugins.cards.get_mut(plugin_id)?;
         let plugin = &card.snapshot.manifest.id;
         let surface = Surface::Block(key);
@@ -845,6 +870,7 @@ impl TetherWindow {
             plugin,
             slot: surface,
             fixed_main: false,
+            markdown_workspace: workspace.as_deref(),
             right_panel_triggers: &self.plugins.right_panel_triggers,
             widgets: card.widgets.entry(surface).or_default(),
             window,
@@ -921,6 +947,7 @@ impl PluginCard {
     fn render_slot(
         &mut self,
         slot: PluginSlot,
+        markdown_workspace: Option<&std::path::Path>,
         right_panel_triggers: &OverlayTriggers,
         window: &mut Window,
         cx: &mut Context<TetherWindow>,
@@ -934,6 +961,7 @@ impl PluginCard {
                 plugin: &self.snapshot.manifest.id,
                 slot: Surface::Slot(slot),
                 fixed_main: self.fixed_main(slot),
+                markdown_workspace,
                 right_panel_triggers,
                 widgets: self.widgets.entry(Surface::Slot(slot)).or_default(),
                 window,
@@ -948,6 +976,39 @@ impl PluginCard {
 }
 
 impl PluginsState {
+    pub(super) fn right_panel_allowed(&self, plugin: &str, view: &View) -> bool {
+        *view != View::BrainWeb
+            && self.cards.get(plugin).is_some_and(|card| {
+                let manifest = &card.snapshot.manifest;
+                card.startup_enabled
+                    && manifest.slots.contains(&PluginSlot::RightPanel)
+                    && manifest.effective_right_panel_scopes().into_iter().any(
+                        |scope| match scope {
+                            RightPanelScope::OwnMainView => {
+                                matches!(view, View::Plugin(id) if id == plugin)
+                            }
+                            RightPanelScope::Command => *view == View::Command,
+                            RightPanelScope::All => true,
+                        },
+                    )
+            })
+    }
+
+    pub(super) fn right_panel_target(&self, view: &View) -> Option<&str> {
+        if let Some(id) = self.panel_plugin.as_deref() {
+            return self.right_panel_allowed(id, view).then_some(id);
+        }
+        if let View::Plugin(id) = view {
+            if self.right_panel_allowed(id, view) {
+                return self.cards.get_key_value(id).map(|(id, _)| id.as_str());
+            }
+        }
+        self.cards
+            .keys()
+            .find(|id| self.right_panel_allowed(id, view))
+            .map(String::as_str)
+    }
+
     pub(super) fn rich_block_owner(&self, language: &str) -> Option<&str> {
         self.cards
             .values()
@@ -1080,6 +1141,7 @@ struct PluginRenderer<'a, 'cx> {
     plugin: &'a str,
     slot: Surface,
     fixed_main: bool,
+    markdown_workspace: Option<&'a std::path::Path>,
     right_panel_triggers: &'a OverlayTriggers,
     widgets: &'a mut PluginWidgets,
     window: &'a mut Window,
@@ -1092,10 +1154,10 @@ struct PluginRenderer<'a, 'cx> {
 impl PluginRenderer<'_, '_> {
     fn root(&mut self, node: &UiNode) -> AnyElement {
         self.widgets.rendered_inputs.clear();
-        self.node(node, "root".into())
+        self.node(node, "root".into(), false)
     }
 
-    fn node(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+    fn node(&mut self, node: &UiNode, path: SharedString, stretch_height: bool) -> AnyElement {
         let path = if let Some(key) = node.key() {
             let path = SharedString::from(format!("key/{key}"));
             let kind = match node {
@@ -1111,15 +1173,18 @@ impl PluginRenderer<'_, '_> {
             path
         };
         match node {
-            UiNode::Box { .. } => self.render_box(node, path),
-            UiNode::Row { .. } | UiNode::Column { .. } => self.render_stack(node, path),
-            UiNode::Card { .. } => self.render_card(node, path),
+            UiNode::Box { .. } => self.render_box(node, path, stretch_height),
+            UiNode::Row { .. } | UiNode::Column { .. } => {
+                self.render_stack(node, path, stretch_height)
+            }
+            UiNode::Card { .. } => self.render_card(node, path, stretch_height),
             UiNode::Section { .. } => self.render_section(node, path),
             UiNode::Grid { .. } => self.render_grid(node, path),
             UiNode::List { .. } => self.render_list(node, path),
             UiNode::Scroll { .. } => self.render_scroll(node, path),
             UiNode::Collapsible { .. } => self.render_collapsible(node, path),
             UiNode::Textarea { .. } => self.render_textarea(node, path),
+            UiNode::Image { .. } => self.render_image(node, path),
             UiNode::Tabs {
                 tabs, active_tab, ..
             } => self.tabs(path, tabs, active_tab.as_deref()),
@@ -1209,14 +1274,157 @@ impl PluginRenderer<'_, '_> {
         let children = children
             .iter()
             .enumerate()
-            .map(|(index, child)| self.node(child, format!("{path}/{index}").into()))
+            .map(|(index, child)| self.node(child, format!("{path}/{index}").into(), false))
             .collect();
         self.stretch_width = previous;
         children
     }
 
+    fn container_interactions(&self, mut element: Stateful<Div>, node: &UiNode) -> Stateful<Div> {
+        let (
+            children,
+            title,
+            tooltip,
+            drag_type,
+            drag_payload,
+            drop_accept,
+            drop_action_id,
+            drop_payload,
+        ) = match node {
+            UiNode::Box {
+                children,
+                tooltip,
+                drag_type,
+                drag_payload,
+                drop_accept,
+                drop_action_id,
+                drop_payload,
+                ..
+            } => (
+                children,
+                None,
+                tooltip,
+                drag_type,
+                drag_payload,
+                drop_accept,
+                drop_action_id,
+                drop_payload,
+            ),
+            UiNode::Card {
+                children,
+                title,
+                tooltip,
+                drag_type,
+                drag_payload,
+                drop_accept,
+                drop_action_id,
+                drop_payload,
+                ..
+            } => (
+                children,
+                title.as_ref(),
+                tooltip,
+                drag_type,
+                drag_payload,
+                drop_accept,
+                drop_action_id,
+                drop_payload,
+            ),
+            _ => unreachable!(),
+        };
+        if let Some(tooltip) = tooltip.clone() {
+            element =
+                element.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx));
+        }
+        let Surface::Slot(slot) = self.slot else {
+            return element;
+        };
+        if let Some((drag_type, drag_payload)) = drag_type.as_ref().zip(drag_payload.as_ref()) {
+            fn first_text(node: &UiNode) -> Option<&String> {
+                match node {
+                    UiNode::Text { value, .. } if !value.trim().is_empty() => Some(value),
+                    UiNode::Box { children, .. }
+                    | UiNode::Row { children, .. }
+                    | UiNode::Column { children, .. }
+                    | UiNode::Card { children, .. } => children.iter().find_map(first_text),
+                    _ => None,
+                }
+            }
+            let preview_label =
+                title
+                    .or_else(|| children.iter().find_map(first_text))
+                    .map(|text| {
+                        text.lines()
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(80)
+                            .collect()
+                    });
+            element = element.on_drag(
+                PluginDragPayload {
+                    plugin_id: self.plugin.to_owned(),
+                    slot,
+                    drag_type: drag_type.clone(),
+                    payload: drag_payload.clone(),
+                    preview_label,
+                },
+                |drag, _, _, cx| cx.new(|_| PluginDragPreview(drag.preview_label.clone())),
+            );
+        }
+        if let Some((accept, action)) = drop_accept.clone().zip(drop_action_id.clone()) {
+            let plugin = self.plugin.to_owned();
+            let drop_payload = drop_payload.clone().unwrap_or(Value::Null);
+            let palette = Palette::current(self.cx);
+            let accepts = {
+                let plugin = plugin.clone();
+                move |drag: &PluginDragPayload| {
+                    drag.plugin_id == plugin && drag.slot == slot && drag.drag_type == accept
+                }
+            };
+            element = element
+                .can_drop({
+                    let accepts = accepts.clone();
+                    move |drag, _, _| {
+                        drag.downcast_ref::<PluginDragPayload>()
+                            .is_some_and(&accepts)
+                    }
+                })
+                .drag_over::<PluginDragPayload>(move |style, drag, _, _| {
+                    if accepts(drag) {
+                        style
+                            .border_1()
+                            .border_color(palette.accent)
+                            .bg(palette.accent.opacity(0.14))
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(
+                    self.cx
+                        .listener(move |view, drag: &PluginDragPayload, _, cx| {
+                            cx.stop_propagation();
+                            view.plugin_action(
+                                &plugin,
+                                &action,
+                                json!({"drag": drag.payload, "drop": drop_payload}),
+                                ("slot", Some(slot)),
+                                |_| {},
+                                cx,
+                            );
+                        }),
+                );
+        }
+        element
+    }
+
     #[inline(never)]
-    fn render_box(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+    fn render_box(
+        &mut self,
+        node: &UiNode,
+        path: SharedString,
+        stretch_height: bool,
+    ) -> AnyElement {
         let UiNode::Box {
             children,
             direction,
@@ -1235,6 +1443,7 @@ impl PluginRenderer<'_, '_> {
             width,
             min_width,
             max_width,
+            height,
             min_height,
             max_height,
             action_id,
@@ -1249,6 +1458,9 @@ impl PluginRenderer<'_, '_> {
         let default_gap = self.default_gap();
         let is_row = direction.as_deref() == Some("row");
         let is_primary = surface.as_deref() == Some("primary");
+        let lane_tone = (surface.as_deref() == Some("lane"))
+            .then(|| tone_color(tone.as_deref(), self.cx))
+            .flatten();
         let background = if is_primary {
             Some(if palette.is_dark {
                 rgb(0x364685).into()
@@ -1257,6 +1469,7 @@ impl PluginRenderer<'_, '_> {
             })
         } else {
             surface_color(surface.as_deref(), palette)
+                .map(|bg| lane_tone.map_or(bg, |tint| bg.blend(tint.opacity(0.06))))
         };
         let foreground = self.primary_foreground;
         let mut local_foreground = None;
@@ -1286,9 +1499,13 @@ impl PluginRenderer<'_, '_> {
             .when(has_accent_bar, |el| el.pl(padding + px(7.)))
             .rounded(radius_px(radius.as_deref(), 0.))
             .when(is_row && *wrap == Some(true), |el| el.flex_wrap())
-            .when(*grow == Some(true), |el| {
-                el.flex_1().when(self.fixed_main, |el| el.min_h_0())
-            })
+            .when(
+                (stretch_height && height.is_none()) || *grow == Some(true),
+                |el| {
+                    el.flex_1()
+                        .when(self.fixed_main || stretch_height, |el| el.min_h_0())
+                },
+            )
             .when(fits_content && self.stretch_width, |el| el.self_start())
             .when(
                 !fits_content && width.is_none() && max_width.is_some(),
@@ -1297,6 +1514,9 @@ impl PluginRenderer<'_, '_> {
             .when_some(*width, |el, w| el.w(px(w)).flex_shrink_0())
             .when_some(*min_width, |el, w| el.min_w(px(w)))
             .when_some(*max_width, |el, w| el.max_w(px(w)))
+            .when_some(*height, |el, h| {
+                el.h(px(h)).flex_shrink_0().overflow_hidden()
+            })
             .when_some(*min_height, |el, h| el.min_h(px(h)))
             .when_some(*max_height, |el, h| el.max_h(px(h)))
             .when_some(background, |el, bg| el.bg(bg))
@@ -1325,9 +1545,14 @@ impl PluginRenderer<'_, '_> {
                     .inset_0(),
                 )
             })
-            .when(*border == Some(true), |el| {
-                let color = tone_color(tone.as_deref(), self.cx)
-                    .map_or(palette.hairline, |c| c.opacity(0.42));
+            .when(border.unwrap_or(lane_tone.is_some()), |el| {
+                let color = lane_tone.map_or_else(
+                    || {
+                        tone_color(tone.as_deref(), self.cx)
+                            .map_or(palette.hairline, |c| c.opacity(0.42))
+                    },
+                    |c| c.opacity(0.22),
+                );
                 el.border_1().border_color(color)
             });
         container = apply_flex_alignment(container, align.as_deref(), justify.as_deref());
@@ -1354,7 +1579,10 @@ impl PluginRenderer<'_, '_> {
                     );
                 }));
         }
-        let container = container.children(rendered).into_any_element();
+        let container = self
+            .container_interactions(container, node)
+            .children(rendered)
+            .into_any_element();
         if action_id.is_some() && *right_panel_trigger {
             RightPanelTrigger::wrap(container, self.right_panel_triggers)
         } else {
@@ -1363,7 +1591,12 @@ impl PluginRenderer<'_, '_> {
     }
 
     #[inline(never)]
-    fn render_stack(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+    fn render_stack(
+        &mut self,
+        node: &UiNode,
+        path: SharedString,
+        stretch_height: bool,
+    ) -> AnyElement {
         let default_gap = self.default_gap();
         match node {
             UiNode::Row {
@@ -1382,8 +1615,9 @@ impl PluginRenderer<'_, '_> {
                     .max_w_full()
                     .gap(spacing_px(gap.as_deref(), default_gap))
                     .when(wrap.unwrap_or(true), |el| el.flex_wrap())
-                    .when(*grow == Some(true), |el| {
-                        el.flex_1().when(self.fixed_main, |el| el.min_h_0())
+                    .when(stretch_height || *grow == Some(true), |el| {
+                        el.flex_1()
+                            .when(self.fixed_main || stretch_height, |el| el.min_h_0())
                     });
                 container = apply_flex_alignment(container, align.as_deref(), justify.as_deref());
                 container.children(rendered).into_any_element()
@@ -1406,8 +1640,9 @@ impl PluginRenderer<'_, '_> {
                     .min_w_0()
                     .max_w_full()
                     .gap(spacing_px(gap.as_deref(), default_gap))
-                    .when(*grow == Some(true), |el| {
-                        el.flex_1().when(self.fixed_main, |el| el.min_h_0())
+                    .when(stretch_height || *grow == Some(true), |el| {
+                        el.flex_1()
+                            .when(self.fixed_main || stretch_height, |el| el.min_h_0())
                     });
                 container = apply_flex_alignment(container, align.as_deref(), justify.as_deref());
                 container.children(rendered).into_any_element()
@@ -1417,7 +1652,12 @@ impl PluginRenderer<'_, '_> {
     }
 
     #[inline(never)]
-    fn render_card(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+    fn render_card(
+        &mut self,
+        node: &UiNode,
+        path: SharedString,
+        stretch_height: bool,
+    ) -> AnyElement {
         let UiNode::Card {
             title,
             subtitle,
@@ -1425,6 +1665,7 @@ impl PluginRenderer<'_, '_> {
             surface,
             padding,
             border,
+            height,
             action_id,
             payload,
             children,
@@ -1443,6 +1684,12 @@ impl PluginRenderer<'_, '_> {
             .id(path)
             .min_w_0()
             .max_w_full()
+            .when(stretch_height && height.is_none(), |el| {
+                el.flex_1().min_h_0()
+            })
+            .when_some(*height, |el, h| {
+                el.h(px(h)).flex_shrink_0().overflow_hidden()
+            })
             .p(pad)
             .gap(px(default_gap))
             .rounded(px(9.))
@@ -1481,7 +1728,9 @@ impl PluginRenderer<'_, '_> {
                     );
                 }));
         }
-        card.children(rendered).into_any_element()
+        self.container_interactions(card, node)
+            .children(rendered)
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -1557,12 +1806,18 @@ impl PluginRenderer<'_, '_> {
             children,
             gap,
             min_column_width,
+            grow,
             ..
         } = node
         else {
             unreachable!()
         };
-        let rendered = self.render_children(children, &path);
+        let grow = *grow == Some(true);
+        let rendered = children
+            .iter()
+            .enumerate()
+            .map(|(index, node)| self.node(node, format!("{path}/{index}").into(), grow))
+            .collect::<Vec<_>>();
         let columns = usize::from(*columns);
         let grid_gap = spacing_px(gap.as_deref(), 10.);
         let min_w = min_column_width.unwrap_or(84.).max(40.);
@@ -1578,14 +1833,18 @@ impl PluginRenderer<'_, '_> {
                 h_flex()
                     .id(row_idx)
                     .items_stretch()
-                    .flex_wrap()
+                    .when(grow, |row| row.flex_1().min_h_0())
+                    .when(!grow, |row| row.flex_wrap())
                     .w_full()
                     .gap(grid_gap)
-                    .children(
-                        chunk
-                            .into_iter()
-                            .map(|el| div().flex_1().min_w(px(min_w)).max_w_full().child(el)),
-                    ),
+                    .children(chunk.into_iter().map(|el| {
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(min_w))
+                            .max_w_full()
+                            .when(grow, |column| column.h_full().min_h_0())
+                            .child(el)
+                    })),
             );
             row_idx += 1;
         }
@@ -1595,6 +1854,7 @@ impl PluginRenderer<'_, '_> {
             .w_full()
             .min_w_0()
             .gap(grid_gap)
+            .when(grow, |grid| grid.flex_1().min_h_0().h_full())
             .children(rows)
             .into_any_element()
     }
@@ -1827,6 +2087,7 @@ impl PluginRenderer<'_, '_> {
             max_rows,
             submit_on_enter,
             emit_on_change,
+            allow_images,
             revision,
             borderless,
             completions,
@@ -1835,18 +2096,11 @@ impl PluginRenderer<'_, '_> {
         else {
             unreachable!()
         };
-        if self
-            .widgets
-            .textareas
-            .get(&path)
-            .is_some_and(|i| i.action != *action_id)
-        {
-            self.widgets.textareas.remove(&path);
-        }
         let rows = usize::from(rows.unwrap_or(3).max(1));
         let max_rows = max_rows.map_or(rows, usize::from).max(rows);
         let submit_on_enter = submit_on_enter.unwrap_or(false);
         let emit_on_change = emit_on_change.unwrap_or(true);
+        let allow_images = *allow_images == Some(true);
         let placeholder = placeholder.as_deref().unwrap_or_default();
         let input = self
             .widgets
@@ -1862,7 +2116,6 @@ impl PluginRenderer<'_, '_> {
                 });
                 let plugin = self.plugin.to_owned();
                 let slot = self.slot;
-                let action = action_id.clone();
                 let input_path = path.clone();
                 let subscription = self.cx.subscribe_in(
                     &state,
@@ -1895,19 +2148,46 @@ impl PluginRenderer<'_, '_> {
                             InputEvent::Change if textarea.emit_on_change => false,
                             _ => return,
                         };
+                        let action = textarea.action.clone();
                         let value = input.read(cx).value();
-                        view.plugin_action(
-                            &plugin,
-                            &action,
-                            if submit {
-                                json!({"value": value.as_str(), "trigger": "submit"})
-                            } else {
-                                json!({"value": value.as_str()})
-                            },
-                            slot.origin(),
-                            |_| {},
-                            cx,
-                        );
+                        if submit {
+                            if textarea.allow_images
+                                && textarea.attachments.is_empty()
+                                && value.trim().is_empty()
+                            {
+                                return;
+                            }
+                            let textareas = (!textarea.attachments.is_empty())
+                                .then(|| {
+                                    images::TextareaSubmission::new(
+                                        &plugin,
+                                        slot,
+                                        input_path.clone(),
+                                        textarea,
+                                        None,
+                                    )
+                                })
+                                .into_iter()
+                                .collect();
+                            view.plugin_submit_with_images(
+                                plugin.clone(),
+                                action,
+                                json!({"value": value.as_str(), "trigger": "submit"}),
+                                textareas,
+                                slot,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            view.plugin_action(
+                                &plugin,
+                                &action,
+                                json!({"value": value.as_str()}),
+                                slot.origin(),
+                                |_| {},
+                                cx,
+                            );
+                        }
                     },
                 );
                 PluginTextarea {
@@ -1920,6 +2200,8 @@ impl PluginRenderer<'_, '_> {
                     revision: *revision,
                     submit_on_enter,
                     emit_on_change,
+                    allow_images,
+                    attachments: Vec::new(),
                     completions: None,
                     _subscription: subscription,
                 }
@@ -1943,7 +2225,12 @@ impl PluginRenderer<'_, '_> {
                 state.set_submit_on_enter(submit_on_enter, cx);
             });
         }
+        input.action.clone_from(action_id);
         input.emit_on_change = emit_on_change;
+        input.allow_images = allow_images;
+        if !allow_images || input.revision != *revision {
+            input.attachments.clear();
+        }
         if input.revision != *revision
             || (input.declared != *value && input.state.read(self.cx).value().as_str() != value)
         {
@@ -1961,7 +2248,7 @@ impl PluginRenderer<'_, '_> {
                 el.appearance(false).bordered(false)
             });
         let field = v_flex()
-            .id(path)
+            .id(path.clone())
             .debug_selector(|| "plugin-node:textarea".into())
             .when(submit_on_enter, |field| {
                 field.on_action(|action: &Enter, _, cx| {
@@ -1971,7 +2258,49 @@ impl PluginRenderer<'_, '_> {
                     }
                 })
             })
-            .children(label.clone().map(Label::new));
+            .children(label.clone().map(Label::new))
+            .when(allow_images, |field| {
+                let target = images::TextareaTarget::new(self.plugin, self.slot, path, input);
+                let focus = input.state.read(self.cx).focus_handle(self.cx);
+                let palette = Palette::current(self.cx);
+                field
+                    .capture_action({
+                        let target = target.clone();
+                        self.cx.listener(move |view, _: &Paste, window, cx| {
+                            if focus.is_focused(window) {
+                                let sources = attachments::from_clipboard(cx);
+                                if !sources.is_empty() {
+                                    cx.stop_propagation();
+                                    view.import_plugin_images(target.clone(), sources, window, cx);
+                                }
+                            }
+                        })
+                    })
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.bg(palette.accent.opacity(0.09))
+                    })
+                    .on_drop({
+                        let target = target.clone();
+                        self.cx
+                            .listener(move |view, paths: &ExternalPaths, window, cx| {
+                                cx.stop_propagation();
+                                view.import_plugin_images(
+                                    target.clone(),
+                                    paths
+                                        .paths()
+                                        .iter()
+                                        .cloned()
+                                        .map(AttachmentSource::File)
+                                        .collect(),
+                                    window,
+                                    cx,
+                                );
+                            })
+                    })
+                    .children((!input.attachments.is_empty()).then(|| {
+                        images::textarea_thumbnails(&input.attachments, target, palette, self.cx)
+                    }))
+            });
         let Some(triggers) = completions.as_ref().filter(|triggers| !triggers.is_empty()) else {
             input.completions = None;
             return field.child(textarea).into_any_element();
@@ -2079,6 +2408,7 @@ impl PluginRenderer<'_, '_> {
                 tone,
                 style,
                 truncate,
+                max_lines,
                 align,
                 ..
             } => {
@@ -2088,7 +2418,7 @@ impl PluginRenderer<'_, '_> {
                     .max_w_full()
                     // Stretch the text leaf to the label's resolved width so GPUI
                     // can measure the ellipsis after the surrounding row shrinks.
-                    .when(*truncate == Some(true), |text| {
+                    .when(*truncate == Some(true) && max_lines.is_none(), |text| {
                         text.flex().flex_col().truncate()
                     })
                     .when(align.as_deref() == Some("center"), |text| {
@@ -2099,14 +2429,24 @@ impl PluginRenderer<'_, '_> {
                         tone_color(tone.as_deref(), self.cx).or(self.primary_foreground),
                         |text, color| text.text_color(color),
                     );
-                match style.as_deref() {
-                    Some("heading") => text.text_size(px(18.)).font_semibold(),
-                    Some("title") => text.text_base().font_semibold(),
-                    Some("label") => text.text_sm().font_medium(),
-                    Some("caption") => text.text_xs(),
-                    Some("mono") => text.text_xs().font_family(theme.mono_font_family.clone()),
-                    _ => text.text_sm(),
-                }
+                let (text, line_height) = match style.as_deref() {
+                    Some("heading") => (text.text_size(px(18.)).font_semibold(), 24.),
+                    Some("title") => (text.text_base().font_semibold(), 24.),
+                    Some("label") => (text.text_sm().font_medium(), 20.),
+                    Some("caption") => (text.text_xs(), 16.),
+                    Some("mono") => (
+                        text.text_xs().font_family(theme.mono_font_family.clone()),
+                        16.,
+                    ),
+                    _ => (text.text_sm(), 20.),
+                };
+                text.when_some(*max_lines, |text, lines| {
+                    let lines = lines.max(1);
+                    text.whitespace_normal()
+                        .line_height(px(line_height))
+                        .max_h(px(f32::from(lines) * line_height))
+                        .line_clamp(usize::from(lines))
+                })
                 .into_any_element()
             }
             UiNode::Badge {
@@ -2114,36 +2454,71 @@ impl PluginRenderer<'_, '_> {
                 tone,
                 icon,
                 dot,
+                action_id,
+                payload,
+                tooltip,
                 ..
             } => {
                 let color = tone_color(tone.as_deref(), self.cx);
                 let fg = color.unwrap_or(palette.text_secondary);
-                h_flex()
-                    .id(path)
-                    .max_w_full()
-                    .min_w_0()
-                    .self_start()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .h(px(21.))
-                    .rounded(px(6.))
-                    .bg(color.unwrap_or(theme.muted_foreground).opacity(0.14))
-                    .text_color(fg)
-                    .when(*dot == Some(true), |row| {
-                        row.child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(fg))
-                    })
-                    .children(
-                        icon.as_deref().and_then(surfaces::plugin_icon).map(|icon| {
+                let mut badge =
+                    h_flex()
+                        .id(path)
+                        .max_w_full()
+                        .min_w_0()
+                        .self_start()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .h(px(21.))
+                        .rounded(px(6.))
+                        .bg(color.unwrap_or(theme.muted_foreground).opacity(0.14))
+                        .text_color(fg)
+                        .when(*dot == Some(true), |row| {
+                            row.child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(fg))
+                        })
+                        .children(icon.as_deref().and_then(surfaces::plugin_icon).map(|icon| {
                             Icon::new(icon).size(px(12.)).flex_shrink_0().text_color(fg)
-                        }),
-                    )
-                    .child(
-                        Label::new(label.clone())
-                            .text_xs()
-                            .text_color(fg)
-                            .min_w_0()
-                            .truncate(),
+                        }))
+                        .child(
+                            Label::new(label.clone())
+                                .text_xs()
+                                .text_color(fg)
+                                .min_w_0()
+                                .truncate(),
+                        );
+                if let Some(action) = action_id.clone() {
+                    let plugin = self.plugin.to_owned();
+                    let origin = self.slot.origin();
+                    let payload = payload.clone().unwrap_or(Value::Null);
+                    badge = badge
+                        .rounded_full()
+                        .cursor_pointer()
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .hover(move |style| style.bg(fg.opacity(0.23)))
+                        .on_click(self.cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            view.plugin_action(
+                                &plugin,
+                                &action,
+                                payload.clone(),
+                                origin,
+                                |_| {},
+                                cx,
+                            );
+                        }));
+                }
+                badge
+                    .when_some(
+                        tooltip
+                            .clone()
+                            .or_else(|| action_id.as_ref().map(|_| label.clone())),
+                        |badge, tip| {
+                            badge.tooltip(move |window, cx| {
+                                Tooltip::new(tip.clone()).build(window, cx)
+                            })
+                        },
                     )
                     .into_any_element()
             }
@@ -2544,21 +2919,13 @@ impl PluginRenderer<'_, '_> {
                         .text_color(theme.muted_foreground)
                 }))
                 .into_any_element(),
-            UiNode::Markdown { content, .. } => div()
-                .min_w_0()
-                .max_w_full()
-                .text_sm()
-                .child(
-                    TextView::markdown(path, content.clone())
-                        .markdown_extensions(MarkdownExtensions::default().raw_html(false))
-                        .link(|link, _| {
-                            url::Url::parse(link.url.as_str())
-                                .ok()
-                                .filter(|url| matches!(url.scheme(), "http" | "https"))
-                                .map(|_| link.clone())
-                        }),
-                )
-                .into_any_element(),
+            UiNode::Markdown { content, .. } => TetherWindow::markdown(
+                &format!("plugin/{}/{:?}/{path}", self.plugin, self.slot),
+                content,
+                self.markdown_workspace,
+                self.cx,
+            )
+            .into_any_element(),
             _ => unreachable!(),
         }
     }
@@ -2576,6 +2943,9 @@ impl PluginRenderer<'_, '_> {
                 disabled,
                 tone,
                 icon,
+                icon_only,
+                tooltip,
+                pick_images_for_key,
                 size,
                 full_width,
                 right_panel_trigger,
@@ -2586,12 +2956,17 @@ impl PluginRenderer<'_, '_> {
                 let input_keys = include_input_keys.clone().unwrap_or_default();
                 let plugin = self.plugin.to_owned();
                 let action_id = action_id.clone();
+                let pick_images_for_key = pick_images_for_key
+                    .as_ref()
+                    .map(|key| SharedString::from(format!("key/{key}")));
+                let icon = icon.as_deref().and_then(surfaces::plugin_icon);
+                let icon_only = *icon_only == Some(true) && icon.is_some();
                 let disabled = disabled.unwrap_or(false);
                 let mut button = Button::new(path)
                     .min_w_0()
                     .max_w_full()
                     .disabled(disabled)
-                    .tooltip(label.clone())
+                    .tooltip(tooltip.as_ref().unwrap_or(label).clone())
                     .accessibility_label(label.clone());
                 button = match tone.as_deref() {
                     Some("primary") => button.primary(),
@@ -2609,17 +2984,36 @@ impl PluginRenderer<'_, '_> {
                     _ if compact => button.xsmall(),
                     _ => button.small(),
                 };
-                button = if *full_width == Some(true) {
+                button = if icon_only {
+                    button
+                        .size(px(match size.as_deref() {
+                            Some("md") => 28.,
+                            Some("sm") => 26.,
+                            _ => 24.,
+                        }))
+                        .p_0()
+                        .self_start()
+                        .flex_shrink_0()
+                } else if *full_width == Some(true) {
                     button.w_full()
                 } else {
                     button.self_start()
                 };
-                if let Some(icon) = icon.as_deref().and_then(surfaces::plugin_icon) {
+                if let Some(icon) = icon {
                     button = button.icon(Icon::new(icon).size(px(13.)));
                 }
                 let button = button
-                    .child(Label::new(label.clone()).min_w_0().truncate())
-                    .on_click(self.cx.listener(move |view, _, _, cx| {
+                    .when(!icon_only, |button| {
+                        button.child(Label::new(label.clone()).min_w_0().truncate())
+                    })
+                    .on_click(self.cx.listener(move |view, _, window, cx| {
+                        if let Some(path) = &pick_images_for_key {
+                            cx.stop_propagation();
+                            view.pick_plugin_images(&plugin, slot, path, window, cx);
+                            return;
+                        }
+                        let Some(action_id) = &action_id else { return };
+                        let mut textareas = Vec::new();
                         let mut payload = payload.clone();
                         if !input_keys.is_empty() {
                             let mut inputs = serde_json::Map::new();
@@ -2636,7 +3030,15 @@ impl PluginRenderer<'_, '_> {
                                             widgets.inputs[&path].state.read(cx).value()
                                         }
                                         Some(PluginInputKind::Textarea) => {
-                                            widgets.textareas[&path].state.read(cx).value()
+                                            let textarea = &widgets.textareas[&path];
+                                            textareas.push(images::TextareaSubmission::new(
+                                                &plugin,
+                                                slot,
+                                                path,
+                                                textarea,
+                                                Some(key.clone()),
+                                            ));
+                                            textarea.state.read(cx).value()
                                         }
                                         None => continue,
                                     };
@@ -2652,7 +3054,15 @@ impl PluginRenderer<'_, '_> {
                                 value => json!({"value": value, "inputs": inputs}),
                             };
                         }
-                        view.plugin_action(&plugin, &action_id, payload, slot.origin(), |_| {}, cx);
+                        view.plugin_submit_with_images(
+                            plugin.clone(),
+                            action_id.clone(),
+                            payload,
+                            textareas,
+                            slot,
+                            window,
+                            cx,
+                        );
                     }))
                     .into_any_element();
                 if *right_panel_trigger && !disabled {
@@ -2877,30 +3287,65 @@ impl PluginRenderer<'_, '_> {
             } => {
                 let (selected, choose) =
                     self.selection(&path, options, selected.as_deref(), action_id);
-                let bar = TabBar::new("segmented")
-                    .segmented()
-                    .small()
-                    .min_w_0()
-                    .children(options.iter().map(|option| Tab::from(option.label.clone())))
-                    .when_some(
-                        options
-                            .iter()
-                            .position(|option| Some(&option.value) == selected.as_ref()),
-                        |bar, index| bar.selected_index(index),
-                    );
-                let options = options.to_vec();
-                div()
-                    .id(path)
+                let selected_index = options
+                    .iter()
+                    .position(|option| Some(&option.value) == selected.as_ref());
+                let choose = Rc::new(choose);
+                let theme = self.cx.theme();
+                let active_border = theme.tab_active.blend(theme.tab_foreground.opacity(0.8));
+                let full_width = *full_width == Some(true);
+                base::Tabs::new(path)
                     .debug_selector(|| "plugin-node:segmented".into())
+                    .flex()
+                    .flex_row_dir(self.cx)
+                    .gap(px(2.))
                     .min_w_0()
+                    .max_w_full()
                     .p(px(2.))
                     .rounded_md()
-                    .bg(palette.sidebar_bg)
+                    .bg(theme.tab_bar_segmented)
                     .border_1()
                     .border_color(palette.hairline)
-                    .when(*full_width == Some(true), |el| el.w_full())
-                    .when(*full_width != Some(true), |el| el.flex_shrink_0())
-                    .child(bar.on_click(move |index, _, cx| choose(&options[*index].value, cx)))
+                    .when(full_width, |el| el.w_full())
+                    .when(!full_width, |el| el.flex_shrink_0().overflow_x_scroll())
+                    .children(options.iter().enumerate().map(|(index, option)| {
+                        let choose = choose.clone();
+                        let value = option.value.clone();
+                        let active = selected_index == Some(index);
+                        base::Tab::new(("segment", index))
+                            .debug_selector(move || format!("plugin-segment:{index}"))
+                            .selected(active)
+                            .accessibility_label(option.label.clone())
+                            .set_position(index + 1, options.len())
+                            .h_6()
+                            .px_2()
+                            .min_w_0()
+                            .when(full_width, |tab| tab.flex_1())
+                            .when(!full_width, |tab| tab.flex_shrink_0())
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(transparent_black())
+                            .focus_visible(|style| style.border_color(palette.accent))
+                            .text_sm()
+                            .text_color(theme.tab_foreground)
+                            .styles(|styles| {
+                                styles.selected(|style| {
+                                    style
+                                        .bg(theme.tab_active)
+                                        .border_color(active_border)
+                                        .text_color(theme.tab_active_foreground)
+                                })
+                            })
+                            .when(!active, |tab| {
+                                tab.hover(|style| {
+                                    style
+                                        .bg(palette.hover())
+                                        .text_color(theme.tab_active_foreground)
+                                })
+                            })
+                            .child(div().min_w_0().truncate().child(option.label.clone()))
+                            .on_click(move |_, _, cx| choose(&value, cx))
+                    }))
                     .into_any_element()
             }
             _ => unreachable!(),
@@ -2938,12 +3383,9 @@ impl PluginRenderer<'_, '_> {
             .w_full()
             .gap_2()
             .child(bar)
-            .children(
-                tab.children
-                    .iter()
-                    .enumerate()
-                    .map(|(index, child)| self.node(child, format!("{tab_path}/{index}").into())),
-            )
+            .children(tab.children.iter().enumerate().map(|(index, child)| {
+                self.node(child, format!("{tab_path}/{index}").into(), false)
+            }))
             .into_any_element()
     }
 

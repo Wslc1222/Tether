@@ -65,8 +65,8 @@ struct TableSample {
 
 impl Render for TableSample {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
-        self.view.update(cx, |view, cx| {
-            view.markdown("table-sample", &self.source, None, cx)
+        self.view.update(cx, |_, cx| {
+            super::TetherWindow::markdown("table-sample", &self.source, None, cx)
         })
     }
 }
@@ -166,6 +166,10 @@ fn markdown_tables_wrap_long_chinese_and_inline_code_and_scroll_to_the_last_colu
         Default::default(),
     );
     assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/docs"));
+    let copy = visual.debug_bounds("copy-table").unwrap();
+    visual.simulate_click(copy.center(), Default::default());
+    let copied = visual.read_from_clipboard().unwrap().text().unwrap();
+    assert!(copied.contains("字段 11") && copied.contains("[doc]: <https://example.com/docs>"));
 }
 
 #[gpui_kit::test]

@@ -124,6 +124,16 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         ),
         RpcFrame::request("9", "core.list_session_changes", json!(null)),
         RpcFrame::request(
+            "legacy-events",
+            "core.list_session_events",
+            json!({"session_id":"s"}),
+        ),
+        RpcFrame::request(
+            "paged-events",
+            "core.list_session_events",
+            json!({"session_id":"s","before_id":"e","limit":500}),
+        ),
+        RpcFrame::request(
             "turn",
             "core.send_prompt",
             json!({"session_id":"s","prompt":"开始","thinking_level":"high"}),
@@ -240,13 +250,15 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         };
         events.push(event);
     }
-    assert_eq!(events, ["ui.set_status_items", "ui.render", "ui.render"]);
+    assert_eq!(events, ["ui.set_status_items", "ui.render"]);
     for invalid in [
         json!({"type":"init"}),
         json!({"method":"core.list_sessions"}),
         json!({"id":true,"ok":true}),
         json!({"event":"ui.render","params":{"slot":"left_sidebar","root":{"kind":"textarea"}}}),
         json!({"id":"10","method":"core.list_session_changes","params":{"limit":0}}),
+        json!({"id":"events","method":"core.list_session_events","params":{"session_id":"s","before_id":42}}),
+        json!({"id":"events","method":"core.list_session_events","params":{"session_id":"s","limit":-1}}),
         json!({"id":"turn","method":"core.send_prompt","params":{"session_id":"s","prompt":"开始","thinking_level":3}}),
         json!({"id":"follow-up","method":"core.submit_follow_up","params":{"session_id":"s","prompt":"继续","thinking_level":false}}),
         json!({"event":"core.queue_updated","params":{"session_id":"s","queued":[
@@ -499,5 +511,102 @@ fn frame_schema_validates_box_avatar_and_textarea_completions() {
         let frame = json!({"event":"ui.render", "params":{"slot":"main_view", "root":node}});
         assert!(!frames.is_valid(&frame), "{node}");
         assert!(serde_json::from_value::<UiNode>(node).is_err(), "{field}");
+    }
+}
+
+#[test]
+fn manifest_and_frame_schemas_agree_on_wave_one_fields() {
+    use tether_plugins::{PluginManifest, RightPanelScope};
+
+    let manifests = jsonschema::validator_for(
+        &serde_json::from_str(include_str!(
+            "../../../schemas/plugin-manifest-v3.schema.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut manifest = json!({
+        "protocol_version":3,"id":"wave-one","name":"波次一","version":"1",
+        "entry":"python3 main.py","slots":["main_view","right_panel"],
+        "entries":{"rail":{"target":"main_view","icon":"blocks","label":"波次一"}}
+    });
+    for (scope, expected) in [
+        (Value::Null, vec![RightPanelScope::OwnMainView]),
+        (json!([]), vec![RightPanelScope::OwnMainView]),
+        (
+            json!(["command", "all"]),
+            vec![RightPanelScope::Command, RightPanelScope::All],
+        ),
+    ] {
+        manifest["right_panel_scope"] = scope;
+        manifests.validate(&manifest).unwrap();
+        let parsed: PluginManifest = serde_json::from_value(manifest.clone()).unwrap();
+        assert_eq!(parsed.effective_right_panel_scopes(), expected);
+    }
+    manifest["slots"] = json!(["right_panel"]);
+    manifest["entries"]["rail"]["target"] = json!("right_panel");
+    manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("right_panel_scope");
+    let parsed: PluginManifest = serde_json::from_value(manifest.clone()).unwrap();
+    assert_eq!(
+        parsed.effective_right_panel_scopes(),
+        [RightPanelScope::Command]
+    );
+    manifest["right_panel_scope"] = json!(["settings"]);
+    assert!(!manifests.is_valid(&manifest));
+    assert!(serde_json::from_value::<PluginManifest>(manifest).is_err());
+
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let frames = jsonschema::validator_for(&schema).unwrap();
+    let tree = json!({"kind":"grid","columns":4,"grow":true,"children":[
+        {"kind":"box","surface":"lane","tone":"info","height":200.0,"tooltip":"进行中",
+         "drop_accept":"task","drop_action_id":"move","drop_payload":{"lane":"doing"},"children":[
+            {"kind":"card","height":100.0,"tooltip":"任务","drag_type":"task","drag_payload":null,
+             "drop_accept":"task","drop_action_id":"reorder","children":[
+                {"kind":"text","value":"任务","max_lines":2},
+                {"kind":"badge","label":"测试","action_id":"filter","payload":[1],"tooltip":"筛选"}
+            ]}
+        ]},
+        {"kind":"textarea","key":"draft","value":"","action_id":"send","allow_images":true},
+        {"kind":"button","label":"添加图片","icon":"image","icon_only":true,"tooltip":"打开选图",
+         "pick_images_for_key":"draft"},
+        {"kind":"image","key":"preview","data_url":"data:image/png;base64,AA==","alt":"预览",
+         "width":100.0,"height":80.0,"max_width":120.0,"max_height":90.0,"radius":10.0}
+    ]});
+    let render =
+        |root: &Value| json!({"event":"ui.render","params":{"slot":"main_view","root":root}});
+    frames.validate(&render(&tree)).unwrap();
+    let mut node: UiNode = serde_json::from_value(tree.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&node).unwrap(), tree);
+    assert!(node.patch_by_key(
+        "preview",
+        serde_json::from_value(json!({
+            "kind":"image","key":"preview","path":"/tmp/file.png","radius":"sm"
+        }))
+        .unwrap()
+    ));
+
+    let image = json!({"media_type":"image/png","data_base64":"AA==","filename":"图.png","width":1,"height":1});
+    for method in ["core.send_prompt", "core.submit_follow_up"] {
+        let frame = json!({"id":1,"method":method,"params":{"session_id":"s","prompt":"",
+            "images":[image, {"path":"/tmp/file.png","mime_type":"image/png"}]}});
+        frames.validate(&frame).unwrap();
+    }
+    let action_examples = jsonschema::validator_for(&json!({
+        "$defs": schema["$defs"],
+        "$ref":"#/$defs/UiActionPayload"
+    }))
+    .unwrap();
+    for payload in [
+        json!({"drag":{"id":1},"drop":null}),
+        json!({"value":"","trigger":"submit","images":[image]}),
+        json!({"inputs":{"draft":""},"input_images":{"draft":[image]}}),
+    ] {
+        action_examples.validate(&payload).unwrap();
     }
 }

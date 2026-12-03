@@ -114,6 +114,29 @@ pub struct CompletionItem {
     pub tone: Option<String>,
 }
 
+/// 插件输入框和核心提示 RPC 共用的图片参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptImage {
+    pub media_type: String,
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ImageRadius {
+    Pixels(f32),
+    Named(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UiNode {
@@ -165,6 +188,24 @@ pub enum UiNode {
         payload: Option<Value>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         right_panel_trigger: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tooltip: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drag_type: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_drag_payload",
+            skip_serializing_if = "Option::is_none"
+        )]
+        drag_payload: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drop_accept: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drop_action_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drop_payload: Option<Value>,
     },
     Row {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,6 +245,8 @@ pub enum UiNode {
         gap: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_column_width: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grow: Option<bool>,
     },
     Scroll {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -257,6 +300,24 @@ pub enum UiNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         payload: Option<Value>,
         children: Vec<UiNode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tooltip: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drag_type: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_drag_payload",
+            skip_serializing_if = "Option::is_none"
+        )]
+        drag_payload: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drop_accept: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drop_action_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drop_payload: Option<Value>,
     },
     Section {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -303,6 +364,8 @@ pub enum UiNode {
         truncate: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         align: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_lines: Option<u8>,
     },
     Badge {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -314,6 +377,12 @@ pub enum UiNode {
         icon: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dot: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tooltip: Option<String>,
     },
     Dot {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -411,6 +480,30 @@ pub enum UiNode {
         key: Option<String>,
         items: Vec<KeyValueItem>,
     },
+    Image {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_base64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_width: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_height: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radius: Option<ImageRadius>,
+    },
     Markdown {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
@@ -445,7 +538,8 @@ pub enum UiNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         label: String,
-        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         payload: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -462,6 +556,12 @@ pub enum UiNode {
         include_input_keys: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         right_panel_trigger: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon_only: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tooltip: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pick_images_for_key: Option<String>,
     },
     Checkbox {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -511,6 +611,8 @@ pub enum UiNode {
         revision: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completions: Option<Vec<CompletionTrigger>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_images: Option<bool>,
     },
     Select {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -568,6 +670,7 @@ impl UiNode {
             | Self::Stat { key, .. }
             | Self::Progress { key, .. }
             | Self::KeyValue { key, .. }
+            | Self::Image { key, .. }
             | Self::Markdown { key, .. }
             | Self::Code { key, .. }
             | Self::Table { key, .. }
@@ -642,12 +745,20 @@ impl UiNode {
             | Self::Section { children, .. } => {
                 children.iter().any(|child| child.contains_key(target_key))
             }
-            Self::Tabs { tabs, .. } => tabs
-                .iter()
-                .any(|tab| tab.children.iter().any(|child| child.contains_key(target_key))),
+            Self::Tabs { tabs, .. } => tabs.iter().any(|tab| {
+                tab.children
+                    .iter()
+                    .any(|child| child.contains_key(target_key))
+            }),
             _ => false,
         }
     }
+}
+
+fn deserialize_drag_payload<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 fn grid_columns<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {

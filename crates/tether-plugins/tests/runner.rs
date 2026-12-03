@@ -250,7 +250,7 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
         loop {
             changes.recv().await.unwrap();
             let snap = host.snapshot("usage-panel").unwrap();
-            if let Some(tree) = snap.views.get(&tether_plugins::PluginSlot::RightPanel) {
+            if let Some(tree) = snap.views.get(&tether_plugins::PluginSlot::Popover) {
                 if snap
                     .status_items
                     .iter()

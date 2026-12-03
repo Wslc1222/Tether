@@ -34,6 +34,8 @@ pub struct PluginManifest {
     pub popover_size: PopoverSize,
     #[serde(default)]
     pub slots: Vec<PluginSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_panel_scope: Option<Vec<RightPanelScope>>,
     #[serde(default)]
     pub entries: PluginEntries,
     #[serde(default)]
@@ -49,6 +51,30 @@ pub struct PluginManifest {
     pub brains: Vec<PluginBrainSpec>,
     #[serde(default)]
     pub settings: Vec<SettingFieldSpec>,
+}
+
+impl PluginManifest {
+    pub fn effective_right_panel_scopes(&self) -> Vec<RightPanelScope> {
+        self.right_panel_scope
+            .as_ref()
+            .filter(|scopes| !scopes.is_empty())
+            .cloned()
+            .unwrap_or_else(|| {
+                vec![if self.slots.contains(&PluginSlot::MainView) {
+                    RightPanelScope::OwnMainView
+                } else {
+                    RightPanelScope::Command
+                }]
+            })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightPanelScope {
+    OwnMainView,
+    Command,
+    All,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -519,9 +545,9 @@ pub(crate) fn read_manifest(
 
     for menu in [&manifest.menus.session, &manifest.menus.message] {
         if menu.len() > 8
-            || menu
-                .iter()
-                .any(|item| !valid_id(&item.id) || item.label.trim().is_empty() || !action_ids.insert(&item.id))
+            || menu.iter().any(|item| {
+                !valid_id(&item.id) || item.label.trim().is_empty() || !action_ids.insert(&item.id)
+            })
         {
             return Err(ManifestError::Invalid(
                 "菜单项最多 8 项，id 必须合法且在插件内唯一，label 不能为空",

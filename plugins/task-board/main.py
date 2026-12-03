@@ -5,7 +5,7 @@
 - 极简单段内容模型（content），不拆分「标题/备注」，无优先级、无标签。
 - 只能新增为「待办（todo）」；状态流转通过看板/列表操作、编辑或 MCP update_task 完成。
 - 仅关联 Tether 已有工作区（未选则归为「未归类」）；绝不存储会话聊天正文，仅存可选 session_id 引用。
-- 人手表单只暴露必要项（内容 + 工作区，编辑时含状态）；负责方（assignee）与关联会话（session_id）仅通过 MCP 写入并在界面展示与跳转。
+- 人手表单只暴露内容、工作区及编辑时的状态；MCP 可设置负责方和关联会话，界面提供会话跳转。
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 PLUGIN_ID = "task-board"
 STORE_FILENAME = "tasks.json"
-STORE_SCHEMA_VERSION = 1
+STORE_SCHEMA_VERSION = 2
 MAX_TASKS = 500
 MAX_CONTENT_LEN = 2000
 NONE_OPTION = "__none__"
@@ -35,10 +35,11 @@ STATUSES = (
     ("done", "已完成", "success"),
 )
 STATUS_META = {
-    code: {"label": label, "tone": tone, "order": idx}
-    for idx, (code, label, tone) in enumerate(STATUSES)
+    code: {"label": label, "tone": tone}
+    for code, label, tone in STATUSES
 }
 VALID_STATUSES = tuple(STATUS_META.keys())
+STATUS_OPTIONS = [{"value": code, "label": label} for code, label, _ in STATUSES]
 
 LIST_STATUS_ORDER = ("in_progress", "needs_input", "todo", "done")
 
@@ -99,6 +100,7 @@ class TaskStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path
         self.tasks: list[dict[str, Any]] = []
+        self.unread_count = 0
 
     def configure(self, data_dir: str | None) -> None:
         if not data_dir:
@@ -108,17 +110,16 @@ class TaskStore:
         self.load()
 
     def load(self) -> None:
+        self.tasks = []
+        self.unread_count = 0
         if not self.path or not self.path.exists():
-            self.tasks = []
             return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            self.tasks = []
             return
         items = raw.get("tasks") if isinstance(raw, dict) else None
         if not isinstance(items, list):
-            self.tasks = []
             return
         loaded: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
@@ -128,13 +129,27 @@ class TaskStore:
                 seen_ids.add(normalized["id"])
                 loaded.append(normalized)
         self.tasks = loaded[:MAX_TASKS]
+        if raw.get("schema_version") in (None, 1):
+            # 旧版看板按更新时间显示，首次加载时保留用户看到的顺序。
+            self.tasks.sort(key=lambda task: -task["updated_at_ms"])
+        unread = raw.get("unread_count", 0)
+        if type(unread) is int and unread >= 0:
+            self.unread_count = unread
 
-    def save(self) -> None:
+    def save(self, *, unread_delta: int = 0, tasks: list[dict[str, Any]] | None = None) -> None:
+        tasks = self.tasks if tasks is None else tasks
+        unread_count = self.unread_count + unread_delta
         if not self.path:
+            self.tasks = tasks
+            self.unread_count = unread_count
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
-            {"schema_version": STORE_SCHEMA_VERSION, "tasks": self.tasks},
+            {
+                "schema_version": STORE_SCHEMA_VERSION,
+                "unread_count": unread_count,
+                "tasks": tasks,
+            },
             ensure_ascii=False,
             indent=2,
         )
@@ -153,6 +168,8 @@ class TaskStore:
             except OSError:
                 pass
             raise
+        self.tasks = tasks
+        self.unread_count = unread_count
 
     def _normalize_record(self, item: Any) -> dict[str, Any] | None:
         if not isinstance(item, dict):
@@ -200,6 +217,7 @@ class TaskStore:
         session_id: str | None = None,
         assignee: str | None = None,
         source: str = "local",
+        unread: bool = False,
     ) -> dict[str, Any]:
         """只能新增为待办（todo）。"""
         cleaned = clean_optional_str(content, MAX_CONTENT_LEN)
@@ -220,50 +238,99 @@ class TaskStore:
             "updated_at_ms": ts,
             "completed_at_ms": None,
         }
-        self.tasks.insert(0, record)
-        self.save()
+        self.save(tasks=[record, *self.tasks], unread_delta=int(unread))
         return record
 
-    def update(self, task_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+    def update(
+        self, task_id: str, patch: dict[str, Any], *, unread: bool = False
+    ) -> dict[str, Any]:
         task = self.get(task_id)
         if not task:
             raise KeyError(f"未找到任务：{task_id}")
+        updated = task.copy()
+        ts = now_ms()
         if "content" in patch:
             content = clean_optional_str(patch["content"], MAX_CONTENT_LEN)
             if not content:
                 raise ValueError("待办内容不能为空")
-            task["content"] = content
+            updated["content"] = content
         if "status" in patch and patch["status"] is not None:
             status = patch["status"]
             if status not in STATUS_META:
                 raise ValueError(f"无效的任务状态：{status}")
-            previous = task["status"]
-            task["status"] = status
-            if status == "done" and previous != "done":
-                task["completed_at_ms"] = now_ms()
-            elif status != "done":
-                task["completed_at_ms"] = None
+            self._set_status(updated, status, ts)
         if "workspace_id" in patch:
-            task["workspace_id"] = clean_optional_str(patch["workspace_id"], 128)
+            updated["workspace_id"] = clean_optional_str(patch["workspace_id"], 128)
         if "session_id" in patch:
-            task["session_id"] = clean_optional_str(patch["session_id"], 128)
+            updated["session_id"] = clean_optional_str(patch["session_id"], 128)
         if "assignee" in patch:
-            task["assignee"] = clean_optional_str(patch["assignee"], 64)
+            updated["assignee"] = clean_optional_str(patch["assignee"], 64)
         if "source" in patch and patch["source"]:
-            task["source"] = clean_optional_str(patch["source"], 64) or task["source"]
-        task["updated_at_ms"] = now_ms()
-        self.save()
+            updated["source"] = clean_optional_str(patch["source"], 64) or task["source"]
+        if updated != task:
+            updated["updated_at_ms"] = ts
+            self.save(
+                tasks=[updated if item is task else item for item in self.tasks],
+                unread_delta=int(unread),
+            )
+        return updated
+
+    @staticmethod
+    def _set_status(task: dict[str, Any], status: str, ts: int) -> None:
+        if status != task["status"]:
+            task["status"] = status
+            task["completed_at_ms"] = ts if status == "done" else None
+
+    def move_task(
+        self,
+        task_id: str,
+        target_status: str,
+        before_task_id: str | None = None,
+        *,
+        unread: bool = False,
+    ) -> bool:
+        if task_id == before_task_id:
+            return False
+        if target_status not in STATUS_META:
+            raise ValueError(f"无效的任务状态：{target_status}")
+        task = self.get(task_id)
+        if not task:
+            raise KeyError(f"未找到任务：{task_id}")
+
+        remaining = [item for item in self.tasks if item["id"] != task_id]
+        destination = [item for item in remaining if item["status"] == target_status]
+        if before_task_id is not None:
+            before = self.get(before_task_id)
+            if not before or before["status"] != target_status:
+                return False
+            index = remaining.index(before)
+        else:
+            index = remaining.index(destination[-1]) + 1 if destination else len(remaining)
+
+        if task["status"] == target_status:
+            current = [item for item in self.tasks if item["status"] == target_status]
+            lane_index = destination.index(before) if before_task_id is not None else len(destination)
+            if current.index(task) == lane_index:
+                return False
+        moved = task.copy()
+        if task["status"] != target_status:
+            ts = now_ms()
+            self._set_status(moved, target_status, ts)
+            moved["updated_at_ms"] = ts
+        remaining.insert(index, moved)
+        self.save(tasks=remaining, unread_delta=int(unread))
+        return True
+
+    def delete(self, task_id: str, *, unread: bool = False) -> dict[str, Any]:
+        task = self.get(task_id)
+        if not task:
+            raise KeyError(f"未找到任务：{task_id}")
+        self.save(tasks=[item for item in self.tasks if item is not task], unread_delta=int(unread))
         return task
 
-    def delete(self, task_id: str) -> dict[str, Any]:
-        for idx, task in enumerate(self.tasks):
-            if task["id"] == task_id:
-                removed = self.tasks.pop(idx)
-                self.save()
-                return removed
-        raise KeyError(f"未找到任务：{task_id}")
-
-    def clear_completed(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
+    def clear_completed(
+        self, workspace_id: str | None = None, *, unread: bool = False
+    ) -> list[dict[str, Any]]:
         ws = clean_optional_str(workspace_id, 128)
         removed: list[dict[str, Any]] = []
         kept: list[dict[str, Any]] = []
@@ -273,8 +340,7 @@ class TaskStore:
             else:
                 kept.append(task)
         if removed:
-            self.tasks = kept
-            self.save()
+            self.save(tasks=kept, unread_delta=len(removed) if unread else 0)
         return removed
 
 
@@ -288,8 +354,8 @@ class TaskBoardPlugin:
             "show_rail_badge": True,
             "confirm_clear_done": True,
         }
-        self.active_session_id: str | None = None
         self.active_workspace_id: str | None = None
+        self.main_view_visible = False
 
         self.view_mode: str = "kanban"
         self.view_mode_override: bool = False
@@ -566,7 +632,7 @@ class TaskBoardPlugin:
                 if q not in haystack:
                     continue
             result.append(task)
-        return self.sort_tasks(result)
+        return result
 
     # ---- MCP 请求处理 ----
 
@@ -585,7 +651,7 @@ class TaskBoardPlugin:
                     query=args.get("query"),
                     include_done=args.get("include_done", True),
                 )
-                sliced = [self.enrich_task(task) for task in matched[:limit]]
+                sliced = [self.enrich_task(task) for task in self.sort_tasks(matched)[:limit]]
                 counts = self.status_counts()
                 structured = {
                     "counts": counts,
@@ -638,6 +704,7 @@ class TaskBoardPlugin:
                     session_id=session_id,
                     assignee=args.get("assignee"),
                     source=f"mcp:{caller}",
+                    unread=not self.main_view_visible,
                 )
                 enriched = self.enrich_task(task)
                 self.render_all()
@@ -667,7 +734,7 @@ class TaskBoardPlugin:
                     if existing and not existing.get("workspace_id"):
                         sid = clean_optional_str(patch.get("session_id"), 128)
                         patch["workspace_id"] = self.sessions[sid].get("workspace_id")
-                task = self.store.update(task_id, patch)
+                task = self.store.update(task_id, patch, unread=not self.main_view_visible)
                 enriched = self.enrich_task(task)
                 self.render_all()
                 self.respond_ok(
@@ -686,7 +753,7 @@ class TaskBoardPlugin:
 
             if tool_name == "delete_task":
                 task_id = args.get("task_id", "")
-                removed = self.store.delete(task_id)
+                removed = self.store.delete(task_id, unread=not self.main_view_visible)
                 if self.selected_task_id == task_id:
                     self.selected_task_id = None
                 self.render_all()
@@ -706,7 +773,9 @@ class TaskBoardPlugin:
                 return
 
             if tool_name == "clear_completed":
-                removed = self.store.clear_completed(args.get("workspace_id"))
+                removed = self.store.clear_completed(
+                    args.get("workspace_id"), unread=not self.main_view_visible
+                )
                 removed_ids = {item["id"] for item in removed}
                 if self.selected_task_id in removed_ids:
                     self.selected_task_id = None
@@ -816,7 +885,7 @@ class TaskBoardPlugin:
                     "label": "状态",
                     "kind": "select",
                     "default": task["status"],
-                    "options": [{"value": code, "label": label} for code, label, _ in STATUSES],
+                    "options": STATUS_OPTIONS,
                 }
             )
         fields.append(
@@ -854,6 +923,7 @@ class TaskBoardPlugin:
                             "status": values.get("status") or task["status"],
                             "workspace_id": workspace_id,
                         },
+                        unread=not self.main_view_visible,
                     )
                     self.toast("已保存", "success")
                 else:
@@ -861,6 +931,7 @@ class TaskBoardPlugin:
                         content=values.get("content", ""),
                         workspace_id=workspace_id,
                         source="local",
+                        unread=not self.main_view_visible,
                     )
                     self.selected_task_id = created["id"]
                     self.toast("已添加到「待办」", "success")
@@ -899,7 +970,7 @@ class TaskBoardPlugin:
         self.request("ui.show_dialog", dialog, on_confirm)
 
     def _perform_clear_done(self, workspace_id: str | None) -> None:
-        removed = self.store.clear_completed(workspace_id)
+        removed = self.store.clear_completed(workspace_id, unread=not self.main_view_visible)
         removed_ids = {item["id"] for item in removed}
         if self.selected_task_id in removed_ids:
             self.selected_task_id = None
@@ -932,6 +1003,7 @@ class TaskBoardPlugin:
                     content=content,
                     workspace_id=target_ws,
                     source="local",
+                    unread=not self.main_view_visible,
                 )
                 self.selected_task_id = created["id"]
                 self.quick_add_seq += 1
@@ -991,26 +1063,41 @@ class TaskBoardPlugin:
             task = self.store.get(task_id) if isinstance(task_id, str) else None
             if not task:
                 return
-            if task["status"] == "done" and task.get("session_id"):
-                self.selected_task_id = task["id"]
-                self.navigate_to_session(task["session_id"])
-                return
             self.selected_task_id = None if self.selected_task_id == task["id"] else task["id"]
             self.render_all()
             return
 
-        if action == "move_status":
+        if action == "move_task_drop":
             if not isinstance(payload, dict):
                 return
-            task_id = payload.get("task_id")
-            status = payload.get("status")
-            if isinstance(task_id, str) and status in STATUS_META:
-                try:
-                    self.store.update(task_id, {"status": status})
-                    self.toast(f"已移至「{STATUS_META[status]['label']}」", "success")
+            drag, drop = payload.get("drag"), payload.get("drop")
+            if not isinstance(drag, dict) or not isinstance(drop, dict):
+                return
+            task_id = drag.get("task_id")
+            status = drop.get("status")
+            before = drop.get("before_task_id")
+            if not isinstance(task_id, str) or not isinstance(status, str):
+                return
+            if before is not None and not isinstance(before, str):
+                return
+            try:
+                if self.store.move_task(task_id, status, before, unread=not self.main_view_visible):
                     self.render_all()
-                except (KeyError, ValueError, OSError) as err:
-                    self.toast(str(err), "warning")
+            except (KeyError, ValueError, OSError) as err:
+                self.toast(str(err), "warning")
+            return
+
+        if action == "change_selected_status":
+            status = payload.get("value") if isinstance(payload, dict) else None
+            if not self.selected_task_id or not isinstance(status, str) or status not in STATUS_META:
+                return
+            try:
+                self.store.update(
+                    self.selected_task_id, {"status": status}, unread=not self.main_view_visible
+                )
+                self.render_all()
+            except (KeyError, OSError) as err:
+                self.toast(str(err), "warning")
             return
 
         if action == "edit_task":
@@ -1026,7 +1113,7 @@ class TaskBoardPlugin:
             task_id = (payload or {}).get("task_id") if isinstance(payload, dict) else None
             if isinstance(task_id, str):
                 try:
-                    removed = self.store.delete(task_id)
+                    removed = self.store.delete(task_id, unread=not self.main_view_visible)
                     if self.selected_task_id == task_id:
                         self.selected_task_id = None
                     self.toast(f"已删除「{truncate(removed['content'], 20)}」", "info")
@@ -1043,249 +1130,97 @@ class TaskBoardPlugin:
             return None
         session = self.sessions.get(sid)
         if not session:
-            return {"kind": "badge", "label": "会话已删除", "tone": "warning", "dot": True}
+            return {"kind": "badge", "label": "会话已删除", "tone": "warning"}
         s_label, s_tone = SESSION_STATUS_META.get(session.get("status", ""), ("会话", "muted"))
-        title = truncate(session.get("title") or sid[:8], 16)
+        title = truncate(session.get("title") or sid[:8], 12)
         return {
             "kind": "badge",
             "label": f"{s_label} · {title}",
             "tone": s_tone,
-            "dot": True,
+            "icon": "external-link",
+            "action_id": "open_session",
+            "payload": {"session_id": sid},
+            "tooltip": "点击跳转到关联会话",
         }
 
-    def _brain_badge(self, task: dict[str, Any]) -> dict[str, Any] | None:
-        assignee = task.get("assignee")
-        if assignee:
-            return {"kind": "badge", "label": assignee, "tone": "brain", "dot": True}
-        source = task.get("source") or ""
-        if source.startswith("mcp:"):
-            return {"kind": "badge", "label": source[4:], "tone": "brain", "dot": True}
-        return None
+    def _task_icon_actions(self, task_id: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "kind": "button",
+                "label": label,
+                "icon": icon,
+                "icon_only": True,
+                "tone": "ghost",
+                "size": "xs",
+                "action_id": action_id,
+                "payload": {"task_id": task_id},
+            }
+            for label, icon, action_id in (
+                ("编辑", "pencil", "edit_task"),
+                ("删除", "trash-2", "delete_task"),
+            )
+        ]
 
     def _build_task_card(self, task: dict[str, Any]) -> dict[str, Any]:
-        enriched = self.enrich_task(task)
         tid = task["id"]
         status = task["status"]
-        sid = task.get("session_id")
-        session_exists = bool(sid and sid in self.sessions)
-
         children: list[dict[str, Any]] = [
             {
                 "kind": "text",
                 "value": task["content"],
                 "style": "label" if status != "done" else "body",
                 "tone": "muted" if status == "done" else None,
+                "max_lines": 2,
             }
         ]
 
-        # 元信息行：工作区 + 负责方（MCP） + 右对齐相对时间
-        meta_left: list[dict[str, Any]] = []
-        if enriched["workspace_name"]:
-            meta_left.append({"kind": "badge", "label": enriched["workspace_name"], "tone": "muted"})
-        brain_badge = self._brain_badge(task)
-        if brain_badge:
-            meta_left.append(brain_badge)
+        session_badge = self._session_badge(task)
+        if session_badge:
+            children.append({"kind": "row", "wrap": False, "children": [session_badge]})
 
-        time_str = format_relative_time(task.get("updated_at_ms"))
-        meta_row_children: list[dict[str, Any]] = []
-        if meta_left:
-            meta_row_children.append(
-                {"kind": "row", "gap": "xs", "align": "center", "children": meta_left}
-            )
-        meta_row_children.append({"kind": "spacer", "size": "flex"})
-        if time_str:
-            meta_row_children.append(
-                {"kind": "text", "value": time_str, "style": "caption", "tone": "muted"}
-            )
-        children.append(
-            {"kind": "row", "gap": "xs", "align": "center", "wrap": False, "children": meta_row_children}
-        )
-
-        sess_badge = self._session_badge(task)
-        if sess_badge:
-            children.append(sess_badge)
-
-        children.append({"kind": "divider"})
-
-        # 底部操作区：已完成且关联会话的任务突出全宽「跳转会话」主按钮
-        if status == "done" and sid:
-            children.append(
-                {
-                    "kind": "button",
-                    "label": "跳转会话" if session_exists else "会话已删除",
-                    "icon": "external-link" if session_exists else None,
-                    "action_id": "open_session",
-                    "payload": {"session_id": sid},
-                    "tone": "primary" if session_exists else "ghost",
-                    "size": "xs",
-                    "full_width": True,
-                    "disabled": not session_exists,
-                }
-            )
-            children.append(
-                {
-                    "kind": "row",
-                    "gap": "xs",
-                    "justify": "between",
-                    "align": "center",
-                    "children": [
-                        {
-                            "kind": "button",
-                            "label": "重开",
-                            "action_id": "move_status",
-                            "payload": {"task_id": tid, "status": "todo"},
-                            "tone": "ghost",
-                            "size": "xs",
-                        },
-                        {
-                            "kind": "row",
-                            "gap": "xs",
-                            "children": [
-                                {
-                                    "kind": "button",
-                                    "label": "编辑",
-                                    "action_id": "edit_task",
-                                    "payload": {"task_id": tid},
-                                    "tone": "ghost",
-                                    "size": "xs",
-                                },
-                                {
-                                    "kind": "button",
-                                    "label": "删除",
-                                    "action_id": "delete_task",
-                                    "payload": {"task_id": tid},
-                                    "tone": "ghost",
-                                    "size": "xs",
-                                },
-                            ],
-                        },
-                    ],
-                }
-            )
-        else:
-            left_actions: list[dict[str, Any]] = []
-            if status == "todo":
-                left_actions.append(
-                    {
-                        "kind": "button",
-                        "label": "开始",
-                        "icon": "arrow-right",
-                        "action_id": "move_status",
-                        "payload": {"task_id": tid, "status": "in_progress"},
-                        "tone": "secondary",
-                        "size": "xs",
-                    }
-                )
-            elif status == "in_progress":
-                left_actions.append(
-                    {
-                        "kind": "button",
-                        "label": "完成",
-                        "icon": "check",
-                        "action_id": "move_status",
-                        "payload": {"task_id": tid, "status": "done"},
-                        "tone": "success",
-                        "size": "xs",
-                    }
-                )
-                left_actions.append(
-                    {
-                        "kind": "button",
-                        "label": "待确认",
-                        "action_id": "move_status",
-                        "payload": {"task_id": tid, "status": "needs_input"},
-                        "tone": "ghost",
-                        "size": "xs",
-                    }
-                )
-            elif status == "needs_input":
-                left_actions.append(
-                    {
-                        "kind": "button",
-                        "label": "继续",
-                        "action_id": "move_status",
-                        "payload": {"task_id": tid, "status": "in_progress"},
-                        "tone": "secondary",
-                        "size": "xs",
-                    }
-                )
-                left_actions.append(
-                    {
-                        "kind": "button",
-                        "label": "完成",
-                        "icon": "check",
-                        "action_id": "move_status",
-                        "payload": {"task_id": tid, "status": "done"},
-                        "tone": "success",
-                        "size": "xs",
-                    }
-                )
-            elif status == "done":
-                left_actions.append(
-                    {
-                        "kind": "button",
-                        "label": "重开",
-                        "action_id": "move_status",
-                        "payload": {"task_id": tid, "status": "todo"},
-                        "tone": "ghost",
-                        "size": "xs",
-                    }
-                )
-
-            if sid and session_exists and status != "done":
-                left_actions.append(
-                    {
-                        "kind": "button",
-                        "label": "会话",
-                        "icon": "external-link",
-                        "action_id": "open_session",
-                        "payload": {"session_id": sid},
-                        "tone": "ghost",
-                        "size": "xs",
-                    }
-                )
-
-            children.append(
-                {
-                    "kind": "row",
-                    "gap": "xs",
-                    "justify": "between",
-                    "align": "center",
-                    "children": [
-                        {"kind": "row", "gap": "xs", "children": left_actions},
-                        {
-                            "kind": "row",
-                            "gap": "xs",
-                            "children": [
-                                {
-                                    "kind": "button",
-                                    "label": "编辑",
-                                    "action_id": "edit_task",
-                                    "payload": {"task_id": tid},
-                                    "tone": "ghost",
-                                    "size": "xs",
-                                },
-                                {
-                                    "kind": "button",
-                                    "label": "删",
-                                    "action_id": "delete_task",
-                                    "payload": {"task_id": tid},
-                                    "tone": "ghost",
-                                    "size": "xs",
-                                },
-                            ],
-                        },
-                    ],
-                }
-            )
+        workspace = self.workspaces.get(self._effective_workspace_id(task))
+        workspace_name = workspace.get("name") if workspace else None
+        footer: list[dict[str, Any]] = []
+        if workspace_name:
+            footer.append({
+                "kind": "badge",
+                "label": truncate(workspace_name, 14),
+                "tooltip": workspace_name,
+                "tone": "muted",
+            })
+        footer.extend([
+            {
+                "kind": "text",
+                "value": format_relative_time(task.get("updated_at_ms")),
+                "style": "caption",
+                "tone": "muted",
+                "max_lines": 1,
+            },
+            {"kind": "spacer", "size": "flex"},
+            *self._task_icon_actions(tid),
+        ])
 
         return {
-            "kind": "card",
+            "kind": "box",
             "key": f"task-card-{tid}",
+            "height": 112.0,
             "surface": "surface",
+            "border": True,
+            "radius": "md",
             "padding": "sm",
+            "gap": "xs",
             "tone": "warning" if status == "needs_input" else None,
-            "children": children,
+            "tooltip": truncate(task["content"], 200),
+            "drag_type": "task_card",
+            "drag_payload": {"task_id": tid},
+            "drop_accept": "task_card",
+            "drop_action_id": "move_task_drop",
+            "drop_payload": {"status": status, "before_task_id": tid},
+            "children": [
+                *children,
+                {"kind": "spacer", "size": "flex"},
+                {"kind": "row", "gap": "xs", "align": "center", "wrap": False, "children": footer},
+            ],
         }
 
     def _quick_add_input(self, placeholder: str, *, grow: bool = False) -> dict[str, Any]:
@@ -1302,64 +1237,17 @@ class TaskBoardPlugin:
         return node
 
     def _build_kanban(self, tasks: list[dict[str, Any]]) -> dict[str, Any]:
-        if self.status_filter in STATUS_META:
-            code = self.status_filter
-            meta = STATUS_META[code]
-            lane_children: list[dict[str, Any]] = [
-                {
-                    "kind": "row",
-                    "align": "center",
-                    "justify": "between",
-                    "wrap": False,
-                    "children": [
-                        {
-                            "kind": "row",
-                            "align": "center",
-                            "gap": "xs",
-                            "wrap": False,
-                            "children": [
-                                {"kind": "dot", "tone": meta["tone"], "size": 7.0},
-                                {"kind": "text", "value": meta["label"], "style": "label"},
-                                {"kind": "text", "value": str(len(tasks)), "style": "caption", "tone": "muted"},
-                            ],
-                        }
-                    ],
-                }
-            ]
-            if code == "todo":
-                lane_children.append(self._quick_add_input("+ 输入待办，回车添加…"))
-            if tasks:
-                lane_children.append(
-                    {
-                        "kind": "grid",
-                        "key": f"kanban-single-{code}",
-                        "columns": 2,
-                        "gap": "sm",
-                        "children": [self._build_task_card(task) for task in tasks],
-                    }
-                )
-            else:
-                lane_children.append(
-                    {"kind": "text", "value": "暂无", "style": "caption", "tone": "muted"}
-                )
-            return {
-                "kind": "box",
-                "key": f"kanban-single-lane-{code}",
-                "surface": "lane",
-                "padding": "md",
-                "radius": "lg",
-                "gap": "sm",
-                "children": lane_children,
-            }
-
         grouped: dict[str, list[dict[str, Any]]] = {code: [] for code in VALID_STATUSES}
         for task in tasks:
             grouped[task["status"]].append(task)
 
+        single_lane = self.status_filter in STATUS_META
         columns: list[dict[str, Any]] = []
         for code, label, tone in STATUSES:
-            col_tasks = grouped[code]
-            header_children: list[dict[str, Any]] = [
+            if single_lane and code != self.status_filter:
+                continue
+            lane_tasks = grouped[code]
+            children: list[dict[str, Any]] = [
                 {
                     "kind": "row",
                     "align": "center",
@@ -1368,203 +1256,85 @@ class TaskBoardPlugin:
                     "children": [
                         {"kind": "dot", "tone": tone, "size": 7.0},
                         {"kind": "text", "value": label, "style": "label"},
-                        {"kind": "text", "value": str(len(col_tasks)), "style": "caption", "tone": "muted"},
+                        {"kind": "text", "value": str(len(lane_tasks)), "style": "caption", "tone": "muted"},
                     ],
                 }
             ]
             if code == "todo":
-                header_children.append(
-                    {
-                        "kind": "button",
-                        "label": "+",
-                        "action_id": "new_task",
-                        "tone": "secondary",
-                        "size": "xs",
-                    }
-                )
-            col_children: list[dict[str, Any]] = [
-                {
-                    "kind": "row",
-                    "align": "center",
-                    "justify": "between",
-                    "wrap": False,
-                    "children": header_children,
-                }
-            ]
-            # 仅在「待办」泳道内提供快捷添加输入条
-            if code == "todo":
-                col_children.append(self._quick_add_input("+ 输入待办，回车添加…"))
-            if col_tasks:
-                col_children.extend(self._build_task_card(task) for task in col_tasks)
-            else:
-                col_children.append(
-                    {"kind": "text", "value": "暂无", "style": "caption", "tone": "muted"}
-                )
-            columns.append(
-                {
-                    "kind": "box",
-                    "key": f"kanban-col-{code}",
-                    "surface": "lane",
-                    "padding": "sm",
-                    "radius": "lg",
-                    "gap": "sm",
-                    "min_height": 480.0,
-                    "children": col_children,
-                }
-            )
+                children.append(self._quick_add_input("+ 输入待办，回车添加…"))
+
+            cards = [self._build_task_card(task) for task in lane_tasks]
+            if not cards:
+                cards.append({"kind": "text", "value": "暂无", "style": "caption", "tone": "muted"})
+            elif single_lane:
+                cards = [{"kind": "grid", "columns": 2, "gap": "sm", "children": cards}]
+            children.append({
+                "kind": "scroll",
+                "key": f"kanban-scroll-{code}",
+                "grow": True,
+                "children": [{"kind": "column", "gap": "sm", "children": cards}],
+            })
+
+            columns.append({
+                "kind": "box",
+                "key": f"kanban-col-{code}",
+                "grow": True,
+                "surface": "lane",
+                "border": True,
+                "tone": tone,
+                "radius": "lg",
+                "padding": "sm",
+                "gap": "sm",
+                "drop_accept": "task_card",
+                "drop_action_id": "move_task_drop",
+                "drop_payload": {"status": code, "before_task_id": None},
+                "children": children,
+            })
+
+        if single_lane:
+            return columns[0]
         return {
             "kind": "grid",
             "key": "kanban-board",
             "columns": 4,
+            "grow": True,
             "gap": "md",
             "min_column_width": 168.0,
             "children": columns,
         }
 
     def _build_selected_action_bar(self, task: dict[str, Any]) -> dict[str, Any]:
-        enriched = self.enrich_task(task)
         tid = task["id"]
         status = task["status"]
-        sid = task.get("session_id")
-        session_exists = bool(sid and sid in self.sessions)
-
-        actions: list[dict[str, Any]] = []
-        if sid and session_exists:
-            actions.append(
-                {
-                    "kind": "button",
-                    "label": "跳转会话" if status == "done" else "打开会话",
-                    "icon": "external-link",
-                    "action_id": "open_session",
-                    "payload": {"session_id": sid},
-                    "tone": "primary" if status == "done" else "secondary",
-                    "size": "xs",
-                }
-            )
-        if status == "todo":
-            actions.append(
-                {
-                    "kind": "button",
-                    "label": "开始",
-                    "action_id": "move_status",
-                    "payload": {"task_id": tid, "status": "in_progress"},
-                    "tone": "secondary",
-                    "size": "xs",
-                }
-            )
-        elif status == "in_progress":
-            actions.append(
-                {
-                    "kind": "button",
-                    "label": "待确认",
-                    "action_id": "move_status",
-                    "payload": {"task_id": tid, "status": "needs_input"},
-                    "tone": "ghost",
-                    "size": "xs",
-                }
-            )
-            actions.append(
-                {
-                    "kind": "button",
-                    "label": "完成",
-                    "action_id": "move_status",
-                    "payload": {"task_id": tid, "status": "done"},
-                    "tone": "success",
-                    "size": "xs",
-                }
-            )
-        elif status == "needs_input":
-            actions.append(
-                {
-                    "kind": "button",
-                    "label": "继续",
-                    "action_id": "move_status",
-                    "payload": {"task_id": tid, "status": "in_progress"},
-                    "tone": "secondary",
-                    "size": "xs",
-                }
-            )
-            actions.append(
-                {
-                    "kind": "button",
-                    "label": "完成",
-                    "action_id": "move_status",
-                    "payload": {"task_id": tid, "status": "done"},
-                    "tone": "success",
-                    "size": "xs",
-                }
-            )
-        elif status == "done":
-            actions.append(
-                {
-                    "kind": "button",
-                    "label": "重开",
-                    "action_id": "move_status",
-                    "payload": {"task_id": tid, "status": "todo"},
-                    "tone": "ghost",
-                    "size": "xs",
-                }
-            )
-        actions.append(
-            {
-                "kind": "button",
-                "label": "编辑",
-                "action_id": "edit_task",
-                "payload": {"task_id": tid},
-                "tone": "ghost",
-                "size": "xs",
-            }
-        )
-        actions.append(
-            {
-                "kind": "button",
-                "label": "删除",
-                "action_id": "delete_task",
-                "payload": {"task_id": tid},
-                "tone": "danger",
-                "size": "xs",
-            }
-        )
-
-        meta_badges: list[dict[str, Any]] = []
-        if enriched["workspace_name"]:
-            meta_badges.append({"kind": "badge", "label": enriched["workspace_name"], "tone": "muted"})
-        brain_badge = self._brain_badge(task)
-        if brain_badge:
-            meta_badges.append(brain_badge)
-        sess_badge = self._session_badge(task)
-        if sess_badge:
-            meta_badges.append(sess_badge)
-
+        session_badge = self._session_badge(task)
         return {
             "kind": "box",
             "key": f"selected-detail-{tid}",
+            "direction": "row",
             "surface": "surface",
             "border": True,
-            "padding": "md",
-            "radius": "lg",
+            "padding": "sm",
+            "radius": "md",
             "gap": "sm",
+            "align": "center",
             "children": [
                 {
-                    "kind": "row",
-                    "align": "center",
-                    "gap": "sm",
-                    "wrap": False,
-                    "children": [
-                        {"kind": "dot", "tone": STATUS_META[status]["tone"], "size": 7.0},
-                        {"kind": "text", "value": task["content"], "style": "label"},
-                    ],
+                    "kind": "box",
+                    "grow": True,
+                    "children": [{"kind": "text", "value": task["content"], "max_lines": 1}],
                 },
+                *([session_badge] if session_badge else []),
                 {
-                    "kind": "row",
-                    "align": "center",
-                    "justify": "between",
-                    "gap": "sm",
-                    "children": [
-                        {"kind": "row", "gap": "xs", "children": meta_badges},
-                        {"kind": "row", "gap": "xs", "children": actions},
-                    ],
+                    "kind": "box",
+                    "width": 92.0,
+                    "children": [{
+                        "kind": "select",
+                        "action_id": "change_selected_status",
+                        "selected": status,
+                        "options": STATUS_OPTIONS,
+                    }],
                 },
+                *self._task_icon_actions(tid),
             ],
         }
 
@@ -1592,10 +1362,6 @@ class TaskBoardPlugin:
         if selected and any(item["id"] == selected["id"] for item in tasks):
             children.append(self._build_selected_action_bar(selected))
 
-        if not tasks:
-            children.append({"kind": "empty_state", "title": "暂无任务"})
-            return {"kind": "column", "key": "grouped-list", "gap": "md", "children": children}
-
         grouped: dict[str, list[dict[str, Any]]] = {code: [] for code in VALID_STATUSES}
         for task in tasks:
             grouped[task["status"]].append(task)
@@ -1603,9 +1369,10 @@ class TaskBoardPlugin:
         target_codes = (
             [self.status_filter] if self.status_filter in STATUS_META else list(LIST_STATUS_ORDER)
         )
+        groups: list[dict[str, Any]] = []
         for code in target_codes:
             group_tasks = grouped[code]
-            if not group_tasks and self.status_filter == "all":
+            if not group_tasks:
                 continue
             meta = STATUS_META[code]
             list_items: list[dict[str, Any]] = []
@@ -1614,10 +1381,6 @@ class TaskBoardPlugin:
                 sub_parts: list[str] = []
                 if enriched["workspace_name"]:
                     sub_parts.append(enriched["workspace_name"])
-                if task.get("assignee"):
-                    sub_parts.append(task["assignee"])
-                elif (task.get("source") or "").startswith("mcp:"):
-                    sub_parts.append(task["source"][4:])
                 sess = enriched.get("session")
                 if sess:
                     if sess["exists"]:
@@ -1629,21 +1392,18 @@ class TaskBoardPlugin:
                 if rel:
                     sub_parts.append(rel)
 
-                can_jump_done = code == "done" and bool(sess and sess["exists"])
                 item: dict[str, Any] = {
                     "id": task["id"],
                     "title": truncate(task["content"], 120),
                     "subtitle": " · ".join(sub_parts) if sub_parts else None,
-                    "icon": "external-link" if can_jump_done else "dot",
-                    "tone": "accent" if can_jump_done else meta["tone"],
+                    "icon": "dot",
+                    "tone": meta["tone"],
                     "selected": self.selected_task_id == task["id"],
                     "action_id": "select_task",
                     "payload": {"task_id": task["id"]},
                 }
-                if can_jump_done:
-                    item["badge"] = "跳转会话 ↗"
                 list_items.append(item)
-            children.append(
+            groups.append(
                 {
                     "kind": "box",
                     "key": f"list-group-box-{code}",
@@ -1664,7 +1424,23 @@ class TaskBoardPlugin:
                     ],
                 }
             )
-        return {"kind": "column", "key": "grouped-list", "gap": "md", "children": children}
+        children.append({
+            "kind": "scroll",
+            "key": "grouped-list-scroll",
+            "grow": True,
+            "children": [{
+                "kind": "column",
+                "gap": "md",
+                "children": groups or [{"kind": "empty_state", "title": "暂无任务"}],
+            }],
+        })
+        return {
+            "kind": "column",
+            "key": "grouped-list",
+            "grow": True,
+            "gap": "md",
+            "children": children,
+        }
 
     def build_left_sidebar(self) -> dict[str, Any]:
         counts = self.status_counts()
@@ -1740,15 +1516,6 @@ class TaskBoardPlugin:
 
         children: list[dict[str, Any]] = [
             {
-                "kind": "button",
-                "key": "sidebar-new-task",
-                "label": "新建待办",
-                "icon": "plus",
-                "action_id": "new_task",
-                "tone": "primary",
-                "full_width": True,
-            },
-            {
                 "kind": "section",
                 "title": "状态",
                 "children": [{"kind": "list", "key": "status-nav", "items": nav_items}],
@@ -1801,7 +1568,6 @@ class TaskBoardPlugin:
             query=self.search_query,
         )
 
-        # 单行顶栏工具条：左侧视图切换 + 总数胶囊，右侧紧凑搜索框
         toolbar = {
             "kind": "row",
             "key": "main-toolbar",
@@ -1836,13 +1602,30 @@ class TaskBoardPlugin:
                     ],
                 },
                 {
-                    "kind": "input",
-                    "key": f"search-input-{self.search_seq}",
-                    "action_id": "search",
-                    "value": self.search_query,
-                    "label": "搜索任务",
-                    "placeholder": "搜索任务…",
-                    "width": 220.0,
+                    "kind": "row",
+                    "align": "center",
+                    "gap": "sm",
+                    "wrap": False,
+                    "children": [
+                        {
+                            "kind": "input",
+                            "key": f"search-input-{self.search_seq}",
+                            "action_id": "search",
+                            "value": self.search_query,
+                            "label": "搜索任务",
+                            "placeholder": "搜索任务…",
+                            "width": 220.0,
+                        },
+                        {
+                            "kind": "button",
+                            "label": "新建待办",
+                            "icon": "plus",
+                            "icon_only": True,
+                            "tone": "primary",
+                            "size": "sm",
+                            "action_id": "new_task",
+                        },
+                    ],
                 },
             ],
         }
@@ -1856,6 +1639,7 @@ class TaskBoardPlugin:
         return {
             "kind": "column",
             "key": "main-root",
+            "grow": True,
             "gap": "md",
             "children": [
                 toolbar,
@@ -1863,12 +1647,27 @@ class TaskBoardPlugin:
             ],
         }
 
+    def _render_rail_badge(self) -> None:
+        count = self.store.unread_count if self.settings.get("show_rail_badge", True) else 0
+        self.notify("ui.set_badge", target="rail", count=count)
+
     def render_all(self) -> None:
-        counts = self.status_counts()
-        badge_count = counts["active"] if self.settings.get("show_rail_badge", True) else 0
-        self.notify("ui.set_badge", target="rail", count=badge_count)
+        self._render_rail_badge()
         self.notify("ui.render", slot="left_sidebar", root=self.build_left_sidebar())
         self.notify("ui.render", slot="main_view", root=self.build_main_view())
+
+    def _set_main_view_visible(self, visible: bool) -> None:
+        became_visible = visible and not self.main_view_visible
+        self.main_view_visible = visible
+        if visible and (became_visible or self.store.unread_count):
+            if self.store.unread_count:
+                self.store.save(unread_delta=-self.store.unread_count)
+            self._render_rail_badge()
+
+    def _update_app_state(self, app_state: dict[str, Any]) -> None:
+        self.active_workspace_id = app_state.get("active_workspace_id")
+        if "active_view" in app_state:
+            self._set_main_view_visible(app_state["active_view"] in (PLUGIN_ID, f"plugin:{PLUGIN_ID}"))
 
     # ---- 帧分发入口 ----
 
@@ -1903,9 +1702,7 @@ class TaskBoardPlugin:
             self.settings.update(params.get("settings") or {})
             if not self.view_mode_override and self.settings.get("default_view") in ("kanban", "list"):
                 self.view_mode = self.settings["default_view"]
-            app_state = params.get("app") or {}
-            self.active_session_id = app_state.get("active_session_id")
-            self.active_workspace_id = app_state.get("active_workspace_id")
+            self._update_app_state(params.get("app") or {})
             snapshot = params.get("snapshot") or {}
             self.sessions = {item["id"]: item for item in snapshot.get("sessions", []) if "id" in item}
             self.workspaces = {
@@ -1916,9 +1713,12 @@ class TaskBoardPlugin:
             return True
 
         if event == "app.changed":
-            app_state = params.get("app") or {}
-            self.active_session_id = app_state.get("active_session_id")
-            self.active_workspace_id = app_state.get("active_workspace_id")
+            self._update_app_state(params.get("app") or {})
+            return True
+
+        if event == "ui.slot_state":
+            if params.get("slot") == "main_view":
+                self._set_main_view_visible(bool(params.get("visible")))
             return True
 
         if event == "settings.updated":
@@ -1928,25 +1728,50 @@ class TaskBoardPlugin:
             self.render_all()
             return True
 
-        if event == "core.session_updated":
-            session = params.get("session")
-            if isinstance(session, dict) and "id" in session:
-                self.sessions[session["id"]] = session
-                if any(task.get("session_id") == session["id"] for task in self.store.tasks):
-                    self.render_all()
-            return True
+        if event in ("core.session_updated", "core.session_deleted"):
+            if event == "core.session_updated":
+                session = params.get("session")
+                if not isinstance(session, dict) or "id" not in session:
+                    return True
+                session_id = session["id"]
+                previous = self.sessions.get(session_id)
+                self.sessions[session_id] = session
+            else:
+                session_id = params.get("session_id")
+                if not session_id:
+                    return True
+                previous = self.sessions.pop(session_id, None)
+                session = None
 
-        if event == "core.session_deleted":
-            session_id = params.get("session_id")
-            if session_id and session_id in self.sessions:
-                self.sessions.pop(session_id, None)
-                if any(task.get("session_id") == session_id for task in self.store.tasks):
-                    self.render_all()
+            previous_fields = previous or {}
+            current_fields = session or {}
+            badge_changed = (previous is None) != (session is None) or any(
+                previous_fields.get(key) != current_fields.get(key) for key in ("title", "status")
+            )
+            workspace_changed = previous_fields.get("workspace_id") != current_fields.get("workspace_id")
+            affected = sum(
+                1 for task in self.store.tasks
+                if task.get("session_id") == session_id
+                and (badge_changed or (workspace_changed and not task.get("workspace_id")))
+            )
+            if affected:
+                if not self.main_view_visible:
+                    self.store.save(unread_delta=affected)
+                self.render_all()
             return True
 
         if event == "core.workspace_changed":
+            previous = self.workspaces
             workspaces = params.get("workspaces") or []
             self.workspaces = {item["id"]: item for item in workspaces if "id" in item}
+            if not self.main_view_visible:
+                changed = {
+                    wid for wid in previous.keys() | self.workspaces.keys()
+                    if previous.get(wid, {}).get("name") != self.workspaces.get(wid, {}).get("name")
+                }
+                affected = sum(self._effective_workspace_id(task) in changed for task in self.store.tasks)
+                if affected:
+                    self.store.save(unread_delta=affected)
             if (
                 self.workspace_filter not in ("all", UNASSIGNED_WS)
                 and self.workspace_filter not in self.workspaces

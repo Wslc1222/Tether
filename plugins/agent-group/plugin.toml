@@ -7,6 +7,7 @@ icon = "messages-square"
 activation = "startup"
 subscribe = ["sessions", "session_events", "queues", "controls", "usage", "runners", "workspaces"]
 slots = ["left_sidebar", "main_view", "right_panel"]
+right_panel_scope = ["own_main_view"]
 
 [entries]
 session_tags = true

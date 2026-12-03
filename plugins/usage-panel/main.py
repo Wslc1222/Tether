@@ -151,11 +151,7 @@ def session_card(session, warn):
         return {
             "kind": "card",
             "title": "当前会话",
-            "children": [{
-                "kind": "empty_state",
-                "title": "暂无用量",
-                "description": "执行器尚未提供当前会话的用量。",
-            }],
+            "children": [text("执行器尚未提供用量", "caption", "muted")],
         }
 
     used, window, percent = context_values(usage)
@@ -241,8 +237,14 @@ def accounts_card(runners, accounts):
         })
     return {
         "kind": "card",
-        "title": "执行器套餐与额度",
-        "children": sections or [{"kind": "empty_state", "title": "暂无执行器"}],
+        "children": [
+            {"kind": "row", "align": "center", "justify": "between", "wrap": False, "children": [
+                text("执行器套餐与额度", "label"),
+                {"kind": "button", "label": "刷新额度", "action_id": REFRESH,
+                 "icon": "refresh-cw", "icon_only": True, "tone": "ghost", "size": "xs"},
+            ]},
+            *(sections or [{"kind": "empty_state", "title": "暂无执行器"}]),
+        ],
     }
 
 
@@ -343,17 +345,13 @@ class UsagePanel:
             runners.setdefault(runner_id, {})
         root = {
             "kind": "column",
+            "gap": "sm",
             "children": [
-                {"kind": "row", "children": [
-                    text("用量面板", "title"),
-                    {"kind": "button", "label": "刷新额度", "action_id": REFRESH},
-                ]},
                 session_card(session, warn),
                 accounts_card(runners, self.accounts),
             ],
         }
-        for slot in ("popover", "right_panel"):
-            notify("ui.render", slot=slot, root=root)
+        notify("ui.render", slot="popover", root=root)
 
 
 def main():

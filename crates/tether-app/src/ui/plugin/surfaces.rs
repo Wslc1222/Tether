@@ -10,7 +10,7 @@ use gpui_kit::{
     *,
 };
 use serde_json::Value;
-use tether_plugins::{ActivationMode, HeaderActionMode, PluginSlot, PopoverSize, RightPanelMode};
+use tether_plugins::{ActivationMode, HeaderActionMode, PluginSlot, PopoverSize};
 
 use super::{icon_button, tone_color, PluginCard, TetherWindow};
 use crate::{
@@ -242,11 +242,8 @@ impl TetherWindow {
             self.close_plugin_popover(cx);
             return false;
         }
-        if self.plugin_panel_open
-            && !self.plugins.popover_pinned
-            && self.plugins.right_panel_mode == RightPanelMode::Overlay
-        {
-            self.set_plugin_panel_open(false, cx);
+        if self.plugins.popover.is_none() {
+            self.plugins.popover_pinned = true;
         }
         self.plugins.popover = Some((plugin.into(), trigger.into()));
         self.set_overlay_open("plugin-popover", true, cx);
@@ -269,9 +266,6 @@ impl TetherWindow {
         open: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if open && !self.plugins.popover_pinned {
-            self.close_plugin_popover(cx);
-        }
         if !open {
             self.set_overlay_open("plugin-right-panel", false, cx);
         }
@@ -346,21 +340,23 @@ impl TetherWindow {
             })
         });
         let title = actions[index].2.clone();
+        let workspace = self.plugin_markdown_workspace();
         let card = self.plugins.cards.get_mut(plugin)?;
         let width = match card.snapshot.manifest.popover_size {
-            PopoverSize::Sm => 280.,
-            PopoverSize::Md => 360.,
-            PopoverSize::Lg => 480.,
+            PopoverSize::Sm => 260.,
+            PopoverSize::Md => 288.,
+            PopoverSize::Lg => 340.,
         };
         let content = card.render_slot(
             PluginSlot::Popover,
+            workspace.as_deref(),
             &self.plugins.right_panel_triggers,
             window,
             cx,
         );
         let pinned = self.plugins.popover_pinned;
         let pin_label = if pinned {
-            "取消固定并关闭浮卡"
+            "已固定（点击取消固定）"
         } else {
             "固定浮卡"
         };
@@ -370,7 +366,9 @@ impl TetherWindow {
         let available_width = (window.viewport_size().width - right - px(12.)).max(px(0.));
         let top = px(CHROME_TOP + 6.);
         // 浮卡滚动时也留出输入框底栏，保留状态胶囊的点击入口。
-        let height = (window.viewport_size().height - top - px(56.)).max(px(0.));
+        let height = (window.viewport_size().height - top - px(56.))
+            .min(px(420.))
+            .max(px(0.));
         Some(deferred(
             v_flex()
                 .id("plugin-popover")
@@ -380,7 +378,7 @@ impl TetherWindow {
                 .right(right)
                 .w(px(width).min(available_width))
                 .max_h(height)
-                .rounded_lg()
+                .rounded(px(12.))
                 .border_1()
                 .border_color(palette.control_border)
                 .bg(palette.surface_bg)
@@ -400,7 +398,7 @@ impl TetherWindow {
                 .child(
                     h_flex()
                         .debug_selector(|| "plugin-popover-header".into())
-                        .h(px(34.))
+                        .h(px(32.))
                         .flex_shrink_0()
                         .gap_1()
                         .px_2()
@@ -428,32 +426,20 @@ impl TetherWindow {
                             )
                         })
                         .child(
-                            Button::new("plugin-popover-pin")
+                            icon_button("plugin-popover-pin", AppIcon::Pin, pin_label)
                                 .debug_selector(|| "plugin-popover-pin".into())
-                                .ghost()
                                 .selected(pinned)
                                 .toggled(pinned)
-                                .h(px(24.))
-                                .px_2()
+                                .size(px(22.))
                                 .flex_shrink_0()
-                                .tooltip(pin_label)
-                                .accessibility_label(pin_label)
-                                .child(
-                                    Label::new(if pinned { "已固定" } else { "固定" })
-                                        .text_xs()
-                                        .text_color(if pinned {
-                                            palette.accent
-                                        } else {
-                                            palette.text_secondary
-                                        }),
-                                )
+                                .text_color(if pinned {
+                                    palette.accent
+                                } else {
+                                    palette.text_secondary
+                                })
                                 .on_click(cx.listener(|view, _, _, cx| {
-                                    if view.plugins.popover_pinned {
-                                        view.close_plugin_popover(cx);
-                                    } else {
-                                        view.plugins.popover_pinned = true;
-                                        cx.notify();
-                                    }
+                                    view.plugins.popover_pinned = !view.plugins.popover_pinned;
+                                    cx.notify();
                                 })),
                         )
                         .child(
@@ -470,7 +456,7 @@ impl TetherWindow {
                     v_flex()
                         .id(scroll_id)
                         .min_h_0()
-                        .p_3()
+                        .p_2p5()
                         .overflow_y_scroll()
                         .child(content.unwrap_or_else(|| {
                             Label::new("正在加载…")
@@ -541,6 +527,7 @@ impl TetherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let workspace = self.plugin_markdown_workspace();
         let palette = Palette::current(cx);
         let sidebar = slot == PluginSlot::LeftSidebar;
         let card = self.plugins.cards.get_mut(id);
@@ -555,7 +542,13 @@ impl TetherWindow {
                 .and_then(|card| card.snapshot.manifest.entries.rail.as_ref())
                 .is_some_and(|entry| entry.hides_host_header());
         let content = card.and_then(|card| {
-            card.render_slot(slot, &self.plugins.right_panel_triggers, window, cx)
+            card.render_slot(
+                slot,
+                workspace.as_deref(),
+                &self.plugins.right_panel_triggers,
+                window,
+                cx,
+            )
         });
         let content_id = if sidebar {
             "plugin-sidebar-scroll"

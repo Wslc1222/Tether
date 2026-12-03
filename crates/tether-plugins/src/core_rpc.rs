@@ -1,11 +1,17 @@
 //! 将 `core.*` 全量内核 RPC 方法直接映射到 `TetherRuntime`。
-use crate::rpc::RpcError;
+use crate::{rpc::RpcError, ui::PromptImage};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
 use tether_core::{
     AccessMode, ApprovalDecision, FollowUpMode, ImageAttachment, PermissionMode, SessionOrigin,
-    SessionUpdate, TetherRuntime, UserQuestionAnswer, UserQuestionResponse,
+    SessionUpdate, StoreError, TetherRuntime, UserQuestionAnswer, UserQuestionResponse,
 };
 
 fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
@@ -23,6 +29,7 @@ fn runtime_err(error: tether_core::RuntimeError) -> RpcError {
         | RuntimeError::WorkspaceGroupNotFound(_)
         | RuntimeError::SessionNotFound(_)
         | RuntimeError::RunnerNotRegistered(_)
+        | RuntimeError::Storage(StoreError::SessionEventCursorNotFound { .. })
         | RuntimeError::QuestionNotPending { .. }
         | RuntimeError::ApprovalNotPending { .. } => "not_found",
         RuntimeError::SessionBusy(_) | RuntimeError::WorkspaceBusy(_) => "busy",
@@ -40,9 +47,70 @@ fn runtime_err(error: tether_core::RuntimeError) -> RpcError {
     RpcError::new(code, error.to_string())
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PromptAttachment {
+    Inline(PromptImage),
+    File(ImageAttachment),
+}
+
+fn prepare_prompt_images(
+    images: Vec<PromptAttachment>,
+    directory: &Path,
+) -> Result<(Vec<ImageAttachment>, Vec<NamedTempFile>), RpcError> {
+    let mut files = Vec::new();
+    let images = images
+        .into_iter()
+        .map(|image| {
+            let image = match image {
+                PromptAttachment::File(file) => return Ok(file),
+                PromptAttachment::Inline(image) => image,
+            };
+            let path = if let Some(path) = image.path.filter(|path| path.is_file()) {
+                path
+            } else {
+                let extension = match image.media_type.as_str() {
+                    "image/png" => ".png",
+                    "image/jpeg" => ".jpg",
+                    "image/webp" => ".webp",
+                    "image/gif" => ".gif",
+                    _ => return Err(RpcError::invalid_params("不支持的图片 media_type")),
+                };
+                let bytes = STANDARD
+                    .decode(image.data_base64)
+                    .map_err(|_| RpcError::invalid_params("图片 data_base64 无效"))?;
+                if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
+                    return Err(RpcError::invalid_params(
+                        "图片大小必须在 1 字节至 20 MiB 之间",
+                    ));
+                }
+                let mut file = fs::create_dir_all(directory)
+                    .and_then(|_| {
+                        tempfile::Builder::new()
+                            .suffix(extension)
+                            .tempfile_in(directory)
+                    })
+                    .map_err(|error| RpcError::internal(error.to_string()))?;
+                file.write_all(&bytes)
+                    .map_err(|error| RpcError::internal(error.to_string()))?;
+                let path = file.path().to_owned();
+                files.push(file);
+                path
+            };
+            Ok(ImageAttachment {
+                path,
+                mime_type: image.media_type,
+                name: image.filename,
+            })
+        })
+        .collect::<Result<Vec<_>, RpcError>>()?;
+    Ok((images, files))
+}
+
 pub(crate) fn dispatch_core(
     runtime: &TetherRuntime,
     plugin_id: &str,
+    data_dir: &Path,
     method: &str,
     params: Value,
 ) -> Result<Value, RpcError> {
@@ -277,13 +345,27 @@ pub(crate) fn dispatch_core(
             #[derive(Deserialize)]
             struct Params {
                 session_id: String,
+                before_id: Option<String>,
+                limit: Option<usize>,
             }
             let p: Params = parse(params)?;
-            to_value(
-                runtime
-                    .list_session_events(&p.session_id)
-                    .map_err(runtime_err)?,
-            )
+            if p.before_id.is_none() && p.limit.is_none() {
+                to_value(
+                    runtime
+                        .list_session_events(&p.session_id)
+                        .map_err(runtime_err)?,
+                )
+            } else {
+                to_value(
+                    runtime
+                        .list_session_events_page(
+                            &p.session_id,
+                            p.before_id.as_deref(),
+                            p.limit.unwrap_or(50),
+                        )
+                        .map_err(runtime_err)?,
+                )
+            }
         }
         "core.session_timeline" => {
             #[derive(Deserialize)]
@@ -315,20 +397,19 @@ pub(crate) fn dispatch_core(
                 #[serde(default)]
                 sender: Option<String>,
                 #[serde(default)]
-                images: Vec<ImageAttachment>,
+                images: Vec<PromptAttachment>,
                 thinking_level: Option<String>,
             }
             let p: Params = parse(params)?;
             let sender = p.sender.unwrap_or_else(|| format!("plugin:{plugin_id}"));
+            let (images, mut files) =
+                prepare_prompt_images(p.images, &data_dir.join("prompt-attachments"))?;
             let request_id = runtime
-                .send_prompt_with_options(
-                    &p.session_id,
-                    sender,
-                    p.prompt,
-                    p.images,
-                    p.thinking_level,
-                )
+                .send_prompt_with_options(&p.session_id, sender, p.prompt, images, p.thinking_level)
                 .map_err(runtime_err)?;
+            for file in &mut files {
+                file.disable_cleanup(true);
+            }
             Ok(json!({ "request_id": request_id }))
         }
         "core.submit_follow_up" => {
@@ -339,25 +420,29 @@ pub(crate) fn dispatch_core(
                 #[serde(default)]
                 sender: Option<String>,
                 #[serde(default)]
-                images: Vec<ImageAttachment>,
+                images: Vec<PromptAttachment>,
                 #[serde(default)]
                 mode: FollowUpMode,
                 thinking_level: Option<String>,
             }
             let p: Params = parse(params)?;
             let sender = p.sender.unwrap_or_else(|| format!("plugin:{plugin_id}"));
-            to_value(
-                runtime
-                    .submit_follow_up_with_options(
-                        &p.session_id,
-                        sender,
-                        p.prompt,
-                        p.images,
-                        p.mode,
-                        p.thinking_level,
-                    )
-                    .map_err(runtime_err)?,
-            )
+            let (images, mut files) =
+                prepare_prompt_images(p.images, &data_dir.join("prompt-attachments"))?;
+            let outcome = runtime
+                .submit_follow_up_with_options(
+                    &p.session_id,
+                    sender,
+                    p.prompt,
+                    images,
+                    p.mode,
+                    p.thinking_level,
+                )
+                .map_err(runtime_err)?;
+            for file in &mut files {
+                file.disable_cleanup(true);
+            }
+            to_value(outcome)
         }
         "core.list_queue" => {
             #[derive(Deserialize)]
@@ -495,7 +580,112 @@ pub(crate) fn dispatch_core(
 mod tests {
     use super::dispatch_core;
     use serde_json::{json, Value};
-    use tether_core::{AccessMode, SessionOrigin, SqliteStore, TetherRuntime};
+    use tether_core::{
+        AccessMode, SessionEvent, SessionEventKind, SessionOrigin, SqliteStore, TetherRuntime,
+    };
+
+    #[test]
+    fn list_session_events_keeps_legacy_array_and_returns_sequence_pages_on_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tether.db");
+        let store = SqliteStore::open(&db).unwrap();
+        let runtime = TetherRuntime::with_default_runners(SqliteStore::open(&db).unwrap()).unwrap();
+        let workspace = runtime
+            .add_workspace(dir.path(), AccessMode::ReadOnly)
+            .unwrap();
+        let session = runtime
+            .create_session(
+                &workspace.id,
+                "agy",
+                SessionOrigin::Local,
+                "时间线",
+                None,
+                None,
+            )
+            .unwrap();
+        for (id, timestamp_ms) in [("a", 3), ("b", 1), ("c", 1)] {
+            store
+                .append_event(&SessionEvent {
+                    id: id.into(),
+                    session_id: session.id.clone(),
+                    request_id: None,
+                    timestamp_ms,
+                    kind: SessionEventKind::AssistantDelta { text: id.into() },
+                })
+                .unwrap();
+        }
+
+        let call = |params| {
+            dispatch_core(
+                &runtime,
+                "test-plugin",
+                dir.path(),
+                "core.list_session_events",
+                params,
+            )
+        };
+        let legacy = call(json!({"session_id": session.id})).unwrap();
+        let events = legacy.as_array().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        assert_eq!(
+            call(json!({"session_id":session.id,"before_id":null,"limit":null})).unwrap(),
+            legacy
+        );
+        let page = call(json!({"session_id":session.id,"limit":2})).unwrap();
+        assert_eq!(
+            page,
+            json!({
+                "events": &events[1..], "has_older": true, "has_newer": false
+            })
+        );
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../schemas/plugin-protocol-v3.schema.json"
+        ))
+        .unwrap();
+        let page_schema = jsonschema::draft202012::new(&json!({
+            "$defs": schema["$defs"],
+            "$ref": "#/$defs/SessionEventsPage"
+        }))
+        .unwrap();
+        page_schema.validate(&page).unwrap();
+        assert_eq!(
+            call(json!({"session_id":session.id,"before_id":"b"})).unwrap(),
+            json!({
+                "events": &events[..1], "has_older": false, "has_newer": true
+            })
+        );
+        let error = call(json!({"session_id":session.id,"before_id":"missing"})).unwrap_err();
+        assert_eq!(error.code, "not_found");
+        assert!(error.message.contains("missing"));
+    }
+
+    #[test]
+    fn prompt_images_reuse_paths_and_stage_inline_bytes_until_the_rpc_succeeds() {
+        use super::{parse, prepare_prompt_images};
+
+        let directory = tempfile::tempdir().unwrap();
+        let kept = directory.path().join("existing.png");
+        std::fs::write(&kept, b"existing").unwrap();
+        let images = parse(json!([
+            {"path":kept, "mime_type":"image/png", "name":"旧格式"},
+            {"path":kept, "media_type":"image/png", "data_base64":"ZXhpc3Rpbmc=", "filename":"现有附件"},
+            {"media_type":"image/png", "data_base64":"aW5saW5l", "filename":"新附件"}
+        ])).unwrap();
+        let (attachments, files) = prepare_prompt_images(images, directory.path()).unwrap();
+        assert_eq!(attachments[0].path, kept);
+        assert_eq!(attachments[1].path, kept);
+        assert_eq!(attachments[2].name.as_deref(), Some("新附件"));
+        assert_eq!(std::fs::read(&attachments[2].path).unwrap(), b"inline");
+        drop(files);
+        assert!(!attachments[2].path.exists());
+        assert!(kept.exists());
+    }
 
     #[test]
     fn workspace_group_rpcs_persist_moves_order_and_sessions_after_group_deletion() {
@@ -512,7 +702,8 @@ mod tests {
             .create_session(second, "agy", SessionOrigin::Local, "保留", None, None)
             .unwrap();
 
-        let call = |method, params| dispatch_core(&runtime, "test-plugin", method, params);
+        let call =
+            |method, params| dispatch_core(&runtime, "test-plugin", dir.path(), method, params);
         let group = call("core.create_workspace_group", json!({"name": " 分组 " })).unwrap();
         let other = call("core.create_workspace_group", json!({"name": "另一个"})).unwrap();
         let group_id = group["id"].as_str().unwrap();
@@ -568,7 +759,8 @@ mod tests {
 
         let runtime = TetherRuntime::new(SqliteStore::open(&db).unwrap()).unwrap();
         assert_eq!(runtime.list_workspace_groups().unwrap()[0].id, other_id);
-        let call = |method, params| dispatch_core(&runtime, "test-plugin", method, params);
+        let call =
+            |method, params| dispatch_core(&runtime, "test-plugin", dir.path(), method, params);
         call("core.delete_workspace_group", json!({"group_id": group_id})).unwrap();
         let workspaces = runtime.list_workspaces().unwrap();
         assert_eq!(
@@ -623,6 +815,7 @@ mod tests {
         let first = dispatch_core(
             &runtime,
             "test-plugin",
+            dir.path(),
             "core.list_session_changes",
             Value::Null,
         )
@@ -634,6 +827,7 @@ mod tests {
         let filtered = dispatch_core(
             &runtime,
             "test-plugin",
+            dir.path(),
             "core.list_session_changes",
             json!({ "cursor": 0, "limit": 1, "workspace_id": ws_b.id }),
         )
@@ -648,6 +842,7 @@ mod tests {
         let empty = dispatch_core(
             &runtime,
             "test-plugin",
+            dir.path(),
             "core.list_session_changes",
             json!({ "cursor": next_cursor }),
         )

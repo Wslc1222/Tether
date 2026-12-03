@@ -1,4 +1,4 @@
-use gpui_kit::{App, ClipboardEntry, ImageFormat};
+use gpui_kit::{App, ClipboardEntry, ImageFormat, PathPromptOptions};
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -15,6 +15,40 @@ pub(crate) enum AttachmentSource {
     Bytes(Vec<u8>),
     #[cfg(target_os = "macos")]
     Bitmap(Vec<u8>),
+}
+
+pub(crate) fn picker_options() -> PathPromptOptions {
+    PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: true,
+        prompt: Some("添加图片".into()),
+    }
+}
+
+pub(crate) fn save_images(
+    sources: Vec<AttachmentSource>,
+    remaining: usize,
+) -> (Vec<ImageAttachment>, Option<String>) {
+    let mut images = Vec::new();
+    let mut warning = None;
+    let directory = match directory() {
+        Ok(directory) => directory,
+        Err(error) => return (images, Some(error.to_string())),
+    };
+    for source in sources {
+        if images.len() == remaining {
+            warning.get_or_insert("每条消息最多添加 6 张图片".into());
+            break;
+        }
+        match source.save(&directory) {
+            Ok(image) => images.push(image),
+            Err(error) => {
+                warning.get_or_insert(error.to_string());
+            }
+        }
+    }
+    (images, warning)
 }
 
 pub(crate) fn directory() -> io::Result<PathBuf> {

@@ -2,6 +2,8 @@ package xyz.tether.mobile
 
 import java.net.URI
 import java.net.URLDecoder
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
@@ -136,10 +138,29 @@ sealed interface AppFrame {
 
     @Serializable
     @SerialName("auth.hello")
+    @OptIn(ExperimentalSerializationApi::class)
     data class Hello(
         @SerialName("device_id") val deviceId: String,
         @SerialName("device_token") val deviceToken: String,
         @SerialName("since_seq") val sinceSeq: Long,
+        @EncodeDefault @SerialName("snapshot_mode") val snapshotMode: String = "compact",
+    ) : AppFrame
+
+    @Serializable
+    @SerialName("auth.probe")
+    data class Probe(
+        @SerialName("device_id") val deviceId: String,
+        @SerialName("device_token") val deviceToken: String,
+    ) : AppFrame
+
+    @Serializable
+    @SerialName("auth.probe_ok")
+    data class ProbeOk(
+        @SerialName("host_info") val hostInfo: HostInfo,
+        @SerialName("runner_ids") val runnerIds: List<String>,
+        @SerialName("pending_count") val pendingCount: Int,
+        @SerialName("running_count") val runningCount: Int,
+        @SerialName("session_total") val sessionTotal: Int,
     ) : AppFrame
 
     @Serializable

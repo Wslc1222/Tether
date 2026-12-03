@@ -6,8 +6,8 @@ use crate::{
     PendingApproval, PendingUserQuestion, PermissionMode, RunnerAccountInfo, RunnerBrand,
     RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest,
     RunnerSlashCommand, RunnerSteer, RuntimeEvent, Session, SessionEvent, SessionEventKind,
-    SessionOrigin, SessionStatus, SessionUsage, SqliteStore, StoreError, UserQuestionResponse,
-    Workspace, WorkspaceGroup,
+    SessionEventsPage, SessionOrigin, SessionStatus, SessionUsage, SqliteStore, StoreError,
+    UserQuestionResponse, Workspace, WorkspaceGroup,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -806,6 +806,21 @@ impl TetherRuntime {
             .unwrap()
             .store
             .list_session_events(session_id)?)
+    }
+
+    pub fn list_session_events_page(
+        &self,
+        session_id: &str,
+        before_id: Option<&str>,
+        limit: usize,
+    ) -> Result<SessionEventsPage, RuntimeError> {
+        Ok(self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .store
+            .list_session_events_page(session_id, before_id, limit)?)
     }
 
     /// 读取同一时刻的会话状态和时间线，用于按请求汇总进度。

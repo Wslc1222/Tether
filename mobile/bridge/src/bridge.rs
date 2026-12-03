@@ -18,8 +18,8 @@ use crate::{
     auth::{self, Device, Identity, PairCode},
     feed::Feed,
     relay,
-    snapshot::{Snapshot, QUERIES},
-    ui,
+    snapshot::{SessionListParams, Snapshot, SnapshotMode, QUERIES},
+    ui::{self, Status},
     upload::Upload,
     wire::{Error, Frame, Id},
 };
@@ -27,7 +27,7 @@ use crate::{
 const IDENTITY_KEY: &str = "host_identity";
 const DEVICES_KEY: &str = "paired_devices";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
-const SLOTS: [&str; 2] = ["right_panel", "settings_section"];
+const SLOTS: [&str; 2] = ["popover", "settings_section"];
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -77,6 +77,13 @@ enum MobileFrame {
         device_token: String,
         #[serde(default)]
         since_seq: u64,
+        #[serde(default)]
+        snapshot_mode: Option<SnapshotMode>,
+    },
+    #[serde(rename = "auth.probe")]
+    Probe {
+        device_id: String,
+        device_token: String,
     },
     #[serde(rename = "rpc.req")]
     Rpc {
@@ -112,10 +119,12 @@ enum SnapshotReply {
         target: Target,
         device_id: String,
         since_seq: u64,
+        mode: SnapshotMode,
     },
     Rpc {
         target: Target,
         id: Id,
+        mode: SnapshotMode,
     },
 }
 
@@ -128,6 +137,7 @@ impl SnapshotReply {
 }
 
 enum Call {
+    NavigateSettings,
     LoadIdentity,
     SaveIdentity(Identity),
     LoadDevices,
@@ -171,7 +181,6 @@ pub(crate) struct Bridge {
     outgoing: Option<mpsc::Sender<Value>>,
     socket: u64,
     authenticated: HashMap<String, String>,
-    badge: Option<usize>,
 }
 
 impl Default for Bridge {
@@ -212,7 +221,6 @@ impl Default for Bridge {
             outgoing: None,
             socket: 0,
             authenticated: HashMap::new(),
-            badge: None,
         }
     }
 }
@@ -303,11 +311,7 @@ impl Bridge {
             "ui.slot_state" => {
                 if let Ok(state) = serde_json::from_value::<SlotState>(params) {
                     if state.visible && SLOTS.contains(&state.slot.as_str()) {
-                        let root = self.panel();
-                        self.outbox.push(Frame::event(
-                            "ui.render",
-                            json!({"slot": state.slot, "root": root}),
-                        ));
+                        self.render_slots(&[state.slot.as_str()]);
                     }
                 }
             }
@@ -329,6 +333,12 @@ impl Bridge {
 
     fn call_finished(&mut self, call: Call, reply: Result<Value, Error>) {
         match call {
+            Call::NavigateSettings => {
+                if reply.is_ok() {
+                    self.outbox
+                        .push(Frame::event("app.dismiss_popover", json!({})));
+                }
+            }
             Call::LoadIdentity => match read_secret(reply) {
                 Ok(Some(identity)) => {
                     self.identity = Some(identity);
@@ -394,7 +404,7 @@ impl Bridge {
                     self.snapshot.apply_query(method, value);
                     for event in self.feed.after(after) {
                         if Snapshot::affected_query(&event.event) == Some(method) {
-                            self.snapshot.apply_event(&event.event, &event.data);
+                            self.snapshot.replay_query_event(&event.event, &event.data);
                         }
                     }
                 }
@@ -436,6 +446,7 @@ impl Bridge {
                 target,
                 device_id,
                 since_seq,
+                mode,
             } => {
                 if self.outgoing.is_none()
                     || target.socket != self.socket
@@ -451,7 +462,7 @@ impl Bridge {
                     "type": "auth.ok",
                     "host_info": self.host_info(),
                     "latest_seq": self.feed.latest(),
-                    "snapshot": self.snapshot.value(),
+                    "snapshot": self.snapshot.value(mode),
                     "missed_events": self.feed.missed(since_seq)
                 });
                 if self.forward(&target, response) {
@@ -459,9 +470,9 @@ impl Bridge {
                     self.render();
                 }
             }
-            SnapshotReply::Rpc { target, id } => {
+            SnapshotReply::Rpc { target, id, mode } => {
                 if self.is_authenticated(&target) {
-                    let mut snapshot = self.snapshot.value();
+                    let mut snapshot = self.snapshot.value(mode);
                     snapshot["host_info"] = self.host_info();
                     snapshot["latest_seq"] = json!(self.feed.latest());
                     self.rpc_result(&target, id, Ok(snapshot));
@@ -552,6 +563,7 @@ impl Bridge {
                 device_id,
                 device_token,
                 since_seq,
+                snapshot_mode,
             }) => {
                 self.snapshot_waiters.retain(|reply| {
                     !matches!(reply, SnapshotReply::Hello { target: queued, .. } if queued.conn_id == target.conn_id)
@@ -559,18 +571,23 @@ impl Bridge {
                 if self.authenticated.remove(&target.conn_id).is_some() {
                     self.render();
                 }
-                let valid = self.saving_device.as_deref() != Some(device_id.as_str())
-                    && self.devices.as_ref().is_some_and(|devices| {
-                        devices
-                            .iter()
-                            .any(|device| device.authenticates(&device_id, &device_token))
-                    });
-                if valid {
+                if self.valid_device_token(&device_id, &device_token) {
                     self.refresh_snapshot(Some(SnapshotReply::Hello {
                         target,
                         device_id,
                         since_seq,
+                        mode: snapshot_mode.unwrap_or_default(),
                     }));
+                } else {
+                    self.auth_error(&target, "invalid_device_token", "手机令牌无效或已被吊销");
+                }
+            }
+            Ok(MobileFrame::Probe {
+                device_id,
+                device_token,
+            }) => {
+                if self.valid_device_token(&device_id, &device_token) {
+                    self.forward(&target, self.snapshot.probe(self.host_info()));
                 } else {
                     self.auth_error(&target, "invalid_device_token", "手机令牌无效或已被吊销");
                 }
@@ -580,6 +597,15 @@ impl Bridge {
             }
             Err(_) => self.auth_error(&target, "invalid_frame", "手机请求格式无效"),
         }
+    }
+
+    fn valid_device_token(&self, device_id: &str, device_token: &str) -> bool {
+        self.saving_device.as_deref() != Some(device_id)
+            && self.devices.as_ref().is_some_and(|devices| {
+                devices
+                    .iter()
+                    .any(|device| device.authenticates(device_id, device_token))
+            })
     }
 
     fn pair_device(&mut self, target: Target, code: &str, id: String, name: String) {
@@ -655,7 +681,30 @@ impl Bridge {
             return;
         }
         match method.as_str() {
-            "mobile.get_snapshot" => self.refresh_snapshot(Some(SnapshotReply::Rpc { target, id })),
+            "mobile.get_snapshot" => {
+                #[derive(Deserialize)]
+                struct Params {
+                    mode: Option<SnapshotMode>,
+                }
+                match serde_json::from_value::<Option<Params>>(params) {
+                    Ok(params) => self.refresh_snapshot(Some(SnapshotReply::Rpc {
+                        target,
+                        id,
+                        mode: params.and_then(|params| params.mode).unwrap_or_default(),
+                    })),
+                    Err(_) => self.rpc_result(
+                        &target,
+                        id,
+                        Err(Error::new("invalid_params", "快照模式无效")),
+                    ),
+                }
+            }
+            "mobile.list_sessions" => {
+                let reply = serde_json::from_value::<Option<SessionListParams>>(params)
+                    .map(|params| self.snapshot.list_sessions(params.unwrap_or_default()))
+                    .map_err(|_| Error::new("invalid_params", "会话列表参数无效"));
+                self.rpc_result(&target, id, reply);
+            }
             "mobile.ping" => {
                 let reply = params["ts"]
                     .as_u64()
@@ -759,6 +808,12 @@ impl Bridge {
 
     fn ui_action(&mut self, action: &str) {
         match action {
+            ui::STATUS_ACTION => self.render(),
+            ui::SETTINGS_ACTION => self.call(
+                "app.navigate",
+                json!({"view": "settings"}),
+                Call::NavigateSettings,
+            ),
             ui::GENERATE_ACTION if self.outgoing.is_some() && self.saving_device.is_none() => {
                 match PairCode::generate(Instant::now()) {
                     Ok(pair) => {
@@ -829,27 +884,23 @@ impl Bridge {
         })
     }
 
-    fn online_devices(&self) -> HashSet<&str> {
-        self.authenticated.values().map(String::as_str).collect()
-    }
-
-    fn panel(&self) -> Value {
-        let online = self.online_devices();
+    fn render_slots(&mut self, slots: &[&str]) {
+        let online: HashSet<_> = self.authenticated.values().map(String::as_str).collect();
         let status = if self.outgoing.is_some() {
-            "在线"
+            Status::Online
         } else if self.settings.relay_url.trim().is_empty() {
-            "未配置"
+            Status::Unconfigured
         } else if relay::parse_url(&self.settings.relay_url).is_none() {
-            "地址无效"
+            Status::InvalidAddress
         } else if !self.settings.auto_connect.unwrap_or(true) {
-            "已暂停"
+            Status::Paused
         } else if self.relay_config.is_none() {
-            "等待初始化"
+            Status::Initializing
         } else {
-            "重连中"
+            Status::Reconnecting
         };
         let pair = self.pair_link();
-        ui::Panel {
+        let panel = ui::Panel {
             status,
             host_id: self
                 .identity
@@ -870,11 +921,23 @@ impl Bridge {
                     revoking: self.saving_device.as_deref() == Some(device.id.as_str()),
                 })
                 .collect(),
-            notice: self
-                .notice
-                .or_else(|| (status == "地址无效").then_some("请输入有效的 wss:// 或 ws:// 中继根地址。")),
-        }
-        .root()
+            notice: self.notice.or_else(|| {
+                matches!(status, Status::InvalidAddress)
+                    .then_some("请输入有效的 wss:// 或 ws:// 中继根地址。")
+            }),
+        };
+        let frames: Vec<_> = slots
+            .iter()
+            .map(|slot| {
+                let root = match *slot {
+                    "popover" => panel.popover(),
+                    "settings_section" => panel.settings_section(),
+                    _ => unreachable!("render_slots requires a declared slot"),
+                };
+                Frame::event("ui.render", json!({"slot": slot, "root": root}))
+            })
+            .collect();
+        self.outbox.extend(frames);
     }
 
     fn show_notice(&mut self, notice: &'static str) {
@@ -883,21 +946,7 @@ impl Bridge {
     }
 
     fn render(&mut self) {
-        let root = self.panel();
-        for slot in SLOTS {
-            self.outbox.push(Frame::event(
-                "ui.render",
-                json!({"slot": slot, "root": root}),
-            ));
-        }
-        let count = self.online_devices().len();
-        if self.badge != Some(count) {
-            self.badge = Some(count);
-            self.outbox.push(Frame::event(
-                "ui.set_badge",
-                json!({"target": "rail", "count": count}),
-            ));
-        }
+        self.render_slots(&SLOTS);
     }
 
     pub(crate) fn tick(&mut self) {

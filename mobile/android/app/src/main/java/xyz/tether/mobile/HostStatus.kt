@@ -39,7 +39,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -79,10 +78,8 @@ internal fun HostStatusScreen(
         item {
             Row(
                 Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End,
             ) {
-                Text("主机与状态", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                 OutlinedButton(onClick = onPickHost, shape = CircleShape) {
                     PanelGlyph(PanelIcon.Mac, palette.textSecondary, Modifier.size(14.dp))
                     Text("切换主机", Modifier.padding(start = 6.dp))

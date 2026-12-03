@@ -9,12 +9,13 @@ import time
 
 import mcp
 import ui
-from orchestrator import Orchestrator
-from store import OPEN_RUNS, Store, execution_key
+from orchestrator import Orchestrator, parse_mentions
+from store import MEMBER_CONFIG_FIELDS, OPEN_RUNS, Store, execution_key, execution_name
 
 
 PATCH_INTERVAL = 0.120
-PAGE_SIZE = 50
+PAGE_SIZE = 10
+OLD_TOPICS_PAGE_SIZE = 5
 # 宿主按 2 MiB 读取 NDJSON 行，为视图节点和 RPC 字段预留空间。
 PAGE_CONTENT_BYTES = 2 * 1024 * 1024 - 128 * 1024
 DEFAULT_SETTINGS = {
@@ -41,6 +42,7 @@ class AgentGroupPlugin:
         self.right_panel_visible = False
         self.panel_tab = "members"
         self.panel_member_form = None
+        self.panel_template_form = None
         self.panel_group_settings = {}
         self.panel_revision = 0
         self.group_id = None
@@ -48,9 +50,21 @@ class AgentGroupPlugin:
         self.reply_to_msg_id = None
         self.composer_revision = 0
         self.before_id = None
+        self.current_limit = PAGE_SIZE
+        self.current_byte_capped = False
         self.oldest_displayed = None
+        self.old_topics_limit = OLD_TOPICS_PAGE_SIZE
+        self.expanded_topics = set()
+        self.topic_limits = {}
+        self.topic_before_ids = {}
+        self.topic_oldest = {}
+        self.topic_byte_capped = set()
         self.displayed = set()
         self.adjacent_replies = set()
+        self.focused_track = None
+        self.track_rail_open = None
+        self.track_rail_visible = False
+        self.track_latest_msg_ids = {}
         self.needs_render = False
         self.render_requests = 0
         self.patch_ids = set()
@@ -112,7 +126,10 @@ class AgentGroupPlugin:
         self.needs_render = True
 
     def message_changed(self, group_id, message_id):
-        if group_id == self.group_id and message_id in self.displayed:
+        if group_id == self.group_id and (
+            message_id in self.displayed
+            or (self.track_rail_visible and message_id in self.track_latest_msg_ids.values())
+        ):
             self.patch_ids.add(message_id)
 
     def received(self, group_id):
@@ -146,20 +163,116 @@ class AgentGroupPlugin:
             self.store.mark_read(self.group_id)
             self.group_changed()
 
+    def _reset_history_view(self):
+        self.before_id = None
+        self.current_limit = PAGE_SIZE
+        self.current_byte_capped = False
+        self.oldest_displayed = None
+        self.old_topics_limit = OLD_TOPICS_PAGE_SIZE
+        self.expanded_topics.clear()
+        self.topic_limits.clear()
+        self.topic_before_ids.clear()
+        self.topic_oldest.clear()
+        self.topic_byte_capped.clear()
+
     def select_group(self, group_id):
         if group_id != self.group_id:
             self.group_id = group_id
             self.panel_tab = "members"
             self.panel_member_form = None
+            self.panel_template_form = None
             self.panel_group_settings = {}
             self.panel_revision += 1
             self.control_index = 0
             self.reply_to_msg_id = None
-            self.before_id = None
+            self.focused_track = None
+            self.track_rail_open = None
+            self.track_rail_visible = False
+            self.track_latest_msg_ids.clear()
+            self._reset_history_view()
             self.composer_revision += 1
         if group_id:
             self.store.mark_read(group_id)
         self.group_changed()
+
+    def _slice_page(self, page, *, remaining_bytes=PAGE_CONTENT_BYTES, allow_empty=False):
+        start = len(page)
+        byte_capped = False
+        for message in reversed(page):
+            size = len(json.dumps(message["content"], ensure_ascii=False).encode("utf-8"))
+            if size > remaining_bytes and (allow_empty or start < len(page)):
+                byte_capped = True
+                break
+            remaining_bytes -= size
+            start -= 1
+        return page[start:], byte_capped, remaining_bytes
+
+    def _slice_messages(
+        self, group_id, *, after_id=0, before_id=None, limit=PAGE_SIZE,
+        remaining_bytes=PAGE_CONTENT_BYTES, allow_empty=False,
+    ):
+        page = self.store.list_messages(
+            group_id, after_id=after_id, before_id=before_id, limit=limit, latest=True,
+        )
+        messages, byte_capped, remaining_bytes = self._slice_page(
+            page, remaining_bytes=remaining_bytes, allow_empty=allow_empty,
+        )
+        oldest_id = messages[0]["id"] if messages else before_id
+        earlier_count = (
+            self.store.count_messages(group_id, after_id=after_id, before_id=oldest_id, include_system=False)
+            if messages or before_id is not None
+            else 0
+        )
+        return messages, earlier_count, byte_capped, remaining_bytes
+
+    def _slice_track_messages(
+        self, group_id, member_id, instance_slot, *, after_id=0, before_id=None,
+        limit=PAGE_SIZE, remaining_bytes=PAGE_CONTENT_BYTES,
+    ):
+        page, earlier_base = self.store.list_track_messages(
+            group_id, member_id, instance_slot,
+            after_id=after_id, before_id=before_id, limit=limit, latest=True,
+        )
+        messages, byte_capped, remaining_bytes = self._slice_page(
+            page, remaining_bytes=remaining_bytes, allow_empty=False,
+        )
+        dropped = len(page) - len(messages)
+        return messages, earlier_base + dropped, byte_capped, remaining_bytes
+
+    def _build_tracks(self, group_id, executions, member_states, topic_start):
+        latest_by_track = self.store.latest_track_messages(group_id, after_id=topic_start)
+        tracks = []
+        for execution in executions:
+            key = execution_key(execution["id"], execution.get("instance_slot"))
+            state = member_states.get(key, {"status": "idle"})
+            latest = latest_by_track.get(key)
+            active = state.get("status") in {"running", "waiting"}
+            if not active and latest is None and not execution.get("session_id") and key != self.focused_track:
+                continue
+            tracks.append({
+                "key": key,
+                "member": execution,
+                "state": state,
+                "latest_message": latest,
+            })
+
+        def sort_key(item):
+            status = item["state"].get("status", "idle")
+            latest = item.get("latest_message")
+            member = item["member"]
+            if status == "waiting":
+                tier = 0
+            elif status == "running":
+                tier = 1
+            elif latest is not None:
+                tier = 2
+            else:
+                tier = 3
+            latest_id = -(latest["id"]) if latest is not None else 0
+            return (tier, latest_id, member.get("sort_order", 0), member.get("instance_slot") or 0)
+
+        tracks.sort(key=sort_key)
+        return tracks
 
     def display_message(self, message):
         session = self.sessions.get(message["session_id"], {})
@@ -178,44 +291,127 @@ class AgentGroupPlugin:
             badge["count"] = sum(group["unread_count"] for group in groups)
             badge["dot"] = pending_control
         group = self.store.get_group(self.group_id) if self.group_id else None
+        members, executions, member_states, token_total = [], [], {}, None
         if group:
             members = self.store.list_members(self.group_id)
-            page = self.store.list_messages(
-                self.group_id, before_id=self.before_id, limit=PAGE_SIZE + 1, latest=True,
-            )
-            start = len(page)
-            remaining = PAGE_CONTENT_BYTES
-            for message in reversed(page[-PAGE_SIZE:]):
-                size = len(json.dumps(message["content"], ensure_ascii=False).encode("utf-8"))
-                if size > remaining and start < len(page):
-                    break
-                remaining -= size
-                start -= 1
-            has_earlier = start > 0
-            previous = page[start - 1] if has_earlier else None
-            messages = page[start:]
-            self.oldest_displayed = messages[0]["id"] if messages else None
-            self.displayed = {message["id"] for message in messages}
-            self.adjacent_replies.clear()
-            references = {}
-            for message in messages:
-                reply_id = message["reply_to_msg_id"]
-                same_day = (
-                    previous is not None
-                    and ui.datetime.fromtimestamp(previous["created_at_ms"] / 1000).date()
-                    == ui.datetime.fromtimestamp(message["created_at_ms"] / 1000).date()
-                )
-                if reply_id and previous is not None and reply_id == previous["id"] and same_day:
-                    self.adjacent_replies.add(message["id"])
-                elif reply_id and reply_id not in self.displayed and reply_id not in references:
-                    references[reply_id] = self.store.get_message(reply_id)
-                previous = message
-
+            topic_start = group["topic_start_msg_id"]
             executions = self.orchestrator.group_executions(self.group_id, members)
             member_states = {
                 execution_key(member["id"], member.get("instance_slot")): self.orchestrator.member_state(member)
                 for member in executions
             }
+            tracks = self._build_tracks(self.group_id, executions, member_states, topic_start)
+            track_by_key = {item["key"]: item for item in tracks}
+            if self.focused_track not in track_by_key:
+                self.focused_track = None
+            show_track_rail = (
+                len(tracks) >= 2 if self.track_rail_open is None else (self.track_rail_open and bool(tracks))
+            )
+            self.track_rail_visible = show_track_rail
+            self.track_latest_msg_ids = {
+                item["key"]: item["latest_message"]["id"]
+                for item in tracks if item.get("latest_message")
+            }
+
+            remaining = PAGE_CONTENT_BYTES
+            pinned_streaming = []
+            if self.focused_track is not None:
+                focused_member = track_by_key[self.focused_track]["member"]
+                messages, earlier_count, self.current_byte_capped, remaining = self._slice_track_messages(
+                    self.group_id, focused_member["id"], focused_member.get("instance_slot"),
+                    after_id=topic_start, before_id=self.before_id,
+                    limit=self.current_limit, remaining_bytes=remaining,
+                )
+                self.oldest_displayed = messages[0]["id"] if messages else None
+                topic_separator = None
+                old_topics = []
+                earlier_topics_count = 0
+                all_sections = [messages]
+            else:
+                topic_separator = self.store.get_message(topic_start) if topic_start > 0 else None
+                messages, earlier_count, self.current_byte_capped, remaining = self._slice_messages(
+                    self.group_id, after_id=topic_start, before_id=self.before_id,
+                    limit=self.current_limit, remaining_bytes=remaining,
+                )
+                self.oldest_displayed = messages[0]["id"] if messages else None
+                if self.before_id is None:
+                    page_ids = {message["id"] for message in messages}
+                    missing_streaming = [
+                        message for message in self.store.list_streaming_messages(self.group_id, after_id=topic_start)
+                        if message["id"] not in page_ids
+                    ]
+                    if missing_streaming:
+                        pinned_streaming, _, remaining = self._slice_page(
+                            missing_streaming, remaining_bytes=remaining, allow_empty=True,
+                        )
+
+                raw_old_topics, earlier_topics_count = self.store.list_old_topics(
+                    self.group_id, topic_start, limit=self.old_topics_limit,
+                )
+                visible_topic_ids = {topic["id"] for topic in raw_old_topics}
+                self.expanded_topics &= visible_topic_ids
+                self.topic_oldest.clear()
+                self.topic_byte_capped.clear()
+                expanded_slices = {}
+                for topic in reversed(raw_old_topics):
+                    topic_id = topic["id"]
+                    if topic_id not in self.expanded_topics:
+                        continue
+                    topic_before = self.topic_before_ids.get(topic_id, topic["before_id"])
+                    topic_limit = self.topic_limits.get(topic_id, PAGE_SIZE)
+                    topic_msgs, topic_earlier, topic_capped, remaining = self._slice_messages(
+                        self.group_id, after_id=topic["after_id"], before_id=topic_before,
+                        limit=topic_limit, remaining_bytes=remaining, allow_empty=True,
+                    )
+                    if topic_msgs:
+                        self.topic_oldest[topic_id] = topic_msgs[0]["id"]
+                    if topic_capped:
+                        self.topic_byte_capped.add(topic_id)
+                    expanded_slices[topic_id] = (topic_msgs, topic_earlier, topic_capped)
+
+                old_topics = []
+                all_sections = []
+                for topic in raw_old_topics:
+                    topic_id = topic["id"]
+                    expanded = topic_id in self.expanded_topics
+                    if expanded:
+                        topic_msgs, topic_earlier, topic_capped = expanded_slices[topic_id]
+                        all_sections.append(topic_msgs)
+                        old_topics.append({
+                            **topic,
+                            "expanded": True,
+                            "messages": [self.display_message(message) for message in topic_msgs],
+                            "earlier_count": topic_earlier,
+                            "has_later": topic_id in self.topic_before_ids,
+                            "byte_capped": topic_capped,
+                        })
+                    else:
+                        old_topics.append({**topic, "expanded": False})
+                all_sections.append(messages)
+
+            self.displayed = {message["id"] for section in all_sections for message in section}
+            self.displayed.update(message["id"] for message in pinned_streaming)
+            self.adjacent_replies.clear()
+            references = {}
+            for section in all_sections:
+                previous = None
+                for message in section:
+                    reply_id = message["reply_to_msg_id"]
+                    same_day = (
+                        previous is not None
+                        and ui.datetime.fromtimestamp(previous["created_at_ms"] / 1000).date()
+                        == ui.datetime.fromtimestamp(message["created_at_ms"] / 1000).date()
+                    )
+                    if reply_id and previous is not None and reply_id == previous["id"] and same_day:
+                        self.adjacent_replies.add(message["id"])
+                    elif reply_id and reply_id not in self.displayed and reply_id not in references:
+                        references[reply_id] = self.store.get_message(reply_id)
+                    previous = message
+            for message in pinned_streaming:
+                reply_id = message["reply_to_msg_id"]
+                if reply_id and reply_id not in self.displayed and reply_id not in references:
+                    references[reply_id] = self.store.get_message(reply_id)
+
             controls = self.orchestrator.controls_for_group(self.group_id)
             self.control_index %= len(controls) or 1
             token_total = self.orchestrator.group_token_total(self.group_id)
@@ -228,21 +424,29 @@ class AgentGroupPlugin:
                 reply_to=self.store.get_message(self.reply_to_msg_id) if self.reply_to_msg_id else None,
                 active=self.group_id in active_ids,
                 referenced_messages=references, adjacent_replies=self.adjacent_replies,
-                has_earlier=has_earlier, has_later=self.before_id is not None,
+                earlier_count=earlier_count, has_later=self.before_id is not None,
                 executions=executions, can_start_topic=bool(members) and self.store.topic_has_content(group),
-            )
-            panel = ui.build_right_panel(
-                group, members, workspaces=self.workspaces, runners=self.runners,
-                member_states=member_states, tab=self.panel_tab, member_form=self.panel_member_form,
-                group_settings=self.panel_group_settings, revision=self.panel_revision,
-                token_total=token_total, context_warn_percent=self.settings["context_warn_percent"],
-                executions=executions,
+                old_topics=old_topics, earlier_topics_count=earlier_topics_count,
+                topic_separator=topic_separator,
+                tracks=tracks, show_track_rail=show_track_rail, focused_track=self.focused_track,
+                pinned_streaming=[self.display_message(message) for message in pinned_streaming],
             )
         else:
             self.displayed.clear()
             self.adjacent_replies.clear()
+            self.focused_track = None
+            self.track_rail_visible = False
+            self.track_latest_msg_ids.clear()
             main = ui.build_main_view(None)
-            panel = ui.build_right_panel(None)
+
+        panel = ui.build_right_panel(
+            group, members, workspaces=self.workspaces, runners=self.runners,
+            member_states=member_states, tab=self.panel_tab, member_form=self.panel_member_form,
+            group_settings=self.panel_group_settings, revision=self.panel_revision,
+            token_total=token_total, context_warn_percent=self.settings["context_warn_percent"],
+            executions=executions, templates=self.store.list_member_templates(),
+            template_form=self.panel_template_form,
+        )
 
         sidebar = ui.build_left_sidebar(groups, self.workspaces, self.group_id, active_ids)
         self.send_render("ui.set_badge", badge)
@@ -275,16 +479,24 @@ class AgentGroupPlugin:
             patches, self.patch_ids = self.patch_ids, set()
             for message_id in sorted(patches):
                 message = self.store.get_message(message_id)
+                if message is None:
+                    continue
                 member = self.store.get_member(message["sender_id"]) if message["sender_type"] == "member" else None
-                reply_id = message["reply_to_msg_id"]
-                show_quote = message_id not in self.adjacent_replies
-                quoted = self.store.get_message(reply_id) if reply_id and show_quote else None
                 execution = self.store.get_execution(member["id"], message["instance_slot"]) if member else None
                 state = self.orchestrator.member_state(execution) if execution else None
-                card = ui.build_message_card(
-                    self.display_message(message), member, quoted, state, show_quote=show_quote,
-                )
-                self.send_render("ui.render_patch", {"slot": "main_view", "key": card["key"], "node": card})
+                if message_id in self.displayed:
+                    reply_id = message["reply_to_msg_id"]
+                    show_quote = message_id not in self.adjacent_replies
+                    quoted = self.store.get_message(reply_id) if reply_id and show_quote else None
+                    card = ui.build_message_card(
+                        self.display_message(message), member, quoted, state, show_quote=show_quote,
+                    )
+                    self.send_render("ui.render_patch", {"slot": "main_view", "key": card["key"], "node": card})
+                if self.track_rail_visible and member is not None:
+                    track_key = execution_key(member["id"], message["instance_slot"])
+                    if self.track_latest_msg_ids.get(track_key) == message_id:
+                        preview = ui.build_track_preview(track_key, message, state)
+                        self.send_render("ui.render_patch", {"slot": "main_view", "key": preview["key"], "node": preview})
 
     def wait_seconds(self):
         if not self.render_requests and self.patch_ids:
@@ -305,9 +517,12 @@ class AgentGroupPlugin:
 
     def reset_topic_view(self, group_id):
         if self.group_id == group_id:
+            self.composer_revision += 1
             self.reply_to_msg_id = None
-            self.before_id = None
             self.control_index = 0
+            self.focused_track = None
+            self.track_rail_open = None
+            self._reset_history_view()
 
     def new_group(self):
         if not self.workspaces:
@@ -336,28 +551,39 @@ class AgentGroupPlugin:
         self.rpc("ui.set_right_panel", {"open": open_panel}, updated)
 
     def switch_panel_tab(self, tab):
-        if tab not in ("members", "settings") or tab == self.panel_tab:
+        if tab not in ("members", "templates", "settings") or tab == self.panel_tab:
             return
         self.panel_tab = tab
         self.panel_member_form = None
+        self.panel_template_form = None
         self.panel_group_settings = {}
         if tab == "settings":
-            group = self.store.get_group(self.group_id)
-            self.panel_group_settings = {"workspace_id": group["workspace_id"]}
+            group = self.store.get_group(self.group_id) if self.group_id else None
+            if group:
+                self.panel_group_settings = {"workspace_id": group["workspace_id"]}
         self.panel_revision += 1
+
+    def blank_member_form(self):
+        runner_id = next((runner["id"] for runner in self.runners.values() if runner["available"]), None)
+        return {
+            "runner_id": runner_id, "model": None, "thinking_level": None, "role_prompt": "",
+            "is_lead": False, "can_edit_files": False, "max_concurrency": 1,
+        }
 
     def open_member_form(self, member=None):
         self.switch_panel_tab("members")
-        if member is None:
-            runner_id = next((runner["id"] for runner in self.runners.values() if runner["available"]), None)
-            self.panel_member_form = {
-                "runner_id": runner_id, "model": None, "thinking_level": None,
-                "is_lead": False, "can_edit_files": False, "max_concurrency": 1,
-            }
+        self.panel_member_form = member.copy() if member is not None else self.blank_member_form()
+        self.panel_revision += 1
+
+    def open_template_form(self, *, template=None, member=None):
+        self.switch_panel_tab("templates")
+        if template is not None:
+            self.panel_template_form = {**template, "display_name": template["name"]}
+        elif member is not None:
+            self.panel_template_form = {key: member[key] for key in MEMBER_CONFIG_FIELDS}
+            self.panel_template_form["display_name"] = member["display_name"]
         else:
-            self.panel_member_form = member.copy()
-            if member["max_concurrency"] > 1:
-                self.panel_member_form["multi_limit"] = member["max_concurrency"]
+            self.panel_template_form = self.blank_member_form()
         self.panel_revision += 1
 
     def save_member(self, group_id, inputs):
@@ -378,6 +604,8 @@ class AgentGroupPlugin:
         if not same_config:
             if runner is None or not runner["available"]:
                 raise ValueError("请选择可用的执行器")
+            if not same_runner_model and ui.is_model_unavailable(runner, model):
+                raise ValueError(ui.UNAVAILABLE_MODEL_MESSAGE)
             if thinking and thinking not in ui.member_thinking_levels(runner, model):
                 raise ValueError("所选模型不支持该思考档位")
 
@@ -485,6 +713,77 @@ class AgentGroupPlugin:
             self.orchestrator.respond_approval(payload["session_id"], payload["approval_id"], payload.get("option_id"))
         elif action == "answer_question":
             self.orchestrator.answer_question(payload["session_id"], payload["question_id"], payload.get("answers"))
+        elif action == "open_member_templates":
+            self.switch_panel_tab("templates")
+            self.set_right_panel(True)
+            self.group_changed()
+        elif action == "switch_panel_tab":
+            self.switch_panel_tab(payload["value"])
+            self.group_changed()
+        elif action.startswith("mf_") and payload.get("group_id", self.group_id) == self.group_id:
+            form = self.panel_template_form if self.panel_tab == "templates" else self.panel_member_form
+            if form is None:
+                return
+            if action == "mf_runner":
+                runner = self.runners.get(payload["value"])
+                if runner and runner["available"] and runner["id"] != form["runner_id"]:
+                    form.update(runner_id=runner["id"], model=None, thinking_level=None)
+            elif action == "mf_model":
+                model = payload["value"]
+                form["model"] = None if model == ui.DEFAULT_OPTION else model
+                runner = self.runners.get(form["runner_id"], {})
+                if form["thinking_level"] not in ui.member_thinking_levels(runner, form["model"]):
+                    form["thinking_level"] = None
+            elif action == "mf_thinking_level":
+                level = payload["value"]
+                form["thinking_level"] = None if level == ui.DEFAULT_OPTION else level
+            elif action in ("mf_is_lead", "mf_can_edit_files"):
+                form[action[3:]] = payload["checked"]
+            elif action == "mf_allow_multi":
+                if payload["checked"]:
+                    form["max_concurrency"] = form.get("multi_limit", 3)
+                else:
+                    if form["max_concurrency"] > 1:
+                        form["multi_limit"] = form["max_concurrency"]
+                    form["max_concurrency"] = 1
+            elif action == "mf_max_concurrency" and payload["value"] in ("2", "3", "4", "5"):
+                form["max_concurrency"] = form["multi_limit"] = int(payload["value"])
+            else:
+                return
+            self.group_changed()
+        elif self.panel_tab == "templates" and action in (
+            "add_member_template", "edit_member_template", "delete_member_template",
+            "cancel_template_form", "save_member_template",
+        ):
+            if action == "add_member_template":
+                self.open_template_form()
+            elif action in ("edit_member_template", "delete_member_template"):
+                template = self.store.get_member_template(payload["template_id"])
+                if template is None:
+                    raise ValueError("该模版已删除")
+                if action == "edit_member_template":
+                    self.open_template_form(template=template)
+                else:
+                    def delete(_values):
+                        self.store.delete_member_template(template["id"])
+                        self.group_changed()
+
+                    self.show_dialog({
+                        "title": f"删除模版 {template['name']}？", "submit_label": "删除", "fields": [],
+                    }, delete)
+            elif action == "cancel_template_form":
+                self.panel_template_form = None
+            elif self.panel_template_form is not None:
+                form = self.panel_template_form
+                inputs = payload["inputs"]
+                changes = {key: form[key] for key in MEMBER_CONFIG_FIELDS}
+                changes.update(name=inputs["mf_display_name"], role_prompt=inputs["mf_role_prompt"])
+                if form.get("id"):
+                    self.store.update_member_template(form["id"], **changes)
+                else:
+                    self.store.create_member_template(**changes)
+                self.panel_template_form = None
+            self.group_changed()
         elif self.group_id and payload.get("group_id", self.group_id) == self.group_id:
             group_id = self.group_id
             if action == "toggle_right_panel":
@@ -503,7 +802,7 @@ class AgentGroupPlugin:
                 def start(values):
                     self.orchestrator.start_new_topic(group_id, values.get("title", ""))
                     self.reset_topic_view(group_id)
-                    self.toast("已开启新话题，成员下次发言将创建新会话", "success")
+                    self.toast("已开启新话题", "success")
 
                 self.show_dialog({
                     "title": "开启新话题？（将停止当前回复）" if busy else "开启新话题",
@@ -511,17 +810,17 @@ class AgentGroupPlugin:
                     "fields": [{"key": "title", "label": "话题标题（选填）", "kind": "text",
                                 "required": False, "default": ""}],
                 }, start)
-            elif action == "switch_panel_tab":
-                self.switch_panel_tab(payload["value"])
             elif action == "add_member":
                 self.open_member_form()
                 if params.get("slot") != "right_panel":
                     self.set_right_panel(True)
-            elif action in ("edit_member", "remove_member", "reset_member"):
+            elif action in ("edit_member", "remove_member", "reset_member", "save_member_as_template"):
                 member = self.store.get_member(payload["member_id"])
                 if member and member["group_id"] == group_id:
                     if action == "edit_member":
                         self.open_member_form(member)
+                    elif action == "save_member_as_template":
+                        self.open_template_form(member=member)
                     elif action == "reset_member":
                         self.orchestrator.reset_member(member["id"], payload.get("instance_slot"))
                     else:
@@ -545,29 +844,16 @@ class AgentGroupPlugin:
                 self.panel_member_form = None
             elif action == "save_member" and self.panel_member_form is not None:
                 self.save_member(group_id, payload["inputs"])
-            elif action.startswith("mf_") and self.panel_member_form is not None:
+            elif action == "apply_member_template" and self.panel_member_form is not None:
                 form = self.panel_member_form
-                if action == "mf_runner":
-                    runner = self.runners.get(payload["value"])
-                    if runner and runner["available"] and runner["id"] != form["runner_id"]:
-                        form.update(runner_id=runner["id"], model=None, thinking_level=None)
-                elif action == "mf_model":
-                    model = payload["value"]
-                    form["model"] = None if model == ui.DEFAULT_OPTION else model
-                    runner = self.runners.get(form["runner_id"], {})
-                    if form["thinking_level"] not in ui.member_thinking_levels(runner, form["model"]):
-                        form["thinking_level"] = None
-                elif action == "mf_thinking_level":
-                    level = payload["value"]
-                    form["thinking_level"] = None if level == ui.DEFAULT_OPTION else level
-                elif action in ("mf_is_lead", "mf_can_edit_files"):
-                    form[action[3:]] = payload["checked"]
-                elif action == "mf_allow_multi":
-                    form["max_concurrency"] = (form.get("multi_limit", 3) if payload["checked"] else 1)
-                elif action == "mf_max_concurrency" and payload["value"] in ("2", "3", "4", "5"):
-                    form["max_concurrency"] = form["multi_limit"] = int(payload["value"])
-                else:
+                if form.get("id") is not None:
                     return
+                template = self.store.get_member_template(payload["template_id"])
+                if template is None:
+                    raise ValueError("该模版已删除")
+                form.update({key: template[key] for key in MEMBER_CONFIG_FIELDS}, display_name=template["name"])
+                form.pop("multi_limit", None)
+                self.panel_revision += 1
             elif action == "gs_workspace" and self.panel_tab == "settings":
                 self.panel_group_settings["workspace_id"] = payload["value"]
             elif action == "save_group_settings" and self.panel_tab == "settings":
@@ -577,7 +863,7 @@ class AgentGroupPlugin:
                     self.store.clear_group_summary(group_id)
                     self.group_changed(group_id)
 
-                self.show_dialog({"title": "清空群滚动摘要？", "submit_label": "清空", "fields": []}, clear)
+                self.show_dialog({"title": "清空对话摘要？", "submit_label": "清空", "fields": []}, clear)
             elif action == "archive_group":
                 group = self.store.get_group(group_id)
 
@@ -594,25 +880,93 @@ class AgentGroupPlugin:
                 self.show_dialog({
                     "title": f"归档群聊「{group['name']}」？", "submit_label": "归档", "fields": [],
                 }, archive)
-            elif action == "send":
-                inputs = payload.get("inputs", {})
-                content = inputs.get(ui.COMPOSER_KEY, payload.get("value", ""))
-                if not content.strip():
+            elif action == "send" or action.startswith("send:"):
+                group = self.store.get_group(group_id)
+                topic_start = group["topic_start_msg_id"]
+                if action.startswith("send:"):
+                    if action.split(":") != ["send", group_id, str(topic_start)]:
+                        return
+                elif payload.get("topic_start_msg_id", topic_start) != topic_start:
                     return
-                self.orchestrator.post_message(group_id, content, reply_to_msg_id=self.reply_to_msg_id)
+                inputs = payload.get("inputs") or {}
+                content = inputs.get(ui.COMPOSER_KEY, payload.get("value", ""))
+                input_images = (payload.get("input_images") or {}).get(ui.COMPOSER_KEY)
+                images = [*(payload.get("images") or ()), *(input_images or ())]
+                if not content.strip() and not images:
+                    return
+                if self.focused_track and self.reply_to_msg_id is None:
+                    members = self.store.list_members(group_id)
+                    executions = self.orchestrator.group_executions(group_id, members)
+                    focused = next(
+                        (item for item in executions
+                         if execution_key(item["id"], item.get("instance_slot")) == self.focused_track),
+                        None,
+                    )
+                    if focused is not None:
+                        names = [item["display_name"] for item in members]
+                        for item in members:
+                            if item["max_concurrency"] > 1:
+                                names.extend(
+                                    execution_name(item, slot)
+                                    for slot in range(1, item["max_concurrency"] + 1)
+                                )
+                        if not parse_mentions(content, names, "user"):
+                            target_name = execution_name(focused, focused.get("instance_slot"))
+                            content = f"@{target_name} {content}" if content.strip() else f"@{target_name}"
+                self.orchestrator.post_message(group_id, content, reply_to_msg_id=self.reply_to_msg_id, images=images)
                 self.reply_to_msg_id = None
                 self.composer_revision += 1
+                if self.before_id is not None:
+                    self.before_id = None
+                    self.current_limit = PAGE_SIZE
+            elif action == "toggle_track_rail":
+                self.track_rail_open = not self.track_rail_visible
+            elif action == "focus_track":
+                target = payload.get("track_key")
+                self.focused_track = None if target is None or target == self.focused_track else target
                 self.before_id = None
+                self.current_limit = PAGE_SIZE
             elif action == "reply":
                 quoted = self.store.get_message(payload["msg_id"])
                 if quoted and quoted["group_id"] == group_id:
                     self.reply_to_msg_id = quoted["id"]
             elif action == "cancel_reply":
                 self.reply_to_msg_id = None
+            elif action == "toggle_topic":
+                topic_id = payload.get("topic_id")
+                if isinstance(topic_id, int):
+                    if topic_id in self.expanded_topics:
+                        self.expanded_topics.remove(topic_id)
+                        self.topic_limits.pop(topic_id, None)
+                        self.topic_before_ids.pop(topic_id, None)
+                        self.topic_oldest.pop(topic_id, None)
+                        self.topic_byte_capped.discard(topic_id)
+                    else:
+                        self.expanded_topics.add(topic_id)
+                        self.topic_limits.setdefault(topic_id, PAGE_SIZE)
+            elif action == "load_earlier_topics":
+                self.old_topics_limit += OLD_TOPICS_PAGE_SIZE
             elif action == "load_earlier":
-                self.before_id = self.oldest_displayed
+                topic_id = payload.get("topic_id")
+                if isinstance(topic_id, int):
+                    if topic_id in self.topic_byte_capped and topic_id in self.topic_oldest:
+                        self.topic_before_ids[topic_id] = self.topic_oldest[topic_id]
+                        self.topic_limits[topic_id] = PAGE_SIZE
+                    else:
+                        self.topic_limits[topic_id] = self.topic_limits.get(topic_id, PAGE_SIZE) + PAGE_SIZE
+                elif self.current_byte_capped and self.oldest_displayed is not None:
+                    self.before_id = self.oldest_displayed
+                    self.current_limit = PAGE_SIZE
+                else:
+                    self.current_limit += PAGE_SIZE
             elif action == "load_latest":
-                self.before_id = None
+                topic_id = payload.get("topic_id")
+                if isinstance(topic_id, int):
+                    self.topic_before_ids.pop(topic_id, None)
+                    self.topic_limits[topic_id] = PAGE_SIZE
+                else:
+                    self.before_id = None
+                    self.current_limit = PAGE_SIZE
             elif action == "stop_group":
                 active_sessions = [
                     member["session_id"] for member in self.orchestrator.group_executions(group_id)

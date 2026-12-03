@@ -62,6 +62,8 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 
 `list_session_changes` 按递增游标分页返回新增、更新或删除的会话变更，支持可选 `cursor`（默认 0）、`limit`（1–100，默认 50）与 `workspace_id`。创建会话传入 `workspace_id`、`runner_id`、`title`，可同时传 `origin`、`external_session_id`、`model`、`thinking_level`。更新时将 `title`、`model`、`thinking_level`、`unread` 中需要修改的字段与 `session_id` 平铺。`model` 和 `thinking_level` 传 null 清除对应的会话值，省略则沿用现值。
 
+`core.list_session_events({session_id,before_id?,limit?})` 按 SQLite 写入顺序返回事件。`before_id` 和 `limit` 均省略或为 null 时，沿用完整事件数组。提供任一分页参数时，返回 `{events,has_older,has_newer}`。`limit` 默认 50，取值裁剪到 1–200。省略 `before_id` 时取最新一页，`has_newer` 为 `false`。向前翻页时使用当前页首条事件的 `id` 作为排他锚点，返回该事件之前的最近一页。`has_older` 表示页前还有事件。有效锚点计入页后的事件，即使返回空页，`has_newer` 仍为 `true`。锚点不存在或属于其他会话时返回 `not_found`。
+
 `core.send_prompt({session_id,prompt,sender?,images?,thinking_level?})` 启动轮次并返回 `request_id`。`core.submit_follow_up({session_id,prompt,sender?,images?,mode?,thinking_level?})` 支持 `steer`（默认）和 `queue`，返回的 `outcome` 区分启动、实时插话与排队。`thinking_level` 去除首尾空白后只覆盖该轮，省略、传 null 或空白字符串时沿用会话档位。会话档位为空时由执行器解析默认档位。活跃轮次收到带档位覆盖的追加指令时，指令进入队尾并在新轮次生效，即使 `mode` 为 `steer`。`core.list_queue` 的返回数组及 `core.queue_updated` 的 `queued` 数组中，每条排队指令包含 `id`、`session_id`、`sender`、`text`，并按需携带 `images` 和本轮的 `thinking_level`。
 
 问答按 `session_id + question_id` 提交 `answers`，传 null 表示关闭。审批按 `session_id + approval_id` 提交 `option_id`，传 null 表示拒绝。
@@ -114,18 +116,26 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 
 五个槽位是 `left_sidebar`、`main_view`、`popover`、`right_panel` 和 `settings_section`。`entries.rail.target` 指向主区或右侧面板。`sidebar_mode` 可取 `plugin`、`sessions`、`none`，缺省时有 `left_sidebar` 槽位即使用插件侧栏，否则使用会话列表。`main_layout` 和 `hide_host_header` 仅在 `target = "main_view"` 时允许配置。默认布局 `scroll` 由宿主提供外层滚动，`fixed` 让主内容铺满视口并由内部 `scroll` 节点管理滚动。`hide_host_header = true` 隐藏宿主的插件标题栏，配合 `fixed` 时同时移除外层内边距。省略或设为 `false` 时保留宿主标题栏和原有内边距。`menus.session` 和 `menus.message` 可声明上下文菜单。
 
-右侧面板在两种模式下均贴齐窗口右缘、占满窗口高度，宽度为 280px。默认 `overlay` 模式覆盖主区正文，点击面板及其关联菜单、触发区以外的位置或按 Escape 会关闭。`docked` 模式为面板预留布局空间，可在操作主区时保持打开。顶栏可切换模式或关闭面板。多个启用插件声明 `right_panel` 时，顶栏按插件 ID 顺序提供前后切换，选中的 `on_demand` 插件按需启动。当前选择无效或为空时优先使用活动主区插件，其次使用列表第一项。
+右侧面板贴齐窗口右缘，宽 280px，和窗口等高。扣除左侧导航、当前可见的次级侧栏和右侧面板后，主区至少剩 640px 时自动使用 `docked`，其余宽度使用 `overlay`。覆盖模式可通过点击面板、关联菜单和触发区之外的位置或按 Escape 收起。
 
-声明 `right_panel` 的插件可调用 `ui.set_right_panel({open, mode?})`。未声明该槽位时返回 `unavailable`。`open` 为必填布尔值，`mode` 可设为 `overlay` 或 `docked`。`open: true` 选中调用方并打开面板，省略 `mode` 时沿用当前模式。打开右侧面板会收起未固定的 `popover`。`open: false` 在当前选中调用方或没有选定插件时关闭面板，模式保持原值。
+清单可设 `right_panel_scope = ["own_main_view", "command"]`。数组中任一项匹配即可。`own_main_view` 对应本插件的主视图，`command` 对应会话指挥台，`all` 对应除大脑网页外的全部视图。缺省或空数组时，有 `main_view` 槽位的插件默认仅在自己的主视图显示，其余插件默认仅在会话指挥台显示。切换视图时关闭面板并清除选中的插件，返回时保持收起。
 
-打开或切换右侧面板的 `button` 和可点击 `box` 可声明 `right_panel_trigger: true`（默认 `false`）。宿主将该控件视为关联触发区，点击时保留悬浮面板的当前状态，并照常向插件发出 `ui.action`。插件可在处理动作时调用 `ui.set_right_panel`。禁用的按钮和省略 `action_id` 的 `box` 按普通外部区域处理。
+声明 `right_panel` 的插件可调用 `ui.set_right_panel({open, mode?})`。`open: true` 选中调用方并打开面板。当前视图超出调用方作用域或未声明槽位时返回 `unavailable`。`open: false` 在当前选中调用方或没有选定插件时关闭面板。兼容旧版调用中的可选 `mode` 字符串 `overlay` 或 `docked`，宿主统一按窗口宽度自动决定模式。
 
-右上角 `popover` 顶栏可按插件 ID 与清单内动作顺序切换已启用插件的 `mode = "popover"` 入口。宿主向切换后的目标派发 `source = "header_action"`、`slot = "popover"` 的 `ui.action`。固定浮卡后，点击外部和 Escape 会保留浮卡，切换入口也会沿用固定状态。取消固定、点击关闭、再次点击当前触发入口、进入大脑网页或通过 `ui.show_dialog` 打开表单时，浮卡关闭并重置固定状态。
+打开或切换右侧面板的 `button` 和可点击 `box` 可声明 `right_panel_trigger: true`（默认 `false`）。宿主将该控件视为关联触发区，点击时保留右侧面板的当前状态，并照常向插件发出 `ui.action`。插件可在处理动作时调用 `ui.set_right_panel`。禁用的按钮和省略 `action_id` 的 `box` 按普通外部区域处理。
+
+右上角 `popover` 的 `sm`、`md`、`lg` 宽度分别为 260、288、340px，最大高度为 420px，并为右侧面板预留位置。顶栏图标直达对应浮卡页，浮卡内可按插件 ID 和清单中的动作顺序前后翻页，切换时派发 `source: "header_action"`、`slot: "popover"` 的 `ui.action`。浮卡打开时默认固定，换页时沿用当前固定状态。点击图钉切换状态，解除固定后可点击外部或按 Escape 关闭。关闭按钮、再次点击当前入口、进入大脑网页或打开 `ui.show_dialog` 均会关闭浮卡。
 
 - `ui.render({slot,root})` 替换已声明槽位的整棵树。`ui.render_patch({slot,key,node})` 替换首次匹配的子树，替换节点必须带相同的 key。找不到节点时返回 `not_found`。
-- 36 个原语使用蛇形 `kind`。布局包括 `box`（通用弹性容器，支持 `direction`、`surface`、`padding`、`gap`、`radius`、`border`、`accent_bar`、`align`、`justify`、`grow`、`fit_content`、宽高与点击）、`row`、`column`、`grid`、`scroll`、`collapsible`、`list`、`card`、`section`、`tabs`、`divider`、`spacer`（支持 `size = "flex"`）。内容包括 `text`、`badge`、`dot`、`icon`、`alert`、`avatar`、`spinner`、`kbd`、`link`、`stat`、`progress`、`key_value`、`markdown`、`code`、`table`、`log_list`、`empty_state`。交互包括 `button`（支持 `primary`/`secondary`/`success`/`warning`/`info`/`danger`/`ghost`、`icon`、`size`、`full_width`）、`checkbox`、`input`、`textarea`、`select`、`switch`、`segmented`。
+- 37 个原语使用蛇形 `kind`。布局包括 `box`（通用弹性容器，支持 `direction`、`surface`、`padding`、`gap`、`radius`、`border`、`accent_bar`、`align`、`justify`、`grow`、`fit_content`、宽高与点击）、`row`、`column`、`grid`、`scroll`、`collapsible`、`list`、`card`、`section`、`tabs`、`divider`、`spacer`（支持 `size = "flex"`）。内容包括 `text`、`badge`、`dot`、`icon`、`alert`、`avatar`、`spinner`、`kbd`、`link`、`stat`、`progress`、`key_value`、`markdown`、`image`、`code`、`table`、`log_list`、`empty_state`。交互包括 `button`（支持 `primary`/`secondary`/`success`/`warning`/`info`/`danger`/`ghost`、`icon`、`size`、`full_width`）、`checkbox`、`input`、`textarea`、`select`、`switch`、`segmented`。
 - `box` 设置 `max_width` 且省略 `width` 时，默认填满可用空间，最大为 `max_width`。`fit_content: true` 按内容确定宽度，显式宽度及宽度上下限继续生效。父容器可通过 `align: "center"` 居中子容器，用于宽度受限的阅读区。`accent_bar: true` 在容器左侧显示 3px 宽的竖条，优先使用 `tone`，缺省使用主题强调色。
 - `box.surface` 可设为 `primary`。浅色主题背景为强调色 `#4A5DB5`，深色主题背景为 `#364685`。默认前景色为 `on_primary`，浅色主题为 `#FFFFFF`，深色主题为 `#F3F6FF`。`text` 和 `icon` 也可通过 `tone: "on_primary"` 显式使用该前景色。
+- `box`、`card` 可设置固定像素高度 `height` 和悬停提示 `tooltip`。`box.surface: "lane"` 配合 `tone: "muted" | "info" | "warning" | "success" | "accent" | "danger"` 使用淡色背景和语义边框，`border: false` 隐藏边框。
+- `box`、`card` 同时提供 `drag_type`（字符串）和 `drag_payload`（任意 JSON）时可拖动。目标同时提供 `drop_accept`（字符串）和 `drop_action_id`（字符串）。同插件同槽位、类型匹配时高亮目标并派发 `ui.action`，`action_id` 取目标的 `drop_action_id`，`source` 为 `"slot"`，`slot` 为目标槽位，`payload` 为 `{"drag": <drag_payload>, "drop": <drop_payload>}`。省略可选的 `drop_payload` 时 `drop` 为 null。内层匹配目标接收一次，外层目标不再接收。
+- `grid.grow: true` 让列拉伸至剩余高度。在 `main_layout = "fixed"` 下可在每个列容器中放置独立的 `scroll.grow: true` 区域。`text.max_lines` 为 0–255 的整数，最少渲染一行，超出设定行数的内容会被截断。
+- `badge` 可提供 `action_id`、`payload` 和 `tooltip`。设置动作后点击派发 `ui.action` 并消费点击，悬停提示缺省使用 `label`。
+- `button.icon_only: true` 配合可识别的 `icon` 显示方形纯图标按钮。无障碍名称取 `label`，悬停提示优先取可选的 `tooltip`，缺省取 `label`。新增图标名为 `pencil`、`pin`、`pin-off`、`reply`、`grip-vertical`。
+- `markdown` 与主会话共用渲染器，支持高亮代码与复制、宽表横向滚动与 Markdown 源码复制、文本选择复制及链接。相对文件链接按当前工作区解析。
 - `avatar.tone` 支持 `accent`、`success`、`brain`、`info`、`warning`、`danger`、`muted`。设定色调后，背景使用 0.15 不透明度的语义色，前景使用清晰可读的同色系文字。横向排列时，可在无间距的 `row` 中从第二个带色调的头像开始设置 `overlap: true`，让头像向左叠放 4px，并绘制 1.5px 的分隔环。省略色调时沿用原有头像样式。
 - `scroll.grow` 为 `true` 时占用父容器的剩余空间。在 `fixed` 主区内，根 `column` 或 `box` 和内部 `scroll` 均可设置 `grow: true`，让滚动区与固定控件共享视口。纵向 `scroll` 可设置 `stick_to_bottom` 为 `true`，首次显示时定位到底部，用户靠近底部时跟随内容增长，向上滚动查阅内容时暂停跟随，回到附近后恢复。
 - `textarea.rows` 默认 3，至少为 1。`max_rows` 缺省时等于 `rows`，设置后可随内容增高至指定行数，下限为有效的 `rows`。`submit_on_enter` 默认 `false`，Cmd+Enter 沿用 `{"value":"当前文本"}` 载荷。启用后，Enter 或 Cmd+Enter 发送 `ui.action`，载荷为 `{"value":"当前文本","trigger":"submit"}`，Shift+Enter 插入换行。`emit_on_change` 默认 `true`，编辑时发送载荷 `{"value":"当前文本"}`，设为 `false` 可关闭编辑事件。
@@ -134,6 +144,11 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 - 候选打开时，上下方向键移动选中项，Escape 关闭本次补全。Enter、Tab 或点击接受候选，将光标所在词原位替换为 `trigger` 和 `value`，并在文本末尾自动补一个空格。用于接受候选的 Enter 由补全处理，不会提交输入框。输入变化仍遵循 `emit_on_change`。
 - `textarea.value` 或可选的无符号 64 位整数 `revision` 发生变化时，`ui.render` 和 `ui.render_patch` 都会将声明值同步到编辑器。两者保持相同时保留本地编辑。提交后可递增 `revision` 并发送 `value: ""`，即使上一次声明值也是空字符串，也会清空编辑器。
 - `button.include_input_keys` 接收键名数组。数组非空时，点击会读取同插件、同槽位当前渲染的 `input` 或 `textarea` 的实时字符串值，按 `key` 匹配并略过未找到的键。`ui.action.payload` 的 `inputs` 对象保存这些值。原载荷为对象时以采集结果覆盖其 `inputs` 字段，省略原载荷或传 null 时只发送 `inputs`，为其他类型时原载荷放入 `value` 字段。省略此属性或传空数组时直接使用原载荷。
+- `textarea.allow_images` 默认 `false`。启用后，聚焦时可用 Cmd+V 粘贴图片，也可拖入本地图片文件。输入框上方显示可删除的缩略图。每个输入框可附 6 张图片，单张最大 20 MiB。声明的 `revision` 变化时清空附件。
+- `button.pick_images_for_key: "draft"` 打开系统文件选择器，选中的图片追加到同插件、同槽位中 `key: "draft"` 且允许图片的输入框。此按钮可省略 `action_id`。同时提供两字段时点击由宿主处理。
+- 图片对象格式为 `{"media_type":"image/png","data_base64":"<标准 Base64>","filename":"图.png","width":640,"height":480,"path":"/本地/图.png"}`，仅 `media_type` 和 `data_base64` 必填。宿主生成的对象可直接传给 `core.send_prompt` 和 `core.submit_follow_up` 的 `images`。两种 RPC 同时兼容旧的 `{path,mime_type,name?}`。新对象提供现有文件路径时复用该文件，缺少可用路径时保存 Base64 图片。插件传回内容较大的图片帧时，`core.send_prompt`、`core.submit_follow_up`、`ui.render` 和 `ui.render_patch` 的 NDJSON 行上限为 162 MiB，其余操作沿用 2 MiB。
+- Enter 提交有图片时发出 `{"value":"","trigger":"submit","images":[<图片对象>]}`，允许空文本。按钮采集有图片的输入框时发出 `{"inputs":{"draft":""},"input_images":{"draft":[<图片对象>]}}`。宿主只将有附件的键放进 `input_images`，无附件时省略该字段。原载荷中同名的 `input_images` 会被采集值替换，已有的 `images` 字段按原载荷透传。
+- `image` 格式为 `{kind:"image",key?,path?,data_url?,media_type?,data_base64?,alt?,width?,height?,max_width?,max_height?,radius?}`。尺寸为像素，`radius` 接受像素数值或 `none`、`sm`、`md`、`lg`、`full`。图片来源可为现有本地 `path`、`data:<MIME>;base64,<数据>`，或 `media_type` 加 `data_base64`。宿主优先使用现有路径并支持点击打开。加载失败时显示含 `alt` 的占位。
 - `ui.set_status_items({items})` 更新输入区状态项，最多 6 个。`ui.set_session_tags({tags})` 替换会话标签集合。`ui.set_turn_annotations({session_id,request_id,items})` 更新指定轮次的注释，最多 4 项，空数组清除。`ui.set_badge` 设置 `rail` 或 `header` 的点状或计数角标，后者需要 `action_id`。
 - 会话标签由 `{session_id,item}` 提供，`item` 为 `StatusItem`。会话行右侧将宿主识别的 `icon` 渲染为按 `tone` 着色的小图标。缺少图标或图标名无法识别时，显示限宽的 `label` 文字标签。悬停优先显示 `tooltip`，缺省时显示 `label`。点击带 `action_id` 的标签会派发 `source: "session_tag"`、`slot: null` 的 `ui.action`，透传 `payload`，并保持当前会话选择。
 - 宿主事件 `ui.slot_state({slot,visible})` 反映可见性变化。`ui.action` 提供 `action_id`、`source`、`slot`、`payload`。对于 `rich_blocks` 声明的语言，宿主可请求 `ui.render_block({language,code})`，插件返回 `{node,label?}`。
