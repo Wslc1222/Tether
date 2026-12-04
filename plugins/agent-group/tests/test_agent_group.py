@@ -158,18 +158,44 @@ class StoreTests(unittest.TestCase):
     def test_reset_keeps_original_session_and_summary(self):
         member = self.store.add_member(self.group_id, "开发", "runner")
         self.store.update_member(member["id"], session_id="original", prompt_seeded=True)
+        self.store.update_member(member["id"], delegated_thinking_level="medium")
         message = self.store.append_message(
             self.group_id, "member", "开发", "已完成设计", sender_id=member["id"], session_id="original",
         )
         self.assertEqual(self.store.session_tags(), {"original": {"group_id": self.group_id, "label": "协作组 · 开发"}})
         updated = self.store.reset_member_session(member["id"], "设计已完成", message["id"])
         self.assertIsNone(updated["session_id"])
+        self.assertIsNone(updated["delegated_thinking_level"])
         self.assertFalse(updated["prompt_seeded"])
         self.assertEqual(updated["last_seen_msg_id"], message["id"])
         self.assertEqual(self.store.get_group(self.group_id)["summary"], "设计已完成")
         self.assertEqual(self.store.get_message(message["id"])["session_id"], "original")
         self.assertEqual(self.store.group_session_ids(self.group_id), {"original"})
         self.assertEqual(self.store.session_tags(), {})
+
+    def test_legacy_database_migrates_delegation_and_moves_it_with_the_session(self):
+        member = self.store.add_member(self.group_id, "开发", "runner")
+        self.store.update_member(member["id"], session_id="开发会话")
+        template = self.store.create_member_template("旧模版", "runner")
+        with self.store.connection:
+            for table in ("group_members", "member_instances"):
+                self.store.connection.execute(f"ALTER TABLE {table} DROP COLUMN delegated_thinking_level")
+        with closing(Store(self.directory)) as migrated:
+            legacy = migrated.get_member(member["id"])
+            self.assertEqual((legacy["thinking_level"], legacy["delegated_thinking_level"]), (None, None))
+            self.assertIsNone(migrated.get_member_template(template["id"])["thinking_level"])
+            migrated.update_member(member["id"], delegated_thinking_level="medium")
+            multi = migrated.update_member(member["id"], max_concurrency=2)
+            self.assertIsNone(multi["delegated_thinking_level"])
+            first = migrated.get_execution(member["id"], 1)
+            second = migrated.get_or_create_instance(member["id"], 2)
+            self.assertEqual((first["session_id"], first["delegated_thinking_level"]), ("开发会话", "medium"))
+            self.assertIsNone(second["delegated_thinking_level"])
+            single = migrated.update_member(member["id"], max_concurrency=1)
+            self.assertEqual((single["session_id"], single["delegated_thinking_level"]), ("开发会话", "medium"))
+            migrated.start_new_topic(self.group_id)
+            single = migrated.get_member(member["id"])
+            self.assertEqual((single["session_id"], single["delegated_thinking_level"]), (None, None))
 
     def test_unread_archive_and_restart_recovery(self):
         trigger = self.store.append_message(self.group_id, "user", "你", "开始")
@@ -404,7 +430,8 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(lines[1], "成员：@审查（Lead）")
         self.assertEqual(
             lines[2],
-            "规则：直接回复群聊；交接用 @显示名[档位]（档位可省，对方仅见 @对方 之后内容）。"
+            "规则：直接回复群聊；交接用 @显示名[档位]（对方仅见 @对方 之后内容）。"
+            "省略档位时使用成员的最大思考程度，指定档位时不可超过该上限。"
             "查群历史用 `mcp-cli -c \"$TETHER_MCP_CONFIG\"`（`tether`）。",
         )
         incremental = f"[大脑] {messages[0]['content']}\n\n[你] 收到"
@@ -419,17 +446,17 @@ class PromptTests(unittest.TestCase):
         self.assertIn("已有交接摘要：旧的交接", summary)
         self.assertTrue(summary.endswith(incremental))
 
-    def test_roster_lists_only_supported_thinking_levels_and_defaults(self):
+    def test_roster_lists_only_thinking_levels_at_or_below_maximum(self):
         group = {"name": "协作组", "description": "", "summary": ""}
         base = {"runner_id": "runner", "is_lead": False, "role_prompt": "", "permission_mode": None}
         members = [
             {**base, "display_name": "开发", "model": "deep", "thinking_level": "medium"},
             {**base, "display_name": "验收", "model": "plain", "thinking_level": None},
         ]
-        runner = {"model_thinking_levels": {"deep": ["low", "medium", "high"], "plain": []},
+        runner = {"model_thinking_levels": {"deep": ["high", "low", "medium"], "plain": []},
                   "default_thinking_level": "low"}
         roster = build_identity_prompt(group, members[0], members, {"runner": runner}).splitlines()[1]
-        self.assertEqual(roster, "成员：@开发（思考档位：low/medium/high，默认：medium）、@验收")
+        self.assertEqual(roster, "成员：@开发（思考档位：low/medium，最大：medium）、@验收")
 
 class RelayHost:
     def __init__(self, store):
@@ -487,16 +514,17 @@ class OrchestrationTests(unittest.TestCase):
             "session_id": session_id, "request_id": request_id, "kind": {"type": event_type, **data},
         }})
 
-    def accept(self, member):
+    def accept(self, member, slot=None):
         params, callback = self.host.take("core.send_prompt")
-        session_id = self.store.get_member(member["id"])["session_id"]
+        session_id = self.store.get_execution(member["id"], slot)["session_id"]
         self.assertEqual(params["session_id"], session_id)
         request_id = "request-" + params["sender"].rsplit(":", 1)[-1]
         callback(True, {"request_id": request_id}, None)
         return params
 
-    def finish(self, member, content):
-        turn = self.relay.turns[member["id"]]
+    def finish(self, member, content, slot=None):
+        turn = next(turn for turn in self.relay.turns.values()
+                    if turn.member_id == member["id"] and turn.instance_slot == slot)
         self.event(turn.session_id, turn.request_id, "assistant_delta", text=content)
         self.event(turn.session_id, turn.request_id, "completed", summary="完成")
         return self.store.get_message(turn.message_id)
@@ -531,10 +559,10 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(parse_mention_levels(content, names, "member"),
                          {"Codex 执行者": "xhigh", "审查": "medium"})
 
-    def test_broadcast_and_planner_use_per_model_overrides_and_default_fallbacks(self):
+    def test_broadcast_and_planner_clamp_to_per_model_maximums(self):
         self.host.runners["runner"] = {
             "default_model": "deep", "default_thinking_level": "medium",
-            "model_thinking_levels": {"deep": ["medium", "high", "xhigh"], "plain": []},
+            "model_thinking_levels": {"deep": ["xhigh", "medium", "high"], "plain": []},
         }
         lead = self.member("规划者", session=False, lead=True)
         self.store.update_member(lead["id"], model="deep", thinking_level="medium")
@@ -543,7 +571,7 @@ class OrchestrationTests(unittest.TestCase):
         self.host.sessions[worker["session_id"]]["model"] = "deep"
         review = self.member("验证")
         self.store.update_member(review["id"], model="deep")
-        self.host.sessions[review["session_id"]]["model"] = "deep"
+        self.host.sessions[review["session_id"]].update(model="deep", thinking_level="medium")
         plain = self.member("记录")
         self.store.update_member(plain["id"], model="plain")
         self.host.sessions[plain["session_id"]]["model"] = "plain"
@@ -552,28 +580,144 @@ class OrchestrationTests(unittest.TestCase):
         run_id = post["relay_run_id"]
         pending = {entry["member_id"]: entry["thinking_level"]
                    for entry in self.store.get_run(run_id)["pending_queue"]}
-        self.assertEqual(pending, {worker["id"]: "high", review["id"]: None, plain["id"]: None})
+        self.assertEqual(pending, {worker["id"]: "medium", review["id"]: None, plain["id"]: None})
         params, created = self.host.take("core.create_session")
-        self.assertEqual((params["title"], params["thinking_level"]), ("检查改动", "high"))
-        created(True, {"id": "planner", "model": "deep", "thinking_level": "high"}, None)
+        self.assertEqual((params["title"], params["thinking_level"]), ("检查改动", "medium"))
+        created(True, {"id": "planner", "model": "deep", "thinking_level": "medium"}, None)
         dispatched = self.accept(lead)
-        self.assertEqual(dispatched["thinking_level"], "high")
-        self.assertIn("@Codex 执行者（思考档位：medium/high/xhigh，默认：medium）", dispatched["prompt"])
+        self.assertEqual(dispatched["thinking_level"], "medium")
+        self.assertIn("@Codex 执行者（思考档位：medium，最大：medium）", dispatched["prompt"])
         planner_reply = self.finish(lead, "请 @codex 执行者[XHIGH] 接手")
-        self.assertEqual(planner_reply["thinking_level"], "high")
+        self.assertEqual(planner_reply["thinking_level"], "medium")
 
         update, updated = self.host.take("core.update_session")
-        self.assertEqual(update, {"session_id": worker["session_id"], "thinking_level": "xhigh"})
-        updated(True, {"id": worker["session_id"], "thinking_level": "xhigh"}, None)
-        self.assertEqual(self.accept(worker)["thinking_level"], "xhigh")
-        self.assertEqual(self.finish(worker, "已完成")["thinking_level"], "xhigh")
+        self.assertEqual(update, {"session_id": worker["session_id"], "thinking_level": "medium"})
+        updated(True, {"id": worker["session_id"], "thinking_level": "medium"}, None)
+        self.assertEqual(self.accept(worker)["thinking_level"], "medium")
+        self.assertEqual(self.finish(worker, "已完成")["thinking_level"], "medium")
         self.assertEqual(self.store.get_member(worker["id"])["thinking_level"], "medium")
-        self.assertEqual(self.host.sessions[worker["session_id"]]["thinking_level"], "xhigh")
-        self.assertNotIn("thinking_level", self.accept(review))
+        self.assertEqual(self.host.sessions[worker["session_id"]]["thinking_level"], "medium")
+        self.assertEqual(self.accept(review)["thinking_level"], "medium")
         self.assertEqual(self.finish(review, "验证完成")["thinking_level"], "medium")
         self.assertNotIn("thinking_level", self.accept(plain))
         self.assertIsNone(self.finish(plain, "已记录")["thinking_level"])
         self.assertEqual(self.store.get_run(run_id)["status"], "completed")
+
+    def test_round_robin_delegation_survives_direct_replies_until_next_delegation(self):
+        lead, worker = self.member("规划者"), self.member("开发", lead=True, runner_id="executor")
+        self.host.runners["executor"] = {"thinking_levels": ["high", "medium", "low"]}
+        self.host.sessions[worker["session_id"]]["thinking_level"] = "high"
+
+        def accept_worker(level):
+            session_id = worker["session_id"]
+            if self.host.sessions[session_id]["thinking_level"] != level:
+                params, updated = self.host.take("core.update_session")
+                self.assertEqual(params, {"session_id": session_id, "thinking_level": level})
+                updated(True, {"id": session_id, "thinking_level": level}, None)
+            self.accept(worker)
+            reply = self.finish(worker, "已处理")
+            self.assertEqual(reply["thinking_level"], level)
+            return reply
+
+        self.relay.post_message(self.group_id, "@all[low] 开始")
+        self.accept(lead)
+        self.finish(lead, "@开发[low] 处理")
+        self.assertIsNone(self.store.get_member(worker["id"])["delegated_thinking_level"])
+        reply = accept_worker("low")
+        self.assertEqual(self.store.get_member(worker["id"])["delegated_thinking_level"], "low")
+
+        for content, reference, expected in (
+            ("@开发[ultra] 复核", None, "high"),
+            ("继续细化", reply["id"], "low"),
+            ("@开发[impossible] 继续", None, "low"),
+            ("Lead 请总结", None, "low"),
+        ):
+            self.relay.post_message(self.group_id, content, reply_to_msg_id=reference)
+            accept_worker(expected)
+            self.assertEqual(self.store.get_member(worker["id"])["delegated_thinking_level"], "low")
+
+        for marker, expected, remembered in (("[medium]", "medium", "medium"), ("", "high", None)):
+            self.relay.post_message(self.group_id, "@规划者 重新分派")
+            self.accept(lead)
+            self.finish(lead, f"@开发{marker} 处理")
+            accept_worker(expected)
+            self.assertEqual(self.store.get_member(worker["id"])["delegated_thinking_level"], remembered)
+
+    def test_round_robin_latest_bare_delegation_clears_the_earlier_override(self):
+        first, second = self.member("规划"), self.member("审查")
+        worker = self.member("执行", runner_id="executor")
+        self.host.runners["executor"] = {"thinking_levels": ["medium", "high", "low"]}
+        self.host.sessions[worker["session_id"]]["thinking_level"] = "high"
+        self.store.update_member(worker["id"], thinking_level="high", delegated_thinking_level="low")
+
+        message = self.relay.post_message(self.group_id, "@all 依次发言")
+        self.accept(first)
+        self.finish(first, "@执行[medium] 先查")
+        pending = self.store.get_run(message["relay_run_id"])["pending_queue"]
+        self.assertEqual([(entry["member_id"], entry["thinking_level"]) for entry in pending],
+                         [(worker["id"], "medium")])
+        self.accept(second)
+        self.finish(second, "@执行 重新检查")
+        self.assertEqual(self.accept(worker)["thinking_level"], "high")
+        self.assertEqual(self.finish(worker, "检查完成")["thinking_level"], "high")
+        self.assertIsNone(self.store.get_member(worker["id"])["delegated_thinking_level"])
+
+    def test_casefold_clamps_mixed_catalog_and_uses_safe_fallback_for_removed_maximum(self):
+        runner = {"thinking_levels": ["XHIGH", "high", "MEDIUM"], "default_thinking_level": "XHIGH"}
+        self.host.runners["runner"] = runner
+        worker = self.member("执行")
+        self.store.update_member(worker["id"], thinking_level="HIGH")
+        self.host.sessions[worker["session_id"]]["thinking_level"] = "high"
+        self.assertEqual(ui.member_thinking_levels(runner, "model"), ("MEDIUM", "high", "XHIGH"))
+        self.relay.post_message(self.group_id, "@执行[xhigh] 检查")
+        self.assertEqual(self.accept(worker)["thinking_level"], "high")
+        self.finish(worker, "检查完成")
+
+        runner["thinking_levels"] = ["XHIGH", "MEDIUM", "Low"]
+        self.relay.post_message(self.group_id, "@执行 继续")
+        params, updated = self.host.take("core.update_session")
+        self.assertEqual(params["thinking_level"], "MEDIUM")
+        updated(True, params, None)
+        self.assertEqual(self.accept(worker)["thinking_level"], "MEDIUM")
+        self.assertEqual(self.finish(worker, "复核完成")["thinking_level"], "MEDIUM")
+
+        self.assertEqual(ui.member_max_thinking_level(runner, "model", "minimal"), "XHIGH")
+        runner.pop("default_thinking_level")
+        self.assertEqual(ui.member_max_thinking_level(runner, "model", "minimal"), "Low")
+        self.assertEqual(ui.member_max_thinking_level(runner, "model", None), "XHIGH")
+
+    def test_delegated_thinking_isolated_per_slot_and_cleared_on_session_deletion(self):
+        planner = self.member("规划者")
+        worker = self.store.add_member(self.group_id, "开发", "executor", thinking_level="high", max_concurrency=2)
+        self.host.runners["executor"] = {"thinking_levels": ["high", "low", "medium"]}
+        for slot in (1, 2):
+            instance = self.store.get_or_create_instance(worker["id"], slot)
+            session_id = f"槽位{slot}"
+            self.store.update_instance(instance["id"], session_id=session_id)
+            self.host.sessions[session_id] = {"id": session_id, "status": "idle", "thinking_level": "high"}
+
+        self.relay.post_message(self.group_id, "@规划者 请分派")
+        self.accept(planner)
+        self.finish(planner, "@开发-2[low] 检查")
+        update, updated = self.host.take("core.update_session")
+        self.assertEqual(update, {"session_id": "槽位2", "thinking_level": "low"})
+        updated(True, {"id": "槽位2", "thinking_level": "low"}, None)
+        self.accept(worker, 2)
+        reply = self.finish(worker, "发现问题", 2)
+
+        for slot, content, reference, level in (
+            (1, "@开发-1 核对", None, "high"),
+            (2, "@开发-2 继续", None, "low"),
+            (2, "请细化", reply["id"], "low"),
+        ):
+            self.relay.post_message(self.group_id, content, reply_to_msg_id=reference)
+            self.accept(worker, slot)
+            self.assertEqual(self.finish(worker, "已完成", slot)["thinking_level"], level)
+        self.assertIsNone(self.store.get_execution(worker["id"], 1)["delegated_thinking_level"])
+        self.assertEqual(self.store.get_execution(worker["id"], 2)["delegated_thinking_level"], "low")
+        self.relay.handle_event("core.session_deleted", {"session_id": "槽位2"})
+        slot = self.store.get_execution(worker["id"], 2)
+        self.assertEqual((slot["session_id"], slot["delegated_thinking_level"]), (None, None))
 
     def test_thinking_level_syncs_across_overrides_reverts_and_queued_turns(self):
         self.host.runners["runner"] = {
@@ -600,7 +744,7 @@ class OrchestrationTests(unittest.TestCase):
         revert, reverted = self.host.take("core.update_session")
         self.assertEqual(revert, {"session_id": sid, "thinking_level": "xhigh"})
         reverted(True, {"id": sid, "thinking_level": "xhigh"}, None)
-        self.assertNotIn("thinking_level", self.accept(worker))
+        self.assertEqual(self.accept(worker)["thinking_level"], "xhigh")
         self.finish(worker, "常规完成")
         self.assertEqual(self.host.sessions[sid]["thinking_level"], "xhigh")
 
@@ -621,13 +765,60 @@ class OrchestrationTests(unittest.TestCase):
         post_cb(True, {"id": sid, "thinking_level": "low"}, None)
         self.assertEqual(self.host.sessions[sid]["thinking_level"], "low")
 
+    def test_next_turn_replaces_queue_writeback_and_submits_its_maximum_explicitly(self):
+        self.host.runners["runner"] = {"thinking_levels": ["medium", "high"]}
+        worker = self.member("开发")
+        sid = worker["session_id"]
+        session = self.host.sessions[sid]
+        session.update(status="running", thinking_level="high")
+        self.relay.post_message(self.group_id, "@开发[medium] 当前工作之后检查")
+        queued, accepted = self.host.take("core.submit_follow_up")
+        self.assertEqual(queued["thinking_level"], "medium")
+        accepted(True, {"outcome": "queued", "queued_id": "q-medium"}, None)
+        self.event(sid, "q-medium", "prompt", sender=queued["sender"])
+        self.relay.post_message(self.group_id, "@开发 然后复核")
+
+        session["status"] = "idle"
+        self.event(sid, "q-medium", "completed")
+        self.assertEqual([method for method, *_ in self.host.requests], ["core.send_prompt"])
+        self.assertEqual(self.accept(worker)["thinking_level"], "high")
+        self.assertEqual(self.finish(worker, "复核完成")["thinking_level"], "high")
+        self.relay.handle_event("core.session_updated", {"session": session})
+        self.assertEqual(self.host.requests, [])
+
+        session["status"] = "running"
+        self.relay.post_message(self.group_id, "@开发 外部轮次之后继续")
+        queued, _ = self.host.take("core.submit_follow_up")
+        self.assertEqual(queued["thinking_level"], "high")
+
+    def test_cancel_unstarted_host_queue_turn_never_writes_back_its_options(self):
+        self.host.runners["runner"] = {"thinking_levels": ["medium", "high"]}
+        worker = self.member("开发")
+        sid = worker["session_id"]
+        session = self.host.sessions[sid]
+        session.update(status="running", thinking_level="high")
+        self.relay.post_message(self.group_id, "@开发[medium] 稍后检查")
+        _, accepted = self.host.take("core.submit_follow_up")
+        accepted(True, {"outcome": "queued", "queued_id": "q-medium"}, None)
+        message_id = self.relay.turns[worker["id"]].message_id
+        self.relay.stop_member(self.group_id, worker["id"])
+        params, removed = self.host.take("core.remove_queued")
+        self.assertEqual(params, {"session_id": sid, "queued_id": "q-medium"})
+        removed(True, {"removed": True}, None)
+
+        session["status"] = "idle"
+        self.relay.handle_event("core.session_updated", {"session": session})
+        self.assertEqual(self.host.requests, [])
+        self.assertEqual(self.store.get_message(message_id)["status"], "cancelled")
+        self.assertEqual(session["thinking_level"], "high")
+
     def test_member_service_tier_is_used_for_creation_and_existing_session_dispatch(self):
         self.host.runners["runner"] = {
             "model_service_tiers": {"model": SPEED_TIERS},
             "model_default_service_tiers": {"model": "default"},
         }
         worker = self.member("执行者", session=False)
-        self.store.update_member(worker["id"], model="model", service_tier="priority")
+        self.store.update_member(worker["id"], model="model", thinking_level="high", service_tier="priority")
         self.relay.post_message(self.group_id, "@执行者 开始")
         create, created = self.host.take("core.create_session")
         self.assertEqual(create["service_tier"], "priority")
@@ -796,7 +987,7 @@ class OrchestrationTests(unittest.TestCase):
                 self.host.runners["executor"]["default_thinking_level"] = level
                 self.relay.post_message(self.group_id, "@规划者 开始")
                 prompt = self.accept(planner)["prompt"]
-                self.assertIn(f"@开发（思考档位：low/{level}，默认：{level}）", prompt)
+                self.assertIn(f"@开发（思考档位：low/{level}，最大：{level}）", prompt)
                 self.assertIn("@显示名[档位]", prompt)
                 self.finish(planner, "收到")
                 self.relay.post_message(self.group_id, "@规划者 继续")
@@ -1044,7 +1235,7 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(set(turns), {1, 2, 3})
         requests = [self.host.take("core.create_session") for _ in range(3)]
         for index, (task, slot, level) in enumerate((
-            ("修复构建", 2, "high"), ("核对文档", 3, "xhigh"), ("发布说明", 1, None),
+            ("修复构建", 2, "high"), ("核对文档", 3, "xhigh"), ("发布说明", 1, "xhigh"),
         )):
             create, created = requests[index]
             self.assertEqual(create["title"], task)
@@ -1063,8 +1254,8 @@ class OrchestrationTests(unittest.TestCase):
         self.event("槽位2", "轮次2", "assistant_delta", text="构建完成")
         self.event("槽位2", "轮次2", "completed")
         revert, reverted = self.host.take("core.update_session")
-        self.assertEqual(revert, {"session_id": "槽位2", "thinking_level": None})
-        reverted(True, {"id": "槽位2", "thinking_level": None}, None)
+        self.assertEqual(revert, {"session_id": "槽位2", "thinking_level": "xhigh"})
+        reverted(True, {"id": "槽位2", "thinking_level": "xhigh"}, None)
         params, _ = self.host.take("core.send_prompt")
         self.assertEqual(params["session_id"], "槽位2")
         self.assertIn("[引用 执行者-2] 构建完成", params["prompt"])
@@ -1382,8 +1573,8 @@ class ProtocolTests(unittest.TestCase):
         picker = find_ui(form, key="mf_model_picker")
         self.assertEqual(picker, {
             "kind": "model_picker", "key": "mf_model_picker", "action_id": "mf_model_picker",
-            "runner_id": "runner", "model": None, "thinking_level": None, "service_tier": None,
-            "allow_runner_switch": True, "allow_default": True, "full_width": True,
+            "runner_id": "runner", "model": "model", "thinking_level": "high", "service_tier": None,
+            "allow_runner_switch": True, "allow_default": False, "full_width": True,
             "placeholder": "选择执行器与模型", "payload": {"group_id": group_id},
         })
         self.assertFalse({"mf_alias", "mf_runner", "mf_model", "mf_thinking_level"} &
@@ -1411,7 +1602,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.plugin.store.get_group(group_id)["lead_member_id"], member["id"])
 
         panel = self.render()["right_panel"]
-        self.assertEqual(find_ui(panel, value="第二执行器 · deep-model · xhigh · Fast")["tone"], "muted")
+        self.assertEqual(find_ui(panel, value="最大 xhigh · Fast")["tone"], "muted")
         self.click(panel, "edit_member", slot="right_panel")
         self.assertFalse(any(frame.get("method") == "ui.show_dialog" for frame in self.frames()))
         form = find_ui(self.render()["right_panel"], key="panel-member-form")
@@ -1451,7 +1642,7 @@ class ProtocolTests(unittest.TestCase):
         card = find_ui(panel, action_id="edit_member_template", label="编辑模版")
         template = self.plugin.store.get_member_template(card["payload"]["template_id"])
         self.assertEqual((template["permission_mode"], template["can_edit_files"]), ("full_access", 1))
-        for value in ("审核", "执行器 · model · high · Fast", "复核结果"):
+        for value in ("审核", "执行器 · model · 最大 high · Fast", "复核结果"):
             find_ui(panel, value=value)
         self.assertEqual({node["label"] for node in walk_ui(panel) if node["kind"] == "badge"},
                          {"Lead", "完全访问", "×5"})
@@ -1473,7 +1664,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual((updated["name"], updated["service_tier"]), ("验收", "default"))
 
         panel = self.render()["modal"]
-        find_ui(panel, value="执行器 · model · high")
+        find_ui(panel, value="执行器 · model · 最大 high")
         for submitted in (False, True):
             self.click(panel, "delete_member_template", slot="modal")
             dialog, = self.frames()
@@ -1599,7 +1790,7 @@ class ProtocolTests(unittest.TestCase):
                 self.assertEqual((toast["event"], toast["params"]["message"]),
                                  ("app.toast", ui.UNAVAILABLE_MODEL_MESSAGE))
                 self.assertEqual(store.list_members(group_id), [])
-                self.pick_model(form, "runner", model=selection)
+                self.pick_model(form, "runner", model=selection, thinking_level="high")
                 form = find_ui(self.render()["right_panel"], key="panel-member-form")
                 self.click(form, "save_member", slot="right_panel", inputs=inputs)
                 member, = store.list_members(group_id)
@@ -1618,22 +1809,24 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.select_group(group_id)
 
         panel = self.render()["right_panel"]
-        find_ui(find_ui(panel, key=f"panel-member-{standard['id']}"), value="执行器 · model · 标准")
-        find_ui(find_ui(panel, key=f"panel-member-{implicit['id']}"), value="执行器 · model")
+        card = find_ui(panel, key=f"panel-member-{standard['id']}")
+        self.assertTrue(find_ui(card, value="执行器 · model")["truncate"])
+        self.assertFalse(find_ui(card, value="最大 high · 标准").get("truncate"))
+        find_ui(find_ui(panel, key=f"panel-member-{implicit['id']}"), value="最大 high")
         self.action("open_member_templates", slot="left_sidebar")
         panel = self.render()["modal"]
-        find_ui(find_ui(panel, key=f"panel-template-{standard_template['id']}"), value="执行器 · model · 默认档位 · 标准")
-        find_ui(find_ui(panel, key=f"panel-template-{implicit_template['id']}"), value="执行器 · model · 默认档位")
+        find_ui(find_ui(panel, key=f"panel-template-{standard_template['id']}"), value="执行器 · model · 最大 high · 标准")
+        find_ui(find_ui(panel, key=f"panel-template-{implicit_template['id']}"), value="执行器 · model · 最大 high")
 
     def test_saved_missing_service_tier_allows_metadata_edits_only(self):
         store = self.plugin.store
         group_id = store.create_group("研发", "ws")["id"]
-        member = store.add_member(group_id, "开发", "runner", model="model", service_tier="priority")
+        member = store.add_member(group_id, "开发", "runner", model="model", thinking_level="high", service_tier="priority")
         member = store.update_member(member["id"], session_id="existing", last_seen_msg_id=42)
         self.plugin.sessions["existing"] = {"id": "existing", "status": "idle", "service_tier": "priority"}
-        template = store.create_member_template("审核", "runner", model="model", service_tier="priority")
+        template = store.create_member_template("审核", "runner", model="model", thinking_level="high", service_tier="priority")
         self.plugin.select_group(group_id)
-        self.plugin.runners["runner"]["model_service_tiers"] = {"model": SPEED_TIERS[:1]}
+        self.plugin.runners["runner"].update(model_service_tiers={"model": SPEED_TIERS[:1]}, thinking_levels=["medium", "high"])
         for slot, form_key, edit, save, record, get_record, name_field in (
             ("right_panel", "panel-member-form", "edit_member", "save_member", member, store.get_member, "display_name"),
             ("modal", "panel-template-form", "edit_member_template", "save_member_template", template,
@@ -1656,7 +1849,7 @@ class ProtocolTests(unittest.TestCase):
 
                 self.click(self.render()[slot], edit, slot=slot)
                 form = find_ui(self.render()[slot], key=form_key)
-                self.pick_model(form, "runner", model="model", thinking_level="high", service_tier="priority", slot=slot)
+                self.pick_model(form, "runner", model="model", thinking_level="medium", service_tier="priority", slot=slot)
                 form = find_ui(self.render()[slot], key=form_key)
                 self.assertTrue(find_ui(form, action_id=save)["disabled"])
                 self.action(save, slot=slot, group_id=group_id, inputs=inputs)
@@ -1680,7 +1873,7 @@ class ProtocolTests(unittest.TestCase):
                     self.action("open_member_templates", slot="left_sidebar")
                 self.click(self.render()[slot], add, slot=slot)
                 form = find_ui(self.render()[slot], key=form_key)
-                self.pick_model(form, "runner", service_tier="priority", slot=slot)
+                self.pick_model(form, "runner", model="model", thinking_level="high", service_tier="priority", slot=slot)
                 form = find_ui(self.render()[slot], key=form_key)
                 self.assertEqual(find_ui(form, value=ui.UNAVAILABLE_SERVICE_TIER_MESSAGE)["tone"], "warning")
                 self.assertTrue(find_ui(form, action_id=save)["disabled"])
@@ -1688,6 +1881,56 @@ class ProtocolTests(unittest.TestCase):
                 self.assertEqual(self.frames()[0]["params"]["message"], ui.UNAVAILABLE_SERVICE_TIER_MESSAGE)
                 self.assertEqual(store.list_members(group_id), [])
                 self.assertEqual(store.list_member_templates(), [])
+
+    def test_both_forms_require_maximum_on_supported_models_including_legacy_records(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        self.plugin.select_group(group_id)
+        runner = self.plugin.runners["runner"]
+        runner.update(detected_models=["plain", "model"], default_model="model",
+                      model_thinking_levels={"model": ["xhigh", "high"], "plain": []},
+                      default_thinking_level="high")
+        member = store.add_member(group_id, "开发", "runner", model="model")
+        template = store.create_member_template("开发", "runner", model="model")
+        inputs = {"mf_display_name": "开发", "mf_role_prompt": ""}
+        for slot, key, add, edit, save, record, load in (
+            ("right_panel", "panel-member-form", "add_member", "edit_member", "save_member", member, store.get_member),
+            ("modal", "panel-template-form", "add_member_template", "edit_member_template",
+             "save_member_template", template, store.get_member_template),
+        ):
+            with self.subTest(slot=slot):
+                if slot == "modal":
+                    self.action("open_member_templates", slot="left_sidebar")
+                self.click(self.render()[slot], add, slot=slot)
+                form = find_ui(self.render()[slot], key=key)
+                picker = find_ui(form, key="mf_model_picker")
+                self.assertEqual((picker["allow_default"], picker["model"], picker["thinking_level"]),
+                                 (False, "model", "high"))
+                self.pick_model(form, "runner", model="model", slot=slot)
+                form = find_ui(self.render()[slot], key=key)
+                self.assertTrue(find_ui(form, action_id=save)["disabled"])
+                self.action(save, slot=slot, group_id=group_id,
+                            inputs={**inputs, "mf_display_name": "不能保存"})
+                self.assertEqual(self.frames()[0]["params"]["message"], ui.MISSING_MAX_THINKING_MESSAGE)
+
+                self.click(form, "cancel_template_form" if slot == "modal" else "cancel_member_form", slot=slot)
+                self.click(self.render()[slot], edit, slot=slot)
+                form = find_ui(self.render()[slot], key=key)
+                self.assertEqual(find_ui(form, value=ui.MISSING_MAX_THINKING_MESSAGE)["tone"], "warning")
+                self.assertTrue(find_ui(form, action_id=save)["disabled"])
+                self.action(save, slot=slot, group_id=group_id, inputs=inputs)
+                self.assertEqual(self.frames()[0]["params"]["message"], ui.MISSING_MAX_THINKING_MESSAGE)
+                self.assertEqual(load(record["id"]), record)
+                self.pick_model(form, "runner", model="plain", slot=slot)
+                self.click(find_ui(self.render()[slot], key=key), save, slot=slot, inputs=inputs)
+                saved = load(record["id"])
+                self.assertEqual((saved["model"], saved["thinking_level"]), ("plain", None))
+
+        runner["detected_models"] = []
+        self.plugin.open_member_form()
+        self.plugin.group_changed()
+        picker = find_ui(self.render()["right_panel"], key="mf_model_picker")
+        self.assertTrue(picker["allow_default"])
 
     def test_editing_options_updates_existing_session_and_keeps_context(self):
         store = self.plugin.store
@@ -1699,7 +1942,7 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.sessions["existing"] = {"id": "existing", "status": "idle", "model": "model"}
         self.plugin.select_group(group_id)
         panel = self.render()["right_panel"]
-        self.assertEqual(find_ui(panel, value="执行器 · model · medium")["tone"], "muted")
+        self.assertEqual(find_ui(panel, value="最大 medium")["tone"], "muted")
         inputs = {"mf_display_name": "开发", "mf_role_prompt": ""}
 
         def change(panel, thinking_level, service_tier, permission):
@@ -1707,11 +1950,12 @@ class ProtocolTests(unittest.TestCase):
             form = find_ui(self.render()["right_panel"], key="panel-member-form")
             self.pick_model(form, "runner", model="model", thinking_level=thinking_level, service_tier=service_tier)
             self.click(form, "mf_permission_mode", slot="right_panel", value=permission)
+            form = find_ui(self.render()["right_panel"], key="panel-member-form")
             self.click(form, "save_member", slot="right_panel", inputs=inputs)
             return next(frame for frame in self.frames() if frame.get("method") == "core.update_session")
 
-        update = change(panel, None, "priority", "auto_execute")
-        self.assertEqual(update["params"], {"session_id": "existing", "thinking_level": None, "service_tier": "priority", "permission_mode": "auto_execute"})
+        update = change(panel, "medium", "priority", "auto_execute")
+        self.assertEqual(update["params"], {"session_id": "existing", "thinking_level": "medium", "service_tier": "priority", "permission_mode": "auto_execute"})
         self.assertIsNone(store.get_member(member["id"])["service_tier"])
         self.plugin.handle_frame({"id": update["id"], "ok": False,
                                   "error": {"code": "busy", "message": "会话正在运行"}})
@@ -1720,12 +1964,12 @@ class ProtocolTests(unittest.TestCase):
         form = find_ui(self.render()["right_panel"], key="panel-member-form")
         self.click(form, "save_member", slot="right_panel", inputs=inputs)
         retried = next(frame for frame in self.frames() if frame.get("method") == "core.update_session")
-        self.reply(retried, {"id": "existing", "thinking_level": None, "service_tier": "priority", "permission_mode": "auto_execute"})
+        self.reply(retried, {"id": "existing", "thinking_level": "medium", "service_tier": "priority", "permission_mode": "auto_execute"})
         self.assertEqual(store.get_member(member["id"])["service_tier"], "priority")
         self.assertEqual(self.plugin.sessions["existing"]["service_tier"], "priority")
 
         panel = self.render()["right_panel"]
-        self.assertEqual(find_ui(panel, value="执行器 · model · medium · Fast")["tone"], "muted")
+        self.assertEqual(find_ui(panel, value="最大 medium · Fast")["tone"], "muted")
         self.assertEqual(store.get_member(member["id"])["permission_mode"], "auto_execute")
         cleared = change(panel, "high", None, "global")
         self.assertEqual(cleared["params"], {"session_id": "existing", "thinking_level": "high", "service_tier": None, "permission_mode": None})
@@ -1733,6 +1977,15 @@ class ProtocolTests(unittest.TestCase):
         updated = store.get_member(member["id"])
         self.assertEqual((updated["session_id"], updated["last_seen_msg_id"], updated["prompt_seeded"],
                           updated["thinking_level"], updated["service_tier"]), ("existing", 42, 1, "high", None))
+
+        store.update_member(member["id"], delegated_thinking_level="medium")
+        self.plugin.runners["runner"]["thinking_levels"] = ["high", "low", "medium"]
+        lowered = change(self.render()["right_panel"], "low", None, "global")
+        self.assertEqual(lowered["params"]["thinking_level"], "low")
+        self.reply(lowered, {"id": "existing", "thinking_level": "low"})
+        updated = store.get_member(member["id"])
+        self.assertEqual((updated["thinking_level"], updated["delegated_thinking_level"], updated["session_id"]),
+                         ("low", None, "existing"))
 
     def test_panel_toggle_and_inline_group_settings(self):
         self.plugin.workspaces["second"] = {"id": "second", "name": "另一工作区"}
@@ -2007,7 +2260,7 @@ class ProtocolTests(unittest.TestCase):
             session_id = f"session-{key}"
             members[key] = member["id"]
             store.update_member(member["id"], session_id=session_id)
-            self.plugin.sessions[session_id] = {"id": session_id, "status": "idle"}
+            self.plugin.sessions[session_id] = {"id": session_id, "status": "idle", "thinking_level": "high"}
         a, b, c = (members[key] for key in ("a", "b", "c"))
         for key, name in (("a", "开发"), ("b", "审查")):
             relay.post_message(group_id, f"@{name} 开始")
@@ -2485,7 +2738,7 @@ class ProtocolTests(unittest.TestCase):
         group_id = store.create_group("研发", "ws")["id"]
         member = store.add_member(group_id, "开发", "runner")
         store.update_member(member["id"], session_id="开发会话")
-        self.plugin.sessions["开发会话"] = {"id": "开发会话", "status": "idle"}
+        self.plugin.sessions["开发会话"] = {"id": "开发会话", "status": "idle", "thinking_level": "high"}
         self.plugin.select_group(group_id)
         relay = self.plugin.orchestrator
         relay.post_message(group_id, "@开发 检查进度")
@@ -2546,7 +2799,7 @@ class ProtocolTests(unittest.TestCase):
     def test_member_form_only_blocks_changes_that_affect_busy_instances(self):
         store = self.plugin.store
         group_id = store.create_group("研发", "ws")["id"]
-        member = store.add_member(group_id, "执行者", "runner", max_concurrency=3)
+        member = store.add_member(group_id, "执行者", "runner", thinking_level="high", max_concurrency=3)
         self.plugin.select_group(group_id)
         sessions = {}
         for slot in (1, 3):

@@ -499,7 +499,7 @@ def _build_track_rail(group_payload, tracks, *, active_count, focused_track):
             name = execution_name(member, slot)
             selected = key == focused_track
             waiting = state.get("status") == "waiting"
-            thinking = (latest or {}).get("thinking_level") or state.get("thinking_level") or member.get("thinking_level")
+            thinking = (latest or {}).get("thinking_level") or state.get("thinking_level")
             status_label = state.get("status_hint") or ("待审批" if waiting else "生成中")
             meta = [_text(status_label, "caption", "warning" if waiting else "info", truncate=True)]
             if thinking:
@@ -575,7 +575,7 @@ def _build_focus_bar(group_payload, focused_track):
     status = state.get("status", "idle")
     waiting = status == "waiting"
     model = state.get("model") or member.get("model")
-    thinking = (latest or {}).get("thinking_level") or state.get("thinking_level") or member.get("thinking_level")
+    thinking = (latest or {}).get("thinking_level") or state.get("thinking_level")
     left = [
         {"kind": "avatar", "name": name, "size": "xs", "tone": _member_tone(member)},
         _text(name, "label", truncate=True),
@@ -964,7 +964,7 @@ def group_dialog(workspaces, workspace_id=None):
     }
 
 
-UNAVAILABLE_MODEL_MESSAGE = "当前模型不可用，请选择可用模型或切换为默认值"
+UNAVAILABLE_MODEL_MESSAGE = "当前模型不可用，请选择可用模型"
 UNAVAILABLE_SERVICE_TIER_MESSAGE = "所选模型不支持该速度档位，请选择可用档位或切换为默认值"
 
 
@@ -973,15 +973,53 @@ def is_model_unavailable(runner, model):
     return bool(runner.get("available") and model and detected and model not in detected)
 
 
+THINKING_STRENGTH = {
+    level: rank for rank, level in enumerate(("minimal", "low", "medium", "high", "xhigh", "max", "ultra"))
+}
+MISSING_MAX_THINKING_MESSAGE = "请选择最大思考程度"
+
+
 def member_thinking_levels(runner, model):
-    return runner.get("model_thinking_levels", {}).get(
+    levels = runner.get("model_thinking_levels", {}).get(
         model or runner.get("default_model"), runner.get("thinking_levels", ()),
     )
+    # 自定义档位保持原位，仅重排有标准强度的档位。
+    standard = iter(sorted((level for level in levels if level.casefold() in THINKING_STRENGTH),
+                           key=lambda level: THINKING_STRENGTH[level.casefold()]))
+    return tuple(next(standard) if level.casefold() in THINKING_STRENGTH else level for level in levels)
 
 
-def member_default_thinking_level(runner, model):
-    level = runner.get("default_thinking_level")
-    return level if level in member_thinking_levels(runner, model) else None
+def member_max_thinking_level(runner, model, configured):
+    levels = member_thinking_levels(runner, model)
+    if not levels:
+        return None
+    if configured is not None:
+        key = configured.casefold()
+        if existing := next((level for level in levels if level.casefold() == key), None):
+            return existing
+        rank = THINKING_STRENGTH.get(key)
+        if rank is not None:
+            for level in reversed(levels):
+                strength = THINKING_STRENGTH.get(level.casefold())
+                if strength is not None and strength <= rank:
+                    return level
+    default = (runner.get("default_thinking_level") or "").casefold()
+    return next((level for level in levels if level.casefold() == default),
+                levels[-1] if configured is None else levels[0])
+
+
+def clamp_thinking_level(level, maximum, levels):
+    if not level or maximum is None:
+        return None
+    level = level.casefold()
+    rank = THINKING_STRENGTH.get(level)
+    maximum_rank = THINKING_STRENGTH.get(maximum.casefold())
+    if rank is not None and maximum_rank is not None and rank > maximum_rank:
+        return maximum
+    requested = next((option for option in levels if option.casefold() == level), None)
+    if requested is not None:
+        return requested if levels.index(requested) <= levels.index(maximum) else maximum
+    return None
 
 
 def member_service_tiers(runner, model):
@@ -1029,6 +1067,8 @@ def _build_member_form(group, form, runners, revision, saved=None, state=None, *
     same_config = same_member_selection(form, saved)
     missing_model = is_model_unavailable(runner, model)
     missing_service_tier = is_service_tier_unavailable(runner, model, service_tier)
+    levels = member_thinking_levels(runner, model)
+    missing_maximum = bool(levels and not thinking_level)
     payload = {"group_id": group["id"]} if group and not template else {}
     if form_id and not template:
         payload["member_id"] = form_id
@@ -1064,12 +1104,14 @@ def _build_member_form(group, form, runners, revision, saved=None, state=None, *
         "value": form.get("display_name", ""),
         "action_id": f"mf_text_{revision}",
     }))
-    fields.append({
+    fields.append(_field("模型与最大思考程度", {
         "kind": "model_picker", "key": "mf_model_picker", "action_id": "mf_model_picker",
         "runner_id": runner_id, "model": model, "thinking_level": thinking_level, "service_tier": service_tier,
-        "allow_runner_switch": True, "allow_default": True, "full_width": True,
+        "allow_runner_switch": True,
+        "allow_default": not any(item.get("available") and item.get("detected_models") for item in runners.values()),
+        "full_width": True,
         "placeholder": "选择执行器与模型", "payload": payload,
-    })
+    }))
     if not available:
         note = "当前执行器不可用" if runner_id else "请先配置可用的执行器"
         fields.append(_text(note, "caption", "warning"))
@@ -1077,7 +1119,9 @@ def _build_member_form(group, form, runners, revision, saved=None, state=None, *
         fields.append(_text(UNAVAILABLE_MODEL_MESSAGE, "caption", "warning"))
     if missing_service_tier:
         fields.append(_text(UNAVAILABLE_SERVICE_TIER_MESSAGE, "caption", "warning"))
-    if available and not missing_model and thinking_level and thinking_level not in member_thinking_levels(runner, model):
+    if missing_maximum:
+        fields.append(_text(MISSING_MAX_THINKING_MESSAGE, "caption", "warning"))
+    elif available and not missing_model and thinking_level and thinking_level not in levels:
         fields.append(_text("所选模型不支持该思考档位", "caption", "warning"))
     permission_mode = form["permission_mode"]
     fields.extend([
@@ -1115,9 +1159,9 @@ def _build_member_form(group, form, runners, revision, saved=None, state=None, *
                     disabled=state.get("status") in {"running", "waiting"}),
             {"kind": "spacer", "size": "flex"},
         ])
-    can_save = same_config or not missing_service_tier and (
+    can_save = not missing_maximum and (same_config or not missing_service_tier and (
         bool(runner_id) if template else available and (same_runner_model or not missing_model)
-    )
+    ))
     fields.extend([
         {"kind": "divider"},
         _row([
@@ -1240,15 +1284,17 @@ def build_right_panel(
         if maximum > 1:
             heading.append({"kind": "badge", "label": f"×{maximum}", "tone": "info"})
         runner = runners.get(member["runner_id"], {})
-        model = state.get("model") or member["model"] or runner.get("default_model")
-        thinking = (member["thinking_level"] or state.get("thinking_level")
-                    or member_default_thinking_level(runner, model))
-        details = [runner.get("display_name", member["runner_id"]), model or "默认模型"]
+        model = member["model"] or state.get("model") or runner.get("default_model")
+        thinking = member_max_thinking_level(runner, model, member["thinking_level"]) or member["thinking_level"]
+        model_summary = f"{runner.get('display_name', member['runner_id'])} · {model or '默认模型'}"
+        card = [_row(heading, gap="xs"), _text(model_summary, "mono", "muted", truncate=True)]
+        details = []
         if thinking:
-            details.append(thinking)
+            details.append(f"最大 {thinking}")
         if tier := _service_tier_label(runner, member["model"], member["service_tier"]):
             details.append(tier)
-        card = [_row(heading, gap="xs"), _text(" · ".join(details), "mono", "muted", truncate=True)]
+        if details:
+            card.append(_text(" · ".join(details), "mono", "muted", max_lines=2))
         if maximum > 1:
             instances = [item for item in executions if item["id"] == member_id]
             visible_instances = []
@@ -1313,8 +1359,10 @@ def build_templates_modal(templates, runners, form, revision):
         payload = {"template_id": template_id}
         runner = runners.get(template["runner_id"], {})
         model = template["model"] or runner.get("default_model")
-        thinking = template["thinking_level"] or member_default_thinking_level(runner, model)
-        details = [runner.get("display_name", template["runner_id"]), model or "默认模型", thinking or "默认档位"]
+        thinking = member_max_thinking_level(runner, model, template["thinking_level"]) or template["thinking_level"]
+        details = [runner.get("display_name", template["runner_id"]), model or "默认模型"]
+        if thinking:
+            details.append(f"最大 {thinking}")
         if tier := _service_tier_label(runner, model, template["service_tier"]):
             details.append(tier)
         tags = []

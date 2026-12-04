@@ -3819,6 +3819,19 @@ for line in sys.stdin:
     let speed = visual.debug_bounds("model-picker-speed:priority").unwrap();
     assert!(!panel.contains(&speed.center()));
 
+    for runner in [
+        "model-picker-runner:second-runner",
+        "model-picker-runner:test-runner",
+    ] {
+        click(&mut visual, runner);
+        visual.update(|window, _| {
+            let texts = gpui_kit::base::test_support::texts(window);
+            let effort = texts.iter().find(|text| text.text() == "思考程度").unwrap();
+            let speed = texts.iter().find(|text| text.text() == "速度档位").unwrap();
+            assert_ne!(effort.path(), speed.path(), "选项标题的无障碍路径必须唯一");
+        });
+    }
+
     click(&mut visual, "model-picker-speed:priority");
     wait_for_plugin_text(&mut visual, "选择回传 1");
     assert!(visual.debug_bounds("model-picker-menu").is_some());

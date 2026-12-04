@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from store import message_text
-from ui import member_default_thinking_level, member_thinking_levels
+from ui import member_max_thinking_level, member_thinking_levels
 
 
 def build_identity_prompt(
@@ -37,22 +37,18 @@ def build_identity_prompt(
             details.append(f"最多 {item['max_concurrency']} 个任务，可用 @{name}-1、@{name}-2 分派")
         runner = runners.get(item.get("runner_id"), {})
         session = sessions.get(item.get("session_id"), {})
-        model = session.get("model", item.get("model"))
+        model = item.get("model") or session.get("model")
         levels = member_thinking_levels(runner, model)
-        if levels:
-            details.append(f"思考档位：{'/'.join(levels)}")
-            default = item.get("thinking_level")
-            if default not in levels:
-                default = member_default_thinking_level(runner, model)
-            if default not in levels:
-                default = session.get("thinking_level")
-            if default in levels:
-                details.append(f"默认：{default}")
+        maximum = member_max_thinking_level(runner, model, item.get("thinking_level"))
+        if maximum is not None:
+            details.append(f"思考档位：{'/'.join(levels[:levels.index(maximum) + 1])}")
+            details.append(f"最大：{maximum}")
         roster.append(f"@{name}（{'，'.join(details)}）" if details else f"@{name}")
     return "\n".join([
         " ".join(header),
         "成员：" + "、".join(roster),
-        "规则：直接回复群聊；交接用 @显示名[档位]（档位可省，对方仅见 @对方 之后内容）。"
+        "规则：直接回复群聊；交接用 @显示名[档位]（对方仅见 @对方 之后内容）。"
+        "省略档位时使用成员的最大思考程度，指定档位时不可超过该上限。"
         "查群历史用 `mcp-cli -c \"$TETHER_MCP_CONFIG\"`（`tether`）。",
     ])
 

@@ -28,11 +28,10 @@ MEMBER_CONFIG_FIELDS = {
     *MEMBER_SELECTION_FIELDS, "role_prompt", "is_lead", "permission_mode", "max_concurrency",
 }
 TEMPLATE_FIELDS = MEMBER_CONFIG_FIELDS | {"name", "sort_order", "can_edit_files"}
+EXECUTION_FIELDS = ("session_id", "last_seen_msg_id", "prompt_seeded", "identity_prompt_hash", "delegated_thinking_level")
 MEMBER_FIELDS = MEMBER_CONFIG_FIELDS | {
-    "display_name", "color_tone", "session_id", "can_edit_files",
-    "last_seen_msg_id", "prompt_seeded", "identity_prompt_hash", "sort_order",
+    *EXECUTION_FIELDS, "display_name", "color_tone", "can_edit_files", "sort_order",
 }
-EXECUTION_FIELDS = ("session_id", "last_seen_msg_id", "prompt_seeded", "identity_prompt_hash")
 MESSAGE_FIELDS = {
     "content", "mentions", "relay_run_id", "request_id", "session_id", "status", "tool_hint", "thinking_level",
 }
@@ -71,6 +70,7 @@ CREATE TABLE IF NOT EXISTS group_members (
     last_seen_msg_id INTEGER NOT NULL DEFAULT 0,
     prompt_seeded INTEGER NOT NULL DEFAULT 0,
     identity_prompt_hash TEXT,
+    delegated_thinking_level TEXT,
     max_concurrency INTEGER NOT NULL DEFAULT 1,
     sort_order INTEGER NOT NULL,
     created_at_ms INTEGER NOT NULL,
@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS member_instances (
     last_seen_msg_id INTEGER NOT NULL DEFAULT 0,
     prompt_seeded INTEGER NOT NULL DEFAULT 0,
     identity_prompt_hash TEXT,
+    delegated_thinking_level TEXT,
     created_at_ms INTEGER NOT NULL,
     UNIQUE(member_id, slot_index)
 );
@@ -236,6 +237,8 @@ class Store:
             ("group_messages", "instance_slot", "INTEGER"),
             ("group_messages", "images_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("group_members", "identity_prompt_hash", "TEXT"),
+            ("group_members", "delegated_thinking_level", "TEXT"),
+            ("member_instances", "delegated_thinking_level", "TEXT"),
             ("group_members", "max_concurrency", "INTEGER NOT NULL DEFAULT 1"),
             ("group_members", "service_tier", "TEXT"),
             ("member_templates", "service_tier", "TEXT"),
@@ -381,7 +384,8 @@ class Store:
                 ).fetchone()[0]
                 self.connection.execute(
                     f"""UPDATE {table} SET session_id = NULL, prompt_seeded = 0,
-                       identity_prompt_hash = NULL, last_seen_msg_id = ? WHERE group_id = ?""",
+                       identity_prompt_hash = NULL, delegated_thinking_level = NULL,
+                       last_seen_msg_id = ? WHERE group_id = ?""",
                     (separator, group_id),
                 )
         return {"message": self.get_message(separator), "topic_start_msg_id": separator,
@@ -564,7 +568,7 @@ class Store:
 
     def update_instance(self, instance_id: str, **changes: Any) -> dict[str, Any]:
         if "session_id" in changes:
-            changes.update(prompt_seeded=False, identity_prompt_hash=None)
+            changes.update(prompt_seeded=False, identity_prompt_hash=None, delegated_thinking_level=None)
         with self.connection:
             self._update("member_instances", instance_id, changes, set(EXECUTION_FIELDS))
         return self._one("SELECT * FROM member_instances WHERE id = ?", (instance_id,))
@@ -609,7 +613,8 @@ class Store:
                 first = self.get_execution(member_id, 1)
                 changes.update(
                     {key: first[key] for key in EXECUTION_FIELDS} if first else
-                    dict(session_id=None, last_seen_msg_id=topic_start, prompt_seeded=False, identity_prompt_hash=None)
+                    dict(session_id=None, last_seen_msg_id=topic_start, prompt_seeded=False,
+                         identity_prompt_hash=None, delegated_thinking_level=None)
                 )
             if maximum < member["max_concurrency"]:
                 self.connection.execute(
@@ -618,10 +623,11 @@ class Store:
                 )
             if multi_config_changed:
                 changes.update(session_id=None, last_seen_msg_id=topic_start,
-                               prompt_seeded=False, identity_prompt_hash=None)
+                               prompt_seeded=False, identity_prompt_hash=None, delegated_thinking_level=None)
                 self.connection.execute(
                     """UPDATE member_instances SET session_id = NULL, last_seen_msg_id = ?,
-                       prompt_seeded = 0, identity_prompt_hash = NULL WHERE member_id = ?""",
+                       prompt_seeded = 0, identity_prompt_hash = NULL, delegated_thinking_level = NULL
+                       WHERE member_id = ?""",
                     (topic_start, member_id),
                 )
             elif changed & {"role_prompt", "can_edit_files"}:
@@ -631,18 +637,19 @@ class Store:
                     (member_id,),
                 )
             if "session_id" in changed:
-                changes.update(prompt_seeded=False, identity_prompt_hash=None)
+                changes.update(prompt_seeded=False, identity_prompt_hash=None, delegated_thinking_level=None)
             self._update("group_members", member_id, changes, allowed)
             if member["max_concurrency"] == 1 < maximum:
+                fields = ", ".join(EXECUTION_FIELDS)
                 self.connection.execute(
-                    """INSERT INTO member_instances (id, member_id, group_id, slot_index, session_id,
-                       last_seen_msg_id, prompt_seeded, identity_prompt_hash, created_at_ms)
-                       SELECT ?, id, group_id, 1, session_id, last_seen_msg_id, prompt_seeded,
-                       identity_prompt_hash, ? FROM group_members WHERE id = ? AND session_id IS NOT NULL""",
+                    f"""INSERT INTO member_instances (id, member_id, group_id, slot_index, {fields}, created_at_ms)
+                        SELECT ?, id, group_id, 1, {fields}, ? FROM group_members
+                        WHERE id = ? AND session_id IS NOT NULL""",
                     (uuid.uuid4().hex, now_ms(), member_id),
                 )
                 self._update("group_members", member_id, dict(
                     session_id=None, last_seen_msg_id=topic_start, prompt_seeded=False, identity_prompt_hash=None,
+                    delegated_thinking_level=None,
                 ), allowed)
             if lead_changed:
                 self._set_lead(member["group_id"], member_id if lead else None)
@@ -674,7 +681,8 @@ class Store:
             table = "member_instances" if instance_slot is not None else "group_members"
             row_id = member.get("instance_id", member_id)
             self._update(table, row_id, dict(session_id=None, prompt_seeded=False,
-                         identity_prompt_hash=None, last_seen_msg_id=summary_until_msg_id), set(EXECUTION_FIELDS))
+                         identity_prompt_hash=None, delegated_thinking_level=None,
+                         last_seen_msg_id=summary_until_msg_id), set(EXECUTION_FIELDS))
         return self.get_execution(member_id, instance_slot)
 
     def reset_instance_session(self, member_id: str, slot_index: int, summary: str, summary_until_msg_id: int):

@@ -47,7 +47,7 @@ TOOLS = [
         "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
     }, ("group_id", "query")),
     _tool("post_group_message", "发送群公共消息。可用 @成员、@成员-槽位 或 @all 指定接力对象，"
-          "并在点名后加 [档位] 指定本轮思考档位。", {
+          "并在点名后加 [档位] 指定本轮思考档位，实际档位不超过该成员的最大思考程度。", {
         "group_id": GROUP_ID,
         "content": {"type": "string", "description": "消息正文，可与图片一起发送"},
         "images": {

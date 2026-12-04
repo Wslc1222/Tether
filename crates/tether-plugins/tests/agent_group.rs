@@ -216,7 +216,7 @@ impl AgentGroup {
             .unwrap();
         let (started, turns) = mpsc::unbounded_channel();
         for (id, display_name, model, thinking_levels) in [
-            (RUNNER, "合成执行器", "test-model", &["high", "xhigh"][..]),
+            (RUNNER, "合成执行器", "test-model", &["xhigh", "high"][..]),
             (ALT_RUNNER, "备用执行器", "alt-model", &["low"][..]),
         ] {
             let runner = Arc::new(SyntheticRunner {
@@ -590,7 +590,9 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             assert_eq!(picker["kind"], "model_picker");
             assert_eq!(picker["runner_id"], RUNNER);
             assert_eq!(picker["allow_runner_switch"], true);
-            assert_eq!(picker["allow_default"], true);
+            assert_eq!(picker["allow_default"], false);
+            assert_eq!(picker["model"], "test-model");
+            assert_eq!(picker["thinking_level"], "xhigh");
             assert_eq!(picker["full_width"], true);
             assert!(keyed(form, "mf_alias").is_none());
             self.pick_model(runner, model, thinking, tier).await;
@@ -1121,7 +1123,7 @@ async fn round_robin_streams_with_keyed_patches_and_waits_for_approval() {
 }
 
 #[tokio::test]
-async fn planner_and_broadcast_apply_only_supported_thinking_levels_for_one_turn() {
+async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
     let mut group = AgentGroup::start().await;
     let group_id = group.create_group().await;
     group.send("@成员 B 为发布说明分派审核").await;
@@ -1129,12 +1131,12 @@ async fn planner_and_broadcast_apply_only_supported_thinking_levels_for_one_turn
     assert!(planner
         .request
         .prompt
-        .contains("@成员 A（思考档位：high/xhigh，默认：high）"));
+        .contains("@成员 A（思考档位：high，最大：high）"));
     assert!(planner.request.prompt.contains("用 @显示名[档位]"));
     planner.delta("@成员 A【 XHIGH 】 审核发布说明");
     planner.complete();
 
-    let executor = group.next_turn_with_level("成员 A", "xhigh").await;
+    let executor = group.next_turn_with_level("成员 A", "high").await;
     let executor_session_id = executor.request.session_id.clone();
     let session = group
         .runtime
@@ -1142,7 +1144,7 @@ async fn planner_and_broadcast_apply_only_supported_thinking_levels_for_one_turn
         .unwrap()
         .unwrap();
     assert_eq!(session.title, "审核发布说明");
-    assert_eq!(session.thinking_level.as_deref(), Some("xhigh"));
+    assert_eq!(session.thinking_level.as_deref(), Some("high"));
     assert_eq!(session.service_tier.as_deref(), Some("default"));
     assert_eq!(executor.request.service_tier.as_deref(), Some("default"));
     executor.delta("深度审核完成");
@@ -1164,13 +1166,13 @@ async fn planner_and_broadcast_apply_only_supported_thinking_levels_for_one_turn
         .iter()
         .find(|message| message["content"] == "深度审核完成")
         .unwrap();
-    assert_eq!(reply["thinking_level"], "xhigh");
+    assert_eq!(reply["thinking_level"], "high");
     let reply_key = format!("msg-{}", reply["id"]);
     group
         .wait_main(|view| {
             keyed(view, &reply_key).is_some_and(|card| {
                 find_node(card, &|node| {
-                    node["kind"] == "badge" && node["label"] == "xhigh"
+                    node["kind"] == "badge" && node["label"] == "high"
                 })
                 .is_some()
             })
@@ -1178,17 +1180,17 @@ async fn planner_and_broadcast_apply_only_supported_thinking_levels_for_one_turn
         .await;
     group
         .wait_view(RightPanel, |view| {
-            has_text(view, "合成执行器 · test-model · high")
+            has_text(view, "合成执行器 · test-model") && has_text(view, "最大 high")
         })
         .await;
 
     group.send("@all[XhIgH] 依次复核").await;
-    let executor = group.next_turn_with_level("成员 A", "xhigh").await;
+    let executor = group.next_turn_with_level("成员 A", "high").await;
     assert_eq!(executor.request.session_id, executor_session_id);
     let round_robin = group.group_state(&group_id).await;
     let pending = &round_robin["relay_runs"][0]["pending_queue"];
     assert_eq!(pending[0]["member_id"], round_robin["members"][1]["id"]);
-    assert_eq!(pending[0].get("thinking_level"), Some(&Value::Null));
+    assert_eq!(pending[0].get("thinking_level"), Some(&json!("low")));
     executor.delta("已复核");
     executor.complete();
     let planner = group.next_turn("成员 B").await;
@@ -1238,7 +1240,7 @@ async fn planner_and_broadcast_apply_only_supported_thinking_levels_for_one_turn
         .await;
     group
         .wait_view(RightPanel, |view| {
-            has_text(view, "合成执行器 · test-model · xhigh · Fast")
+            has_text(view, "合成执行器 · test-model") && has_text(view, "最大 xhigh · Fast")
         })
         .await;
     let members = group.group_state(&group_id).await;
@@ -1260,12 +1262,119 @@ async fn planner_and_broadcast_apply_only_supported_thinking_levels_for_one_turn
     assert!(executor
         .request
         .prompt
-        .contains("@成员 A（思考档位：high/xhigh，默认：xhigh）"));
+        .contains("@成员 A（思考档位：high/xhigh，最大：xhigh）"));
     executor.delta("名册已更新");
     executor.complete();
     group
         .wait_main(|view| action(view, "stop_group").is_none() && has_text(view, "名册已更新"))
         .await;
+    group.finish().await;
+}
+
+#[tokio::test]
+async fn direct_follow_up_inherits_the_latest_delegation_for_the_same_session() {
+    let mut group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    group.click_from("edit_member", RightPanel, None).await;
+    group
+        .pick_model(RUNNER, "test-model", "xhigh", Some("default"))
+        .await;
+    group
+        .click_from(
+            "save_member",
+            RightPanel,
+            Some(json!({"mf_display_name": "成员 A", "mf_role_prompt": "审核发布说明"})),
+        )
+        .await;
+    group
+        .wait_view(RightPanel, |view| {
+            has_text(view, "合成执行器 · test-model") && has_text(view, "最大 xhigh")
+        })
+        .await;
+
+    group.send("@成员 B 分派检查").await;
+    let planner = group.next_turn("成员 B").await;
+    planner.delta("@成员 A[high] 审核发布说明");
+    planner.complete();
+    let executor = group.next_turn_with_level("成员 A", "high").await;
+    let session_id = executor.request.session_id.clone();
+    executor.delta("初审完成");
+    executor.complete();
+    group
+        .wait_main(|view| has_text(view, "初审完成") && action(view, "stop_group").is_none())
+        .await;
+    assert_eq!(
+        group.group_state(&group_id).await["members"][0]["delegated_thinking_level"],
+        "high"
+    );
+
+    group.send("@成员 A 请补充细节").await;
+    let follow_up = group.next_turn_with_level("成员 A", "high").await;
+    assert_eq!(follow_up.request.session_id, session_id);
+    follow_up.delta("已补充细节");
+    follow_up.complete();
+    group
+        .wait_main(|view| has_text(view, "已补充细节") && action(view, "stop_group").is_none())
+        .await;
+
+    group.send("@成员 B 再分派一次").await;
+    let planner = group.next_turn("成员 B").await;
+    planner.delta("@成员 A 再次审核");
+    planner.complete();
+    let executor = group.next_turn_with_level("成员 A", "xhigh").await;
+    assert_eq!(executor.request.session_id, session_id);
+    executor.delta("复审完成");
+    executor.complete();
+    group
+        .wait_main(|view| has_text(view, "复审完成") && action(view, "stop_group").is_none())
+        .await;
+    assert_eq!(
+        group.group_state(&group_id).await["members"][0]["delegated_thinking_level"],
+        Value::Null
+    );
+    group.finish().await;
+}
+
+#[tokio::test]
+async fn round_robin_bare_delegation_replaces_an_earlier_thinking_override() {
+    let mut group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    group.click_from("add_member", RightPanel, None).await;
+    group
+        .wait_view(RightPanel, |view| action(view, "save_member").is_some())
+        .await;
+    group
+        .click_from(
+            "save_member",
+            RightPanel,
+            Some(json!({"mf_display_name": "执行成员", "mf_role_prompt": "复核发布说明"})),
+        )
+        .await;
+    group
+        .wait_view(RightPanel, |view| {
+            has_text(view, "执行成员") && has_text(view, "最大 xhigh")
+        })
+        .await;
+
+    group.send("@all 请依次发言").await;
+    let first = group.next_turn("成员 A").await;
+    first.delta("@执行成员[high] 初步复核");
+    first.complete();
+    let second = group.next_turn("成员 B").await;
+    second.delta("@执行成员 继续复核");
+    second.complete();
+    let worker = timeout(WAIT, group.turns.recv()).await.unwrap().unwrap();
+    assert!(worker.request.prompt.contains("你是「执行成员」"));
+    assert_eq!(worker.request.thinking_level.as_deref(), Some("xhigh"));
+    worker.delta("复核完毕");
+    worker.complete();
+    group
+        .wait_main(|view| has_text(view, "复核完毕") && action(view, "stop_group").is_none())
+        .await;
+    assert_eq!(
+        group.group_state(&group_id).await["members"][2]["delegated_thinking_level"],
+        Value::Null
+    );
     group.finish().await;
 }
 
@@ -1607,6 +1716,9 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         .await;
     assert_eq!(keyed(&form, "mf_max_concurrency").unwrap()["selected"], "3");
     group.select_panel("mf_max_concurrency", "2").await;
+    group
+        .pick_model(RUNNER, "test-model", "xhigh", Some("default"))
+        .await;
     group
         .click_from(
             "save_member",

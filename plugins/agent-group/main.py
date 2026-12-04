@@ -570,9 +570,16 @@ class AgentGroupPlugin:
         self.panel_revision += 1
 
     def blank_member_form(self):
-        runner_id = next((runner["id"] for runner in self.runners.values() if runner["available"]), None)
+        available = [runner for runner in self.runners.values() if runner["available"]]
+        runner = next((item for item in available if item.get("detected_models")), available[0] if available else {})
+        models = runner.get("detected_models", ())
+        model = runner.get("default_model")
+        if models and model not in models:
+            model = models[0]
         return {
-            "runner_id": runner_id, "model": None, "thinking_level": None, "service_tier": None, "role_prompt": "",
+            "runner_id": runner.get("id"), "model": model,
+            "thinking_level": ui.member_max_thinking_level(runner, model, None),
+            "service_tier": None, "role_prompt": "",
             "is_lead": False, "permission_mode": None, "max_concurrency": 1,
         }
 
@@ -615,6 +622,7 @@ class AgentGroupPlugin:
         runner = self.runners.get(runner_id, {})
         model = form["model"]
         thinking = form["thinking_level"]
+        levels = ui.member_thinking_levels(runner, model)
         service_tier = form["service_tier"]
         same_runner_model = current and (runner_id, model) == (current["runner_id"], current["model"])
         same_config = same_member_selection(form, current)
@@ -623,10 +631,12 @@ class AgentGroupPlugin:
                 raise ValueError("请选择可用的执行器")
             if not same_runner_model and ui.is_model_unavailable(runner, model):
                 raise ValueError(ui.UNAVAILABLE_MODEL_MESSAGE)
-            if thinking and thinking not in ui.member_thinking_levels(runner, model):
+            if thinking and thinking not in levels:
                 raise ValueError("所选模型不支持该思考档位")
             if ui.is_service_tier_unavailable(runner, model, service_tier):
                 raise ValueError(ui.UNAVAILABLE_SERVICE_TIER_MESSAGE)
+        if levels and not thinking:
+            raise ValueError(ui.MISSING_MAX_THINKING_MESSAGE)
 
         changes = {
             "display_name": inputs["mf_display_name"],
@@ -662,8 +672,15 @@ class AgentGroupPlugin:
             self.sync_session_tags()
 
         session_options = {key: changes[key] for key in ("thinking_level", "service_tier", "permission_mode")}
+        options_changed = current and any(value != current[key] for key, value in session_options.items())
         if (current and same_runner_model and current["session_id"] and changes["max_concurrency"] == 1
-                and any(value != current[key] for key, value in session_options.items())):
+                and options_changed):
+            if thinking != current["thinking_level"]:
+                delegated = ui.clamp_thinking_level(current["delegated_thinking_level"], thinking, levels)
+                changes["delegated_thinking_level"] = delegated if delegated != thinking else None
+                session_options["thinking_level"] = delegated or thinking
+            else:
+                session_options.pop("thinking_level")
             self.store.validate_member_changes(group_id, member_id, changes)
             form["saving"] = True
 
@@ -802,8 +819,14 @@ class AgentGroupPlugin:
                 changes = {key: form[key] for key in MEMBER_CONFIG_FIELDS}
                 template_id = form.get("id")
                 current = self.store.get_member_template(template_id) if template_id else None
+                runner = self.runners.get(changes["runner_id"], {})
+                levels = ui.member_thinking_levels(runner, changes["model"])
+                thinking = changes["thinking_level"]
+                if levels and not thinking:
+                    raise ValueError(ui.MISSING_MAX_THINKING_MESSAGE)
                 if not same_member_selection(form, current):
-                    runner = self.runners.get(changes["runner_id"], {})
+                    if runner.get("available") and thinking and thinking not in levels:
+                        raise ValueError("所选模型不支持该思考档位")
                     if ui.is_service_tier_unavailable(runner, changes["model"], changes["service_tier"]):
                         raise ValueError(ui.UNAVAILABLE_SERVICE_TIER_MESSAGE)
                 changes.update(name=inputs["mf_display_name"], role_prompt=inputs["mf_role_prompt"])

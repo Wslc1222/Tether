@@ -11,7 +11,7 @@ from typing import Any, Callable, Iterable
 from prompts import build_identity_prompt, build_prompt, build_summary_prompt
 import mcp
 from store import OPEN_RUNS, execution_key, execution_member, execution_name
-from ui import member_default_service_tier, member_default_thinking_level, member_thinking_levels
+from ui import clamp_thinking_level, member_default_service_tier, member_max_thinking_level, member_thinking_levels
 
 
 HUMAN_SENDERS = {"user", "brain"}
@@ -156,6 +156,8 @@ class Turn:
     cancelled: bool = False
     identity_prompt: str = ""
     thinking_level: str | None = None
+    maximum_thinking_level: str | None = None
+    automatic: bool = False
     next_cursor: int = 0
     delivered: tuple[int, ...] = ()
     image_sources: tuple[int, ...] = ()
@@ -496,16 +498,11 @@ class Orchestrator:
             )
         )
 
-    def _thinking_override(self, member: dict, level: str | None) -> str | None:
-        if not level:
-            return None
+    def _thinking_limits(self, member: dict) -> tuple[tuple[str, ...], str | None]:
         runner = self.app.runners.get(member["runner_id"], {})
         session = self.app.sessions.get(member["session_id"], {})
-        model = session.get("model", member["model"])
-        return next(
-            (option for option in member_thinking_levels(runner, model) if option.casefold() == level.casefold()),
-            None,
-        )
+        model = member["model"] or session.get("model")
+        return member_thinking_levels(runner, model), member_max_thinking_level(runner, model, member["thinking_level"])
 
     def _pending_entries(
         self, members: dict, targets: list[dict], msg_id: int, *, automatic: bool,
@@ -516,8 +513,9 @@ class Orchestrator:
             member_id = target["member_id"]
             slot = target.get("instance_slot")
             member = self.store.get_execution(member_id, slot) if slot else members[member_id]
+            levels, maximum = self._thinking_limits(member or members[member_id])
             entry = {**target, "msg_id": msg_id, "automatic": automatic,
-                     "thinking_level": self._thinking_override(member or members[member_id], target.get("thinking_level"))}
+                     "thinking_level": clamp_thinking_level(target.get("thinking_level"), maximum, levels)}
             if slot is None:
                 entry.pop("instance_slot", None)
             if image_sources:
@@ -527,12 +525,11 @@ class Orchestrator:
 
     def _enqueue_automatic(self, run: dict, entries: list[dict]) -> None:
         pending = run["pending_queue"]
-        # 已排好顺序的成员会看到最新公共消息，收到显式档位时沿用原排位。
+        # 保留原排位，使用最新一次分派的档位。
         round_robin_entries = {
             execution_key(entry["member_id"], entry.get("instance_slot")): entry
             for entry in pending if not entry["automatic"]
         } if run["mode"] == "round_robin" else {}
-        changed = False
         for entry in entries:
             slot = entry.get("instance_slot")
             if "excluded_slots" in entry and 1 not in entry["excluded_slots"]:
@@ -541,22 +538,15 @@ class Orchestrator:
             scheduled = round_robin_entries.pop(key, None)
             if scheduled is None:
                 pending.append(entry)
-                changed = True
-            else:
-                if slot is not None and "target_name" in entry:
-                    scheduled.update(msg_id=entry["msg_id"], target_name=entry["target_name"],
-                                     target_start=entry["target_start"])
-                    changed = True
-                if entry["thinking_level"] and entry["thinking_level"] != scheduled.get("thinking_level"):
-                    scheduled["thinking_level"] = entry["thinking_level"]
-                    changed = True
-                if "image_sources" in entry:
-                    sources = scheduled.get("image_sources", [])
-                    merged = list(dict.fromkeys([*sources, *entry["image_sources"]]))
-                    if merged != sources:
-                        scheduled["image_sources"] = merged
-                        changed = True
-        if changed:
+                continue
+            if slot is not None and "target_name" in entry:
+                scheduled.update(msg_id=entry["msg_id"], target_name=entry["target_name"],
+                                 target_start=entry["target_start"])
+            scheduled.update(thinking_level=entry["thinking_level"], delegated=True)
+            if "image_sources" in entry:
+                sources = scheduled.get("image_sources", [])
+                scheduled["image_sources"] = list(dict.fromkeys([*sources, *entry["image_sources"]]))
+        if entries:
             self.store.update_run(run["id"], pending_queue=pending)
 
     def _has_control(self, session_id: str | None) -> bool:
@@ -651,9 +641,14 @@ class Orchestrator:
             sender_id=member["id"], relay_run_id=run_id, reply_to_msg_id=trigger_id,
             session_id=member["session_id"], instance_slot=slot, status="streaming",
         )
+        levels, maximum = self._thinking_limits(member)
+        automatic = entry["automatic"] or entry.get("delegated", False)
+        thinking = clamp_thinking_level(entry.get("thinking_level"), maximum, levels)
+        if thinking is None and not automatic:
+            thinking = clamp_thinking_level(member["delegated_thinking_level"], maximum, levels)
         turn = Turn(
             member["id"], group["id"], member["session_id"], run_id, message["id"],
-            thinking_level=self._thinking_override(member, entry.get("thinking_level")), instance_slot=slot,
+            thinking_level=thinking, maximum_thinking_level=maximum, automatic=automatic, instance_slot=slot,
         )
         self.turns[turn.key] = turn
         trigger = self.store.get_message(trigger_id)
@@ -673,7 +668,7 @@ class Orchestrator:
             self._send_context(turn, group, member, trigger, directed, entry.get("image_sources", ()))
             return
 
-        created_thinking_level = self._desired_thinking_level(member, turn.thinking_level)
+        created_thinking_level = turn.thinking_level or turn.maximum_thinking_level
         service_tier = member["service_tier"]
         permission_mode = member["permission_mode"]
 
@@ -791,24 +786,6 @@ class Orchestrator:
         prompt = build_prompt(messages, turn.identity_prompt)
         self._submit(turn, prompt, member, messages)
 
-    def _desired_thinking_level(self, member: dict, override: str | None) -> str | None:
-        return override if override is not None else member["thinking_level"]
-
-    def _sync_target_thinking_level(
-        self, member: dict, override: str | None, current_level: str | None,
-    ) -> tuple[bool, str | None]:
-        if override is not None:
-            return (current_level != override, override)
-        if member["thinking_level"] is not None:
-            return (current_level != member["thinking_level"], member["thinking_level"])
-        runner = self.app.runners.get(member["runner_id"], {})
-        session = self.app.sessions.get(member.get("session_id"), {})
-        model = session.get("model", member.get("model"))
-        default_level = member_default_thinking_level(runner, model)
-        if current_level is not None and current_level != default_level:
-            return (True, default_level)
-        return (False, None)
-
     def _flush_pending_option_sync(self, session_id: str | None) -> None:
         if not session_id or session_id not in self._pending_option_sync:
             return
@@ -831,6 +808,7 @@ class Orchestrator:
         self.app.rpc("core.update_session", {"session_id": session_id, **changes}, synced)
 
     def _submit(self, turn: Turn, prompt: str, member: dict, messages: list[dict]) -> None:
+        self._pending_option_sync.pop(turn.session_id, None)
         runner_id = member["runner_id"]
         base_params = {"session_id": turn.session_id, "sender": turn.sender, "prompt": prompt}
         if self.app.runners.get(runner_id, {}).get("supports_images"):
@@ -845,11 +823,9 @@ class Orchestrator:
         session = self.app.sessions.get(turn.session_id, {})
         changes = {}
         default_service_tier = None
+        desired_level = turn.thinking_level or turn.maximum_thinking_level
         if turn.message_id is not None:
-            sync_thinking, desired_level = self._sync_target_thinking_level(
-                member, turn.thinking_level, session.get("thinking_level"),
-            )
-            if sync_thinking:
+            if desired_level != session.get("thinking_level"):
                 changes["thinking_level"] = desired_level
             service_tier = member["service_tier"]
             current_tier = session.get("service_tier")
@@ -878,8 +854,8 @@ class Orchestrator:
                 self._finish(turn, "cancelled")
                 return
             params = dict(base_params)
-            if turn.thinking_level is not None:
-                params["thinking_level"] = turn.thinking_level
+            if desired_level is not None:
+                params["thinking_level"] = desired_level
             pending = {key: value for key, value in changes.items() if value != synced.get(key)}
             params.update({key: value for key, value in pending.items()
                            if value is not None and key != "permission_mode"})
@@ -969,13 +945,14 @@ class Orchestrator:
             thinking_level = turn.thinking_level
             if member is not None and member["session_id"] == turn.session_id:
                 session = self.app.sessions.get(turn.session_id, {})
-                runner = self.app.runners.get(member["runner_id"], {})
-                model = session.get("model", member["model"])
                 thinking_level = (
-                    thinking_level or session.get("thinking_level", member["thinking_level"])
-                    or member_default_thinking_level(runner, model)
+                    thinking_level or turn.maximum_thinking_level or session.get("thinking_level")
                 )
                 changes = {"last_seen_msg_id": turn.next_cursor}
+                if turn.automatic:
+                    changes["delegated_thinking_level"] = (
+                        turn.thinking_level if turn.thinking_level != turn.maximum_thinking_level else None
+                    )
                 if turn.identity_prompt and turn.identity_prompt == self._identity_prompt(
                     self.store.get_group(turn.group_id), member,
                 ):
@@ -999,6 +976,8 @@ class Orchestrator:
         if turn.cancelled:
             status, hint = "cancelled", None
         self.turns.pop(turn.key)
+        if not turn.started:
+            self._pending_option_sync.pop(turn.session_id, None)
         member = self.store.get_execution(turn.member_id, turn.instance_slot)
         if turn.message_id is None:
             if status == "completed" and turn.summary_text.strip() and member and member["session_id"] == turn.session_id:
@@ -1031,8 +1010,8 @@ class Orchestrator:
             if status in ("completed", "failed"):
                 self.app.received(turn.group_id)
 
-        self._flush_pending_option_sync(turn.session_id)
         self._pump(turn.group_id)
+        self._flush_pending_option_sync(turn.session_id)
         self.app.group_changed(turn.group_id)
 
     def _cancel_request(self, turn: Turn) -> None:
@@ -1051,8 +1030,9 @@ class Orchestrator:
         if turn.cancelled:
             return
         turn.cancelled = True
-        if turn.resume_submission is not None:
+        if not turn.started:
             self._pending_option_sync.pop(turn.session_id, None)
+        if turn.resume_submission is not None:
             self._finish(turn, "cancelled")
         elif turn.request_id is not None:
             self._cancel_request(turn)
@@ -1176,19 +1156,18 @@ class Orchestrator:
             session_id = params["session"]["id"]
             member = self.store.member_for_session(session_id)
             idle = params["session"]["status"] != "running"
-            if idle:
-                self._flush_pending_option_sync(session_id)
             if member:
                 if idle:
                     turn = self.turns.get(execution_key(member["id"], member.get("instance_slot")))
                     if turn and turn.resume_submission is not None:
                         resume = turn.resume_submission
                         turn.resume_submission = None
-                        self._pending_option_sync.pop(session_id, None)
                         resume()
                     elif member.get("instance_slot") is not None:
                         self._pump(member["group_id"])
                 self.app.group_changed(member["group_id"])
+            if idle:
+                self._flush_pending_option_sync(session_id)
         elif event == "core.session_deleted":
             session_id = params["session_id"]
             self.usages.pop(session_id, None)

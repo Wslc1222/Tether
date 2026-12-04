@@ -864,6 +864,7 @@ impl PickerController {
                                                     })
                                                     .child(
                                                         Label::new(section)
+                                                            .id(section)
                                                             .px_2()
                                                             .py_1()
                                                             .text_xs()
