@@ -2,10 +2,35 @@
 
 from __future__ import annotations
 
+import re
+from textwrap import indent
 from typing import Any
 
 from store import message_text
 from ui import member_max_thinking_level, member_thinking_levels
+
+
+def _detail_text(raw: str) -> str:
+    value = raw.replace("\r\n", "\n").replace("\r", "\n")
+    value = re.sub(r"\A(?:[^\S\n]*\n)+|(?:\n[^\S\n]*)+\Z", "", value)
+    if "\n" not in value:
+        return value.strip()
+    # Keep authored Markdown blocks intact. Give consecutive lines in plain
+    # paragraphs explicit breaks, since GPUI collapses soft breaks to spaces.
+    if "```" in value or "~~~" in value:
+        return value
+    paragraphs = re.split(r"(\n(?:[^\S\n]*\n)+)", value)
+    for index in range(0, len(paragraphs), 2):
+        lines = paragraphs[index].split("\n")
+        if len(lines) > 1 and not any(
+            re.match(r" {0,3}(?:[#>`~|<=]|[-+*](?:\s|$)|\d{1,9}[.)](?:\s|$))|(?: {4}|\t)", line)
+            for line in lines
+        ):
+            for line_index, line in enumerate(lines[:-1]):
+                line = line.rstrip()
+                lines[line_index] = line if line.endswith("\\") else line + "\\"
+            paragraphs[index] = "\n".join(lines)
+    return "".join(paragraphs)
 
 
 def build_identity_prompt(
@@ -14,7 +39,7 @@ def build_identity_prompt(
     instance_slot: int | None = None,
 ) -> str:
     group_id = group.get("id")
-    group_tag = f"{group['name']} | group_id={group_id}" if group_id else group["name"]
+    group_tag = f"{group['name']} | `group_id={group_id}`" if group_id else group["name"]
     name = member["display_name"]
     identity = f"[群聊：{group_tag}] 你是「{name}」。"
     if instance_slot is not None:
@@ -25,8 +50,16 @@ def build_identity_prompt(
         ("限制", "本次只读，不修改工作区文件。" if member["permission_mode"] == "read_only" else ""),
         ("交接摘要", group["summary"]),
     ]
-    header = [" ".join(identity.split())]
-    header.extend(f"{label}：{value}" for label, raw in details if (value := " ".join(raw.split())))
+    sections = [" ".join(identity.split())]
+    info = []
+    for label, raw in details:
+        value = _detail_text(raw)
+        if "\n" in value:
+            info.append(f"- **{label}**：\n\n{indent(value, '  ')}")
+        elif value:
+            info.append(f"- **{label}**：{value}")
+    if info:
+        sections.append("\n".join(info))
     roster = []
     runners = runners or {}
     sessions = sessions or {}
@@ -34,23 +67,26 @@ def build_identity_prompt(
         name = " ".join(item["display_name"].split())
         details = ["Lead"] if item["is_lead"] else []
         if item.get("max_concurrency", 1) > 1:
-            details.append(f"最多 {item['max_concurrency']} 个任务，可用 @{name}-1、@{name}-2 分派")
+            details.append(f"最多 {item['max_concurrency']} 个任务，可用 `@{name}-1`、`@{name}-2` 分派")
         runner = runners.get(item.get("runner_id"), {})
         session = sessions.get(item.get("session_id"), {})
         model = item.get("model") or session.get("model")
         levels = member_thinking_levels(runner, model)
         maximum = member_max_thinking_level(runner, model, item.get("thinking_level"))
         if maximum is not None:
-            details.append(f"思考档位：{'/'.join(levels[:levels.index(maximum) + 1])}")
-            details.append(f"最大：{maximum}")
-        roster.append(f"@{name}（{'，'.join(details)}）" if details else f"@{name}")
-    return "\n".join([
-        " ".join(header),
-        "成员：" + "、".join(roster),
-        "规则：直接回复群聊；交接用 @显示名[档位]（对方仅见 @对方 之后内容）。"
-        "省略档位时使用成员的最大思考程度，指定档位时不可超过该上限。"
-        "查群历史用 `mcp-cli -c \"$TETHER_MCP_CONFIG\"`（`tether`）。",
-    ])
+            details.append(f"思考档位：`{'/'.join(levels[:levels.index(maximum) + 1])}`，最大：`{maximum}`")
+        attrs = f"（{'；'.join(details)}）" if details else ""
+        roster.append(f"- **@{name}**{attrs}")
+    sections.append("\n\n".join(part for part in ("#### 成员", "\n".join(roster)) if part))
+    sections.append(
+        "#### 规则\n\n"
+        "- 直接回复群聊；交接用 `@显示名[档位]`（对方仅见 `@对方` 之后内容）。\n"
+        "- 省略档位时使用成员的最大思考程度，指定档位时不可超过该上限。\n"
+        '- 忙碌成员的追问默认排队。需要插话时调用 `post_group_message` 并传 `delivery_mode="steer"`，'
+        "停止单个成员或槽位用 `stop_member`。\n"
+        "- 查群历史用 `mcp-cli -c \"$TETHER_MCP_CONFIG\"`（`tether`）。"
+    )
+    return "\n\n".join(sections)
 
 
 def _format_message(message: dict[str, Any]) -> str:
@@ -58,16 +94,18 @@ def _format_message(message: dict[str, Any]) -> str:
     return f"[{prefix}] {message_text(message)}"
 
 
-def build_prompt(messages: list[dict[str, Any]], identity: str = "") -> str:
+def build_prompt(messages: list[dict[str, Any]], identity: str = "", activity: str = "") -> str:
     context = "\n\n".join(_format_message(message) for message in messages)
-    return "\n\n".join(part for part in (identity, context) if part)
+    header = "\n\n".join(part for part in (identity, activity) if part)
+    return f"{header}\n\n---\n\n{context}" if header and context else header or context
 
 
 def build_summary_prompt(group: dict[str, Any], messages: list[dict[str, Any]]) -> str:
-    summary = f"已有交接摘要：{group['summary']}" if group["summary"] else ""
+    summary = _detail_text(group["summary"])
+    context = build_prompt(messages)
     return "\n\n".join(part for part in (
         f"为群聊「{group['name']}」写一份简洁的中文交接摘要，概括目标、决定、进展和待办。"
         "只归纳已有内容，不调用工具、不修改文件、不披露私密信息，也不点名交接。",
-        summary,
-        build_prompt(messages),
+        f"#### 已有交接摘要\n\n{summary}" if summary else "",
+        f"#### 消息历史\n\n{context}" if context else "",
     ) if part)

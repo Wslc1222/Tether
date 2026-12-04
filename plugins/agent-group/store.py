@@ -35,7 +35,7 @@ MEMBER_FIELDS = MEMBER_CONFIG_FIELDS | {
 MESSAGE_FIELDS = {
     "content", "mentions", "relay_run_id", "request_id", "session_id", "status", "tool_hint", "thinking_level",
 }
-RUN_FIELDS = {"pending_queue", "status"}
+RUN_FIELDS = {"pending_queue", "status", "watchdog_wakeups"}
 OPEN_RUNS = ("active", "paused_by_control")
 
 SCHEMA = """
@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS relay_runs (
     trigger_msg_id INTEGER NOT NULL REFERENCES group_messages(id),
     mode TEXT NOT NULL CHECK(mode IN ('targeted', 'round_robin')),
     pending_queue_json TEXT NOT NULL DEFAULT '[]',
+    watchdog_wakeups INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL CHECK(status IN (
         'active', 'paused_by_control', 'completed', 'stopped'
     )),
@@ -243,6 +244,7 @@ class Store:
             ("group_members", "service_tier", "TEXT"),
             ("member_templates", "service_tier", "TEXT"),
             ("groups", "topic_start_msg_id", "INTEGER NOT NULL DEFAULT 0"),
+            ("relay_runs", "watchdog_wakeups", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if not any(row["name"] == column for row in self.connection.execute(f"PRAGMA table_info({table})")):
                 self.connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")

@@ -1964,10 +1964,12 @@ impl TetherWindow {
                         let session_id = session_id.clone();
                         let queued_id = SharedString::from(prompt.id.clone());
                         h_flex()
+                            .id(queued_id.clone())
                             .h(px(24.))
                             .gap_2()
                             .child(
                                 Label::new(summary.unwrap_or("图片消息").to_owned())
+                                    .id("summary")
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
@@ -1975,6 +1977,7 @@ impl TetherWindow {
                             )
                             .children((!prompt.images.is_empty()).then(|| {
                                 Label::new(format!("{} 张图片", prompt.images.len()))
+                                    .id("image-count")
                                     .text_xs()
                                     .text_color(palette.text_secondary)
                                     .flex_shrink_0()

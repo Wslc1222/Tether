@@ -200,6 +200,8 @@ struct ActiveRequest {
     pending_question: Option<PendingUserQuestion>,
     approvals: VecDeque<PendingApproval>,
     supports_steer: bool,
+    thinking_level: Option<String>,
+    service_tier: Option<String>,
     has_thinking_override: bool,
     has_service_tier_override: bool,
     interrupt_for_steer: bool,
@@ -1012,7 +1014,8 @@ impl TetherRuntime {
             } else {
                 mode
             };
-            if mode == FollowUpMode::Steer && active.supports_steer {
+            let cancelled = active.control.cancellation().is_cancelled();
+            if mode == FollowUpMode::Steer && active.supports_steer && !cancelled {
                 active.control.push_steer(RunnerSteer {
                     sender,
                     prompt: text,
@@ -1023,7 +1026,7 @@ impl TetherRuntime {
                 });
             }
             let queued_id = Uuid::new_v4().to_string();
-            let prompt = QueuedPrompt {
+            let mut prompt = QueuedPrompt {
                 id: queued_id.clone(),
                 session_id: session_id.into(),
                 sender,
@@ -1034,19 +1037,22 @@ impl TetherRuntime {
             };
             let queue = queues.entry(session_id.into()).or_default();
             let outcome = match mode {
-                FollowUpMode::Queue => {
-                    queue.push_back(prompt);
-                    FollowUpOutcome::Queued { queued_id }
-                }
-                FollowUpMode::Steer => {
+                FollowUpMode::Steer if active.interrupt_for_steer || !cancelled => {
+                    prompt.thinking_level = prompt
+                        .thinking_level
+                        .or_else(|| active.thinking_level.clone());
+                    prompt.service_tier =
+                        prompt.service_tier.or_else(|| active.service_tier.clone());
                     queue.push_front(prompt);
-                    if !active.control.cancellation().is_cancelled() {
-                        active.interrupt_for_steer = true;
-                        active.control.cancellation().cancel();
-                    }
+                    active.interrupt_for_steer = true;
+                    active.control.cancellation().cancel();
                     FollowUpOutcome::Steered {
                         request_id: active.request_id.clone(),
                     }
+                }
+                FollowUpMode::Queue | FollowUpMode::Steer => {
+                    queue.push_back(prompt);
+                    FollowUpOutcome::Queued { queued_id }
                 }
             };
             self.publish_queue(&mut state, session_id);
@@ -1290,6 +1296,8 @@ impl TetherRuntime {
             images: images.clone(),
             env: state.runner_env.clone(),
         };
+        let thinking_level = request.thinking_level.clone();
+        let service_tier = request.service_tier.clone();
         let supports_steer = runner.supports_steer();
         let control = Arc::new(RunnerControl::with_previous_usage(
             state.usages.get(&session_id).cloned(),
@@ -1328,6 +1336,8 @@ impl TetherRuntime {
                 pending_question: None,
                 approvals: VecDeque::new(),
                 supports_steer,
+                thinking_level,
+                service_tier,
                 has_thinking_override,
                 has_service_tier_override,
                 interrupt_for_steer: false,

@@ -102,6 +102,7 @@ enum RunnerStep {
     Delta(&'static str),
     Approve(oneshot::Sender<ApprovalDecision>),
     Complete,
+    Fail(&'static str),
 }
 
 struct Turn {
@@ -184,6 +185,7 @@ impl AgentRunner for SyntheticRunner {
                         changed_files: Vec::new(),
                     });
                 }
+                Ok(RunnerStep::Fail(error)) => return Err(RunnerError::Runtime(error.into())),
                 Err(sync_mpsc::RecvTimeoutError::Timeout) => {}
                 Err(sync_mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -438,8 +440,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             .wait_view(slot, |view| action(view, action_id).is_some())
             .await;
         let button = action(&view, action_id).unwrap();
-        let mut payload = button["payload"].clone();
-        if let Some(inputs) = inputs {
+        if let Some(inputs) = &inputs {
             let input_keys = button["include_input_keys"].as_array().unwrap();
             let values = inputs.as_object().unwrap();
             assert_eq!(input_keys.len(), values.len());
@@ -449,10 +450,23 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
                 let field = keyed(&view, key).unwrap();
                 assert!(matches!(field["kind"].as_str(), Some("input" | "textarea")));
             }
+        }
+        self.click_node(button, slot, inputs).await;
+    }
+
+    async fn click_node(&self, node: &Value, slot: PluginSlot, inputs: Option<Value>) {
+        let mut payload = node["payload"].clone();
+        if let Some(inputs) = inputs {
             payload["inputs"] = inputs;
         }
         self.host
-            .dispatch_action_from(PLUGIN, action_id, payload, "slot", Some(slot))
+            .dispatch_action_from(
+                PLUGIN,
+                node["action_id"].as_str().unwrap(),
+                payload,
+                "slot",
+                Some(slot),
+            )
             .await
             .unwrap();
     }
@@ -546,8 +560,15 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
     }
 
     async fn send(&self, text: &str) {
-        self.click_from("send", MainView, Some(json!({"composer_input": text})))
+        let view = self
+            .wait_main(|view| keyed(view, "composer-send").is_some())
             .await;
+        self.click_node(
+            keyed(&view, "composer-send").unwrap(),
+            MainView,
+            Some(json!({"composer_input": text})),
+        )
+        .await;
     }
 
     async fn create_group(&self) -> String {
@@ -788,7 +809,10 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             }
             assert!(
                 frame["event"] != "app.toast"
-                    || !matches!(frame["params"]["tone"].as_str(), Some("warning" | "error")),
+                    || !matches!(frame["params"]["tone"].as_str(), Some("warning" | "error"))
+                    || frame["params"]["message"]
+                        .as_str()
+                        .is_some_and(|message| message.ends_with("群聊尚未指定 Lead，请手动处理。")),
                 "群聊操作返回告警：{frame}"
             );
         }
@@ -1059,7 +1083,8 @@ async fn round_robin_streams_with_keyed_patches_and_waits_for_approval() {
     let stack = &dock["children"][0];
     assert_eq!(stack["max_width"], 720.0);
     assert_eq!(stack["children"][0]["key"], "composer-banners");
-    assert_eq!(stack["children"][1]["key"], "group-composer");
+    assert_eq!(stack["children"][1]["key"], "composer-queue");
+    assert_eq!(stack["children"][2]["key"], "group-composer");
     let card = keyed(&stack["children"][0], "approval-write-review").unwrap();
     assert!(has_text(card, "确认写入发布说明"));
     assert_eq!(
@@ -1131,8 +1156,8 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
     assert!(planner
         .request
         .prompt
-        .contains("@成员 A（思考档位：high，最大：high）"));
-    assert!(planner.request.prompt.contains("用 @显示名[档位]"));
+        .contains("**@成员 A**（思考档位：`high`，最大：`high`）"));
+    assert!(planner.request.prompt.contains("用 `@显示名[档位]`"));
     planner.delta("@成员 A【 XHIGH 】 审核发布说明");
     planner.complete();
 
@@ -1215,7 +1240,7 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
             .as_deref(),
         Some("high")
     );
-    assert!(!executor.request.prompt.contains("规则：直接回复群聊"));
+    assert!(!executor.request.prompt.contains("直接回复群聊"));
     executor.delta("以原默认档位完成");
     executor.complete();
     group
@@ -1262,7 +1287,7 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
     assert!(executor
         .request
         .prompt
-        .contains("@成员 A（思考档位：high/xhigh，最大：xhigh）"));
+        .contains("**@成员 A**（思考档位：`high/xhigh`，最大：`xhigh`）"));
     executor.delta("名册已更新");
     executor.complete();
     group
@@ -1375,6 +1400,241 @@ async fn round_robin_bare_delegation_replaces_an_earlier_thinking_override() {
         group.group_state(&group_id).await["members"][2]["delegated_thinking_level"],
         Value::Null
     );
+    group.finish().await;
+}
+
+#[tokio::test]
+async fn mcp_steer_restarts_a_busy_member_and_preserves_its_queue() {
+    let mut group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    group.send("@成员 A 开始").await;
+    let active = group.next_turn("成员 A").await;
+    let session_id = active.request.session_id.clone();
+    active.delta("旧回复");
+    group.send("@成员 B 并行工作").await;
+    let parallel = group.next_turn("成员 B").await;
+    let queued = group
+        .tool(
+            ToolTarget::Brains,
+            "post_group_message",
+            json!({"group_id": group_id, "content": "@成员 A 稍后处理"}),
+        )
+        .await;
+    assert_eq!(queued["dispatches"][0]["delivery"], "queued");
+    assert_eq!(queued["dispatches"][0]["queued_count"], 1);
+    group.no_turn().await;
+
+    let steered = group
+        .tool(
+            ToolTarget::Brains,
+            "post_group_message",
+            json!({"group_id": group_id, "content": "@成员 A 先修正方向", "delivery_mode": "steer"}),
+        )
+        .await;
+    assert_eq!(steered["dispatches"][0]["delivery"], "steered");
+    let corrected = group.next_turn("成员 A").await;
+    assert_eq!(corrected.request.session_id, session_id);
+    assert_ne!(corrected.request.request_id, active.request.request_id);
+    assert!(corrected.request.prompt.contains("先修正方向"));
+    assert_eq!(
+        group.group_state(&group_id).await["members"][1]["status"],
+        "running"
+    );
+    corrected.delta("修正完成");
+    corrected.complete();
+    let deferred = group.next_turn("成员 A").await;
+    assert_eq!(deferred.request.session_id, session_id);
+    assert!(deferred.request.prompt.contains("稍后处理"));
+    deferred.delta("排队工作完成");
+    deferred.complete();
+    group
+        .tool(
+            ToolTarget::Brains,
+            "stop_member",
+            json!({"group_id": group_id, "member_name": "成员 B"}),
+        )
+        .await;
+    group
+        .wait_main(|view| has_text(view, "排队工作完成") && action(view, "stop_group").is_none())
+        .await;
+    let history = group
+        .tool(
+            ToolTarget::Brains,
+            "read_group_messages",
+            json!({"group_id": group_id}),
+        )
+        .await;
+    let messages = history["messages"].as_array().unwrap();
+    assert!(messages
+        .iter()
+        .any(|message| message["content"] == "旧回复" && message["status"] == "cancelled"));
+    assert!(messages
+        .iter()
+        .all(|message| message["sender_name"] != "群聊看门狗"));
+    assert_ne!(parallel.request.session_id, session_id);
+    group.finish().await;
+}
+
+#[tokio::test]
+async fn host_queue_removal_and_resume_update_the_group_composer() {
+    let mut group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    group.send("@成员 A 开始").await;
+    let active = group.next_turn("成员 A").await;
+    let session_id = active.request.session_id.clone();
+    for content in ["@成员 A 从原会话移除", "@成员 A 恢复后继续"] {
+        let posted = group
+            .tool(
+                ToolTarget::Brains,
+                "post_group_message",
+                json!({"group_id": group_id, "content": content, "delivery_mode": "queue"}),
+            )
+            .await;
+        assert_eq!(posted["dispatches"][0]["delivery"], "queued");
+    }
+    group
+        .wait_main(|view| {
+            keyed(view, "composer-queue").is_some_and(|strip| {
+                has_text(strip, "@成员 A 从原会话移除") && has_text(strip, "@成员 A 恢复后继续")
+            })
+        })
+        .await;
+    let queued = group.runtime.list_queued_prompts(&session_id);
+    assert_eq!(queued.len(), 2);
+    assert!(group
+        .runtime
+        .remove_queued_prompt(&session_id, &queued[0].id));
+    group
+        .wait_main(|view| {
+            keyed(view, "composer-queue").is_some_and(|strip| {
+                !has_text(strip, "@成员 A 从原会话移除") && has_text(strip, "@成员 A 恢复后继续")
+            })
+        })
+        .await;
+
+    active.steps.send(RunnerStep::Fail("模拟运行失败")).unwrap();
+    let paused = group
+        .wait_main(|view| {
+            keyed(view, "composer-queue").is_some_and(|strip| {
+                has_text(strip, "队列已暂停") && action(strip, "resume_queue").is_some()
+            })
+        })
+        .await;
+    group.no_turn().await;
+    group
+        .click_node(action(&paused, "resume_queue").unwrap(), MainView, None)
+        .await;
+    let resumed = group.next_turn("成员 A").await;
+    assert_eq!(resumed.request.session_id, session_id);
+    assert!(resumed.request.prompt.contains("恢复后继续"));
+    group
+        .wait_main(|view| keyed(view, "composer-queue").is_none())
+        .await;
+    resumed.delta("已继续");
+    resumed.complete();
+    group.finish().await;
+}
+
+#[tokio::test]
+async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
+    const REPORT: &str =
+        "发布回执\n登录\n权限\n搜索\n排序\n同步\n缓存\n重试\n归档\n回滚\n清理\n回执末尾";
+    const ERROR: &str = "合成连接异常\nrequest_id=preview-42";
+    let mut group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    let state = group.group_state(&group_id).await;
+    let a_filter = format!(
+        "filter-member-{}",
+        state["members"][0]["id"].as_str().unwrap()
+    );
+
+    group.send("@成员 A 核对发布").await;
+    let active = group.next_turn("成员 A").await;
+    active.delta(REPORT);
+    let streaming = group.wait_main(|view| has_text(view, REPORT)).await;
+    assert!(has_text(&streaming, "你 → 成员 A"));
+    assert!(has_text(&streaming, "成员 A ↩ 你"));
+    assert!(find_node(&streaming, &|node| node["label"] == "1 进行中").is_some());
+    assert!(action(&streaming, "toggle_message").is_none());
+    group
+        .click_node(keyed(&streaming, &a_filter).unwrap(), MainView, None)
+        .await;
+    let busy = group
+        .wait_main(|view| keyed(view, "composer-send-alternate").is_some())
+        .await;
+    let main = keyed(&busy, "composer-send").unwrap();
+    let queue = keyed(&busy, "composer-send-alternate").unwrap();
+    assert_eq!(main["payload"]["delivery_mode"], "steer");
+    assert_eq!(main["label"], "插话");
+    assert_eq!(queue["payload"]["delivery_mode"], "queue");
+    assert_eq!(queue["label"], "排队");
+    assert_eq!(main["include_input_keys"], json!(["composer_input"]));
+    assert_eq!(queue["include_input_keys"], json!(["composer_input"]));
+    group
+        .click_node(queue, MainView, Some(json!({"composer_input": "稍后处理"})))
+        .await;
+    let queued = group
+        .wait_main(|view| {
+            keyed(view, "composer-queue").is_some_and(|strip| {
+                has_text(strip, "成员 A") && has_text(strip, "@成员 A 稍后处理")
+            })
+        })
+        .await;
+    let queue = keyed(&queued, "composer-queue").unwrap();
+    let cancel = action(queue, "cancel_queued").unwrap();
+    assert!(cancel["payload"]["queued_id"].is_string());
+    group.click_node(cancel, MainView, None).await;
+    group
+        .wait_main(|view| keyed(view, "composer-queue").is_none())
+        .await;
+    group.no_turn().await;
+
+    active.complete();
+    let collapsed = group
+        .wait_main(|view| action(view, "toggle_message").is_some() && !has_text(view, REPORT))
+        .await;
+    assert_eq!(
+        action(&collapsed, "toggle_message").unwrap()["label"],
+        "展开全文"
+    );
+    group.click("toggle_message").await;
+    let expanded = group.wait_main(|view| has_text(view, REPORT)).await;
+    group
+        .click_node(keyed(&expanded, "view-main").unwrap(), MainView, None)
+        .await;
+    let mainline = group
+        .wait_main(|view| keyed(view, "show-collaborative-replies").is_some())
+        .await;
+    assert!(has_text(&mainline, "@成员 A 核对发布"));
+    assert!(!has_text(&mainline, REPORT));
+    let summary = keyed(&mainline, "show-collaborative-replies").unwrap();
+    assert_eq!(summary["label"], "已折叠 2 条协作回执");
+    group.click_node(summary, MainView, None).await;
+    group.wait_main(|view| has_text(view, REPORT)).await;
+    group.click("toggle_message").await;
+    group.wait_main(|view| !has_text(view, REPORT)).await;
+
+    group.send("@成员 B 复核发布").await;
+    let verifier = group.next_turn("成员 B").await;
+    verifier.delta(REPORT);
+    verifier.steps.send(RunnerStep::Fail(ERROR)).unwrap();
+    let failure = group
+        .wait_main(|view| {
+            find_node(view, &|node| {
+                node["tone"] == "warning" && has_text(node, "群聊看门狗")
+            })
+            .is_some()
+        })
+        .await;
+    assert!(find_node(&failure, &|card| {
+        card["tone"] == "danger"
+            && card["border"] == true
+            && has_text(card, REPORT)
+            && has_text(card, &format!("执行出错: {}", ERROR.replace('\n', " ")))
+    })
+    .is_some());
+    assert!(find_node(&failure, &|node| node["label"] == "1 失败").is_some());
+    assert!(find_node(&failure, &|node| node["label"] == "成员 B · 失败").is_some());
     group.finish().await;
 }
 
@@ -1764,39 +2024,42 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     assert_ne!(first_session, second_session);
     let view = group
         .wait_main(|view| {
-            has_text(view, "2 位处理中")
-                && keyed(view, "composer_input").is_some_and(|composer| {
-                    composer["completions"][0]["items"]
-                        .as_array()
-                        .is_some_and(|items| items.iter().any(|item| item["value"] == "执行者-2"))
-                })
+            [1, 2].iter().all(|slot| {
+                keyed(view, &format!("filter-member-{member_id}#{slot}"))
+                    .is_some_and(|chip| chip["label"] == format!("执行者-{slot} · 生成中"))
+            }) && keyed(view, "composer_input").is_some_and(|composer| {
+                composer["completions"][0]["items"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item["value"] == "执行者-2"))
+            })
         })
         .await;
-    let rail = keyed(&view, "track-rail").unwrap();
-    for slot in [1, 2] {
-        let track_key = format!("{member_id}#{slot}");
-        let track = keyed(rail, &format!("track-{track_key}")).unwrap();
-        assert_eq!(track["action_id"], "focus_track");
-        assert_eq!(track["payload"]["track_key"], track_key);
+    let filters = keyed(&view, "chat-filter-bar").unwrap();
+    for (slot, session) in [(1, &first_session), (2, &second_session)] {
+        let status = keyed(filters, &format!("member-status-{member_id}#{slot}")).unwrap();
+        let chip = keyed(status, &format!("filter-member-{member_id}#{slot}")).unwrap();
+        assert_eq!(chip["action_id"], "filter_member");
+        assert_eq!(
+            chip["payload"],
+            json!({"group_id": group_id, "member_id": member_id, "instance_slot": slot})
+        );
+        assert_eq!(
+            action(status, "open_session").unwrap()["payload"]["session_id"],
+            *session
+        );
+        assert_eq!(
+            action(status, "stop_member").unwrap()["payload"],
+            chip["payload"]
+        );
     }
-    assert!(action(rail, "stop_member").is_none());
     let stop_all = action(keyed(&view, "group-header").unwrap(), "stop_group").unwrap();
     assert_eq!(stop_all["label"], "全部停止");
     assert_eq!(stop_all["icon"], "square");
     assert_eq!(stop_all["icon_only"], false);
-    assert!(keyed(&view, "concurrent-runners").is_none());
-    group.click("toggle_track_rail").await;
-    let collapsed = group
-        .wait_main(|view| keyed(view, "concurrent-runners").is_some())
-        .await;
-    let strip = keyed(&collapsed, "concurrent-runners").unwrap();
-    assert!(action(strip, "stop_member").is_none());
-    for slot in [1, 2] {
-        let track_key = format!("{member_id}#{slot}");
-        let chip = keyed(strip, &format!("concurrent-{track_key}")).unwrap();
-        assert_eq!(chip["action_id"], "focus_track");
-        assert_eq!(chip["payload"]["track_key"], track_key);
+    for key in ["track-rail", "track-focus-bar", "concurrent-runners"] {
+        assert!(keyed(&view, key).is_none());
     }
+    assert!(action(&view, "toggle_track_rail").is_none());
     let (reply, _decision) = oneshot::channel();
     slot1.steps.send(RunnerStep::Approve(reply)).unwrap();
     group
@@ -1816,28 +2079,19 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         action(first_row, "stop_member").unwrap()["payload"]["instance_slot"],
         1
     );
-    let chip = keyed(strip, &format!("concurrent-{member_id}#1")).unwrap();
-    group
-        .host
-        .dispatch_action_from(
-            PLUGIN,
-            "focus_track",
-            chip["payload"].clone(),
-            "slot",
-            Some(MainView),
-        )
-        .await
-        .unwrap();
+    let chip = keyed(filters, &format!("filter-member-{member_id}#1")).unwrap();
+    group.click_node(chip, MainView, None).await;
     let focused = group
-        .wait_main(|view| keyed(view, "track-focus-bar").is_some())
+        .wait_main(|view| {
+            keyed(view, "composer_input").is_some_and(|composer| {
+                composer["placeholder"] == "发给 执行者-1，输入 @ 提及成员…"
+            })
+        })
         .await;
-    let stop = action(keyed(&focused, "track-focus-bar").unwrap(), "stop_member").unwrap();
-    assert_eq!(stop["label"], "停止");
-    assert_eq!(
-        stop["payload"],
-        json!({"group_id": group_id, "member_id": member_id, "instance_slot": 1})
-    );
-    group.click("stop_member").await;
+    let status = keyed(&focused, &format!("member-status-{member_id}#1")).unwrap();
+    let stop = action(status, "stop_member").unwrap();
+    assert_eq!(stop["label"], "停止 执行者-1");
+    group.click_node(stop, MainView, None).await;
     group
         .wait_main(|view| {
             has_text(view, "已停止") && keyed(view, "approval-write-review").is_none()

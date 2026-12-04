@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable, Iterable
+from uuid import uuid4
 
 from prompts import build_identity_prompt, build_prompt, build_summary_prompt
 import mcp
@@ -15,6 +16,11 @@ from ui import clamp_thinking_level, member_default_service_tier, member_max_thi
 
 
 HUMAN_SENDERS = {"user", "brain"}
+DELIVERY_MODES = ("queue", "steer")
+WATCHDOG_WAKEUP_LIMIT = 2
+DISPATCH_TIMEOUT = 20
+TURN_OPTION_FIELDS = ("thinking_level", "service_tier")
+STATUS_LABELS = {"running": "运行中", "queued": "排队中", "waiting": "等待中"}
 CODE_SPANS = re.compile(
     r"(?<!`)(`{3,})(?!`)[\s\S]*?(?:(?<!`)\1`*(?!`)|\Z)"
     r"|(?<!`)(`{1,2})(?!`)[\s\S]*?(?<!`)\2(?!`)"
@@ -143,6 +149,29 @@ def extract_directed_content(
     return text.strip()
 
 
+def _error_hint(error: dict | None, fallback: str) -> str:
+    message = " ".join(((error or {}).get("message") or "").split())
+    return (message[:239] + "…" if len(message) > 240 else message) or fallback
+
+
+@dataclass
+class Dispatch:
+    result: dict
+    awaiting_host: bool = False
+    notify: Callable[[], None] | None = None
+
+    def resolve(self, delivery: str | None, error: str | None = None) -> None:
+        if delivery is None:
+            self.result["delivery"] = "failed"
+            self.result["error"] = error
+        else:
+            self.result["delivery"] = delivery
+        self.awaiting_host = False
+        if self.notify is not None:
+            notify, self.notify = self.notify, None
+            notify()
+
+
 @dataclass
 class Turn:
     member_id: str
@@ -165,6 +194,25 @@ class Turn:
     summary_text: str = ""
     instance_slot: int | None = None
     resume_submission: Callable[[], None] | None = None
+    entry_id: str | None = None
+    trigger_id: int | None = None
+    delivery_mode: str = "queue"
+    dispatch: Dispatch | None = None
+    steered_request_id: str | None = None
+    submitting_follow_up: bool = False
+    submitting_prompt: bool = False
+    timed_out: bool = False
+    started_at: float | None = None
+    last_activity_at: float = 0.0
+    running_tools: int = 0
+    stalled_warned: bool = False
+    paused_at: float | None = None
+    option_sync: dict[str, str | None] | None = None
+    submitted_options: dict[str, str] = field(default_factory=dict)
+    queued_options: dict[str, str] | None = None
+    effective_thinking_level: str | None = None
+    effective_service_tier: str | None = None
+    posted_to_group: bool = False
 
     @property
     def key(self) -> str:
@@ -172,8 +220,19 @@ class Turn:
 
     @property
     def sender(self) -> str:
-        suffix = self.message_id if self.message_id is not None else f"summary:{self.key}"
+        suffix = self.entry_id if self.entry_id is not None else f"summary:{self.key}"
         return f"plugin:agent-group:{suffix}"
+
+    @property
+    def request_options(self) -> dict[str, str]:
+        return self.queued_options if self.queued_options is not None else self.submitted_options
+
+    @property
+    def pending_queue(self) -> bool:
+        return not self.cancelled and not self.started and (
+            self.queued or self.resume_submission is not None
+            or (self.submitting_follow_up and self.delivery_mode == "queue")
+        )
 
 
 class Orchestrator:
@@ -181,6 +240,17 @@ class Orchestrator:
         self.app = app
         self.store = app.store
         self.turns: dict[str, Turn] = {}
+        self.follow_ups: dict[str, Turn] = {}
+        self.host_queues: dict[str, list[dict]] = {}
+        self._paused_queues: set[str] = set()
+        self._dispatches: dict[str, Dispatch] = {}
+        self._dispatch_deadlines: dict[int, tuple[float, list[Dispatch]]] = {}
+        self._expired_prompts: dict[str, Turn] = {}
+        self._observed_requests: dict[str, str] = {}
+        self._session_status_since: dict[str, float] = {}
+        self._running_sessions = {sid for sid, session in app.sessions.items() if session.get("status") == "running"}
+        self._terminal_sessions: set[str] = set()
+        self._observed_at = app.clock()
         self.approvals: dict[str, dict] = {}
         self.questions: dict[str, dict] = {}
         self.usages: dict[str, dict] = {}
@@ -193,6 +263,14 @@ class Orchestrator:
             member = self.store.member_for_session(session_id)
             topic_start = self.store.get_group(member["group_id"])["topic_start_msg_id"]
             self.store.update_execution(member, session_id=None, last_seen_msg_id=topic_start)
+        for session_id in self.store.session_tags():
+            def loaded_queue(ok: bool, result: Any, error: Any, sid: str = session_id) -> None:
+                if ok and sid not in self.host_queues:
+                    if result and self.app.sessions.get(sid, {}).get("status") != "running":
+                        self._paused_queues.add(sid)
+                    self._queue_updated(sid, result)
+
+            self.app.rpc("core.list_queue", {"session_id": session_id}, loaded_queue)
         self.usages = {
             session_id: session["usage"]
             for session_id, session in self.app.sessions.items()
@@ -222,44 +300,75 @@ class Orchestrator:
                 controls.append({"member": member, "approval": None, "question": question})
         return controls
 
-    def group_executions(self, group_id: str, members: list[dict] | None = None) -> list[dict]:
+    def group_executions(
+        self, group_id: str, members: list[dict] | None = None, *, include_unused: bool = False,
+    ) -> list[dict]:
         members = self.store.list_members(group_id) if members is None else members
         instances = {}
         for instance in self.store.list_member_instances(group_id):
-            instances.setdefault(instance["member_id"], []).append(instance)
-        return [
-            execution
-            for member in members
-            for execution in (
-                [member] if member["max_concurrency"] == 1 else
-                [execution_member(member, instance) for instance in instances.get(member["id"], ())]
-            )
-        ]
+            instances.setdefault(instance["member_id"], {})[instance["slot_index"]] = instance
+        executions = []
+        for member in members:
+            if member["max_concurrency"] == 1:
+                executions.append(member)
+                continue
+            slots = instances.get(member["id"], {})
+            for slot in range(1, member["max_concurrency"] + 1):
+                if slot in slots:
+                    executions.append(execution_member(member, slots[slot]))
+                elif include_unused:
+                    executions.append({**member, "session_id": None, "instance_slot": slot})
+        return executions
 
-    def member_state(self, member: dict) -> dict:
+    def member_state(self, member: dict, *, live: bool = False) -> dict:
         session_id = member["session_id"]
         session = self.app.sessions.get(session_id, {})
         usage = self.usages.get(session_id) or session.get("usage") or {}
         context = usage.get("context") or {}
         window = context.get("window_tokens")
         turn = self.turns.get(execution_key(member["id"], member.get("instance_slot")))
+        queued_count = (
+            len(self.queued_for_member(member["group_id"], member["id"], member.get("instance_slot"))) if live else 0
+        )
         if turn and turn.cancelled:
             status, status_hint = "running", "停止中"
         elif session_id in self.approvals:
             status, status_hint = "waiting", "待审批"
         elif session_id in self.questions:
             status, status_hint = "waiting", "待回答"
-        elif turn or session.get("status") == "running":
-            status, status_hint = "running", "排队中" if turn and turn.queued else "生成中"
+        elif (turn and not turn.queued) or (
+            session.get("status") == "running" and session_id not in self._terminal_sessions
+        ):
+            status, status_hint = "running", "生成中"
+        elif queued_count or (turn and turn.queued):
+            status, status_hint = ("queued" if live else "running"), "排队中"
         else:
             status, status_hint = "idle", None
-        return {
+        state = {
             "status": status,
             "status_hint": status_hint,
             "context_percent": 100 * context["used_tokens"] / window if window else None,
             "model": usage.get("model") or session.get("model") or member["model"],
             "thinking_level": session.get("thinking_level"),
         }
+        if live:
+            since = self._session_status_since.get(session_id, self._observed_at)
+            now = self.app.clock()
+            if turn and turn.started_at is not None:
+                since = turn.started_at
+            state.update(
+                running_seconds=int(max(0, now - since)) if status in ("running", "waiting") else 0,
+                idle_seconds=int(max(0, now - since)) if status == "idle" and session_id else 0,
+                queued_count=queued_count,
+            )
+        return state
+
+    def _all_turns(self) -> Iterable[Turn]:
+        yield from self.turns.values()
+        yield from self.follow_ups.values()
+
+    def _owns_turn(self, turn: Turn) -> bool:
+        return self.turns.get(turn.key) is turn or self.follow_ups.get(turn.sender) is turn
 
     def group_token_total(self, group_id: str) -> int | None:
         tokens = []
@@ -299,9 +408,9 @@ class Orchestrator:
             if member["session_id"] and self.member_state(member)["status"] != "idle"
         ]
         stopped_runs = self.stop(group_id)
-        for turn in list(self.turns.values()):
+        for turn in list(self._all_turns()):
             if turn.group_id == group_id:
-                self._finish(turn, "cancelled")
+                self._finish(turn, "cancelled", pump=False)
         for session_id in active_sessions:
             self.app.rpc("core.cancel_session", {"session_id": session_id})
 
@@ -325,6 +434,9 @@ class Orchestrator:
         reply_to_msg_id: int | None = None,
         instance_slot: int | None = None,
         images: list[dict] | None = None,
+        delivery_mode: str | None = None,
+        on_dispatched: Callable[[dict], None] | None = None,
+        fallback_target: tuple[str, int | None] | None = None,
     ) -> dict:
         group = self.store.get_group(group_id)
         if group is None or group["archived"]:
@@ -334,6 +446,10 @@ class Orchestrator:
             raise ValueError("请输入消息")
         if sender_type not in HUMAN_SENDERS and sender_type != "member":
             raise ValueError("无效的消息来源")
+        if delivery_mode is None:
+            delivery_mode = self.app.settings["follow_up_mode"] if sender_type == "user" else "queue"
+        if delivery_mode not in DELIVERY_MODES:
+            raise ValueError("追问方式须为 queue 或 steer")
         members = self.store.list_members(group_id)
         by_id = {member["id"]: member for member in members}
         reference = self.store.get_message(reply_to_msg_id) if reply_to_msg_id is not None else None
@@ -341,44 +457,15 @@ class Orchestrator:
             raise ValueError("引用的消息不在当前群聊中")
 
         member = self.store.get_execution(sender_id, instance_slot) if sender_type == "member" and sender_id in by_id else None
-        mentions, targets = self._targets(
-            content, members, sender_type, member, trimmed_prefix=len(content) - len(content.lstrip()),
+        mentions, targets, mode, normalized_content = self._message_targets(
+            group, content, by_id, sender_type, member, reference, fallback_target,
         )
         run = None
         image_sources = ()
-        mode = "targeted"
-        if sender_type in HUMAN_SENDERS:
-            if "all" in mentions:
-                targets = []
-                for item in members:
-                    slot = 1 if item["max_concurrency"] > 1 else None
-                    level = mentions.get(execution_name(item, slot)) or mentions.get(item["display_name"]) or mentions["all"]
-                    targets.append({"member_id": item["id"], "instance_slot": slot, "thinking_level": level})
-                mode = "round_robin"
-            elif not mentions and not any(
-                re.search(rf"(?<![\w@-])@{re.escape(item['display_name'])}-\d+(?![\w-])",
-                          _mask_code_spans(content), re.IGNORECASE)
-                for item in members if item["max_concurrency"] > 1
-            ):
-                if reference is not None:
-                    replied = by_id.get(reference["sender_id"]) if reference["sender_type"] == "member" else None
-                    if replied:
-                        slot = reference["instance_slot"]
-                        if replied["max_concurrency"] == 1:
-                            slot = None
-                        elif slot is None:
-                            slot = 1
-                        if slot is None or slot <= replied["max_concurrency"]:
-                            targets = [{"member_id": replied["id"], "instance_slot": slot}]
-                else:
-                    lead = by_id.get(group["lead_member_id"])
-                    if lead:
-                        targets = [{"member_id": lead["id"]}]
-                        if lead["max_concurrency"] > 1:
-                            targets[0]["excluded_slots"] = []
-                    else:
-                        self.app.toast("请 @成员 或在成员设置中指定一位 Lead")
-        elif member is not None:
+        turn = None
+        if sender_type in HUMAN_SENDERS and not (reference or mentions or targets or group["lead_member_id"]):
+            self.app.toast("请 @成员 或在成员设置中指定一位 Lead")
+        if member is not None:
             sender_id = member["id"]
             sender_name = execution_name(member, instance_slot)
             turn = self.turns.get(execution_key(member["id"], instance_slot))
@@ -394,22 +481,168 @@ class Orchestrator:
             reply_to_msg_id=reply_to_msg_id, session_id=member["session_id"] if member else None,
             instance_slot=instance_slot, images=images,
         )
+        if turn is not None and turn.started and not turn.cancelled:
+            turn.posted_to_group = True
         pending = self._pending_entries(
             by_id, targets, message["id"], automatic=sender_type == "member", image_sources=image_sources,
+            delivery_mode=delivery_mode,
         )
-        if sender_type in HUMAN_SENDERS:
+        if sender_type in HUMAN_SENDERS or (member is not None and pending and (
+            run is None or run["status"] not in OPEN_RUNS
+        )):
             run = self.store.create_run(group_id, message["id"], mode, pending)
             message = self.store.update_message(message["id"], relay_run_id=run["id"])
             if not pending:
                 self.store.update_run(run["id"], status="completed")
         elif run is not None and run["status"] in OPEN_RUNS and pending:
-            self._enqueue_automatic(run, pending)
+            pending = self._enqueue_automatic(run, pending)
+        else:
+            pending = []
+
+        dispatches = [
+            Dispatch({"target": execution_name(by_id[entry["member_id"]], entry.get("instance_slot")),
+                      "delivery": "queued", "queued_id": entry["id"]})
+            for entry in pending
+        ]
+        self._dispatches.update((entry["id"], dispatch) for entry, dispatch in zip(pending, dispatches))
 
         if sender_type != "user":
             self.app.received(group_id)
         self._pump(group_id)
         self.app.group_changed(group_id)
-        return message
+        for entry, dispatch in zip(pending, dispatches):
+            if self._dispatches.pop(entry["id"], None) is not None:
+                # 轮转等待时也返回此项可取消的槽位。
+                slot = self._queue_slot(by_id[entry["member_id"]], entry)
+                dispatch.result["target"] = execution_name(by_id[entry["member_id"]], slot)
+        posted = {**message, "dispatches": [dispatch.result for dispatch in dispatches]}
+
+        def update_dispatch_counts() -> None:
+            if not dispatches:
+                return
+            counts = {}
+            for execution in self.group_executions(group_id, members, include_unused=True):
+                slot = execution.get("instance_slot")
+                counts[execution_name(execution, slot)] = len(self.queued_for_member(group_id, execution["id"], slot))
+            for dispatch in dispatches:
+                result = dispatch.result
+                result["queued_count"] = counts.get(result["target"], 0)
+                if result.get("delivery") != "queued":
+                    result.pop("queued_id", None)
+
+        def dispatches_ready() -> None:
+            if not any(dispatch.awaiting_host for dispatch in dispatches):
+                self._dispatch_deadlines.pop(message["id"], None)
+                update_dispatch_counts()
+                if on_dispatched is not None:
+                    on_dispatched(posted)
+
+        if any(dispatch.awaiting_host for dispatch in dispatches):
+            for dispatch in dispatches:
+                if dispatch.awaiting_host:
+                    dispatch.notify = dispatches_ready
+            if on_dispatched is not None:
+                self._dispatch_deadlines[message["id"]] = (self.app.clock() + DISPATCH_TIMEOUT, dispatches)
+            update_dispatch_counts()
+        else:
+            dispatches_ready()
+        return posted
+
+    def next_dispatch_deadline(self) -> float | None:
+        return min((deadline for deadline, _ in self._dispatch_deadlines.values()), default=None)
+
+    def expire_dispatches(self, now: float) -> None:
+        expired = [
+            dispatch for deadline, dispatches in self._dispatch_deadlines.values() if now >= deadline
+            for dispatch in dispatches if dispatch.awaiting_host
+        ]
+        if not expired:
+            return
+        hint = "等待宿主确认分派超时"
+        turns = {id(turn.dispatch): turn for turn in self._all_turns() if turn.dispatch is not None}
+        groups = set()
+        for dispatch in expired:
+            if turn := turns.get(id(dispatch)):
+                turn.timed_out = True
+                if turn.submitting_prompt or turn.submitting_follow_up:
+                    self._expired_prompts[turn.sender] = turn
+                if turn.request_id is not None:
+                    self._cancel_request(turn)
+                    self._expired_prompts.pop(turn.sender, None)
+                self._finish(turn, "failed", hint, pump=False)
+                groups.add(turn.group_id)
+            if dispatch.awaiting_host:
+                dispatch.resolve(None, hint)
+        for group_id in groups:
+            self._pump(group_id)
+
+    def _message_targets(
+        self, group: dict, content: str, members: dict, sender_type: str, source: dict | None,
+        reference: dict | None, fallback_target: tuple[str, int | None] | None,
+    ) -> tuple[dict, list[dict], str, str]:
+        normalized = content.strip()
+        mentions, targets = self._targets(
+            content, list(members.values()), sender_type, source, trimmed_prefix=len(content) - len(content.lstrip()),
+        )
+        if sender_type not in HUMAN_SENDERS:
+            return mentions, targets, "targeted", normalized
+        if "all" in mentions:
+            targets = []
+            for item in members.values():
+                slot = 1 if item["max_concurrency"] > 1 else None
+                level = mentions.get(execution_name(item, slot)) or mentions.get(item["display_name"]) or mentions["all"]
+                targets.append({"member_id": item["id"], "instance_slot": slot, "thinking_level": level})
+            return mentions, targets, "round_robin", normalized
+        if mentions or any(
+            re.search(rf"(?<![\w@-])@{re.escape(item['display_name'])}-\d+(?![\w-])",
+                      _mask_code_spans(content), re.IGNORECASE)
+            for item in members.values() if item["max_concurrency"] > 1
+        ):
+            return mentions, targets, "targeted", normalized
+
+        if reference is not None and reference["sender_type"] == "member":
+            if member := members.get(reference["sender_id"]):
+                slot = None if member["max_concurrency"] == 1 else (reference["instance_slot"] or 1)
+                if slot is None or slot <= member["max_concurrency"]:
+                    return {}, [{"member_id": member["id"], "instance_slot": slot}], "targeted", normalized
+        if fallback_target:
+            member_id, slot = fallback_target
+            if member := members.get(member_id):
+                name = execution_name(member, slot)
+                normalized = f"@{name} {normalized}".rstrip()
+                target = {"member_id": member_id, "instance_slot": slot}
+                if slot is None and member["max_concurrency"] > 1:
+                    target["excluded_slots"] = []
+                return {name: None}, [target], "targeted", normalized
+        if reference is not None and sender_type == "brain":
+            return {}, [], "targeted", normalized
+        if lead := members.get(group["lead_member_id"]):
+            target = {"member_id": lead["id"]}
+            if lead["max_concurrency"] > 1:
+                target["excluded_slots"] = []
+            if reference is not None:
+                name = lead["display_name"]
+                return {name: None}, [target], "targeted", f"@{name} {normalized}".rstrip()
+            return {}, [target], "targeted", normalized
+        return {}, [], "targeted", normalized
+
+    def draft_targets_busy(
+        self, group: dict, content: str, members: dict, reference: dict | None,
+        fallback_target: tuple[str, int | None] | None,
+    ) -> bool:
+        _, targets, _, _ = self._message_targets(group, content, members, "user", None, reference, fallback_target)
+        reserved = set()
+        for target in targets:
+            member_id = target["member_id"]
+            member = members[member_id]
+            for slot in self._entry_slots(member, target):
+                key = (member_id, slot)
+                if key not in reserved and self._slot_available(member, slot):
+                    reserved.add(key)
+                    break
+            else:
+                return True
+        return False
 
     def _targets(
         self, content: str, members: list[dict], sender_type: str, source: dict | None, *, trimmed_prefix: int = 0,
@@ -488,15 +721,47 @@ class Orchestrator:
         return mentions, targets
 
     def _slot_available(self, member: dict, slot: int | None) -> bool:
-        if execution_key(member["id"], slot) in self.turns:
-            return False
+        key = execution_key(member["id"], slot)
         execution = self.store.get_execution(member["id"], slot)
-        # 单开仍由宿主处理原会话中正在执行的普通指令。
+        session_id = execution["session_id"] if execution else None
+        paused = self._queue_paused(session_id)
+        if any(turn.key == key and not (paused and turn.queued) for turn in self._all_turns()):
+            return False
         return execution is None or (
-            not self._has_control(execution["session_id"]) and (
-                slot is None or self.app.sessions.get(execution["session_id"], {}).get("status") != "running"
-            )
+            not self._has_control(session_id)
+            and (paused or not self.host_queues.get(session_id))
+            and self.app.sessions.get(session_id, {}).get("status") != "running"
         )
+
+    def _queue_paused(self, session_id: str | None) -> bool:
+        return session_id in self._paused_queues and (
+            self.app.sessions.get(session_id, {}).get("status") != "running"
+            or session_id in self._terminal_sessions
+        )
+
+    def _steer_interrupting(self, session_id: str) -> bool:
+        return any(
+            turn.session_id == session_id and not turn.cancelled and not turn.started and (
+                turn.steered_request_id is not None
+                or (turn.queued and turn.delivery_mode == "steer"
+                    and turn.submitting_follow_up and not turn.submitted_options)
+            )
+            for turn in self._all_turns()
+        )
+
+    def _entry_slots(self, member: dict, entry: dict) -> list[int | None]:
+        if member["max_concurrency"] == 1:
+            return [None]
+        if "excluded_slots" in entry:
+            return [slot for slot in range(1, member["max_concurrency"] + 1) if slot not in entry["excluded_slots"]]
+        return [entry.get("instance_slot") or 1]
+
+    def _queue_slot(self, member: dict, entry: dict) -> int | None:
+        slots = self._entry_slots(member, entry)
+        for slot in slots:
+            if self._slot_available(member, slot):
+                return slot
+        return next(iter(slots), None)
 
     def _thinking_limits(self, member: dict) -> tuple[tuple[str, ...], str | None]:
         runner = self.app.runners.get(member["runner_id"], {})
@@ -506,7 +771,7 @@ class Orchestrator:
 
     def _pending_entries(
         self, members: dict, targets: list[dict], msg_id: int, *, automatic: bool,
-        image_sources: tuple[int, ...] = (),
+        image_sources: tuple[int, ...] = (), delivery_mode: str = "queue",
     ) -> list[dict]:
         entries = []
         for target in targets:
@@ -514,7 +779,7 @@ class Orchestrator:
             slot = target.get("instance_slot")
             member = self.store.get_execution(member_id, slot) if slot else members[member_id]
             levels, maximum = self._thinking_limits(member or members[member_id])
-            entry = {**target, "msg_id": msg_id, "automatic": automatic,
+            entry = {**target, "id": uuid4().hex, "delivery_mode": delivery_mode, "msg_id": msg_id, "automatic": automatic,
                      "thinking_level": clamp_thinking_level(target.get("thinking_level"), maximum, levels)}
             if slot is None:
                 entry.pop("instance_slot", None)
@@ -523,13 +788,14 @@ class Orchestrator:
             entries.append(entry)
         return entries
 
-    def _enqueue_automatic(self, run: dict, entries: list[dict]) -> None:
+    def _enqueue_automatic(self, run: dict, entries: list[dict]) -> list[dict]:
         pending = run["pending_queue"]
         # 保留原排位，使用最新一次分派的档位。
         round_robin_entries = {
             execution_key(entry["member_id"], entry.get("instance_slot")): entry
             for entry in pending if not entry["automatic"]
         } if run["mode"] == "round_robin" else {}
+        enqueued = []
         for entry in entries:
             slot = entry.get("instance_slot")
             if "excluded_slots" in entry and 1 not in entry["excluded_slots"]:
@@ -538,16 +804,19 @@ class Orchestrator:
             scheduled = round_robin_entries.pop(key, None)
             if scheduled is None:
                 pending.append(entry)
+                enqueued.append(entry)
                 continue
             if slot is not None and "target_name" in entry:
                 scheduled.update(msg_id=entry["msg_id"], target_name=entry["target_name"],
                                  target_start=entry["target_start"])
-            scheduled.update(thinking_level=entry["thinking_level"], delegated=True)
+            scheduled.update(thinking_level=entry["thinking_level"], delivery_mode=entry["delivery_mode"], delegated=True)
             if "image_sources" in entry:
                 sources = scheduled.get("image_sources", [])
                 scheduled["image_sources"] = list(dict.fromkeys([*sources, *entry["image_sources"]]))
+            enqueued.append(scheduled)
         if entries:
             self.store.update_run(run["id"], pending_queue=pending)
+        return enqueued
 
     def _has_control(self, session_id: str | None) -> bool:
         return session_id in self.approvals or session_id in self.questions
@@ -561,11 +830,12 @@ class Orchestrator:
             run = self.store.get_run(initial["id"])
             while run["status"] in OPEN_RUNS:
                 jobs = [
-                    turn for turn in self.turns.values()
+                    turn for turn in self._all_turns()
                     if turn.run_id == run["id"] and not turn.cancelled
                 ]
+                urgent = [item for item in run["pending_queue"] if item.get("watchdog")]
                 waiting = any(self._has_control(turn.session_id) for turn in jobs)
-                if waiting and (run["mode"] == "round_robin" or not run["pending_queue"]):
+                if waiting and not urgent and (run["mode"] == "round_robin" or not run["pending_queue"]):
                     if run["status"] != "paused_by_control":
                         self.store.update_run(run["id"], status="paused_by_control")
                     break
@@ -576,7 +846,7 @@ class Orchestrator:
                     if run["status"] != status:
                         self.store.update_run(run["id"], status=status)
                     break
-                if run["mode"] == "round_robin" and jobs:
+                if run["mode"] == "round_robin" and jobs and not urgent:
                     if run["status"] != "active":
                         self.store.update_run(run["id"], status="active")
                     break
@@ -595,23 +865,47 @@ class Orchestrator:
                     continue
 
                 # 定向接力可跳过忙碌槽位，先启动其他任务。
-                candidates = pending[:1] if run["mode"] == "round_robin" else pending
+                candidates = (
+                    (urgent or pending[:1]) if run["mode"] == "round_robin"
+                    else [*urgent, *(item for item in pending if not item.get("watchdog"))]
+                )
                 entry = None
+                busy = False
                 for candidate in candidates:
                     member = members[candidate["member_id"]]
-                    if member["max_concurrency"] == 1:
-                        slots = [None]
-                    elif "excluded_slots" in candidate:
-                        slots = [slot for slot in range(1, member["max_concurrency"] + 1)
-                                 if slot not in candidate["excluded_slots"]]
-                    else:
-                        slots = [candidate.get("instance_slot") or 1]
+                    slots = self._entry_slots(member, candidate)
+                    busy_slots = []
                     for slot in slots:
                         if self._slot_available(member, slot):
                             entry = candidate
                             break
                         execution = self.store.get_execution(member["id"], slot)
-                        waiting |= execution is not None and self._has_control(execution["session_id"])
+                        if not execution or not execution["session_id"]:
+                            continue
+                        session_id = execution["session_id"]
+                        session = self.app.sessions.get(session_id, {})
+                        waiting |= self._has_control(session_id)
+                        active = self.turns.get(execution_key(member["id"], slot))
+                        if session_id in self._terminal_sessions and not (active and active.started):
+                            continue
+                        if active and ((not active.started and not active.queued) or active.cancelled or active.trigger_id is None):
+                            continue
+                        if active and not candidate.get("watchdog") and (
+                            run["mode"] == "round_robin" or active.trigger_id == candidate["msg_id"]
+                        ):
+                            continue
+                        if any(turn.session_id == session_id and not turn.queued for turn in self.follow_ups.values()):
+                            continue
+                        if active is not None and session.get("permission_mode") != execution["permission_mode"]:
+                            continue
+                        if active is not None or session.get("status") == "running" or self._has_control(session_id):
+                            busy_slots.append(slot)
+                    if entry is None and busy_slots:
+                        slot = min(busy_slots, key=lambda item: sum(
+                            queued["queued_id"] != candidate.get("id")
+                            for queued in self.queued_for_member(group_id, member["id"], item)
+                        ))
+                        entry, busy = candidate, True
                     if entry is not None:
                         break
                 if entry is None:
@@ -627,30 +921,40 @@ class Orchestrator:
                 self.store.update_run(
                     run["id"], status="active", pending_queue=[item for item in pending if item is not entry],
                 )
-                self._start_turn(group, member, run["id"], entry)
+                self._start_turn(group, member, run["id"], entry, busy=busy)
                 run = self.store.get_run(run["id"])
 
     def _start_turn(
-        self, group: dict, member: dict, run_id: str, entry: dict,
+        self, group: dict, member: dict, run_id: str, entry: dict, *, busy: bool,
     ) -> None:
         trigger_id = entry["msg_id"]
         slot = member.get("instance_slot")
         name = execution_name(member, slot)
-        message = self.store.append_message(
-            group["id"], "member", name,
-            sender_id=member["id"], relay_run_id=run_id, reply_to_msg_id=trigger_id,
-            session_id=member["session_id"], instance_slot=slot, status="streaming",
-        )
         levels, maximum = self._thinking_limits(member)
         automatic = entry["automatic"] or entry.get("delegated", False)
         thinking = clamp_thinking_level(entry.get("thinking_level"), maximum, levels)
         if thinking is None and not automatic:
             thinking = clamp_thinking_level(member["delegated_thinking_level"], maximum, levels)
+        dispatch = self._dispatches.pop(entry.get("id"), None)
+        if dispatch is not None:
+            dispatch.result["target"] = name
+            dispatch.awaiting_host = True
         turn = Turn(
-            member["id"], group["id"], member["session_id"], run_id, message["id"],
+            member["id"], group["id"], member["session_id"], run_id,
             thinking_level=thinking, maximum_thinking_level=maximum, automatic=automatic, instance_slot=slot,
+            entry_id=entry.get("id") or uuid4().hex, trigger_id=trigger_id,
+            delivery_mode=entry.get("delivery_mode", "queue"), dispatch=dispatch,
         )
-        self.turns[turn.key] = turn
+        if not busy or turn.delivery_mode == "queue":
+            self._ensure_reply(turn, member)
+        primary = self.turns.get(turn.key)
+        if primary is not None and primary.queued and self._queue_paused(primary.session_id):
+            self.follow_ups[primary.sender] = primary
+            self.turns[turn.key] = turn
+        elif primary is not None:
+            self.follow_ups[turn.sender] = turn
+        else:
+            self.turns[turn.key] = turn
         trigger = self.store.get_message(trigger_id)
         members = self.store.list_members(group["id"])
         names = {item["display_name"].casefold(): item["display_name"] for item in members}
@@ -665,7 +969,7 @@ class Orchestrator:
                 trigger["content"], entry["target_name"], names.values(), target_start=entry.get("target_start"),
             )
         if member["session_id"]:
-            self._send_context(turn, group, member, trigger, directed, entry.get("image_sources", ()))
+            self._send_context(turn, group, member, trigger, directed, entry.get("image_sources", ()), busy=busy)
             return
 
         created_thinking_level = turn.thinking_level or turn.maximum_thinking_level
@@ -698,7 +1002,7 @@ class Orchestrator:
             if turn.cancelled or current is None:
                 self._finish(turn, "cancelled")
             elif not ok or turn.session_id is None:
-                self._finish(turn, "failed", "创建成员会话失败")
+                self._finish(turn, "failed", _error_hint(error, "创建成员会话失败"))
             else:
                 self._send_context(
                     turn, self.store.get_group(turn.group_id), current, trigger, directed, entry.get("image_sources", ()),
@@ -723,6 +1027,16 @@ class Orchestrator:
             "permission_mode": permission_mode,
         }, created)
 
+    def _ensure_reply(self, turn: Turn, member: dict, hint: str | None = None) -> None:
+        if turn.message_id is not None or turn.trigger_id is None:
+            return
+        message = self.store.append_message(
+            turn.group_id, "member", execution_name(member, turn.instance_slot),
+            sender_id=turn.member_id, relay_run_id=turn.run_id, reply_to_msg_id=turn.trigger_id,
+            session_id=turn.session_id, instance_slot=turn.instance_slot, status="streaming", tool_hint=hint,
+        )
+        turn.message_id = message["id"]
+
     def _identity_prompt(self, group: dict, member: dict) -> str:
         return build_identity_prompt(
             group, member, self.store.list_members(group["id"]), self.app.runners, self.app.sessions,
@@ -731,7 +1045,7 @@ class Orchestrator:
 
     def _send_context(
         self, turn: Turn, group: dict, member: dict, trigger: dict, directed: str | None,
-        inherited_sources: Iterable[int],
+        inherited_sources: Iterable[int], *, busy: bool = False,
     ) -> None:
         cursor = max(member["last_seen_msg_id"], group["topic_start_msg_id"])
         seen_ahead = self._seen_ahead.get(turn.key, set())
@@ -783,13 +1097,22 @@ class Orchestrator:
         identity = self._identity_prompt(group, member)
         if not member["prompt_seeded"] or member["identity_prompt_hash"] != sha256(identity.encode()).hexdigest():
             turn.identity_prompt = identity
-        prompt = build_prompt(messages, turn.identity_prompt)
-        self._submit(turn, prompt, member, messages)
+        activity = []
+        for execution in self.group_executions(group["id"], include_unused=True):
+            slot = execution.get("instance_slot")
+            if execution_key(execution["id"], slot) == turn.key:
+                continue
+            state = self.member_state(execution, live=True)["status"]
+            if state != "idle":
+                activity.append(f"{execution_name(execution, slot)}：{STATUS_LABELS[state]}")
+        prompt = build_prompt(messages, turn.identity_prompt, f"[当前运行状态] {'；'.join(activity)}" if activity else "")
+        self._submit(turn, prompt, member, messages, busy=busy)
 
     def _flush_pending_option_sync(self, session_id: str | None) -> None:
         if not session_id or session_id not in self._pending_option_sync:
             return
-        if any(turn.session_id == session_id and not turn.cancelled for turn in self.turns.values()):
+        if any(turn.session_id == session_id and not turn.cancelled
+               and not (turn.queued and self._queue_paused(session_id)) for turn in self._all_turns()):
             return
         session = self.app.sessions.get(session_id, {})
         if session.get("status") == "running":
@@ -807,8 +1130,9 @@ class Orchestrator:
 
         self.app.rpc("core.update_session", {"session_id": session_id, **changes}, synced)
 
-    def _submit(self, turn: Turn, prompt: str, member: dict, messages: list[dict]) -> None:
-        self._pending_option_sync.pop(turn.session_id, None)
+    def _submit(self, turn: Turn, prompt: str, member: dict, messages: list[dict], *, busy: bool = False) -> None:
+        if not busy:
+            self._pending_option_sync.pop(turn.session_id, None)
         runner_id = member["runner_id"]
         base_params = {"session_id": turn.session_id, "sender": turn.sender, "prompt": prompt}
         if self.app.runners.get(runner_id, {}).get("supports_images"):
@@ -824,7 +1148,7 @@ class Orchestrator:
         changes = {}
         default_service_tier = None
         desired_level = turn.thinking_level or turn.maximum_thinking_level
-        if turn.message_id is not None:
+        if turn.trigger_id is not None:
             if desired_level != session.get("thinking_level"):
                 changes["thinking_level"] = desired_level
             service_tier = member["service_tier"]
@@ -842,13 +1166,15 @@ class Orchestrator:
             # 宿主队列不能覆盖权限，等会话空闲后在送出指令前同步。
             self._pending_option_sync[turn.session_id] = changes
             turn.resume_submission = lambda: self._submit(turn, prompt, member, messages)
+            if turn.dispatch is not None and turn.dispatch.awaiting_host:
+                turn.dispatch.resolve("queued")
 
-        if "permission_mode" in changes and session.get("status") == "running":
+        if "permission_mode" in changes and (busy or session.get("status") == "running"):
             wait_for_permission_sync()
             return
 
         def dispatch(synced: dict) -> None:
-            if self.turns.get(turn.key) is not turn:
+            if not self._owns_turn(turn):
                 return
             if turn.cancelled:
                 self._finish(turn, "cancelled")
@@ -862,34 +1188,94 @@ class Orchestrator:
             if "service_tier" in pending and pending["service_tier"] is None and default_service_tier is not None:
                 params["service_tier"] = default_service_tier
 
-            def queued(ok: bool, result: Any, error: Any) -> None:
-                if ok and result.get("outcome") == "queued":
-                    self._accepted(turn, result["queued_id"], queued=True)
-                elif ok and result.get("request_id"):
-                    self._accepted(turn, result["request_id"])
-                elif not turn.started:
-                    self._finish(turn, "failed", "加入会话队列失败")
+            def follow_up() -> None:
+                follow_up_params = {**params, "mode": turn.delivery_mode}
+                if turn.delivery_mode == "steer":
+                    active = self.turns.get(turn.key)
+                    effective_level = synced.get("thinking_level")
+                    effective_tier = synced.get("service_tier")
+                    default_tier = member_default_service_tier(
+                        self.app.runners.get(runner_id, {}), synced.get("model") or member["model"],
+                    )
+                    if active and active.started and active.session_id == turn.session_id:
+                        effective_level = active.effective_thinking_level
+                        effective_tier = active.effective_service_tier
+                    effective_tier = effective_tier or default_tier
+                    desired_tier = member["service_tier"] or default_tier
+                    if desired_level == effective_level:
+                        follow_up_params.pop("thinking_level", None)
+                    if desired_tier == effective_tier:
+                        follow_up_params.pop("service_tier", None)
+                    elif desired_tier is not None:
+                        follow_up_params["service_tier"] = desired_tier
+                turn.option_sync = pending
+                turn.submitted_options = {key: follow_up_params[key] for key in TURN_OPTION_FIELDS
+                                          if key in follow_up_params}
+                turn.submitting_follow_up = True
+
+                def accepted(ok: bool, result: Any, error: Any) -> None:
+                    turn.submitting_follow_up = False
+                    if turn.timed_out:
+                        if not ok:
+                            self._expired_prompts.pop(turn.sender, None)
+                        elif result["outcome"] == "steered":
+                            # 内核返回原轮 ID，独立续聊的 ID 由队列或 prompt 事件确认。
+                            turn.steered_request_id = result["request_id"]
+                            if turn.request_id is not None:
+                                self._cancel_expired_prompt(turn, turn.request_id)
+                        else:
+                            queued = result["outcome"] == "queued"
+                            self._cancel_expired_prompt(turn, result["queued_id" if queued else "request_id"], queued)
+                        return
+                    if ok:
+                        outcome = result["outcome"]
+                        if outcome == "queued":
+                            self._accepted(turn, result["queued_id"], queued=True)
+                        elif outcome == "started":
+                            self._accepted(turn, result["request_id"])
+                        elif self._owns_turn(turn) and not turn.started:
+                            # 原地插话等同 request_id 的 prompt；打断续聊等新的排队 ID。
+                            turn.steered_request_id = result["request_id"]
+                        if turn.dispatch is not None and turn.dispatch.awaiting_host:
+                            turn.dispatch.resolve(outcome)
+                        self._pump(turn.group_id)
+                    elif not turn.started:
+                        hint = _error_hint(error, "提交成员追问失败")
+                        if self._owns_turn(turn):
+                            self._finish(turn, "failed", hint)
+                        elif turn.dispatch is not None and turn.dispatch.awaiting_host:
+                            turn.dispatch.resolve(None, hint)
+
+                self.app.rpc("core.submit_follow_up", follow_up_params, accepted)
 
             def sent(ok: bool, result: Any, error: Any) -> None:
+                turn.submitting_prompt = False
+                if turn.timed_out:
+                    if ok and result.get("request_id"):
+                        self._cancel_expired_prompt(turn, result["request_id"])
+                    else:
+                        self._expired_prompts.pop(turn.sender, None)
+                    return
                 if ok and result.get("request_id"):
                     self._accepted(turn, result["request_id"])
+                    if turn.dispatch is not None and turn.dispatch.awaiting_host:
+                        turn.dispatch.resolve("started")
                 elif not turn.cancelled and not turn.started and (error or {}).get("code") == "busy":
-                    if pending:
-                        self._pending_option_sync[turn.session_id] = pending
-                    self.app.rpc("core.submit_follow_up", {**params, "mode": "queue"}, queued)
+                    follow_up()
                 elif not turn.started:
-                    self._finish(turn, "failed", "发送成员指令失败")
+                    self._finish(turn, "failed", _error_hint(error, "发送成员指令失败"))
 
-            if self.app.sessions.get(turn.session_id, {}).get("status") == "running":
-                if pending:
-                    self._pending_option_sync[turn.session_id] = pending
-                self.app.rpc("core.submit_follow_up", {**params, "mode": "queue"}, queued)
+            if busy or self.app.sessions.get(turn.session_id, {}).get("status") == "running":
+                follow_up()
             else:
+                turn.submitted_options = {key: params[key] for key in TURN_OPTION_FIELDS
+                                          if key in params}
+                turn.submitting_prompt = True
                 self.app.rpc("core.send_prompt", params, sent)
 
-        if changes and session.get("status") != "running":
+        if changes and not busy and session.get("status") != "running":
             def updated(ok: bool, result: Any, error: Any) -> None:
-                if self.turns.get(turn.key) is not turn:
+                if not self._owns_turn(turn):
                     return
                 if turn.cancelled:
                     self._finish(turn, "cancelled")
@@ -903,7 +1289,7 @@ class Orchestrator:
                         wait_for_permission_sync()
                     else:
                         self._pending_option_sync.pop(turn.session_id, None)
-                        self._finish(turn, "failed", "同步成员执行权限失败")
+                        self._finish(turn, "failed", _error_hint(error, "同步成员执行权限失败"))
                     return
                 else:
                     self._pending_option_sync[turn.session_id] = changes
@@ -915,71 +1301,128 @@ class Orchestrator:
             dispatch(session)
 
     def _accepted(self, turn: Turn, request_id: str, queued: bool = False) -> None:
-        if self.turns.get(turn.key) is not turn:
+        if not self._owns_turn(turn):
             if turn.cancelled and turn.request_id is None:
                 turn.request_id = request_id
                 turn.queued = queued
                 self._cancel_request(turn)
+            return
+        if turn.started:
             return
         turn.request_id = request_id
         if turn.cancelled:
             turn.queued = queued and not turn.started
             self._cancel_request(turn)
             self._finish(turn, "cancelled")
-        elif not turn.started and queued:
-            turn.queued = True
-            if turn.message_id is not None:
-                self.store.update_message(turn.message_id, request_id=request_id, tool_hint="排队中")
-                self.app.message_changed(turn.group_id, turn.message_id)
-        elif not turn.started:
+        elif queued:
+            self._mark_queued(turn, request_id)
+        else:
             self._started(turn, request_id)
+            self._pump(turn.group_id)
+
+    def _mark_queued(self, turn: Turn, queued_id: str) -> None:
+        if turn.started or (turn.queued and turn.request_id == queued_id):
+            return
+        turn.queued = True
+        turn.request_id = queued_id
+        member = self.store.get_execution(turn.member_id, turn.instance_slot)
+        if member:
+            self._ensure_reply(turn, member, "排队中")
+        if turn.message_id is not None:
+            self.store.update_message(turn.message_id, request_id=queued_id, tool_hint="排队中")
+            self.app.message_changed(turn.group_id, turn.message_id)
+        if turn.cancelled:
+            self._cancel_request(turn)
+            self._finish(turn, "cancelled")
 
     def _started(self, turn: Turn, request_id: str) -> None:
         if turn.started:
             return
+        previous = self.turns.get(turn.key)
+        if previous is not turn:
+            if previous is not None:
+                self.follow_ups[previous.sender] = previous
+            self.follow_ups.pop(turn.sender, None)
+            self.turns[turn.key] = turn
         turn.request_id = request_id
         turn.started = True
         turn.queued = False
-        if turn.message_id is not None:
-            member = self.store.get_execution(turn.member_id, turn.instance_slot)
-            thinking_level = turn.thinking_level
-            if member is not None and member["session_id"] == turn.session_id:
-                session = self.app.sessions.get(turn.session_id, {})
-                thinking_level = (
-                    thinking_level or turn.maximum_thinking_level or session.get("thinking_level")
+        self._paused_queues.discard(turn.session_id)
+        session = self.app.sessions.get(turn.session_id, {})
+        member = self.store.get_execution(turn.member_id, turn.instance_slot)
+        runner = self.app.runners.get(member["runner_id"], {}) if member else {}
+        model = session.get("model") or (member["model"] if member else None)
+        options = turn.request_options
+        turn.effective_thinking_level = (
+            options.get("thinking_level") or session.get("thinking_level") or runner.get("default_thinking_level")
+        )
+        turn.effective_service_tier = (
+            options.get("service_tier") or session.get("service_tier") or member_default_service_tier(runner, model)
+        )
+        if turn.session_id in self.host_queues:
+            self.host_queues[turn.session_id] = [
+                item for item in self.host_queues[turn.session_id] if item["id"] != request_id
+            ]
+        if turn.option_sync is not None:
+            self._pending_option_sync.pop(turn.session_id, None)
+            if turn.option_sync:
+                self._pending_option_sync[turn.session_id] = turn.option_sync
+        turn.started_at = turn.last_activity_at = self.app.clock()
+        if self._has_control(turn.session_id):
+            turn.paused_at = turn.started_at
+        if member is not None:
+            self._ensure_reply(turn, member)
+        self._record_delivery(turn, member)
+
+    def _record_delivery(self, turn: Turn, member: dict | None, into: Turn | None = None) -> None:
+        if turn.trigger_id is None:
+            return
+        if into is not None:
+            into.image_sources = tuple(dict.fromkeys((*into.image_sources, *turn.image_sources)))
+            self._record_activity(into)
+        thinking_level = turn.thinking_level
+        if member is not None and member["session_id"] == turn.session_id:
+            session = self.app.sessions.get(turn.session_id, {})
+            thinking_level = thinking_level or turn.maximum_thinking_level or session.get("thinking_level")
+            cursor = max(member["last_seen_msg_id"], turn.next_cursor)
+            changes = {"last_seen_msg_id": cursor}
+            if turn.automatic:
+                changes["delegated_thinking_level"] = (
+                    turn.thinking_level if turn.thinking_level != turn.maximum_thinking_level else None
                 )
-                changes = {"last_seen_msg_id": turn.next_cursor}
-                if turn.automatic:
-                    changes["delegated_thinking_level"] = (
-                        turn.thinking_level if turn.thinking_level != turn.maximum_thinking_level else None
-                    )
-                if turn.identity_prompt and turn.identity_prompt == self._identity_prompt(
-                    self.store.get_group(turn.group_id), member,
-                ):
-                    changes["prompt_seeded"] = True
-                    changes["identity_prompt_hash"] = sha256(turn.identity_prompt.encode()).hexdigest()
-                self.store.update_execution(member, **changes)
-                ahead = self._seen_ahead.get(turn.key, set()).union(turn.delivered)
-                ahead = {msg_id for msg_id in ahead if msg_id > turn.next_cursor}
-                if ahead:
-                    self._seen_ahead[turn.key] = ahead
-                else:
-                    self._seen_ahead.pop(turn.key, None)
+            if turn.identity_prompt and turn.identity_prompt == self._identity_prompt(
+                self.store.get_group(turn.group_id), member,
+            ):
+                changes["prompt_seeded"] = True
+                changes["identity_prompt_hash"] = sha256(turn.identity_prompt.encode()).hexdigest()
+            self.store.update_execution(member, **changes)
+            ahead = self._seen_ahead.get(turn.key, set()).union(turn.delivered)
+            ahead = {msg_id for msg_id in ahead if msg_id > cursor}
+            if ahead:
+                self._seen_ahead[turn.key] = ahead
+            else:
+                self._seen_ahead.pop(turn.key, None)
+        if turn.message_id is not None:
             self.store.update_message(
-                turn.message_id, request_id=request_id, tool_hint=None, thinking_level=thinking_level,
+                turn.message_id, request_id=turn.request_id, tool_hint=None, thinking_level=thinking_level,
             )
             self.app.message_changed(turn.group_id, turn.message_id)
 
-    def _finish(self, turn: Turn, status: str, hint: str | None = None) -> None:
-        if self.turns.get(turn.key) is not turn:
+    def _finish(self, turn: Turn, status: str, hint: str | None = None, *, pump: bool = True) -> None:
+        if not self._owns_turn(turn):
             return
         if turn.cancelled:
             status, hint = "cancelled", None
-        self.turns.pop(turn.key)
-        if not turn.started:
+        if self.turns.get(turn.key) is turn:
+            self.turns.pop(turn.key)
+        else:
+            self.follow_ups.pop(turn.sender)
+        if turn.started:
+            self._session_status_since[turn.session_id] = self.app.clock()
+        if turn.resume_submission is not None:
             self._pending_option_sync.pop(turn.session_id, None)
         member = self.store.get_execution(turn.member_id, turn.instance_slot)
-        if turn.message_id is None:
+        if turn.trigger_id is None:
             if status == "completed" and turn.summary_text.strip() and member and member["session_id"] == turn.session_id:
                 self.store.reset_member_session(
                     turn.member_id, turn.summary_text.strip(), turn.summary_until, turn.instance_slot,
@@ -988,55 +1431,244 @@ class Orchestrator:
                 self.app.sync_session_tags()
                 self.app.toast("会话已重置", "success")
             elif status != "cancelled":
-                self.app.toast("未能重置会话", "warning")
+                self.app.toast(hint or "未能重置会话", "warning")
         else:
+            if member:
+                self._ensure_reply(turn, member)
             message = self.store.get_message(turn.message_id)
             mentions = {}
-            if status == "completed":
+            run = self.store.get_run(turn.run_id)
+            if status == "completed" and message is not None:
                 members = self.store.list_members(turn.group_id)
                 mentions, targets = self._targets(message["content"], members, "member", member)
-                run = self.store.get_run(turn.run_id)
                 if targets and run is not None and run["status"] in OPEN_RUNS:
                     self._enqueue_automatic(run, self._pending_entries(
                         {item["id"]: item for item in members}, targets, message["id"], automatic=True,
                         image_sources=turn.image_sources,
                     ))
-            thinking_level = message["thinking_level"]
-            if turn.started and thinking_level is None:
-                thinking_level = self.app.sessions.get(turn.session_id, {}).get("thinking_level")
-            self.store.update_message(
-                turn.message_id, status=status, mentions=list(mentions), tool_hint=hint, thinking_level=thinking_level,
-            )
+            if message is not None:
+                thinking_level = message["thinking_level"]
+                if turn.started and thinking_level is None:
+                    thinking_level = self.app.sessions.get(turn.session_id, {}).get("thinking_level")
+                self.store.update_message(
+                    turn.message_id, status=status, mentions=list(mentions), tool_hint=hint, thinking_level=thinking_level,
+                )
             if status in ("completed", "failed"):
                 self.app.received(turn.group_id)
+            if status == "failed":
+                self._watchdog(turn, hint or "成员会话运行失败")
+            elif (status == "completed" and not turn.posted_to_group and member and not member["is_lead"]
+                  and run and run["status"] in OPEN_RUNS):
+                if message is not None and not message["content"].strip():
+                    self._watchdog(turn, "成员完成轮次，但回复为空")
+                elif turn.automatic and not mentions and not run["pending_queue"] and not any(
+                    other.run_id == run["id"] and not other.cancelled for other in self._all_turns()
+                ):
+                    self._watchdog(turn, "自动接力结束时未点名下一位成员")
+        if (turn.dispatch is not None and turn.dispatch.awaiting_host and not turn.started
+                and not turn.submitting_follow_up and status in ("failed", "cancelled")):
+            turn.dispatch.resolve(None, hint or "分派已取消")
 
-        self._pump(turn.group_id)
+        if pump:
+            self._pump(turn.group_id)
         self._flush_pending_option_sync(turn.session_id)
         self.app.group_changed(turn.group_id)
 
+    def _watchdog(self, turn: Turn, reason: str) -> None:
+        run = self.store.get_run(turn.run_id)
+        group = self.store.get_group(turn.group_id)
+        if (run and run["status"] not in OPEN_RUNS) or not group or group["archived"]:
+            return
+        member = self.store.get_member(turn.member_id)
+        lead = self.store.get_member(group["lead_member_id"])
+        name = execution_name(member, turn.instance_slot) if member else "已移除成员"
+        if turn.instance_slot is not None:
+            name = f"{name}（槽位 {turn.instance_slot}）"
+        reason = f"{name}：{reason}。"
+        if run is None:
+            note = "请手动处理该轮会话。"
+        elif lead is None:
+            note = "群聊尚未指定 Lead，请手动处理。"
+        elif lead["id"] == turn.member_id:
+            note = "Lead 需要关注，请手动处理。"
+        elif run["watchdog_wakeups"] >= WATCHDOG_WAKEUP_LIMIT:
+            note = "本次接力已自动唤醒 Lead 两次，请手动处理。"
+        else:
+            note = f"请 Lead {lead['display_name']} 判断是否继续接力。"
+        message = self.store.append_message(
+            turn.group_id, "system", "群聊看门狗", reason + note,
+            relay_run_id=turn.run_id, reply_to_msg_id=turn.message_id,
+        )
+        self.app.received(turn.group_id)
+        if run is None or lead is None or lead["id"] == turn.member_id:
+            self.app.toast(reason + note, "warning")
+        elif run["watchdog_wakeups"] < WATCHDOG_WAKEUP_LIMIT:
+            target = {"member_id": lead["id"]}
+            if lead["max_concurrency"] > 1:
+                target["excluded_slots"] = []
+            entry, = self._pending_entries({lead["id"]: lead}, [target], message["id"], automatic=True)
+            entry["watchdog"] = True
+            self.store.update_run(
+                run["id"], pending_queue=[*run["pending_queue"], entry], watchdog_wakeups=run["watchdog_wakeups"] + 1,
+            )
+        self.app.group_changed(turn.group_id)
+
+    def _record_activity(self, turn: Turn) -> None:
+        turn.last_activity_at = self.app.clock()
+        turn.stalled_warned = False
+
+    def check_watchdog(self) -> None:
+        now = self.app.clock()
+        groups = set()
+        for turn in list(self.turns.values()):
+            if (
+                not turn.started or turn.cancelled or turn.stalled_warned
+                or self._has_control(turn.session_id)
+            ):
+                continue
+            key = "watchdog_tool_seconds" if turn.running_tools else "watchdog_idle_seconds"
+            if now - turn.last_activity_at < self.app.settings[key]:
+                continue
+            turn.stalled_warned = True
+            reason = "运行中的工具长时间没有进展" if turn.running_tools else "模型长时间没有进展"
+            self._watchdog(turn, reason)
+            groups.add(turn.group_id)
+        for group_id in groups:
+            self._pump(group_id)
+
+    def _cancel_expired_prompt(
+        self, turn: Turn, request_id: str, queued: bool = False, *, from_prompt: bool = False,
+    ) -> None:
+        if turn.sender not in self._expired_prompts:
+            return
+        shares_original = not queued and request_id == turn.steered_request_id
+        if from_prompt:
+            active = self.turns.get(turn.key)
+            shares_original |= request_id == self._observed_requests.get(turn.session_id) or (
+                active is not None and active.started and active.session_id == turn.session_id
+                and active.request_id == request_id
+            )
+            if not shares_original and turn.submitting_follow_up and turn.delivery_mode == "steer":
+                # 尚未知道宿主是原地插话还是开启新轮，等待回执或独立排队 ID。
+                turn.request_id = request_id
+                return
+        self._expired_prompts.pop(turn.sender)
+        if not shares_original:
+            turn.request_id = request_id
+            turn.queued = queued
+            self._cancel_request(turn)
+
     def _cancel_request(self, turn: Turn) -> None:
+        request_id = turn.request_id
         if turn.queued:
             def removed(ok: bool, result: Any, error: Any) -> None:
                 if not ok or not result["removed"]:
-                    self.app.rpc("core.cancel_request", {"request_id": turn.request_id})
+                    self.app.rpc("core.cancel_request", {"request_id": request_id})
 
             self.app.rpc("core.remove_queued", {
-                "session_id": turn.session_id, "queued_id": turn.request_id,
+                "session_id": turn.session_id, "queued_id": request_id,
             }, removed)
         else:
-            self.app.rpc("core.cancel_request", {"request_id": turn.request_id})
+            self.app.rpc("core.cancel_request", {"request_id": request_id})
+
+    def queued_for_member(self, group_id: str, member_id: str, instance_slot: int | None = None) -> list[dict]:
+        member = self.store.get_member(member_id)
+        if member is None or member["group_id"] != group_id:
+            return []
+        entries = []
+        pending = [
+            entry for run in self.store.list_runs(group_id, OPEN_RUNS) for entry in run["pending_queue"]
+            if entry["member_id"] == member_id
+        ]
+        queued_turns = [turn for turn in self._all_turns() if turn.member_id == member_id and turn.pending_queue]
+        slots = [instance_slot] if instance_slot is not None or member["max_concurrency"] == 1 else range(
+            1, member["max_concurrency"] + 1,
+        )
+        for slot in slots:
+            target = execution_name(member, slot)
+            execution = self.store.get_execution(member_id, slot)
+            turns = [turn for turn in queued_turns if turn.instance_slot == slot]
+            tracked = {turn.request_id: turn for turn in turns if turn.queued}
+            session_id = execution["session_id"] if execution else None
+            host_items = {item["id"]: item for item in self.host_queues.get(session_id, ())}
+            for queue_id in dict.fromkeys([*host_items, *tracked]):
+                turn = tracked.get(queue_id)
+                host_item = host_items.get(queue_id, {})
+                entries.append({
+                    "queued_id": turn.entry_id if turn else queue_id, "host_queued_id": queue_id,
+                    "instance_slot": slot, "target": target, "trigger_msg_id": turn.trigger_id if turn else None,
+                    "paused": self._queue_paused(session_id), "session_id": session_id,
+                    "host_text": host_item.get("text", ""), "host_has_images": host_item.get("has_images", False),
+                })
+            for turn in turns:
+                if not turn.queued:
+                    entries.append({
+                        "queued_id": turn.entry_id, "host_queued_id": None,
+                        "instance_slot": slot, "target": target, "trigger_msg_id": turn.trigger_id,
+                    })
+            for entry in pending:
+                if self._queue_slot(member, entry) == slot:
+                    entries.append({
+                        "queued_id": entry.get("id"), "host_queued_id": None, "instance_slot": slot,
+                        "target": target, "trigger_msg_id": entry["msg_id"],
+                    })
+        return entries
+
+    def resume_queue(self, group_id: str, session_id: str) -> None:
+        if (session_id not in self.store.group_session_ids(group_id)
+                or not self._queue_paused(session_id) or not self.host_queues.get(session_id)):
+            return
+
+        def resumed(ok: bool, result: Any, error: Any) -> None:
+            if not ok:
+                self.app.toast(_error_hint(error, "继续排队失败"), "warning")
+
+        self.app.rpc("core.resume_queue", {"session_id": session_id}, resumed)
+
+    def cancel_queued(self, group_id: str, queued_id: str) -> bool:
+        if not queued_id:
+            return False
+        for run in self.store.list_runs(group_id, OPEN_RUNS):
+            pending = [entry for entry in run["pending_queue"] if entry.get("id") != queued_id]
+            if pending != run["pending_queue"]:
+                self.store.update_run(run["id"], pending_queue=pending)
+                self._pump(group_id)
+                self.app.group_changed(group_id)
+                return True
+        for turn in self._all_turns():
+            if turn.group_id != group_id or not turn.pending_queue:
+                continue
+            if turn.entry_id == queued_id:
+                if turn.queued:
+                    def removed(ok: bool, result: Any, error: Any) -> None:
+                        if ok and result["removed"] and not turn.started:
+                            self._finish(turn, "cancelled")
+                        elif not ok:
+                            self.app.toast(_error_hint(error, "取消排队失败"), "warning")
+
+                    self.app.rpc("core.remove_queued", {
+                        "session_id": turn.session_id, "queued_id": turn.request_id,
+                    }, removed)
+                else:
+                    self._cancel_turn(turn)
+                    self._pump(group_id)
+                return True
+        for session_id in self.store.group_session_ids(group_id):
+            for entry in self.host_queues.get(session_id, ()):
+                if entry["id"] == queued_id:
+                    self.app.rpc("core.remove_queued", {"session_id": session_id, "queued_id": queued_id})
+                    return True
+        return False
 
     def _cancel_turn(self, turn: Turn) -> None:
         if turn.cancelled:
             return
         turn.cancelled = True
-        if not turn.started:
-            self._pending_option_sync.pop(turn.session_id, None)
         if turn.resume_submission is not None:
-            self._finish(turn, "cancelled")
+            self._finish(turn, "cancelled", pump=False)
         elif turn.request_id is not None:
             self._cancel_request(turn)
-            self._finish(turn, "cancelled")
+            self._finish(turn, "cancelled", pump=False)
         elif turn.message_id is not None:
             self.store.update_message(turn.message_id, status="cancelled", tool_hint=None)
 
@@ -1064,11 +1696,17 @@ class Orchestrator:
             slot = execution.get("instance_slot")
             if instance_slot is not None and slot != instance_slot:
                 continue
-            turn = self.turns.get(execution_key(member_id, slot))
-            if turn is not None:
+            session_id = execution["session_id"]
+            turns = [turn for turn in self._all_turns() if turn.key == execution_key(member_id, slot)]
+            for entry in self.host_queues.get(session_id, ()):
+                if all(turn.request_id != entry["id"] for turn in turns):
+                    self.app.rpc("core.remove_queued", {"session_id": session_id, "queued_id": entry["id"]})
+            for turn in sorted(turns, key=lambda item: item.started):
                 self._cancel_turn(turn)
-            elif execution["session_id"] and self.member_state(execution)["status"] != "idle":
-                self.app.rpc("core.cancel_session", {"session_id": execution["session_id"]})
+            if session_id and not any(turn.started for turn in turns) and (
+                self.app.sessions.get(session_id, {}).get("status") == "running" or self._has_control(session_id)
+            ):
+                self.app.rpc("core.cancel_session", {"session_id": session_id})
 
         self._pump(group_id)
         self.app.group_changed(group_id)
@@ -1078,10 +1716,11 @@ class Orchestrator:
         stopped = {run["id"] for run in runs}
         for run in runs:
             self.store.update_run(run["id"], status="stopped", pending_queue=[])
-        for turn in list(self.turns.values()):
+        for turn in sorted(self._all_turns(), key=lambda item: item.started):
             if turn.group_id != group_id or (run_id is not None and turn.run_id not in stopped):
                 continue
             self._cancel_turn(turn)
+        self._pump(group_id)
         self.app.group_changed(group_id)
         return len(stopped)
 
@@ -1132,11 +1771,56 @@ class Orchestrator:
             return
         if kind in self._controls_since_init:
             self._controls_since_init[kind].add(session_id)
+        had_control = self._has_control(session_id)
         controls = self.approvals if kind == "approval" else self.questions
         if control:
             controls[session_id] = control
         else:
             controls.pop(session_id, None)
+        has_control = self._has_control(session_id)
+        turn = self.turns.get(execution_key(member["id"], member.get("instance_slot")))
+        if turn and turn.started and had_control != has_control:
+            now = self.app.clock()
+            if has_control:
+                turn.paused_at = now
+            elif turn.paused_at is not None:
+                if turn.stalled_warned:
+                    turn.last_activity_at = now
+                else:
+                    turn.last_activity_at += now - max(turn.paused_at, turn.last_activity_at)
+                turn.paused_at = None
+                turn.stalled_warned = False
+        self._pump(member["group_id"])
+        self.app.group_changed(member["group_id"])
+
+    def _queue_updated(self, session_id: str, queued: list[dict]) -> None:
+        for item in queued:
+            expired = self._expired_prompts.get(item["sender"])
+            if expired is not None and expired.session_id == session_id:
+                self._cancel_expired_prompt(expired, item["id"], queued=True)
+        member = self.store.member_for_session(session_id)
+        if member is None:
+            return
+        previous_ids = {item["id"] for item in self.host_queues.get(session_id, ())}
+        self.host_queues[session_id] = [{
+            "id": item["id"], "sender": item["sender"],
+            "text": item.get("text", ""), "has_images": bool(item.get("images")),
+            **{key: item[key] for key in TURN_OPTION_FIELDS if item.get(key) is not None},
+        } for item in queued]
+        if not queued:
+            self._paused_queues.discard(session_id)
+        removed_ids = previous_ids - {item["id"] for item in queued}
+        by_sender = {item["sender"]: item for item in self.host_queues[session_id]}
+        for turn in list(self._all_turns()):
+            if turn.session_id != session_id or turn.started:
+                continue
+            if item := by_sender.get(turn.sender):
+                turn.queued_options = {key: item[key] for key in TURN_OPTION_FIELDS if key in item}
+                self._mark_queued(turn, item["id"])
+            elif turn.queued and turn.request_id in removed_ids:
+                # RPC 回执可能早于新增队列事件。只清理宿主快照确认过、尚未启动的消失项。
+                # 正常出队先收到启动的 prompt。
+                self._finish(turn, "cancelled", pump=False)
         self._pump(member["group_id"])
         self.app.group_changed(member["group_id"])
 
@@ -1151,19 +1835,41 @@ class Orchestrator:
             self.usages[session_id] = params["usage"]
             member = self.store.member_for_session(session_id)
             if member:
+                turn = self.turns.get(execution_key(member["id"], member.get("instance_slot")))
+                if turn and turn.started:
+                    self._record_activity(turn)
                 self.app.group_changed(member["group_id"])
+        elif event == "core.queue_updated":
+            self._queue_updated(params["session_id"], params["queued"])
         elif event == "core.session_updated":
             session_id = params["session"]["id"]
             member = self.store.member_for_session(session_id)
             idle = params["session"]["status"] != "running"
             if member:
+                self._terminal_sessions.discard(session_id)
+                snapshot = params["session"]
+                if idle and self.host_queues.get(session_id):
+                    self._paused_queues.add(session_id)
+                else:
+                    self._paused_queues.discard(session_id)
+                turn = self.turns.get(execution_key(member["id"], member.get("instance_slot")))
+                if not idle and turn and turn.started:
+                    if "thinking_level" not in turn.request_options and snapshot.get("thinking_level"):
+                        turn.effective_thinking_level = snapshot["thinking_level"]
+                    if "service_tier" not in turn.request_options and snapshot.get("service_tier"):
+                        turn.effective_service_tier = snapshot["service_tier"]
+                if idle == (session_id in self._running_sessions):
+                    self._session_status_since[session_id] = self.app.clock()
+                    if idle:
+                        self._running_sessions.discard(session_id)
+                    else:
+                        self._running_sessions.add(session_id)
                 if idle:
-                    turn = self.turns.get(execution_key(member["id"], member.get("instance_slot")))
                     if turn and turn.resume_submission is not None:
                         resume = turn.resume_submission
                         turn.resume_submission = None
                         resume()
-                    elif member.get("instance_slot") is not None:
+                    else:
                         self._pump(member["group_id"])
                 self.app.group_changed(member["group_id"])
             if idle:
@@ -1171,9 +1877,18 @@ class Orchestrator:
         elif event == "core.session_deleted":
             session_id = params["session_id"]
             self.usages.pop(session_id, None)
+            self.host_queues.pop(session_id, None)
+            self._observed_requests.pop(session_id, None)
+            self._paused_queues.discard(session_id)
+            self._running_sessions.discard(session_id)
+            self._terminal_sessions.discard(session_id)
+            self._session_status_since.pop(session_id, None)
             self.approvals.pop(session_id, None)
             self.questions.pop(session_id, None)
             self._pending_option_sync.pop(session_id, None)
+            for sender, turn in list(self._expired_prompts.items()):
+                if turn.session_id == session_id:
+                    self._expired_prompts.pop(sender)
             member = self.store.member_for_session(session_id)
             if member:
                 topic_start = self.store.get_group(member["group_id"])["topic_start_msg_id"]
@@ -1181,49 +1896,105 @@ class Orchestrator:
                 key = execution_key(member["id"], member.get("instance_slot"))
                 self._seen_ahead.pop(key, None)
                 self.app.sync_session_tags()
-                turn = self.turns.get(key)
-                if turn and turn.session_id == session_id:
-                    self._finish(turn, "failed", "成员会话已删除")
-                else:
-                    self._pump(member["group_id"])
-                    self.app.group_changed(member["group_id"])
+                for turn in list(self._all_turns()):
+                    if turn.session_id == session_id:
+                        self._finish(turn, "failed", _error_hint(params, "成员会话已删除"), pump=False)
+                self._pump(member["group_id"])
+                self.app.group_changed(member["group_id"])
         elif event == "core.request_persistence_failed":
-            member = self.store.member_for_session(params["session_id"])
-            turn = self.turns.get(execution_key(member["id"], member.get("instance_slot"))) if member else None
-            if turn and turn.request_id == params["request_id"]:
-                self._finish(turn, "failed", "会话结果保存失败")
+            session_id = params["session_id"]
+            request_id = params["request_id"]
+            if self._observed_requests.get(session_id) == request_id:
+                self._observed_requests.pop(session_id)
+            member = self.store.member_for_session(session_id)
+            if member is None:
+                return
+            active = self.turns.get(execution_key(member["id"], member.get("instance_slot")))
+            if active is None or not active.started or active.request_id == request_id:
+                # 内核已经释放活跃请求，保存失败使原会话快照可能仍停留在 running。
+                if session := self.app.sessions.get(session_id):
+                    session["status"] = "failed"
+                self._running_sessions.discard(session_id)
+                self._terminal_sessions.discard(session_id)
+                self._session_status_since[session_id] = self.app.clock()
+                if self.host_queues.get(session_id):
+                    self._paused_queues.add(session_id)
+            for turn in self._all_turns():
+                if turn.session_id == session_id and turn.request_id == request_id:
+                    self._finish(turn, "failed", _error_hint(params, "会话结果保存失败"), pump=False)
+                    break
+            self._pump(member["group_id"])
+            self.app.group_changed(member["group_id"])
         elif event == "core.queue_start_failed":
-            member = self.store.member_for_session(params["session_id"])
-            turn = self.turns.get(execution_key(member["id"], member.get("instance_slot"))) if member else None
-            if turn and turn.queued:
-                self._cancel_request(turn)
-                self._finish(turn, "failed", "会话队列启动失败")
+            session_id = params["session_id"]
+            self._paused_queues.add(session_id)
+            queue = self.host_queues.get(session_id)
+            head_id = queue[0]["id"] if queue else None
+            for turn in self._all_turns():
+                if turn.session_id == session_id and turn.queued and (head_id is None or turn.request_id == head_id):
+                    self._cancel_request(turn)
+                    self._finish(turn, "failed", _error_hint(params, "会话队列启动失败"))
+                    break
 
     def _session_event(self, event: dict) -> None:
         session_id = event["session_id"]
-        turn = next((turn for turn in self.turns.values() if turn.session_id == session_id), None)
-        if turn is None:
-            return
         kind = event["kind"]
         event_type = kind["type"]
         request_id = event["request_id"]
         if request_id is None:
             return
-        if event_type == "prompt" and kind["sender"] == turn.sender:
-            if turn.cancelled:
-                turn.request_id = request_id
-                turn.queued = False
-                self._cancel_request(turn)
-                self._finish(turn, "cancelled")
-            else:
-                self._started(turn, request_id)
+        if event_type == "prompt":
+            self._terminal_sessions.discard(session_id)
+            self._paused_queues.discard(session_id)
+            sender = kind["sender"]
+            expired = self._expired_prompts.get(sender)
+            if expired is not None and expired.session_id == session_id:
+                self._cancel_expired_prompt(expired, request_id, from_prompt=True)
+                return
+        member = self.store.member_for_session(session_id)
+        if member is None:
             return
-        if turn.cancelled or turn.request_id != request_id:
-            if turn.queued and event_type in ("failed", "cancelled"):
-                self._cancel_request(turn)
-                self._finish(turn, "failed", "上一轮未完成，已取消排队")
+        key = execution_key(member["id"], member.get("instance_slot"))
+        turn = self.turns.get(key)
+        if event_type == "prompt":
+            original_request = self._observed_requests.get(session_id)
+            self._observed_requests[session_id] = request_id
+            submitted = turn if turn is not None and turn.sender == sender else self.follow_ups.get(sender)
+            if submitted is None or submitted.session_id != session_id:
+                return
+            if turn is not None and turn is not submitted and turn.started and turn.request_id == request_id:
+                # 实时插话的新 prompt 属于原请求，之后的输出仍写入原回复。
+                self.follow_ups.pop(submitted.sender)
+                if not submitted.cancelled:
+                    self._record_delivery(submitted, member, into=turn)
+                    if submitted.dispatch is not None and submitted.dispatch.awaiting_host:
+                        submitted.dispatch.resolve("steered")
+                self._pump(turn.group_id)
+                self.app.group_changed(turn.group_id)
+            elif submitted.cancelled:
+                submitted.request_id = request_id
+                submitted.queued = False
+                self._cancel_request(submitted)
+                self._finish(submitted, "cancelled")
+            else:
+                delivery = (
+                    "steered" if request_id == original_request and not submitted.started and submitted.delivery_mode == "steer"
+                    else "started"
+                )
+                self._started(submitted, request_id)
+                if submitted.dispatch is not None and submitted.dispatch.awaiting_host:
+                    submitted.dispatch.resolve(delivery)
+                self._pump(submitted.group_id)
+            return
+        if event_type in ("completed", "failed", "cancelled"):
+            self._terminal_sessions.add(session_id)
+            if self._observed_requests.get(session_id) == request_id:
+                self._observed_requests.pop(session_id)
+        if turn is None or turn.cancelled or not turn.started or turn.request_id != request_id:
             return
 
+        if event_type in ("thought_delta", "assistant_delta", "tool_call", "usage_updated"):
+            self._record_activity(turn)
         if event_type == "assistant_delta":
             if turn.message_id is None:
                 turn.summary_text += kind["text"]
@@ -1231,14 +2002,16 @@ class Orchestrator:
                 message = self.store.get_message(turn.message_id)
                 self.store.update_message(turn.message_id, content=message["content"] + kind["text"])
                 self.app.message_changed(turn.group_id, turn.message_id)
-        elif event_type == "tool_call" and turn.message_id is not None:
+        elif event_type == "tool_call":
+            turn.running_tools = max(0, turn.running_tools + (1 if kind.get("ok") is None else -1))
             tool_name = " ".join(kind["tool_name"].split())[:60]
-            if tool_name:
+            if tool_name and turn.message_id is not None:
                 self.store.update_message(turn.message_id, tool_hint=tool_name)
                 self.app.message_changed(turn.group_id, turn.message_id)
         elif event_type == "completed":
             self._finish(turn, "completed")
         elif event_type == "failed":
-            self._finish(turn, "failed", "成员会话运行失败")
+            self._finish(turn, "failed", _error_hint(kind, "成员会话运行失败"))
         elif event_type == "cancelled":
-            self._finish(turn, "cancelled")
+            interrupted = self._steer_interrupting(session_id)
+            self._finish(turn, "cancelled", "已插话打断" if interrupted else None)

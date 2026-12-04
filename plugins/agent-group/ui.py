@@ -1,5 +1,6 @@
 """群聊的 GPUI 声明式界面，由 Tether 宿主渲染。"""
 
+from collections import Counter
 from datetime import datetime
 
 from store import execution_key, execution_name, same_member_selection
@@ -31,7 +32,8 @@ def _button(label, action_id=None, *, payload=None, icon=None, icon_only=True, *
     if action_id is not None:
         node["action_id"] = action_id
     if icon is not None:
-        node.update(icon=icon, icon_only=icon_only, tooltip=label)
+        node.update(icon=icon, icon_only=icon_only)
+        node.setdefault("tooltip", label)
     if payload is not None:
         node["payload"] = payload
     return node
@@ -56,36 +58,6 @@ def _display_content(message):
 def _message_preview(message, limit=100):
     content = _display_content(message)
     return _preview(f"[图片] {content}" if message.get("images") else content, limit=limit)
-
-
-def _tail_preview(content, limit=60):
-    for line in reversed(content.splitlines()):
-        stripped = " ".join(line.split())
-        if stripped:
-            return stripped if len(stripped) <= limit else f"{stripped[:limit - 1]}…"
-    return _preview(content, limit=limit)
-
-
-def build_track_preview(track_key, message, state):
-    status = (state or {}).get("status", "idle")
-    if status == "waiting":
-        text = (state or {}).get("status_hint") or "待审批"
-        tone = "warning"
-    elif message and message["status"] == "streaming":
-        if message.get("tool_hint"):
-            text = f'› {_preview(message["tool_hint"], 48)}'
-        elif message.get("content"):
-            text = _tail_preview(message["content"], 56)
-        else:
-            text = "正在思考…"
-        tone = "muted"
-    elif message:
-        text = _message_preview(message, 56) or "…"
-        tone = "muted"
-    else:
-        text = "空闲会话"
-        tone = "muted"
-    return _text(text, "caption", tone, key=f"track-preview-{track_key}", truncate=True)
 
 
 def _member_tone(member, sender_type="member"):
@@ -180,12 +152,24 @@ def build_left_sidebar(groups, workspaces, selected_group_id, active_group_ids, 
     }
 
 
-def build_message_card(message, member=None, reply_to=None, member_state=None, *, show_quote=True):
+def build_message_card(message, member=None, reply_to=None, member_state=None, *, expanded=False):
     message_id = message["id"]
     key = f"msg-{message_id}"
     group_payload = {"group_id": message["group_id"]}
     sender_type = message["sender_type"]
     if sender_type == "system":
+        if message["sender_name"] == "群聊看门狗":
+            return {
+                "kind": "box", "key": key, "surface": "lane", "tone": "warning", "border": True,
+                "radius": "md", "padding_x": "sm", "padding_y": "xs", "gap": "xs",
+                "children": [
+                    _row([
+                        {"kind": "icon", "name": "circle-alert", "tone": "warning", "size": 14},
+                        _text("群聊看门狗", "label"),
+                    ], gap="xs"),
+                    _text(message["content"], "caption"),
+                ],
+            }
         return _row([
             {"kind": "box", "grow": True, "children": [{"kind": "divider"}]},
             {"kind": "badge", "label": _display_content(message), "tone": "muted", "icon": "rotate-cw"},
@@ -199,7 +183,7 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
     )
     body = []
     quoted_id = message["reply_to_msg_id"]
-    if quoted_id and show_quote:
+    if quoted_id and sender_type in {"user", "brain"}:
         quote = f"消息 #{quoted_id}"
         if reply_to:
             quote = _message_preview(reply_to)
@@ -212,6 +196,21 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
             "padding": "xs", "radius": "sm",
             "children": [_text(quote, "caption", "muted", truncate=True)],
         })
+
+    sender = message["sender_name"] or ("大脑" if sender_type == "brain" else "成员")
+    mentions = message["mentions"]
+    directions = []
+    if mentions:
+        if "all" in mentions:
+            targets = "全体成员"
+        else:
+            targets = _preview("、".join(mentions[:3]) + ("…" if len(mentions) > 3 else ""), 66)
+        directions.append(_text(f"{sender} → {targets}", "caption", "muted", truncate=True))
+    if quoted_id:
+        origin = reply_to["sender_name"] if reply_to else f"消息 #{quoted_id}"
+        directions.append(_text(f"{sender} ↩ {origin}", "caption", "muted", truncate=True))
+    if directions:
+        body[:0] = directions
 
     images = message.get("images", ())
     thumbnails = _row([
@@ -244,7 +243,6 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
     model = message.get("model")
     if not model and session_id == member.get("session_id"):
         model = member_state.get("model") or member.get("model")
-    sender = message["sender_name"] or ("大脑" if sender_type == "brain" else "成员")
     metadata = [
         {"kind": "avatar", "name": sender, "size": "xs", "tone": _member_tone(member, sender_type)},
         _text(sender, "label", truncate=True),
@@ -260,25 +258,52 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
 
     status = message["status"]
     tool_hint = message["tool_hint"]
+    content = message["content"]
+    foldable = sender_type == "member" and not member.get("is_lead") and status == "completed" and (
+        len(content) > 400 or len(content.splitlines()) > 10
+    )
+    collapsed = foldable and not expanded
     if status == "streaming":
         waiting = member_state.get("status") == "waiting"
+        queued = tool_hint == "排队中" and not waiting
         metadata.append({
-            "kind": "badge", "label": (member_state.get("status_hint") or "待审批") if waiting else "生成中",
-            "tone": "warning" if waiting else "info", "dot": True,
+            "kind": "badge",
+            "label": (member_state.get("status_hint") or "待审批") if waiting else ("排队中" if queued else "生成中"),
+            "tone": "warning" if waiting else ("muted" if queued else "info"), "dot": True,
         })
-        if tool_hint:
+        if tool_hint and not queued:
             body.append(_text(f"› {_preview(tool_hint)}", "caption", "muted", truncate=True))
-    if message["content"]:
-        body.append({"kind": "markdown", "key": f"{key}-body", "content": message["content"]})
-    if thumbnails:
-        body.append(thumbnails)
+    elif foldable:
+        metadata.append({"kind": "badge", "label": "已完成", "tone": "success"})
+    elif status == "failed":
+        metadata.append({"kind": "badge", "label": "失败", "tone": "danger"})
+
+    if collapsed:
+        lines = [line.strip() for line in content.splitlines() if line.strip()]
+        preview = "\n".join(_preview(line, 100) for line in lines[:3])
+        if len(lines) > 3 and not preview.endswith("…"):
+            preview += "…"
+        body.append(_text(preview, "caption", key=f"{key}-preview", max_lines=3))
+    else:
+        if content:
+            body.append({"kind": "markdown", "key": f"{key}-body", "content": content})
+        if thumbnails:
+            body.append(thumbnails)
     if status in {"failed", "cancelled"}:
         body.append(_text(
             (tool_hint or "回复失败") if status == "failed" else "已停止", "caption",
-            "danger" if status == "failed" else "muted",
+            "muted" if status == "cancelled" else None,
+            key=f"{key}-status-detail",
         ))
     if status != "streaming":
-        actions = [reply_button]
+        actions = []
+        if foldable:
+            actions.append(_button(
+                "收起" if expanded else "展开全文", "toggle_message",
+                payload={**group_payload, "msg_id": message_id},
+                icon=None if expanded else "chevron-down", icon_only=False, tone="ghost", size="xs",
+            ))
+        actions.append(reply_button)
         if session_id:
             actions.append(_button(
                 "查看原会话", "open_session", payload={"session_id": session_id},
@@ -286,12 +311,14 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
             ))
         body.append(_row([_row(actions, gap="xs"), timestamp], justify="between", gap="xs", wrap=False))
 
-    return {
-        "kind": "column", "key": key, "gap": "xs", "children": [
-            _row(metadata, gap="xs"),
-            *body,
-        ],
-    }
+    card = {"kind": "column", "key": key, "gap": "xs", "children": [_row(metadata, gap="xs"), *body]}
+    if status == "failed" or foldable:
+        card.update(
+            kind="box", surface="lane" if status == "failed" else "inset", border=status == "failed",
+            tone="danger" if status == "failed" else "muted", accent_bar=True,
+            padding_x="sm", padding_y="xs", radius="md",
+        )
+    return card
 
 
 def _control_banner(control, position):
@@ -364,29 +391,72 @@ def _format_date_label(timestamp_ms, today):
 
 
 def _build_message_list(
-    messages, *, members_by_id, references, member_states, adjacent_replies, today, key_prefix="",
+    messages, *, members_by_id, references, member_states, expanded_messages, today, key_prefix="",
+    pinned_streaming=(),
 ):
+    all_messages = [*messages, *pinned_streaming]
+    run_members = {}
+    for message in all_messages:
+        if message["sender_type"] == "member" and (run_id := message["relay_run_id"]):
+            run_members.setdefault(run_id, []).append(message)
+    wave_progress = {}
+    for run_id, replies in run_members.items():
+        if len(replies) == 1 and members_by_id.get(replies[0]["sender_id"], {}).get("is_lead"):
+            continue
+        counts = Counter(
+            "queued" if reply["status"] == "streaming" and reply["tool_hint"] == "排队中" else reply["status"]
+            for reply in replies
+        )
+        labels = [
+            (f"{counts[status]} {label}", tone)
+            for status, label, tone in (
+                ("completed", "已完成", "success"), ("streaming", "进行中", "info"),
+                ("queued", "排队中", "muted"), ("failed", "失败", "danger"), ("cancelled", "已停止", "muted"),
+            )
+            if counts[status]
+        ]
+        wave_progress[run_id] = {
+            "kind": "box", "key": f"{key_prefix}relay-wave-{run_id}", "direction": "row",
+            "surface": "inset", "radius": "sm", "padding_x": "sm", "padding_y": "xs", "gap": "xs",
+            "align": "center", "wrap": True, "children": [
+                _text("本轮协作", "caption", "muted"),
+                *({"kind": "badge", "label": label, "tone": tone} for label, tone in labels),
+            ],
+        }
+
     cards = []
     previous_is_ai = False
     previous_date = None
-    for message in messages:
+    for index, message in enumerate(all_messages):
+        if index == len(messages):
+            cards.append(_row([
+                {"kind": "box", "grow": True, "children": [{"kind": "divider"}]},
+                {"kind": "badge", "label": f"{len(pinned_streaming)} 条较早回复生成中", "tone": "info", "dot": True},
+                {"kind": "box", "grow": True, "children": [{"kind": "divider"}]},
+            ], key="pinned-streaming-banner", align="center", gap="sm", wrap=False))
+            previous_is_ai = False
+            previous_date = None
         sender_type = message["sender_type"]
         is_ai = sender_type in {"member", "brain"}
+        wave = wave_progress.pop(message["relay_run_id"], None)
         message_date = datetime.fromtimestamp(message["created_at_ms"] / 1000).date()
         if message_date != previous_date:
             label = _format_date_label(message["created_at_ms"], today)
             cards.append(_row([
                 {"kind": "badge", "label": label, "tone": "muted"},
-            ], key=f"{key_prefix}date-{message_date.isoformat()}", justify="center"))
-        elif is_ai and previous_is_ai:
+            ], key=f"{key_prefix}{'pinned-' if index >= len(messages) else ''}date-{message_date.isoformat()}",
+                justify="center"))
+        elif is_ai and previous_is_ai and not wave:
             cards.append({"kind": "divider", "key": f'msg-divider-{message["id"]}'})
+        if wave:
+            cards.append(wave)
         sender_id = message["sender_id"] if sender_type == "member" else None
         cards.append(build_message_card(
             message,
             members_by_id.get(sender_id),
             references.get(message["reply_to_msg_id"]),
             member_states.get(execution_key(sender_id, message.get("instance_slot"))),
-            show_quote=message["id"] not in adjacent_replies,
+            expanded=message["id"] in expanded_messages,
         ))
         previous_is_ai = is_ai
         previous_date = message_date
@@ -394,7 +464,7 @@ def _build_message_list(
 
 
 def _build_old_topic(
-    topic, *, group_payload, members_by_id, references, member_states, adjacent_replies, today,
+    topic, *, group_payload, members_by_id, references, member_states, expanded_messages, today,
 ):
     topic_id = topic["id"]
     label = f"话题 {topic['ordinal']}"
@@ -445,7 +515,7 @@ def _build_old_topic(
         children.extend(_build_message_list(
             topic_messages,
             members_by_id=members_by_id, references=references,
-            member_states=member_states, adjacent_replies=adjacent_replies,
+            member_states=member_states, expanded_messages=expanded_messages,
             today=today, key_prefix=f"topic-{topic_id}-",
         ))
     elif topic.get("byte_capped"):
@@ -467,162 +537,96 @@ def _build_old_topic(
     }
 
 
-def _build_track_rail(group_payload, tracks, *, active_count, focused_track):
-    all_selected = focused_track is None
-    all_badge = (
-        {"kind": "badge", "label": f"{active_count} 处理中", "tone": "info", "dot": True}
-        if active_count > 0
-        else _text(f"{len(tracks)} 轨道", "caption", "muted", truncate=True)
-    )
-    all_card = {
-        "kind": "box", "key": "track-all", "direction": "row", "align": "center",
-        "justify": "between", "padding": "xs", "radius": "md", "gap": "xs", "wrap": False,
-        "surface": "accent" if all_selected else "surface",
-        "border": not all_selected,
-        "action_id": "focus_track", "payload": {**group_payload, "track_key": None},
-        "children": [_text("全部群聊", "label", truncate=True), all_badge],
+def _build_filter_bar(group_payload, members, activity, view_mode, member_filter):
+    controls = [_row([
+        _button(
+            label, "set_view_mode", key=f"view-{mode}", payload={**group_payload, "mode": mode},
+            tone="secondary" if view_mode == mode else "ghost", size="xs",
+        )
+        for mode, label in (("all", "全部"), ("main", "主线"))
+    ], gap="none", wrap=False)]
+    states = {
+        (member_id, slot): (status, hint, session_id)
+        for member_id, slot, status, hint, session_id in activity
     }
-
-    running_tracks = [item for item in tracks if item["state"].get("status") in {"running", "waiting"}]
-    idle_tracks = [item for item in tracks if item["state"].get("status") not in {"running", "waiting"}]
-    items = []
-    if running_tracks:
-        items.append({"kind": "box", "padding_x": "xs", "children": [
-            _text(f"进行中 · {len(running_tracks)}", "caption", "muted"),
-        ]})
-        for track in running_tracks:
-            key = track["key"]
-            member = track["member"]
-            state = track["state"]
-            latest = track.get("latest_message")
-            slot = member.get("instance_slot")
-            name = execution_name(member, slot)
-            selected = key == focused_track
-            waiting = state.get("status") == "waiting"
-            thinking = (latest or {}).get("thinking_level") or state.get("thinking_level")
-            status_label = state.get("status_hint") or ("待审批" if waiting else "生成中")
-            meta = [_text(status_label, "caption", "warning" if waiting else "info", truncate=True)]
-            if thinking:
-                meta.append({"kind": "badge", "label": thinking, "tone": "muted"})
-            items.append({
-                "kind": "box", "key": f"track-{key}", "gap": "xs", "padding": "xs", "radius": "md",
-                "surface": "accent" if selected else ("warning" if waiting else "surface"),
-                "border": not selected,
-                **({"tone": "warning"} if waiting and not selected else {}),
-                "action_id": "focus_track", "payload": {**group_payload, "track_key": key},
-                "children": [
-                    _row([
-                        {"kind": "dot", "tone": "warning" if waiting else _member_tone(member), "size": 6},
-                        _text(name, "label", truncate=True),
-                    ], gap="xs", wrap=False),
-                    _row(meta, gap="xs", wrap=False),
-                    build_track_preview(key, latest, state),
-                ],
-            })
-    if idle_tracks:
-        if running_tracks:
-            items.append({"kind": "divider"})
-        items.append({"kind": "box", "padding_x": "xs", "children": [
-            _text(f"最近会话 · {len(idle_tracks)}", "caption", "muted"),
-        ]})
-        for track in idle_tracks:
-            key = track["key"]
-            member = track["member"]
-            state = track["state"]
-            latest = track.get("latest_message")
-            slot = member.get("instance_slot")
-            name = execution_name(member, slot)
-            selected = key == focused_track
-            time_label = (
-                datetime.fromtimestamp(latest["created_at_ms"] / 1000).strftime("%H:%M")
-                if latest else "空闲"
-            )
-            items.append({
-                "kind": "box", "key": f"track-{key}", "padding": "xs", "radius": "md", "gap": "xs",
-                **({"surface": "accent"} if selected else {}),
-                "action_id": "focus_track", "payload": {**group_payload, "track_key": key},
-                "children": [
-                    _row([
-                        _row([
-                            {"kind": "dot", "tone": _member_tone(member), "size": 6},
-                            _text(name, "label", truncate=True),
-                        ], gap="xs", grow=True, wrap=False),
-                        _text(time_label, "caption", "muted", truncate=True),
-                    ], justify="between", gap="xs", wrap=False),
-                    build_track_preview(key, latest, state),
-                ],
-            })
-
-    return {
-        "kind": "box", "key": "track-rail", "width": 244, "surface": "lane",
-        "padding": "sm", "gap": "sm", "border": False,
-        "children": [
-            all_card,
-            {
-                "kind": "scroll", "key": "track_scroll", "grow": True,
-                "children": [{"kind": "column", "gap": "xs", "children": items}],
-            },
-        ],
-    }
-
-
-def _build_focus_bar(group_payload, focused_track):
-    member = focused_track["member"]
-    state = focused_track["state"]
-    latest = focused_track.get("latest_message")
-    slot = member.get("instance_slot")
-    name = execution_name(member, slot)
-    status = state.get("status", "idle")
-    waiting = status == "waiting"
-    model = state.get("model") or member.get("model")
-    thinking = (latest or {}).get("thinking_level") or state.get("thinking_level")
-    left = [
-        {"kind": "avatar", "name": name, "size": "xs", "tone": _member_tone(member)},
-        _text(name, "label", truncate=True),
-    ]
-    if member.get("is_lead"):
-        left.append({"kind": "badge", "label": "Lead", "tone": "accent"})
-    if model:
-        left.append(_text(model, "mono", "muted", truncate=True))
-    if thinking:
-        left.append({"kind": "badge", "label": thinking, "tone": "muted"})
-    if status in {"running", "waiting"}:
-        left.append({
-            "kind": "badge",
-            "label": (state.get("status_hint") or "待审批") if waiting else "生成中",
-            "tone": "warning" if waiting else "info", "dot": True,
-        })
-    else:
-        left.append({"kind": "badge", "label": "空闲", "tone": "muted"})
-
-    actions = []
-    if member.get("session_id"):
-        actions.append(_button(
-            "查看原会话", "open_session", payload={"session_id": member["session_id"]},
-            icon="external-link", tone="ghost", size="xs",
-        ))
-    if status in {"running", "waiting"}:
-        stop_payload = {**group_payload, "member_id": member["id"]}
+    slots_by_member = {}
+    for member_id, slot in states:
         if slot is not None:
-            stop_payload["instance_slot"] = slot
-        actions.append(_button("停止", "stop_member", payload=stop_payload, icon="square", tone="danger", size="xs"))
-    actions.append(_button(
-        "返回全部", "focus_track", payload={**group_payload, "track_key": None},
-        icon="arrow-left", tone="ghost", size="xs",
-    ))
+            slots_by_member.setdefault(member_id, []).append(slot)
+    tones = {"running": "info", "waiting": "warning", "queued": "muted", "failed": "danger"}
+    for member in members:
+        member_id = member["id"]
+        for slot in (None, *slots_by_member.get(member_id, ())):
+            key = execution_key(member_id, slot)
+            status, hint, session_id = states.get((member_id, slot), ("idle", None, None))
+            selected = (member_id, slot) == member_filter
+            name = execution_name(member, slot)
+            target = {**group_payload, "member_id": member_id}
+            if slot is not None:
+                target["instance_slot"] = slot
+            chip = {
+                "kind": "badge", "key": f"filter-member-{key}",
+                "label": f"{_preview(name, 24)} · {hint}" if hint else _preview(name, 24),
+                "tone": tones.get(status, "accent" if selected else "muted"),
+                "dot": status != "idle", "action_id": "filter_member", "payload": target,
+                "tooltip": f"{'取消筛选' if selected else '查看'} {name} 的相关消息" + (f" · {hint}" if hint else ""),
+            }
+            actions = [chip]
+            if session_id and status != "idle":
+                actions.append(_button(
+                    f"查看 {name} 的原会话", "open_session", payload={"session_id": session_id},
+                    icon="external-link", tone="ghost", size="xs",
+                ))
+            if status in {"running", "waiting"}:
+                actions.append(_button(
+                    f"停止 {name}", "stop_member", payload=target, icon="square", tone="danger", size="xs",
+                ))
+            controls.append({
+                "kind": "box", "direction": "row", "key": f"member-status-{key}", "fit_content": True,
+                "align": "center", "gap": "none", "wrap": False, "radius": "full",
+                **({"surface": "lane", "tone": "accent", "border": False} if selected else {}),
+                "children": actions,
+            })
     return {
-        "kind": "box", "key": "track-focus-bar", "direction": "row", "align": "center",
-        "justify": "between", "surface": "inset", "padding_x": "md", "padding_y": "xs", "gap": "sm", "wrap": False,
-        "children": [_row(left, gap="xs", grow=True, wrap=False), _row(actions, gap="xs", wrap=False)],
+        "kind": "box", "key": "chat-filter-bar", "direction": "row", "align": "center", "wrap": True,
+        "padding_x": "md", "padding_y": "xs", "gap": "xs", "children": controls,
     }
+
+
+def build_composer_actions(group, recipient_busy, follow_up_mode):
+    send_payload = {"group_id": group["id"], "topic_start_msg_id": group["topic_start_msg_id"]}
+    send_buttons = []
+    if recipient_busy:
+        alternate = "queue" if follow_up_mode == "steer" else "steer"
+        for mode in (alternate, follow_up_mode):
+            primary = mode == follow_up_mode
+            label, tooltip, icon = (
+                ("插话", "插话（实时纠正或打断续聊）", "arrow-up") if mode == "steer"
+                else ("排队", "排队（本轮完成后发送）", "clock")
+            )
+            send_buttons.append(_button(
+                label, "send", key="composer-send" if primary else "composer-send-alternate",
+                icon=icon, icon_only=False, tooltip=tooltip, payload={**send_payload, "delivery_mode": mode},
+                tone="primary" if primary else "secondary", size="sm", include_input_keys=[COMPOSER_KEY],
+            ))
+    else:
+        send_buttons.append(_button(
+            "发送", "send", key="composer-send", icon="arrow-up", payload=send_payload,
+            tone="primary", size="sm", include_input_keys=[COMPOSER_KEY],
+        ))
+    return _row([
+        _button("添加图片", icon="image", tone="ghost", size="xs", pick_images_for_key=COMPOSER_KEY),
+        _row(send_buttons, gap="xs", wrap=False),
+    ], key="composer-actions", justify="between", gap="xs", wrap=False)
 
 
 def build_main_view(
     group, members=(), messages=(), *, workspace_name="", member_states=None,
     controls=(), composer_revision=0, reply_to=None, active=False,
-    referenced_messages=None, adjacent_replies=(), earlier_count=0, has_later=False, active_control_index=0,
+    referenced_messages=None, expanded_messages=(), earlier_count=0, has_later=False, active_control_index=0,
     executions=None, can_start_topic=False, old_topics=(), earlier_topics_count=0, topic_separator=None,
-    tracks=(), show_track_rail=False, focused_track=None, pinned_streaming=(),
+    view_mode="all", member_filter=None, hidden_replies=0, activity=(), pinned_streaming=(), queue_items=(),
+    recipient_name=None, reply_target=False, recipient_busy=False, follow_up_mode="steer",
 ):
     root = {"kind": "column", "key": "main-root", "grow": True, "gap": "none"}
     if group is None:
@@ -643,15 +647,7 @@ def build_main_view(
     member_states = member_states or {}
     members_by_id = {member["id"]: member for member in members}
     executions = members if executions is None else executions
-    active_members = [
-        (member, state)
-        for member in executions
-        if (state := member_states.get(execution_key(member["id"], member.get("instance_slot")), {})
-            ).get("status") in {"running", "waiting"}
-    ]
-    active_count = len(active_members)
-    focused_entry = next((item for item in tracks if item["key"] == focused_track), None) if focused_track else None
-    focused_busy = focused_entry is not None and focused_entry["state"].get("status") in {"running", "waiting"}
+    active_count = sum(status in {"running", "waiting"} for _, _, status, _, _ in activity)
     overview = []
     if members:
         overview.append(_row([
@@ -665,26 +661,16 @@ def build_main_view(
         {"kind": "badge", "label": workspace_name or "工作区已移除",
          "tone": "muted", "icon": "folder-closed"},
     ], grow=True, wrap=False)
-    header_right = []
-    if tracks:
-        header_right.append(_button(
-            "收起轨道栏" if show_track_rail else "展开轨道栏", "toggle_track_rail",
-            payload=group_payload, icon="layers",
-            tone="secondary" if show_track_rail else "ghost", size="xs",
-        ))
-    header_right.append(_button(
+    header_right = [_button(
         "新话题", "new_topic", payload=group_payload, icon="rotate-cw", tone="ghost", size="xs",
         disabled=not can_start_topic,
-    ))
+    )]
     if active or active_count:
         overview.append({"kind": "dot", "tone": "info", "size": 6})
-        if active_count >= 2:
-            overview.append(_text(f"{active_count} 位处理中", "caption", "info", truncate=True))
-        if not focused_busy or active_count >= 2:
-            header_right.append(_button(
-                "全部停止" if active_count >= 2 else "停止", "stop_group", payload=group_payload,
-                icon="square", icon_only=active_count < 2, tone="danger", size="xs",
-            ))
+        header_right.append(_button(
+            "全部停止" if active_count >= 2 else "停止", "stop_group", payload=group_payload,
+            icon="square", icon_only=active_count < 2, tone="danger", size="xs",
+        ))
     header_right.append({
         "kind": "box", "key": "member-overview", "direction": "row",
         "align": "center", "gap": "xs", "surface": "inset", "radius": "full", "padding_x": "sm", "padding_y": "xs",
@@ -697,31 +683,25 @@ def build_main_view(
         "children": [header_left, _row(header_right, gap="xs", wrap=False)],
     }
 
-    references = dict(referenced_messages or {})
-    for topic in old_topics:
-        for message in topic.get("messages") or ():
-            references[message["id"]] = message
-    references.update({message["id"]: message for message in messages})
-    references.update({message["id"]: message for message in pinned_streaming})
+    references = referenced_messages or {}
     today = datetime.now().date()
     message_cards = []
-    if not focused_entry:
-        if earlier_topics_count > 0:
-            message_cards.append(_row([
-                _button(
-                    f"加载更早的话题（剩余 {earlier_topics_count} 个）", "load_earlier_topics",
-                    key="load-earlier-topics", payload=group_payload, tone="ghost", size="xs",
-                ),
-            ], key="load-earlier-topics-row", justify="center"))
-        for topic in old_topics:
-            message_cards.append(_build_old_topic(
-                topic,
-                group_payload=group_payload, members_by_id=members_by_id,
-                references=references, member_states=member_states,
-                adjacent_replies=adjacent_replies, today=today,
-            ))
-        if topic_separator is not None:
-            message_cards.append(build_message_card(topic_separator))
+    if earlier_topics_count > 0:
+        message_cards.append(_row([
+            _button(
+                f"加载更早的话题（剩余 {earlier_topics_count} 个）", "load_earlier_topics",
+                key="load-earlier-topics", payload=group_payload, tone="ghost", size="xs",
+            ),
+        ], key="load-earlier-topics-row", justify="center"))
+    for topic in old_topics:
+        message_cards.append(_build_old_topic(
+            topic,
+            group_payload=group_payload, members_by_id=members_by_id,
+            references=references, member_states=member_states,
+            expanded_messages=expanded_messages, today=today,
+        ))
+    if topic_separator is not None:
+        message_cards.append(build_message_card(topic_separator))
     if earlier_count > 0:
         message_cards.append(_row([
             _button(
@@ -732,25 +712,16 @@ def build_main_view(
     message_cards.extend(_build_message_list(
         messages,
         members_by_id=members_by_id, references=references,
-        member_states=member_states, adjacent_replies=adjacent_replies, today=today,
+        member_states=member_states, expanded_messages=expanded_messages, today=today,
+        pinned_streaming=pinned_streaming,
     ))
-    if pinned_streaming and not focused_entry:
+    if hidden_replies:
         message_cards.append(_row([
-            {"kind": "box", "grow": True, "children": [{"kind": "divider"}]},
-            {"kind": "badge", "label": f"{len(pinned_streaming)} 条较早回复生成中", "tone": "info", "dot": True},
-            {"kind": "box", "grow": True, "children": [{"kind": "divider"}]},
-        ], key="pinned-streaming-banner", align="center", gap="sm", wrap=False))
-        for index, message in enumerate(pinned_streaming):
-            if index:
-                message_cards.append({"kind": "divider", "key": f'pinned-divider-{message["id"]}'})
-            sender_id = message["sender_id"] if message["sender_type"] == "member" else None
-            message_cards.append(build_message_card(
-                message,
-                members_by_id.get(sender_id),
-                references.get(message["reply_to_msg_id"]),
-                member_states.get(execution_key(sender_id, message.get("instance_slot"))),
-                show_quote=True,
-            ))
+            _button(
+                f"已折叠 {hidden_replies} 条协作回执", "set_view_mode", key="show-collaborative-replies",
+                payload={**group_payload, "mode": "all"}, icon="chevron-down", icon_only=False, tone="ghost", size="xs",
+            ),
+        ], justify="center"))
     if has_later:
         message_cards.append(_row([
             _button(
@@ -760,24 +731,19 @@ def build_main_view(
         ], key="load-latest-row", justify="center"))
     empty = not message_cards
     if empty:
-        if focused_entry:
-            focused_name = execution_name(focused_entry["member"], focused_entry["member"].get("instance_slot"))
-            message_cards.append({
-                "kind": "column", "key": "chat-empty", "align": "center", "gap": "sm",
-                "children": [
-                    _text(f"{focused_name} 暂无本话题消息", "title", align="center"),
-                    _text("可在下方直接发消息给该轨道，或返回全部群聊。", "caption", "muted", align="center"),
-                ],
-            })
-        else:
-            guidance = _text(
-                "发送消息，或 @成员 发起协作。" if members else "在右侧面板添加成员后，即可发起协作。",
-                "caption", "muted", align="center",
-            )
-            message_cards.append({
-                "kind": "column", "key": "chat-empty", "align": "center", "gap": "sm",
-                "children": [_text("还没有消息", "title", align="center"), guidance],
-            })
+        title = "还没有消息"
+        guidance = "发送消息，或 @成员 发起协作。" if members else "在右侧面板添加成员后，即可发起协作。"
+        if member_filter:
+            member_id, slot = member_filter
+            title = f"{execution_name(members_by_id[member_id], slot)} 暂无本话题消息"
+            guidance = None
+        message_cards.append({
+            "kind": "column", "key": "chat-empty", "align": "center", "gap": "sm",
+            "children": [
+                _text(title, "title", align="center"),
+                *([_text(guidance, "caption", "muted", align="center")] if guidance else []),
+            ],
+        })
     chat_scroll = {
         "kind": "scroll", "key": "chat_scroll", "grow": True, "stick_to_bottom": True,
         "children": [{
@@ -813,26 +779,47 @@ def build_main_view(
                 ],
             })
 
-    if active_count >= 2 and not show_track_rail:
-        activity = [_text("处理中", "caption", "muted")]
-        for member, state in active_members:
-            waiting = state["status"] == "waiting"
-            hint = state.get("status_hint") or ("待审批" if waiting else "生成中")
-            slot = member.get("instance_slot")
-            key = execution_key(member["id"], slot)
-            activity.append({
-                "kind": "box", "key": f"concurrent-{key}",
-                "direction": "row", "align": "center",
-                "surface": "warning" if waiting else "inset", "border": True,
-                **({"tone": "warning"} if waiting else {}),
-                "radius": "full", "padding": "xs", "gap": "xs",
-                "action_id": "focus_track", "payload": {**group_payload, "track_key": key},
-                "children": [
-                    {"kind": "dot", "tone": _member_tone(member), "size": 6},
-                    _text(f"{execution_name(member, slot)} · {hint}", "caption", truncate=True),
-                ],
-            })
-        composer_stack.append(_row(activity, key="concurrent-runners", gap="xs", wrap=True))
+    if queue_items:
+        queued_rows = []
+        paused_sessions = set()
+        for item in queue_items:
+            queued_id, target = item["queued_id"], item["target"]
+            trigger = item["trigger"]
+            if trigger:
+                preview = _message_preview(trigger, 80)
+            else:
+                host_text = item.get("host_text", "")
+                if item.get("host_has_images"):
+                    host_text = f"[图片] {host_text}"
+                preview = _preview(host_text, 80) or "原会话中的消息"
+            actions = []
+            if item.get("paused") and item["session_id"] not in paused_sessions:
+                session_id = item["session_id"]
+                paused_sessions.add(session_id)
+                actions.extend([
+                    _text("队列已暂停", "caption", "warning"),
+                    _button(
+                        "继续排队", "resume_queue",
+                        payload={**group_payload, "session_id": session_id},
+                        tooltip=f"继续发送给 {target} 的排队消息", tone="secondary", size="xs",
+                    ),
+                ])
+            queued_rows.append(_row([
+                {"kind": "box", "direction": "row", "grow": True, "gap": "xs", "align": "center",
+                 "children": [_text(target, "label", truncate=True), _text(preview, "caption", "muted", truncate=True)]},
+                *actions,
+                _button(
+                    f"取消发给 {target} 的排队消息", "cancel_queued",
+                    payload={**group_payload, "queued_id": queued_id}, icon="close", tone="ghost", size="xs",
+                ),
+            ], key=f"queued-{queued_id}", justify="between", gap="xs", wrap=False))
+        composer_stack.append({
+            "kind": "box", "key": "composer-queue", "surface": "inset", "radius": "md",
+            "padding_x": "sm", "padding_y": "xs", "gap": "xs", "children": [
+                _text(f"{'待发送' if paused_sessions else '排队中'} · {len(queued_rows)}", "caption", "muted"),
+                {"kind": "scroll", "max_height": 108, "children": queued_rows},
+            ],
+        })
 
     composer_children = []
     if reply_to:
@@ -850,23 +837,15 @@ def build_main_view(
             ],
         })
 
-    lead = members_by_id.get(group["lead_member_id"])
-    recipient = (members_by_id.get(reply_to["sender_id"])
-                 if reply_to and reply_to["sender_type"] == "member" else None)
-    if recipient:
-        placeholder = f'回复 {reply_to["sender_name"]}，输入 @ 提及成员…'
-    elif focused_entry and not reply_to:
-        focused_name = execution_name(focused_entry["member"], focused_entry["member"].get("instance_slot"))
-        placeholder = f"发给 {focused_name}，输入 @ 提及成员…"
-    elif lead and not reply_to:
-        placeholder = f'发给 {lead["display_name"]}，输入 @ 提及成员…'
-    else:
-        placeholder = "输入消息或 @ 提及成员…" if members else "输入消息…"
+    placeholder = "输入消息或 @ 提及成员…" if members else "输入消息…"
+    if recipient_name:
+        verb = "回复" if reply_target else "发给"
+        placeholder = f"{verb} {recipient_name}，输入 @ 提及成员…"
     textarea = {
         "kind": "textarea", "key": COMPOSER_KEY, "value": "",
         "action_id": f"send:{group['id']}:{group['topic_start_msg_id']}",
         "placeholder": placeholder, "borderless": True, "rows": 1, "max_rows": 6,
-        "submit_on_enter": True, "emit_on_change": False, "revision": composer_revision, "allow_images": True,
+        "submit_on_enter": True, "emit_on_change": True, "revision": composer_revision, "allow_images": True,
     }
     if members:
         items = []
@@ -894,15 +873,7 @@ def build_main_view(
         items.append({"value": "all", "label": "全体成员", "detail": f"依次通知 {len(members)} 位成员"})
         textarea["completions"] = [{"trigger": "@", "title": "提及群成员", "items": items}]
 
-    composer_children.extend([
-        textarea,
-        _row([
-            _button("添加图片", icon="image", tone="ghost", size="xs", pick_images_for_key=COMPOSER_KEY),
-            _button("发送", "send", key="composer-send", icon="arrow-up",
-                    payload={**group_payload, "topic_start_msg_id": group["topic_start_msg_id"]},
-                    tone="primary", size="sm", include_input_keys=[COMPOSER_KEY]),
-        ], key="composer-actions", justify="between", gap="xs", wrap=False),
-    ])
+    composer_children.extend([textarea, build_composer_actions(group, recipient_busy, follow_up_mode)])
     composer_stack.append({
         "kind": "box", "key": "group-composer", "surface": "surface", "border": True,
         "radius": "lg", "padding": "sm", "gap": "xs", "children": composer_children,
@@ -915,31 +886,11 @@ def build_main_view(
             "gap": "sm", "children": composer_stack,
         }],
     }
-    chat_column_children = []
-    if focused_entry:
-        chat_column_children.extend([_build_focus_bar(group_payload, focused_entry), {"kind": "divider"}])
-    chat_column_children.extend([chat_scroll, composer_dock])
-
-    if show_track_rail and tracks:
-        rail = _build_track_rail(
-            group_payload, tracks, active_count=active_count,
-            focused_track=focused_entry["key"] if focused_entry else None,
-        )
-        body = {
-            "kind": "box", "key": "main-body", "direction": "row", "align": "stretch",
-            "grow": True, "gap": "none", "wrap": False,
-            "children": [
-                rail,
-                {"kind": "divider", "orientation": "vertical"},
-                {"kind": "column", "key": "chat-column", "grow": True, "gap": "none", "children": chat_column_children},
-            ],
-        }
-        return {**root, "children": [header, {"kind": "divider"}, body]}
-
-    return {
-        **root,
-        "children": [header, {"kind": "divider"}, *chat_column_children],
-    }
+    children = [header, {"kind": "divider"}]
+    if members:
+        children.extend([_build_filter_bar(group_payload, members, activity, view_mode, member_filter), {"kind": "divider"}])
+    children.extend([chat_scroll, composer_dock])
+    return {**root, "children": children}
 
 
 def _workspace_options(workspaces):

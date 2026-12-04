@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import mcp
 import ui
-from main import AgentGroupPlugin
+from main import DEFAULT_SETTINGS, AgentGroupPlugin
 from orchestrator import Orchestrator, extract_directed_content, parse_mention_levels, parse_mentions
 from prompts import build_identity_prompt, build_prompt, build_summary_prompt
 from store import SCHEMA, Store
@@ -410,7 +410,7 @@ class StoreTests(unittest.TestCase):
 
 
 class PromptTests(unittest.TestCase):
-    def test_first_prompt_is_three_lines_then_context_is_verbatim(self):
+    def test_first_prompt_has_markdown_sections_then_verbatim_context(self):
         group = {"id": "grp-1", "name": "协作组", "description": "项目简介", "summary": "旧的交接"}
         member = {
             "display_name": "审查", "role_prompt": "复核改动", "is_lead": True,
@@ -421,52 +421,85 @@ class PromptTests(unittest.TestCase):
             {"sender_name": "你", "content": "收到"},
         ]
         identity = build_identity_prompt(group, member, [member])
-        lines = identity.splitlines()
-        self.assertEqual(len(lines), 3)
         self.assertEqual(
-            lines[0],
-            "[群聊：协作组 | group_id=grp-1] 你是「审查」。 群简介：项目简介 角色：复核改动 限制：本次只读，不修改工作区文件。 交接摘要：旧的交接",
-        )
-        self.assertEqual(lines[1], "成员：@审查（Lead）")
-        self.assertEqual(
-            lines[2],
-            "规则：直接回复群聊；交接用 @显示名[档位]（对方仅见 @对方 之后内容）。"
-            "省略档位时使用成员的最大思考程度，指定档位时不可超过该上限。"
-            "查群历史用 `mcp-cli -c \"$TETHER_MCP_CONFIG\"`（`tether`）。",
+            identity,
+            "[群聊：协作组 | `group_id=grp-1`] 你是「审查」。\n\n"
+            "- **群简介**：项目简介\n"
+            "- **角色**：复核改动\n"
+            "- **限制**：本次只读，不修改工作区文件。\n"
+            "- **交接摘要**：旧的交接\n\n"
+            "#### 成员\n\n"
+            "- **@审查**（Lead）\n\n"
+            "#### 规则\n\n"
+            "- 直接回复群聊；交接用 `@显示名[档位]`（对方仅见 `@对方` 之后内容）。\n"
+            "- 省略档位时使用成员的最大思考程度，指定档位时不可超过该上限。\n"
+            '- 忙碌成员的追问默认排队。需要插话时调用 `post_group_message` 并传 `delivery_mode="steer"`，'
+            "停止单个成员或槽位用 `stop_member`。\n"
+            "- 查群历史用 `mcp-cli -c \"$TETHER_MCP_CONFIG\"`（`tether`）。",
         )
         incremental = f"[大脑] {messages[0]['content']}\n\n[你] 收到"
-        self.assertEqual(build_prompt(messages, identity), f"{identity}\n\n{incremental}")
+        self.assertEqual(build_prompt(messages, identity), f"{identity}\n\n---\n\n{incremental}")
         self.assertEqual(build_prompt(messages), incremental)
+        self.assertEqual(build_prompt([], identity), identity)
         quoted = build_prompt([
             {"sender_name": "执行者", "content": "打包完成", "quoted": True},
             {"sender_name": "你", "content": "@审查 帮我覆盖安装"},
         ])
         self.assertEqual(quoted, "[引用 执行者] 打包完成\n\n[你] @审查 帮我覆盖安装")
         summary = build_summary_prompt(group, messages)
-        self.assertIn("已有交接摘要：旧的交接", summary)
-        self.assertTrue(summary.endswith(incremental))
+        self.assertTrue(summary.endswith(f"#### 已有交接摘要\n\n旧的交接\n\n#### 消息历史\n\n{incremental}"))
+
+    def test_identity_preserves_multiline_detail_blocks_inside_list_items(self):
+        group = {
+            "name": "协作组",
+            "description": "\r\n项目背景\r\n当前目标\r\n  \r\n",
+            "summary": "\n已完成首轮\n\n下一轮待验收\n",
+        }
+        member = {
+            "display_name": "开发", "role_prompt": "\n先复核改动\n\n- 检查协议\n  - 核对字段\n- 运行测试\n",
+            "is_lead": False, "permission_mode": None,
+        }
+        identity = build_identity_prompt(group, member, [member])
+        self.assertEqual(
+            identity.split("\n\n#### 成员")[0],
+            "[群聊：协作组] 你是「开发」。\n\n"
+            "- **群简介**：\n\n  项目背景\\\n  当前目标\n"
+            "- **角色**：\n\n  先复核改动\n\n  - 检查协议\n    - 核对字段\n  - 运行测试\n"
+            "- **交接摘要**：\n\n  已完成首轮\n\n  下一轮待验收",
+        )
 
     def test_roster_lists_only_thinking_levels_at_or_below_maximum(self):
-        group = {"name": "协作组", "description": "", "summary": ""}
+        group = {"name": "协作组", "description": " \r\n ", "summary": ""}
         base = {"runner_id": "runner", "is_lead": False, "role_prompt": "", "permission_mode": None}
         members = [
-            {**base, "display_name": "开发", "model": "deep", "thinking_level": "medium"},
+            {**base, "display_name": "开发", "model": "deep", "thinking_level": "medium", "max_concurrency": 5},
             {**base, "display_name": "验收", "model": "plain", "thinking_level": None},
         ]
         runner = {"model_thinking_levels": {"deep": ["high", "low", "medium"], "plain": []},
                   "default_thinking_level": "low"}
-        roster = build_identity_prompt(group, members[0], members, {"runner": runner}).splitlines()[1]
-        self.assertEqual(roster, "成员：@开发（思考档位：low/medium，最大：medium）、@验收")
+        identity = build_identity_prompt(group, members[0], members, {"runner": runner}, instance_slot=2)
+        self.assertEqual(
+            identity.split("\n\n#### 规则")[0],
+            "[群聊：协作组] 你是「开发-2」（角色模板：开发）。\n\n"
+            "#### 成员\n\n"
+            "- **@开发**（最多 5 个任务，可用 `@开发-1`、`@开发-2` 分派；思考档位：`low/medium`，最大：`medium`）\n"
+            "- **@验收**",
+        )
 
 class RelayHost:
     def __init__(self, store):
         self.store = store
+        self.now = 0
+        self.settings = DEFAULT_SETTINGS.copy()
         self.sessions = {}
         self.runners = {}
         self.requests = []
         self.notices = []
         self.patches = []
         self.tags_updated = 0
+
+    def clock(self):
+        return self.now
 
     def rpc(self, method, params, callback=None):
         self.requests.append((method, params, callback))
@@ -586,7 +619,7 @@ class OrchestrationTests(unittest.TestCase):
         created(True, {"id": "planner", "model": "deep", "thinking_level": "medium"}, None)
         dispatched = self.accept(lead)
         self.assertEqual(dispatched["thinking_level"], "medium")
-        self.assertIn("@Codex 执行者（思考档位：medium，最大：medium）", dispatched["prompt"])
+        self.assertIn("- **@Codex 执行者**（思考档位：`medium`，最大：`medium`）", dispatched["prompt"])
         planner_reply = self.finish(lead, "请 @codex 执行者[XHIGH] 接手")
         self.assertEqual(planner_reply["thinking_level"], "medium")
 
@@ -750,6 +783,7 @@ class OrchestrationTests(unittest.TestCase):
 
         # 3. 会话运行中收到带 [low] 的排队任务时，等会话空闲后再同步会话档位为 low
         self.host.sessions[sid]["status"] = "running"
+        self.relay.handle_event("core.session_updated", {"session": self.host.sessions[sid]})
         self.relay.post_message(self.group_id, "@执行者[low] 顺手跑单测")
         queued, queued_cb = self.host.take("core.submit_follow_up")
         self.assertEqual(queued["thinking_level"], "low")
@@ -776,18 +810,21 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(queued["thinking_level"], "medium")
         accepted(True, {"outcome": "queued", "queued_id": "q-medium"}, None)
         self.event(sid, "q-medium", "prompt", sender=queued["sender"])
-        self.relay.post_message(self.group_id, "@开发 然后复核")
+        self.relay.post_message(self.group_id, "@开发 然后复核", delivery_mode="queue")
+        follow_up, accepted = self.host.take("core.submit_follow_up")
+        self.assertEqual((follow_up["mode"], follow_up["thinking_level"]), ("queue", "high"))
+        accepted(True, {"outcome": "queued", "queued_id": "q-high"}, None)
 
         session["status"] = "idle"
         self.event(sid, "q-medium", "completed")
-        self.assertEqual([method for method, *_ in self.host.requests], ["core.send_prompt"])
-        self.assertEqual(self.accept(worker)["thinking_level"], "high")
+        self.assertEqual(self.host.requests, [])
+        self.event(sid, "q-high", "prompt", sender=follow_up["sender"])
         self.assertEqual(self.finish(worker, "复核完成")["thinking_level"], "high")
         self.relay.handle_event("core.session_updated", {"session": session})
         self.assertEqual(self.host.requests, [])
 
         session["status"] = "running"
-        self.relay.post_message(self.group_id, "@开发 外部轮次之后继续")
+        self.relay.post_message(self.group_id, "@开发 外部轮次之后继续", delivery_mode="queue")
         queued, _ = self.host.take("core.submit_follow_up")
         self.assertEqual(queued["thinking_level"], "high")
 
@@ -801,7 +838,8 @@ class OrchestrationTests(unittest.TestCase):
         _, accepted = self.host.take("core.submit_follow_up")
         accepted(True, {"outcome": "queued", "queued_id": "q-medium"}, None)
         message_id = self.relay.turns[worker["id"]].message_id
-        self.relay.stop_member(self.group_id, worker["id"])
+        entry, = self.relay.queued_for_member(self.group_id, worker["id"])
+        self.assertTrue(self.relay.cancel_queued(self.group_id, entry["queued_id"]))
         params, removed = self.host.take("core.remove_queued")
         self.assertEqual(params, {"session_id": sid, "queued_id": "q-medium"})
         removed(True, {"removed": True}, None)
@@ -838,7 +876,8 @@ class OrchestrationTests(unittest.TestCase):
 
         self.store.update_member(worker["id"], service_tier=None)
         self.host.sessions[sid]["status"] = "running"
-        self.relay.post_message(self.group_id, "@执行者 按默认速度执行")
+        self.relay.handle_event("core.session_updated", {"session": self.host.sessions[sid]})
+        self.relay.post_message(self.group_id, "@执行者 按默认速度执行", delivery_mode="queue")
         queued, accepted = self.host.take("core.submit_follow_up")
         self.assertEqual((queued["session_id"], queued["service_tier"], queued["mode"]), (sid, "default", "queue"))
         accepted(True, {"outcome": "queued", "queued_id": "q-speed"}, None)
@@ -886,7 +925,7 @@ class OrchestrationTests(unittest.TestCase):
         worker = self.member("work", runner_id="vision")
         self.store.append_message(self.group_id, "user", "你", images=[{**PNG, "filename": "无关.png"}])
         self.host.sessions[lead["session_id"]]["status"] = "running"
-        message = self.relay.post_message(self.group_id, "", images=[PNG])
+        message = self.relay.post_message(self.group_id, "", images=[PNG], delivery_mode="queue")
         image, = message["images"]
         queued, callback = self.host.take("core.submit_follow_up")
         attachment = {"path": image["path"], "name": "截图.png", "mime_type": "image/png"}
@@ -972,7 +1011,7 @@ class OrchestrationTests(unittest.TestCase):
         self.finish(a, "收到")
         self.relay.post_message(self.group_id, "@a 再看")
         prompt = self.accept(a)["prompt"]
-        self.assertIn("成员：@a、@b", prompt)
+        self.assertIn("#### 成员\n\n- **@a**\n- **@b**", prompt)
         self.finish(a, "说明完毕")
         self.relay.post_message(self.group_id, "@a 继续")
         self.assertEqual(self.accept(a)["prompt"], "[你] @a 继续")
@@ -987,7 +1026,7 @@ class OrchestrationTests(unittest.TestCase):
                 self.host.runners["executor"]["default_thinking_level"] = level
                 self.relay.post_message(self.group_id, "@规划者 开始")
                 prompt = self.accept(planner)["prompt"]
-                self.assertIn(f"@开发（思考档位：low/{level}，最大：{level}）", prompt)
+                self.assertIn(f"- **@开发**（思考档位：`low/{level}`，最大：`{level}`）", prompt)
                 self.assertIn("@显示名[档位]", prompt)
                 self.finish(planner, "收到")
                 self.relay.post_message(self.group_id, "@规划者 继续")
@@ -1024,7 +1063,7 @@ class OrchestrationTests(unittest.TestCase):
     def test_busy_queue_tracks_early_prompt_and_omits_private_data(self):
         member = self.member("one")
         self.host.runners["runner"] = {"thinking_levels": ["high"]}
-        post = self.relay.post_message(self.group_id, "@one[high] 工作")
+        post = self.relay.post_message(self.group_id, "@one[high] 工作", delivery_mode="queue")
         update, updated = self.host.take("core.update_session")
         self.assertEqual(update, {"session_id": member["session_id"], "thinking_level": "high"})
         updated(False, None, {"code": "busy"})
@@ -1066,6 +1105,7 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(params, {"session_id": session_id, "queued_id": "queued-id"})
         removed(True, {"removed": True}, None)
         self.assertEqual(self.store.get_message(message_id)["status"], "failed")
+        self.assertEqual(self.store.get_message(message_id)["tool_hint"], "工作区已经移动")
         self.accept(b)
 
     def test_busy_session_clears_permission_before_sending_instead_of_using_host_queue(self):
@@ -1188,6 +1228,8 @@ class OrchestrationTests(unittest.TestCase):
         self.assertNotIn("[引用", worker_prompt)
         self.assertNotIn("所有 7 个左栏入口零重复", worker_prompt)
         worker_reply = self.finish(worker, "新版已打包：dist/Tether.app")
+        self.assertIn("自动接力结束", self.accept(planner)["prompt"])
+        self.finish(planner, "接力已结束")
 
         # 二次直接找规划者（未引用），不会把中间执行者的整段汇报灌过去
         self.relay.post_message(self.group_id, "@agy 规划者 帮我覆盖安装")
@@ -1249,22 +1291,23 @@ class OrchestrationTests(unittest.TestCase):
                 self.assertNotIn(other, params["prompt"])
             accepted(True, {"request_id": f"轮次{slot}"}, None)
         self.relay.post_message(self.group_id, "@执行者-4", reply_to_msg_id=turns[2].message_id)
-        self.relay.post_message(self.group_id, "继续核对", reply_to_msg_id=turns[2].message_id)
-        self.assertEqual(len(self.relay.turns), 3)
         self.event("槽位2", "轮次2", "assistant_delta", text="构建完成")
-        self.event("槽位2", "轮次2", "completed")
-        revert, reverted = self.host.take("core.update_session")
-        self.assertEqual(revert, {"session_id": "槽位2", "thinking_level": "xhigh"})
-        reverted(True, {"id": "槽位2", "thinking_level": "xhigh"}, None)
-        params, _ = self.host.take("core.send_prompt")
+        self.relay.post_message(
+            self.group_id, "继续核对", reply_to_msg_id=turns[2].message_id, delivery_mode="queue",
+        )
+        self.assertEqual(len(self.relay.turns), 3)
+        params, queued = self.host.take("core.submit_follow_up")
         self.assertEqual(params["session_id"], "槽位2")
         self.assertIn("[引用 执行者-2] 构建完成", params["prompt"])
         self.assertIn("继续核对", params["prompt"])
+        queued(True, {"outcome": "queued", "queued_id": "后续轮次"}, None)
+        self.event("槽位2", "轮次2", "completed")
+        self.event("槽位2", "后续轮次", "prompt", sender=params["sender"])
         self.relay.stop_member(self.group_id, member["id"], 3)
         self.assertEqual(self.host.take("core.cancel_request")[0]["request_id"], "轮次3")
         self.assertEqual({turn.instance_slot for turn in self.relay.turns.values()}, {1, 2})
 
-    def test_bare_mentions_use_free_slots_and_wait_when_all_busy(self):
+    def test_bare_mentions_use_free_slots_and_queue_when_all_busy(self):
         member = self.store.add_member(self.group_id, "执行者", "runner", max_concurrency=2)
         for slot in (1, 2):
             instance = self.store.get_or_create_instance(member["id"], slot)
@@ -1273,13 +1316,13 @@ class OrchestrationTests(unittest.TestCase):
             params, accepted = self.host.take("core.send_prompt")
             self.assertEqual(params["session_id"], f"槽位{slot}")
             accepted(True, {"request_id": f"轮次{slot}"}, None)
-        queued = self.relay.post_message(self.group_id, "@执行者 后续任务")
-        self.assertEqual(len(self.store.get_run(queued["relay_run_id"])["pending_queue"]), 1)
-        self.assertFalse(self.host.requests)
-        self.event("槽位2", "轮次2", "completed")
-        params, _ = self.host.take("core.send_prompt")
-        self.assertEqual(params["session_id"], "槽位2")
+        queued = self.relay.post_message(self.group_id, "@执行者 后续任务", delivery_mode="queue")
+        params, accepted = self.host.take("core.submit_follow_up")
+        self.assertEqual((params["session_id"], params["mode"]), ("槽位1", "queue"))
         self.assertIn("后续任务", params["prompt"])
+        accepted(True, {"outcome": "queued", "queued_id": "后续轮次"}, None)
+        dispatch, = queued["dispatches"]
+        self.assertEqual((dispatch["target"], dispatch["delivery"], dispatch["queued_count"]), ("执行者-1", "queued", 1))
 
     def test_round_robin_uses_slot_one_and_automatic_relay_ignores_self(self):
         worker = self.store.add_member(self.group_id, "执行者", "runner", max_concurrency=3)
@@ -1435,6 +1478,399 @@ class OrchestrationTests(unittest.TestCase):
         self.event("槽位2", "任务B", "completed")
         self.assertFalse(self.relay.turns)
 
+    def watchdog_messages(self):
+        return [
+            message for message in self.store.list_messages(self.group_id)
+            if message["sender_type"] == "system"
+        ]
+
+    def test_watchdog_keeps_failure_text_and_wakes_lead_twice_in_same_run(self):
+        lead = self.member("Lead", lead=True)
+        worker = self.member("执行者")
+        post = self.relay.post_message(self.group_id, "@执行者 检查")
+        reason = "API 403: cloud safety boundary"
+        for index in range(3):
+            self.accept(worker)
+            turn = self.relay.turns[worker["id"]]
+            self.event(turn.session_id, turn.request_id, "failed", message=f"  {reason}\n  {'x' * 300} ")
+            failed = self.store.get_message(turn.message_id)
+            self.assertEqual(failed["status"], "failed")
+            self.assertTrue(failed["tool_hint"].startswith(reason + " "))
+            self.assertEqual(len(failed["tool_hint"]), 240)
+            self.assertTrue(failed["tool_hint"].endswith("…"))
+            if index < 2:
+                prompt = self.accept(lead)["prompt"]
+                self.assertIn(f"执行者：{reason}", prompt)
+                self.finish(lead, "@执行者 重试")
+        notes = self.watchdog_messages()
+        self.assertEqual(len(notes), 3)
+        self.assertEqual({item["relay_run_id"] for item in notes}, {post["relay_run_id"]})
+        self.assertIn("已自动唤醒 Lead 两次", notes[-1]["content"])
+        self.assertEqual(self.store.get_run(post["relay_run_id"])["watchdog_wakeups"], 2)
+        self.assertEqual(self.host.requests, [])
+        self.assertEqual(self.host.notices, [])
+
+    def test_watchdog_reports_create_send_follow_up_and_persistence_errors(self):
+        for index, method in enumerate((
+            "core.create_session", "core.send_prompt", "core.submit_follow_up", "core.request_persistence_failed",
+        )):
+            with self.subTest(method=method):
+                worker = self.member(f"执行者{index}", session=method != "core.create_session", lead=index == 0)
+                if method == "core.submit_follow_up":
+                    self.host.sessions[worker["session_id"]]["status"] = "running"
+                self.relay.post_message(self.group_id, f"@{worker['display_name']} 开始", delivery_mode="steer")
+                turn = self.relay.turns[worker["id"]]
+                reason = f"{method} 原始错误"
+                if method == "core.request_persistence_failed":
+                    self.accept(worker)
+                    self.relay.handle_event(method, {
+                        "session_id": turn.session_id, "request_id": turn.request_id, "message": reason,
+                    })
+                else:
+                    _, rejected = self.host.take(method)
+                    rejected(False, None, {"message": f" {reason} "})
+                self.assertEqual(self.store.get_message(turn.message_id)["tool_hint"], reason)
+                self.assertIn(reason, self.watchdog_messages()[-1]["content"])
+                if index == 0:
+                    self.assertEqual(self.host.requests, [])
+                    self.assertIn("Lead 需要关注", self.host.notices[-1])
+                    self.store.update_member(worker["id"], is_lead=False)
+                else:
+                    self.assertIn(reason, self.host.notices[-1])
+
+    def test_watchdog_silent_relay_respects_other_jobs_and_reports_empty_reply(self):
+        lead, first, last = self.member("Lead", lead=True), self.member("甲"), self.member("乙")
+        self.relay.post_message(self.group_id, "请分派")
+        self.accept(lead)
+        self.finish(lead, "@甲 处理第一项\n@乙 处理第二项")
+        self.accept(first)
+        self.accept(last)
+        self.finish(first, "第一项完成")
+        self.assertEqual(self.watchdog_messages(), [])
+        self.finish(last, "第二项完成")
+        self.assertIn("未点名下一位成员", self.accept(lead)["prompt"])
+        self.finish(lead, "两项已结束")
+        self.relay.post_message(self.group_id, "@甲 核对")
+        self.accept(first)
+        self.finish(first, "")
+        self.assertIn("回复为空", self.accept(lead)["prompt"])
+
+    def test_watchdog_uses_two_thresholds_and_rearms_after_activity(self):
+        model, tool = self.member("模型"), self.member("工具")
+        self.relay.post_message(self.group_id, "@模型 开始")
+        self.relay.post_message(self.group_id, "@工具 开始")
+        self.accept(model)
+        self.accept(tool)
+        model_turn = self.relay.turns[model["id"]]
+        tool_turn = self.relay.turns[tool["id"]]
+        self.event(tool_turn.session_id, tool_turn.request_id, "tool_call", tool_name="build", ok=None)
+        for when, warnings in ((179, 0), (180, 1), (359, 1), (599, 1), (600, 2)):
+            self.host.now = when
+            self.relay.check_watchdog()
+            self.assertEqual(len(self.watchdog_messages()), warnings)
+        self.assertEqual(tool_turn.running_tools, 1)
+        self.assertIn("模型长时间没有进展", self.watchdog_messages()[0]["content"])
+        self.assertIn("工具长时间没有进展", self.watchdog_messages()[1]["content"])
+        self.host.now = 610
+        self.event(tool_turn.session_id, tool_turn.request_id, "tool_call", tool_name="build", ok=True)
+        self.event(tool_turn.session_id, tool_turn.request_id, "tool_call", tool_name="build", ok=False)
+        self.assertEqual(tool_turn.running_tools, 0)
+        self.host.now = 680
+        self.event(model_turn.session_id, model_turn.request_id, "thought_delta", text="开始检查")
+        self.host.now = 740
+        self.relay.handle_event("core.usage_updated", {"session_id": model_turn.session_id, "usage": {}})
+        self.host.now = 790
+        self.relay.check_watchdog()
+        self.assertEqual(len(self.watchdog_messages()), 3)
+        self.host.now = 920
+        self.relay.check_watchdog()
+        self.assertEqual(len(self.watchdog_messages()), 4)
+        self.assertEqual(self.host.requests, [])
+
+    def test_watchdog_pauses_for_overlapping_approval_and_question(self):
+        lead, worker = self.member("Lead", lead=True), self.member("执行者")
+        self.relay.post_message(self.group_id, "@all 依次汇报")
+        self.accept(lead)
+        self.finish(lead, "请开始")
+        self.accept(worker)
+        turn = self.relay.turns[worker["id"]]
+        self.host.now = 100
+        self.relay.handle_event("core.approval_updated", {"session_id": turn.session_id, "approval": {"id": "a"}})
+        self.host.now = 450
+        self.relay.handle_event("core.question_updated", {"session_id": turn.session_id, "question": {"id": "q"}})
+        self.relay.handle_event("core.approval_updated", {"session_id": turn.session_id, "approval": None})
+        self.relay.check_watchdog()
+        self.assertEqual(self.watchdog_messages(), [])
+        self.host.now = 500
+        self.relay.handle_event("core.question_updated", {"session_id": turn.session_id, "question": None})
+        self.host.now = 579
+        self.relay.check_watchdog()
+        self.assertEqual(self.watchdog_messages(), [])
+        self.host.now = 580
+        self.relay.check_watchdog()
+        self.assertEqual(len(self.watchdog_messages()), 1)
+        self.assertIn("模型长时间没有进展", self.accept(lead)["prompt"])
+        self.assertEqual(self.store.get_message(turn.message_id)["status"], "streaming")
+
+    def test_native_steer_omits_equal_options_and_keeps_same_stream(self):
+        worker = self.member("开发")
+        sid = worker["session_id"]
+        self.host.runners["runner"] = {"thinking_levels": ["high"]}
+        self.store.update_member(worker["id"], thinking_level="high", service_tier="priority")
+        self.host.sessions[sid].update(thinking_level="high", service_tier="priority")
+        self.relay.post_message(self.group_id, "@开发 开始")
+        self.accept(worker)
+        turn = self.relay.turns[worker["id"]]
+        self.event(sid, turn.request_id, "assistant_delta", text="正在检查")
+        post = self.relay.post_message(self.group_id, "@开发 补充一个条件")
+        params, accepted = self.host.take("core.submit_follow_up")
+        self.assertEqual(params["mode"], "steer")
+        self.assertNotIn("thinking_level", params)
+        self.assertNotIn("service_tier", params)
+        self.event(sid, turn.request_id, "prompt", sender=params["sender"])
+        accepted(True, {"outcome": "steered", "request_id": turn.request_id}, None)
+        self.assertIs(self.relay.turns[worker["id"]], turn)
+        self.assertEqual(post["dispatches"], [{"target": "开发", "delivery": "steered", "queued_count": 0}])
+        self.assertEqual(self.store.get_run(post["relay_run_id"])["status"], "completed")
+        reply = self.finish(worker, "，补充条件已纳入")
+        self.assertEqual(reply["content"], "正在检查，补充条件已纳入")
+        self.assertEqual(len(self.store.list_messages(self.group_id)), 3)
+        self.assertEqual(self.watchdog_messages(), [])
+
+    def test_steer_compares_against_a_queued_turns_effective_overrides(self):
+        worker = self.member("开发")
+        sid = worker["session_id"]
+        self.host.runners["runner"] = {
+            "thinking_levels": ["medium", "high"], "service_tiers": SPEED_TIERS,
+            "default_service_tier": "default",
+        }
+        self.host.sessions[sid].update(status="running", thinking_level="high", service_tier="default")
+        self.store.update_member(worker["id"], thinking_level="high", service_tier="priority")
+        self.relay.post_message(self.group_id, "@开发[medium] 当前任务", delivery_mode="queue")
+        queued, accepted = self.host.take("core.submit_follow_up")
+        accepted(True, {"outcome": "queued", "queued_id": "q-active"}, None)
+        self.event(sid, "q-active", "prompt", sender=queued["sender"])
+        active = self.relay.turns[worker["id"]]
+        self.assertEqual((active.effective_thinking_level, active.effective_service_tier), ("medium", "priority"))
+        self.assertEqual(self.host.sessions[sid]["thinking_level"], "high")
+        self.assertEqual(self.host.sessions[sid]["service_tier"], "default")
+
+        self.relay.post_message(self.group_id, "@开发[medium] 补充", delivery_mode="steer")
+        steer, accepted = self.host.take("core.submit_follow_up")
+        self.assertNotIn("thinking_level", steer)
+        self.assertNotIn("service_tier", steer)
+        accepted(True, {"outcome": "steered", "request_id": "q-active"}, None)
+        self.event(sid, "q-active", "prompt", sender=steer["sender"])
+        self.assertEqual(self.relay._pending_option_sync[sid], {"thinking_level": "medium", "service_tier": "priority"})
+
+        self.store.update_member(worker["id"], service_tier="default")
+        self.relay.post_message(self.group_id, "@开发[high] 切换设置", delivery_mode="steer")
+        changed, accepted = self.host.take("core.submit_follow_up")
+        self.assertEqual((changed["mode"], changed["thinking_level"], changed["service_tier"]),
+                         ("steer", "high", "default"))
+        accepted(True, {"outcome": "queued", "queued_id": "q-next"}, None)
+        self.event(sid, "q-active", "assistant_delta", text="已完成")
+        self.event(sid, "q-active", "completed")
+        self.event(sid, "q-next", "prompt", sender=changed["sender"])
+        next_turn = self.relay.turns[worker["id"]]
+        self.assertEqual((next_turn.effective_thinking_level, next_turn.effective_service_tier), ("high", "default"))
+        self.assertNotIn(sid, self.relay._pending_option_sync)
+
+    def test_restarted_steer_keeps_inherited_queue_options_for_the_next_steer(self):
+        worker = self.member("执行者")
+        sid = worker["session_id"]
+        self.host.runners["runner"] = {
+            "thinking_levels": ["medium", "high"], "service_tiers": SPEED_TIERS,
+            "default_service_tier": "default",
+        }
+        snapshot = self.host.sessions[sid]
+        snapshot.update(status="running", thinking_level="high", service_tier="default")
+        self.store.update_member(worker["id"], thinking_level="high", service_tier="priority")
+        self.relay.post_message(self.group_id, "@执行者[medium] 开始", delivery_mode="queue")
+        first, accepted = self.host.take("core.submit_follow_up")
+        accepted(True, {"outcome": "queued", "queued_id": "initial"}, None)
+        self.event(sid, "initial", "prompt", sender=first["sender"])
+
+        previous_id = "initial"
+        for next_id in ("first-steer", "second-steer"):
+            self.relay.post_message(self.group_id, "@执行者[medium] 调整方向", delivery_mode="steer")
+            submitted, accepted = self.host.take("core.submit_follow_up")
+            self.assertEqual(submitted["mode"], "steer")
+            self.assertNotIn("thinking_level", submitted)
+            self.assertNotIn("service_tier", submitted)
+            accepted(True, {"outcome": "steered", "request_id": previous_id}, None)
+            item = {"id": next_id, "sender": submitted["sender"], "thinking_level": "medium", "service_tier": "priority"}
+            self.relay.handle_event("core.queue_updated", {"session_id": sid, "queued": [item]})
+            queued, = self.relay.host_queues[sid]
+            waiting = self.relay.follow_ups[submitted["sender"]]
+            self.assertEqual((queued["thinking_level"], queued["service_tier"]), ("medium", "priority"))
+            self.assertEqual(waiting.request_options, {"thinking_level": "medium", "service_tier": "priority"})
+            self.event(sid, previous_id, "cancelled")
+            self.event(sid, next_id, "prompt", sender=submitted["sender"])
+            self.relay.handle_event("core.session_updated", {"session": snapshot})
+            active = self.relay.turns[worker["id"]]
+            self.assertEqual((active.effective_thinking_level, active.effective_service_tier), ("medium", "priority"))
+            previous_id = next_id
+
+    def test_watchdog_rearms_after_previously_warned_turn_leaves_control(self):
+        worker = self.member("执行者")
+        self.relay.post_message(self.group_id, "@执行者 检查")
+        self.accept(worker)
+        sid = worker["session_id"]
+        self.host.now = 180
+        self.relay.check_watchdog()
+        turn = self.relay.turns[worker["id"]]
+        self.assertTrue(turn.stalled_warned)
+        self.relay.handle_event("core.approval_updated", {"session_id": sid, "approval": {"id": "approve"}})
+        self.host.now = 1000
+        self.relay.check_watchdog()
+        self.assertEqual(len(self.watchdog_messages()), 1)
+        self.relay.handle_event("core.approval_updated", {"session_id": sid, "approval": None})
+        self.assertFalse(turn.stalled_warned)
+        self.relay.check_watchdog()
+        self.host.now += 179
+        self.relay.check_watchdog()
+        self.assertEqual(len(self.watchdog_messages()), 1)
+        self.host.now += 1
+        self.relay.check_watchdog()
+        self.assertEqual(len(self.watchdog_messages()), 2)
+
+    def test_mcp_member_posts_count_as_reply_and_keep_merged_steer_mode(self):
+        lead, worker, next_member = self.member("Lead", lead=True), self.member("执行者"), self.member("核对")
+        intro = self.relay.post_message(self.group_id, "@all 开始")
+        self.accept(lead)
+        self.finish(lead, "@执行者 检查")
+        self.accept(worker)
+        self.relay.post_message(self.group_id, "已核实，@核对 再检查", sender_type="member",
+                                sender_id=worker["id"], delivery_mode="steer")
+        run = self.store.get_run(intro["relay_run_id"])
+        self.assertEqual([(item["member_id"], item["delivery_mode"]) for item in run["pending_queue"]],
+                         [(next_member["id"], "steer")])
+        active = self.relay.turns[worker["id"]]
+        self.event(active.session_id, active.request_id, "completed")
+        self.accept(next_member)
+        self.relay.post_message(self.group_id, "群内汇报已完成", sender_type="member", sender_id=next_member["id"])
+        active = self.relay.turns[next_member["id"]]
+        self.event(active.session_id, active.request_id, "completed")
+        self.assertEqual(self.watchdog_messages(), [])
+        self.assertEqual(self.store.get_run(intro["relay_run_id"])["status"], "completed")
+
+    def test_interrupt_steer_uses_new_request_even_before_rpc_result(self):
+        self.member("Lead", lead=True)
+        worker = self.member("开发")
+        sid = worker["session_id"]
+        self.relay.post_message(self.group_id, "@开发 旧任务")
+        self.accept(worker)
+        old = self.relay.turns[worker["id"]]
+        self.event(sid, old.request_id, "assistant_delta", text="旧输出")
+        post = self.relay.post_message(self.group_id, "@开发 改成新任务", delivery_mode="steer")
+        params, accepted = self.host.take("core.submit_follow_up")
+        self.relay.handle_event("core.queue_updated", {
+            "session_id": sid, "queued": [{"id": "new", "sender": params["sender"]}],
+        })
+        self.event(sid, old.request_id, "cancelled")
+        self.assertFalse(self.relay.queued_for_member(self.group_id, worker["id"])[0]["paused"])
+        self.event(sid, "new", "prompt", sender=params["sender"])
+        self.relay.handle_event("core.queue_updated", {"session_id": sid, "queued": []})
+        self.assertEqual(post["dispatches"][0]["delivery"], "started")
+        new = self.relay.turns[worker["id"]]
+        self.assertEqual(new.request_id, "new")
+        reply = self.finish(worker, "新输出")
+        accepted(True, {"outcome": "steered", "request_id": old.request_id}, None)
+        self.assertEqual(post["dispatches"][0]["delivery"], "started")
+        self.assertEqual(reply["reply_to_msg_id"], post["id"])
+        old_reply = self.store.get_message(old.message_id)
+        self.assertEqual((old_reply["status"], old_reply["tool_hint"], old_reply["content"]),
+                         ("cancelled", "已插话打断", "旧输出"))
+        self.assertEqual(self.watchdog_messages(), [])
+        self.assertEqual(self.host.requests, [])
+
+    def test_dispatch_timeout_cancels_late_rpc_or_prompt_without_restoring_turn(self):
+        for case in ("send_reply", "send_event", "queue_reply", "steer_reply", "steer_event", "steer_new_event"):
+            with self.subTest(case=case):
+                worker = self.member(case)
+                sid = worker["session_id"]
+                method = "core.send_prompt" if case.startswith("send_") else "core.submit_follow_up"
+                if method == "core.submit_follow_up":
+                    self.host.sessions[sid]["status"] = "running"
+                replies = []
+                self.relay.post_message(
+                    self.group_id, f"@{case} 超时测试",
+                    delivery_mode="steer" if case.startswith("steer_") else "queue", on_dispatched=replies.append,
+                )
+                params, accepted = self.host.take(method)
+                turn = self.relay.turns[worker["id"]]
+                self.host.now += 20
+                self.relay.expire_dispatches(self.host.now)
+                self.assertNotIn(worker["id"], self.relay.turns)
+                self.assertEqual(replies[0]["dispatches"][0]["delivery"], "failed")
+                self.assertEqual(self.store.get_message(turn.message_id)["status"], "failed")
+
+                if case == "send_event":
+                    self.event(sid, "late-request", "prompt", sender=params["sender"])
+                if case.startswith("send_"):
+                    accepted(True, {"request_id": "late-request"}, None)
+                    cancelled, _ = self.host.take("core.cancel_request")
+                    self.assertEqual(cancelled, {"request_id": "late-request"})
+                    self.event(sid, "late-request", "prompt", sender=params["sender"])
+                elif case == "steer_event":
+                    accepted(True, {"outcome": "steered", "request_id": "old-request"}, None)
+                    self.assertEqual(self.host.requests, [])
+                    self.event(sid, "old-request", "prompt", sender=params["sender"])
+                elif case == "steer_new_event":
+                    self.event(sid, "new-request", "prompt", sender=params["sender"])
+                    self.assertEqual(self.host.requests, [])
+                    accepted(True, {"outcome": "steered", "request_id": "old-request"}, None)
+                    cancelled, _ = self.host.take("core.cancel_request")
+                    self.assertEqual(cancelled, {"request_id": "new-request"})
+                else:
+                    if case == "queue_reply":
+                        accepted(True, {"outcome": "queued", "queued_id": "late-queue"}, None)
+                    else:
+                        accepted(True, {"outcome": "steered", "request_id": "old-request"}, None)
+                        self.assertEqual(self.host.requests, [])
+                        self.relay.handle_event("core.queue_updated", {
+                            "session_id": sid, "queued": [{"id": "late-queue", "sender": params["sender"]}],
+                        })
+                    removed, confirmed = self.host.take("core.remove_queued")
+                    self.assertEqual(removed, {"session_id": sid, "queued_id": "late-queue"})
+                    confirmed(True, {"removed": True}, None)
+                self.assertEqual(self.host.requests, [])
+                self.assertEqual(len(replies), 1)
+                self.assertNotIn(worker["id"], self.relay.turns)
+                self.assertEqual(self.store.get_message(turn.message_id)["status"], "failed")
+
+    def test_late_native_steer_does_not_cancel_the_original_group_turn(self):
+        worker = self.member("执行者")
+        sid = worker["session_id"]
+        self.relay.post_message(self.group_id, "@执行者 开始")
+        self.accept(worker)
+        original = self.relay.turns[worker["id"]]
+        replies = []
+        self.relay.post_message(self.group_id, "@执行者 追加", delivery_mode="steer", on_dispatched=replies.append)
+        params, accepted = self.host.take("core.submit_follow_up")
+
+        self.host.now += 20
+        self.relay.expire_dispatches(self.host.now)
+        self.assertEqual(replies[0]["dispatches"][0]["delivery"], "failed")
+        self.event(sid, original.request_id, "prompt", sender=params["sender"])
+        accepted(True, {"outcome": "steered", "request_id": original.request_id}, None)
+        self.assertEqual(self.host.requests, [])
+        self.assertIs(self.relay.turns[worker["id"]], original)
+        self.assertEqual(self.finish(worker, "原轮继续输出")["content"], "原轮继续输出")
+        self.assertEqual(len(replies), 1)
+
+    def test_cancelling_local_queue_keeps_the_running_slot_and_other_runs(self):
+        first, second = self.member("甲"), self.member("乙")
+        self.relay.post_message(self.group_id, "@甲 开始")
+        serial = self.relay.post_message(self.group_id, "@all 依次检查")
+        queued_id = serial["dispatches"][0]["queued_id"]
+        self.assertTrue(self.relay.cancel_queued(self.group_id, queued_id))
+        self.assertFalse(self.relay.cancel_queued(self.group_id, queued_id))
+        self.accept(first)
+        self.accept(second)
+        self.assertEqual(set(self.relay.turns), {first["id"], second["id"]})
+
 
 
 def walk_ui(node):
@@ -1477,7 +1913,7 @@ class ProtocolTests(unittest.TestCase):
             [tool["name"] for tool in self.frames()[0]["params"]["tools"]],
             [
                 "list_groups", "get_group", "read_group_messages", "search_group_messages",
-                "post_group_message", "start_new_topic", "stop_group_relay",
+                "post_group_message", "start_new_topic", "stop_group_relay", "stop_member",
             ],
         )
 
@@ -2106,7 +2542,14 @@ class ProtocolTests(unittest.TestCase):
         main = self.render()["main_view"]
         self.assertEqual((main["key"], main["kind"], main["grow"], main["gap"]),
                          ("main-root", "column", True, "none"))
-        header, divider, scroll, dock = main["children"]
+        header, divider, filters, filter_divider, scroll, dock = main["children"]
+        self.assertEqual((filters["key"], filter_divider["kind"]), ("chat-filter-bar", "divider"))
+        self.assertEqual(find_ui(filters, key="view-all")["tone"], "secondary")
+        self.assertEqual(find_ui(filters, key="view-main")["tone"], "ghost")
+        self.assertFalse(any(
+            node.get("key") in {"track-rail", "track-focus-bar", "concurrent-runners"}
+            or node.get("action_id") == "toggle_track_rail" for node in walk_ui(main)
+        ))
         self.assertEqual((header["key"], header["direction"], header["height"]), ("group-header", "row", 40))
         self.assertEqual((header["padding_x"], header["padding_y"]), ("md", "none"))
         self.assertFalse({"padding", "min_height"} & header.keys())
@@ -2183,8 +2626,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(find_ui(member_card, style="mono", value="model")["tone"], "muted")
         self.assertEqual(find_ui(member_card["children"][0], kind="badge", label="high")["tone"], "muted")
         self.assertEqual(find_ui(member_card, action_id="open_session")["payload"]["session_id"], "arch-session")
-        own_quote = find_ui(member_card, accent_bar=True)
-        self.assertEqual(find_ui(own_quote, kind="text")["value"], "请总结")
+        self.assertTrue(find_ui(member_card, value="架构师 ↩ 你"))
+        self.assertFalse(any(node.get("accent_bar") for node in walk_ui(member_card)))
         brain_card = find_ui(flow, key=f"msg-{brain['id']}")
         others_quote = find_ui(brain_card, accent_bar=True)
         self.assertEqual(find_ui(others_quote, kind="text")["value"], "架构师 · 先补固定底栏")
@@ -2222,7 +2665,7 @@ class ProtocolTests(unittest.TestCase):
             },
         }})
         main = self.render()["main_view"]
-        header, _, scroll, dock = main["children"]
+        header, *_, scroll, dock = main["children"]
         stack = find_ui(dock, key="composer-stack")
         self.assertEqual(stack["children"][-1]["key"], "group-composer")
         approval = find_ui(stack, key="approval-write")
@@ -2269,10 +2712,12 @@ class ProtocolTests(unittest.TestCase):
             self.reply(prompt, {"request_id": f"request-{key}"})
         active_a, active_b = relay.turns[a], relay.turns[b]
         serial = relay.post_message(group_id, "@all 逐个汇报")["relay_run_id"]
-        queued_a = relay.post_message(group_id, "@开发 后续检查")["relay_run_id"]
-        self.assertEqual(self.frames(), [])
+        queued_a = relay.post_message(group_id, "@开发 后续检查", delivery_mode="queue")["relay_run_id"]
+        queued, = self.frames()
+        self.assertEqual(queued["method"], "core.submit_follow_up")
+        self.reply(queued, {"outcome": "queued", "queued_id": "queued-a"})
         self.assertEqual([entry["member_id"] for entry in store.get_run(serial)["pending_queue"]], [a, b, c])
-        self.assertEqual([entry["member_id"] for entry in store.get_run(queued_a)["pending_queue"]], [a])
+        self.assertEqual(len(relay.queued_for_member(group_id, a)), 2)
         self.plugin.handle_frame({"event": "core.approval_updated", "params": {
             "session_id": "session-b", "approval": {
                 "approval_id": "review", "session_id": "session-b", "request_id": "request-b",
@@ -2285,39 +2730,22 @@ class ProtocolTests(unittest.TestCase):
         stop_group = find_ui(header, action_id="stop_group")
         self.assertEqual((stop_group["label"], stop_group["icon"], stop_group["icon_only"]),
                          ("全部停止", "square", False))
-        self.assertEqual(find_ui(main, value="2 位处理中")["tone"], "info")
         card_a = find_ui(main, key=f"msg-{active_a.message_id}")
         card_b = find_ui(main, key=f"msg-{active_b.message_id}")
         self.assertEqual(find_ui(card_a, kind="badge", label="生成中")["tone"], "info")
         self.assertEqual(find_ui(card_b, kind="badge", label="待审批")["tone"], "warning")
-        # 多轨道并行时默认展开左侧轨道栏，收起后回退到底部处理中胶囊。
-        rail = find_ui(main, key="track-rail")
-        waiting_track = find_ui(rail, key=f"track-{b}")
-        self.assertEqual(waiting_track["surface"], "warning")
-        for surface in (card_a, card_b, rail):
-            self.assertFalse(any(node.get("action_id") == "stop_member" for node in walk_ui(surface)))
-        self.assertFalse(any(node.get("key") == "track-focus-bar" for node in walk_ui(main)))
-        self.assertFalse(any(node.get("key") == "concurrent-runners" for node in walk_ui(main)))
-        self.click(main, "toggle_track_rail")
-        collapsed_main = self.render()["main_view"]
-        strip = find_ui(collapsed_main, key="concurrent-runners")
-        waiting = find_ui(strip, key=f"concurrent-{b}")
-        self.assertEqual(waiting["surface"], "warning")
-        self.assertEqual(find_ui(waiting, kind="text")["value"], "审查 · 待审批")
-        self.assertEqual(
-            {node["payload"]["track_key"] for node in walk_ui(strip) if node.get("action_id") == "focus_track"},
-            {a, b},
-        )
-        self.assertFalse(any(node.get("action_id") == "stop_member" for node in walk_ui(strip)))
-        self.click(find_ui(strip, key=f"concurrent-{a}"), "focus_track")
-        focused = self.render()["main_view"]
-        self.assertEqual(find_ui(find_ui(focused, key="group-header"), action_id="stop_group"), stop_group)
-        focus_bar = find_ui(focused, key="track-focus-bar")
-        stops = [node for node in walk_ui(focused) if node.get("action_id") == "stop_member"]
-        self.assertEqual(stops, [find_ui(focus_bar, action_id="stop_member", label="停止")])
-        self.assertEqual(stops[0]["payload"], {"group_id": group_id, "member_id": a})
-        self.click(focus_bar, "stop_member")
-        cancelled, = self.frames()
+        filters = find_ui(main, key="chat-filter-bar")
+        self.assertEqual(find_ui(filters, key=f"filter-member-{b}")["label"], "审查 · 待审批")
+        self.assertEqual(find_ui(filters, key=f"filter-member-{c}")["label"], "验收 · 排队中")
+        for member_id, tone in ((a, "info"), (b, "warning")):
+            status = find_ui(filters, key=f"member-status-{member_id}")
+            self.assertEqual(find_ui(status, kind="badge")["tone"], tone)
+            self.assertEqual(find_ui(status, action_id="open_session")["payload"]["session_id"],
+                             f"session-{'a' if member_id == a else 'b'}")
+        self.click(find_ui(filters, key=f"member-status-{a}"), "stop_member")
+        removed, cancelled = self.frames()
+        self.assertEqual((removed["method"], removed["params"]),
+                         ("core.remove_queued", {"session_id": "session-a", "queued_id": "queued-a"}))
         self.assertEqual((cancelled["method"], cancelled["params"]),
                          ("core.cancel_request", {"request_id": "request-a"}))
         self.assertEqual(store.get_message(active_a.message_id)["status"], "cancelled")
@@ -2327,19 +2755,17 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(store.get_run(queued_a)["pending_queue"], [])
         main = self.render()["main_view"]
         self.assertEqual(find_ui(find_ui(main, key="group-header"), action_id="stop_group")["label"], "停止")
-        self.assertFalse(any(node.get("action_id") == "stop_member" for node in walk_ui(main)))
-        self.assertFalse(any(node.get("key") == "concurrent-runners" for node in walk_ui(main)))
-
-        self.action("focus_track", group_id=group_id, track_key=b)
-        focused = self.render()["main_view"]
-        self.assertFalse(any(node.get("action_id") == "stop_group" for node in walk_ui(focused)))
-        stop = find_ui(find_ui(focused, key="track-focus-bar"), action_id="stop_member", label="停止")
-        self.assertEqual(stop["payload"], {"group_id": group_id, "member_id": b})
+        stops = [node for node in walk_ui(main) if node.get("action_id") == "stop_member"]
+        self.assertEqual([node["payload"] for node in stops], [{"group_id": group_id, "member_id": b}])
 
         self.plugin.handle_frame({"event": "core.approval_updated", "params": {
             "session_id": "session-b", "approval": None,
         }})
         for request_id, next_member in (("request-b", "b"), ("serial-b", "c")):
+            self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+                "session_id": "session-b", "request_id": request_id,
+                "kind": {"type": "assistant_delta", "text": "检查完成"},
+            }}})
             self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
                 "session_id": "session-b", "request_id": request_id,
                 "kind": {"type": "completed", "summary": "完成"},
@@ -2374,7 +2800,7 @@ class ProtocolTests(unittest.TestCase):
         prompt = next(frame["params"]["prompt"] for frame in self.frames() if frame["method"] == "core.send_prompt")
         self.assertTrue(prompt.endswith(f"[你] {content}"))
         card = find_ui(self.render()["main_view"], kind="box", surface="inset", border=True, fit_content=True)
-        self.assertEqual(find_ui(card, kind="text")["value"], content)
+        self.assertTrue(find_ui(card, kind="text", value=content))
 
     def test_session_tag_opens_only_its_non_archived_group(self):
         store = self.plugin.store
@@ -2453,7 +2879,7 @@ class ProtocolTests(unittest.TestCase):
         composer = nodes["composer_input"]
         self.assertEqual((composer["rows"], composer["max_rows"]), (1, 6))
         self.assertTrue(composer["submit_on_enter"])
-        self.assertFalse(composer["emit_on_change"])
+        self.assertTrue(composer["emit_on_change"])
         self.assertEqual(nodes["composer-send"]["include_input_keys"], ["composer_input"])
         completion, = composer["completions"]
         self.assertEqual(completion["trigger"], "@")
@@ -2473,7 +2899,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(after_reply["revision"], after_button["revision"])
         self.action(after_reply["action_id"], trigger="submit", value="回车发送")
         rows = [row for row in self.plugin.store.list_messages(group_id) if row["sender_type"] == "user"]
-        self.assertEqual([row["content"] for row in rows], ["按钮发送", "回车发送"])
+        self.assertEqual([row["content"] for row in rows], ["按钮发送", "@开发 回车发送"])
         self.assertEqual(rows[-1]["reply_to_msg_id"], first["id"])
         self.assertIsNone(self.plugin.reply_to_msg_id)
         after_enter = find_ui(self.render()["main_view"], key="composer_input")
@@ -2488,7 +2914,8 @@ class ProtocolTests(unittest.TestCase):
         textarea, tools = composer["children"]
         self.assertTrue(textarea["allow_images"])
         self.assertTrue(textarea["borderless"])
-        picker, send = tools["children"]
+        picker = find_ui(tools, pick_images_for_key=ui.COMPOSER_KEY)
+        send = find_ui(tools, key="composer-send")
         self.assertEqual(
             (picker["icon"], picker["icon_only"], picker["tooltip"], picker["pick_images_for_key"]),
             ("image", True, "添加图片", ui.COMPOSER_KEY),
@@ -2585,7 +3012,7 @@ class ProtocolTests(unittest.TestCase):
         full_render = self.frames()
         root = next(frame["params"]["root"] for frame in full_render if frame["params"].get("slot") == "main_view")
         cross_card = find_ui(root, key=f"msg-{cross['id']}")
-        self.assertEqual(find_ui(find_ui(cross_card, accent_bar=True), kind="text")["value"], "更早的消息")
+        self.assertTrue(find_ui(cross_card, value="架构 ↩ 你"))
         self.plugin.store.update_message(msg_id, content="初稿", tool_hint="读取文件")
         self.plugin.message_changed(group_id, msg_id)
         self.plugin.flush_render()
@@ -2617,9 +3044,22 @@ class ProtocolTests(unittest.TestCase):
                                             group_id=group_id, content="@all 执行器消息")
         self.assertEqual(runner_post["message"]["mentions"], [])
         self.assertFalse(any(frame.get("method") == "core.create_session" for frame in frames))
-        brain_post, frames = self.mcp_call("post_group_message", group_id=group_id, content="@all 大脑消息")
+        self.plugin.handle_frame({"id": "brain-post", "method": "mcp.call_tool", "params": {
+            "tool_name": "post_group_message", "caller": "brain",
+            "arguments": {"group_id": group_id, "content": "@all 大脑消息"},
+        }})
+        created, = self.frames()
+        self.assertEqual(created["method"], "core.create_session")
+        self.reply(created, {"id": "审查会话"})
+        prepared = self.frames()
+        self.assertFalse(any(frame.get("id") == "brain-post" for frame in prepared))
+        sent = next(frame for frame in prepared if frame.get("method") == "core.send_prompt")
+        self.reply(sent, {"request_id": "审查轮次"})
+        response, = self.frames()
+        self.assertEqual(response["id"], "brain-post")
+        brain_post = response["result"]["structured_content"]
         self.assertEqual(brain_post["message"]["sender_name"], "大脑")
-        self.assertTrue(any(frame.get("method") == "core.create_session" for frame in frames))
+        self.assertEqual(brain_post["dispatches"][0]["delivery"], "started")
         page, _ = self.mcp_call("read_group_messages", group_id=group_id, limit=1.0)
         self.assertTrue(page["has_more"])
         self.assertEqual(page["first_id"], runner_post["message"]["id"])
@@ -2655,6 +3095,102 @@ class ProtocolTests(unittest.TestCase):
         }})
         contents = self.frames()[0]["result"]["contents"]
         self.assertEqual(json.loads(contents[0]["text"])["name"], "研发")
+
+    def test_mcp_reports_live_slots_and_exact_host_dispatch_and_stops_one_slot(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        self.plugin.select_group(group_id)
+        worker = store.add_member(group_id, "开发", "runner", max_concurrency=2)
+        store.add_member(group_id, "验收", "runner")
+        self.plugin.clock = lambda: now
+        now = self.plugin.orchestrator._observed_at
+        for slot in (1, 2):
+            instance = store.get_or_create_instance(worker["id"], slot)
+            sid = f"slot-{slot}"
+            store.update_instance(instance["id"], session_id=sid)
+            self.plugin.sessions[sid] = {"id": sid, "status": "idle", "thinking_level": "high"}
+        state, _ = self.mcp_call("get_group", group_id=group_id)
+        self.assertEqual([item["status"] for item in state["members"]], ["idle", "idle"])
+
+        for slot in (1, 2):
+            self.action("send", group_id=group_id, value=f"@开发-{slot} 开始")
+            request, = self.frames()
+            self.assertEqual(request["method"], "core.send_prompt")
+            if slot == 1:
+                self.assertNotIn("[当前运行状态]", request["params"]["prompt"])
+            else:
+                self.assertIn("[当前运行状态] 开发-1：运行中\n", request["params"]["prompt"])
+                self.assertNotIn("编译内部命令", request["params"]["prompt"])
+            self.reply(request, {"request_id": f"request-{slot}"})
+            self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+                "session_id": f"slot-{slot}", "request_id": f"request-{slot}",
+                "kind": {"type": "tool_call", "tool_name": "编译内部命令", "ok": None},
+            }}})
+        now += 19
+
+        def follow_up(slot, host_outcome, **args):
+            self.plugin.handle_frame({"id": "follow-up", "method": "mcp.call_tool", "params": {
+                "tool_name": "post_group_message", "caller": "brain",
+                "arguments": {"group_id": group_id, "content": f"@开发-{slot} 追问", **args},
+            }})
+            request, = self.frames()
+            self.assertEqual(request["method"], "core.submit_follow_up")
+            self.assertEqual(request["params"]["mode"], args.get("delivery_mode", "queue"))
+            self.assertEqual(request["params"]["session_id"], f"slot-{slot}")
+            if "delivery_mode" in args:
+                self.assertNotIn("thinking_level", request["params"])
+            self.reply(request, host_outcome)
+            response, = self.frames()
+            self.assertEqual(response["id"], "follow-up")
+            return response["result"]["structured_content"]["dispatches"][0]
+
+        first = follow_up(1, {"outcome": "queued", "queued_id": "q-1"})
+        second = follow_up(2, {"outcome": "queued", "queued_id": "q-2"})
+        third = follow_up(1, {"outcome": "queued", "queued_id": "q-3"}, delivery_mode="steer")
+        self.assertEqual((first["target"], first["delivery"], first["queued_count"]), ("开发-1", "queued", 1))
+        self.assertEqual((third["delivery"], third["queued_count"]), ("queued", 2))
+        self.plugin.handle_frame({"event": "core.approval_updated", "params": {
+            "session_id": "slot-2", "approval": {"approval_id": "approve"},
+        }})
+        state, _ = self.mcp_call("get_group", group_id=group_id)
+        live = state["members"][0]
+        self.assertEqual((live["status"], live["queued_count"], live["running_seconds"]), ("waiting", 3, 19))
+        self.assertEqual(
+            [(item["status"], item["status_hint"], item["queued_count"]) for item in live["instances"]],
+            [("running", "生成中", 2), ("waiting", "待审批", 1)],
+        )
+
+        self.action("cancel_queued", group_id=group_id, queued_id=first["queued_id"])
+        removed, = self.frames()
+        self.assertEqual((removed["method"], removed["params"]["queued_id"]), ("core.remove_queued", "q-1"))
+        self.reply(removed, {"removed": True})
+        stopped, frames = self.mcp_call("stop_member", group_id=group_id, member_name="开发-1")
+        self.assertEqual(stopped, {"stopped": True, "target": "开发-1"})
+        self.assertEqual([(frame["method"], frame["params"]) for frame in frames if "method" in frame], [
+            ("core.remove_queued", {"session_id": "slot-1", "queued_id": "q-3"}),
+            ("core.cancel_request", {"request_id": "request-1"}),
+        ])
+        remaining, = self.plugin.orchestrator.queued_for_member(group_id, worker["id"])
+        self.assertEqual(remaining["queued_id"], second["queued_id"])
+        state, _ = self.mcp_call("get_group", group_id=group_id)
+        self.assertEqual(state["members"][0]["instances"][0]["status"], "idle")
+        self.assertEqual(state["members"][0]["instances"][1]["status"], "waiting")
+
+    def test_watchdog_polling_and_render_patch_share_monotonic_deadlines(self):
+        current = 100.0
+        self.plugin.clock = lambda: current
+        self.plugin.next_watchdog_at = 115.0
+        self.plugin.next_patch_at = 101.0
+        self.plugin.patch_ids = {99}
+        self.assertAlmostEqual(self.plugin.wait_seconds(), 1.0)
+        self.plugin.patch_ids.clear()
+        self.assertAlmostEqual(self.plugin.wait_seconds(), 15.0)
+        current = 115.0
+        with patch.object(self.plugin.orchestrator, "check_watchdog") as check:
+            self.plugin.poll_watchdog()
+            self.plugin.poll_watchdog()
+            check.assert_called_once()
+        self.assertAlmostEqual(self.plugin.wait_seconds(), 15.0)
 
     def test_new_topic_dialog_resets_composer_and_mcp_pages_from_separator(self):
         store = self.plugin.store
@@ -2932,7 +3468,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("阶段6-消息12", json.dumps(after_new, ensure_ascii=False))
         self.assertNotIn("阶段5-消息15", json.dumps(after_new, ensure_ascii=False))
 
-    def test_track_rail_focus_and_pinned_streaming_retention(self):
+    def test_member_filter_selects_one_slot_and_keeps_pinned_streaming(self):
         store = self.plugin.store
         group_id = store.create_group("并行研发群", "ws")["id"]
         lead = store.add_member(group_id, "规划者", "runner", is_lead=True)
@@ -2951,7 +3487,7 @@ class ProtocolTests(unittest.TestCase):
         # 槽位 1 早早开始流式输出，随后槽位 2 与规划者连续发出超过 PAGE_SIZE 条消息
         dispatch = store.append_message(
             group_id, "member", "规划者", "@执行者-1 深度审查协议层",
-            sender_id=lead["id"], session_id="s-lead",
+            sender_id=lead["id"], session_id="s-lead", mentions=["执行者-1"],
         )
         long_stream = store.append_message(
             group_id, "member", "执行者-1", "第一行分析\n正在核对 UKEY2 派生",
@@ -2966,74 +3502,491 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.select_group(group_id)
         main = self.render()["main_view"]
 
-        # 1. 左侧轨道栏自动出现，且掉出最新 10 条分页的流式消息仍被保底置底展示
-        rail = find_ui(main, key="track-rail")
-        track1_key = f"{worker['id']}#1"
-        track2_key = f"{worker['id']}#2"
-        rail_node, divider, chat_column = find_ui(main, key="main-body")["children"]
-        self.assertEqual((rail_node["key"], divider, chat_column["key"]),
-                         ("track-rail", {"kind": "divider", "orientation": "vertical"}, "chat-column"))
-        for label in ("进行中 · 1", "最近会话 · 2"):
-            self.assertIn(find_ui(rail, value=label), [
-                child for node in walk_ui(rail) if node.get("padding_x") == "xs" for child in node["children"]
-            ])
-        self.assertNotIn("accent_bar", find_ui(rail, key="track-all"))
-        self.assertEqual(find_ui(rail, key=f"track-preview-{track1_key}")["value"], "正在核对 UKEY2 派生")
+        slot_key = f"{worker['id']}#1"
         self.assertIsNotNone(find_ui(main, key="pinned-streaming-banner"))
         self.assertIsNotNone(find_ui(main, key=f"msg-{long_stream['id']}"))
-        stop_group = find_ui(find_ui(main, key="group-header"), action_id="stop_group")
-        self.assertEqual((stop_group["label"], stop_group["icon_only"]), ("停止", True))
-        self.assertFalse(any(node.get("action_id") == "stop_member" for node in walk_ui(main)))
 
-        # 2. 流式内容更新时，同时增量 patch 消息卡与左侧轨道栏实时预览
-        store.update_message(long_stream["id"], content="第一行分析\n发现 1 项 P1 问题")
+        store.update_message(long_stream["id"], content="第一行分析\n发现 1 项问题")
         self.plugin.message_changed(group_id, long_stream["id"])
-        self.now += 1.0
+        self.now += 1
         self.plugin.flush_render()
-        emitted = self.frames()
-        patches = [frame["params"] for frame in emitted if frame.get("method") == "ui.render_patch"]
-        for frame in emitted:
-            self.reply(frame, {})
-        self.assertEqual(
-            {patch["key"] for patch in patches},
-            {f"msg-{long_stream['id']}", f"track-preview-{track1_key}"},
-        )
-        preview_patch = next(patch["node"] for patch in patches if patch["key"] == f"track-preview-{track1_key}")
-        self.assertEqual(preview_patch["value"], "发现 1 项 P1 问题")
+        emitted, = self.frames()
+        self.assertEqual((emitted["method"], emitted["params"]["key"]),
+                         ("ui.render_patch", f"msg-{long_stream['id']}"))
+        self.reply(emitted, {})
 
-        # 3. 点击左侧轨道聚焦执行者-1：仅看该轨道派单 + 回复，彻底屏蔽轨道 2 的 12 条刷屏
-        self.click(find_ui(rail, key=f"track-{track1_key}"), "focus_track")
-        focused_main = self.render()["main_view"]
-        focus_bar = find_ui(focused_main, key="track-focus-bar")
-        self.assertEqual((focus_bar["padding_x"], focus_bar["padding_y"]), ("md", "xs"))
-        selected = find_ui(focused_main, key=f"track-{track1_key}")
-        self.assertEqual(selected["surface"], "accent")
-        self.assertNotIn("accent_bar", selected)
-        self.assertIn("执行者-1", json.dumps(focus_bar, ensure_ascii=False))
-        self.assertFalse(any(node.get("action_id") == "stop_group" for node in walk_ui(focused_main)))
-        stops = [node for node in walk_ui(focused_main) if node.get("action_id") == "stop_member"]
-        self.assertEqual(stops, [find_ui(focus_bar, action_id="stop_member", label="停止")])
-        self.assertEqual(stops[0]["payload"], {"group_id": group_id, "member_id": worker["id"], "instance_slot": 1})
-        flow_json = json.dumps(find_ui(focused_main, key="chat-flow"), ensure_ascii=False)
-        self.assertIn("@执行者-1 深度审查协议层", flow_json)
-        self.assertIn("发现 1 项 P1 问题", flow_json)
-        self.assertNotIn("轨道2进展-11", flow_json)
-        self.assertEqual(find_ui(focused_main, key=ui.COMPOSER_KEY)["placeholder"], "发给 执行者-1，输入 @ 提及成员…")
+        chip = find_ui(main, key=f"filter-member-{slot_key}")
+        self.click(chip, "filter_member")
+        focused = self.render()["main_view"]
+        flow = find_ui(focused, key="chat-flow")
+        self.assertTrue(find_ui(flow, content=dispatch["content"]))
+        self.assertTrue(find_ui(flow, content="第一行分析\n发现 1 项问题"))
+        self.assertFalse(any(node.get("content") == "轨道2进展-11" for node in walk_ui(flow)))
+        self.assertEqual(find_ui(focused, key=ui.COMPOSER_KEY)["placeholder"], "发给 执行者-1，输入 @ 提及成员…")
+        self.action("send", group_id=group_id, inputs={ui.COMPOSER_KEY: "补充检查"})
+        self.assertEqual(store.list_messages(group_id)[-1]["content"], "@执行者-1 补充检查")
 
-        # 4. 在聚焦视图下直接发言自动定向给该聚焦轨道
-        self.action("send", group_id=group_id, inputs={ui.COMPOSER_KEY: "顺便核对一下 nonce"})
-        self.frames()
-        latest_user = store.list_messages(group_id)[-1]
-        self.assertEqual(latest_user["content"], "@执行者-1 顺便核对一下 nonce")
-
-        # 5. 切回另一轨道或点返回全部，恢复完整群聊视图
-        self.action("focus_track", group_id=group_id, track_key=track2_key)
-        self.assertEqual(self.plugin.focused_track, track2_key)
-        self.action("focus_track", group_id=group_id, track_key=None)
+        focused = self.render()["main_view"]
+        self.click(find_ui(focused, key=f"filter-member-{slot_key}"), "filter_member")
         restored = self.render()["main_view"]
-        self.assertIsNone(self.plugin.focused_track)
-        self.assertFalse(any(node.get("key") == "track-focus-bar" for node in walk_ui(restored)))
-        self.assertIn("轨道2进展-11", json.dumps(find_ui(restored, key="chat-flow"), ensure_ascii=False))
+        self.assertTrue(find_ui(restored, content="轨道2进展-11"))
+
+    def test_mainline_recap_cards_handoffs_and_waves(self):
+        store = self.plugin.store
+        group_id = store.create_group("发布群", "ws")["id"]
+        lead = store.add_member(group_id, "规划者", "runner", is_lead=True)
+        worker = store.add_member(group_id, "执行者", "runner", model="model")
+        reviewer = store.add_member(group_id, "验收者", "runner")
+        self.plugin.select_group(group_id)
+        store.append_message(group_id, "member", "执行者", "上个话题的回执", sender_id=worker["id"])
+        self.plugin.orchestrator.start_new_topic(group_id)
+        topic = store.get_group(group_id)["topic_start_msg_id"]
+        user = store.append_message(group_id, "user", "你", "开始发布")
+        run = store.create_run(group_id, user["id"], "targeted", [])["id"]
+        store.update_message(user["id"], relay_run_id=run)
+        long_reply = "\n".join(f"第 {index} 行" for index in range(1, 13))
+        dispatch = store.append_message(
+            group_id, "member", "规划者", long_reply, sender_id=lead["id"], relay_run_id=run,
+            reply_to_msg_id=user["id"], mentions=["执行者", "验收者"],
+        )
+        report = store.append_message(
+            group_id, "member", "执行者", long_reply, sender_id=worker["id"], relay_run_id=run,
+            reply_to_msg_id=dispatch["id"], thinking_level="high",
+        )
+        short = store.append_message(
+            group_id, "member", "执行者", "短回执", sender_id=worker["id"], relay_run_id=run,
+            reply_to_msg_id=dispatch["id"],
+        )
+        failure = "连接中断\n原始错误：EOF"
+        failed = store.append_message(
+            group_id, "member", "执行者", long_reply, sender_id=worker["id"], relay_run_id=run,
+            reply_to_msg_id=dispatch["id"], status="failed", tool_hint=failure,
+        )
+        stream = store.append_message(
+            group_id, "member", "验收者", long_reply, sender_id=reviewer["id"], relay_run_id=run,
+            reply_to_msg_id=dispatch["id"], status="streaming",
+        )
+        note = store.append_message(group_id, "system", "群聊看门狗", "执行者：原会话断链。", relay_run_id=run)
+        main = self.render()["main_view"]
+        self.assertEqual(find_ui(main, key=f"msg-{topic}")["kind"], "row")
+        self.assertEqual(find_ui(main, key=f"msg-{note['id']}")["tone"], "warning")
+        wave = find_ui(main, key=f"relay-wave-{run}")
+        for label in ("3 已完成", "1 进行中", "1 失败"):
+            self.assertTrue(find_ui(wave, kind="badge", label=label))
+        flow = find_ui(main, key="chat-flow")["children"]
+        self.assertEqual(flow[flow.index(wave) + 1]["key"], f"msg-{user['id']}")
+        self.assertTrue(find_ui(main, value="规划者 → 执行者、验收者"))
+        self.assertTrue(find_ui(main, value="执行者 ↩ 规划者"))
+        self.assertEqual(find_ui(main, key=f"filter-member-{worker['id']}")["tone"], "danger")
+        for row in (dispatch, short, failed, stream):
+            self.assertEqual(find_ui(main, key=f"msg-{row['id']}-body")["content"], row["content"])
+        failed_card = find_ui(main, key=f"msg-{failed['id']}")
+        self.assertEqual((failed_card["tone"], failed_card["border"]), ("danger", True))
+        self.assertTrue(find_ui(failed_card, value=failure))
+
+        card = find_ui(main, key=f"msg-{report['id']}")
+        self.assertTrue(card["accent_bar"])
+        self.assertTrue(find_ui(card, label="已完成"))
+        self.assertTrue(find_ui(card, label="high"))
+        self.assertNotIn("第 12 行", find_ui(card, key=f"msg-{report['id']}-preview")["value"])
+        self.assertFalse(any(node["kind"] == "markdown" for node in walk_ui(card)))
+        self.click(card, "toggle_message")
+        main = self.render()["main_view"]
+        card = find_ui(main, key=f"msg-{report['id']}")
+        self.assertTrue(find_ui(card, content=long_reply))
+
+        store.update_message(stream["id"], content=long_reply + "\n继续核对")
+        self.plugin.message_changed(group_id, stream["id"])
+        self.plugin.flush_render()
+        patch, = self.frames()
+        self.assertEqual(patch["params"]["key"], f"msg-{stream['id']}")
+        self.reply(patch, {})
+        self.plugin.group_changed(group_id)
+        main = self.render()["main_view"]
+        self.assertTrue(find_ui(find_ui(main, key=f"msg-{report['id']}"), label="收起"))
+        self.click(find_ui(main, key=f"msg-{report['id']}"), "toggle_message")
+        main = self.render()["main_view"]
+        self.assertTrue(find_ui(main, key=f"msg-{report['id']}-preview"))
+
+        self.click(find_ui(main, key="view-main"), "set_view_mode")
+        mainline = self.render()["main_view"]
+        summary = find_ui(mainline, key="show-collaborative-replies")
+        self.assertEqual(summary["label"], "已折叠 4 条协作回执")
+        self.assertTrue(find_ui(mainline, key=f"msg-{dispatch['id']}"))
+        self.assertTrue(find_ui(mainline, key=f"msg-{note['id']}"))
+        self.assertFalse(any(node.get("key") == f"msg-{report['id']}" for node in walk_ui(mainline)))
+        self.click(summary, "set_view_mode")
+        restored = self.render()["main_view"]
+        self.assertTrue(find_ui(restored, key=f"msg-{report['id']}-preview"))
+
+    def test_follow_up_buttons_use_reply_filter_and_lead_in_order(self):
+        store = self.plugin.store
+        group_id = store.create_group("发布群", "ws")["id"]
+        lead = store.add_member(group_id, "规划者", "runner", is_lead=True)
+        worker = store.add_member(group_id, "执行者", "runner")
+        store.update_member(lead["id"], session_id="lead")
+        store.update_member(worker["id"], session_id="worker")
+        self.plugin.sessions.update({"lead": {"status": "running"}, "worker": {"status": "idle"}})
+        historical = store.append_message(group_id, "member", "规划者", "旧回复", sender_id=lead["id"])
+        self.plugin.select_group(group_id)
+        main = self.render()["main_view"]
+        self.assertEqual(find_ui(main, key="composer-send")["payload"]["delivery_mode"], "steer")
+        self.click(find_ui(main, key=f"filter-member-{worker['id']}"), "filter_member")
+        filtered = self.render()["main_view"]
+        self.assertEqual(find_ui(filtered, key="composer-send")["label"], "发送")
+        self.assertFalse(any(node.get("key") == "composer-send-alternate" for node in walk_ui(filtered)))
+
+        self.action("reply", group_id=group_id, msg_id=historical["id"])
+        self.plugin.handle_frame({"event": "settings.updated", "params": {"settings": {"follow_up_mode": "queue"}}})
+        quoted = self.render()["main_view"]
+        self.assertIn("回复 规划者", find_ui(quoted, key=ui.COMPOSER_KEY)["placeholder"])
+        for key, mode, label in (("composer-send", "queue", "排队"), ("composer-send-alternate", "steer", "插话")):
+            button = find_ui(quoted, key=key)
+            self.assertEqual((button["label"], button["payload"]["delivery_mode"]), (label, mode))
+            self.assertEqual(button["include_input_keys"], [ui.COMPOSER_KEY])
+            self.assertIn(label, button["tooltip"])
+        self.click(find_ui(quoted, key="composer-send"), "send", inputs={ui.COMPOSER_KEY: "等本轮结束后补充"})
+        submitted, = self.frames()
+        self.assertEqual((submitted["method"], submitted["params"]["session_id"], submitted["params"]["mode"]),
+                         ("core.submit_follow_up", "lead", "queue"))
+        self.reply(submitted, {"outcome": "queued", "queued_id": "q-ui"})
+        queued = self.render()["main_view"]
+        queue = find_ui(queued, key="composer-queue")
+        self.assertTrue(find_ui(queue, value="规划者"))
+        self.assertTrue(find_ui(queue, value="等本轮结束后补充"))
+        self.assertEqual(find_ui(queue, action_id="cancel_queued")["icon"], "close")
+        self.click(queue, "cancel_queued")
+        removal, = self.frames()
+        self.assertEqual((removal["method"], removal["params"]), (
+            "core.remove_queued", {"session_id": "lead", "queued_id": "q-ui"},
+        ))
+        self.reply(removal, {"removed": True})
+        refreshed = self.render()["main_view"]
+        self.assertFalse(any(node.get("key") == "composer-queue" for node in walk_ui(refreshed)))
+
+        self.action("reply", group_id=group_id, msg_id=historical["id"])
+        alternate = find_ui(self.render()["main_view"], key="composer-send-alternate")
+        self.click(alternate, "send", inputs={ui.COMPOSER_KEY: "现在修正方向"})
+        submitted, = self.frames()
+        self.assertEqual((submitted["method"], submitted["params"]["session_id"], submitted["params"]["mode"]),
+                         ("core.submit_follow_up", "lead", "steer"))
+
+    def test_composer_draft_mentions_patch_only_when_button_shape_changes(self):
+        store = self.plugin.store
+        group_id = store.create_group("发布群", "ws")["id"]
+        lead = store.add_member(group_id, "规划者", "runner", is_lead=True)
+        worker = store.add_member(group_id, "开发", "runner", max_concurrency=2)
+        store.update_member(lead["id"], session_id="lead")
+        instance = store.get_or_create_instance(worker["id"], 1)
+        store.update_instance(instance["id"], session_id="slot-1")
+        self.plugin.sessions.update({"lead": {"status": "idle"}, "slot-1": {"status": "running"}})
+        self.plugin.select_group(group_id)
+        main = self.render()["main_view"]
+        composer = find_ui(main, key=ui.COMPOSER_KEY)
+        draft_action = composer["action_id"]
+        self.assertTrue(composer["emit_on_change"])
+        self.assertEqual(find_ui(main, key="composer-send")["label"], "发送")
+
+        for value, label in (
+            ("@开发 先看", None),
+            ("@开发 第一项\n@开发 第二项", "插话"),
+            ("@开发 第一项\n@开发 第二项补充说明", None),
+            ("@开发 仍然只查一项", "发送"),
+            ("@开发-1 先看", "插话"),
+            ("@开发-1 先看看", None),
+            ("@all 汇报", None),
+            ("@规划者 先看", "发送"),
+            ("@开发 继续", None),
+        ):
+            with self.subTest(value=value):
+                self.action(draft_action, value=value)
+                self.plugin.flush_render()
+                frames = self.frames()
+                if label:
+                    patch_request, = frames
+                    self.assertEqual((patch_request["method"], patch_request["params"]["key"]),
+                                     ("ui.render_patch", "composer-actions"))
+                    self.assertEqual(find_ui(patch_request["params"]["node"], key="composer-send")["label"], label)
+                    self.reply(patch_request, {})
+                else:
+                    self.assertEqual(frames, [])
+                self.assertEqual(self.plugin.composer_draft, value)
+        self.assertEqual(store.list_messages(group_id), [])
+        self.action(draft_action, trigger="submit", value="@开发 真正提交")
+        created, = self.frames()
+        self.assertEqual(created["method"], "core.create_session")
+        self.assertIsNotNone(store.get_execution(worker["id"], 2))
+        self.assertEqual(self.plugin.composer_draft, "")
+        self.action(draft_action, value="待清空")
+        self.plugin.reset_topic_view(group_id)
+        self.assertEqual(self.plugin.composer_draft, "")
+        self.action(draft_action, value="离开群聊")
+        self.plugin.select_group(store.create_group("另一个群", "ws")["id"])
+        self.assertEqual(self.plugin.composer_draft, "")
+
+    def test_paused_host_queue_reconciles_external_remove_and_can_resume_or_send(self):
+        store = self.plugin.store
+        group_id = store.create_group("发布群", "ws")["id"]
+        member = store.add_member(group_id, "开发", "runner")
+        sid = "worker"
+        store.update_member(member["id"], session_id=sid)
+        self.plugin.sessions[sid] = {"id": sid, "status": "idle", "thinking_level": "high"}
+        self.plugin.select_group(group_id)
+        self.action("send", value="@开发 开始")
+        sent, = self.frames()
+        self.reply(sent, {"request_id": "active"})
+
+        def session_status(status):
+            self.plugin.handle_frame({"event": "core.session_updated", "params": {
+                "session": {"id": sid, "status": status, "thinking_level": "high"},
+            }})
+
+        def session_event(request_id, event_type, **data):
+            self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+                "session_id": sid, "request_id": request_id, "kind": {"type": event_type, **data},
+            }}})
+
+        def queue_snapshot(*items):
+            self.plugin.handle_frame({"event": "core.queue_updated", "params": {
+                "session_id": sid, "queued": list(items),
+            }})
+
+        session_status("running")
+        queued = []
+        for index in range(2):
+            queue_id = f"q-{index}"
+            self.action("send", value=f"@开发 任务 {index}", delivery_mode="queue")
+            request, = self.frames()
+            self.reply(request, {"outcome": "queued", "queued_id": queue_id})
+            queued.append({"id": queue_id, "sender": request["params"]["sender"]})
+        # 前一轮快照可能晚于第二条 RPC 回执，不能取消尚未出现在快照里的消息。
+        queue_snapshot(queued[0])
+        self.assertEqual(len(self.plugin.orchestrator.queued_for_member(group_id, member["id"])), 2)
+        queue_snapshot(*queued)
+        removed = next(turn for turn in self.plugin.orchestrator.follow_ups.values() if turn.request_id == "q-0")
+        queue_snapshot(queued[1])
+        self.assertEqual(store.get_message(removed.message_id)["status"], "cancelled")
+        self.assertEqual(len(self.plugin.orchestrator.queued_for_member(group_id, member["id"])), 1)
+
+        session_event("active", "failed", message="执行异常")
+        session_status("failed")
+        self.frames()
+        queue = find_ui(self.render()["main_view"], key="composer-queue")
+        self.assertTrue(find_ui(queue, value="队列已暂停"))
+        self.assertTrue(find_ui(queue, action_id="cancel_queued"))
+
+        self.action("send", value="@开发 继续调查")
+        sent, = self.frames()
+        self.assertEqual(sent["method"], "core.send_prompt")
+        self.reply(sent, {"request_id": "new"})
+        session_status("running")
+        self.assertFalse(any(node.get("action_id") == "resume_queue" for node in walk_ui(self.render()["main_view"])))
+        session_event("new", "cancelled")
+        session_status("cancelled")
+        self.click(self.render()["main_view"], "resume_queue")
+        resume, = self.frames()
+        self.assertEqual((resume["method"], resume["params"]), ("core.resume_queue", {"session_id": sid}))
+        session_event("q-1", "prompt", sender=queued[1]["sender"])
+        queue_snapshot()
+        self.reply(resume, {"request_id": "q-1"})
+        active = self.plugin.orchestrator.turns[member["id"]]
+        self.assertEqual((active.request_id, active.started), ("q-1", True))
+        self.assertFalse(any(node.get("key") == "composer-queue" for node in walk_ui(self.render()["main_view"])))
+
+    def test_host_leftover_queue_pauses_after_cancelled_steer_or_persistence_failure(self):
+        for terminal in ("cancelled", "idle", "persistence_failed"):
+            with self.subTest(terminal=terminal):
+                store = self.plugin.store
+                group_id = store.create_group(terminal, "ws")["id"]
+                member = store.add_member(group_id, "开发", "runner")
+                sid = f"session-{terminal}"
+                session = {"id": sid, "status": "idle", "thinking_level": "high"}
+                store.update_member(member["id"], session_id=sid)
+                self.plugin.sessions[sid] = session
+                self.plugin.select_group(group_id)
+                self.action("send", value="@开发 开始")
+                sent, = self.frames()
+                self.reply(sent, {"request_id": "active"})
+                relay = self.plugin.orchestrator
+                active = relay.turns[member["id"]]
+                self.plugin.handle_frame({"event": "core.session_updated", "params": {
+                    "session": {**session, "status": "running"},
+                }})
+                self.action("send", value="@开发 补充", delivery_mode="steer")
+                follow_up, = self.frames()
+                self.assertEqual(follow_up["method"], "core.submit_follow_up")
+                self.reply(follow_up, {"outcome": "steered", "request_id": "active"})
+                self.plugin.handle_frame({"event": "core.queue_updated", "params": {
+                    "session_id": sid, "queued": [{"id": "leftover", "sender": follow_up["params"]["sender"]}],
+                }})
+                if terminal != "persistence_failed":
+                    # 原会话先停止后才收到插话，旧轮取消且内核没有启动队首。
+                    self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+                        "session_id": sid, "request_id": "active", "kind": {"type": "cancelled"},
+                    }}})
+                    self.assertIsNot(relay.turns.get(member["id"]), active)
+                    self.plugin.handle_frame({"event": "core.session_updated", "params": {
+                        "session": {**session, "status": terminal},
+                    }})
+                else:
+                    self.plugin.handle_frame({"event": "core.request_persistence_failed", "params": {
+                        "session_id": sid, "request_id": "active", "message": "无法保存轮次",
+                    }})
+                    message = store.get_message(active.message_id)
+                    self.assertEqual((message["status"], message["tool_hint"]), ("failed", "无法保存轮次"))
+                    self.assertIsNot(relay.turns.get(member["id"]), active)
+                    self.frames()
+
+                queue = find_ui(self.render()["main_view"], key="composer-queue")
+                self.assertTrue(find_ui(queue, value="队列已暂停"))
+                self.assertTrue(find_ui(queue, action_id="resume_queue"))
+                self.assertTrue(find_ui(queue, action_id="cancel_queued"))
+                self.action("send", value="@开发 开启新轮")
+                fresh, = self.frames()
+                self.assertEqual(fresh["method"], "core.send_prompt")
+                self.reply(fresh, {"request_id": f"fresh-{terminal}"})
+                self.plugin.handle_frame({"event": "core.session_updated", "params": {
+                    "session": {**session, "status": "running"},
+                }})
+                queue = find_ui(self.render()["main_view"], key="composer-queue")
+                self.assertFalse(any(node.get("action_id") == "resume_queue" for node in walk_ui(queue)))
+                self.assertTrue(find_ui(queue, action_id="cancel_queued"))
+
+    def test_mcp_post_waits_for_all_create_and_send_results_and_expires_once(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        idle = store.add_member(group_id, "已有", "runner")
+        store.add_member(group_id, "新成员", "runner")
+        store.update_member(idle["id"], session_id="idle")
+        self.plugin.sessions["idle"] = {"id": "idle", "status": "idle", "thinking_level": "high"}
+        self.plugin.clock = lambda: clock
+        clock = self.plugin.orchestrator._observed_at
+
+        def post(request_id, content):
+            self.plugin.handle_frame({"id": request_id, "method": "mcp.call_tool", "params": {
+                "tool_name": "post_group_message", "caller": "brain", "arguments": {
+                    "group_id": group_id, "content": content,
+                },
+            }})
+            return self.frames()
+
+        requests = post("aggregate", "@已有 先查\n@新成员 再查")
+        self.assertEqual({frame["method"] for frame in requests}, {"core.send_prompt", "core.create_session"})
+        send = next(frame for frame in requests if frame["method"] == "core.send_prompt")
+        create = next(frame for frame in requests if frame["method"] == "core.create_session")
+        self.reply(create, {"id": "fresh"})
+        created = self.frames()
+        fresh = next(frame for frame in created if frame.get("method") == "core.send_prompt")
+        self.assertFalse(any(frame.get("id") == "aggregate" for frame in created))
+        self.reply(send, {"request_id": "active"})
+        self.assertEqual(self.frames(), [])
+        self.plugin.handle_frame({"id": fresh["id"], "ok": False, "error": {"message": "执行器不可用"}})
+        response = next(frame for frame in self.frames() if frame.get("id") == "aggregate")
+        dispatches = response["result"]["structured_content"]["dispatches"]
+        self.assertEqual([(item["target"], item["delivery"]) for item in dispatches],
+                         [("已有", "started"), ("新成员", "failed")])
+        self.assertEqual(dispatches[1]["error"], "执行器不可用")
+
+        store.add_member(group_id, "拒绝", "runner")
+        rejected, = post("create-error", "@拒绝 检查")
+        self.plugin.handle_frame({"id": rejected["id"], "ok": False, "error": {"message": "工作区不可用"}})
+        reply = next(frame for frame in self.frames() if frame.get("id") == "create-error")
+        dispatch, = reply["result"]["structured_content"]["dispatches"]
+        self.assertEqual((dispatch["delivery"], dispatch["error"]), ("failed", "工作区不可用"))
+
+        timeout_member = store.add_member(group_id, "超时", "runner")
+        hanging, = post("timeout", "@超时 检查")
+        self.assertEqual(hanging["method"], "core.create_session")
+        timed_out = self.plugin.orchestrator.turns[timeout_member["id"]]
+        deadline = self.plugin.orchestrator.next_dispatch_deadline()
+        self.assertEqual(deadline, clock + 20)
+        clock = deadline
+        self.plugin.poll_watchdog()
+        reply = next(frame for frame in self.frames() if frame.get("id") == "timeout")
+        dispatch, = reply["result"]["structured_content"]["dispatches"]
+        self.assertEqual((dispatch["delivery"], dispatch["error"]), ("failed", "等待宿主确认分派超时"))
+        message = store.get_message(timed_out.message_id)
+        self.assertEqual((message["status"], message["tool_hint"]), ("failed", dispatch["error"]))
+        self.assertNotIn(timeout_member["id"], self.plugin.orchestrator.turns)
+        self.assertIsNone(self.plugin.orchestrator.next_dispatch_deadline())
+        retried, = post("retry", "@超时 重试")
+        self.assertEqual(retried["method"], "core.create_session")
+        self.reply(retried, {"id": "recovered-session"})
+        sent = next(frame for frame in self.frames() if frame.get("method") == "core.send_prompt")
+        self.reply(hanging, {"id": "late-session"})
+        self.assertEqual(self.frames(), [])
+        self.assertEqual(store.get_member(timeout_member["id"])["session_id"], "recovered-session")
+        self.reply(sent, {"request_id": "recovered-request"})
+        reply, = self.frames()
+        self.assertEqual((reply["id"], reply["result"]["structured_content"]["dispatches"][0]["delivery"]),
+                         ("retry", "started"))
+
+    def test_mcp_prompt_confirms_new_turn_and_native_steer_before_rpc_reply(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        member = store.add_member(group_id, "执行者", "runner")
+        session_id = "member-session"
+        request_id = "active-request"
+        store.update_member(member["id"], session_id=session_id)
+        self.plugin.sessions[session_id] = {"id": session_id, "status": "idle", "thinking_level": "high"}
+        clock = self.plugin.clock()
+        self.plugin.clock = lambda: clock
+        relay = self.plugin.orchestrator
+
+        for call_id, mode, method, delivery, rpc_result in (
+            ("start", "queue", "core.send_prompt", "started", {"request_id": request_id}),
+            ("steer", "steer", "core.submit_follow_up", "steered", {"outcome": "steered", "request_id": request_id}),
+        ):
+            with self.subTest(call_id=call_id):
+                self.plugin.handle_frame({"id": call_id, "method": "mcp.call_tool", "params": {
+                    "tool_name": "post_group_message", "caller": "brain", "arguments": {
+                        "group_id": group_id, "content": "@执行者 执行", "delivery_mode": mode,
+                    },
+                }})
+                submitted, = self.frames()
+                self.assertEqual(submitted["method"], method)
+                deadline = relay.next_dispatch_deadline()
+                self.assertEqual(deadline, clock + 20)
+                clock += 19
+                self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+                    "session_id": session_id, "request_id": request_id,
+                    "kind": {"type": "prompt", "sender": submitted["params"]["sender"]},
+                }}})
+                reply, = self.frames()
+                dispatch, = reply["result"]["structured_content"]["dispatches"]
+                self.assertEqual((reply["id"], dispatch["delivery"]), (call_id, delivery))
+                self.assertIsNone(relay.next_dispatch_deadline())
+                turn = relay.turns[member["id"]]
+                self.assertEqual(turn.request_id, request_id)
+                clock = deadline + 1
+                self.plugin.poll_watchdog()
+                self.reply(submitted, rpc_result)
+                self.assertEqual(self.frames(), [])
+                self.assertIs(relay.turns[member["id"]], turn)
+                self.assertEqual(store.get_message(turn.message_id)["status"], "streaming")
+
+        self.assertEqual(len(store.list_streaming_messages(group_id)), 1)
+
+    def test_host_queue_previews_and_cancels_an_original_session_item(self):
+        store = self.plugin.store
+        group_id = store.create_group("发布群", "ws")["id"]
+        member = store.add_member(group_id, "规划者", "runner", is_lead=True)
+        store.update_member(member["id"], session_id="lead")
+        self.plugin.select_group(group_id)
+        self.plugin.handle_frame({"event": "core.queue_updated", "params": {
+            "session_id": "lead", "queued": [{
+                "id": "host-only", "session_id": "lead", "sender": "local",
+                "text": "从原会话补查回滚结果", "images": [PNG],
+            }],
+        }})
+        root = self.render()["main_view"]
+        queue = find_ui(root, key="composer-queue")
+        self.assertTrue(find_ui(queue, value="[图片] 从原会话补查回滚结果"))
+        self.click(queue, "cancel_queued")
+        removal, = self.frames()
+        self.assertEqual((removal["method"], removal["params"]), (
+            "core.remove_queued", {"session_id": "lead", "queued_id": "host-only"},
+        ))
 
     def test_rail_badge_and_historical_model(self):
         group_id = self.plugin.store.create_group("研发", "ws")["id"]

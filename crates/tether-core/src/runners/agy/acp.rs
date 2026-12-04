@@ -781,13 +781,34 @@ fn drive_session(
                     }
                     Request::Prompt => {
                         turn.finish_usage(&message.result["usage"], emit)?;
-                        return if message.result["stopReason"] == "cancelled" {
-                            Ok(RunnerOutcome::Cancelled)
-                        } else {
-                            Ok(RunnerOutcome::Completed {
+                        return match message.result["stopReason"].as_str() {
+                            Some("cancelled") => Ok(RunnerOutcome::Cancelled),
+                            None | Some("" | "end_turn") => Ok(RunnerOutcome::Completed {
                                 summary: turn.summary,
                                 changed_files: turn.changed_files.into_iter().collect(),
-                            })
+                            }),
+                            Some(stop_reason) => {
+                                let description = match stop_reason {
+                                    "refusal" | "safety" | "content_filter" => "安全策略拒绝",
+                                    _ => "非正常结束",
+                                };
+                                let mut error = format!(
+                                    "Antigravity ACP {description}（stopReason: {stop_reason}）"
+                                );
+                                for key in ["error", "message", "reason"] {
+                                    let detail = &message.result[key];
+                                    if let Some(detail) = detail
+                                        .as_str()
+                                        .or_else(|| detail["message"].as_str())
+                                        .map(str::trim)
+                                        .filter(|detail| !detail.is_empty())
+                                    {
+                                        error.push('；');
+                                        error.push_str(detail);
+                                    }
+                                }
+                                Err(RunnerError::Runtime(error))
+                            }
                         };
                     }
                 }

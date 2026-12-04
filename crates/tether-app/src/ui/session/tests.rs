@@ -236,6 +236,32 @@ fn running_composer_supports_default_and_alternate_actions_and_removes_queue_ite
     assert_eq!(queued.len(), 2);
     assert!(queued[1].text.is_empty());
     assert_eq!(queued[1].images.len(), 1);
+    visual.update(|window, _| {
+        let nodes = snapshots(window);
+        for (index, (prompt, labels)) in queued
+            .iter()
+            .zip([&["临时排队"][..], &["图片消息", "1 张图片"]])
+            .enumerate()
+        {
+            let row_id = gpui_kit::ElementId::Name(prompt.id.clone().into());
+            let row = |node: &&gpui_kit::base::test_support::ElementSnapshot| {
+                node.visible() && node.path().contains(&row_id)
+            };
+            for label in labels {
+                assert!(
+                    nodes.iter().filter(row).any(|node| {
+                        node.role() == Some(gpui_kit::Role::Label) && node.value() == Some(label)
+                    }),
+                    "{label}"
+                );
+            }
+            let remove_label = format!("移除第 {} 条待发消息", index + 1);
+            assert!(nodes.iter().filter(row).any(|node| {
+                node.role() == Some(gpui_kit::Role::Button)
+                    && node.label() == Some(remove_label.as_str())
+            }));
+        }
+    });
     handle
         .update(&mut visual, |view, _, _| {
             assert!(!view.draft_images.contains_key(id));

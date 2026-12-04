@@ -341,6 +341,55 @@ fn text_session_handles_elicitation_answers_dismissal_and_cancellation() {
 }
 
 #[test]
+fn prompt_response_classifies_stop_reason_and_preserves_error_details() {
+    let request = request();
+    let prefix = r#"
+{"id":1,"result":{}}
+{"id":2,"result":{"sessionId":"native"}}
+{"id":3,"result":{}}
+{"id":4,"result":{}}
+{"id":5,"result":{}}
+"#;
+    for (result, expected_error) in [
+        (json!({"stopReason": "end_turn"}), None),
+        (json!({}), None),
+        (json!({"stopReason": ""}), None),
+        (json!({"stopReason": "cancelled"}), None),
+        (
+            json!({"stopReason": "refusal", "error": {"message": "请求遭拒"}, "reason": "命中内容策略"}),
+            Some("Antigravity ACP 安全策略拒绝（stopReason: refusal）；请求遭拒；命中内容策略"),
+        ),
+        (
+            json!({"stopReason": "max_tokens", "message": "已达到输出上限"}),
+            Some("Antigravity ACP 非正常结束（stopReason: max_tokens）；已达到输出上限"),
+        ),
+    ] {
+        let response = json!({"id": 6, "result": result});
+        let (outcome, messages, _) = scripted_rpc(&request, &format!("{prefix}{response}"));
+        assert_eq!(messages.last().unwrap()["method"], "session/prompt");
+        match expected_error {
+            Some(expected) => {
+                assert!(
+                    matches!(outcome, Err(RunnerError::Runtime(message)) if message == expected)
+                );
+            }
+            None if result["stopReason"] == "cancelled" => {
+                assert!(
+                    matches!(outcome, Ok(RunnerOutcome::Cancelled)),
+                    "{outcome:?}"
+                );
+            }
+            None => {
+                assert!(
+                    matches!(outcome, Ok(RunnerOutcome::Completed { .. })),
+                    "{outcome:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn reports_effective_options_from_new_resume_and_model_selection() {
     let mut request = request();
     request.model = None;

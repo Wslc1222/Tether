@@ -14,6 +14,7 @@ enum Finish {
     Usage(Box<SessionUsage>),
     AcceptSteer,
     RejectSteer,
+    WaitForRelease(mpsc::Sender<()>, mpsc::Receiver<()>),
     Ask(mpsc::Sender<mpsc::Receiver<UserQuestionResponse>>),
     ResolveQuestion(String, mpsc::Sender<()>),
     Approve(String, mpsc::Sender<mpsc::Receiver<ApprovalDecision>>),
@@ -110,6 +111,10 @@ impl AgentRunner for MockRunner {
                 }
                 Ok(Finish::RejectSteer) => {
                     emit(RunnerEvent::SteerRejected(control.try_pop_steer().unwrap()))?;
+                }
+                Ok(Finish::WaitForRelease(waiting, release)) => {
+                    waiting.send(()).unwrap();
+                    release.recv_timeout(WAIT).unwrap();
                 }
                 Ok(Finish::Ask(registered)) => {
                     let question_id = Uuid::new_v4().to_string();
@@ -915,12 +920,36 @@ fn non_native_steer_interrupts_and_resumes_the_same_external_session() {
         .add_workspace(directory.path(), AccessMode::ReadOnly)
         .unwrap();
     let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    runtime
+        .update_session(
+            &session.id,
+            SessionUpdate {
+                service_tier: Some(Some("standard".into())),
+                ..SessionUpdate::default()
+            },
+        )
+        .unwrap();
     let events = runtime.subscribe();
-    let request_id = runtime.send_prompt(&session.id, "你", "执行").unwrap();
+    runtime.send_prompt(&session.id, "你", "开始").unwrap();
     let first = calls.recv_timeout(WAIT).unwrap();
+    runtime
+        .submit_follow_up_with_options(
+            &session.id,
+            "你",
+            "使用单轮覆盖",
+            vec![],
+            FollowUpMode::Queue,
+            Some("medium".into()),
+            Some("fast".into()),
+        )
+        .unwrap();
     runtime
         .submit_follow_up(&session.id, "你", "原队列", vec![], FollowUpMode::Queue)
         .unwrap();
+    first.finish.send(Finish::Success).unwrap();
+    let overridden = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(overridden.request.thinking_level.as_deref(), Some("medium"));
+    assert_eq!(overridden.request.service_tier.as_deref(), Some("fast"));
     assert_eq!(
         runtime
             .submit_follow_up(
@@ -931,11 +960,15 @@ fn non_native_steer_interrupts_and_resumes_the_same_external_session() {
                 FollowUpMode::Steer
             )
             .unwrap(),
-        FollowUpOutcome::Steered { request_id },
+        FollowUpOutcome::Steered {
+            request_id: overridden.request.request_id,
+        },
     );
     wait_status(&events, &session.id, SessionStatus::Cancelled);
     let second = calls.recv_timeout(WAIT).unwrap();
     assert_eq!(second.request.prompt, "打断并优先续聊");
+    assert_eq!(second.request.thinking_level.as_deref(), Some("medium"));
+    assert_eq!(second.request.service_tier.as_deref(), Some("fast"));
     assert_eq!(
         second.request.external_session_id,
         Some(format!("native-{}", first.request.session_id))
@@ -944,8 +977,65 @@ fn non_native_steer_interrupts_and_resumes_the_same_external_session() {
     second.finish.send(Finish::Success).unwrap();
     let third = calls.recv_timeout(WAIT).unwrap();
     assert_eq!(third.request.prompt, "原队列");
+    assert_eq!(third.request.thinking_level.as_deref(), Some("high"));
+    assert_eq!(third.request.service_tier.as_deref(), Some("standard"));
     third.finish.send(Finish::Success).unwrap();
-    wait_status(&events, &session.id, SessionStatus::Completed);
+    next_event(&events, |event| {
+        matches!(event, RuntimeEvent::SessionEventAppended(event)
+            if event.request_id.as_deref() == Some(third.request.request_id.as_str())
+                && matches!(event.kind, SessionEventKind::Completed { .. }))
+    });
+}
+
+#[test]
+fn steer_during_user_cancellation_queues_for_manual_resume() {
+    let directory = tempfile::tempdir().unwrap();
+    for supports_steer in [false, true] {
+        let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+        let (started, calls) = mpsc::channel();
+        runtime.register_runner(Arc::new(MockRunner(started, false, supports_steer)));
+        let workspace = runtime
+            .add_workspace(directory.path(), AccessMode::ReadOnly)
+            .unwrap();
+        let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+        let events = runtime.subscribe();
+        let request_id = runtime.send_prompt(&session.id, "你", "开始").unwrap();
+        let first = calls.recv_timeout(WAIT).unwrap();
+
+        let (waiting, parked) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        first
+            .finish
+            .send(Finish::WaitForRelease(waiting, released))
+            .unwrap();
+        parked.recv_timeout(WAIT).unwrap();
+        assert!(runtime.cancel_request(&request_id));
+        let outcome = runtime
+            .submit_follow_up(&session.id, "你", "继续", vec![], FollowUpMode::Steer)
+            .unwrap();
+        let queued_before_exit = runtime.list_queued_prompts(&session.id);
+        release.send(()).unwrap();
+        wait_status(&events, &session.id, SessionStatus::Cancelled);
+        let FollowUpOutcome::Queued { queued_id } = outcome else {
+            panic!(
+                "手动取消后应将追问排队（supports_steer={supports_steer}），实际返回 {outcome:?}"
+            );
+        };
+        assert_eq!(queued_before_exit.len(), 1);
+        assert_eq!(queued_before_exit[0].id, queued_id);
+        assert_eq!(runtime.list_queued_prompts(&session.id), queued_before_exit);
+        assert!(calls.try_recv().is_err());
+
+        assert_eq!(
+            runtime.resume_queued_prompt(&session.id).unwrap(),
+            Some(queued_id.clone())
+        );
+        let next = calls.recv_timeout(WAIT).unwrap();
+        assert_eq!(next.request.request_id, queued_id);
+        assert_eq!(next.request.prompt, "继续");
+        next.finish.send(Finish::Success).unwrap();
+        wait_status(&events, &session.id, SessionStatus::Completed);
+    }
 }
 
 #[test]

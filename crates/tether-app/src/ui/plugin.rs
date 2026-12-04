@@ -3102,7 +3102,11 @@ impl PluginRenderer<'_, '_> {
                 }
                 let button = button
                     .when(!icon_only, |button| {
-                        button.child(Label::new(label.clone()).min_w_0().truncate())
+                        if tone.as_deref() == Some("primary") {
+                            button.label(label.clone())
+                        } else {
+                            button.child(Label::new(label.clone()).min_w_0().truncate())
+                        }
                     })
                     .on_click(self.cx.listener(move |view, _, window, cx| {
                         if let Some(path) = &pick_images_for_key {

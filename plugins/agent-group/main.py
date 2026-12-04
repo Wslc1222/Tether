@@ -9,7 +9,7 @@ import time
 
 import mcp
 import ui
-from orchestrator import Orchestrator, parse_mentions
+from orchestrator import Orchestrator
 from store import (
     MEMBER_CONFIG_FIELDS, MEMBER_PERMISSION_MODES, MEMBER_SELECTION_FIELDS, OPEN_RUNS, Store, execution_key,
     execution_name, same_member_selection,
@@ -17,6 +17,7 @@ from store import (
 
 
 PATCH_INTERVAL = 0.120
+WATCHDOG_INTERVAL = 15
 PAGE_SIZE = 10
 OLD_TOPICS_PAGE_SIZE = 5
 # 宿主按 2 MiB 读取 NDJSON 行，为视图节点和 RPC 字段预留空间。
@@ -24,6 +25,9 @@ PAGE_CONTENT_BYTES = 2 * 1024 * 1024 - 128 * 1024
 DEFAULT_SETTINGS = {
     "context_warn_percent": 70,
     "show_rail_badge": True,
+    "follow_up_mode": "steer",
+    "watchdog_idle_seconds": 180,
+    "watchdog_tool_seconds": 600,
 }
 
 
@@ -54,6 +58,9 @@ class AgentGroupPlugin:
         self.control_index = 0
         self.reply_to_msg_id = None
         self.composer_revision = 0
+        self.composer_draft = ""
+        self.composer_busy = False
+        self.composer_actions_dirty = False
         self.before_id = None
         self.current_limit = PAGE_SIZE
         self.current_byte_capped = False
@@ -65,15 +72,14 @@ class AgentGroupPlugin:
         self.topic_oldest = {}
         self.topic_byte_capped = set()
         self.displayed = set()
-        self.adjacent_replies = set()
-        self.focused_track = None
-        self.track_rail_open = None
-        self.track_rail_visible = False
-        self.track_latest_msg_ids = {}
+        self.view_mode = "all"
+        self.member_filter = None
+        self.expanded_messages = set()
         self.needs_render = False
         self.render_requests = 0
         self.patch_ids = set()
         self.next_patch_at = 0.0
+        self.next_watchdog_at = None
 
     def emit(self, frame):
         line = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
@@ -108,6 +114,7 @@ class AgentGroupPlugin:
         self.workspaces = {item["id"]: item for item in snapshot["workspaces"]}
         self.runners = {item["id"]: item for item in snapshot["runners"]}
         self.orchestrator = Orchestrator(self)
+        self.next_watchdog_at = self.clock() + WATCHDOG_INTERVAL
         groups = self.store.list_groups()
         self.group_id = groups[0]["id"] if groups else None
         self.update_app(params.get("app", {}))
@@ -131,10 +138,7 @@ class AgentGroupPlugin:
         self.needs_render = True
 
     def message_changed(self, group_id, message_id):
-        if group_id == self.group_id and (
-            message_id in self.displayed
-            or (self.track_rail_visible and message_id in self.track_latest_msg_ids.values())
-        ):
+        if group_id == self.group_id and message_id in self.displayed:
             self.patch_ids.add(message_id)
 
     def received(self, group_id):
@@ -189,12 +193,11 @@ class AgentGroupPlugin:
             self.panel_revision += 1
             self.control_index = 0
             self.reply_to_msg_id = None
-            self.focused_track = None
-            self.track_rail_open = None
-            self.track_rail_visible = False
-            self.track_latest_msg_ids.clear()
+            self.view_mode = "all"
+            self.member_filter = None
             self._reset_history_view()
             self.composer_revision += 1
+            self.composer_draft = ""
         if group_id:
             self.store.mark_read(group_id)
         self.group_changed()
@@ -213,70 +216,51 @@ class AgentGroupPlugin:
 
     def _slice_messages(
         self, group_id, *, after_id=0, before_id=None, limit=PAGE_SIZE,
-        remaining_bytes=PAGE_CONTENT_BYTES, allow_empty=False,
+        remaining_bytes=PAGE_CONTENT_BYTES, allow_empty=False, message_filter=None,
     ):
-        page = self.store.list_messages(
-            group_id, after_id=after_id, before_id=before_id, limit=limit, latest=True,
-        )
+        if message_filter:
+            predicate, params = message_filter
+            where = f"group_id = ? AND id > ? AND ({predicate})"
+            query_params = (group_id, after_id, *params)
+            cursor = " AND id < ?" if before_id is not None else ""
+            page_params = (*query_params, before_id) if cursor else query_params
+            page = self.store._many(
+                f"SELECT * FROM group_messages WHERE {where}{cursor} ORDER BY id DESC LIMIT ?",
+                (*page_params, limit),
+            )[::-1]
+        else:
+            page = self.store.list_messages(
+                group_id, after_id=after_id, before_id=before_id, limit=limit, latest=True,
+            )
         messages, byte_capped, remaining_bytes = self._slice_page(
             page, remaining_bytes=remaining_bytes, allow_empty=allow_empty,
         )
         oldest_id = messages[0]["id"] if messages else before_id
-        earlier_count = (
-            self.store.count_messages(group_id, after_id=after_id, before_id=oldest_id, include_system=False)
-            if messages or before_id is not None
-            else 0
-        )
+        earlier_count = 0
+        if oldest_id is not None:
+            if message_filter:
+                earlier_count = self.store.connection.execute(
+                    f"SELECT count(*) FROM group_messages WHERE {where} AND id < ?",
+                    (*query_params, oldest_id),
+                ).fetchone()[0]
+            else:
+                earlier_count = self.store.count_messages(
+                    group_id, after_id=after_id, before_id=oldest_id, include_system=False,
+                )
         return messages, earlier_count, byte_capped, remaining_bytes
 
-    def _slice_track_messages(
-        self, group_id, member_id, instance_slot, *, after_id=0, before_id=None,
-        limit=PAGE_SIZE, remaining_bytes=PAGE_CONTENT_BYTES,
-    ):
-        page, earlier_base = self.store.list_track_messages(
-            group_id, member_id, instance_slot,
-            after_id=after_id, before_id=before_id, limit=limit, latest=True,
-        )
-        messages, byte_capped, remaining_bytes = self._slice_page(
-            page, remaining_bytes=remaining_bytes, allow_empty=False,
-        )
-        dropped = len(page) - len(messages)
-        return messages, earlier_base + dropped, byte_capped, remaining_bytes
-
-    def _build_tracks(self, group_id, executions, member_states, topic_start):
-        latest_by_track = self.store.latest_track_messages(group_id, after_id=topic_start)
-        tracks = []
-        for execution in executions:
-            key = execution_key(execution["id"], execution.get("instance_slot"))
-            state = member_states.get(key, {"status": "idle"})
-            latest = latest_by_track.get(key)
-            active = state.get("status") in {"running", "waiting"}
-            if not active and latest is None and not execution.get("session_id") and key != self.focused_track:
-                continue
-            tracks.append({
-                "key": key,
-                "member": execution,
-                "state": state,
-                "latest_message": latest,
-            })
-
-        def sort_key(item):
-            status = item["state"].get("status", "idle")
-            latest = item.get("latest_message")
-            member = item["member"]
-            if status == "waiting":
-                tier = 0
-            elif status == "running":
-                tier = 1
-            elif latest is not None:
-                tier = 2
-            else:
-                tier = 3
-            latest_id = -(latest["id"]) if latest is not None else 0
-            return (tier, latest_id, member.get("sort_order", 0), member.get("instance_slot") or 0)
-
-        tracks.sort(key=sort_key)
-        return tracks
+    def _composer_target(self, group, members_by_id, reply_to):
+        if reply_to and reply_to["sender_type"] == "member":
+            member = members_by_id.get(reply_to["sender_id"])
+            if member:
+                slot = None if member["max_concurrency"] == 1 else (reply_to["instance_slot"] or 1)
+                if slot is None or slot <= member["max_concurrency"]:
+                    return member, slot, True
+        if self.member_filter:
+            member_id, slot = self.member_filter
+            if member := members_by_id.get(member_id):
+                return member, slot, False
+        return members_by_id.get(group["lead_member_id"]), None, False
 
     def display_message(self, message):
         session = self.sessions.get(message["session_id"], {})
@@ -304,118 +288,158 @@ class AgentGroupPlugin:
                 execution_key(member["id"], member.get("instance_slot")): self.orchestrator.member_state(member)
                 for member in executions
             }
-            tracks = self._build_tracks(self.group_id, executions, member_states, topic_start)
-            track_by_key = {item["key"]: item for item in tracks}
-            if self.focused_track not in track_by_key:
-                self.focused_track = None
-            show_track_rail = (
-                len(tracks) >= 2 if self.track_rail_open is None else (self.track_rail_open and bool(tracks))
-            )
-            self.track_rail_visible = show_track_rail
-            self.track_latest_msg_ids = {
-                item["key"]: item["latest_message"]["id"]
-                for item in tracks if item.get("latest_message")
-            }
+            members_by_id = {member["id"]: member for member in members}
+            if self.member_filter:
+                member_id, slot = self.member_filter
+                member = members_by_id.get(member_id)
+                if not member or (slot is not None and (
+                    member["max_concurrency"] == 1 or slot > member["max_concurrency"]
+                )):
+                    self.view_mode = "all"
+                    self.member_filter = None
+
+            message_filter = None
+            hidden_replies = 0
+            if self.view_mode == "main":
+                lead_id = group["lead_member_id"]
+                predicate = "sender_type != 'member' OR (sender_id IS NOT NULL AND sender_id IS ?)"
+                message_filter = predicate, (lead_id,)
+                hidden_replies = self.store.connection.execute(
+                    f"SELECT count(*) FROM group_messages WHERE group_id = ? AND id > ? AND NOT ({predicate})",
+                    (self.group_id, topic_start, lead_id),
+                ).fetchone()[0]
+            elif self.member_filter:
+                member_id, slot = self.member_filter
+                member = members_by_id[member_id]
+                own_message = "sender_type = 'member' AND sender_id = ?"
+                own_params = (member_id,)
+                if slot is None:
+                    names = [member["display_name"], "all"]
+                    if member["max_concurrency"] > 1:
+                        names.extend(execution_name(member, index) for index in range(1, member["max_concurrency"] + 1))
+                else:
+                    own_message += " AND instance_slot IS ?"
+                    own_params = (*own_params, slot)
+                    names = [execution_name(member, slot)]
+                    if slot == 1:
+                        names.extend((member["display_name"], "all"))
+                name_params = ",".join("?" for _ in names)
+                message_filter = (
+                    f"""({own_message})
+                    OR reply_to_msg_id IN (
+                        SELECT id FROM group_messages WHERE group_id = ? AND ({own_message})
+                    )
+                    OR id IN (
+                        SELECT reply_to_msg_id FROM group_messages WHERE group_id = ? AND id > ? AND ({own_message})
+                    )
+                    OR EXISTS (SELECT 1 FROM json_each(mentions_json) WHERE value IN ({name_params}))""",
+                    (*own_params, self.group_id, *own_params, self.group_id, topic_start, *own_params, *names),
+                )
 
             remaining = PAGE_CONTENT_BYTES
+            topic_separator = self.store.get_message(topic_start) if topic_start > 0 and not self.member_filter else None
+            messages, earlier_count, self.current_byte_capped, remaining = self._slice_messages(
+                self.group_id, after_id=topic_start, before_id=self.before_id,
+                limit=self.current_limit, remaining_bytes=remaining, message_filter=message_filter,
+            )
+            self.oldest_displayed = messages[0]["id"] if messages else None
             pinned_streaming = []
-            if self.focused_track is not None:
-                focused_member = track_by_key[self.focused_track]["member"]
-                messages, earlier_count, self.current_byte_capped, remaining = self._slice_track_messages(
-                    self.group_id, focused_member["id"], focused_member.get("instance_slot"),
-                    after_id=topic_start, before_id=self.before_id,
-                    limit=self.current_limit, remaining_bytes=remaining,
+            if self.before_id is None:
+                page_ids = {message["id"] for message in messages}
+                if message_filter:
+                    predicate, params = message_filter
+                    streaming = self.store._many(
+                        f"""SELECT * FROM group_messages WHERE group_id = ? AND id > ?
+                            AND status = 'streaming' AND ({predicate}) ORDER BY id""",
+                        (self.group_id, topic_start, *params),
+                    )
+                else:
+                    streaming = self.store.list_streaming_messages(self.group_id, after_id=topic_start)
+                pinned_streaming, _, remaining = self._slice_page(
+                    [message for message in streaming if message["id"] not in page_ids],
+                    remaining_bytes=remaining, allow_empty=True,
                 )
-                self.oldest_displayed = messages[0]["id"] if messages else None
-                topic_separator = None
-                old_topics = []
-                earlier_topics_count = 0
-                all_sections = [messages]
-            else:
-                topic_separator = self.store.get_message(topic_start) if topic_start > 0 else None
-                messages, earlier_count, self.current_byte_capped, remaining = self._slice_messages(
-                    self.group_id, after_id=topic_start, before_id=self.before_id,
-                    limit=self.current_limit, remaining_bytes=remaining,
-                )
-                self.oldest_displayed = messages[0]["id"] if messages else None
-                if self.before_id is None:
-                    page_ids = {message["id"] for message in messages}
-                    missing_streaming = [
-                        message for message in self.store.list_streaming_messages(self.group_id, after_id=topic_start)
-                        if message["id"] not in page_ids
-                    ]
-                    if missing_streaming:
-                        pinned_streaming, _, remaining = self._slice_page(
-                            missing_streaming, remaining_bytes=remaining, allow_empty=True,
-                        )
 
+            old_topics = []
+            earlier_topics_count = 0
+            if not self.member_filter:
                 raw_old_topics, earlier_topics_count = self.store.list_old_topics(
                     self.group_id, topic_start, limit=self.old_topics_limit,
                 )
-                visible_topic_ids = {topic["id"] for topic in raw_old_topics}
-                self.expanded_topics &= visible_topic_ids
+                self.expanded_topics &= {topic["id"] for topic in raw_old_topics}
                 self.topic_oldest.clear()
                 self.topic_byte_capped.clear()
-                expanded_slices = {}
                 for topic in reversed(raw_old_topics):
                     topic_id = topic["id"]
                     if topic_id not in self.expanded_topics:
+                        old_topics.append(topic)
                         continue
-                    topic_before = self.topic_before_ids.get(topic_id, topic["before_id"])
-                    topic_limit = self.topic_limits.get(topic_id, PAGE_SIZE)
                     topic_msgs, topic_earlier, topic_capped, remaining = self._slice_messages(
-                        self.group_id, after_id=topic["after_id"], before_id=topic_before,
-                        limit=topic_limit, remaining_bytes=remaining, allow_empty=True,
+                        self.group_id, after_id=topic["after_id"],
+                        before_id=self.topic_before_ids.get(topic_id, topic["before_id"]),
+                        limit=self.topic_limits.get(topic_id, PAGE_SIZE),
+                        remaining_bytes=remaining, allow_empty=True, message_filter=message_filter,
                     )
                     if topic_msgs:
                         self.topic_oldest[topic_id] = topic_msgs[0]["id"]
                     if topic_capped:
                         self.topic_byte_capped.add(topic_id)
-                    expanded_slices[topic_id] = (topic_msgs, topic_earlier, topic_capped)
+                    old_topics.append({
+                        **topic,
+                        "expanded": True,
+                        "messages": [self.display_message(message) for message in topic_msgs],
+                        "earlier_count": topic_earlier,
+                        "has_later": topic_id in self.topic_before_ids,
+                        "byte_capped": topic_capped,
+                    })
+                old_topics.reverse()
 
-                old_topics = []
-                all_sections = []
-                for topic in raw_old_topics:
-                    topic_id = topic["id"]
-                    expanded = topic_id in self.expanded_topics
-                    if expanded:
-                        topic_msgs, topic_earlier, topic_capped = expanded_slices[topic_id]
-                        all_sections.append(topic_msgs)
-                        old_topics.append({
-                            **topic,
-                            "expanded": True,
-                            "messages": [self.display_message(message) for message in topic_msgs],
-                            "earlier_count": topic_earlier,
-                            "has_later": topic_id in self.topic_before_ids,
-                            "byte_capped": topic_capped,
-                        })
-                    else:
-                        old_topics.append({**topic, "expanded": False})
-                all_sections.append(messages)
+            visible = {
+                message["id"]: message
+                for section in (messages, pinned_streaming, *(topic.get("messages", ()) for topic in old_topics))
+                for message in section
+            }
+            self.displayed = set(visible)
+            references = {
+                reply_id: visible.get(reply_id) or self.store.get_message(reply_id)
+                for reply_id in {message["reply_to_msg_id"] for message in visible.values()} - {None}
+            }
 
-            self.displayed = {message["id"] for section in all_sections for message in section}
-            self.displayed.update(message["id"] for message in pinned_streaming)
-            self.adjacent_replies.clear()
-            references = {}
-            for section in all_sections:
-                previous = None
-                for message in section:
-                    reply_id = message["reply_to_msg_id"]
-                    same_day = (
-                        previous is not None
-                        and ui.datetime.fromtimestamp(previous["created_at_ms"] / 1000).date()
-                        == ui.datetime.fromtimestamp(message["created_at_ms"] / 1000).date()
-                    )
-                    if reply_id and previous is not None and reply_id == previous["id"] and same_day:
-                        self.adjacent_replies.add(message["id"])
-                    elif reply_id and reply_id not in self.displayed and reply_id not in references:
-                        references[reply_id] = self.store.get_message(reply_id)
-                    previous = message
-            for message in pinned_streaming:
-                reply_id = message["reply_to_msg_id"]
-                if reply_id and reply_id not in self.displayed and reply_id not in references:
-                    references[reply_id] = self.store.get_message(reply_id)
+            queue_items = []
+            queued_keys = set()
+            for member in members:
+                for entry in self.orchestrator.queued_for_member(self.group_id, member["id"]):
+                    trigger = self.store.get_message(entry["trigger_msg_id"]) if entry["trigger_msg_id"] else None
+                    queue_items.append({**entry, "trigger": trigger})
+                    queued_keys.add(execution_key(member["id"], entry["instance_slot"]))
 
+            latest = self.store.latest_track_messages(self.group_id, after_id=topic_start)
+            execution_by_key = {
+                execution_key(member["id"], member.get("instance_slot")): member for member in executions
+            }
+            activity = []
+            for member in members:
+                member_id = member["id"]
+                slots = range(1, member["max_concurrency"] + 1) if member["max_concurrency"] > 1 else (None,)
+                for slot in slots:
+                    key = execution_key(member_id, slot)
+                    state = member_states.get(key, {})
+                    status = state.get("status", "idle")
+                    hint = state.get("status_hint")
+                    if hint == "排队中" or (status == "idle" and key in queued_keys):
+                        status, hint = "queued", "排队中"
+                    elif status == "idle" and latest.get(key, {}).get("status") == "failed":
+                        status, hint = "failed", "失败"
+                    if status != "idle" or self.member_filter == (member_id, slot):
+                        execution = execution_by_key.get(key)
+                        session_id = execution["session_id"] if execution else latest.get(key, {}).get("session_id")
+                        activity.append((member_id, slot, status, hint, session_id))
+
+            reply_to = self.store.get_message(self.reply_to_msg_id) if self.reply_to_msg_id else None
+            recipient, recipient_slot, reply_target = self._composer_target(group, members_by_id, reply_to)
+            self.composer_busy = self.orchestrator.draft_targets_busy(
+                group, self.composer_draft, members_by_id, reply_to, self.member_filter,
+            )
             controls = self.orchestrator.controls_for_group(self.group_id)
             self.control_index %= len(controls) or 1
             token_total = self.orchestrator.group_token_total(self.group_id)
@@ -424,23 +448,20 @@ class AgentGroupPlugin:
                 workspace_name=self.workspaces.get(group["workspace_id"], {}).get("name", ""),
                 member_states=member_states,
                 controls=controls, active_control_index=self.control_index,
-                composer_revision=self.composer_revision,
-                reply_to=self.store.get_message(self.reply_to_msg_id) if self.reply_to_msg_id else None,
+                composer_revision=self.composer_revision, reply_to=reply_to,
+                recipient_name=execution_name(recipient, recipient_slot) if recipient else None,
+                reply_target=reply_target, recipient_busy=self.composer_busy, follow_up_mode=self.settings["follow_up_mode"],
                 active=self.group_id in active_ids,
-                referenced_messages=references, adjacent_replies=self.adjacent_replies,
+                referenced_messages=references, expanded_messages=self.expanded_messages,
                 earlier_count=earlier_count, has_later=self.before_id is not None,
                 executions=executions, can_start_topic=bool(members) and self.store.topic_has_content(group),
                 old_topics=old_topics, earlier_topics_count=earlier_topics_count,
-                topic_separator=topic_separator,
-                tracks=tracks, show_track_rail=show_track_rail, focused_track=self.focused_track,
+                topic_separator=topic_separator, hidden_replies=hidden_replies,
+                view_mode=self.view_mode, member_filter=self.member_filter, activity=activity, queue_items=queue_items,
                 pinned_streaming=[self.display_message(message) for message in pinned_streaming],
             )
         else:
             self.displayed.clear()
-            self.adjacent_replies.clear()
-            self.focused_track = None
-            self.track_rail_visible = False
-            self.track_latest_msg_ids.clear()
             main = ui.build_main_view(None)
 
         templates = self.store.list_member_templates()
@@ -480,8 +501,18 @@ class AgentGroupPlugin:
         if self.needs_render:
             self.needs_render = False
             self.patch_ids.clear()
+            self.composer_actions_dirty = False
             self.render_views()
-        elif self.patch_ids and self.clock() >= self.next_patch_at:
+            return
+        if self.composer_actions_dirty:
+            self.composer_actions_dirty = False
+            group = self.store.get_group(self.group_id)
+            if group is not None:
+                self.send_render("ui.render_patch", {
+                    "slot": "main_view", "key": "composer-actions",
+                    "node": ui.build_composer_actions(group, self.composer_busy, self.settings["follow_up_mode"]),
+                })
+        if self.patch_ids and self.clock() >= self.next_patch_at:
             self.next_patch_at = self.clock() + PATCH_INTERVAL
             patches, self.patch_ids = self.patch_ids, set()
             for message_id in sorted(patches):
@@ -491,24 +522,33 @@ class AgentGroupPlugin:
                 member = self.store.get_member(message["sender_id"]) if message["sender_type"] == "member" else None
                 execution = self.store.get_execution(member["id"], message["instance_slot"]) if member else None
                 state = self.orchestrator.member_state(execution) if execution else None
-                if message_id in self.displayed:
-                    reply_id = message["reply_to_msg_id"]
-                    show_quote = message_id not in self.adjacent_replies
-                    quoted = self.store.get_message(reply_id) if reply_id and show_quote else None
-                    card = ui.build_message_card(
-                        self.display_message(message), member, quoted, state, show_quote=show_quote,
-                    )
-                    self.send_render("ui.render_patch", {"slot": "main_view", "key": card["key"], "node": card})
-                if self.track_rail_visible and member is not None:
-                    track_key = execution_key(member["id"], message["instance_slot"])
-                    if self.track_latest_msg_ids.get(track_key) == message_id:
-                        preview = ui.build_track_preview(track_key, message, state)
-                        self.send_render("ui.render_patch", {"slot": "main_view", "key": preview["key"], "node": preview})
+                reply_id = message["reply_to_msg_id"]
+                quoted = self.store.get_message(reply_id) if reply_id else None
+                card = ui.build_message_card(
+                    self.display_message(message), member, quoted, state,
+                    expanded=message_id in self.expanded_messages,
+                )
+                self.send_render("ui.render_patch", {"slot": "main_view", "key": card["key"], "node": card})
 
     def wait_seconds(self):
+        deadlines = []
+        if not self.render_requests and self.composer_actions_dirty:
+            return 0.0
         if not self.render_requests and self.patch_ids:
-            return max(0.0, self.next_patch_at - self.clock())
-        return None
+            deadlines.append(self.next_patch_at)
+        if self.next_watchdog_at is not None:
+            deadlines.append(self.next_watchdog_at)
+        if self.store and (deadline := self.orchestrator.next_dispatch_deadline()) is not None:
+            deadlines.append(deadline)
+        return max(0.0, min(deadlines) - self.clock()) if deadlines else None
+
+    def poll_watchdog(self):
+        now = self.clock()
+        if self.store:
+            self.orchestrator.expire_dispatches(now)
+        if self.next_watchdog_at is not None and now >= self.next_watchdog_at:
+            self.next_watchdog_at = now + WATCHDOG_INTERVAL
+            self.orchestrator.check_watchdog()
 
     def show_dialog(self, spec, submit):
         def done(ok, result, error):
@@ -525,10 +565,12 @@ class AgentGroupPlugin:
     def reset_topic_view(self, group_id):
         if self.group_id == group_id:
             self.composer_revision += 1
+            self.composer_draft = ""
             self.reply_to_msg_id = None
             self.control_index = 0
-            self.focused_track = None
-            self.track_rail_open = None
+            if self.member_filter:
+                self.view_mode = "all"
+                self.member_filter = None
             self._reset_history_view()
 
     def new_group(self):
@@ -938,6 +980,17 @@ class AgentGroupPlugin:
                 if action.startswith("send:"):
                     if action.split(":") != ["send", group_id, str(topic_start)]:
                         return
+                    if payload.get("trigger") != "submit":
+                        self.composer_draft = payload.get("value", "")
+                        members = {member["id"]: member for member in self.store.list_members(group_id)}
+                        reference = self.store.get_message(self.reply_to_msg_id) if self.reply_to_msg_id else None
+                        busy = self.orchestrator.draft_targets_busy(
+                            group, self.composer_draft, members, reference, self.member_filter,
+                        )
+                        if busy != self.composer_busy:
+                            self.composer_busy = busy
+                            self.composer_actions_dirty = True
+                        return
                 elif payload.get("topic_start_msg_id", topic_start) != topic_start:
                     return
                 inputs = payload.get("inputs") or {}
@@ -946,38 +999,43 @@ class AgentGroupPlugin:
                 images = [*(payload.get("images") or ()), *(input_images or ())]
                 if not content.strip() and not images:
                     return
-                if self.focused_track and self.reply_to_msg_id is None:
-                    members = self.store.list_members(group_id)
-                    executions = self.orchestrator.group_executions(group_id, members)
-                    focused = next(
-                        (item for item in executions
-                         if execution_key(item["id"], item.get("instance_slot")) == self.focused_track),
-                        None,
-                    )
-                    if focused is not None:
-                        names = [item["display_name"] for item in members]
-                        for item in members:
-                            if item["max_concurrency"] > 1:
-                                names.extend(
-                                    execution_name(item, slot)
-                                    for slot in range(1, item["max_concurrency"] + 1)
-                                )
-                        if not parse_mentions(content, names, "user"):
-                            target_name = execution_name(focused, focused.get("instance_slot"))
-                            content = f"@{target_name} {content}" if content.strip() else f"@{target_name}"
-                self.orchestrator.post_message(group_id, content, reply_to_msg_id=self.reply_to_msg_id, images=images)
+                self.orchestrator.post_message(
+                    group_id, content, reply_to_msg_id=self.reply_to_msg_id, images=images,
+                    delivery_mode=payload.get("delivery_mode"), fallback_target=self.member_filter,
+                )
                 self.reply_to_msg_id = None
                 self.composer_revision += 1
+                self.composer_draft = ""
                 if self.before_id is not None:
                     self.before_id = None
                     self.current_limit = PAGE_SIZE
-            elif action == "toggle_track_rail":
-                self.track_rail_open = not self.track_rail_visible
-            elif action == "focus_track":
-                target = payload.get("track_key")
-                self.focused_track = None if target is None or target == self.focused_track else target
+            elif action == "set_view_mode":
+                mode = payload["mode"]
+                if mode == self.view_mode or mode not in {"all", "main"}:
+                    return
+                self.view_mode = mode
+                self.member_filter = None
                 self.before_id = None
                 self.current_limit = PAGE_SIZE
+            elif action == "filter_member":
+                member = self.store.get_member(payload["member_id"])
+                slot_index = payload.get("instance_slot")
+                if not member or member["group_id"] != group_id:
+                    return
+                if slot_index is not None and (
+                    type(slot_index) is not int or not 1 <= slot_index <= member["max_concurrency"]
+                    or member["max_concurrency"] == 1
+                ):
+                    return
+                target = (member["id"], slot_index)
+                self.member_filter = None if self.member_filter == target else target
+                self.view_mode = "member" if self.member_filter else "all"
+                self.before_id = None
+                self.current_limit = PAGE_SIZE
+            elif action == "toggle_message":
+                message_id = payload["msg_id"]
+                if message_id in self.displayed:
+                    self.expanded_messages.symmetric_difference_update((message_id,))
             elif action == "reply":
                 quoted = self.store.get_message(payload["msg_id"])
                 if quoted and quoted["group_id"] == group_id:
@@ -1031,12 +1089,18 @@ class AgentGroupPlugin:
                     self.rpc("core.cancel_session", {"session_id": session_id})
             elif action == "stop_member":
                 self.orchestrator.stop_member(group_id, payload["member_id"], payload.get("instance_slot"))
+            elif action == "cancel_queued":
+                self.orchestrator.cancel_queued(group_id, payload["queued_id"])
+            elif action == "resume_queue":
+                self.orchestrator.resume_queue(group_id, payload["session_id"])
             elif action == "next_control":
                 count = len(self.orchestrator.controls_for_group(group_id))
                 self.control_index = (self.control_index + 1) % (count or 1)
             self.group_changed()
 
     def handle_frame(self, frame):
+        if self.store:
+            self.orchestrator.expire_dispatches(self.clock())
         if "ok" in frame:
             callback = self.callbacks.pop(frame["id"], None)
             if callback:
@@ -1050,7 +1114,9 @@ class AgentGroupPlugin:
                 if not self.store:
                     raise ValueError("群聊插件正在初始化")
                 if frame["method"] == "mcp.call_tool":
-                    result = mcp.call_tool(self, params)
+                    result = mcp.call_tool(
+                        self, params, lambda value: self.emit({"id": request_id, "ok": True, "result": value}),
+                    )
                 elif frame["method"] == "mcp.read_resource":
                     result = mcp.read_resource(self, params)
                 else:
@@ -1062,7 +1128,8 @@ class AgentGroupPlugin:
                 self.emit({"id": request_id, "ok": False,
                            "error": {"code": "invalid_params", "message": str(error)}})
             else:
-                self.emit({"id": request_id, "ok": True, "result": result})
+                if result is not None:
+                    self.emit({"id": request_id, "ok": True, "result": result})
             return True
 
         event = frame.get("event")
@@ -1117,6 +1184,7 @@ def main():
     threading.Thread(target=read_frames, name="群聊 NDJSON 读取", daemon=True).start()
     try:
         while True:
+            plugin.poll_watchdog()
             plugin.flush_render()
             try:
                 line = inbox.get(timeout=plugin.wait_seconds())

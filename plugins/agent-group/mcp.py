@@ -2,13 +2,14 @@
 
 import json
 
-from store import IMAGE_EXTENSIONS, OPEN_RUNS, execution_name, message_text
+from store import IMAGE_EXTENSIONS, OPEN_RUNS, execution_member, execution_name, message_text
 
 
 GROUPS_URI = "agent-group://groups"
 GROUP_URI_PREFIX = "agent-group://group/"
 MIME_TYPE = "application/json"
 GROUP_ID = {"type": "string", "minLength": 1, "description": "群聊 ID"}
+STATUS_FIELDS = ("status", "status_hint", "running_seconds", "idle_seconds", "queued_count")
 
 
 def _tool(name, description, properties, required=()):
@@ -47,7 +48,8 @@ TOOLS = [
         "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
     }, ("group_id", "query")),
     _tool("post_group_message", "发送群公共消息。可用 @成员、@成员-槽位 或 @all 指定接力对象，"
-          "并在点名后加 [档位] 指定本轮思考档位，实际档位不超过该成员的最大思考程度。", {
+          "并在点名后加 [档位] 指定本轮思考档位，实际档位不超过该成员的最大思考程度。"
+          "返回各目标的分派结果。未轮到的任务返回群聊队列中的位置标识。", {
         "group_id": GROUP_ID,
         "content": {"type": "string", "description": "消息正文，可与图片一起发送"},
         "images": {
@@ -66,6 +68,8 @@ TOOLS = [
             },
         },
         "reply_to_msg_id": {"type": "integer", "minimum": 1},
+        "delivery_mode": {"type": "string", "enum": ["queue", "steer"], "default": "queue",
+                          "description": "成员忙碌时排队或插话"},
     }, ("group_id",)),
     _tool("start_new_topic", "在原群聊中开启新话题，停止当前回复并让成员下次被点名时开启新会话。", {
         "group_id": GROUP_ID,
@@ -74,6 +78,10 @@ TOOLS = [
         "group_id": GROUP_ID,
         "run_id": {"type": "string", "minLength": 1},
     }, ("group_id",)),
+    _tool("stop_member", "停止指定成员或槽位的当前轮次和排队项。", {
+        "group_id": GROUP_ID,
+        "member_name": {"type": "string", "minLength": 1, "description": "显示名或显示名-槽位"},
+    }, ("group_id", "member_name")),
 ]
 TOOL_NAMES = {tool["name"] for tool in TOOLS}
 
@@ -100,7 +108,26 @@ def register_resources(app):
     app.rpc("mcp.register_resources", {"resources": resources})
 
 
-def call_tool(app, params):
+def _tool_result(result):
+    return {
+        "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
+        "structured_content": result,
+    }
+
+
+def _post_result(posted):
+    return _tool_result({
+        "message": _public_message({key: value for key, value in posted.items() if key != "dispatches"}),
+        "dispatches": posted["dispatches"],
+    })
+
+
+def _live_status(orchestrator, execution):
+    state = orchestrator.member_state(execution, live=True)
+    return {field: state[field] for field in STATUS_FIELDS}
+
+
+def call_tool(app, params, reply=None):
     tool = params["tool_name"]
     if tool not in TOOL_NAMES:
         raise KeyError("未找到群聊工具")
@@ -117,13 +144,32 @@ def call_tool(app, params):
             instances = {}
             for instance in store.list_member_instances(group_id):
                 instances.setdefault(instance["member_id"], []).append(instance)
+            members = []
+            for member in store.list_members(group_id):
+                member_id = member["id"]
+                if member["max_concurrency"] == 1:
+                    members.append({**member, **_live_status(app.orchestrator, member)})
+                    continue
+                slots = [
+                    {**instance, **_live_status(app.orchestrator, execution_member(member, instance))}
+                    for instance in instances.get(member_id, ())
+                ]
+                priority = {"idle": 0, "queued": 1, "running": 2, "waiting": 3}
+                state = max(slots, key=lambda item: priority[item["status"]], default={"status": "idle", "status_hint": None})
+                queued_count = len(app.orchestrator.queued_for_member(group_id, member_id))
+                status, hint = state["status"], state["status_hint"]
+                if queued_count and status == "idle":
+                    status, hint = "queued", "排队中"
+                members.append({
+                    **member, "instances": slots, "status": status, "status_hint": hint,
+                    "running_seconds": max((item["running_seconds"] for item in slots), default=0),
+                    "idle_seconds": min((item["idle_seconds"] for item in slots if item["session_id"]), default=0)
+                    if status == "idle" else 0,
+                    "queued_count": queued_count,
+                })
             result = {
                 "group": group,
-                "members": [
-                    {**member, "instances": instances.get(member["id"], [])}
-                    if member["max_concurrency"] > 1 else member
-                    for member in store.list_members(group_id)
-                ],
+                "members": members,
                 "relay_runs": store.list_runs(group_id, OPEN_RUNS),
             }
         elif tool == "read_group_messages":
@@ -207,12 +253,26 @@ def call_tool(app, params):
                 if store.session_in_previous_topic(group_id, caller, group["topic_start_msg_id"]):
                     raise ValueError("原会话已与当前话题解绑，请在群聊中重新点名")
                 sender_type, sender_id, sender_name = "member", caller, f"执行器 · {caller}"
-            message = app.orchestrator.post_message(
+            posted = app.orchestrator.post_message(
                 group_id, args.get("content", ""), sender_type=sender_type, sender_id=sender_id,
                 sender_name=sender_name, reply_to_msg_id=args.get("reply_to_msg_id"), instance_slot=instance_slot,
-                images=args.get("images"),
+                images=args.get("images"), delivery_mode=args.get("delivery_mode", "queue"),
+                on_dispatched=(lambda message: reply(_post_result(message))) if reply is not None else None,
             )
-            result = {"message": _public_message(message)}
+            return None if reply is not None else _post_result(posted)
+        elif tool == "stop_member":
+            name = args["member_name"].strip().casefold()
+            targets = {}
+            for member in store.list_members(group_id):
+                targets[member["display_name"].casefold()] = member, None
+                if member["max_concurrency"] > 1:
+                    for slot in range(1, member["max_concurrency"] + 1):
+                        targets[execution_name(member, slot).casefold()] = member, slot
+            if name not in targets:
+                raise KeyError("在群聊中未找到该成员或槽位")
+            member, slot = targets[name]
+            app.orchestrator.stop_member(group_id, member["id"], slot)
+            result = {"stopped": True, "target": execution_name(member, slot)}
         elif tool == "start_new_topic":
             result = app.orchestrator.start_new_topic(group_id)
             app.reset_topic_view(group_id)
@@ -223,10 +283,7 @@ def call_tool(app, params):
                 if run is None or run["group_id"] != group_id:
                     raise KeyError("在群聊中未找到该接力")
             result = {"stopped": app.orchestrator.stop(group_id, run_id)}
-    return {
-        "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
-        "structured_content": result,
-    }
+    return _tool_result(result)
 
 
 def read_resource(app, params):

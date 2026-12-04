@@ -3021,6 +3021,7 @@ sidebar_mode = "plugin"
     ] {
         visual.update(|window, cx| {
             Theme::change(mode, None, cx);
+            Palette::current(cx).apply(cx);
             window.draw(cx).clear(cx);
             let scale = window.scale_factor();
             let palette = Palette::current(cx);
@@ -3087,6 +3088,17 @@ sidebar_mode = "plugin"
                     .bounds()
                     .scale(scale)
             };
+            let primary_button = bounds_for_label("新建待办");
+            assert!(quads.iter().any(|quad| {
+                quad.bounds.contains(&primary_button.center())
+                    && quad.background == palette.accent.into()
+            }));
+            assert_eq!(
+                cx.theme().button_primary_foreground,
+                palette.accent_foreground
+            );
+            // 内置按钮标签继承按钮前景色，独立的 Label 会使用通用正文颜色。
+            assert!(!fields.iter().any(|item| item.value() == Some("新建待办")));
             let icon_button = bounds_for_label("图标对齐");
             let text_button = bounds_for_label("文字对齐");
             let row = quad_at_text("文字对齐", palette.inset_bg);

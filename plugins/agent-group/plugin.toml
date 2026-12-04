@@ -37,3 +37,33 @@ key = "show_rail_badge"
 kind = "boolean"
 label = "显示群聊未读和待处理角标"
 default = true
+
+[[settings]]
+key = "follow_up_mode"
+kind = "select"
+label = "默认追问方式"
+default = "steer"
+
+[[settings.options]]
+value = "steer"
+label = "插话"
+
+[[settings.options]]
+value = "queue"
+label = "排队"
+
+[[settings]]
+key = "watchdog_idle_seconds"
+kind = "number"
+label = "模型无进展提醒（秒）"
+default = 180
+min = 15
+step = 15
+
+[[settings]]
+key = "watchdog_tool_seconds"
+kind = "number"
+label = "工具无进展提醒（秒）"
+default = 600
+min = 15
+step = 15
