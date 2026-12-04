@@ -21,14 +21,16 @@ JSON_COLUMNS = {
 IMAGE_EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 GROUP_FIELDS = {"name", "workspace_id", "description", "archived"}
+MEMBER_SELECTION_FIELDS = ("runner_id", "model", "thinking_level", "service_tier")
+MEMBER_PERMISSION_MODES = (None, "read_only", "cli_default", "auto_execute", "full_access")
+_UNSET_PERMISSION = object()
 MEMBER_CONFIG_FIELDS = {
-    "runner_id", "model", "thinking_level", "role_prompt", "is_lead", "can_edit_files", "max_concurrency",
+    *MEMBER_SELECTION_FIELDS, "role_prompt", "is_lead", "permission_mode", "max_concurrency",
 }
-TEMPLATE_FIELDS = MEMBER_CONFIG_FIELDS | {"name", "sort_order"}
-MEMBER_FIELDS = {
-    "display_name", "role_prompt", "is_lead", "can_edit_files",
-    "runner_id", "model", "thinking_level", "color_tone", "session_id",
-    "last_seen_msg_id", "prompt_seeded", "identity_prompt_hash", "sort_order", "max_concurrency",
+TEMPLATE_FIELDS = MEMBER_CONFIG_FIELDS | {"name", "sort_order", "can_edit_files"}
+MEMBER_FIELDS = MEMBER_CONFIG_FIELDS | {
+    "display_name", "color_tone", "session_id", "can_edit_files",
+    "last_seen_msg_id", "prompt_seeded", "identity_prompt_hash", "sort_order",
 }
 EXECUTION_FIELDS = ("session_id", "last_seen_msg_id", "prompt_seeded", "identity_prompt_hash")
 MESSAGE_FIELDS = {
@@ -58,10 +60,12 @@ CREATE TABLE IF NOT EXISTS group_members (
     display_name TEXT NOT NULL COLLATE NOCASE,
     role_prompt TEXT NOT NULL DEFAULT '',
     is_lead INTEGER NOT NULL DEFAULT 0,
-    can_edit_files INTEGER NOT NULL DEFAULT 0,
+    can_edit_files INTEGER NOT NULL DEFAULT 1,
     runner_id TEXT NOT NULL,
     model TEXT,
     thinking_level TEXT,
+    service_tier TEXT,
+    permission_mode TEXT,
     color_tone TEXT NOT NULL,
     session_id TEXT UNIQUE,
     last_seen_msg_id INTEGER NOT NULL DEFAULT 0,
@@ -79,9 +83,11 @@ CREATE TABLE IF NOT EXISTS member_templates (
     runner_id TEXT NOT NULL,
     model TEXT,
     thinking_level TEXT,
+    service_tier TEXT,
+    permission_mode TEXT,
     role_prompt TEXT NOT NULL DEFAULT '',
     is_lead INTEGER NOT NULL DEFAULT 0,
-    can_edit_files INTEGER NOT NULL DEFAULT 0,
+    can_edit_files INTEGER NOT NULL DEFAULT 1,
     max_concurrency INTEGER NOT NULL DEFAULT 1,
     sort_order INTEGER NOT NULL,
     created_at_ms INTEGER NOT NULL,
@@ -157,6 +163,10 @@ def execution_member(member: dict, instance: dict) -> dict:
     }
 
 
+def same_member_selection(form: dict, saved: dict | None) -> bool:
+    return saved is not None and all(form[key] == saved[key] for key in MEMBER_SELECTION_FIELDS)
+
+
 def message_text(message: dict[str, Any]) -> str:
     return "\n".join(part for part in (
         message["content"],
@@ -184,6 +194,11 @@ def _group_changes(changes: dict[str, Any]) -> None:
 
 
 def _validate_member_config(changes: dict[str, Any], name_field: str, name_label: str) -> None:
+    if "permission_mode" in changes or "can_edit_files" in changes:
+        permission = changes.get("permission_mode", None if changes.get("can_edit_files") else "read_only")
+        if permission not in MEMBER_PERMISSION_MODES:
+            raise ValueError("执行权限无效")
+        changes.update(permission_mode=permission, can_edit_files=permission != "read_only")
     if "max_concurrency" in changes and (
         type(changes["max_concurrency"]) is not int or not 1 <= changes["max_concurrency"] <= 5
     ):
@@ -222,10 +237,18 @@ class Store:
             ("group_messages", "images_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("group_members", "identity_prompt_hash", "TEXT"),
             ("group_members", "max_concurrency", "INTEGER NOT NULL DEFAULT 1"),
+            ("group_members", "service_tier", "TEXT"),
+            ("member_templates", "service_tier", "TEXT"),
             ("groups", "topic_start_msg_id", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if not any(row["name"] == column for row in self.connection.execute(f"PRAGMA table_info({table})")):
                 self.connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
+        with self.connection:
+            self.connection.execute("BEGIN")
+            for table in ("group_members", "member_templates"):
+                if not any(row["name"] == "permission_mode" for row in self.connection.execute(f"PRAGMA table_info({table})")):
+                    self.connection.execute(f"ALTER TABLE {table} ADD COLUMN permission_mode TEXT")
+                    self.connection.execute(f"UPDATE {table} SET permission_mode = 'read_only' WHERE can_edit_files = 0")
         # 旧表的必填历史列没有默认值，插入时补值即可保留原表与外键。
         self._legacy_hops_tables = {
             table for table in ("groups", "relay_runs")
@@ -289,7 +312,8 @@ class Store:
     def list_groups(self, include_archived: bool = False) -> list[dict[str, Any]]:
         return self._many(
             """SELECT g.*, m.sender_name AS last_message_sender,
-                      CASE WHEN m.images_json != '[]' THEN '[图片]' ||
+                      CASE WHEN m.sender_type = 'system' AND m.content LIKE '新话题：%' THEN '开启新话题'
+                      WHEN m.images_json != '[]' THEN '[图片]' ||
                           CASE WHEN m.content != '' THEN ' ' || substr(m.content, 1, 160) ELSE '' END
                       ELSE substr(m.content, 1, 160) END AS last_message_preview,
                       m.created_at_ms AS last_message_at_ms,
@@ -336,15 +360,13 @@ class Store:
             (group["id"], group["topic_start_msg_id"], group["id"], group["id"]),
         ))
 
-    def start_new_topic(self, group_id: str, title: str = "") -> dict[str, Any]:
-        title = " ".join(title.split())[:80]
-        content = f"新话题：{title}" if title else "开启新话题"
+    def start_new_topic(self, group_id: str) -> dict[str, Any]:
         ts = now_ms()
         with self.connection:
             separator = self.connection.execute(
                 """INSERT INTO group_messages (group_id, sender_type, sender_name, content,
                    status, created_at_ms, updated_at_ms) VALUES (?, 'system', '系统', ?, 'completed', ?, ?)""",
-                (group_id, content, ts, ts),
+                (group_id, "开启新话题", ts, ts),
             ).lastrowid
             self.connection.execute(
                 """UPDATE groups SET summary = '', summary_until_msg_id = 0,
@@ -403,22 +425,25 @@ class Store:
 
     def create_member_template(
         self, name: str, runner_id: str, *, model: str | None = None, thinking_level: str | None = None,
-        role_prompt: str = "", is_lead: bool = False, can_edit_files: bool = False, max_concurrency: int = 1,
+        service_tier: str | None = None, permission_mode=_UNSET_PERMISSION,
+        role_prompt: str = "", is_lead: bool = False, can_edit_files: bool = True, max_concurrency: int = 1,
     ) -> dict[str, Any]:
-        fields = {"name": name, "runner_id": runner_id, "max_concurrency": max_concurrency}
+        fields = {"name": name, "runner_id": runner_id, "max_concurrency": max_concurrency, "can_edit_files": can_edit_files}
+        if permission_mode is not _UNSET_PERMISSION:
+            fields["permission_mode"] = permission_mode
         _validate_member_config(fields, "name", "模版名称")
         template_id = uuid.uuid4().hex
         self._check_member_template_name(fields["name"], template_id)
         ts = now_ms()
         with self.connection:
             inserted = self.connection.execute(
-                """INSERT INTO member_templates (id, name, runner_id, model, thinking_level, role_prompt,
-                   is_lead, can_edit_files, max_concurrency, sort_order, created_at_ms, updated_at_ms)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
+                """INSERT INTO member_templates (id, name, runner_id, model, thinking_level, service_tier, role_prompt,
+                   is_lead, can_edit_files, permission_mode, max_concurrency, sort_order, created_at_ms, updated_at_ms)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                        (SELECT coalesce(max(sort_order), -1) + 1 FROM member_templates), ?, ?)
                    ON CONFLICT(name) DO NOTHING""",
-                (template_id, fields["name"], fields["runner_id"], model, thinking_level, role_prompt,
-                 is_lead, can_edit_files, max_concurrency, ts, ts),
+                (template_id, fields["name"], fields["runner_id"], model, thinking_level, service_tier, role_prompt,
+                 is_lead, fields["can_edit_files"], fields["permission_mode"], max_concurrency, ts, ts),
             )
             if not inserted.rowcount:
                 raise ValueError(f"模版 {fields['name']} 已存在")
@@ -465,26 +490,29 @@ class Store:
 
     def add_member(
         self, group_id: str, display_name: str, runner_id: str,
-        *, role_prompt: str = "", is_lead: bool = False, can_edit_files: bool = False,
-        model: str | None = None, thinking_level: str | None = None, color_tone: str = "info",
-        max_concurrency: int = 1,
+        *, role_prompt: str = "", is_lead: bool = False, can_edit_files: bool = True, permission_mode=_UNSET_PERMISSION,
+        model: str | None = None, thinking_level: str | None = None, service_tier: str | None = None,
+        color_tone: str = "info", max_concurrency: int = 1,
     ) -> dict[str, Any]:
         group = self.get_group(group_id)
         if group is None:
             raise KeyError(group_id)
         member_id = uuid.uuid4().hex
-        fields = {"display_name": display_name, "runner_id": runner_id, "max_concurrency": max_concurrency}
+        fields = {"display_name": display_name, "runner_id": runner_id,
+                  "max_concurrency": max_concurrency, "can_edit_files": can_edit_files}
+        if permission_mode is not _UNSET_PERMISSION:
+            fields["permission_mode"] = permission_mode
         self.validate_member_changes(group_id, member_id, fields)
         alias = (fields["display_name"],) if self._legacy_alias_column else ()
         with self.connection:
             self.connection.execute(
                 f"""INSERT INTO group_members (id, group_id, {"alias," if alias else ""} display_name, role_prompt,
-                   can_edit_files, runner_id, model, thinking_level, color_tone, max_concurrency,
+                   can_edit_files, permission_mode, runner_id, model, thinking_level, service_tier, color_tone, max_concurrency,
                    last_seen_msg_id, sort_order, created_at_ms)
-                   VALUES (?, ?, {"?," if alias else ""} ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                   VALUES (?, ?, {"?," if alias else ""} ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                        (SELECT coalesce(max(sort_order), -1) + 1 FROM group_members WHERE group_id = ?), ?)""",
-                (member_id, group_id, *alias, fields["display_name"], role_prompt, can_edit_files,
-                 fields["runner_id"], model, thinking_level, color_tone, max_concurrency,
+                (member_id, group_id, *alias, fields["display_name"], role_prompt, fields["can_edit_files"], fields["permission_mode"],
+                 fields["runner_id"], model, thinking_level, service_tier, color_tone, max_concurrency,
                  group["topic_start_msg_id"], group_id, now_ms()),
             )
             if is_lead:
@@ -866,7 +894,7 @@ class Store:
         if topic_start_msg_id <= 0:
             return [], 0
         separators = self._many(
-            """SELECT id, content, created_at_ms FROM group_messages
+            """SELECT id, created_at_ms FROM group_messages
                WHERE group_id = ? AND sender_type = 'system' AND id <= ?
                ORDER BY id ASC""",
             (group_id, topic_start_msg_id),
@@ -884,15 +912,13 @@ class Store:
         if has_initial:
             raw.append({
                 "id": 0, "after_id": 0, "before_id": first_id,
-                "title": "", "created_at_ms": None,
+                "created_at_ms": None,
             })
         for idx, sep in enumerate(old_separators):
             next_id = old_separators[idx + 1]["id"] if idx + 1 < len(old_separators) else topic_start_msg_id
-            content = sep["content"]
-            title = content[4:] if content.startswith("新话题：") else ""
             raw.append({
                 "id": sep["id"], "after_id": sep["id"], "before_id": next_id,
-                "title": title, "created_at_ms": sep["created_at_ms"],
+                "created_at_ms": sep["created_at_ms"],
             })
         for ordinal, topic in enumerate(raw, start=1):
             topic["ordinal"] = ordinal

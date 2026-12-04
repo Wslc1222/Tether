@@ -60,11 +60,15 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 
 `core.list_runner_commands({runner_id,workspace_id,session_id?})` 查询指定工作区和可选现有会话的斜杠命令目录。每项包含 `name`（省略开头的 `/`）、`description`、`source` 及 `kind`（`command` 或 `skill`，默认 `command`）。
 
-`list_session_changes` 按递增游标分页返回新增、更新或删除的会话变更，支持可选 `cursor`（默认 0）、`limit`（1–100，默认 50）与 `workspace_id`。创建会话传入 `workspace_id`、`runner_id`、`title`，可同时传 `origin`、`external_session_id`、`model`、`thinking_level`。更新时将 `title`、`model`、`thinking_level`、`unread` 中需要修改的字段与 `session_id` 平铺。`model` 和 `thinking_level` 传 null 清除对应的会话值，省略则沿用现值。
+`list_session_changes` 按递增游标分页返回新增、更新或删除的会话变更，支持可选 `cursor`（默认 0）、`limit`（1–100，默认 50）与 `workspace_id`。创建会话传入 `workspace_id`、`runner_id`、`title`，可同时传 `origin`、`external_session_id`、`model`、`thinking_level`、`service_tier`。更新时将 `title`、`model`、`thinking_level`、`service_tier`、`unread` 中需要修改的字段与 `session_id` 平铺。省略模型或档位字段时沿用现值，传 null 或空白字符串时清除。运行中的会话禁止更新模型和档位。会话摘要和 `core.session_updated` 携带可空的 `service_tier`。
+
+`PermissionMode` 支持 `cli_default`（跟随 CLI 原生）、`read_only`（只读）、`auto_execute`（自动执行）、`full_access`（完全访问）。`core.get_permission_mode` 和 `core.set_permission_mode({mode})` 读取和设置全局默认权限。`full_access` 在 Codex 中允许访问工作区外文件和网络，执行免审批。agy 沿用 `auto_execute` 的行为。系统权限由 macOS 管理，插件可用 `app.open_url({url})` 打开 `x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles` 引导用户确认「App 管理」授权。
+
+`core.create_session` 和 `core.update_session` 接受可空的 `permission_mode`。创建时省略或传 null 会跟随全局默认权限。更新时省略该字段会保留现值，传 null 会清除覆盖，传 `cli_default` 会显式选用执行器原生权限。会话未运行时可修改权限覆盖。会话摘要、`core.session_updated` 和会话查询携带会话覆盖值，`runner.run_turn.request.permission_mode` 携带新轮次实际生效的权限。
 
 `core.list_session_events({session_id,before_id?,limit?})` 按 SQLite 写入顺序返回事件。`before_id` 和 `limit` 均省略或为 null 时，沿用完整事件数组。提供任一分页参数时，返回 `{events,has_older,has_newer}`。`limit` 默认 50，取值裁剪到 1–200。省略 `before_id` 时取最新一页，`has_newer` 为 `false`。向前翻页时使用当前页首条事件的 `id` 作为排他锚点，返回该事件之前的最近一页。`has_older` 表示页前还有事件。有效锚点计入页后的事件，即使返回空页，`has_newer` 仍为 `true`。锚点不存在或属于其他会话时返回 `not_found`。
 
-`core.send_prompt({session_id,prompt,sender?,images?,thinking_level?})` 启动轮次并返回 `request_id`。`core.submit_follow_up({session_id,prompt,sender?,images?,mode?,thinking_level?})` 支持 `steer`（默认）和 `queue`，返回的 `outcome` 区分启动、实时插话与排队。`thinking_level` 去除首尾空白后只覆盖该轮，省略、传 null 或空白字符串时沿用会话档位。会话档位为空时由执行器解析默认档位。活跃轮次收到带档位覆盖的追加指令时，指令进入队尾并在新轮次生效，即使 `mode` 为 `steer`。`core.list_queue` 的返回数组及 `core.queue_updated` 的 `queued` 数组中，每条排队指令包含 `id`、`session_id`、`sender`、`text`，并按需携带 `images` 和本轮的 `thinking_level`。
+`core.send_prompt({session_id,prompt,sender?,images?,thinking_level?,service_tier?})` 启动轮次并返回 `request_id`。`core.submit_follow_up({session_id,prompt,sender?,images?,mode?,thinking_level?,service_tier?})` 支持 `steer`（默认）和 `queue`，返回的 `outcome` 区分启动、实时插话与排队。`thinking_level` 和 `service_tier` 去除首尾空白后只覆盖该轮，省略、传 null 或空白字符串时沿用会话档位。会话档位为空时由执行器解析默认档位。活跃轮次收到带档位覆盖的追加指令时，指令进入队尾并在新轮次生效，即使 `mode` 为 `steer`。`core.list_queue` 的返回数组及 `core.queue_updated` 的 `queued` 数组中，每条排队指令包含 `id`、`session_id`、`sender`、`text`，并按需携带 `images` 和本轮的 `thinking_level` 和 `service_tier`。
 
 问答按 `session_id + question_id` 提交 `answers`，传 null 表示关闭。审批按 `session_id + approval_id` 提交 `option_id`，传 null 表示拒绝。
 
@@ -77,7 +81,7 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 | `usage` | `core.usage_updated`。宿主能读取该会话时还向 `sessions` 订阅者推送更新后的摘要 |
 | `accounts`、`runners`、`workspaces` | 分别为 `core.account_updated`、`core.runners_updated`、`core.workspace_changed` |
 | `queues` | `core.queue_updated`、`core.queue_start_failed` |
-| `controls` | `core.question_updated`、`core.approval_updated` |
+| `controls` | `core.question_updated`、`core.approval_updated`、`core.permission_mode_updated`。全局默认权限实际改变时发送 `{"mode": "<PermissionMode>"}`。 |
 | `brains`、`mcp_audit` | 分别为 `brains.status_changed`、`brains.mcp_audit` |
 
 ## 执行器、大脑与宿主
@@ -86,7 +90,7 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 
 | 方向及帧 | 方法或事件 | 数据 |
 | --- | --- | --- |
-| 宿主请求 | `runner.detect` | 接收 `runner_id`，返回 `RunnerInfo`，含模型、默认思考档位与 `model_thinking_levels`，可附 `commands` 数组。探测失败时回退至清单信息 |
+| 宿主请求 | `runner.detect` | 接收 `runner_id`，返回 `RunnerInfo`，含模型、默认思考档位与 `model_thinking_levels`，可附模型与档位元数据和 `commands` 数组。探测失败时回退至清单信息 |
 | 宿主请求 | `runner.list_commands` | 接收 `runner_id`、`workspace_path` 和可选 `external_session_id`。返回该上下文的命令数组 |
 | 宿主事件 | `runner.run_turn` | `runner_id` 和完整 `request`，含会话、请求、工作区、权限、原始指令、图片、模型选项及可选运行期环境变量 `request.env`（如 `TETHER_MCP_CONFIG`）。匹配本执行器已知命令时包含 `request.slash_command`，字段为 `{name,arguments,prefix}` |
 | 宿主事件 | `runner.steer`、`runner.cancel_turn` | 按执行器、会话、请求定位轮次。插话包含 `steer`，插件可回报 `steer_accepted` |
@@ -94,15 +98,26 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 | 宿主事件 | `runner.control_response` | `response.type` 为 `question` 或 `approval`，附对应 ID 和答复 |
 | 宿主请求 | `runner.probe_account`、`runner.terminal_handoff` | 分别返回账号信息或 null、接管命令字符串或含 `command` 的对象。接管请求包含 `external_session_id` |
 
+执行器可在清单 `[[runners]]` 或 `runner.detect` 返回的 `RunnerInfo` 声明以下可选字段。宿主在 `core.list_runners`、`core.detect_runners`、`core.runners_updated` 和 `host.init` 快照中透传这些元数据。
+
+| 字段 | 格式与用途 |
+| --- | --- |
+| `model_display_names` | 模型 ID 到显示名称的映射。缺少名称时显示模型 ID。 |
+| `service_tiers` | 执行器通用档位数组，每项包含字符串 `id`、`label` 及可选的 `description`。 |
+| `model_service_tiers` | 模型 ID 到档位数组的映射。模型专属数组覆盖通用数组，空数组表示该模型没有档位可选。 |
+| `default_service_tier`、`model_default_service_tiers` | 执行器通用默认档位 ID 和模型 ID 到默认档位 ID 的映射。优先使用模型默认值，默认值须在对应档位数组内。 |
+
+`runner.run_turn.request.service_tier` 携带本轮生效的会话档位或单轮覆盖。值为 null 或字段缺省时由执行器决定。插件可用 `runner.turn_event` 的 `resolved_options` 事件回报 `service_tier`，宿主可回填尚未设定档位且本轮无覆盖的会话。大脑 MCP 的 `start_session` 同样接受 `service_tier`，省略时使用所选模型的可用默认档位。MCP 的 `send_message` 接受同名字段作为单轮覆盖。
+
 `[[brains]]` 描述 `id`、`display_name`、配置字段及可选网页入口、网页布局和通知规则。`managed = true` 时，宿主注册连接和断开钩子，通过 `brains.connect`、`brains.disconnect` 调用运行中的插件。插件发起的 `brains.*` 交给 `HostBridge::call_brains`。
 
 `app.secrets_set({key,value})`、`app.secrets_get({key})`、`app.secrets_delete({key})`、`app.secrets_list({})` 按插件 ID 隔离运行时密钥；读取返回 `{value}`，枚举返回 `{keys}`。托管设置 `[[settings]]` 支持文本、多行文本、数字、开关、选项、执行器、工作区和大脑。密钥值交给密钥存储，设置文件记录普通设置与运行时密钥的键名。插件应避免向 `app.log` 或 stderr 输出密钥。
 
-`app.log({level,message})` 进入插件日志。其余 `app.*`（如内置面板调用的 `app.toast`）以及 `ui.show_dialog`、`ui.pick_path`、`ui.set_right_panel` 交给 `HostBridge::call_app`。具体桌面动作由注入的桥接实现决定，默认桥接返回 `unavailable`。
+`app.log({level,message})` 进入插件日志。其余 `app.*`（如内置面板调用的 `app.toast`）以及 `ui.show_dialog`、`ui.pick_path`、`ui.set_right_panel`、`ui.set_modal` 交给 `HostBridge::call_app`。具体桌面动作由注入的桥接实现决定，默认桥接返回 `unavailable`。
 
 `app.locate_active_session({})` 在侧栏展开并定位活动会话，主区维持当前视图。当前无活动会话时返回 `unavailable`。
 
-桌面宿主的 `app.get_state({})` 还返回 `right_panel: {open, mode, plugin_id}` 和 `popover`。`right_panel.open` 表示右侧面板当前是否可见，`mode` 为 `overlay` 或 `docked`，无选定插件时 `plugin_id` 为 null。`popover` 打开时为 `{plugin_id, action_id, pinned}`，关闭时为 null。
+桌面宿主的 `app.get_state({})` 还返回 `right_panel: {open, mode, plugin_id}`、`popover` 和 `modal`。`right_panel.open` 表示右侧面板当前是否可见，`mode` 为 `overlay` 或 `docked`，无选定插件时 `plugin_id` 为 null。`popover` 打开时为 `{plugin_id, action_id, pinned}`。`modal` 打开时为 `{plugin_id, title, size}`。两者关闭时各自返回 null。
 
 ## MCP 工具与资源
 
@@ -114,7 +129,7 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 
 ## GPUI 视图与微型入口
 
-五个槽位是 `left_sidebar`、`main_view`、`popover`、`right_panel` 和 `settings_section`。`entries.rail.target` 指向主区或右侧面板。`sidebar_mode` 可取 `plugin`、`sessions`、`none`，缺省时有 `left_sidebar` 槽位即使用插件侧栏，否则使用会话列表。`main_layout` 和 `hide_host_header` 仅在 `target = "main_view"` 时允许配置。默认布局 `scroll` 由宿主提供外层滚动，`fixed` 让主内容铺满视口并由内部 `scroll` 节点管理滚动。`hide_host_header = true` 隐藏宿主的插件标题栏，配合 `fixed` 时同时移除外层内边距。省略或设为 `false` 时保留宿主标题栏和原有内边距。`menus.session` 和 `menus.message` 可声明上下文菜单。
+六个槽位是 `left_sidebar`、`main_view`、`popover`、`right_panel`、`settings_section` 和 `modal`。`entries.rail.target` 指向主区或右侧面板。`sidebar_mode` 可取 `plugin`、`sessions`、`none`，缺省时有 `left_sidebar` 槽位即使用插件侧栏，否则使用会话列表。`main_layout` 和 `hide_host_header` 仅在 `target = "main_view"` 时允许配置。默认布局 `scroll` 由宿主提供外层滚动，`fixed` 让主内容铺满视口并由内部 `scroll` 节点管理滚动。`hide_host_header = true` 隐藏宿主的插件标题栏，配合 `fixed` 时同时移除外层内边距。省略或设为 `false` 时保留宿主标题栏和原有内边距。`menus.session` 和 `menus.message` 可声明上下文菜单。
 
 右侧面板贴齐窗口右缘，宽 280px，和窗口等高。扣除左侧导航、当前可见的次级侧栏和右侧面板后，主区至少剩 640px 时自动使用 `docked`，其余宽度使用 `overlay`。覆盖模式可通过点击面板、关联菜单和触发区之外的位置或按 Escape 收起。
 
@@ -127,8 +142,13 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 右上角 `popover` 的 `sm`、`md`、`lg` 宽度分别为 260、288、340px，最大高度为 420px，并为右侧面板预留位置。顶栏图标直达对应浮卡页，浮卡内可按插件 ID 和清单中的动作顺序前后翻页，切换时派发 `source: "header_action"`、`slot: "popover"` 的 `ui.action`。浮卡打开时默认固定，换页时沿用当前固定状态。点击图钉切换状态，解除固定后可点击外部或按 Escape 关闭。关闭按钮、再次点击当前入口、进入大脑网页或打开 `ui.show_dialog` 均会关闭浮卡。
 
 - `ui.render({slot,root})` 替换已声明槽位的整棵树。`ui.render_patch({slot,key,node})` 替换首次匹配的子树，替换节点必须带相同的 key。找不到节点时返回 `not_found`。
-- 37 个原语使用蛇形 `kind`。布局包括 `box`（通用弹性容器，支持 `direction`、`surface`、`padding`、`gap`、`radius`、`border`、`accent_bar`、`align`、`justify`、`grow`、`fit_content`、宽高与点击）、`row`、`column`、`grid`、`scroll`、`collapsible`、`list`、`card`、`section`、`tabs`、`divider`、`spacer`（支持 `size = "flex"`）。内容包括 `text`、`badge`、`dot`、`icon`、`alert`、`avatar`、`spinner`、`kbd`、`link`、`stat`、`progress`、`key_value`、`markdown`、`image`、`code`、`table`、`log_list`、`empty_state`。交互包括 `button`（支持 `primary`/`secondary`/`success`/`warning`/`info`/`danger`/`ghost`、`icon`、`size`、`full_width`）、`checkbox`、`input`、`textarea`、`select`、`switch`、`segmented`。
+- 声明 `modal` 的插件可调用 `ui.set_modal({open,title?,size?})`。打开时关闭浮卡，并在窗口中央展示调用方的 `modal` 槽位。窗口同一时间展示一个插件弹窗。`sm`、`md`、`lg` 的目标宽度分别为 420、540、680px，随窗口缩小，最大高度为视口的 82%，内容可滚动。默认尺寸为 `md`，标题缺省或为空白时取插件名。未声明槽位返回 `forbidden`。传 `open: false` 只关闭调用方的弹窗。
+- 关闭按钮、遮罩、Escape、视图切换和插件停止、重启或禁用都会关闭弹窗。弹窗可见性变化会发送 `ui.slot_state`。弹窗内的下拉层可先关闭，`ui.show_dialog` 可叠在弹窗上方并优先响应 Escape。
+- 38 个原语使用蛇形 `kind`。布局包括 `box`（通用弹性容器，支持 `direction`、`surface`、`padding`、`gap`、`radius`、`border`、`accent_bar`、`align`、`justify`、`grow`、`fit_content`、宽高与点击）、`row`、`column`、`grid`、`scroll`、`collapsible`、`list`、`card`、`section`、`tabs`、`divider`、`spacer`（支持 `size = "flex"`）。内容包括 `text`、`badge`、`dot`、`icon`、`alert`、`avatar`、`spinner`、`kbd`、`link`、`stat`、`progress`、`key_value`、`markdown`、`image`、`code`、`table`、`log_list`、`empty_state`。交互包括 `button`（支持 `primary`/`secondary`/`success`/`warning`/`info`/`danger`/`ghost`、`icon`、`size`、`full_width`）、`checkbox`、`input`、`textarea`、`select`、`switch`、`segmented`、`model_picker`。
+- `model_picker` 以执行器元数据联动选择执行器、模型、思考档位和服务档位。必填字符串 `action_id` 指定动作。可选字符串 `key` 用于按键更新，`runner_id`、`model`、`thinking_level`、`service_tier` 指定当前值，`placeholder` 指定未选择时的文案。`allow_runner_switch` 默认 `true`，`allow_default`、`disabled`、`full_width` 默认 `false`。布尔属性省略或传 null 时使用默认值。`allow_default` 允许由执行器决定模型和档位，`disabled` 禁用选择，`full_width` 让控件填满可用宽度。
+- `model_picker` 的选择变更以一次 `ui.action` 原子派发。普通槽位的 `source` 为 `"slot"`，富内容节点的 `source` 为 `"rich_block"`。载荷同时包含 `{runner_id, model, thinking_level, service_tier}`，未选择的值为 null。使用默认模型时仍可独立设置思考档位和速度档位，`model` 保持 null。节点提供对象类型的 `payload` 时保留其原字段并覆写这四个字段，其余类型使用四字段载荷。
 - `box` 设置 `max_width` 且省略 `width` 时，默认填满可用空间，最大为 `max_width`。`fit_content: true` 按内容确定宽度，显式宽度及宽度上下限继续生效。父容器可通过 `align: "center"` 居中子容器，用于宽度受限的阅读区。`accent_bar: true` 在容器左侧显示 3px 宽的竖条，优先使用 `tone`，缺省使用主题强调色。
+- `box.padding_x` 和 `box.padding_y` 分别覆盖水平和垂直内边距，未设置的轴沿用 `padding`。启用 `accent_bar` 时，在实际左内边距上额外留出 7px。`divider.orientation` 默认 `horizontal`，设为 `vertical` 时绘制 1px 宽的分割线，在横排中拉伸至容器的内容高度。
 - `box.surface` 可设为 `primary`。浅色主题背景为强调色 `#4A5DB5`，深色主题背景为 `#364685`。默认前景色为 `on_primary`，浅色主题为 `#FFFFFF`，深色主题为 `#F3F6FF`。`text` 和 `icon` 也可通过 `tone: "on_primary"` 显式使用该前景色。
 - `box`、`card` 可设置固定像素高度 `height` 和悬停提示 `tooltip`。`box.surface: "lane"` 配合 `tone: "muted" | "info" | "warning" | "success" | "accent" | "danger"` 使用淡色背景和语义边框，`border: false` 隐藏边框。
 - `box`、`card` 同时提供 `drag_type`（字符串）和 `drag_payload`（任意 JSON）时可拖动。目标同时提供 `drop_accept`（字符串）和 `drop_action_id`（字符串）。同插件同槽位、类型匹配时高亮目标并派发 `ui.action`，`action_id` 取目标的 `drop_action_id`，`source` 为 `"slot"`，`slot` 为目标槽位，`payload` 为 `{"drag": <drag_payload>, "drop": <drop_payload>}`。省略可选的 `drop_payload` 时 `drop` 为 null。内层匹配目标接收一次，外层目标不再接收。
@@ -136,7 +156,7 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 - `badge` 可提供 `action_id`、`payload` 和 `tooltip`。设置动作后点击派发 `ui.action` 并消费点击，悬停提示缺省使用 `label`。
 - `button.icon_only: true` 配合可识别的 `icon` 显示方形纯图标按钮。无障碍名称取 `label`，悬停提示优先取可选的 `tooltip`，缺省取 `label`。新增图标名为 `pencil`、`pin`、`pin-off`、`reply`、`grip-vertical`。
 - `markdown` 与主会话共用渲染器，支持高亮代码与复制、宽表横向滚动与 Markdown 源码复制、文本选择复制及链接。相对文件链接按当前工作区解析。
-- `avatar.tone` 支持 `accent`、`success`、`brain`、`info`、`warning`、`danger`、`muted`。设定色调后，背景使用 0.15 不透明度的语义色，前景使用清晰可读的同色系文字。横向排列时，可在无间距的 `row` 中从第二个带色调的头像开始设置 `overlap: true`，让头像向左叠放 4px，并绘制 1.5px 的分隔环。省略色调时沿用原有头像样式。
+- `avatar.tone` 支持 `accent`、`success`、`brain`、`info`、`warning`、`danger`、`muted`。设定色调后，背景使用 0.18 不透明度的语义色，前景使用清晰可读的同色系文字。横向排列时，可在无间距的 `row` 中从第二个带色调的头像开始设置 `overlap: true`。头像向左叠放，1.5px 分隔环使用容器背景色，头像的布局尺寸由 `size` 决定。省略色调时沿用原有头像样式。
 - `scroll.grow` 为 `true` 时占用父容器的剩余空间。在 `fixed` 主区内，根 `column` 或 `box` 和内部 `scroll` 均可设置 `grow: true`，让滚动区与固定控件共享视口。纵向 `scroll` 可设置 `stick_to_bottom` 为 `true`，首次显示时定位到底部，用户靠近底部时跟随内容增长，向上滚动查阅内容时暂停跟随，回到附近后恢复。
 - `textarea.rows` 默认 3，至少为 1。`max_rows` 缺省时等于 `rows`，设置后可随内容增高至指定行数，下限为有效的 `rows`。`submit_on_enter` 默认 `false`，Cmd+Enter 沿用 `{"value":"当前文本"}` 载荷。启用后，Enter 或 Cmd+Enter 发送 `ui.action`，载荷为 `{"value":"当前文本","trigger":"submit"}`，Shift+Enter 插入换行。`emit_on_change` 默认 `true`，编辑时发送载荷 `{"value":"当前文本"}`，设为 `false` 可关闭编辑事件。
 - `textarea.borderless: true` 隐藏编辑器自身的背景、边框和焦点环，由外层 `box` 提供输入区域的样式。

@@ -2,6 +2,7 @@
 mod brain_web;
 mod bridge;
 mod markdown;
+mod model_picker;
 mod motion;
 mod new_session;
 pub(crate) mod palette;
@@ -61,6 +62,7 @@ use crate::{
 
 use self::{
     bridge::BridgeState,
+    model_picker::{OpenModelPicker, PickerState},
     motion::quiet_button,
     new_session::{DraftOptions, SessionDraft},
     palette::Palette,
@@ -279,6 +281,8 @@ pub(crate) struct TetherWindow {
     rail_order: Vec<RailItem>,
     session_draft: Option<SessionDraft>,
     last_draft_options: Option<DraftOptions>,
+    composer_picker: PickerState,
+    model_picker: Option<OpenModelPicker>,
     workspace_path: Entity<InputState>,
     show_workspace_path: bool,
     workspace_group_name: Entity<InputState>,
@@ -398,6 +402,9 @@ impl TetherWindow {
                 match loaded {
                     Ok((runtime, subscription, state, bridge, plugins)) => {
                         view.state = state;
+                        if view.permission_mode != permission_mode {
+                            runtime.set_permission_mode(view.permission_mode);
+                        }
                         view.attach_plugins(plugins, window, cx);
                         view.subscribe_runtime(runtime, subscription, window, cx);
                         if view.runtime.is_some() {
@@ -491,11 +498,8 @@ impl TetherWindow {
                 return;
             }
             let _ = weak_view.update(cx, |view, cx| {
-                if view.plugins.dialog.is_none()
-                    && ((!view.plugins.popover_pinned && view.close_plugin_popover(cx))
-                        || (view.open_overlays.contains("plugin-right-panel")
-                            && !view.right_panel_menu_open()
-                            && view.set_plugin_panel_open(false, cx)))
+                if view.close_model_picker(window, cx, true)
+                    || view.dismiss_plugin_overlay_on_escape(window, cx)
                 {
                     cx.stop_propagation();
                 }
@@ -555,6 +559,8 @@ impl TetherWindow {
             rail_order: DEFAULT_RAIL_ORDER.map(RailItem::BuiltIn).to_vec(),
             session_draft: None,
             last_draft_options: None,
+            composer_picker: PickerState::default(),
+            model_picker: None,
             workspace_path,
             show_workspace_path: false,
             workspace_group_name,
@@ -626,7 +632,10 @@ impl TetherWindow {
                 return;
             }
         };
-        runtime.set_permission_mode(self.permission_mode);
+        let permission_mode = runtime.permission_mode();
+        if self.permission_mode != permission_mode {
+            self.apply_permission_mode(permission_mode);
+        }
         self.runtime = Some(runtime);
         self._runtime_events = Some(cx.spawn_in(window, async move |view, cx| {
             while let Ok(first) = receive.recv().await {
@@ -654,8 +663,13 @@ impl TetherWindow {
         let mut workspaces_changed = false;
         let mut runners_changed = false;
         let mut order_changed = false;
+        let mut permission_mode_changed = false;
         let mut replacement_candidates = None;
         for event in events {
+            if matches!(event, RuntimeEvent::PermissionModeUpdated { .. }) {
+                permission_mode_changed = true;
+                continue;
+            }
             runners_changed |= matches!(&event, RuntimeEvent::RunnerListUpdated(_));
             workspaces_changed |= matches!(&event, RuntimeEvent::WorkspaceChanged);
             if let RuntimeEvent::SessionDeleted(id) = &event {
@@ -800,6 +814,13 @@ impl TetherWindow {
             }
             if let Some(message) = visible_failure {
                 self.toast(ToastKind::Warning, message, cx);
+            }
+        }
+        if permission_mode_changed {
+            // 设置页也可直接写入权限，应用事件时读取内核的最新值。
+            let mode = runtime.permission_mode();
+            if self.permission_mode != mode {
+                self.apply_permission_mode(mode);
             }
         }
         // 未读状态主要由桌面维护。应用即使在重新打开该会话前退出，也应跳到最新。
@@ -996,6 +1017,9 @@ impl TetherWindow {
     }
 
     fn set_view(&mut self, view: View, _window: &mut Window, cx: &mut Context<Self>) {
+        if view != self.view {
+            self.close_plugin_modal(_window, cx);
+        }
         #[cfg(target_os = "macos")]
         if view == View::BrainWeb && self.view != View::BrainWeb {
             _window.blur(cx);
@@ -1009,11 +1033,12 @@ impl TetherWindow {
             self.set_plugin_panel_open(false, cx);
             self.plugins.panel_plugin = None;
         }
+        self.close_model_picker(_window, cx, false);
         self.view = view.clone();
         self.open_overlays.retain(|key| {
             matches!(
                 key.as_str(),
-                "plugin-popover" | "plugin-dialog" | "plugin-right-panel"
+                "plugin-popover" | "plugin-dialog" | "plugin-right-panel" | "plugin-modal"
             )
         });
         self.open_session_menu = None;
@@ -1478,6 +1503,9 @@ impl Render for TetherWindow {
         }
         self.plugins.popover_triggers.borrow_mut().clear();
         self.plugins.right_panel_triggers.borrow_mut().clear();
+        if let Some(picker) = &self.model_picker {
+            picker.begin_frame();
+        }
         let showing_web = self.view == View::BrainWeb;
         let show_panel = self.plugin_panel_visible(window);
         if show_panel && self.plugins.panel_plugin.is_none() {
@@ -1496,7 +1524,8 @@ impl Render for TetherWindow {
         let (docked_panel, overlay_panel) = match panel {
             Some(panel) if overlay_panel => {
                 let dismiss = |view: &mut Self, position: Point<Pixels>, cx: &mut Context<Self>| {
-                    if !view.right_panel_menu_open()
+                    if !view.open_overlays.contains("plugin-modal")
+                        && !view.right_panel_menu_open()
                         && !view
                             .plugins
                             .right_panel_triggers
@@ -1607,6 +1636,14 @@ impl Render for TetherWindow {
 
         let panel_width = px(if show_panel { PLUGIN_PANEL_WIDTH } else { 0. });
         let popover = self.plugin_popover(panel_width, window, cx);
+        let modal = self.plugin_modal(window, cx);
+        if self
+            .model_picker
+            .as_ref()
+            .is_some_and(|picker| !picker.rendered())
+        {
+            self.close_model_picker(window, cx, true);
+        }
         let root = h_flex()
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape"
@@ -1672,7 +1709,11 @@ impl Render for TetherWindow {
             .children(docked_panel)
             .children(overlay_panel)
             .children(popover)
-            .children(self.plugin_dialog(window, cx));
+            .children(modal)
+            .children(
+                self.plugin_dialog(window, cx)
+                    .map(|dialog| deferred(dialog).with_priority(5)),
+            );
         #[cfg(target_os = "macos")]
         let root = root.child({
             let host = self.embed_webviews.clone();

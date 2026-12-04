@@ -16,6 +16,7 @@ const PROTOCOL_SCHEMA_SRC: &str = include_str!("../../../schemas/plugin-protocol
 const MANIFEST_SCHEMA_SRC: &str = include_str!("../../../schemas/plugin-manifest-v3.schema.json");
 const APP_RPC_SRC: &str = include_str!("../../tether-app/src/ui/plugin/rpc.rs");
 const PLUGIN_HOST_SRC: &str = include_str!("../src/host.rs");
+const PLUGIN_PROCESS_SRC: &str = include_str!("../src/host/process.rs");
 const PLUGIN_RUNNER_SRC: &str = include_str!("../src/runner.rs");
 
 const RUNTIME_EXEMPTIONS: &[(&str, &str)] = &[
@@ -41,7 +42,11 @@ const RUNTIME_EXEMPTIONS: &[(&str, &str)] = &[
     ("register_default_runners", "宿主启动期注册内置执行器"),
     (
         "create_session",
-        "Rust 便捷重载，已由 core.create_session -> create_session_with_external_id 覆盖",
+        "Rust 便捷重载，已由 core.create_session -> create_session_with_options 覆盖",
+    ),
+    (
+        "create_session_with_external_id",
+        "Rust 便捷重载，已由 core.create_session -> create_session_with_options 覆盖",
     ),
     (
         "send_prompt",
@@ -176,12 +181,13 @@ fn extract_core_rpc_methods(source: &str) -> BTreeSet<String> {
     methods
 }
 
-fn extract_ui_node_kinds(source: &str) -> BTreeSet<String> {
+fn extract_ui_enum_variants(source: &str, name: &str) -> BTreeSet<String> {
+    let declaration = format!("pub enum {name} {{");
     let mut kinds = BTreeSet::new();
     let mut in_enum = false;
     for line in source.lines() {
         if !in_enum {
-            if line.trim_end() == "pub enum UiNode {" {
+            if line.trim_end() == declaration {
                 in_enum = true;
             }
             continue;
@@ -193,7 +199,7 @@ fn extract_ui_node_kinds(source: &str) -> BTreeSet<String> {
             let first = rest.chars().next();
             if first.is_some_and(|ch| ch.is_ascii_uppercase()) {
                 if let Some(variant) = rest
-                    .split([' ', '{', '('])
+                    .split([' ', '{', '(', ','])
                     .next()
                     .filter(|name| !name.is_empty())
                 {
@@ -204,7 +210,7 @@ fn extract_ui_node_kinds(source: &str) -> BTreeSet<String> {
     }
     assert!(
         !kinds.is_empty(),
-        "未能从 ui.rs 提取 UiNode 原语，请检查解析规则"
+        "未能从 ui.rs 提取 {name} 枚举，请检查解析规则"
     );
     kinds
 }
@@ -319,7 +325,7 @@ fn brain_manager_public_methods_are_exposed_or_explicitly_exempt() {
 
 #[test]
 fn ui_node_variants_are_synced_in_schema_and_contract() {
-    let kinds = extract_ui_node_kinds(UI_SRC);
+    let kinds = extract_ui_enum_variants(UI_SRC, "UiNode");
     let missing_in_schema: Vec<_> = kinds
         .iter()
         .filter(|kind| !PROTOCOL_SCHEMA_SRC.contains(&format!("\"const\": \"{kind}\"")))
@@ -359,10 +365,18 @@ fn workspace_and_native_interaction_contracts_are_synced() {
                 "core.list_runner_commands",
             ][..],
         ),
-        (APP_RPC_SRC, &["app.locate_active_session"][..]),
+        (
+            APP_RPC_SRC,
+            &["app.locate_active_session", "ui.set_modal"][..],
+        ),
+        (PLUGIN_PROCESS_SRC, &["ui.set_modal"][..]),
         (
             PLUGIN_HOST_SRC,
-            &["ui.open_file", "core.workspace_changed"][..],
+            &[
+                "ui.open_file",
+                "core.workspace_changed",
+                "core.permission_mode_updated",
+            ][..],
         ),
         (PLUGIN_RUNNER_SRC, &["runner.list_commands"][..]),
     ] {
@@ -381,5 +395,23 @@ fn workspace_and_native_interaction_contracts_are_synced() {
     for field in ["file_handlers", "supports_commands", "commands"] {
         assert!(MANIFEST_SCHEMA_SRC.contains(&format!("\"{field}\"")));
         assert!(PLUGIN_CONTRACT_DOC.contains(field));
+    }
+}
+
+#[test]
+fn plugin_slots_are_synced_in_both_schemas_and_contract() {
+    let slots = extract_ui_enum_variants(UI_SRC, "PluginSlot");
+    for source in [MANIFEST_SCHEMA_SRC, PROTOCOL_SCHEMA_SRC] {
+        let schema: serde_json::Value = serde_json::from_str(source).unwrap();
+        let declared: BTreeSet<_> = schema["$defs"]["Slot"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|slot| slot.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(slots, declared);
+    }
+    for slot in slots {
+        assert!(PLUGIN_CONTRACT_DOC.contains(&format!("`{slot}`")));
     }
 }

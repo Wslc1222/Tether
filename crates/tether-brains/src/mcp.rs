@@ -416,12 +416,16 @@ struct StartSession {
     title: Option<String>,
     model: Option<String>,
     thinking_level: Option<String>,
+    /// 可选服务档位 ID，省略时沿用执行器为该模型探测到的默认值。
+    service_tier: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct SendMessage {
     session_id: String,
     prompt: String,
+    /// 仅覆盖本轮服务档位。
+    service_tier: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -727,16 +731,27 @@ impl TetherMcp {
                     Some(_) => None,
                     None => runner.default_thinking_level.clone(),
                 });
+            let service_tier = args
+                .service_tier
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    runner
+                        .default_service_tier_for(model.as_deref())
+                        .map(str::to_owned)
+                });
             let session = runtime
-                .create_session(
+                .create_session_with_options(
                     &workspace.id,
                     &runner.id,
                     SessionOrigin::Brain {
                         brain_id: state.brain_id.clone(),
                     },
                     title,
+                    None,
                     model.or_else(|| runner.default_model.clone()),
                     thinking_level,
+                    service_tier,
+                    None,
                 )
                 .map_err(runtime_error)?;
             let request_id = runtime
@@ -752,7 +767,14 @@ impl TetherMcp {
         self.with_runtime(move |state| {
             let request_id = state
                 .runtime
-                .send_prompt(&args.session_id, &state.brain_id, args.prompt)
+                .send_prompt_with_options(
+                    &args.session_id,
+                    &state.brain_id,
+                    args.prompt,
+                    Vec::new(),
+                    None,
+                    args.service_tier,
+                )
                 .map_err(runtime_error)?;
             Ok(accepted(args.session_id, request_id))
         })

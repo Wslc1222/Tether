@@ -171,8 +171,8 @@ fn chrome_top_bars_share_height_and_alignment(cx: &mut TestAppContext) {
 
     assert_top_bars(&mut visual, &["rail-chrome-top", "command-header"]);
     handle
-        .update(&mut visual, |view, _, cx| {
-            view.load_test_right_panel(cx);
+        .update(&mut visual, |view, window, cx| {
+            view.load_test_right_panel(window, cx);
             view.set_plugin_panel_open(true, cx);
         })
         .unwrap();
@@ -485,12 +485,14 @@ mod macos {
 }
 
 #[gpui_kit::test]
-fn settings_anchors_align_cards_and_permission_segments_update_the_runtime(
-    cx: &mut TestAppContext,
-) {
-    use std::sync::Arc;
+fn settings_anchors_align_cards_and_permissions_sync_both_ways(cx: &mut TestAppContext) {
+    use std::{
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
 
-    use gpui_kit::{ScrollDelta, ScrollEvent, TouchPhase};
+    use gpui_kit::{base::test_support::snapshots, ScrollDelta, ScrollEvent, TouchPhase};
 
     use tether_core::{PermissionMode, SqliteStore, TetherRuntime};
 
@@ -504,15 +506,24 @@ fn settings_anchors_align_cards_and_permission_segments_update_the_runtime(
         (defaults, key, previous)
     };
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    runtime.set_permission_mode(PermissionMode::ReadOnly);
+    cx.executor().allow_parking();
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Settings, true);
-        view.runtime = Some(runtime.clone());
+        view.subscribe_runtime(runtime.clone(), runtime.subscribe(), window, cx);
         view
     });
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     let draw =
         |visual: &mut VisualTestContext| visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(runtime.permission_mode(), PermissionMode::ReadOnly);
+    assert_eq!(
+        handle
+            .read_with(&visual, |view, _| view.permission_mode)
+            .unwrap(),
+        PermissionMode::ReadOnly
+    );
     draw(&mut visual);
     let nav = visual.debug_bounds("settings-nav-general").unwrap();
     let scroll = visual.debug_bounds("settings-sections").unwrap();
@@ -559,9 +570,10 @@ fn settings_anchors_align_cards_and_permission_segments_update_the_runtime(
         );
     }
     for (selector, mode) in [
-        ("permission-mode-read_only", PermissionMode::ReadOnly),
         ("permission-mode-auto_execute", PermissionMode::AutoExecute),
+        ("permission-mode-full_access", PermissionMode::FullAccess),
         ("permission-mode-cli_default", PermissionMode::CliDefault),
+        ("permission-mode-read_only", PermissionMode::ReadOnly),
     ] {
         let target = visual.debug_bounds(selector).unwrap().center();
         visual.simulate_click(target, Default::default());
@@ -574,7 +586,37 @@ fn settings_anchors_align_cards_and_permission_segments_update_the_runtime(
         );
     }
     assert_eq!(parse_permission_mode("unknown"), PermissionMode::CliDefault);
+    runtime.set_permission_mode(PermissionMode::FullAccess);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while handle
+        .read_with(&visual, |view, _| view.permission_mode)
+        .unwrap()
+        != PermissionMode::FullAccess
+    {
+        assert!(Instant::now() < deadline, "运行时权限更新未同步到设置页");
+        thread::sleep(Duration::from_millis(5));
+        visual.run_until_parked();
+    }
+    draw(&mut visual);
+    visual.update(|window, _| {
+        let buttons = snapshots(window);
+        for (label, selected) in [("完全访问", true), ("只读", false)] {
+            let button = buttons
+                .iter()
+                .find(|button| button.visible() && button.label() == Some(label))
+                .unwrap();
+            assert_eq!(button.checked(), Some(selected), "{label}");
+        }
+    });
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        defaults.stringForKey(&key).unwrap().to_string(),
+        "full_access"
+    );
     assert!(visual.debug_bounds("settings-system-permissions").is_some());
+    assert!(visual
+        .debug_bounds("x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles")
+        .is_some());
     let refresh = visual
         .debug_bounds("refresh-system-permissions")
         .unwrap()

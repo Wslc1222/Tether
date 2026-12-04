@@ -43,7 +43,7 @@ use gpui_kit::{
 use serde_json::{json, Value};
 use tether_core::ImageAttachment;
 use tether_plugins::{
-    ui::CompletionTrigger, MainLayout, PluginDiscoveryIssue, PluginSlot, PluginSnapshot,
+    ui::CompletionTrigger, MainLayout, ModalSize, PluginDiscoveryIssue, PluginSlot, PluginSnapshot,
     PluginState, RightPanelScope, SelectOption, TabItem, UiNode,
 };
 
@@ -51,14 +51,20 @@ use crate::{
     attachments::{self, AttachmentSource},
     icons::AppIcon,
     plugin_worker::{PluginCatalog, PluginOperation, PluginStartup, PluginWorker},
+    state::ConsoleState,
 };
 
 use super::{
-    icon_button, palette::Palette, pill, toast::ToastKind, TetherWindow, View, CHROME_TOP,
-    PLUGIN_PANEL_WIDTH,
+    icon_button,
+    model_picker::{ModelPicker, PickerState},
+    new_session::DraftOptions,
+    palette::Palette,
+    pill,
+    toast::ToastKind,
+    TetherWindow, View, CHROME_TOP, PLUGIN_PANEL_WIDTH,
 };
 
-type OverlayTriggers = Rc<RefCell<Vec<Bounds<Pixels>>>>;
+pub(super) type OverlayTriggers = Rc<RefCell<Vec<Bounds<Pixels>>>>;
 const PLUGIN_COMPLETION_CONTEXT: &str = "TetherPluginTextarea";
 
 #[derive(Default)]
@@ -70,6 +76,7 @@ pub(super) struct PluginsState {
     pub(super) right_panel_triggers: OverlayTriggers,
     visible: std::collections::BTreeSet<(String, PluginSlot)>,
     pub(super) dialog: Option<rpc::Dialog>,
+    modal: Option<PluginModal>,
     issues: Arc<[PluginDiscoveryIssue]>,
     scan: u64,
     error: Option<SharedString>,
@@ -78,6 +85,15 @@ pub(super) struct PluginsState {
     pub(super) popover_pinned: bool,
     pub(super) popover_triggers: OverlayTriggers,
     completion_escape_installed: bool,
+}
+
+struct PluginModal {
+    plugin_id: String,
+    title: String,
+    size: ModalSize,
+    restart_count: u64,
+    focus: FocusHandle,
+    return_focus: Option<FocusHandle>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -152,6 +168,7 @@ struct PluginWidgets {
     scrolls: HashMap<SharedString, PluginScroll>,
     textareas: HashMap<SharedString, PluginTextarea>,
     selects: HashMap<SharedString, SelectChoice>,
+    model_pickers: HashMap<SharedString, PluginModelPicker>,
     switches: HashMap<SharedString, (String, bool, bool)>,
     checkboxes: HashMap<SharedString, (String, bool, bool)>,
 }
@@ -506,6 +523,13 @@ struct PluginInput {
     _subscription: Subscription,
 }
 
+struct PluginModelPicker {
+    action: String,
+    declared: DraftOptions,
+    optimistic: Option<DraftOptions>,
+    state: PickerState,
+}
+
 #[derive(Clone)]
 struct SelectChoice {
     action_id: String,
@@ -551,15 +575,11 @@ impl TetherWindow {
                                     )
                             })
                         });
-                if dismissed {
-                    cx.notify();
-                    cx.stop_propagation();
-                } else if view.plugins.dialog.is_none()
-                    && ((!view.plugins.popover_pinned && view.close_plugin_popover(cx))
-                        || (view.open_overlays.contains("plugin-right-panel")
-                            && !view.right_panel_menu_open()
-                            && view.set_plugin_panel_open(false, cx)))
+                if view.close_model_picker(window, cx, true)
+                    || dismissed
+                    || view.dismiss_plugin_overlay_on_escape(window, cx)
                 {
+                    cx.notify();
                     cx.stop_propagation();
                 }
             });
@@ -589,18 +609,26 @@ impl TetherWindow {
         let mut discovery = updates.clone();
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(call) = calls.recv().await {
-                // host.init 可以早于首次目录快照，等待清单后才能判断面板作用域。
-                let catalog = if call.method == "ui.set_right_panel" && discovery.borrow().scan == 0 {
-                    discovery.wait_for(|catalog| catalog.scan != 0).await.ok().map(|catalog| catalog.clone())
-                } else if call.method == "ui.set_right_panel" {
+                // host.init 可以早于首次目录快照，等待清单以判断槽位是否可用。
+                let needs_catalog =
+                    matches!(call.method.as_str(), "ui.set_right_panel" | "ui.set_modal");
+                let catalog = if needs_catalog && discovery.borrow().scan == 0 {
+                    discovery
+                        .wait_for(|catalog| catalog.scan != 0)
+                        .await
+                        .ok()
+                        .map(|catalog| catalog.clone())
+                } else if needs_catalog {
                     Some(discovery.borrow().clone())
                 } else {
                     None
                 };
                 if view
                     .update_in(cx, |view, window, cx| {
-                        if let Some(catalog) = catalog.filter(|catalog| catalog.scan != view.plugins.scan) {
-                            view.sync_plugin_catalog(catalog, cx);
+                        if let Some(catalog) =
+                            catalog.filter(|catalog| catalog.scan != view.plugins.scan)
+                        {
+                            view.sync_plugin_catalog(catalog, window, cx);
                         }
                         view.handle_plugin_call(call, window, cx)
                     })
@@ -615,15 +643,16 @@ impl TetherWindow {
             while updates.changed().await.is_ok() {
                 let catalog = updates.borrow_and_update().clone();
                 if view
-                    .update_in(cx, |view, _, cx| {
-                        view.sync_plugin_catalog(catalog, cx);
+                    .update_in(cx, |view, window, cx| {
+                        view.sync_plugin_catalog(catalog, window, cx);
                     })
                     .is_err()
                 {
                     return;
                 }
             }
-            let _ = view.update_in(cx, |view, _, cx| {
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.close_plugin_modal(window, cx);
                 if view.plugins.error.is_some() {
                     return;
                 }
@@ -638,8 +667,29 @@ impl TetherWindow {
         .detach();
     }
 
-    fn sync_plugin_catalog(&mut self, catalog: PluginCatalog, cx: &mut Context<Self>) {
+    fn sync_plugin_catalog(
+        &mut self,
+        catalog: PluginCatalog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rescanned = self.plugins.scan != catalog.scan;
         self.plugins.sync(catalog);
+        if self.plugins.modal.as_ref().is_some_and(|modal| {
+            rescanned
+                || !self
+                    .plugins
+                    .cards
+                    .get(&modal.plugin_id)
+                    .is_some_and(|card| {
+                        card.startup_enabled
+                            && card.snapshot.enabled
+                            && card.running()
+                            && card.snapshot.restart_count == modal.restart_count
+                    })
+        }) {
+            self.close_plugin_modal(window, cx);
+        }
         if self.plugins.popover.as_ref().is_some_and(|(id, _)| {
             !self
                 .plugins
@@ -653,7 +703,7 @@ impl TetherWindow {
     }
 
     #[cfg(test)]
-    pub(super) fn load_test_right_panel(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_test_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("panel");
         std::fs::create_dir(&dir).unwrap();
@@ -690,6 +740,7 @@ slots = ["right_panel"]
                 )]),
                 ..Default::default()
             },
+            window,
             cx,
         );
     }
@@ -734,6 +785,7 @@ slots = ["right_panel"]
             card.render_slot(
                 PluginSlot::RightPanel,
                 workspace.as_deref(),
+                &self.state,
                 &self.plugins.right_panel_triggers,
                 window,
                 cx,
@@ -871,9 +923,11 @@ slots = ["right_panel"]
             slot: surface,
             fixed_main: false,
             markdown_workspace: workspace.as_deref(),
+            console: &self.state,
             right_panel_triggers: &self.plugins.right_panel_triggers,
             widgets: card.widgets.entry(surface).or_default(),
             window,
+            surface_background: Palette::current(cx).canvas_bg,
             cx,
             primary_foreground: None,
             stretch_width: true,
@@ -948,6 +1002,7 @@ impl PluginCard {
         &mut self,
         slot: PluginSlot,
         markdown_workspace: Option<&std::path::Path>,
+        console: &ConsoleState,
         right_panel_triggers: &OverlayTriggers,
         window: &mut Window,
         cx: &mut Context<TetherWindow>,
@@ -956,15 +1011,24 @@ impl PluginCard {
             return None;
         }
         let root = self.snapshot.views.get(&slot)?;
+        let palette = Palette::current(cx);
         Some(
             PluginRenderer {
                 plugin: &self.snapshot.manifest.id,
                 slot: Surface::Slot(slot),
                 fixed_main: self.fixed_main(slot),
                 markdown_workspace,
+                console,
                 right_panel_triggers,
                 widgets: self.widgets.entry(Surface::Slot(slot)).or_default(),
                 window,
+                surface_background: match slot {
+                    PluginSlot::Popover | PluginSlot::Modal | PluginSlot::SettingsSection => {
+                        palette.surface_bg
+                    }
+                    PluginSlot::LeftSidebar | PluginSlot::RightPanel => palette.sidebar_bg,
+                    PluginSlot::MainView => palette.canvas_bg,
+                },
                 cx,
                 primary_foreground: None,
                 stretch_width: true,
@@ -1142,11 +1206,13 @@ struct PluginRenderer<'a, 'cx> {
     slot: Surface,
     fixed_main: bool,
     markdown_workspace: Option<&'a std::path::Path>,
+    console: &'a ConsoleState,
     right_panel_triggers: &'a OverlayTriggers,
     widgets: &'a mut PluginWidgets,
     window: &'a mut Window,
     cx: &'a mut Context<'cx, TetherWindow>,
     primary_foreground: Option<Hsla>,
+    surface_background: Hsla,
     stretch_width: bool,
     popover_triggers: Option<&'a OverlayTriggers>,
 }
@@ -1230,6 +1296,7 @@ impl PluginRenderer<'_, '_> {
             | UiNode::Input { .. }
             | UiNode::Switch { .. }
             | UiNode::Segmented { .. } => self.render_control(node, path),
+            UiNode::ModelPicker { .. } => self.model_picker(node, path),
         }
     }
 
@@ -1256,11 +1323,16 @@ impl PluginRenderer<'_, '_> {
         background: Option<Hsla>,
     ) -> Vec<AnyElement> {
         let foreground = self.primary_foreground;
+        let inherited_background = self.surface_background;
+        if let Some(background) = background {
+            self.surface_background = inherited_background.blend(background);
+        }
         if background.is_some_and(|color| color.a == 1.) {
             self.primary_foreground = None;
         }
         let rendered = self.render_children(children, path);
         self.primary_foreground = foreground;
+        self.surface_background = inherited_background;
         rendered
     }
 
@@ -1430,6 +1502,8 @@ impl PluginRenderer<'_, '_> {
             direction,
             surface,
             padding,
+            padding_x,
+            padding_y,
             gap,
             radius,
             border,
@@ -1472,6 +1546,10 @@ impl PluginRenderer<'_, '_> {
                 .map(|bg| lane_tone.map_or(bg, |tint| bg.blend(tint.opacity(0.06))))
         };
         let foreground = self.primary_foreground;
+        let inherited_background = self.surface_background;
+        if let Some(background) = background {
+            self.surface_background = inherited_background.blend(background);
+        }
         let mut local_foreground = None;
         if is_primary {
             self.primary_foreground = tone_color(Some("on_primary"), self.cx);
@@ -1486,7 +1564,10 @@ impl PluginRenderer<'_, '_> {
             !is_row && !matches!(align.as_deref(), Some("start" | "center" | "end")),
         );
         self.primary_foreground = foreground;
+        self.surface_background = inherited_background;
         let padding = spacing_px(padding.as_deref(), 0.);
+        let padding_x = spacing_px(padding_x.as_deref(), f32::from(padding));
+        let padding_y = spacing_px(padding_y.as_deref(), f32::from(padding));
         let has_accent_bar = *accent_bar == Some(true);
         let fits_content = *fit_content == Some(true) && width.is_none();
         let mut container = if is_row { h_flex() } else { v_flex() }
@@ -1495,8 +1576,9 @@ impl PluginRenderer<'_, '_> {
             .min_w_0()
             .max_w_full()
             .gap(spacing_px(gap.as_deref(), default_gap))
-            .p(padding)
-            .when(has_accent_bar, |el| el.pl(padding + px(7.)))
+            .px(padding_x)
+            .py(padding_y)
+            .when(has_accent_bar, |el| el.pl(padding_x + px(7.)))
             .rounded(radius_px(radius.as_deref(), 0.))
             .when(is_row && *wrap == Some(true), |el| el.flex_wrap())
             .when(
@@ -2381,10 +2463,14 @@ impl PluginRenderer<'_, '_> {
         let theme = self.cx.theme();
         let palette = Palette::current(self.cx);
         match node {
-            UiNode::Divider { .. } => div()
+            UiNode::Divider { orientation, .. } => div()
                 .id(path)
-                .w_full()
-                .h(px(1.))
+                .debug_selector(|| "plugin-node:divider".into())
+                .when_else(
+                    orientation.as_deref() == Some("vertical"),
+                    |el| el.w(px(1.)).self_stretch().flex_shrink_0(),
+                    |el| el.w_full().h(px(1.)),
+                )
                 .bg(theme.border)
                 .into_any_element(),
             UiNode::Spacer { size, .. } => {
@@ -2588,7 +2674,6 @@ impl PluginRenderer<'_, '_> {
                     .id(path)
                     .debug_selector(|| "plugin-node:avatar".into())
                     .flex_shrink_0()
-                    .overflow_hidden()
                     .rounded_full();
                 if let Some(color) = tone_color(tone.as_deref(), self.cx) {
                     let (diameter, text_size, overlap_margin) = match size.as_deref() {
@@ -2622,8 +2707,20 @@ impl PluginRenderer<'_, '_> {
                     return wrapper
                         .role(Role::Image)
                         .aria_label(name.clone())
+                        .size(px(diameter))
+                        .relative()
                         .when(*overlap == Some(true), |el| {
-                            el.ml(px(overlap_margin)).p(px(1.5)).bg(palette.canvas_bg)
+                            let inset = px(-1.5);
+                            el.ml(px(overlap_margin)).child(
+                                div()
+                                    .absolute()
+                                    .top(inset)
+                                    .bottom(inset)
+                                    .left(inset)
+                                    .right(inset)
+                                    .rounded_full()
+                                    .bg(self.surface_background),
+                            )
                         })
                         .child(
                             h_flex()
@@ -2666,6 +2763,7 @@ impl PluginRenderer<'_, '_> {
                     _ => avatar.small(),
                 };
                 wrapper
+                    .overflow_hidden()
                     .when(*overlap == Some(true), |el| el.ml(px(-2.)))
                     .child(avatar)
                     .into_any_element()
@@ -2992,12 +3090,12 @@ impl PluginRenderer<'_, '_> {
                             _ => 24.,
                         }))
                         .p_0()
-                        .self_start()
+                        .when(self.stretch_width, |el| el.self_start())
                         .flex_shrink_0()
                 } else if *full_width == Some(true) {
                     button.w_full()
                 } else {
-                    button.self_start()
+                    button.when(self.stretch_width, |el| el.self_start())
                 };
                 if let Some(icon) = icon {
                     button = button.icon(Icon::new(icon).size(px(13.)));
@@ -3350,6 +3448,106 @@ impl PluginRenderer<'_, '_> {
             }
             _ => unreachable!(),
         }
+    }
+
+    fn model_picker(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
+        let UiNode::ModelPicker {
+            action_id,
+            runner_id,
+            model,
+            thinking_level,
+            service_tier,
+            allow_runner_switch,
+            allow_default,
+            disabled,
+            full_width,
+            placeholder,
+            payload,
+            ..
+        } = node
+        else {
+            unreachable!()
+        };
+        let declared = DraftOptions {
+            runner_id: runner_id.clone(),
+            model: model.clone(),
+            thinking_level: thinking_level.clone(),
+            service_tier: service_tier.clone(),
+        };
+        let widget = self
+            .widgets
+            .model_pickers
+            .entry(path.clone())
+            .or_insert_with(|| PluginModelPicker {
+                action: action_id.clone(),
+                declared: declared.clone(),
+                optimistic: None,
+                state: PickerState::default(),
+            });
+        if widget.action != *action_id {
+            widget.action.clone_from(action_id);
+            widget.state = PickerState::default();
+            widget.optimistic = None;
+        }
+        // 插件可以重绘其他内容，同时继续声明相同的旧值。
+        if widget.declared != declared {
+            widget.declared = declared;
+            widget.optimistic = None;
+        }
+        let selection = widget
+            .optimistic
+            .as_ref()
+            .unwrap_or(&widget.declared)
+            .clone();
+        let plugin = self.plugin.to_owned();
+        let action = action_id.clone();
+        let surface = self.slot;
+        let payload = payload.as_ref().and_then(Value::as_object).cloned();
+        ModelPicker {
+            key: format!("plugin/{surface:?}/{plugin}/{path}/model-picker").into(),
+            selection,
+            state: widget.state.clone(),
+            console: self.console,
+            allow_runner_switch: allow_runner_switch.unwrap_or(true),
+            allow_default: allow_default.unwrap_or(false),
+            disabled: disabled.unwrap_or(false),
+            full_width: full_width.unwrap_or(false),
+            placeholder: placeholder.as_deref().unwrap_or("选择模型"),
+            composer: None,
+            right_panel_triggers: (surface == Surface::Slot(PluginSlot::RightPanel))
+                .then_some(self.right_panel_triggers),
+            popover_triggers: self.popover_triggers,
+        }
+        .render(
+            move |view, selection, cx| {
+                let Some(widget) = view
+                    .plugins
+                    .widgets_mut(&plugin, surface)
+                    .and_then(|widgets| widgets.model_pickers.get_mut(&path))
+                    .filter(|widget| widget.action == action)
+                else {
+                    return;
+                };
+                if widget.optimistic.as_ref().unwrap_or(&widget.declared) == &selection {
+                    return;
+                }
+                widget.optimistic = Some(selection.clone());
+                let mut payload = payload.clone().unwrap_or_default();
+                payload.insert("runner_id".into(), json!(selection.runner_id));
+                payload.insert("model".into(), json!(selection.model));
+                payload.insert("thinking_level".into(), json!(selection.thinking_level));
+                payload.insert("service_tier".into(), json!(selection.service_tier));
+                view.plugin_action(
+                    &plugin,
+                    &action,
+                    Value::Object(payload),
+                    surface.origin(),
+                    |_| {},
+                    cx,
+                );
+            },
+            self.cx,
+        )
     }
 
     fn tabs(&mut self, path: SharedString, tabs: &[TabItem], declared: Option<&str>) -> AnyElement {

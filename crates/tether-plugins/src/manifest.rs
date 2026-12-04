@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tether_core::brain_tools::ToolTarget;
-use tether_core::RunnerSlashCommand;
+use tether_core::{RunnerSlashCommand, ServiceTierOption};
 use thiserror::Error;
 
 /// 插件根目录 `plugin.toml` 清单定义（协议 v3，无权限限制）。
@@ -187,6 +187,16 @@ pub struct PluginRunnerSpec {
     #[serde(default)]
     pub models: Vec<String>,
     pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_display_names: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_tiers: Vec<ServiceTierOption>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_service_tiers: BTreeMap<String, Vec<ServiceTierOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_default_service_tiers: BTreeMap<String, String>,
     #[serde(default)]
     pub supports_images: bool,
     #[serde(default)]

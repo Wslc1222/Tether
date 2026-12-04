@@ -542,6 +542,13 @@ impl PluginHost {
                     json!({ "session_id": session_id, "approval": approval }),
                 );
             }
+            RuntimeEvent::PermissionModeUpdated { mode } => {
+                self.broadcast_topic(
+                    &["controls"],
+                    "core.permission_mode_updated",
+                    json!({ "mode": mode }),
+                );
+            }
             RuntimeEvent::RequestPersistenceFailed {
                 session_id,
                 request_id,

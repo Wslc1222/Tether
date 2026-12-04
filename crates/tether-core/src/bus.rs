@@ -1,5 +1,6 @@
 use crate::{
-    PendingApproval, PendingUserQuestion, QueuedPrompt, RunnerInfo, Session, SessionEvent,
+    PendingApproval, PendingUserQuestion, PermissionMode, QueuedPrompt, RunnerInfo, Session,
+    SessionEvent,
 };
 use serde::Serialize;
 use std::sync::{mpsc, Mutex};
@@ -16,6 +17,9 @@ pub enum RuntimeEvent {
     SessionDeleted(String),
     SessionEventAppended(SessionEvent),
     WorkspaceChanged,
+    PermissionModeUpdated {
+        mode: PermissionMode,
+    },
     RunnerListUpdated(Vec<RunnerInfo>),
     QueueUpdated {
         session_id: String,

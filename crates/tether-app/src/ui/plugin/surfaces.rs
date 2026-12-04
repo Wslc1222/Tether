@@ -1,6 +1,6 @@
 use gpui_kit::{
     assets::IconNamed,
-    base::{h_flex, v_flex, StyledExt},
+    base::{h_flex, v_flex, FocusTrapElement, StyledExt},
     component::{
         button::{Button, ButtonVariants},
         label::Label,
@@ -10,7 +10,7 @@ use gpui_kit::{
     *,
 };
 use serde_json::Value;
-use tether_plugins::{ActivationMode, HeaderActionMode, PluginSlot, PopoverSize};
+use tether_plugins::{ActivationMode, HeaderActionMode, ModalSize, PluginSlot, PopoverSize};
 
 use super::{icon_button, tone_color, PluginCard, TetherWindow};
 use crate::{
@@ -261,6 +261,124 @@ impl TetherWindow {
         true
     }
 
+    pub(in crate::ui) fn plugin_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Deferred> {
+        let modal = self.plugins.modal.as_ref()?;
+        let viewport = window.viewport_size();
+        let width = match modal.size {
+            ModalSize::Sm => 420.,
+            ModalSize::Md => 540.,
+            ModalSize::Lg => 680.,
+        };
+        let palette = Palette::current(cx);
+        let workspace = self.plugin_markdown_workspace();
+        let dismiss_on_backdrop = self.plugins.dialog.is_none()
+            && self.model_picker.is_none()
+            && !self.plugin_slot_menu_open(PluginSlot::Modal, &modal.plugin_id);
+        let card = self.plugins.cards.get_mut(&modal.plugin_id)?;
+        let content = card.render_slot(
+            PluginSlot::Modal,
+            workspace.as_deref(),
+            &self.state,
+            &self.plugins.right_panel_triggers,
+            window,
+            cx,
+        );
+        Some(
+            deferred(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .child(
+                        div()
+                            .id("plugin-modal-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .occlude()
+                            .bg(black().opacity(0.35))
+                            .when(dismiss_on_backdrop, |el| {
+                                el.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, window, cx| {
+                                        view.close_plugin_modal(window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .id("plugin-modal")
+                            .debug_selector(|| "plugin-modal".into())
+                            .role(Role::Dialog)
+                            .aria_label(modal.title.clone())
+                            .w(px(width))
+                            .max_w_full()
+                            .max_h(viewport.height * 0.82)
+                            .overflow_hidden()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(palette.control_border)
+                            .bg(palette.surface_bg)
+                            .shadow_lg()
+                            .occlude()
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_2()
+                                    .px_4()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(palette.hairline)
+                                    .child(
+                                        Label::new(modal.title.clone())
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_semibold(),
+                                    )
+                                    .child(
+                                        icon_button(
+                                            "close-plugin-modal",
+                                            AppIcon::Close,
+                                            "关闭弹窗",
+                                        )
+                                        .debug_selector(|| "close-plugin-modal".into())
+                                        .flex_shrink_0()
+                                        .on_click(
+                                            cx.listener(|view, _, window, cx| {
+                                                view.close_plugin_modal(window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .id(SharedString::from(format!(
+                                        "plugin-modal-body:{}",
+                                        modal.plugin_id
+                                    )))
+                                    .debug_selector(|| "plugin-modal-body".into())
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .p_4()
+                                    .overflow_y_scroll()
+                                    .children(content),
+                            )
+                            .focus_trap("plugin-modal-focus", &modal.focus),
+                    ),
+            )
+            .with_priority(1),
+        )
+    }
+
     pub(in crate::ui) fn set_plugin_panel_open(
         &mut self,
         open: bool,
@@ -350,6 +468,7 @@ impl TetherWindow {
         let content = card.render_slot(
             PluginSlot::Popover,
             workspace.as_deref(),
+            &self.state,
             &self.plugins.right_panel_triggers,
             window,
             cx,
@@ -545,6 +664,7 @@ impl TetherWindow {
             card.render_slot(
                 slot,
                 workspace.as_deref(),
+                &self.state,
                 &self.plugins.right_panel_triggers,
                 window,
                 cx,
@@ -622,6 +742,11 @@ impl TetherWindow {
                         .as_ref()
                         .is_some_and(|(owner, _)| owner == id),
                     PluginSlot::SettingsSection => self.view == View::Settings,
+                    PluginSlot::Modal => self
+                        .plugins
+                        .modal
+                        .as_ref()
+                        .is_some_and(|modal| &modal.plugin_id == id),
                     PluginSlot::MainView | PluginSlot::LeftSidebar => {
                         matches!(&self.view, View::Plugin(selected) if selected == id)
                             && (slot == PluginSlot::MainView

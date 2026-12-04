@@ -10,7 +10,10 @@ import time
 import mcp
 import ui
 from orchestrator import Orchestrator, parse_mentions
-from store import MEMBER_CONFIG_FIELDS, OPEN_RUNS, Store, execution_key, execution_name
+from store import (
+    MEMBER_CONFIG_FIELDS, MEMBER_PERMISSION_MODES, MEMBER_SELECTION_FIELDS, OPEN_RUNS, Store, execution_key,
+    execution_name, same_member_selection,
+)
 
 
 PATCH_INTERVAL = 0.120
@@ -42,9 +45,11 @@ class AgentGroupPlugin:
         self.right_panel_visible = False
         self.panel_tab = "members"
         self.panel_member_form = None
-        self.panel_template_form = None
         self.panel_group_settings = {}
         self.panel_revision = 0
+        self.modal_open = False
+        self.modal_template_form = None
+        self.modal_revision = 0
         self.group_id = None
         self.control_index = 0
         self.reply_to_msg_id = None
@@ -180,7 +185,6 @@ class AgentGroupPlugin:
             self.group_id = group_id
             self.panel_tab = "members"
             self.panel_member_form = None
-            self.panel_template_form = None
             self.panel_group_settings = {}
             self.panel_revision += 1
             self.control_index = 0
@@ -439,20 +443,23 @@ class AgentGroupPlugin:
             self.track_latest_msg_ids.clear()
             main = ui.build_main_view(None)
 
+        templates = self.store.list_member_templates()
         panel = ui.build_right_panel(
             group, members, workspaces=self.workspaces, runners=self.runners,
             member_states=member_states, tab=self.panel_tab, member_form=self.panel_member_form,
             group_settings=self.panel_group_settings, revision=self.panel_revision,
             token_total=token_total, context_warn_percent=self.settings["context_warn_percent"],
-            executions=executions, templates=self.store.list_member_templates(),
-            template_form=self.panel_template_form,
+            executions=executions, templates=templates,
         )
 
-        sidebar = ui.build_left_sidebar(groups, self.workspaces, self.group_id, active_ids)
+        sidebar = ui.build_left_sidebar(groups, self.workspaces, self.group_id, active_ids, len(templates))
         self.send_render("ui.set_badge", badge)
         self.send_render("ui.render", {"slot": "left_sidebar", "root": sidebar})
         self.send_render("ui.render", {"slot": "main_view", "root": main})
         self.send_render("ui.render", {"slot": "right_panel", "root": panel})
+        if self.modal_open:
+            modal = ui.build_templates_modal(templates, self.runners, self.modal_template_form, self.modal_revision)
+            self.send_render("ui.render", {"slot": "modal", "root": modal})
 
     def send_render(self, method, params):
         self.render_requests += 1
@@ -551,11 +558,10 @@ class AgentGroupPlugin:
         self.rpc("ui.set_right_panel", {"open": open_panel}, updated)
 
     def switch_panel_tab(self, tab):
-        if tab not in ("members", "templates", "settings") or tab == self.panel_tab:
+        if tab not in ("members", "settings") or tab == self.panel_tab:
             return
         self.panel_tab = tab
         self.panel_member_form = None
-        self.panel_template_form = None
         self.panel_group_settings = {}
         if tab == "settings":
             group = self.store.get_group(self.group_id) if self.group_id else None
@@ -566,8 +572,8 @@ class AgentGroupPlugin:
     def blank_member_form(self):
         runner_id = next((runner["id"] for runner in self.runners.values() if runner["available"]), None)
         return {
-            "runner_id": runner_id, "model": None, "thinking_level": None, "role_prompt": "",
-            "is_lead": False, "can_edit_files": False, "max_concurrency": 1,
+            "runner_id": runner_id, "model": None, "thinking_level": None, "service_tier": None, "role_prompt": "",
+            "is_lead": False, "permission_mode": None, "max_concurrency": 1,
         }
 
     def open_member_form(self, member=None):
@@ -575,16 +581,26 @@ class AgentGroupPlugin:
         self.panel_member_form = member.copy() if member is not None else self.blank_member_form()
         self.panel_revision += 1
 
+    def open_templates_modal(self):
+        self.modal_open = True
+
+        def opened(ok, _result, error):
+            if not ok:
+                self.modal_open = False
+                self.modal_template_form = None
+                self.toast(error.get("message", "无法打开成员模版"), "warning")
+
+        self.rpc("ui.set_modal", {"open": True, "title": "成员模版", "size": "md"}, opened)
+
     def open_template_form(self, *, template=None, member=None):
-        self.switch_panel_tab("templates")
         if template is not None:
-            self.panel_template_form = {**template, "display_name": template["name"]}
+            self.modal_template_form = {**template, "display_name": template["name"]}
         elif member is not None:
-            self.panel_template_form = {key: member[key] for key in MEMBER_CONFIG_FIELDS}
-            self.panel_template_form["display_name"] = member["display_name"]
+            self.modal_template_form = {key: member[key] for key in MEMBER_CONFIG_FIELDS}
+            self.modal_template_form["display_name"] = member["display_name"]
         else:
-            self.panel_template_form = self.blank_member_form()
-        self.panel_revision += 1
+            self.modal_template_form = self.blank_member_form()
+        self.modal_revision += 1
 
     def save_member(self, group_id, inputs):
         form = self.panel_member_form
@@ -596,27 +612,31 @@ class AgentGroupPlugin:
             raise ValueError("该成员已移除，请返回成员列表后重试")
 
         runner_id = form["runner_id"]
-        runner = self.runners.get(runner_id)
+        runner = self.runners.get(runner_id, {})
         model = form["model"]
         thinking = form["thinking_level"]
+        service_tier = form["service_tier"]
         same_runner_model = current and (runner_id, model) == (current["runner_id"], current["model"])
-        same_config = same_runner_model and thinking == current["thinking_level"]
+        same_config = same_member_selection(form, current)
         if not same_config:
-            if runner is None or not runner["available"]:
+            if not runner.get("available"):
                 raise ValueError("请选择可用的执行器")
             if not same_runner_model and ui.is_model_unavailable(runner, model):
                 raise ValueError(ui.UNAVAILABLE_MODEL_MESSAGE)
             if thinking and thinking not in ui.member_thinking_levels(runner, model):
                 raise ValueError("所选模型不支持该思考档位")
+            if ui.is_service_tier_unavailable(runner, model, service_tier):
+                raise ValueError(ui.UNAVAILABLE_SERVICE_TIER_MESSAGE)
 
         changes = {
             "display_name": inputs["mf_display_name"],
             "runner_id": runner_id,
             "model": model,
             "thinking_level": thinking,
+            "service_tier": service_tier,
             "role_prompt": inputs["mf_role_prompt"],
             "is_lead": form["is_lead"],
-            "can_edit_files": form["can_edit_files"],
+            "permission_mode": form["permission_mode"],
             "max_concurrency": form["max_concurrency"],
         }
         if current:
@@ -641,7 +661,9 @@ class AgentGroupPlugin:
                 self.panel_member_form = None
             self.sync_session_tags()
 
-        if current and same_runner_model and not same_config and current["session_id"] and changes["max_concurrency"] == 1:
+        session_options = {key: changes[key] for key in ("thinking_level", "service_tier", "permission_mode")}
+        if (current and same_runner_model and current["session_id"] and changes["max_concurrency"] == 1
+                and any(value != current[key] for key, value in session_options.items())):
             self.store.validate_member_changes(group_id, member_id, changes)
             form["saving"] = True
 
@@ -650,18 +672,16 @@ class AgentGroupPlugin:
                 if ok:
                     session = self.sessions.get(current["session_id"])
                     if session is not None:
-                        session["thinking_level"] = result["thinking_level"]
+                        session.update({key: result.get(key) for key in session_options})
                     try:
                         saved()
                     except (KeyError, ValueError) as err:
                         self.toast(str(err), "warning")
                 else:
-                    self.toast(error.get("message", "更新会话思考档位失败"), "warning")
+                    self.toast(error.get("message", "更新会话档位失败"), "warning")
                 self.group_changed(group_id)
 
-            self.rpc("core.update_session", {
-                "session_id": current["session_id"], "thinking_level": thinking,
-            }, updated)
+            self.rpc("core.update_session", {"session_id": current["session_id"], **session_options}, updated)
         else:
             if current and not same_runner_model:
                 changes.update(session_id=None, last_seen_msg_id=self.store.get_group(group_id)["topic_start_msg_id"],
@@ -698,6 +718,7 @@ class AgentGroupPlugin:
 
     def handle_action(self, params):
         action = params["action_id"]
+        slot = params.get("slot")
         payload = params.get("payload") or {}
         if action == "new_group":
             self.new_group()
@@ -714,31 +735,33 @@ class AgentGroupPlugin:
         elif action == "answer_question":
             self.orchestrator.answer_question(payload["session_id"], payload["question_id"], payload.get("answers"))
         elif action == "open_member_templates":
-            self.switch_panel_tab("templates")
-            self.set_right_panel(True)
+            self.modal_template_form = None
+            self.open_templates_modal()
             self.group_changed()
-        elif action == "switch_panel_tab":
+        elif action == "switch_panel_tab" and slot == "right_panel":
             self.switch_panel_tab(payload["value"])
             self.group_changed()
-        elif action.startswith("mf_") and payload.get("group_id", self.group_id) == self.group_id:
-            form = self.panel_template_form if self.panel_tab == "templates" else self.panel_member_form
+        elif action.startswith("mf_"):
+            if slot == "modal" and self.modal_open:
+                form = self.modal_template_form
+            elif slot == "right_panel" and payload.get("group_id", self.group_id) == self.group_id:
+                form = self.panel_member_form
+            else:
+                return
             if form is None:
                 return
-            if action == "mf_runner":
-                runner = self.runners.get(payload["value"])
-                if runner and runner["available"] and runner["id"] != form["runner_id"]:
-                    form.update(runner_id=runner["id"], model=None, thinking_level=None)
-            elif action == "mf_model":
-                model = payload["value"]
-                form["model"] = None if model == ui.DEFAULT_OPTION else model
-                runner = self.runners.get(form["runner_id"], {})
-                if form["thinking_level"] not in ui.member_thinking_levels(runner, form["model"]):
-                    form["thinking_level"] = None
-            elif action == "mf_thinking_level":
-                level = payload["value"]
-                form["thinking_level"] = None if level == ui.DEFAULT_OPTION else level
-            elif action in ("mf_is_lead", "mf_can_edit_files"):
-                form[action[3:]] = payload["checked"]
+            if action == "mf_model_picker":
+                runner_id = payload["runner_id"]
+                if runner_id != form["runner_id"] and not self.runners.get(runner_id, {}).get("available"):
+                    raise ValueError("请选择可用的执行器")
+                form.update({key: payload[key] for key in MEMBER_SELECTION_FIELDS})
+            elif action == "mf_is_lead":
+                form["is_lead"] = payload["checked"]
+            elif action == "mf_permission_mode":
+                value = payload["value"]
+                if value != "global" and value not in MEMBER_PERMISSION_MODES:
+                    raise ValueError("执行权限无效")
+                form["permission_mode"] = None if value == "global" else value
             elif action == "mf_allow_multi":
                 if payload["checked"]:
                     form["max_concurrency"] = form.get("multi_limit", 3)
@@ -751,7 +774,7 @@ class AgentGroupPlugin:
             else:
                 return
             self.group_changed()
-        elif self.panel_tab == "templates" and action in (
+        elif slot == "modal" and self.modal_open and action in (
             "add_member_template", "edit_member_template", "delete_member_template",
             "cancel_template_form", "save_member_template",
         ):
@@ -772,17 +795,23 @@ class AgentGroupPlugin:
                         "title": f"删除模版 {template['name']}？", "submit_label": "删除", "fields": [],
                     }, delete)
             elif action == "cancel_template_form":
-                self.panel_template_form = None
-            elif self.panel_template_form is not None:
-                form = self.panel_template_form
+                self.modal_template_form = None
+            elif self.modal_template_form is not None:
+                form = self.modal_template_form
                 inputs = payload["inputs"]
                 changes = {key: form[key] for key in MEMBER_CONFIG_FIELDS}
+                template_id = form.get("id")
+                current = self.store.get_member_template(template_id) if template_id else None
+                if not same_member_selection(form, current):
+                    runner = self.runners.get(changes["runner_id"], {})
+                    if ui.is_service_tier_unavailable(runner, changes["model"], changes["service_tier"]):
+                        raise ValueError(ui.UNAVAILABLE_SERVICE_TIER_MESSAGE)
                 changes.update(name=inputs["mf_display_name"], role_prompt=inputs["mf_role_prompt"])
-                if form.get("id"):
-                    self.store.update_member_template(form["id"], **changes)
+                if template_id:
+                    self.store.update_member_template(template_id, **changes)
                 else:
                     self.store.create_member_template(**changes)
-                self.panel_template_form = None
+                self.modal_template_form = None
             self.group_changed()
         elif self.group_id and payload.get("group_id", self.group_id) == self.group_id:
             group_id = self.group_id
@@ -799,16 +828,15 @@ class AgentGroupPlugin:
                     for member in self.orchestrator.group_executions(group_id)
                 )
 
-                def start(values):
-                    self.orchestrator.start_new_topic(group_id, values.get("title", ""))
+                def start(_values):
+                    self.orchestrator.start_new_topic(group_id)
                     self.reset_topic_view(group_id)
                     self.toast("已开启新话题", "success")
 
                 self.show_dialog({
-                    "title": "开启新话题？（将停止当前回复）" if busy else "开启新话题",
+                    "title": "开启新话题？（将停止当前回复）" if busy else "开启新话题？",
                     "submit_label": "停止并开启" if busy else "开启",
-                    "fields": [{"key": "title", "label": "话题标题（选填）", "kind": "text",
-                                "required": False, "default": ""}],
+                    "fields": [],
                 }, start)
             elif action == "add_member":
                 self.open_member_form()
@@ -821,6 +849,7 @@ class AgentGroupPlugin:
                         self.open_member_form(member)
                     elif action == "save_member_as_template":
                         self.open_template_form(member=member)
+                        self.open_templates_modal()
                     elif action == "reset_member":
                         self.orchestrator.reset_member(member["id"], payload.get("instance_slot"))
                     else:
@@ -840,11 +869,11 @@ class AgentGroupPlugin:
                             "title": f"移除成员 {member['display_name']}？",
                             "submit_label": "移除", "fields": [],
                         }, remove)
-            elif action == "cancel_member_form":
+            elif action == "cancel_member_form" and slot == "right_panel":
                 self.panel_member_form = None
-            elif action == "save_member" and self.panel_member_form is not None:
+            elif action == "save_member" and slot == "right_panel" and self.panel_member_form is not None:
                 self.save_member(group_id, payload["inputs"])
-            elif action == "apply_member_template" and self.panel_member_form is not None:
+            elif action == "apply_member_template" and slot == "right_panel" and self.panel_member_form is not None:
                 form = self.panel_member_form
                 if form.get("id") is not None:
                     return
@@ -1029,6 +1058,9 @@ class AgentGroupPlugin:
                     self.set_visible(params["visible"])
                 elif params["slot"] == "right_panel":
                     self.right_panel_visible = params["visible"]
+                elif params["slot"] == "modal" and not params["visible"]:
+                    self.modal_open = False
+                    self.modal_template_form = None
             elif event == "ui.action":
                 try:
                     self.handle_action(params)

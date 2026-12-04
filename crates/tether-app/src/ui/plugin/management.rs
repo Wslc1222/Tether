@@ -289,6 +289,7 @@ impl TetherWindow {
                             PluginSlot::Popover => "浮卡",
                             PluginSlot::RightPanel => "右侧面板",
                             PluginSlot::SettingsSection => "设置",
+                            PluginSlot::Modal => "弹窗",
                         };
                         pill(label, cx).id(("slot", index))
                     })),

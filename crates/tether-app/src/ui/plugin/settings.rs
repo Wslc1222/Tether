@@ -93,6 +93,7 @@ impl TetherWindow {
                 let custom = card.render_slot(
                     PluginSlot::SettingsSection,
                     workspace.as_deref(),
+                    &self.state,
                     right_panel_triggers,
                     window,
                     cx,

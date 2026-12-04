@@ -11,6 +11,26 @@ pub enum PluginSlot {
     Popover,
     RightPanel,
     SettingsSection,
+    Modal,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModalSize {
+    Sm,
+    #[default]
+    Md,
+    Lg,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetModalParams {
+    pub open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<ModalSize>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +172,10 @@ pub enum UiNode {
         surface: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         padding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        padding_x: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        padding_y: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gap: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -345,6 +369,8 @@ pub enum UiNode {
     Divider {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orientation: Option<String>,
     },
     Spacer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -641,6 +667,31 @@ pub enum UiNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         full_width: Option<bool>,
     },
+    ModelPicker {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runner_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking_level: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_tier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_runner_switch: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_default: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full_width: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Value>,
+    },
 }
 
 impl UiNode {
@@ -656,7 +707,7 @@ impl UiNode {
             | Self::Card { key, .. }
             | Self::Section { key, .. }
             | Self::Tabs { key, .. }
-            | Self::Divider { key }
+            | Self::Divider { key, .. }
             | Self::Spacer { key, .. }
             | Self::Text { key, .. }
             | Self::Badge { key, .. }
@@ -682,7 +733,8 @@ impl UiNode {
             | Self::Textarea { key, .. }
             | Self::Select { key, .. }
             | Self::Switch { key, .. }
-            | Self::Segmented { key, .. } => key.as_deref(),
+            | Self::Segmented { key, .. }
+            | Self::ModelPicker { key, .. } => key.as_deref(),
         }
     }
 

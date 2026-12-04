@@ -41,14 +41,34 @@ pub struct SessionUpdate {
         skip_serializing_if = "Option::is_none"
     )]
     pub thinking_level: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_option_update",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub service_tier: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_option_update",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub permission_mode: Option<Option<PermissionMode>>,
     #[serde(default)]
     pub unread: Option<bool>,
 }
 
-fn deserialize_option_update<'de, D: serde::Deserializer<'de>>(
+fn deserialize_option_update<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(deserializer).map(Some)
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn normalize_selection(value: Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -69,6 +89,8 @@ pub struct QueuedPrompt {
     pub images: Vec<ImageAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +201,7 @@ struct ActiveRequest {
     approvals: VecDeque<PendingApproval>,
     supports_steer: bool,
     has_thinking_override: bool,
+    has_service_tier_override: bool,
     interrupt_for_steer: bool,
     requeued_steers: usize,
     usage_updated: bool,
@@ -469,7 +492,15 @@ impl TetherRuntime {
     }
 
     pub fn set_permission_mode(&self, mode: PermissionMode) {
-        self.inner.state.lock().unwrap().permission_mode = mode;
+        let mut state = self.inner.state.lock().unwrap();
+        if state.permission_mode == mode {
+            return;
+        }
+        state.permission_mode = mode;
+        drop(state);
+        self.inner
+            .bus
+            .publish(RuntimeEvent::PermissionModeUpdated { mode });
     }
 
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>, RuntimeError> {
@@ -686,6 +717,32 @@ impl TetherRuntime {
         model: Option<String>,
         thinking_level: Option<String>,
     ) -> Result<Session, RuntimeError> {
+        self.create_session_with_options(
+            workspace_id,
+            runner_id,
+            origin,
+            title,
+            external_session_id,
+            model,
+            thinking_level,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_with_options(
+        &self,
+        workspace_id: &str,
+        runner_id: &str,
+        origin: SessionOrigin,
+        title: impl Into<String>,
+        external_session_id: Option<String>,
+        model: Option<String>,
+        thinking_level: Option<String>,
+        service_tier: Option<String>,
+        permission_mode: Option<PermissionMode>,
+    ) -> Result<Session, RuntimeError> {
         self.runner(runner_id)?;
         let state = self.inner.state.lock().unwrap();
         state.workspace(workspace_id)?;
@@ -698,6 +755,8 @@ impl TetherRuntime {
             thinking_level,
         );
         session.external_session_id = external_session_id.filter(|id| !id.trim().is_empty());
+        session.service_tier = normalize_selection(service_tier);
+        session.permission_mode = permission_mode;
         state.store.create_session(&session)?;
         self.inner
             .bus
@@ -755,10 +814,9 @@ impl TetherRuntime {
         self.update_session(
             session_id,
             SessionUpdate {
-                title: None,
                 model: Some(model),
                 thinking_level: Some(thinking_level),
-                unread: None,
+                ..SessionUpdate::default()
             },
         )
     }
@@ -770,7 +828,10 @@ impl TetherRuntime {
     ) -> Result<Session, RuntimeError> {
         let state = self.inner.state.lock().unwrap();
         let mut session = state.session(session_id)?;
-        let changing_options = update.model.is_some() || update.thinking_level.is_some();
+        let changing_options = update.model.is_some()
+            || update.thinking_level.is_some()
+            || update.service_tier.is_some()
+            || update.permission_mode.is_some();
         if changing_options
             && (state.active.contains_key(session_id) || session.status == SessionStatus::Running)
         {
@@ -787,6 +848,12 @@ impl TetherRuntime {
         }
         if let Some(thinking_level) = update.thinking_level {
             session.thinking_level = thinking_level.filter(|value| !value.trim().is_empty());
+        }
+        if let Some(service_tier) = update.service_tier {
+            session.service_tier = normalize_selection(service_tier);
+        }
+        if let Some(permission_mode) = update.permission_mode {
+            session.permission_mode = permission_mode;
         }
         if let Some(unread) = update.unread {
             session.unread = unread;
@@ -852,10 +919,10 @@ impl TetherRuntime {
         prompt: impl Into<String>,
         images: Vec<ImageAttachment>,
     ) -> Result<String, RuntimeError> {
-        self.send_prompt_with_options(session_id, sender, prompt, images, None)
+        self.send_prompt_with_options(session_id, sender, prompt, images, None, None)
     }
 
-    /// 开始新轮次，可单独指定本轮思考档位。
+    /// 开始新轮次，可单独指定本轮思考档位和服务档位。
     pub fn send_prompt_with_options(
         &self,
         session_id: &str,
@@ -863,6 +930,7 @@ impl TetherRuntime {
         prompt: impl Into<String>,
         images: Vec<ImageAttachment>,
         thinking_level: Option<String>,
+        service_tier: Option<String>,
     ) -> Result<String, RuntimeError> {
         match self.submit_prompt(
             session_id,
@@ -871,6 +939,7 @@ impl TetherRuntime {
             images,
             None,
             thinking_level,
+            service_tier,
         )? {
             FollowUpOutcome::Started { request_id } => Ok(request_id),
             _ => unreachable!("普通发送只启动新轮次"),
@@ -885,10 +954,11 @@ impl TetherRuntime {
         images: Vec<ImageAttachment>,
         mode: FollowUpMode,
     ) -> Result<FollowUpOutcome, RuntimeError> {
-        self.submit_follow_up_with_options(session_id, sender, prompt, images, mode, None)
+        self.submit_follow_up_with_options(session_id, sender, prompt, images, mode, None, None)
     }
 
-    /// 追加指令，指定思考档位时由新轮次执行。
+    /// 追加指令，指定思考档位或服务档位时由新轮次执行。
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_follow_up_with_options(
         &self,
         session_id: &str,
@@ -897,6 +967,7 @@ impl TetherRuntime {
         images: Vec<ImageAttachment>,
         mode: FollowUpMode,
         thinking_level: Option<String>,
+        service_tier: Option<String>,
     ) -> Result<FollowUpOutcome, RuntimeError> {
         self.submit_prompt(
             session_id,
@@ -905,9 +976,11 @@ impl TetherRuntime {
             images,
             Some(mode),
             thinking_level,
+            service_tier,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_prompt(
         &self,
         session_id: &str,
@@ -916,6 +989,7 @@ impl TetherRuntime {
         mut images: Vec<ImageAttachment>,
         mode: Option<FollowUpMode>,
         thinking_level: Option<String>,
+        service_tier: Option<String>,
     ) -> Result<FollowUpOutcome, RuntimeError> {
         if text.trim().is_empty() && images.is_empty() {
             return Err(RuntimeError::EmptyPrompt);
@@ -925,15 +999,13 @@ impl TetherRuntime {
             return Err(RuntimeError::SessionBusy(session_id.into()));
         }
         let (session, runner, workspace) = self.prepare_prompt(&state, session_id, &mut images)?;
-        let thinking_level = thinking_level
-            .as_deref()
-            .map(str::trim)
-            .filter(|level| !level.is_empty())
-            .map(str::to_owned);
+        let thinking_level = normalize_selection(thinking_level);
+        let service_tier = normalize_selection(service_tier);
         let RuntimeState { active, queues, .. } = &mut *state;
         if let (Some(mode), Some(active)) = (mode, active.get_mut(session_id)) {
             let mode = if mode == FollowUpMode::Steer
                 && (thinking_level.is_some()
+                    || service_tier.is_some()
                     || runner.command_needs_new_turn(&workspace.path, &text))
             {
                 FollowUpMode::Queue
@@ -958,6 +1030,7 @@ impl TetherRuntime {
                 text,
                 images,
                 thinking_level,
+                service_tier,
             };
             let queue = queues.entry(session_id.into()).or_default();
             let outcome = match mode {
@@ -986,6 +1059,7 @@ impl TetherRuntime {
             text,
             images,
             thinking_level,
+            service_tier,
         };
         let request_id = self.start_request(&mut state, session, runner, workspace, prompt)?;
         Ok(FollowUpOutcome::Started { request_id })
@@ -1198,17 +1272,20 @@ impl TetherRuntime {
             text,
             images,
             thinking_level,
+            service_tier,
         } = prompt;
         let has_thinking_override = thinking_level.is_some();
+        let has_service_tier_override = service_tier.is_some();
         let request = RunnerRequest {
             request_id: request_id.clone(),
             session_id: session_id.clone(),
             external_session_id: session.external_session_id.clone(),
             workspace_path: workspace.path,
             access_mode: workspace.access_mode,
-            permission_mode: state.permission_mode,
+            permission_mode: session.permission_mode.unwrap_or(state.permission_mode),
             model: session.model.clone(),
             thinking_level: thinking_level.or_else(|| session.thinking_level.clone()),
+            service_tier: service_tier.or_else(|| session.service_tier.clone()),
             prompt: text.clone(),
             images: images.clone(),
             env: state.runner_env.clone(),
@@ -1252,6 +1329,7 @@ impl TetherRuntime {
                 approvals: VecDeque::new(),
                 supports_steer,
                 has_thinking_override,
+                has_service_tier_override,
                 interrupt_for_steer: false,
                 requeued_steers: 0,
                 usage_updated: false,
@@ -1294,6 +1372,7 @@ impl TetherRuntime {
                     text: steer.prompt,
                     images: steer.images,
                     thinking_level: None,
+                    service_tier: None,
                 },
             );
             active.requeued_steers += 1;
@@ -1584,17 +1663,21 @@ impl TetherRuntime {
             RunnerEvent::ResolvedOptions {
                 model,
                 thinking_level,
+                service_tier,
             } => {
+                let active = &state.active[session_id];
                 let model = model.filter(|_| session.model.is_none());
-                let thinking_level = thinking_level.filter(|_| {
-                    session.thinking_level.is_none()
-                        && !state.active[session_id].has_thinking_override
+                let thinking_level = thinking_level
+                    .filter(|_| session.thinking_level.is_none() && !active.has_thinking_override);
+                let service_tier = normalize_selection(service_tier).filter(|_| {
+                    session.service_tier.is_none() && !active.has_service_tier_override
                 });
-                if model.is_none() && thinking_level.is_none() {
+                if model.is_none() && thinking_level.is_none() && service_tier.is_none() {
                     return Ok(());
                 }
                 session.model = model.or(session.model);
                 session.thinking_level = thinking_level.or(session.thinking_level);
+                session.service_tier = service_tier.or(session.service_tier);
             }
             RunnerEvent::Progress(
                 kind @ (SessionEventKind::ThoughtDelta { .. }

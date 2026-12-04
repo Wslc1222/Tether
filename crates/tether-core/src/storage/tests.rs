@@ -27,6 +27,8 @@ fn session(id: &str, workspace_id: &str) -> Session {
         external_session_id: None,
         model: None,
         thinking_level: None,
+        service_tier: None,
+        permission_mode: None,
         unread: false,
         created_at_ms: 10,
         updated_at_ms: 10,
@@ -318,7 +320,9 @@ fn migrates_legacy_workspace_order_and_backfills_terminal_attention() {
             ",\n    group_id TEXT REFERENCES workspace_groups(id) ON DELETE SET NULL,\n    sort_order INTEGER NOT NULL DEFAULT 0",
             "",
         )
-        .replace(",\n    last_attention_at_ms INTEGER", "");
+        .replace(",\n    last_attention_at_ms INTEGER", "")
+        .replace("    service_tier TEXT,\n", "")
+        .replace("    permission_mode TEXT,\n", "");
     db.execute_batch(&legacy).unwrap();
     db.execute_batch(
         "INSERT INTO workspaces (id, name, path, access_mode)
@@ -340,11 +344,64 @@ fn migrates_legacy_workspace_order_and_backfills_terminal_attention() {
             .collect::<Vec<_>>(),
         [("a".into(), None, 0), ("z".into(), None, 1)]
     );
-    let old = store.get_session("old").unwrap().unwrap();
+    let mut old = store.get_session("old").unwrap().unwrap();
+    assert_eq!(old.service_tier, None);
+    assert_eq!(old.permission_mode, None);
     assert_eq!(old.last_attention_at_ms, Some(10));
     assert_eq!(old.updated_at_ms, 20);
     assert_eq!(store.next_attention_at_ms("z", 9).unwrap(), 11);
     assert_eq!(store.next_attention_at_ms("a", 9).unwrap(), 9);
+    let cursor = store.list_session_changes(0, 10, None).unwrap().next_cursor;
+    old.service_tier = Some("priority".into());
+    assert!(store.update_session(&old).unwrap());
+    let page = store.list_session_changes(cursor, 10, None).unwrap();
+    let [change] = page.changes.as_slice() else {
+        panic!("仅修改档位也应产生一条会话变更");
+    };
+    assert_eq!(
+        change.session.as_ref().unwrap().service_tier.as_deref(),
+        Some("priority")
+    );
+}
+
+#[test]
+fn persists_session_permission_changes_and_tolerates_invalid_stored_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("permissions.db");
+    let store = SqliteStore::open(&path).unwrap();
+    store.create_workspace(&workspace("work")).unwrap();
+    let mut session = session("session", "work");
+    session.permission_mode = Some(PermissionMode::FullAccess);
+    store.create_session(&session).unwrap();
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let saved = || store.get_session(&session.id).unwrap().unwrap();
+    assert_eq!(saved().permission_mode, Some(PermissionMode::FullAccess));
+    let mut cursor = store.list_session_changes(0, 10, None).unwrap().next_cursor;
+    for expected in [Some(PermissionMode::ReadOnly), None] {
+        let mut session = saved();
+        session.permission_mode = expected;
+        assert!(store.update_session(&session).unwrap());
+        let page = store.list_session_changes(cursor, 10, None).unwrap();
+        let [change] = page.changes.as_slice() else {
+            panic!("仅修改权限也应产生一条会话变更");
+        };
+        assert_eq!(change.kind, SessionChangeKind::Updated);
+        assert_eq!(change.session.as_ref().unwrap().permission_mode, expected);
+        assert_eq!(saved().permission_mode, expected);
+        cursor = page.next_cursor;
+    }
+    for value in ["", "unknown"] {
+        store
+            .db
+            .execute(
+                "UPDATE sessions SET permission_mode = ?1 WHERE id = ?2",
+                params![value, session.id],
+            )
+            .unwrap();
+        assert_eq!(saved().permission_mode, None);
+    }
 }
 
 #[test]

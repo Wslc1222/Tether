@@ -37,7 +37,9 @@ pub(super) fn run_with_control(
     let cancellation = control.cancellation();
     let args: &[&str] = match request.permission_mode {
         PermissionMode::ReadOnly => &["acp", "--stdio", "--sandbox"],
-        PermissionMode::CliDefault | PermissionMode::AutoExecute => &["acp", "--stdio"],
+        PermissionMode::CliDefault | PermissionMode::AutoExecute | PermissionMode::FullAccess => {
+            &["acp", "--stdio"]
+        }
     };
     let mut command = Command::new(binary);
     command
@@ -543,7 +545,9 @@ fn drive_session(
                             !cancellation.is_cancelled()
                                 && match request.permission_mode {
                                     PermissionMode::CliDefault => false,
-                                    PermissionMode::AutoExecute => option.choice.allow,
+                                    PermissionMode::AutoExecute | PermissionMode::FullAccess => {
+                                        option.choice.allow
+                                    }
                                     PermissionMode::ReadOnly => option.rejects,
                                 }
                         })
@@ -681,12 +685,15 @@ fn drive_session(
                                 emit(RunnerEvent::ResolvedOptions {
                                     model: resolved_model,
                                     thinking_level: resolved_level,
+                                    service_tier: None,
                                 })?;
                             }
                             let mode = match request.permission_mode {
                                 PermissionMode::CliDefault => None,
                                 PermissionMode::ReadOnly => Some("plan"),
-                                PermissionMode::AutoExecute => Some("auto"),
+                                PermissionMode::AutoExecute | PermissionMode::FullAccess => {
+                                    Some("auto")
+                                }
                             };
                             if let Some(mode) = mode {
                                 pending = Request::Mode;
@@ -710,6 +717,7 @@ fn drive_session(
                                 emit(RunnerEvent::ResolvedOptions {
                                     model,
                                     thinking_level,
+                                    service_tier: None,
                                 })?;
                             }
                         } else if let (Request::ThoughtLevel, Some(level), true) =
@@ -718,6 +726,7 @@ fn drive_session(
                             emit(RunnerEvent::ResolvedOptions {
                                 model: None,
                                 thinking_level: Some(level.to_owned()),
+                                service_tier: None,
                             })?;
                         }
                         let sid = session_id.as_deref().expect("已建立 ACP 会话");

@@ -874,7 +874,7 @@ label = "打开"
         view.state = ConsoleState::load(&runtime).unwrap();
         view.runtime = Some(runtime);
         view.begin_session(window, cx);
-        view.sync_plugin_catalog(catalog(snapshot), cx);
+        view.sync_plugin_catalog(catalog(snapshot), window, cx);
         view
     });
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
@@ -992,8 +992,8 @@ label = "打开"
         .unwrap();
     click(&mut visual, "plugin-header-action:sample:open");
     handle
-        .update(&mut visual, |view, _, cx| {
-            view.sync_plugin_catalog(catalog(stopped), cx)
+        .update(&mut visual, |view, window, cx| {
+            view.sync_plugin_catalog(catalog(stopped), window, cx)
         })
         .unwrap();
     assert!(!overlay(&mut visual));
@@ -1613,6 +1613,8 @@ for line in sys.stdin:
                 external_session_id: None,
                 model: None,
                 thinking_level: None,
+                service_tier: None,
+                permission_mode: None,
                 status: SessionStatus::Completed,
                 created_at_ms: 0,
                 updated_at_ms: 0,
@@ -2020,13 +2022,14 @@ sidebar_mode = "{mode}"
 
     let sync = |visual: &mut VisualTestContext, scan, plugins| {
         handle
-            .update(visual, |view, _, cx| {
+            .update(visual, |view, window, cx| {
                 view.sync_plugin_catalog(
                     PluginCatalog {
                         scan,
                         plugins,
                         ..Default::default()
                     },
+                    window,
                     cx,
                 );
             })
@@ -2181,7 +2184,7 @@ main_layout = "fixed"
     let window = cx.open_window(size(px(900.), px(600.)), |window, cx| {
         let mut view =
             TetherWindow::loading(window, cx, View::Plugin("fixed-layout".into()), false);
-        view.sync_plugin_catalog(catalog(40, 0), cx);
+        view.sync_plugin_catalog(catalog(40, 0), window, cx);
         view
     });
     let mut visual = VisualTestContext::from_window(window.into(), cx);
@@ -2211,8 +2214,8 @@ main_layout = "fixed"
     assert_eq!(scroll.offset().y, -scroll.max_offset().y);
     let update = |visual: &mut VisualTestContext, rows, restart_count| {
         window
-            .update(visual, |view, _, cx| {
-                view.sync_plugin_catalog(catalog(rows, restart_count), cx)
+            .update(visual, |view, window, cx| {
+                view.sync_plugin_catalog(catalog(rows, restart_count), window, cx)
             })
             .unwrap();
         draw(visual);
@@ -2331,7 +2334,7 @@ hide_host_header = true
     let handle = cx.open_window(size(px(1000.), px(600.)), |window, cx| {
         let mut view =
             TetherWindow::loading(window, cx, View::Plugin("custom-layout".into()), false);
-        view.sync_plugin_catalog(catalog(Some(true)), cx);
+        view.sync_plugin_catalog(catalog(Some(true)), window, cx);
         view
     });
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
@@ -2364,8 +2367,8 @@ hide_host_header = true
     assert_width(&mut visual, content_width);
     for hide_header in [Some(false), None] {
         handle
-            .update(&mut visual, |view, _, cx| {
-                view.sync_plugin_catalog(catalog(hide_header), cx);
+            .update(&mut visual, |view, window, cx| {
+                view.sync_plugin_catalog(catalog(hide_header), window, cx);
             })
             .unwrap();
         assert_width(&mut visual, content_width - 24.);
@@ -2427,6 +2430,251 @@ fn plugin_dialog_returns_typed_form_values_and_clears_overlay(cx: &mut TestAppCo
     );
     assert!(!handle
         .read_with(&visual, |v, _| v.open_overlays.contains("plugin-dialog"))
+        .unwrap());
+}
+
+#[gpui_kit::test]
+fn plugin_modal_routes_slot_updates_and_closes_in_overlay_order(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("modal-test");
+    let denied_dir = dir.path().join("modal-denied");
+    for (path, id, slots) in [
+        (&plugin_dir, "modal-test", "[\"modal\"]"),
+        (&denied_dir, "modal-denied", "[]"),
+    ] {
+        fs::create_dir(path).unwrap();
+        fs::write(
+            path.join("plugin.toml"),
+            format!(
+                "protocol_version = 3\nid = \"{id}\"\nname = \"弹窗测试\"\nversion = \"1\"\nentry = \"python3 main.py\"\nslots = {slots}\n"
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        plugin_dir.join("main.py"),
+        r#"
+import json, sys
+
+def send(id, method, params):
+    print(json.dumps({"id": id, "method": method, "params": params}), flush=True)
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame.get("event") == "host.init":
+        send("render", "ui.render", {"slot": "modal", "root": {
+            "kind": "column", "children": [
+                {"kind": "text", "key": "status", "value": "等待槽位"},
+                {"kind": "select", "action_id": "choice", "placeholder": "选择内容",
+                 "options": [{"label": "选项一", "value": "one"}]},
+                {"kind": "box", "height": 540, "children": []},
+                {"kind": "text", "value": "底部内容"}
+            ]
+        }})
+    elif frame.get("id") == "render" and frame.get("ok"):
+        send("open", "ui.set_modal", {"open": True, "title": "插件内容", "size": "lg"})
+    elif frame.get("event") == "ui.slot_state" and frame["params"]["slot"] == "modal":
+        visible = frame["params"]["visible"]
+        with open("visibility.log", "a") as log:
+            log.write("open\n" if visible else "close\n")
+        if visible:
+            send("patch", "ui.render_patch", {"slot": "modal", "key": "status",
+                "node": {"kind": "text", "key": "status", "value": "已同步槽位"}})
+    elif frame.get("event") == "host.shutdown":
+        break
+"#,
+    )
+    .unwrap();
+    fs::write(
+        denied_dir.join("main.py"),
+        r#"
+import json, sys
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame.get("event") == "host.init":
+        print('{"id":"deny","method":"ui.set_modal","params":{"open":true}}', flush=True)
+    elif frame.get("id") == "deny":
+        with open("denied.log", "w") as log:
+            log.write(frame["error"]["code"])
+    elif frame.get("event") == "host.shutdown":
+        break
+"#,
+    )
+    .unwrap();
+    let handle = start_panel_fixture(cx, dir.path(), View::Command);
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let call = |visual: &mut VisualTestContext, method, params| {
+        plugin_call(handle, visual, "modal-test", method, params)
+            .try_recv()
+            .unwrap()
+            .unwrap()
+    };
+    let visibility = |visual: &mut VisualTestContext, expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            draw(visual);
+            visual.run_until_parked();
+            if fs::read_to_string(plugin_dir.join("visibility.log"))
+                .ok()
+                .as_deref()
+                == Some(expected)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "未收到弹窗可见状态 {expected:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    wait_for_plugin_text(&mut visual, "已同步槽位");
+    assert_eq!(
+        call(&mut visual, "app.get_state", json!({}))["modal"],
+        json!({"plugin_id":"modal-test","title":"插件内容","size":"lg"})
+    );
+    let modal = visual.debug_bounds("plugin-modal").unwrap();
+    assert_eq!(modal.center(), point(px(500.), px(300.)));
+    assert_eq!(modal.size, size(px(680.), px(492.)));
+    assert!(visual.debug_bounds("plugin-modal-body").unwrap().bottom() <= modal.bottom());
+    plugin_call(
+        handle,
+        &mut visual,
+        "modal-denied",
+        "ui.set_modal",
+        json!({"open":false}),
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    let close = visual.debug_bounds("close-plugin-modal").unwrap().center();
+    let mut dialog = plugin_call(
+        handle,
+        &mut visual,
+        "modal-test",
+        "ui.show_dialog",
+        json!({"title":"二次确认"}),
+    );
+    draw(&mut visual);
+    assert_eq!(
+        visual.debug_bounds("plugin-dialog").unwrap().center(),
+        modal.center()
+    );
+    visual.simulate_click(close, Default::default());
+    draw(&mut visual);
+    assert!(visual.debug_bounds("plugin-modal").is_some());
+    visual.simulate_keystrokes("escape");
+    assert_eq!(dialog.try_recv().unwrap().unwrap()["submitted"], false);
+    draw(&mut visual);
+    assert!(visual.debug_bounds("plugin-modal").is_some());
+    assert!(visual.debug_bounds("plugin-dialog").is_none());
+    let body = visual.debug_bounds("plugin-modal-body").unwrap();
+    visual.simulate_event(ScrollEvent {
+        position: body.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
+        touch_phase: TouchPhase::Moved,
+        modifiers: Default::default(),
+        source: Default::default(),
+    });
+    wait_for_plugin_text(&mut visual, "底部内容");
+    click(&mut visual, "close-plugin-modal");
+    visibility(&mut visual, "open\nclose\n");
+    assert!(call(&mut visual, "app.get_state", json!({}))["modal"].is_null());
+
+    call(&mut visual, "ui.set_modal", json!({"open":true}));
+    visibility(&mut visual, "open\nclose\nopen\n");
+    assert_eq!(
+        visual.debug_bounds("plugin-modal").unwrap().size.width,
+        px(540.)
+    );
+    let chooser = visual.update(|window, _| {
+        snapshots(window)
+            .into_iter()
+            .find(|item| item.visible() && item.label() == Some("选择内容"))
+            .unwrap()
+            .bounds()
+            .center()
+    });
+    visual.simulate_click(chooser, Default::default());
+    draw(&mut visual);
+    assert!(handle
+        .read_with(&visual, |view, _| view
+            .plugin_slot_menu_open(PluginSlot::Modal, "modal-test"))
+        .unwrap());
+    assert!(visual.update(|window, _| find(window, &[], &"popup-menu".into()).is_some()));
+    let backdrop = point(px(10.), px(100.));
+    visual.simulate_click(backdrop, Default::default());
+    draw(&mut visual);
+    assert!(visual.debug_bounds("plugin-modal").is_some());
+    assert!(visual.update(|window, _| find(window, &[], &"popup-menu".into()).is_none()));
+    visual.simulate_click(backdrop, Default::default());
+    visibility(&mut visual, "open\nclose\nopen\nclose\n");
+
+    call(
+        &mut visual,
+        "ui.set_modal",
+        json!({"open":true,"size":"sm"}),
+    );
+    visibility(&mut visual, "open\nclose\nopen\nclose\nopen\n");
+    assert_eq!(
+        visual.debug_bounds("plugin-modal").unwrap().size.width,
+        px(420.)
+    );
+    visual.simulate_resize(size(px(400.), px(500.)));
+    draw(&mut visual);
+    let narrow = visual.debug_bounds("plugin-modal").unwrap();
+    assert!(narrow.size.width < px(400.));
+    assert!(narrow.size.height <= px(410.));
+    visual.simulate_keystrokes("escape");
+    visibility(&mut visual, "open\nclose\nopen\nclose\nopen\nclose\n");
+    call(&mut visual, "ui.set_modal", json!({"open":true}));
+    call(&mut visual, "app.navigate", json!({"view":"settings"}));
+    assert!(call(&mut visual, "app.get_state", json!({}))["modal"].is_null());
+
+    let (scan, running) = handle
+        .read_with(&visual, |view, _| {
+            (
+                view.plugins.scan,
+                view.plugins.cards["modal-test"].snapshot.clone(),
+            )
+        })
+        .unwrap();
+    for snapshot in [
+        tether_plugins::PluginSnapshot {
+            state: PluginState::Stopped,
+            ..(*running).clone()
+        },
+        tether_plugins::PluginSnapshot {
+            enabled: false,
+            ..(*running).clone()
+        },
+        tether_plugins::PluginSnapshot {
+            restart_count: running.restart_count + 1,
+            ..(*running).clone()
+        },
+    ] {
+        call(&mut visual, "ui.set_modal", json!({"open":true}));
+        handle
+            .update(&mut visual, |view, window, cx| {
+                let catalog = |snapshot| PluginCatalog {
+                    scan,
+                    plugins: BTreeMap::from([("modal-test".into(), snapshot)]),
+                    ..Default::default()
+                };
+                view.sync_plugin_catalog(catalog(Arc::new(snapshot)), window, cx);
+                assert!(view.plugins.modal.is_none());
+                assert!(!view.open_overlays.contains("plugin-modal"));
+                view.sync_plugin_catalog(catalog(running.clone()), window, cx);
+            })
+            .unwrap();
+    }
+
+    assert_eq!(
+        fs::read_to_string(denied_dir.join("denied.log")).unwrap(),
+        "forbidden"
+    );
+    assert!(handle
+        .read_with(&visual, |view, _| !view
+            .open_overlays
+            .contains("plugin-modal"))
         .unwrap());
 }
 
@@ -2594,6 +2842,25 @@ sidebar_mode = "plugin"
         }))
         .unwrap(),
     );
+    let aligned_row = json!({
+        "kind": "box", "direction": "row", "align": "center", "wrap": false,
+        "surface": "inset", "accent_bar": true, "height": 84, "width": 360,
+        "padding": "md", "padding_x": "lg", "padding_y": "xs",
+        "children": [
+            {"kind": "row", "align": "center", "wrap": false, "children": [
+                {"kind": "button", "label": "图标对齐", "icon": "layers", "icon_only": true},
+                {"kind": "button", "label": "文字对齐"},
+                {"kind": "box", "direction": "row", "align": "center", "height": 40, "children": [
+                    {"kind": "row", "align": "center", "gap": "none", "wrap": false, "children": [
+                        {"kind": "avatar", "name": "AG", "tone": "warning", "size": "xs"},
+                        {"kind": "avatar", "name": "CO", "tone": "danger", "size": "xs", "overlap": true},
+                        {"kind": "avatar", "name": "CX", "tone": "accent", "size": "xs", "overlap": true}
+                    ]}
+                ]}
+            ]},
+            {"kind": "divider", "orientation": "vertical"}
+        ]
+    });
     let long_message = "超过最大宽度的文字应当自动折行。".repeat(6);
     snapshot.views.insert(
         PluginSlot::MainView,
@@ -2670,6 +2937,7 @@ sidebar_mode = "plugin"
                         {"kind": "avatar", "name": "Casey", "tone": "success"}
                     ]
                 },
+                aligned_row,
                 {
                     "kind": "row", "gap": "md",
                     "children": [
@@ -2698,7 +2966,7 @@ sidebar_mode = "plugin"
         let mut view = TetherWindow::loading(window, cx, View::Plugin("extended-ui".into()), true);
         view.state = ConsoleState::load(&runtime).unwrap();
         view.runtime = Some(runtime);
-        view.sync_plugin_catalog(catalog, cx);
+        view.sync_plugin_catalog(catalog, window, cx);
         view
     });
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
@@ -2811,6 +3079,50 @@ sidebar_mode = "plugin"
             }));
 
             let fields = snapshots(window);
+            let bounds_for_label = |label| {
+                fields
+                    .iter()
+                    .find(|item| item.label() == Some(label) && item.visible())
+                    .unwrap_or_else(|| panic!("未显示 {label}"))
+                    .bounds()
+                    .scale(scale)
+            };
+            let icon_button = bounds_for_label("图标对齐");
+            let text_button = bounds_for_label("文字对齐");
+            let row = quad_at_text("文字对齐", palette.inset_bg);
+            let divider = quads
+                .iter()
+                .find(|quad| {
+                    quad.bounds.size.width == px(1.).scale(scale)
+                        && row.contains(&quad.bounds.center())
+                        && quad.bounds.left() >= text_button.right()
+                })
+                .unwrap()
+                .bounds;
+            assert_eq!(icon_button.left() - row.left(), px(23.).scale(scale));
+            assert_eq!(icon_button.center().y, row.center().y);
+            assert_eq!(text_button.center().y, row.center().y);
+            assert_eq!(divider.top() - row.top(), px(4.).scale(scale));
+            assert_eq!(row.bottom() - divider.bottom(), px(4.).scale(scale));
+            for tone in [palette.status_warning, palette.status_error, palette.accent] {
+                let disk = quads
+                    .iter()
+                    .find(|quad| {
+                        quad.background == tone.opacity(0.18).into()
+                            && row.contains(&quad.bounds.center())
+                    })
+                    .unwrap()
+                    .bounds;
+                assert_eq!(disk.size, size(px(20.), px(20.)).scale(scale));
+                assert_eq!(disk.center().y, row.center().y);
+                if tone != palette.status_warning {
+                    assert!(quads.iter().any(|quad| {
+                        quad.background == palette.inset_bg.into()
+                            && quad.bounds.size == size(px(23.), px(23.)).scale(scale)
+                            && quad.bounds.center() == disk.center()
+                    }));
+                }
+            }
             let field = |placeholder| {
                 fields
                     .iter()
@@ -3362,9 +3674,8 @@ hide_host_header = true
     };
     cx.update(gpui_kit::init);
     let window = cx.open_window(size(px(1280.), px(720.)), |window, cx| {
-        let mut view =
-            TetherWindow::loading(window, cx, View::Plugin("group-split".into()), false);
-        view.sync_plugin_catalog(catalog, cx);
+        let mut view = TetherWindow::loading(window, cx, View::Plugin("group-split".into()), false);
+        view.sync_plugin_catalog(catalog, window, cx);
         view
     });
     let mut visual = VisualTestContext::from_window(window.into(), cx);
@@ -3390,4 +3701,202 @@ hide_host_header = true
     assert!(input.left() >= viewport.left() + px(244.));
     assert!(input.bottom() <= viewport.bottom());
     assert!(input.bottom() >= viewport.bottom() - px(40.));
+}
+
+#[gpui_kit::test]
+fn model_picker_keeps_overlay_panel_open_and_dispatches_atomic_selection(cx: &mut TestAppContext) {
+    use crate::ui::new_session::tests::{add_test_speed_tiers, TestRunner};
+    use std::sync::mpsc;
+
+    let directory = tempfile::tempdir().unwrap();
+    let plugin = directory.path().join("picker");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "picker"
+name = "选择器测试"
+version = "1"
+entry = "python3 main.py"
+slots = ["main_view", "right_panel"]
+[entries.rail]
+icon = "blocks"
+label = "选择器测试"
+target = "main_view"
+sidebar_mode = "none"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("main.py"),
+        r#"
+import json, sys
+
+def render(slot, root):
+    print(json.dumps({"event":"ui.render","params":{"slot":slot,"root":root}}), flush=True)
+
+def panel(revision):
+    render("right_panel", {"kind":"column","children":[
+        {"kind":"text","value":f"选择回传 {revision}"},
+        {"kind":"model_picker","key":"picker","action_id":"pick","full_width":True,
+         "allow_default":True,"runner_id":"test-runner","model":"test-model",
+         "thinking_level":"high","service_tier":"default","payload":{
+            "member_id":"member-1","runner_id":"old","model":"old",
+            "thinking_level":"old","service_tier":"old"
+         }}
+    ]})
+
+revision = 0
+for line in sys.stdin:
+    frame = json.loads(line)
+    event = frame.get("event")
+    if event == "host.init":
+        render("main_view", {"kind":"text","value":"选择器测试已就绪"})
+        panel(revision)
+    elif event == "ui.action":
+        with open("selection.jsonl", "a", encoding="utf-8") as out:
+            print(json.dumps(frame["params"]), file=out)
+        revision += 1
+        panel(revision)
+    elif event == "host.shutdown":
+        break
+"#,
+    )
+    .unwrap();
+
+    let handle = start_panel_fixture(cx, directory.path(), View::Plugin("picker".into()));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.simulate_resize(size(px(820.), px(520.)));
+    wait_for_plugin_text(&mut visual, "选择器测试已就绪");
+    handle
+        .update(&mut visual, |view, window, cx| {
+            let mut runner = TestRunner(mpsc::channel().0).detect();
+            runner
+                .model_display_names
+                .insert("test-model".into(), "测试模型".into());
+            add_test_speed_tiers(&mut runner);
+            runner.default_model = Some("default-model".into());
+            runner.detected_models.push("default-model".into());
+            runner
+                .model_thinking_levels
+                .insert("default-model".into(), vec!["low".into()]);
+            let mut default_tiers = runner.service_tiers.clone();
+            default_tiers.push(tether_core::ServiceTierOption {
+                id: "ultrafast".into(),
+                label: "Ultrafast".into(),
+                description: None,
+            });
+            runner
+                .model_service_tiers
+                .insert("default-model".into(), default_tiers);
+            view.state.runners = vec![
+                runner.clone(),
+                RunnerInfo {
+                    id: "second-runner".into(),
+                    display_name: "另一个执行器".into(),
+                    ..runner
+                },
+            ];
+            assert_eq!(
+                view.effective_right_panel_mode(window),
+                RightPanelMode::Overlay
+            );
+            assert!(view.set_plugin_panel_open(true, cx));
+        })
+        .unwrap();
+    wait_for_plugin_text(&mut visual, "选择回传 0");
+    let panel = visual.debug_bounds("plugin-right-panel").unwrap();
+    let capsule = visual.debug_bounds("model-picker").unwrap();
+    assert_eq!(capsule.size.width, panel.size.width - px(25.));
+    click(&mut visual, "model-picker");
+    let popup = visual.debug_bounds("model-picker-menu").unwrap();
+    let models = visual.debug_bounds("model-picker-models").unwrap();
+    let options = visual.debug_bounds("model-picker-options").unwrap();
+    let runners = visual.debug_bounds("model-picker-runners").unwrap();
+    assert!(popup.left() >= px(8.) && popup.right() <= px(812.));
+    assert!(options.right() <= models.left() && models.right() <= runners.left());
+    let speed = visual.debug_bounds("model-picker-speed:priority").unwrap();
+    assert!(!panel.contains(&speed.center()));
+
+    click(&mut visual, "model-picker-speed:priority");
+    wait_for_plugin_text(&mut visual, "选择回传 1");
+    assert!(visual.debug_bounds("model-picker-menu").is_some());
+    handle
+        .read_with(&visual, |view, _| {
+            let widget = &view.plugins.cards["picker"].widgets
+                [&super::Surface::Slot(PluginSlot::RightPanel)]
+                .model_pickers["key/picker"];
+            assert_eq!(
+                widget.optimistic.as_ref().unwrap().service_tier.as_deref(),
+                Some("priority")
+            );
+        })
+        .unwrap();
+
+    click(&mut visual, "model-picker-speed:");
+    wait_for_plugin_text(&mut visual, "选择回传 2");
+    assert!(visual.debug_bounds("model-picker-menu").is_some());
+    visual.simulate_keystrokes("escape");
+    assert!(visual.debug_bounds("model-picker-menu").is_none());
+    assert!(visual.debug_bounds("plugin-right-panel").is_some());
+
+    click(&mut visual, "model-picker");
+    click(&mut visual, "model-picker-thinking:");
+    wait_for_plugin_text(&mut visual, "选择回传 3");
+    assert!(visual.debug_bounds("model-picker-menu").is_none());
+    assert!(visual.debug_bounds("plugin-right-panel").is_some());
+
+    click(&mut visual, "model-picker");
+    click(&mut visual, "model-picker-model:");
+    wait_for_plugin_text(&mut visual, "选择回传 4");
+    assert!(visual.debug_bounds("model-picker-menu").is_none());
+    assert!(visual.debug_bounds("plugin-right-panel").is_some());
+
+    click(&mut visual, "model-picker");
+    assert!(visual.debug_bounds("model-picker-options").is_some());
+    assert!(visual.debug_bounds("model-picker-thinking:low").is_some());
+    assert!(visual.debug_bounds("model-picker-thinking:high").is_none());
+    assert!(visual
+        .debug_bounds("model-picker-speed:ultrafast")
+        .is_some());
+    click(&mut visual, "model-picker-speed:priority");
+    wait_for_plugin_text(&mut visual, "选择回传 5");
+    assert!(visual.debug_bounds("model-picker-menu").is_some());
+    click(&mut visual, "model-picker-thinking:low");
+    wait_for_plugin_text(&mut visual, "选择回传 6");
+    assert!(visual.debug_bounds("model-picker-menu").is_none());
+
+    click(&mut visual, "model-picker");
+    click(&mut visual, "model-picker-model:test-model");
+    wait_for_plugin_text(&mut visual, "选择回传 7");
+    click(&mut visual, "model-picker");
+    click(&mut visual, "model-picker-model:");
+    wait_for_plugin_text(&mut visual, "选择回传 8");
+    assert!(visual.debug_bounds("model-picker-menu").is_none());
+    assert!(visual.debug_bounds("plugin-right-panel").is_some());
+    let frames: Vec<serde_json::Value> = fs::read_to_string(plugin.join("selection.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let expected = [
+        (Some("test-model"), Some("high"), Some("priority")),
+        (Some("test-model"), Some("high"), None),
+        (Some("test-model"), None, None),
+        (None, None, None),
+        (None, None, Some("priority")),
+        (None, Some("low"), Some("priority")),
+        (Some("test-model"), Some("high"), Some("priority")),
+        (None, None, Some("priority")),
+    ]
+    .map(|(model, thinking_level, service_tier)| {
+        json!({
+            "action_id":"pick","source":"slot","slot":"right_panel","payload":{
+                "member_id":"member-1","runner_id":"test-runner","model":model,
+                "thinking_level":thinking_level,"service_tier":service_tier
+            }
+        })
+    });
+    assert_eq!(frames, expected);
 }

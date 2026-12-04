@@ -104,6 +104,7 @@ impl AgentRunner for AgyRunner {
             supports_images: self.supports_images(),
             supports_steer: false,
             brand: self.brand(),
+            ..RunnerInfo::default()
         }
     }
 

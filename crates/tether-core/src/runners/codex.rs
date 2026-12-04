@@ -1,12 +1,12 @@
-use super::{find_binary, shell_quote, ApprovalReplies, ModelOptions};
+use super::{find_binary, shell_quote, ApprovalReplies};
 use crate::{
     process::CliProcess, proxy::child_proxy_environment, storage::now_ms, AccountLimit,
     AccountPlan, AccountState, AgentRunner, ApprovalDecision, ApprovalOption, CancellationToken,
     ContextUsage, ImageAttachment, PermissionMode, RunnerAccountInfo, RunnerApprovalRequest,
     RunnerBrand, RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
     RunnerQuestionRequest, RunnerRequest, RunnerSlashCommand, RunnerSlashInvocation, RunnerSteer,
-    SessionEventKind, SessionUsage, TokenBreakdown, UserQuestion, UserQuestionOption,
-    UserQuestionResponse,
+    ServiceTierOption, SessionEventKind, SessionUsage, TokenBreakdown, UserQuestion,
+    UserQuestionOption, UserQuestionResponse,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -87,30 +87,17 @@ impl AgentRunner for CodexRunner {
 
     fn detect(&self) -> RunnerInfo {
         let binary_path = binary_path();
-        let directory = env::var_os("CODEX_HOME")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| env::home_dir().map(|home| home.join(".codex")));
-        let ModelOptions {
-            detected_models,
-            default_model,
-            default_thinking_level,
-            thinking_levels,
-            model_thinking_levels,
-        } = detect_options(directory.as_deref());
+        let directory = codex_home(None);
+        let models = binary_path.as_deref().and_then(read_models);
         RunnerInfo {
             id: self.id().into(),
             display_name: "Codex".into(),
             available: binary_path.is_some(),
             binary_path,
-            detected_models,
-            default_model,
-            default_thinking_level,
-            thinking_levels,
-            model_thinking_levels,
             supports_images: self.supports_images(),
             supports_steer: self.supports_steer(),
             brand: self.brand(),
+            ..detect_options(directory.as_deref(), models)
         }
     }
 
@@ -156,12 +143,26 @@ impl AgentRunner for CodexRunner {
 
     fn run_with_control(
         &self,
-        request: RunnerRequest,
+        mut request: RunnerRequest,
         control: &RunnerControl,
         emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
     ) -> Result<RunnerOutcome, RunnerError> {
         let cancellation = control.cancellation();
         let binary = binary_path().ok_or_else(|| RunnerError::BinaryNotFound(self.id().into()))?;
+        if request.external_session_id.is_some() && request.service_tier.is_none() {
+            // Codex 续接时会继承上轮的档位。显式恢复默认值，避免单轮覆盖留在原生线程上。
+            let directory = codex_home(request.env.get("CODEX_HOME"));
+            let config = CodexConfig::read(directory.as_deref());
+            request.service_tier = Some(
+                config
+                    .service_tier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or("default")
+                    .into(),
+            );
+        }
         let mut command = Command::new(binary);
         command
             .current_dir(&request.workspace_path)
@@ -208,85 +209,277 @@ fn binary_path() -> Option<PathBuf> {
     find_binary("codex", Some(PathBuf::from("/opt/homebrew/bin/codex")))
 }
 
-fn detect_options(directory: Option<&Path>) -> ModelOptions {
+fn codex_home(override_path: Option<&String>) -> Option<PathBuf> {
+    override_path
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("CODEX_HOME").map(PathBuf::from))
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| env::home_dir().map(|home| home.join(".codex")))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelPage {
+    data: Vec<CatalogModel>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CatalogModel {
+    #[serde(alias = "slug")]
+    model: String,
+    #[serde(alias = "displayName")]
+    display_name: Option<String>,
+    #[serde(default, alias = "isDefault")]
+    is_default: bool,
+    #[serde(alias = "defaultReasoningEffort")]
+    default_reasoning_level: Option<String>,
+    #[serde(alias = "supportedReasoningEfforts")]
+    supported_reasoning_levels: Option<Vec<ReasoningLevel>>,
+    #[serde(alias = "serviceTiers")]
+    service_tiers: Option<Vec<CatalogServiceTier>>,
+    #[serde(alias = "additionalSpeedTiers")]
+    additional_speed_tiers: Option<Vec<String>>,
+    #[serde(alias = "defaultServiceTier")]
+    default_service_tier: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReasoningLevel {
+    #[serde(alias = "reasoningEffort")]
+    effort: String,
+}
+
+#[derive(Deserialize)]
+struct CatalogServiceTier {
+    id: String,
+    name: String,
+    description: Option<String>,
+}
+
+fn read_models(binary: &Path) -> Option<Vec<CatalogModel>> {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let cancellation = CancellationToken::default();
+    let mut command = Command::new(binary);
+    command
+        .args(["app-server", "--listen", "stdio://"])
+        .envs(child_proxy_environment())
+        .stdin(Stdio::piped());
+    let mut process = CliProcess::spawn(command, &cancellation, Duration::ZERO).ok()??;
+    let stdout = process.stdout.take().expect("已配置 stdout 管道");
+    let input = process.stdin.as_mut().expect("已配置 stdin 管道");
+    let (send, output) = mpsc::sync_channel(16);
+    thread::Builder::new()
+        .spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok()?;
+    initialize(input).ok()?;
+    let mut models = Vec::new();
+    loop {
+        let line = output
+            .recv_timeout(deadline.checked_duration_since(Instant::now())?)
+            .ok()?
+            .ok()?;
+        let message: RpcMessage = serde_json::from_str(&line).ok()?;
+        let cursor = match message.id.as_ref().and_then(Value::as_str) {
+            Some("initialize") if message.error.is_none() => {
+                send_rpc(input, json!({"method": "initialized"})).ok()?;
+                None
+            }
+            Some("models") if message.error.is_none() => {
+                let page: ModelPage = serde_json::from_value(message.result).ok()?;
+                models.extend(page.data);
+                let Some(cursor) = page.next_cursor else {
+                    return Some(models);
+                };
+                Some(cursor)
+            }
+            Some("initialize" | "models") => return None,
+            _ => continue,
+        };
+        send_rpc(
+            input,
+            json!({"id":"models","method":"model/list","params":{"includeHidden":false,"cursor":cursor}}),
+        ).ok()?;
+    }
+}
+
+fn codex_service_tier(id: &str) -> &str {
+    match id {
+        "fast" => "priority",
+        id => id,
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct CodexConfig {
+    model: Option<String>,
+    model_reasoning_effort: Option<String>,
+    service_tier: Option<String>,
+}
+
+impl CodexConfig {
+    fn read(directory: Option<&Path>) -> Self {
+        directory
+            .and_then(|dir| fs::read_to_string(dir.join("config.toml")).ok())
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+}
+
+fn detect_options(directory: Option<&Path>, models: Option<Vec<CatalogModel>>) -> RunnerInfo {
     #[derive(Deserialize)]
     struct Cache {
-        models: Vec<Model>,
+        models: Vec<CatalogModel>,
     }
-    #[derive(Deserialize)]
-    struct Model {
-        slug: String,
-        default_reasoning_level: Option<String>,
-        supported_reasoning_levels: Option<Vec<ReasoningLevel>>,
-    }
-    #[derive(Deserialize)]
-    struct ReasoningLevel {
-        effort: String,
-    }
-    #[derive(Deserialize)]
-    struct Config {
-        model: Option<String>,
-        model_reasoning_effort: Option<String>,
-    }
-
-    let config = directory
-        .and_then(|dir| fs::read_to_string(dir.join("config.toml")).ok())
-        .and_then(|text| toml::from_str::<Config>(&text).ok());
-    let (mut default_model, mut default_thinking_level) = config
-        .map(|config| {
-            (
-                config.model.filter(|value| !value.trim().is_empty()),
-                config
-                    .model_reasoning_effort
-                    .filter(|value| !value.trim().is_empty()),
-            )
-        })
-        .unwrap_or_default();
-    let mut detected_models = Vec::new();
-    let mut thinking_levels = Vec::new();
-    let mut model_thinking_levels = BTreeMap::<_, Vec<_>>::new();
-    if let Some(cache) = directory
-        .and_then(|dir| fs::read(dir.join("models_cache.json")).ok())
-        .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
-    {
-        for model in cache.models {
-            if model.slug.trim().is_empty() {
+    let config = CodexConfig::read(directory);
+    let configured_model = config
+        .model
+        .as_deref()
+        .filter(|model| !model.trim().is_empty());
+    let read_cache = || {
+        let bytes = fs::read(directory?.join("models_cache.json")).ok()?;
+        Some(serde_json::from_slice::<Cache>(&bytes).ok()?.models)
+    };
+    let (models, uncatalogued_model) =
+        match models.filter(|models| models.iter().any(|model| !model.model.trim().is_empty())) {
+            Some(mut models) => {
+                let missing = configured_model
+                    .filter(|name| !models.iter().any(|model| model.model == *name));
+                if let Some(cached) = missing
+                    .and_then(|name| read_cache()?.into_iter().find(|model| model.model == name))
+                {
+                    models.push(cached);
+                    (models, None)
+                } else {
+                    (models, missing)
+                }
+            }
+            None => (read_cache().unwrap_or_default(), None),
+        };
+    let default_model = configured_model.map(str::to_owned).or_else(|| {
+        let mut visible = models.iter().filter(|model| !model.model.trim().is_empty());
+        visible
+            .clone()
+            .find(|model| model.is_default)
+            .or_else(|| visible.next())
+            .map(|model| model.model.clone())
+    });
+    let mut info = RunnerInfo {
+        default_model,
+        default_thinking_level: config
+            .model_reasoning_effort
+            .as_deref()
+            .filter(|level| !level.trim().is_empty())
+            .map(str::to_owned),
+        ..RunnerInfo::default()
+    };
+    for model in models {
+        let slug = model.model;
+        if slug.trim().is_empty() {
+            continue;
+        }
+        if info.default_model.as_deref() == Some(&slug) && info.default_thinking_level.is_none() {
+            info.default_thinking_level = model
+                .default_reasoning_level
+                .filter(|level| !level.trim().is_empty());
+        }
+        if let Some(name) = model.display_name.filter(|name| !name.trim().is_empty()) {
+            info.model_display_names.insert(slug.clone(), name);
+        }
+        let entry = info.model_thinking_levels.entry(slug.clone());
+        if let Entry::Vacant(entry) = &entry {
+            info.detected_models.push(entry.key().clone());
+        }
+        let levels = entry.or_default();
+        for level in model.supported_reasoning_levels.into_iter().flatten() {
+            if level.effort.trim().is_empty() || levels.contains(&level.effort) {
                 continue;
             }
-            if default_model.get_or_insert_with(|| model.slug.clone()) == &model.slug
-                && default_thinking_level.is_none()
+            if !info.thinking_levels.contains(&level.effort) {
+                info.thinking_levels.push(level.effort.clone());
+            }
+            levels.push(level.effort);
+        }
+        let mut tiers = vec![ServiceTierOption {
+            id: "default".into(),
+            label: "标准".into(),
+            description: Some("默认速度与用量".into()),
+        }];
+        for tier in model
+            .service_tiers
+            .into_iter()
+            .flatten()
+            .map(|tier| ServiceTierOption {
+                id: tier.id,
+                label: tier.name,
+                description: tier.description,
+            })
+            .chain(
+                model
+                    .additional_speed_tiers
+                    .into_iter()
+                    .flatten()
+                    .map(|id| ServiceTierOption {
+                        label: if id == "fast" {
+                            "Fast".into()
+                        } else {
+                            id.clone()
+                        },
+                        id: codex_service_tier(&id).into(),
+                        description: None,
+                    }),
+            )
+        {
+            let id = tier.id.trim();
+            if !id.is_empty()
+                && !tiers
+                    .iter()
+                    .any(|tier| codex_service_tier(&tier.id) == codex_service_tier(id))
             {
-                default_thinking_level = model
-                    .default_reasoning_level
-                    .filter(|value| !value.trim().is_empty());
-            }
-            let entry = model_thinking_levels.entry(model.slug);
-            if let Entry::Vacant(entry) = &entry {
-                detected_models.push(entry.key().clone());
-            }
-            let levels = entry.or_default();
-            for level in model.supported_reasoning_levels.into_iter().flatten() {
-                if level.effort.trim().is_empty() || levels.contains(&level.effort) {
-                    continue;
-                }
-                if !thinking_levels.contains(&level.effort) {
-                    thinking_levels.push(level.effort.clone());
-                }
-                levels.push(level.effort);
+                tiers.push(ServiceTierOption {
+                    id: id.into(),
+                    ..tier
+                });
             }
         }
+        if tiers.len() > 1 {
+            let default = config
+                .service_tier
+                .as_deref()
+                .into_iter()
+                .chain(model.default_service_tier.as_deref())
+                .map(|id| codex_service_tier(id.trim()))
+                .find_map(|id| tiers.iter().find(|tier| codex_service_tier(&tier.id) == id))
+                .unwrap_or(&tiers[0]);
+            info.model_default_service_tiers
+                .insert(slug.clone(), default.id.clone());
+            info.model_service_tiers.insert(slug, tiers);
+        }
     }
-    if detected_models.is_empty() {
-        detected_models.extend(default_model.iter().cloned());
-        thinking_levels = ["low", "medium", "high", "xhigh"].map(String::from).into();
+    let added_model = if info.detected_models.is_empty() {
+        info.default_model.as_deref()
+    } else {
+        uncatalogued_model
+    };
+    info.detected_models.extend(added_model.map(str::to_owned));
+    // 没有专属元数据时，沿用目录汇总的通用思考档位。
+    if info.thinking_levels.is_empty()
+        && (info.model_thinking_levels.is_empty() || uncatalogued_model.is_some())
+    {
+        info.thinking_levels = ["low", "medium", "high", "xhigh"].map(String::from).into();
     }
-    ModelOptions {
-        detected_models,
-        default_model,
-        default_thinking_level,
-        thinking_levels,
-        model_thinking_levels,
-    }
+    info.default_service_tier = info
+        .default_model
+        .as_ref()
+        .and_then(|id| info.model_default_service_tiers.get(id))
+        .cloned();
+    info
 }
 
 #[derive(Default)]
@@ -924,10 +1117,15 @@ fn drive_server(
                         let thinking_level = response
                             .reasoning_effort
                             .filter(|value| !value.trim().is_empty());
-                        if model.is_some() || thinking_level.is_some() {
+                        let service_tier = response
+                            .service_tier
+                            .filter(|value| !value.trim().is_empty())
+                            .map(|id| codex_service_tier(id.trim()).to_owned());
+                        if model.is_some() || thinking_level.is_some() || service_tier.is_some() {
                             emit(RunnerEvent::ResolvedOptions {
                                 model: model.clone(),
                                 thinking_level,
+                                service_tier,
                             })?;
                         }
                         if cancellation.is_cancelled() {
@@ -1236,12 +1434,16 @@ fn thread_request(request: &RunnerRequest, cwd: &str) -> Value {
         PermissionMode::CliDefault => None,
         PermissionMode::ReadOnly => Some("read-only"),
         PermissionMode::AutoExecute => Some("workspace-write"),
+        PermissionMode::FullAccess => Some("danger-full-access"),
     };
     let mut params = json!({
         "cwd": cwd,
         "model": request.model,
         "config": {"features": {"default_mode_request_user_input": true}},
     });
+    if let Some(service_tier) = request.service_tier.as_deref() {
+        params["serviceTier"] = json!(codex_service_tier(service_tier));
+    }
     if let Some(sandbox) = sandbox {
         params["approvalPolicy"] = json!("never");
         params["sandbox"] = json!(sandbox);
@@ -1281,6 +1483,7 @@ fn turn_request(request: &RunnerRequest, cwd: &str, thread_id: &str) -> Value {
             "excludeTmpdirEnvVar": false,
             "excludeSlashTmp": false
         })),
+        PermissionMode::FullAccess => Some(json!({"type": "dangerFullAccess"})),
     };
     let mut params = json!({
         "threadId": thread_id,
@@ -1288,6 +1491,9 @@ fn turn_request(request: &RunnerRequest, cwd: &str, thread_id: &str) -> Value {
         "cwd": cwd,
         "effort": request.thinking_level,
     });
+    if let Some(service_tier) = request.service_tier.as_deref() {
+        params["serviceTier"] = json!(codex_service_tier(service_tier));
+    }
     if let Some(sandbox) = sandbox {
         params["approvalPolicy"] = json!("never");
         params["sandboxPolicy"] = sandbox;
@@ -1317,6 +1523,7 @@ struct ThreadResponse {
     thread: ResourceId,
     model: Option<String>,
     reasoning_effort: Option<String>,
+    service_tier: Option<String>,
 }
 
 #[derive(Deserialize)]

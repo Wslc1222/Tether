@@ -186,7 +186,7 @@ fn streams_app_server_events_and_sends_read_only_turn_parameters() {
     );
     assert!(matches!(&events[..], [
         RunnerEvent::ExternalSessionId(id),
-        RunnerEvent::ResolvedOptions { model: Some(model), thinking_level: Some(level) },
+        RunnerEvent::ResolvedOptions { model: Some(model), thinking_level: Some(level), .. },
         RunnerEvent::Progress(SessionEventKind::ThoughtDelta { text: thought }),
         RunnerEvent::Progress(SessionEventKind::ToolCall { ok: None, .. }),
         RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name, summary, ok: Some(true) }),
@@ -224,13 +224,32 @@ fn streams_app_server_events_and_sends_read_only_turn_parameters() {
 }
 
 #[test]
+fn full_access_sends_danger_full_access_without_approval() {
+    let mut request = request();
+    request.permission_mode = PermissionMode::FullAccess;
+    let thread = thread_request(&request, "/work");
+    assert_eq!(thread["method"], "thread/start");
+    assert_eq!(thread["params"]["sandbox"], "danger-full-access");
+    assert_eq!(thread["params"]["approvalPolicy"], "never");
+
+    let turn = turn_request(&request, "/work", "thread");
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(
+        turn["params"]["sandboxPolicy"],
+        json!({"type": "dangerFullAccess"})
+    );
+    assert_eq!(turn["params"]["approvalPolicy"], "never");
+}
+
+#[test]
 fn resumes_existing_thread_without_history_payload_and_reports_file_changes() {
     let mut request = request();
     request.external_session_id = Some("existing".into());
+    request.service_tier = Some("default".into());
     request.permission_mode = PermissionMode::AutoExecute;
     let output = r#"
 {"id":"initialize","result":{}}
-{"id":"thread","result":{"thread":{"id":"existing","turns":[]},"model":" ","reasoningEffort":"medium"}}
+{"id":"thread","result":{"thread":{"id":"existing","turns":[]},"model":" ","reasoningEffort":"medium","serviceTier":"default"}}
 {"id":"turn","result":{"turn":{"id":"t","status":"inProgress"}}}
 {"id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"existing","turnId":"t","itemId":"p"}}
 {"method":"item/completed","params":{"threadId":"existing","turnId":"t","item":{"id":"p","type":"fileChange","status":"completed","changes":[{"path":"src/main.rs","diff":"+fn example() {}"}]}}}
@@ -248,9 +267,10 @@ fn resumes_existing_thread_without_history_payload_and_reports_file_changes() {
             if let RunnerEvent::ResolvedOptions {
                 model,
                 thinking_level,
+                service_tier,
             } = event
             {
-                options = Some((model, thinking_level));
+                options = Some((model, thinking_level, service_tier));
             }
             Ok(())
         },
@@ -260,7 +280,10 @@ fn resumes_existing_thread_without_history_payload_and_reports_file_changes() {
         matches!(outcome, RunnerOutcome::Completed { changed_files, .. }
         if changed_files == ["src/main.rs"])
     );
-    assert_eq!(options, Some((None, Some("medium".into()))));
+    assert_eq!(
+        options,
+        Some((None, Some("medium".into()), Some("default".into())))
+    );
     let rpc: Vec<Value> = messages
         .lines()
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
@@ -268,6 +291,8 @@ fn resumes_existing_thread_without_history_payload_and_reports_file_changes() {
     assert_eq!(rpc[2]["method"], "thread/resume");
     assert_eq!(rpc[2]["params"]["threadId"], "existing");
     assert_eq!(rpc[2]["params"]["excludeTurns"], true);
+    assert_eq!(rpc[2]["params"]["serviceTier"], "default");
+    assert_eq!(rpc[3]["params"]["serviceTier"], "default");
     assert_eq!(rpc[2]["params"]["sandbox"], "workspace-write");
     assert_eq!(
         rpc[2]["params"]["config"]["features"]["default_mode_request_user_input"],
@@ -688,8 +713,8 @@ fn detects_cached_models_and_their_reasoning_levels() {
     let directory = tempfile::tempdir().unwrap();
     let path = Some(directory.path());
     let fallback = ["low", "medium", "high", "xhigh"];
-    assert_eq!(detect_options(None).thinking_levels, fallback);
-    let options = detect_options(path);
+    assert_eq!(detect_options(None, None).thinking_levels, fallback);
+    let options = detect_options(path, None);
     assert!(options.detected_models.is_empty());
     assert!(options.model_thinking_levels.is_empty());
     assert_eq!(options.thinking_levels, fallback);
@@ -700,13 +725,13 @@ fn detects_cached_models_and_their_reasoning_levels() {
         "model = 'config-model' # local default\n[profiles.other]\nmodel = 'ignored'",
     )
     .unwrap();
-    assert_eq!(detect_options(path).detected_models, ["config-model"]);
+    assert_eq!(detect_options(path, None).detected_models, ["config-model"]);
     fs::write(
         &cache,
         r#"{"models":[{"slug":"cached-one","display_name":"Test"},{"slug":"cached-two","supported_reasoning_levels":null}]}"#,
     )
     .unwrap();
-    let options = detect_options(path);
+    let options = detect_options(path, None);
     assert_eq!(options.detected_models, ["cached-one", "cached-two"]);
     assert!(options.model_thinking_levels["cached-one"].is_empty());
     assert!(options.model_thinking_levels["cached-two"].is_empty());
@@ -716,7 +741,7 @@ fn detects_cached_models_and_their_reasoning_levels() {
         {"slug":"cached-two","supported_reasoning_levels":[{"effort":"low"},{"effort":"ultra"},{"effort":""}]},
         {"slug":"fixed","supported_reasoning_levels":[]}
     ]}"#).unwrap();
-    let options = detect_options(path);
+    let options = detect_options(path, None);
     assert_eq!(
         options.detected_models,
         ["cached-one", "cached-two", "fixed"]
@@ -729,7 +754,7 @@ fn detects_cached_models_and_their_reasoning_levels() {
     assert!(options.model_thinking_levels["fixed"].is_empty());
     assert_eq!(options.thinking_levels, ["high", "low", "ultra"]);
     fs::write(&cache, "invalid JSON").unwrap();
-    let options = detect_options(path);
+    let options = detect_options(path, None);
     assert_eq!(options.detected_models, ["config-model"]);
     assert!(options.model_thinking_levels.is_empty());
     assert_eq!(options.thinking_levels, fallback);
@@ -744,27 +769,163 @@ fn detects_configured_defaults_and_falls_back_to_the_matching_cached_model() {
         directory.path().join("models_cache.json"),
         r#"{"models":[
             {"slug":"first","default_reasoning_level":"medium"},
-            {"slug":"second","default_reasoning_level":"high"}
+            {"slug":"second","default_reasoning_level":"high","display_name":"第二个模型",
+             "additional_speed_tiers":["fast","ultrafast"],
+             "service_tiers":[{"id":"priority","name":"Fast","description":"更快"}],
+             "default_service_tier":"ultrafast"}
         ]}"#,
     )
     .unwrap();
-    let options = detect_options(path);
+    let options = detect_options(path, None);
     assert_eq!(options.default_model.as_deref(), Some("first"));
     assert_eq!(options.default_thinking_level.as_deref(), Some("medium"));
 
     fs::write(&config, "model = 'second'").unwrap();
-    let options = detect_options(path);
+    let options = detect_options(path, None);
     assert_eq!(options.default_model.as_deref(), Some("second"));
     assert_eq!(options.default_thinking_level.as_deref(), Some("high"));
+    assert_eq!(options.model_display_name("second"), "第二个模型");
+    assert_eq!(options.default_service_tier_for(None), Some("ultrafast"));
+    assert!(options.service_tiers_for(Some("first")).is_empty());
+    let [standard, fast, ultrafast] = options.service_tiers_for(None) else {
+        panic!("标准档位在前，缓存提供的档位按 ID 去重");
+    };
+    assert_eq!(standard.id, "default");
+    assert_eq!(fast.id, "priority");
+    assert_eq!(fast.description.as_deref(), Some("更快"));
+    assert_eq!(ultrafast.id, "ultrafast");
 
     fs::write(
         &config,
-        "model = 'second'\nmodel_reasoning_effort = 'xhigh'",
+        "model = 'second'\nmodel_reasoning_effort = 'xhigh'\nservice_tier = 'fast'",
     )
     .unwrap();
-    let options = detect_options(path);
+    let options = detect_options(path, None);
     assert_eq!(options.default_model.as_deref(), Some("second"));
     assert_eq!(options.default_thinking_level.as_deref(), Some("xhigh"));
+    assert_eq!(options.default_service_tier_for(None), Some("priority"));
+}
+
+#[test]
+fn app_server_catalog_replaces_stale_cache_and_keeps_config_defaults() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(
+        directory.path().join("config.toml"),
+        "service_tier = 'default'",
+    )
+    .unwrap();
+    fs::write(
+        directory.path().join("models_cache.json"),
+        r#"{"models":[{"slug":"stale"},{"slug":"cached-default","is_default":true}]}"#,
+    )
+    .unwrap();
+    // Codex 0.172.0 model/list 的本机响应，保留与目录解析有关的字段及档位。
+    let response = r#"{"id":"models","result":{"data":[
+        {"id":"gpt-6-sol","model":"gpt-6-sol","displayName":"GPT-6-Sol","isDefault":false,
+         "defaultReasoningEffort":"medium","supportedReasoningEfforts":[
+             {"reasoningEffort":"low","description":"Fast responses with lighter reasoning"},
+             {"reasoningEffort":"medium","description":"Balances speed and reasoning depth for everyday tasks"}],
+         "additionalSpeedTiers":["fast"],"serviceTiers":[{"id":"priority","name":"Fast","description":"1.5x speed"}],
+         "defaultServiceTier":"priority"},
+        {"id":"gpt-6.2-sol","model":"gpt-6.2-sol","displayName":"GPT-6.2-Sol","isDefault":true,
+         "defaultReasoningEffort":"low","supportedReasoningEfforts":[
+             {"reasoningEffort":"low","description":"Fast responses with lighter reasoning"}],
+         "additionalSpeedTiers":["fast"],"serviceTiers":[{"id":"priority","name":"Fast","description":"2x speed, increased usage"}],
+         "defaultServiceTier":null}
+    ],"nextCursor":null}}"#;
+    let live = || {
+        let frame: RpcMessage = serde_json::from_str(response).unwrap();
+        serde_json::from_value::<ModelPage>(frame.result)
+            .unwrap()
+            .data
+    };
+    let path = Some(directory.path());
+    let from_catalog = detect_options(None, Some(live()));
+    assert_eq!(
+        from_catalog.default_service_tier_for(Some("gpt-6-sol")),
+        Some("priority")
+    );
+    let options = detect_options(path, Some(live()));
+    assert_eq!(options.detected_models, ["gpt-6-sol", "gpt-6.2-sol"]);
+    assert_eq!(options.default_model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(options.default_thinking_level.as_deref(), Some("low"));
+    assert_eq!(
+        options.thinking_levels_for(Some("gpt-6-sol")),
+        ["low", "medium"]
+    );
+    assert_eq!(
+        options.default_service_tier_for(Some("gpt-6-sol")),
+        Some("default")
+    );
+    assert_eq!(options.model_display_name("gpt-6.2-sol"), "GPT-6.2-Sol");
+    let [standard, fast] = options.service_tiers_for(None) else {
+        panic!("目录中两个 Fast 字段应合并为一项");
+    };
+    assert_eq!(standard.id, "default");
+    assert_eq!(fast.id, "priority");
+    assert_eq!(
+        fast.description.as_deref(),
+        Some("2x speed, increased usage")
+    );
+    let fallback = detect_options(path, None);
+    assert_eq!(fallback.default_model.as_deref(), Some("cached-default"));
+}
+
+#[test]
+fn app_server_catalog_accepts_legacy_additional_speed_tiers() {
+    let page: ModelPage = serde_json::from_str(
+        r#"{"data":[
+        {"model":"legacy","additionalSpeedTiers":["fast"],"defaultServiceTier":"priority"}
+    ]}"#,
+    )
+    .unwrap();
+    let options = detect_options(None, Some(page.data));
+    let [standard, fast] = options.service_tiers_for(None) else {
+        panic!("只提供旧档位字段时也应启用标准和 Fast");
+    };
+    assert_eq!(standard.id, "default");
+    assert_eq!(fast.id, "priority");
+    assert_eq!(fast.label, "Fast");
+    assert_eq!(options.default_service_tier_for(None), Some("priority"));
+}
+
+#[test]
+fn live_catalog_includes_configured_custom_model_with_or_without_cached_metadata() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = Some(directory.path());
+    fs::write(directory.path().join("config.toml"), "model = 'custom'").unwrap();
+    let live = || {
+        serde_json::from_str(
+            r#"[
+        {"model":"live","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}
+    ]"#,
+        )
+        .unwrap()
+    };
+    let cache = directory.path().join("models_cache.json");
+    fs::write(
+        &cache,
+        r#"{"models":[
+            {"slug":"stale"},
+            {"slug":"custom","display_name":"本地模型","default_reasoning_level":"high",
+             "supported_reasoning_levels":[{"effort":"high"}],"additional_speed_tiers":["fast"]}
+        ]}"#,
+    )
+    .unwrap();
+    let options = detect_options(path, Some(live()));
+    assert_eq!(options.detected_models, ["live", "custom"]);
+    assert_eq!(options.default_model.as_deref(), Some("custom"));
+    assert_eq!(options.model_display_name("custom"), "本地模型");
+    assert_eq!(options.thinking_levels_for(None), ["high"]);
+    assert_eq!(options.default_thinking_level_for(None), Some("high"));
+    assert_eq!(options.service_tiers_for(None)[1].id, "priority");
+
+    fs::remove_file(cache).unwrap();
+    let options = detect_options(path, Some(live()));
+    assert_eq!(options.detected_models, ["live", "custom"]);
+    assert_eq!(options.default_model.as_deref(), Some("custom"));
+    assert_eq!(options.thinking_levels_for(None), ["medium"]);
+    assert!(options.service_tiers_for(None).is_empty());
 }
 
 #[test]

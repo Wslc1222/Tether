@@ -275,6 +275,7 @@ impl ConsoleState {
         conversation_visible: bool,
     ) -> Result<bool, RuntimeError> {
         match event {
+            RuntimeEvent::PermissionModeUpdated { .. } => {}
             RuntimeEvent::RunnerListUpdated(runners) => {
                 for runner in &runners {
                     if let Some(brand) = &runner.brand {

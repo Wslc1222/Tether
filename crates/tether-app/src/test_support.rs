@@ -35,6 +35,7 @@ impl AgentRunner for QuestionRunner {
             supports_images: false,
             supports_steer: false,
             brand: None,
+            ..RunnerInfo::default()
         }
     }
 

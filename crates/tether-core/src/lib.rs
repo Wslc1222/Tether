@@ -18,12 +18,11 @@ pub mod workspace;
 pub use bus::{EventBus, RuntimeEvent};
 pub use event::{ImageAttachment, SessionEvent, SessionEventKind, SessionEventsPage};
 pub use runner::{
-    slash_completion_range,
-    AgentRunner, ApprovalDecision, ApprovalOption, CancellationToken, PendingApproval,
-    PendingUserQuestion, PermissionMode, RunnerApprovalRequest, RunnerBrand, RunnerControl,
-    RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerQuestionRequest, RunnerRequest,
-    RunnerSlashCommand, RunnerSlashCommandKind, RunnerSlashInvocation, RunnerSteer, UserQuestion,
-    UserQuestionAnswer, UserQuestionOption, UserQuestionResponse,
+    slash_completion_range, AgentRunner, ApprovalDecision, ApprovalOption, CancellationToken,
+    PendingApproval, PendingUserQuestion, PermissionMode, RunnerApprovalRequest, RunnerBrand,
+    RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerQuestionRequest,
+    RunnerRequest, RunnerSlashCommand, RunnerSlashCommandKind, RunnerSlashInvocation, RunnerSteer,
+    ServiceTierOption, UserQuestion, UserQuestionAnswer, UserQuestionOption, UserQuestionResponse,
 };
 pub use runtime::{
     FollowUpMode, FollowUpOutcome, QueuedPrompt, RuntimeError, SessionUpdate, TetherRuntime,

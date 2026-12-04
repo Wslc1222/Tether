@@ -2,13 +2,19 @@
 
 from datetime import datetime
 
-from store import execution_key, execution_name
+from store import execution_key, execution_name, same_member_selection
 from zlib import crc32
 
 
 COMPOSER_KEY = "composer_input"
-DEFAULT_OPTION = "__runner_default__"
 IDENTITY_TONES = ("info", "accent", "success", "brain")
+PERMISSION_PRESENTATION = {
+    "read_only": ("只读", "muted"),
+    None: ("跟随全局", "muted"),
+    "auto_execute": ("工作区自动", "info"),
+    "full_access": ("完全访问", "warning"),
+    "cli_default": ("跟随 CLI", "muted"),
+}
 
 
 def _text(value, style=None, tone=None, **props):
@@ -20,12 +26,12 @@ def _text(value, style=None, tone=None, **props):
     return node
 
 
-def _button(label, action_id=None, *, payload=None, icon=None, **props):
+def _button(label, action_id=None, *, payload=None, icon=None, icon_only=True, **props):
     node = {"kind": "button", "label": label, **props}
     if action_id is not None:
         node["action_id"] = action_id
     if icon is not None:
-        node.update(icon=icon, icon_only=True, tooltip=label)
+        node.update(icon=icon, icon_only=icon_only, tooltip=label)
     if payload is not None:
         node["payload"] = payload
     return node
@@ -40,8 +46,15 @@ def _preview(content, limit=100):
     return line if len(line) <= limit else f"{line[:limit - 1]}…"
 
 
-def _message_preview(message, limit=100):
+def _display_content(message):
     content = message["content"]
+    if message["sender_type"] == "system" and content.startswith("新话题："):
+        return "开启新话题"
+    return content
+
+
+def _message_preview(message, limit=100):
+    content = _display_content(message)
     return _preview(f"[图片] {content}" if message.get("images") else content, limit=limit)
 
 
@@ -85,7 +98,7 @@ def _member_tone(member, sender_type="member"):
     return IDENTITY_TONES[member.get("sort_order", 0) % len(IDENTITY_TONES)]
 
 
-def build_left_sidebar(groups, workspaces, selected_group_id, active_group_ids):
+def build_left_sidebar(groups, workspaces, selected_group_id, active_group_ids, template_count):
     grouped = {}
     for group in groups:
         grouped.setdefault(group["workspace_id"], []).append(group)
@@ -160,6 +173,8 @@ def build_left_sidebar(groups, workspaces, selected_group_id, active_group_ids):
                 _text("群聊", "label"),
                 _button("新建群聊", "new_group", icon="plus", tone="ghost", size="xs"),
             ], key="sidebar-header", justify="between", wrap=False),
+            _button(f"成员模版 ({template_count})", "open_member_templates", icon="layers",
+                    icon_only=False, tone="ghost", size="xs", full_width=True),
             *sections,
         ],
     }
@@ -173,7 +188,7 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
     if sender_type == "system":
         return _row([
             {"kind": "box", "grow": True, "children": [{"kind": "divider"}]},
-            {"kind": "badge", "label": message["content"], "tone": "muted", "icon": "rotate-cw"},
+            {"kind": "badge", "label": _display_content(message), "tone": "muted", "icon": "rotate-cw"},
             {"kind": "box", "grow": True, "children": [{"kind": "divider"}]},
         ], key=key, align="center", gap="sm", wrap=False)
 
@@ -245,21 +260,12 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
 
     status = message["status"]
     tool_hint = message["tool_hint"]
-    header_actions = []
     if status == "streaming":
         waiting = member_state.get("status") == "waiting"
         metadata.append({
             "kind": "badge", "label": (member_state.get("status_hint") or "待审批") if waiting else "生成中",
             "tone": "warning" if waiting else "info", "dot": True,
         })
-        if sender_type == "member" and message.get("sender_id"):
-            payload = {**group_payload, "member_id": message["sender_id"]}
-            if message.get("instance_slot") is not None:
-                payload["instance_slot"] = message["instance_slot"]
-            header_actions.append(_button(
-                "停止", "stop_member", payload=payload,
-                icon="square", tone="ghost", size="xs",
-            ))
         if tool_hint:
             body.append(_text(f"› {_preview(tool_hint)}", "caption", "muted", truncate=True))
     if message["content"]:
@@ -282,7 +288,7 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
 
     return {
         "kind": "column", "key": key, "gap": "xs", "children": [
-            _row([_row(metadata, gap="xs", grow=True), *header_actions], justify="between", gap="xs", wrap=False),
+            _row(metadata, gap="xs"),
             *body,
         ],
     }
@@ -391,7 +397,7 @@ def _build_old_topic(
     topic, *, group_payload, members_by_id, references, member_states, adjacent_replies, today,
 ):
     topic_id = topic["id"]
-    title = topic.get("title") or f"话题 {topic['ordinal']}"
+    label = f"话题 {topic['ordinal']}"
     date_label = _format_date_label(topic.get("last_message_at_ms"), today)
     count_badge = {"kind": "badge", "label": f"{topic['message_count']} 条消息", "tone": "muted"}
     topic_payload = {**group_payload, "topic_id": topic_id}
@@ -401,11 +407,11 @@ def _build_old_topic(
             "kind": "box", "key": f"topic-bar-{topic_id}", "direction": "row",
             "align": "center", "justify": "between", "surface": "inset", "border": True,
             "radius": "md", "padding": "sm", "gap": "sm", "wrap": False,
-            "action_id": "toggle_topic", "payload": topic_payload, "tooltip": f"展开{title}",
+            "action_id": "toggle_topic", "payload": topic_payload, "tooltip": f"展开{label}",
             "children": [
                 _row([
                     {"kind": "icon", "name": "chevron-right", "tone": "muted", "size": 14},
-                    _text(title, "label", "muted", truncate=True),
+                    _text(label, "label", "muted", truncate=True),
                 ], gap="xs", grow=True, wrap=False),
                 _row(meta, gap="xs", wrap=False),
             ],
@@ -415,11 +421,11 @@ def _build_old_topic(
         {
             "kind": "box", "key": f"topic-bar-{topic_id}", "direction": "row",
             "align": "center", "justify": "between", "padding": "xs", "gap": "sm", "wrap": False,
-            "action_id": "toggle_topic", "payload": topic_payload, "tooltip": f"收起{title}",
+            "action_id": "toggle_topic", "payload": topic_payload, "tooltip": f"收起{label}",
             "children": [
                 _row([
                     {"kind": "icon", "name": "chevron-down", "tone": "muted", "size": 14},
-                    _text(title, "label", truncate=True),
+                    _text(label, "label", truncate=True),
                 ], gap="xs", grow=True, wrap=False),
                 _row([*meta, _text("收起", "caption", "muted")], gap="xs", wrap=False),
             ],
@@ -473,7 +479,6 @@ def _build_track_rail(group_payload, tracks, *, active_count, focused_track):
         "justify": "between", "padding": "xs", "radius": "md", "gap": "xs", "wrap": False,
         "surface": "accent" if all_selected else "surface",
         "border": not all_selected,
-        **({"accent_bar": True, "tone": "accent"} if all_selected else {}),
         "action_id": "focus_track", "payload": {**group_payload, "track_key": None},
         "children": [_text("全部群聊", "label", truncate=True), all_badge],
     }
@@ -482,7 +487,9 @@ def _build_track_rail(group_payload, tracks, *, active_count, focused_track):
     idle_tracks = [item for item in tracks if item["state"].get("status") not in {"running", "waiting"}]
     items = []
     if running_tracks:
-        items.append(_text(f"进行中 · {len(running_tracks)}", "caption", "muted"))
+        items.append({"kind": "box", "padding_x": "xs", "children": [
+            _text(f"进行中 · {len(running_tracks)}", "caption", "muted"),
+        ]})
         for track in running_tracks:
             key = track["key"]
             member = track["member"]
@@ -497,35 +504,27 @@ def _build_track_rail(group_payload, tracks, *, active_count, focused_track):
             meta = [_text(status_label, "caption", "warning" if waiting else "info", truncate=True)]
             if thinking:
                 meta.append({"kind": "badge", "label": thinking, "tone": "muted"})
-            stop_payload = {**group_payload, "member_id": member["id"]}
-            if slot is not None:
-                stop_payload["instance_slot"] = slot
             items.append({
-                "kind": "box", "key": f"track-{key}", "direction": "row", "align": "start",
-                "gap": "xs", "padding": "xs", "radius": "md", "wrap": False,
+                "kind": "box", "key": f"track-{key}", "gap": "xs", "padding": "xs", "radius": "md",
                 "surface": "accent" if selected else ("warning" if waiting else "surface"),
                 "border": not selected,
-                **({"accent_bar": True, "tone": "accent"} if selected else ({"tone": "warning"} if waiting else {})),
+                **({"tone": "warning"} if waiting and not selected else {}),
+                "action_id": "focus_track", "payload": {**group_payload, "track_key": key},
                 "children": [
-                    {
-                        "kind": "box", "grow": True, "gap": "xs",
-                        "action_id": "focus_track", "payload": {**group_payload, "track_key": key},
-                        "children": [
-                            _row([
-                                {"kind": "dot", "tone": "warning" if waiting else _member_tone(member), "size": 6},
-                                _text(name, "label", truncate=True),
-                            ], gap="xs", wrap=False),
-                            _row(meta, gap="xs", wrap=False),
-                            build_track_preview(key, latest, state),
-                        ],
-                    },
-                    _button("停止", "stop_member", payload=stop_payload, icon="square", tone="ghost", size="xs"),
+                    _row([
+                        {"kind": "dot", "tone": "warning" if waiting else _member_tone(member), "size": 6},
+                        _text(name, "label", truncate=True),
+                    ], gap="xs", wrap=False),
+                    _row(meta, gap="xs", wrap=False),
+                    build_track_preview(key, latest, state),
                 ],
             })
     if idle_tracks:
         if running_tracks:
             items.append({"kind": "divider"})
-        items.append(_text(f"最近会话 · {len(idle_tracks)}", "caption", "muted"))
+        items.append({"kind": "box", "padding_x": "xs", "children": [
+            _text(f"最近会话 · {len(idle_tracks)}", "caption", "muted"),
+        ]})
         for track in idle_tracks:
             key = track["key"]
             member = track["member"]
@@ -540,7 +539,7 @@ def _build_track_rail(group_payload, tracks, *, active_count, focused_track):
             )
             items.append({
                 "kind": "box", "key": f"track-{key}", "padding": "xs", "radius": "md", "gap": "xs",
-                **({"surface": "accent", "accent_bar": True, "tone": "accent"} if selected else {}),
+                **({"surface": "accent"} if selected else {}),
                 "action_id": "focus_track", "payload": {**group_payload, "track_key": key},
                 "children": [
                     _row([
@@ -613,7 +612,7 @@ def _build_focus_bar(group_payload, focused_track):
     ))
     return {
         "kind": "box", "key": "track-focus-bar", "direction": "row", "align": "center",
-        "justify": "between", "surface": "inset", "padding": "xs", "gap": "sm", "wrap": False,
+        "justify": "between", "surface": "inset", "padding_x": "md", "padding_y": "xs", "gap": "sm", "wrap": False,
         "children": [_row(left, gap="xs", grow=True, wrap=False), _row(actions, gap="xs", wrap=False)],
     }
 
@@ -635,7 +634,7 @@ def build_main_view(
                 "kind": "column", "align": "center", "gap": "sm", "children": [
                     _text("还没有群聊", "title"),
                     _button("新建群聊", "new_group", icon="plus", tone="primary"),
-                    _button("管理成员模版", "open_member_templates", tone="ghost", right_panel_trigger=True),
+                    _button("管理成员模版", "open_member_templates", tone="ghost"),
                 ],
             }],
         }
@@ -652,6 +651,7 @@ def build_main_view(
     ]
     active_count = len(active_members)
     focused_entry = next((item for item in tracks if item["key"] == focused_track), None) if focused_track else None
+    focused_busy = focused_entry is not None and focused_entry["state"].get("status") in {"running", "waiting"}
     overview = []
     if members:
         overview.append(_row([
@@ -680,19 +680,20 @@ def build_main_view(
         overview.append({"kind": "dot", "tone": "info", "size": 6})
         if active_count >= 2:
             overview.append(_text(f"{active_count} 位处理中", "caption", "info", truncate=True))
-        header_right.append(_button(
-            "全部停止" if active_count >= 2 else "停止", "stop_group", payload=group_payload,
-            icon="square", tone="danger", size="xs",
-        ))
+        if not focused_busy or active_count >= 2:
+            header_right.append(_button(
+                "全部停止" if active_count >= 2 else "停止", "stop_group", payload=group_payload,
+                icon="square", icon_only=active_count < 2, tone="danger", size="xs",
+            ))
     header_right.append({
         "kind": "box", "key": "member-overview", "direction": "row",
-        "align": "center", "gap": "xs", "surface": "inset", "radius": "full", "padding": "xs",
+        "align": "center", "gap": "xs", "surface": "inset", "radius": "full", "padding_x": "sm", "padding_y": "xs",
         "action_id": "toggle_right_panel", "payload": group_payload, "right_panel_trigger": True,
         "children": overview,
     })
     header = {
         "kind": "box", "key": "group-header", "direction": "row", "align": "center",
-        "justify": "between", "padding": "sm", "gap": "sm", "min_height": 44, "wrap": False,
+        "justify": "between", "height": 40, "padding_x": "md", "padding_y": "none", "gap": "sm", "wrap": False,
         "children": [header_left, _row(header_right, gap="xs", wrap=False)],
     }
 
@@ -819,26 +820,16 @@ def build_main_view(
             hint = state.get("status_hint") or ("待审批" if waiting else "生成中")
             slot = member.get("instance_slot")
             key = execution_key(member["id"], slot)
-            payload = {**group_payload, "member_id": member["id"]}
-            if slot is not None:
-                payload["instance_slot"] = slot
             activity.append({
                 "kind": "box", "key": f"concurrent-{key}",
                 "direction": "row", "align": "center",
                 "surface": "warning" if waiting else "inset", "border": True,
                 **({"tone": "warning"} if waiting else {}),
                 "radius": "full", "padding": "xs", "gap": "xs",
+                "action_id": "focus_track", "payload": {**group_payload, "track_key": key},
                 "children": [
-                    {
-                        "kind": "box", "direction": "row", "align": "center", "gap": "xs",
-                        "action_id": "focus_track", "payload": {**group_payload, "track_key": key},
-                        "children": [
-                            {"kind": "dot", "tone": _member_tone(member), "size": 6},
-                            _text(f"{execution_name(member, slot)} · {hint}", "caption", truncate=True),
-                        ],
-                    },
-                    _button("停止", "stop_member", payload=payload,
-                            icon="close", tone="ghost", size="xs"),
+                    {"kind": "dot", "tone": _member_tone(member), "size": 6},
+                    _text(f"{execution_name(member, slot)} · {hint}", "caption", truncate=True),
                 ],
             })
         composer_stack.append(_row(activity, key="concurrent-runners", gap="xs", wrap=True))
@@ -939,6 +930,7 @@ def build_main_view(
             "grow": True, "gap": "none", "wrap": False,
             "children": [
                 rail,
+                {"kind": "divider", "orientation": "vertical"},
                 {"kind": "column", "key": "chat-column", "grow": True, "gap": "none", "children": chat_column_children},
             ],
         }
@@ -973,6 +965,7 @@ def group_dialog(workspaces, workspace_id=None):
 
 
 UNAVAILABLE_MODEL_MESSAGE = "当前模型不可用，请选择可用模型或切换为默认值"
+UNAVAILABLE_SERVICE_TIER_MESSAGE = "所选模型不支持该速度档位，请选择可用档位或切换为默认值"
 
 
 def is_model_unavailable(runner, model):
@@ -991,6 +984,32 @@ def member_default_thinking_level(runner, model):
     return level if level in member_thinking_levels(runner, model) else None
 
 
+def member_service_tiers(runner, model):
+    return runner.get("model_service_tiers", {}).get(
+        model or runner.get("default_model"), runner.get("service_tiers", ()),
+    )
+
+
+def is_service_tier_unavailable(runner, model, service_tier):
+    return service_tier is not None and all(
+        option["id"] != service_tier for option in member_service_tiers(runner, model)
+    )
+
+
+def member_default_service_tier(runner, model):
+    options = member_service_tiers(runner, model)
+    return next((tier for tier in (
+        runner.get("model_default_service_tiers", {}).get(model or runner.get("default_model")),
+        runner.get("default_service_tier"),
+    ) if any(option["id"] == tier for option in options)), None)
+
+
+def _service_tier_label(runner, model, tier):
+    if tier is None or tier == member_default_service_tier(runner, model):
+        return None
+    return next((option["label"] for option in member_service_tiers(runner, model) if option["id"] == tier), None)
+
+
 def _field(label, control):
     return {
         "kind": "column", "gap": "xs",
@@ -998,33 +1017,18 @@ def _field(label, control):
     }
 
 
-def _build_member_form(group, form, runners, revision, member=None, state=None, *, template=False, templates=()):
+def _build_member_form(group, form, runners, revision, saved=None, state=None, *, template=False, templates=()):
     form_id = form.get("id")
     runner_id = form.get("runner_id")
     runner = runners.get(runner_id, {})
     available = bool(runner.get("available"))
     model = form.get("model")
-    same_runner_model = member is not None and (runner_id, model) == (member["runner_id"], member["model"])
-    same_config = same_runner_model and form["thinking_level"] == member["thinking_level"]
-    models = list(runner.get("detected_models", ()))
+    thinking_level = form.get("thinking_level")
+    service_tier = form.get("service_tier")
+    same_runner_model = saved is not None and (runner_id, model) == (saved["runner_id"], saved["model"])
+    same_config = same_member_selection(form, saved)
     missing_model = is_model_unavailable(runner, model)
-    if model and model not in models:
-        models.append(model)
-    runner_options = [
-        {"value": candidate["id"], "label": candidate["display_name"]}
-        for candidate in runners.values() if candidate["available"] or candidate["id"] == runner_id
-    ]
-    if runner_id and not runner:
-        runner_options.append({"value": runner_id, "label": f"{runner_id}（不可用）"})
-    runner_control = {
-        "kind": "segmented" if 0 < len(runner_options) <= 3 else "select",
-        "key": "mf_runner", "action_id": "mf_runner",
-        "options": runner_options, "selected": runner_id,
-    }
-    if runner_control["kind"] == "segmented":
-        runner_control["full_width"] = True
-    else:
-        runner_control["placeholder"] = "暂无可用执行器"
+    missing_service_tier = is_service_tier_unavailable(runner, model, service_tier)
     payload = {"group_id": group["id"]} if group and not template else {}
     if form_id and not template:
         payload["member_id"] = form_id
@@ -1041,10 +1045,11 @@ def _build_member_form(group, form, runners, revision, member=None, state=None, 
         _button("返回", cancel_action, payload=payload, icon="arrow-left",
                 tone="ghost", size="xs"),
     ], justify="between", wrap=False)]
-    if not template and not form_id and templates:
+    if not template and not form_id:
+        manage = _button("管理模版", "open_member_templates", tone="ghost", size="xs")
         fields.append({
             "kind": "column", "key": "member-template-picker", "gap": "xs", "children": [
-                _text("从模版选择", "label"),
+                _row([_text("从模版选择", "label"), manage], justify="between") if templates else manage,
                 _row([
                     _button(item["name"], "apply_member_template", tone="secondary", size="xs",
                             key=f"apply-template-{item['id']}", payload={**payload, "template_id": item["id"]})
@@ -1059,36 +1064,39 @@ def _build_member_form(group, form, runners, revision, member=None, state=None, 
         "value": form.get("display_name", ""),
         "action_id": f"mf_text_{revision}",
     }))
-    fields.append(_field("执行器", runner_control))
+    fields.append({
+        "kind": "model_picker", "key": "mf_model_picker", "action_id": "mf_model_picker",
+        "runner_id": runner_id, "model": model, "thinking_level": thinking_level, "service_tier": service_tier,
+        "allow_runner_switch": True, "allow_default": True, "full_width": True,
+        "placeholder": "选择执行器与模型", "payload": payload,
+    })
     if not available:
         note = "当前执行器不可用" if runner_id else "请先配置可用的执行器"
         fields.append(_text(note, "caption", "warning"))
     elif missing_model:
         fields.append(_text(UNAVAILABLE_MODEL_MESSAGE, "caption", "warning"))
-    thinking_level = form.get("thinking_level")
-    levels = list(member_thinking_levels(runner, model))
-    if thinking_level and thinking_level not in levels:
-        levels.append(thinking_level)
-    for key, label, value, choices in (
-        ("mf_model", "模型", model, models),
-        ("mf_thinking_level", "思考档位", thinking_level, levels),
-    ):
-        fields.append(_field(label, {
-            "kind": "select", "key": key, "action_id": key,
-            "selected": value or DEFAULT_OPTION,
-            "options": [
-                {"value": DEFAULT_OPTION, "label": "使用默认值"},
-                *({"value": item, "label": item} for item in choices),
-            ] if runner_id else [],
-        }))
+    if missing_service_tier:
+        fields.append(_text(UNAVAILABLE_SERVICE_TIER_MESSAGE, "caption", "warning"))
+    if available and not missing_model and thinking_level and thinking_level not in member_thinking_levels(runner, model):
+        fields.append(_text("所选模型不支持该思考档位", "caption", "warning"))
+    permission_mode = form["permission_mode"]
     fields.extend([
         {"kind": "textarea", "key": "mf_role_prompt", "action_id": "mf_role_prompt",
          "label": "角色说明", "value": form.get("role_prompt", ""), "rows": 3, "max_rows": 5,
          "emit_on_change": False, "revision": revision},
         {"kind": "switch", "key": "mf_is_lead", "action_id": "mf_is_lead",
          "label": "设为群 Lead", "checked": bool(form.get("is_lead"))},
-        {"kind": "switch", "key": "mf_can_edit_files", "action_id": "mf_can_edit_files",
-         "label": "允许修改工作区文件", "checked": bool(form.get("can_edit_files"))},
+        _field("执行权限", {
+            "kind": "select", "key": "mf_permission_mode", "action_id": "mf_permission_mode",
+            "options": [
+                {"value": mode or "global", "label": label}
+                for mode, (label, _) in PERMISSION_PRESENTATION.items()
+                if mode != "cli_default" or mode == permission_mode
+            ],
+            "selected": permission_mode or "global",
+        }),
+        *([_text("在支持的执行器中可免审批读写工作区外目录，例如 /Applications/。", "caption", "warning")]
+          if permission_mode == "full_access" else []),
         {"kind": "switch", "key": "mf_allow_multi", "action_id": "mf_allow_multi",
          "label": "允许同时执行多个任务", "checked": form.get("max_concurrency", 1) > 1},
     ])
@@ -1101,13 +1109,15 @@ def _build_member_form(group, form, runners, revision, member=None, state=None, 
             }),
         )
     actions = []
-    if member and member["session_id"]:
+    if not template and saved and saved["session_id"]:
         actions.extend([
             _button("重置会话", "reset_member", payload=payload, icon="rotate-cw", tone="ghost",
                     disabled=state.get("status") in {"running", "waiting"}),
             {"kind": "spacer", "size": "flex"},
         ])
-    can_save = bool(runner_id) if template else (available or same_config) and (same_runner_model or not missing_model)
+    can_save = same_config or not missing_service_tier and (
+        bool(runner_id) if template else available and (same_runner_model or not missing_model)
+    )
     fields.extend([
         {"kind": "divider"},
         _row([
@@ -1167,7 +1177,7 @@ def _build_group_settings(group, workspaces, draft, revision):
 def build_right_panel(
     group, members=(), *, workspaces=None, runners=None, member_states=None, tab="members",
     member_form=None, group_settings=None, revision=0, token_total=None, context_warn_percent=70, executions=(),
-    templates=(), template_form=None,
+    templates=(),
 ):
     children = []
     panel = {"kind": "column", "key": "right-panel-root", "gap": "md", "children": children}
@@ -1176,7 +1186,6 @@ def build_right_panel(
         "kind": "segmented", "key": "panel-tab", "action_id": "switch_panel_tab",
         "options": [
             {"value": "members", "label": f"成员 ({len(members)})"},
-            {"value": "templates", "label": f"模版 ({len(templates)})"},
             {"value": "settings", "label": "设置"},
         ],
         "selected": tab, "full_width": True,
@@ -1189,12 +1198,6 @@ def build_right_panel(
         ], gap="xs", wrap=False))
     else:
         children.append(tabs)
-    if tab == "templates":
-        if template_form is not None:
-            children.append(_build_member_form(None, template_form, runners, revision, template=True))
-        else:
-            children.extend(_build_template_list(templates, runners))
-        return panel
     if group is None:
         children.append(_text("先在左侧选择一个群聊", "caption", "muted", align="center"))
         return panel
@@ -1232,9 +1235,8 @@ def build_right_panel(
         ]
         if member["is_lead"]:
             heading.append({"kind": "badge", "label": "Lead", "tone": "accent"})
-        heading.append({
-            "kind": "badge", "label": "可改文件" if member["can_edit_files"] else "只读", "tone": "muted",
-        })
+        permission_label, permission_tone = PERMISSION_PRESENTATION[member["permission_mode"]]
+        heading.append({"kind": "badge", "label": permission_label, "tone": permission_tone})
         if maximum > 1:
             heading.append({"kind": "badge", "label": f"×{maximum}", "tone": "info"})
         runner = runners.get(member["runner_id"], {})
@@ -1244,6 +1246,8 @@ def build_right_panel(
         details = [runner.get("display_name", member["runner_id"]), model or "默认模型"]
         if thinking:
             details.append(thinking)
+        if tier := _service_tier_label(runner, member["model"], member["service_tier"]):
+            details.append(tier)
         card = [_row(heading, gap="xs"), _text(" · ".join(details), "mono", "muted", truncate=True)]
         if maximum > 1:
             instances = [item for item in executions if item["id"] == member_id]
@@ -1297,7 +1301,10 @@ def build_right_panel(
     return panel
 
 
-def _build_template_list(templates, runners):
+def build_templates_modal(templates, runners, form, revision):
+    if form is not None:
+        saved = next((item for item in templates if item["id"] == form.get("id")), None)
+        return _build_member_form(None, form, runners, revision, saved, template=True)
     children = [_row([_button("新建模版", "add_member_template", tone="secondary", size="xs")], justify="end")]
     if not templates:
         children.append(_text("还没有成员模版", "caption", "muted", align="center"))
@@ -1308,11 +1315,14 @@ def _build_template_list(templates, runners):
         model = template["model"] or runner.get("default_model")
         thinking = template["thinking_level"] or member_default_thinking_level(runner, model)
         details = [runner.get("display_name", template["runner_id"]), model or "默认模型", thinking or "默认档位"]
+        if tier := _service_tier_label(runner, model, template["service_tier"]):
+            details.append(tier)
         tags = []
         if template["is_lead"]:
             tags.append({"kind": "badge", "label": "Lead", "tone": "accent"})
+        permission_label, permission_tone = PERMISSION_PRESENTATION[template["permission_mode"]]
         tags.extend([
-            {"kind": "badge", "label": "可改文件" if template["can_edit_files"] else "只读", "tone": "muted"},
+            {"kind": "badge", "label": permission_label, "tone": permission_tone},
             {"kind": "badge", "label": f"×{template['max_concurrency']}", "tone": "info"},
         ])
         children.append({
@@ -1329,4 +1339,4 @@ def _build_template_list(templates, runners):
                 ], justify="end", gap="xs"),
             ],
         })
-    return children
+    return {"kind": "column", "key": "templates-modal", "gap": "sm", "children": children}

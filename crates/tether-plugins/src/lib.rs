@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use tether_core::{
-    RunnerAccountInfo, RunnerInfo, Session, SessionOrigin, SessionStatus, SessionUsage, Workspace,
-    WorkspaceGroup,
+    PermissionMode, RunnerAccountInfo, RunnerInfo, Session, SessionOrigin, SessionStatus,
+    SessionUsage, Workspace, WorkspaceGroup,
 };
 
 pub mod bridge;
@@ -31,8 +31,8 @@ pub use manifest::{
 pub use rpc::{RpcError, RpcFrame, RpcId};
 pub use runner::{ControlResponse, PluginTurnEvent};
 pub use ui::{
-    BadgeState, DialogSpec, KeyValueItem, ListItem, PluginSlot, RichBlockOutput, RightPanelMode,
-    SelectOption, SetRightPanelParams, StatusItem, TabItem, UiNode,
+    BadgeState, DialogSpec, KeyValueItem, ListItem, ModalSize, PluginSlot, RichBlockOutput,
+    RightPanelMode, SelectOption, SetModalParams, SetRightPanelParams, StatusItem, TabItem, UiNode,
 };
 
 pub const PROTOCOL_VERSION: u32 = 3;
@@ -68,6 +68,10 @@ pub struct PluginSessionSummary {
     pub external_session_id: Option<String>,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
+    #[serde(default)]
+    pub service_tier: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
     pub unread: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -89,6 +93,8 @@ impl PluginSessionSummary {
             external_session_id: session.external_session_id,
             model: session.model,
             thinking_level: session.thinking_level,
+            service_tier: session.service_tier,
+            permission_mode: session.permission_mode,
             unread: session.unread,
             created_at_ms: session.created_at_ms,
             updated_at_ms: session.updated_at_ms,

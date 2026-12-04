@@ -8,14 +8,16 @@ use std::{
 };
 use tether_core::{
     brain_tools::ToolTarget, AccessMode, AgentRunner, ApprovalDecision, ApprovalOption,
-    CancellationToken, RunnerApprovalRequest, RunnerControl, RunnerError, RunnerEvent, RunnerInfo,
-    RunnerOutcome, RunnerRequest, SessionEventKind, SessionStatus, SqliteStore, TetherRuntime,
+    CancellationToken, PermissionMode, RunnerApprovalRequest, RunnerControl, RunnerError,
+    RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest, ServiceTierOption, SessionEventKind,
+    SessionStatus, SqliteStore, TetherRuntime,
 };
 use tether_plugins::{
     settings::{MemorySecretStore, PluginSettingsStore},
-    BridgeFuture, DialogSpec, HostBridge, MainLayout, PluginAppState, PluginHost, PluginSlot,
-    PluginSlot::{LeftSidebar, MainView, RightPanel},
-    PluginState, RightPanelScope, RpcFrame, SetRightPanelParams, UiNode,
+    BridgeFuture, DialogSpec, HostBridge, MainLayout, ModalSize, PluginAppState, PluginHost,
+    PluginSlot,
+    PluginSlot::{LeftSidebar, MainView, Modal, RightPanel},
+    PluginState, RightPanelScope, RpcFrame, SetModalParams, SetRightPanelParams, UiNode,
 };
 use tokio::{
     sync::{mpsc, oneshot, Notify},
@@ -65,6 +67,20 @@ impl HostBridge for AppBridge {
                     .unwrap();
                 self.panel_calls.lock().unwrap().push(params);
                 self.panel_changed.notify_one();
+                json!({})
+            }
+            "ui.set_modal" => {
+                let params: SetModalParams = serde_json::from_value(params).unwrap();
+                assert!(params.open);
+                assert_eq!(params.title.as_deref(), Some("成员模版"));
+                assert_eq!(params.size, Some(ModalSize::Md));
+                self.host
+                    .get()
+                    .unwrap()
+                    .upgrade()
+                    .unwrap()
+                    .set_slot_visible(plugin_id, Modal, params.open)
+                    .unwrap();
                 json!({})
             }
             "app.toast" => json!({}),
@@ -217,9 +233,30 @@ impl AgentGroup {
                     default_model: None,
                     default_thinking_level: None,
                     model_thinking_levels: BTreeMap::new(),
+                    model_service_tiers: if id == RUNNER {
+                        BTreeMap::from([(
+                            model.into(),
+                            vec![
+                                ServiceTierOption {
+                                    id: "default".into(),
+                                    label: "标准".into(),
+                                    description: None,
+                                },
+                                ServiceTierOption {
+                                    id: "priority".into(),
+                                    label: "Fast".into(),
+                                    description: None,
+                                },
+                            ],
+                        )])
+                    } else {
+                        BTreeMap::new()
+                    },
+                    default_service_tier: (id == RUNNER).then(|| "default".into()),
                     supports_images: id == RUNNER,
                     supports_steer: false,
                     brand: None,
+                    ..RunnerInfo::default()
                 },
                 turns: started.clone(),
             });
@@ -251,6 +288,7 @@ impl AgentGroup {
         assert_eq!(rail.main_layout, Some(MainLayout::Fixed));
         assert_eq!(rail.hide_host_header, Some(true));
         assert!(original.manifest.slots.contains(&RightPanel));
+        assert!(original.manifest.slots.contains(&Modal));
 
         // 仅在测试目录改写入口，记录原始帧，再交给真实宿主。执行的仍是仓库中的 main.py。
         let recorded = temp.path().join(PLUGIN);
@@ -420,12 +458,16 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
     }
 
     async fn select_panel(&self, action_id: &str, value: &str) -> Value {
+        self.select_in(RightPanel, action_id, value).await
+    }
+
+    async fn select_in(&self, slot: PluginSlot, action_id: &str, value: &str) -> Value {
         let control = |node: &Value| {
             node["action_id"] == action_id
                 && matches!(node["kind"].as_str(), Some("select" | "segmented"))
         };
         let panel = self
-            .wait_view(RightPanel, |panel| find_node(panel, &control).is_some())
+            .wait_view(slot, |panel| find_node(panel, &control).is_some())
             .await;
         let field = find_node(&panel, &control).unwrap();
         assert_ne!(field["selected"], value);
@@ -443,14 +485,45 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
                 action_id,
                 json!({"value": value}),
                 "slot",
-                Some(RightPanel),
+                Some(slot),
             )
             .await
             .unwrap();
-        self.wait_view(RightPanel, |panel| {
+        self.wait_view(slot, |panel| {
             find_node(panel, &control).is_some_and(|field| field["selected"] == value)
         })
         .await
+    }
+
+    async fn pick_model(&self, runner: &str, model: &str, thinking: &str, tier: Option<&str>) {
+        let panel = self
+            .wait_view(RightPanel, |panel| {
+                keyed(panel, "mf_model_picker").is_some()
+            })
+            .await;
+        let picker = keyed(&panel, "mf_model_picker").unwrap();
+        let mut payload = picker["payload"].clone();
+        let selection = json!({
+            "runner_id": runner, "model": model, "thinking_level": thinking, "service_tier": tier,
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(selection.as_object().unwrap().clone());
+        self.host
+            .dispatch_action_from(PLUGIN, "mf_model_picker", payload, "slot", Some(RightPanel))
+            .await
+            .unwrap();
+        self.wait_view(RightPanel, |panel| {
+            keyed(panel, "mf_model_picker").is_some_and(|picker| {
+                selection
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .all(|(key, value)| &picker[key] == value)
+            })
+        })
+        .await;
     }
 
     async fn expect_panel_calls(&self, expected: &[bool]) {
@@ -496,7 +569,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             .iter()
             .map(|option| option["value"].as_str().unwrap())
             .collect();
-        assert_eq!(tab_values, ["members", "templates", "settings"]);
+        assert_eq!(tab_values, ["members", "settings"]);
         let group_id = action(&panel, "add_member").unwrap()["payload"]["group_id"]
             .as_str()
             .unwrap()
@@ -504,32 +577,23 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
         let blank = self.group_state(&group_id).await;
         assert_eq!(blank["members"], json!([]));
 
-        for name in ["成员 A", "成员 B"] {
+        for (name, runner, model, thinking, tier) in [
+            ("成员 A", RUNNER, "test-model", "high", Some("default")),
+            ("成员 B", ALT_RUNNER, "alt-model", "low", None),
+        ] {
             self.click_from("add_member", RightPanel, None).await;
             let panel = self
                 .wait_view(RightPanel, |view| action(view, "save_member").is_some())
                 .await;
             let form = keyed(&panel, "panel-member-form").unwrap();
-            assert_eq!(keyed(form, "mf_runner").unwrap()["selected"], RUNNER);
+            let picker = keyed(form, "mf_model_picker").unwrap();
+            assert_eq!(picker["kind"], "model_picker");
+            assert_eq!(picker["runner_id"], RUNNER);
+            assert_eq!(picker["allow_runner_switch"], true);
+            assert_eq!(picker["allow_default"], true);
+            assert_eq!(picker["full_width"], true);
             assert!(keyed(form, "mf_alias").is_none());
-            self.select_panel("mf_model", "test-model").await;
-            self.select_panel("mf_thinking_level", "high").await;
-            if name == "成员 B" {
-                let panel = self.select_panel("mf_runner", ALT_RUNNER).await;
-                for (key, option) in [("mf_model", "alt-model"), ("mf_thinking_level", "low")] {
-                    let field = keyed(&panel, key).unwrap();
-                    assert_eq!(field["selected"], "__runner_default__");
-                    assert_eq!(
-                        field["options"],
-                        json!([
-                            {"value": "__runner_default__", "label": "使用默认值"},
-                            {"value": option, "label": option},
-                        ])
-                    );
-                }
-                self.select_panel("mf_model", "alt-model").await;
-                self.select_panel("mf_thinking_level", "low").await;
-            }
+            self.pick_model(runner, model, thinking, tier).await;
             self.click_from(
                 "save_member",
                 RightPanel,
@@ -563,9 +627,9 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
         assert!(group["group"]["lead_member_id"].is_null());
         let members = group["members"].as_array().unwrap();
         assert_eq!(members.len(), 2);
-        for (member, (name, runner, model, thinking)) in members.iter().zip([
-            ("成员 A", RUNNER, "test-model", "high"),
-            ("成员 B", ALT_RUNNER, "alt-model", "low"),
+        for (member, (name, runner, model, thinking, tier)) in members.iter().zip([
+            ("成员 A", RUNNER, "test-model", "high", Some("default")),
+            ("成员 B", ALT_RUNNER, "alt-model", "low", None),
         ]) {
             assert!(member.get("alias").is_none());
             assert_eq!(member["display_name"], name);
@@ -573,6 +637,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             assert_eq!(member["runner_id"], runner);
             assert_eq!(member["model"], model);
             assert_eq!(member["thinking_level"], thinking);
+            assert_eq!(member["service_tier"].as_str(), tier);
             assert!(member["session_id"].is_null());
         }
         assert!(self.runtime.list_sessions().unwrap().is_empty());
@@ -692,7 +757,9 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
                     find_node(node, &|button| {
                         button["kind"] == "button"
                             && button["icon"].is_string()
-                            && (button["icon_only"] != true || button["tooltip"] != button["label"])
+                            && button["icon_only"] == true
+                            && (button["label"].as_str().is_none_or(str::is_empty)
+                                || button["tooltip"] != button["label"])
                     })
                     .is_none(),
                     "图标按钮应提供可读的标签和提示：{node}",
@@ -792,9 +859,14 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     let view = group.wait_main(|view| action(view, "send").is_some()).await;
     let header = keyed(&view, "group-header").unwrap();
     assert_eq!(header["direction"], "row");
+    assert_eq!(header["height"], 40.0);
+    assert_eq!(header["padding_x"], "md");
+    assert_eq!(header["padding_y"], "none");
     assert_eq!(header["wrap"], false);
     let overview = action(header, "toggle_right_panel").unwrap();
     assert_eq!(overview["right_panel_trigger"], true);
+    assert_eq!(overview["padding_x"], "sm");
+    assert_eq!(overview["padding_y"], "xs");
     let avatars = &overview["children"][0];
     assert_eq!(avatars["gap"], "none");
     for (index, avatar) in avatars["children"].as_array().unwrap().iter().enumerate() {
@@ -1071,6 +1143,8 @@ async fn planner_and_broadcast_apply_only_supported_thinking_levels_for_one_turn
         .unwrap();
     assert_eq!(session.title, "审核发布说明");
     assert_eq!(session.thinking_level.as_deref(), Some("xhigh"));
+    assert_eq!(session.service_tier.as_deref(), Some("default"));
+    assert_eq!(executor.request.service_tier.as_deref(), Some("default"));
     executor.delta("深度审核完成");
     executor.complete();
     group
@@ -1149,7 +1223,9 @@ async fn planner_and_broadcast_apply_only_supported_thinking_levels_for_one_turn
         .await;
 
     group.click_from("edit_member", RightPanel, None).await;
-    group.select_panel("mf_thinking_level", "xhigh").await;
+    group
+        .pick_model(RUNNER, "test-model", "xhigh", Some("priority"))
+        .await;
     group
         .click_from(
             "save_member",
@@ -1162,22 +1238,25 @@ async fn planner_and_broadcast_apply_only_supported_thinking_levels_for_one_turn
         .await;
     group
         .wait_view(RightPanel, |view| {
-            has_text(view, "合成执行器 · test-model · xhigh")
+            has_text(view, "合成执行器 · test-model · xhigh · Fast")
         })
         .await;
     let members = group.group_state(&group_id).await;
     assert_eq!(members["members"][0]["session_id"], executor_session_id);
+    assert_eq!(members["members"][0]["service_tier"], "priority");
     let session = group
         .runtime
         .get_session(&executor_session_id)
         .unwrap()
         .unwrap();
     assert_eq!(session.thinking_level.as_deref(), Some("xhigh"));
+    assert_eq!(session.service_tier.as_deref(), Some("priority"));
     assert_eq!(group.runtime.list_sessions().unwrap().len(), 2);
 
     group.send("@成员 A 核对名册").await;
     let executor = group.next_turn_with_level("成员 A", "xhigh").await;
     assert_eq!(executor.request.session_id, executor_session_id);
+    assert_eq!(executor.request.service_tier.as_deref(), Some("priority"));
     assert!(executor
         .request
         .prompt
@@ -1582,29 +1661,30 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         })
         .await;
     let rail = keyed(&view, "track-rail").unwrap();
-    let track1 = keyed(rail, &format!("track-{member_id}#1")).unwrap();
-    let track2 = keyed(rail, &format!("track-{member_id}#2")).unwrap();
-    assert_eq!(action(track1, "stop_member").unwrap()["payload"]["instance_slot"], 1);
-    assert_eq!(action(track2, "stop_member").unwrap()["payload"]["instance_slot"], 2);
+    for slot in [1, 2] {
+        let track_key = format!("{member_id}#{slot}");
+        let track = keyed(rail, &format!("track-{track_key}")).unwrap();
+        assert_eq!(track["action_id"], "focus_track");
+        assert_eq!(track["payload"]["track_key"], track_key);
+    }
+    assert!(action(rail, "stop_member").is_none());
+    let stop_all = action(keyed(&view, "group-header").unwrap(), "stop_group").unwrap();
+    assert_eq!(stop_all["label"], "全部停止");
+    assert_eq!(stop_all["icon"], "square");
+    assert_eq!(stop_all["icon_only"], false);
     assert!(keyed(&view, "concurrent-runners").is_none());
     group.click("toggle_track_rail").await;
     let collapsed = group
         .wait_main(|view| keyed(view, "concurrent-runners").is_some())
         .await;
-    let children = keyed(&collapsed, "concurrent-runners").unwrap()["children"]
-        .as_array()
-        .unwrap();
-    assert_eq!(children.len(), 3);
-    assert_eq!(
-        action(&children[1], "stop_member").unwrap()["payload"]["instance_slot"],
-        1
-    );
-    assert_eq!(
-        action(&children[2], "stop_member").unwrap()["payload"]["instance_slot"],
-        2
-    );
-    group.click("toggle_track_rail").await;
-    group.wait_main(|view| keyed(view, "track-rail").is_some()).await;
+    let strip = keyed(&collapsed, "concurrent-runners").unwrap();
+    assert!(action(strip, "stop_member").is_none());
+    for slot in [1, 2] {
+        let track_key = format!("{member_id}#{slot}");
+        let chip = keyed(strip, &format!("concurrent-{track_key}")).unwrap();
+        assert_eq!(chip["action_id"], "focus_track");
+        assert_eq!(chip["payload"]["track_key"], track_key);
+    }
     let (reply, _decision) = oneshot::channel();
     slot1.steps.send(RunnerStep::Approve(reply)).unwrap();
     group
@@ -1620,18 +1700,32 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         })
         .await;
     let first_row = keyed(&panel, &format!("panel-instance-{member_id}#1")).unwrap();
-    let stop = action(first_row, "stop_member").unwrap();
+    assert_eq!(
+        action(first_row, "stop_member").unwrap()["payload"]["instance_slot"],
+        1
+    );
+    let chip = keyed(strip, &format!("concurrent-{member_id}#1")).unwrap();
     group
         .host
         .dispatch_action_from(
             PLUGIN,
-            "stop_member",
-            stop["payload"].clone(),
+            "focus_track",
+            chip["payload"].clone(),
             "slot",
-            Some(RightPanel),
+            Some(MainView),
         )
         .await
         .unwrap();
+    let focused = group
+        .wait_main(|view| keyed(view, "track-focus-bar").is_some())
+        .await;
+    let stop = action(keyed(&focused, "track-focus-bar").unwrap(), "stop_member").unwrap();
+    assert_eq!(stop["label"], "停止");
+    assert_eq!(
+        stop["payload"],
+        json!({"group_id": group_id, "member_id": member_id, "instance_slot": 1})
+    );
+    group.click("stop_member").await;
     group
         .wait_main(|view| {
             has_text(view, "已停止") && keyed(view, "approval-write-review").is_none()
@@ -1686,21 +1780,29 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
     group
         .wait_main(|view| has_text(view, "旧话题历史回复") && action(view, "new_topic").is_some())
         .await;
-    group.bridge.dialog_replies.lock().unwrap().push_back((
-        "开启新话题？（将停止当前回复）",
-        json!({"title": "发布验收"}),
-    ));
+    group
+        .bridge
+        .dialog_replies
+        .lock()
+        .unwrap()
+        .push_back(("开启新话题？（将停止当前回复）", json!({})));
     group.click("new_topic").await;
     let view = group
         .wait_main(|view| {
-            find_node(view, &|node| node["label"] == "新话题：发布验收").is_some()
+            find_node(view, &|node| {
+                node["kind"] == "badge" && node["label"] == "开启新话题"
+            })
+            .is_some()
                 && action(view, "stop_group").is_none()
         })
         .await;
     assert!(!has_text(&view, "旧话题历史回复"));
     assert!(action(&view, "open_session").is_none());
     assert!(action(&view, "toggle_topic").is_some());
-    assert!(action(&view, "new_topic").is_none());
+    assert!(find_node(&view, &|node| {
+        node["action_id"] == "new_topic" && node["disabled"] == true
+    })
+    .is_some());
     group.click("toggle_topic").await;
     let expanded = group
         .wait_main(|view| has_text(view, "旧话题历史回复"))
@@ -1746,6 +1848,7 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
         .await;
     assert_eq!(page["messages"][0]["id"], separator);
     assert_eq!(page["messages"][0]["sender_type"], "system");
+    assert_eq!(page["messages"][0]["content"], "开启新话题");
     assert_eq!(page["messages"][2]["content"], "新话题回复");
     let next = group
         .tool(
@@ -1767,6 +1870,134 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
         })
         .unwrap();
     assert_eq!(dialog["params"]["submit_label"], "停止并开启");
-    assert_eq!(dialog["params"]["fields"][0]["required"], false);
+    assert_eq!(dialog["params"]["fields"], json!([]));
+    group.finish_with_dialogs(2).await;
+}
+
+#[tokio::test]
+async fn member_permissions_reach_runner_and_templates_use_the_modal_slot() {
+    let mut group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    group
+        .runtime
+        .set_permission_mode(PermissionMode::AutoExecute);
+    let member_inputs =
+        json!({"mf_display_name": "成员 A", "mf_role_prompt": "处理 成员 A 的分工"});
+    group.click_from("edit_member", RightPanel, None).await;
+    group.select_panel("mf_permission_mode", "read_only").await;
+    group
+        .click_from("save_member", RightPanel, Some(member_inputs.clone()))
+        .await;
+    group
+        .wait_view(RightPanel, |view| {
+            keyed(view, "panel-member-form").is_none()
+        })
+        .await;
+    assert_eq!(
+        group.group_state(&group_id).await["members"][0]["permission_mode"],
+        "read_only"
+    );
+
+    group.send("@成员 A 核对权限").await;
+    let first = group.next_turn("成员 A").await;
+    let session_id = first.request.session_id.clone();
+    assert_eq!(first.request.permission_mode, PermissionMode::ReadOnly);
+    assert!(first
+        .request
+        .prompt
+        .contains("本次只读，不修改工作区文件。"));
+    first.delta("权限已核对");
+    first.complete();
+    group
+        .wait_main(|view| has_text(view, "权限已核对") && action(view, "stop_group").is_none())
+        .await;
+
+    group
+        .click_from("save_member_as_template", RightPanel, None)
+        .await;
+    let modal = group
+        .wait_view(Modal, |view| action(view, "save_member_template").is_some())
+        .await;
+    assert_eq!(keyed(&modal, "mf_display_name").unwrap()["value"], "成员 A");
+    assert_eq!(
+        keyed(&modal, "mf_permission_mode").unwrap()["selected"],
+        "read_only"
+    );
+    assert_eq!(
+        keyed(&modal, "mf_role_prompt").unwrap()["value"],
+        "处理 成员 A 的分工"
+    );
+    group
+        .select_in(Modal, "mf_permission_mode", "full_access")
+        .await;
+    let template_inputs = json!({"mf_display_name": "通用模版", "mf_role_prompt": "处理部署任务"});
+    group
+        .click_from("save_member_template", Modal, Some(template_inputs.clone()))
+        .await;
+    group
+        .wait_view(Modal, |view| {
+            keyed(view, "templates-modal").is_some() && has_text(view, "通用模版")
+        })
+        .await;
+    group.click_from("edit_member_template", Modal, None).await;
+    group
+        .select_in(Modal, "mf_permission_mode", "auto_execute")
+        .await;
+    group
+        .click_from("save_member_template", Modal, Some(template_inputs))
+        .await;
+    group
+        .wait_view(Modal, |view| {
+            find_node(view, &|node| {
+                node["kind"] == "badge" && node["label"] == "工作区自动"
+            })
+            .is_some()
+        })
+        .await;
+
+    group
+        .bridge
+        .dialog_replies
+        .lock()
+        .unwrap()
+        .push_back(("删除模版 通用模版？", json!({})));
+    group
+        .click_from("delete_member_template", Modal, None)
+        .await;
+    group
+        .wait_view(Modal, |view| has_text(view, "还没有成员模版"))
+        .await;
+    group.host.set_slot_visible(PLUGIN, Modal, false).unwrap();
+    group
+        .click_from("open_member_templates", LeftSidebar, None)
+        .await;
+    group
+        .wait_view(Modal, |view| action(view, "add_member_template").is_some())
+        .await;
+
+    group.click_from("edit_member", RightPanel, None).await;
+    group.select_panel("mf_permission_mode", "global").await;
+    group
+        .click_from("save_member", RightPanel, Some(member_inputs))
+        .await;
+    group
+        .wait_view(RightPanel, |view| {
+            keyed(view, "panel-member-form").is_none()
+        })
+        .await;
+    let updated = group.runtime.get_session(&session_id).unwrap().unwrap();
+    assert!(updated.permission_mode.is_none());
+    group.send("@成员 A 继续核对").await;
+    let second = group.next_turn("成员 A").await;
+    assert_eq!(second.request.session_id, session_id);
+    assert_eq!(second.request.permission_mode, PermissionMode::AutoExecute);
+    assert!(!second
+        .request
+        .prompt
+        .contains("本次只读，不修改工作区文件。"));
+    second.complete();
+    group
+        .wait_main(|view| action(view, "stop_group").is_none())
+        .await;
     group.finish_with_dialogs(2).await;
 }

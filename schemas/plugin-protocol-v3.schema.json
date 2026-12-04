@@ -194,6 +194,29 @@
     {
       "if": {
         "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "ui.set_modal"}}},
+          {"required": ["event"], "properties": {"event": {"const": "ui.set_modal"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "open": {"type": "boolean"},
+              "title": {"type": ["string", "null"]},
+              "size": {"enum": ["sm", "md", "lg", null], "default": "md"}
+            },
+            "additionalProperties": false,
+            "required": ["open"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
           {"required": ["method"], "properties": {"method": {"const": "ui.render"}}},
           {"required": ["event"], "properties": {"event": {"const": "ui.render"}}}
         ]
@@ -598,7 +621,12 @@
               "title": {"type": "string"},
               "external_session_id": {"type": ["string", "null"]},
               "model": {"type": ["string", "null"]},
-              "thinking_level": {"type": ["string", "null"]}
+              "thinking_level": {"type": ["string", "null"]},
+              "service_tier": {"type": ["string", "null"]},
+              "permission_mode": {
+                "anyOf": [{"$ref": "#/$defs/PermissionMode"}, {"type": "null"}],
+                "description": "省略或传 null 时跟随全局默认权限。"
+              }
             },
             "required": ["workspace_id", "runner_id", "title"]
           }
@@ -622,6 +650,11 @@
               "title": {"type": ["string", "null"]},
               "model": {"type": ["string", "null"]},
               "thinking_level": {"type": ["string", "null"]},
+              "service_tier": {"type": ["string", "null"]},
+              "permission_mode": {
+                "anyOf": [{"$ref": "#/$defs/PermissionMode"}, {"type": "null"}],
+                "description": "省略时保留现值，传 null 时恢复跟随全局默认权限。"
+              },
               "unread": {"type": ["null", "boolean"]}
             },
             "required": ["session_id"]
@@ -723,7 +756,8 @@
               "prompt": {"type": "string"},
               "sender": {"type": ["string", "null"]},
               "images": {"type": "array", "items": {"anyOf": [{"$ref": "#/$defs/ImageAttachment"}, {"$ref": "#/$defs/PromptImage"}]}},
-              "thinking_level": {"type": ["string", "null"]}
+              "thinking_level": {"type": ["string", "null"]},
+              "service_tier": {"type": ["string", "null"]}
             },
             "required": ["session_id", "prompt"]
           }
@@ -748,7 +782,8 @@
               "sender": {"type": ["string", "null"]},
               "images": {"type": "array", "items": {"anyOf": [{"$ref": "#/$defs/ImageAttachment"}, {"$ref": "#/$defs/PromptImage"}]}},
               "mode": {"enum": ["steer", "queue"]},
-              "thinking_level": {"type": ["string", "null"]}
+              "thinking_level": {"type": ["string", "null"]},
+              "service_tier": {"type": ["string", "null"]}
             },
             "required": ["session_id", "prompt"]
           }
@@ -903,7 +938,7 @@
         "properties": {
           "params": {
             "type": "object",
-            "properties": {"mode": {"enum": ["read_only", "auto_execute", "cli_default"]}},
+            "properties": {"mode": {"$ref": "#/$defs/PermissionMode"}},
             "required": ["mode"]
           }
         }
@@ -1569,6 +1604,24 @@
     {
       "if": {
         "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.permission_mode_updated"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.permission_mode_updated"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"mode": {"$ref": "#/$defs/PermissionMode"}},
+            "required": ["mode"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
           {"required": ["method"], "properties": {"method": {"const": "core.session_event"}}},
           {"required": ["event"], "properties": {"event": {"const": "core.session_event"}}}
         ]
@@ -1629,6 +1682,15 @@
     }
   ],
   "$defs": {
+    "ServiceTierOption": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "label": {"type": "string"},
+        "description": {"type": ["string", "null"]}
+      },
+      "required": ["id", "label"]
+    },
     "UiNode": {
       "$comment": "递归分支先匹配 kind，再校验子节点。各分支原有的 kind 约束保持一致。",
       "oneOf": [
@@ -1676,6 +1738,8 @@
             "direction": {"type": ["string", "null"]},
             "surface": {"type": ["string", "null"], "description": "primary 使用高对比主题表面并设置继承的前景色。"},
             "padding": {"type": ["string", "null"]},
+            "padding_x": {"type": ["string", "null"], "description": "水平内边距，省略或为 null 时沿用 padding。"},
+            "padding_y": {"type": ["string", "null"], "description": "垂直内边距，省略或为 null 时沿用 padding。"},
             "gap": {"type": ["string", "null"]},
             "radius": {"type": ["string", "null"]},
             "border": {"type": ["boolean", "null"]},
@@ -1779,7 +1843,11 @@
         }, "else": false},
         {
           "type": "object",
-          "properties": {"kind": {"const": "divider"}, "key": {"type": ["string", "null"]}},
+          "properties": {
+            "kind": {"const": "divider"},
+            "key": {"type": ["string", "null"]},
+            "orientation": {"enum": ["horizontal", "vertical", null], "default": "horizontal"}
+          },
           "additionalProperties": false,
           "required": ["kind"]
         },
@@ -2124,6 +2192,26 @@
           "additionalProperties": false,
           "required": ["kind", "options", "action_id"]
         },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "model_picker"},
+            "key": {"type": ["string", "null"]},
+            "action_id": {"type": "string"},
+            "runner_id": {"type": ["string", "null"]},
+            "model": {"type": ["string", "null"]},
+            "thinking_level": {"type": ["string", "null"]},
+            "service_tier": {"type": ["string", "null"]},
+            "allow_runner_switch": {"type": ["boolean", "null"], "default": true},
+            "allow_default": {"type": ["boolean", "null"], "default": false},
+            "disabled": {"type": ["boolean", "null"], "default": false},
+            "full_width": {"type": ["boolean", "null"], "default": false},
+            "placeholder": {"type": ["string", "null"]},
+            "payload": {}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "action_id"]
+        },
         {"if": {"required": ["kind"], "properties": {"kind": {"const": "scroll"}}}, "then": {
           "type": "object",
           "properties": {
@@ -2228,7 +2316,7 @@
       "additionalProperties": false,
       "required": ["id", "label"]
     },
-    "Slot": {"enum": ["left_sidebar", "main_view", "popover", "right_panel", "settings_section"]},
+    "Slot": {"enum": ["left_sidebar", "main_view", "popover", "right_panel", "settings_section", "modal"]},
     "ListItem": {
       "type": "object",
       "properties": {
@@ -2313,6 +2401,9 @@
       "additionalProperties": false,
       "required": ["id", "session_id", "request_id", "timestamp_ms", "kind"]
     },
+    "PermissionMode": {
+      "enum": ["cli_default", "read_only", "auto_execute", "full_access"]
+    },
     "SessionSummary": {
       "type": "object",
       "properties": {
@@ -2329,6 +2420,11 @@
         "last_attention_at_ms": {"type": ["integer", "null"]},
         "model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "thinking_level": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "service_tier": {"type": ["string", "null"]},
+        "permission_mode": {
+          "anyOf": [{"$ref": "#/$defs/PermissionMode"}, {"type": "null"}],
+          "description": "会话权限覆盖。字段缺省或为 null 时跟随全局默认权限。"
+        },
         "usage": {"anyOf": [{"$ref": "#/$defs/SessionUsage"}, {"type": "null"}]},
         "external_session_id": {"type": ["string", "null"]}
       },
@@ -2358,6 +2454,11 @@
         "default_thinking_level": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "thinking_levels": {"type": "array", "items": {"type": "string"}},
         "model_thinking_levels": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
+        "model_display_names": {"type": "object", "additionalProperties": {"type": "string"}},
+        "service_tiers": {"type": "array", "items": {"$ref": "#/$defs/ServiceTierOption"}},
+        "model_service_tiers": {"type": "object", "additionalProperties": {"type": "array", "items": {"$ref": "#/$defs/ServiceTierOption"}}},
+        "default_service_tier": {"type": ["string", "null"]},
+        "model_default_service_tiers": {"type": "object", "additionalProperties": {"type": "string"}},
         "supports_images": {"type": "boolean"},
         "supports_steer": {"type": "boolean"},
         "commands": {"type": "array", "items": {"$ref": "#/$defs/RunnerSlashCommand"}},
@@ -2495,6 +2596,16 @@
     "UiActionPayload": {
       "description": "协议内建载荷示例。普通 ui.action 仍可透传任意 JSON，包括同名字段。",
       "anyOf": [
+        {
+          "type": "object",
+          "required": ["runner_id", "model", "thinking_level", "service_tier"],
+          "properties": {
+            "runner_id": {"type": ["string", "null"]},
+            "model": {"type": ["string", "null"]},
+            "thinking_level": {"type": ["string", "null"]},
+            "service_tier": {"type": ["string", "null"]}
+          }
+        },
         {"type": "object", "required": ["drag", "drop"], "properties": {"drag": {}, "drop": {}}},
         {
           "type": "object",
@@ -2549,7 +2660,8 @@
         "sender": {"type": "string"},
         "text": {"type": "string"},
         "images": {"type": "array", "items": {"$ref": "#/$defs/ImageAttachment"}},
-        "thinking_level": {"type": "string", "description": "此排队指令的单轮思考档位覆盖。"}
+        "thinking_level": {"type": "string", "description": "此排队指令的单轮思考档位覆盖。"},
+        "service_tier": {"type": "string", "description": "此排队指令的单轮服务档位覆盖。"}
       },
       "required": ["id", "session_id", "sender", "text"]
     },
@@ -2561,12 +2673,13 @@
         "external_session_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "workspace_path": {"type": "string"},
         "access_mode": {"enum": ["read_only", "auto_execute"]},
-        "permission_mode": {"enum": ["cli_default", "read_only", "auto_execute"]},
+        "permission_mode": {"$ref": "#/$defs/PermissionMode"},
         "prompt": {"type": "string"},
         "slash_command": {"$ref": "#/$defs/RunnerSlashInvocation"},
         "images": {"type": "array", "items": {"$ref": "#/$defs/ImageAttachment"}},
         "model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "thinking_level": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "service_tier": {"type": ["string", "null"]},
         "env": {
           "type": "object",
           "additionalProperties": {"type": "string"},
@@ -2705,7 +2818,8 @@
           "properties": {
             "type": {"const": "resolved_options"},
             "model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-            "thinking_level": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+            "thinking_level": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "service_tier": {"type": ["string", "null"]}
           },
           "required": ["type"],
           "additionalProperties": false

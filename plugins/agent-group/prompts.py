@@ -22,7 +22,7 @@ def build_identity_prompt(
     details = [
         ("群简介", group["description"]),
         ("角色", member["role_prompt"]),
-        ("限制", "" if member["can_edit_files"] else "本次只读，不修改工作区文件。"),
+        ("限制", "本次只读，不修改工作区文件。" if member["permission_mode"] == "read_only" else ""),
         ("交接摘要", group["summary"]),
     ]
     header = [" ".join(identity.split())]

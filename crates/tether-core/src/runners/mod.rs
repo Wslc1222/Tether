@@ -116,6 +116,7 @@ fn request() -> crate::RunnerRequest {
         images: Vec::new(),
         model: Some("test-model".into()),
         thinking_level: Some("high".into()),
+        service_tier: None,
         env: std::collections::BTreeMap::new(),
     }
 }

@@ -377,6 +377,8 @@ fn test_session(id: &str, workspace_id: &str) -> Session {
         external_session_id: None,
         model: None,
         thinking_level: None,
+        service_tier: None,
+        permission_mode: None,
         unread: false,
         created_at_ms: 1,
         updated_at_ms: 2,
@@ -753,9 +755,20 @@ impl AgentRunner for MockRunner {
             default_model: Some("mock-model".into()),
             default_thinking_level: Some("high".into()),
             model_thinking_levels: [("fixed-model".into(), Vec::new())].into(),
+            model_service_tiers: [(
+                "mock-model".into(),
+                vec![tether_core::ServiceTierOption {
+                    id: "default".into(),
+                    label: "标准".into(),
+                    description: None,
+                }],
+            )]
+            .into(),
+            model_default_service_tiers: [("mock-model".into(), "default".into())].into(),
             supports_images: false,
             supports_steer: false,
             brand: None,
+            ..RunnerInfo::default()
         }
     }
 
@@ -827,10 +840,31 @@ async fn start_session_prefills_defaults_only_when_compatible_with_the_selected_
         started,
     }));
     let handler = TetherMcp::new(runtime.clone(), "synthetic-brain");
-    for (requested_model, requested_level, expected_model, expected_level) in [
-        (None, None, "mock-model", Some("high")),
-        (Some("fixed-model"), None, "fixed-model", None),
-        (None, Some("low"), "mock-model", Some("low")),
+    for (
+        requested_model,
+        requested_level,
+        requested_tier,
+        expected_model,
+        expected_level,
+        expected_tier,
+    ) in [
+        (
+            None,
+            None,
+            None,
+            "mock-model",
+            Some("high"),
+            Some("default"),
+        ),
+        (Some("fixed-model"), None, None, "fixed-model", None, None),
+        (
+            None,
+            Some("low"),
+            Some("priority"),
+            "mock-model",
+            Some("low"),
+            Some("priority"),
+        ),
     ] {
         let result = handler
             .start_session(Parameters(StartSession {
@@ -840,6 +874,7 @@ async fn start_session_prefills_defaults_only_when_compatible_with_the_selected_
                 title: None,
                 model: requested_model.map(str::to_owned),
                 thinking_level: requested_level.map(str::to_owned),
+                service_tier: requested_tier.map(str::to_owned),
             }))
             .await
             .unwrap();
@@ -852,11 +887,13 @@ async fn start_session_prefills_defaults_only_when_compatible_with_the_selected_
         assert_eq!(call.request.session_id, session_id);
         assert_eq!(call.request.model.as_deref(), Some(expected_model));
         assert_eq!(call.request.thinking_level.as_deref(), expected_level);
+        assert_eq!(call.request.service_tier.as_deref(), expected_tier);
         assert!(events.try_iter().any(
             |event| matches!(event, RuntimeEvent::SessionUpserted(session)
             if session.id == session_id && session.status == SessionStatus::Idle
                 && session.model.as_deref() == Some(expected_model)
-                && session.thinking_level.as_deref() == expected_level)
+                && session.thinking_level.as_deref() == expected_level
+                && session.service_tier.as_deref() == expected_tier)
         ));
         call.finish.send(true).unwrap();
     }

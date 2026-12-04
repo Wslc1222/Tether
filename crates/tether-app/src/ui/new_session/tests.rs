@@ -12,7 +12,7 @@ use tether_core::{
 
 use gpui_kit::{
     component::{Theme, ThemeMode},
-    point, px, size, EntityInputHandler, Focusable, MouseButton, TestAppContext, VisualTestContext,
+    point, px, size, EntityInputHandler, Focusable, TestAppContext, VisualTestContext,
 };
 
 use super::{
@@ -41,6 +41,7 @@ impl AgentRunner for TestRunner {
             supports_images: self.supports_images(),
             supports_steer: false,
             brand: None,
+            ..RunnerInfo::default()
         }
     }
 
@@ -85,6 +86,20 @@ impl AgentRunner for TestRunner {
     }
 }
 
+pub(crate) fn add_test_speed_tiers(info: &mut RunnerInfo) {
+    info.service_tiers = [
+        ("default", "标准", "默认速度与用量"),
+        ("priority", "Fast", "更快的响应速度"),
+    ]
+    .map(|(id, label, description)| tether_core::ServiceTierOption {
+        id: id.into(),
+        label: label.into(),
+        description: Some(description.into()),
+    })
+    .into();
+    info.default_service_tier = Some("default".into());
+}
+
 #[gpui_kit::test]
 fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext) {
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
@@ -93,6 +108,7 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
     let mut info = runner.detect();
     info.default_model = Some("test-model".into());
     info.default_thinking_level = Some("high".into());
+    add_test_speed_tiers(&mut info);
     let runners = vec![info];
     runtime.register_runner(runner);
     let directory = tempfile::tempdir().unwrap();
@@ -147,51 +163,33 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
         })
         .unwrap();
 
-    let model = visual.debug_bounds("模型").unwrap();
-    visual.simulate_click(model.center(), Default::default());
+    let capsule = visual.debug_bounds("model-picker").unwrap();
+    visual.simulate_click(capsule.center(), Default::default());
+    assert!(visual.debug_bounds("model-picker-runners").is_none());
+    assert!(visual.debug_bounds("model-picker-options").is_some());
     handle
         .update(cx, |view, _, _| {
-            assert!(view.open_overlays.contains("模型"))
+            assert!(view.model_picker.is_some());
+            assert!(view
+                .open_overlays
+                .iter()
+                .any(|key| key.starts_with("composer-model-picker/")));
         })
         .unwrap();
-    visual.simulate_keystrokes("down enter");
+    let speed = visual.debug_bounds("model-picker-speed:priority").unwrap();
+    visual.simulate_click(speed.center(), Default::default());
+    assert!(visual.debug_bounds("model-picker-menu").is_some());
+    let thinking = visual.debug_bounds("model-picker-thinking:high").unwrap();
+    visual.simulate_click(thinking.center(), Default::default());
+    assert!(visual.debug_bounds("model-picker-menu").is_none());
     handle
         .update(cx, |view, _, _| {
             assert!(view.open_overlays.is_empty());
             let draft = view.session_draft.as_ref().unwrap();
             assert_eq!(draft.options.model.as_deref(), Some("test-model"));
-            assert_eq!(draft.options.thinking_level, None);
+            assert_eq!(draft.options.thinking_level.as_deref(), Some("high"));
+            assert_eq!(draft.options.service_tier.as_deref(), Some("priority"));
         })
-        .unwrap();
-
-    let send = visual.debug_bounds("composer-action").unwrap();
-    visual.simulate_click(send.center(), Default::default());
-    handle
-        .update(cx, |view, _, _| assert!(view.toast.is_none()))
-        .unwrap();
-    visual.simulate_keystrokes("enter");
-    handle
-        .update(cx, |view, _, _| {
-            assert!(view.toast.take().is_some());
-            assert!(runtime.list_sessions().unwrap().is_empty());
-        })
-        .unwrap();
-
-    let thinking = visual.debug_bounds("思考程度").unwrap();
-    visual.simulate_click(thinking.center(), Default::default());
-    handle
-        .update(cx, |view, _, _| {
-            assert!(view.open_overlays.contains("思考程度"));
-        })
-        .unwrap();
-    visual.simulate_keystrokes("escape");
-    handle
-        .update(cx, |view, _, _| assert!(view.open_overlays.is_empty()))
-        .unwrap();
-    visual.simulate_click(thinking.center(), Default::default());
-    visual.simulate_keystrokes("down enter");
-    handle
-        .update(cx, |view, _, _| assert!(view.open_overlays.is_empty()))
         .unwrap();
     let send = visual.debug_bounds("composer-action").unwrap();
     visual.simulate_click(send.center(), Default::default());
@@ -211,6 +209,7 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
             assert_eq!(draft.options.runner_id.as_deref(), Some("test-runner"));
             assert_eq!(draft.options.model.as_deref(), Some("test-model"));
             assert_eq!(draft.options.thinking_level.as_deref(), Some("high"));
+            assert_eq!(draft.options.service_tier.as_deref(), Some("priority"));
             let id = draft.id.clone();
             view.draft_images.insert(id.clone(), vec![image.clone()]);
 
@@ -228,10 +227,12 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
         let request = calls.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(request.model.as_deref(), Some("test-model"));
         assert_eq!(request.thinking_level.as_deref(), Some("high"));
+        assert_eq!(request.service_tier.as_deref(), Some("priority"));
         let session = sessions
             .iter()
             .find(|session| session.id == request.session_id)
             .unwrap();
+        assert_eq!(session.service_tier.as_deref(), Some("priority"));
         let is_image = session.title == "图片消息";
         let expected_text = if is_image { "" } else { &text };
         assert_eq!(request.prompt, expected_text);
@@ -278,7 +279,7 @@ fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut Test
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(1208.), px(540.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, true);
-        view.load_test_right_panel(cx);
+        view.load_test_right_panel(window, cx);
         view.state = ConsoleState::load(&runtime).unwrap();
         view.state.runners = vec![runner, other_runner];
         view.runtime = Some(runtime);
@@ -286,6 +287,7 @@ fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut Test
             runner_id: Some("test-runner".into()),
             model: Some(model.into()),
             thinking_level: Some("high".into()),
+            service_tier: None,
         });
         view.begin_session(window, cx);
         view
@@ -298,50 +300,49 @@ fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut Test
         });
         let card = visual.debug_bounds("composer").unwrap();
         let workspace = visual.debug_bounds("工作区").unwrap();
-        let runner = visual.debug_bounds("CLI 执行器").unwrap();
-        let model = visual.debug_bounds("模型").unwrap();
-        let thinking = visual.debug_bounds("思考程度").unwrap();
+        let capsule = visual.debug_bounds("model-picker").unwrap();
         let send = visual.debug_bounds("composer-action").unwrap();
         assert!(workspace.left() >= card.left());
-        assert!(workspace.right() <= runner.left());
-        assert!(runner.right() <= model.left());
-        assert!(model.right() <= thinking.left());
-        assert!(thinking.right() <= send.left());
+        assert!(workspace.right() <= capsule.left());
+        assert!(capsule.right() <= send.left());
         assert!(send.right() <= card.right(), "{send:?} 超出 {card:?}");
     }
 
-    let runner = visual.debug_bounds("CLI 执行器").unwrap();
-    visual.simulate_mouse_down(runner.center(), MouseButton::Left, Default::default());
-    visual.simulate_keystrokes("down down enter");
+    let capsule = visual.debug_bounds("model-picker").unwrap();
+    visual.simulate_click(capsule.center(), Default::default());
+    let runners = visual.debug_bounds("model-picker-runners").unwrap();
+    let models = visual.debug_bounds("model-picker-models").unwrap();
+    let options = visual.debug_bounds("model-picker-options").unwrap();
+    let direction = if options.center().x < runners.center().x {
+        assert!(options.right() <= models.left() && models.right() <= runners.left());
+        "left"
+    } else {
+        assert!(runners.right() <= models.left() && models.right() <= options.left());
+        "right"
+    };
+    assert!(runners.bottom() < capsule.top());
+    visual.simulate_keystrokes(&format!("down {direction} enter"));
     handle
         .update(cx, |view, _, _| {
             let draft = view.session_draft.as_ref().unwrap();
             assert_eq!(draft.options.runner_id.as_deref(), Some("other"));
             assert_eq!(draft.options.model.as_deref(), Some(model));
-            assert_eq!(draft.options.thinking_level, None);
-            let runner = view.draft_runner(draft).unwrap();
-            assert!(!runner.supports_images);
-            let remembered = view.last_draft_options.as_ref().unwrap();
-            assert_eq!(remembered.runner_id.as_deref(), Some("other"));
-            assert_eq!(remembered.model.as_deref(), Some(model));
-            assert_eq!(remembered.thinking_level, None);
-            assert_eq!(
-                missing_composer_requirement(Some(runner), Some(model), None, true),
-                Some("请先选择思考程度"),
-            );
+            assert_eq!(draft.options.thinking_level.as_deref(), Some("low"));
+            assert!(!view.draft_runner(draft).unwrap().supports_images);
+            assert!(view.last_draft_options.as_ref() == Some(&draft.options));
         })
         .unwrap();
 
-    let thinking = visual.debug_bounds("思考程度").unwrap();
-    visual.simulate_click(thinking.center(), Default::default());
+    let capsule = visual.debug_bounds("model-picker").unwrap();
+    visual.simulate_click(capsule.center(), Default::default());
     handle
         .update(cx, |view, _, cx| {
-            assert!(view.open_overlays.contains("思考程度"));
+            assert!(view.model_picker.is_some());
             view.state.runners.clear();
             cx.notify();
         })
         .unwrap();
-    assert!(visual.debug_bounds("思考程度").is_none());
+    assert!(visual.debug_bounds("model-picker-menu").is_none());
     handle
         .update(cx, |view, _, _| assert!(view.open_overlays.is_empty()))
         .unwrap();
@@ -370,7 +371,7 @@ fn draft_composer_accepts_ime_after_model_menu_closes(cx: &mut TestAppContext) {
         // 菜单打开前没有可恢复的焦点时，也必须主动聚焦当前草稿。
         handle.update(cx, |_, window, cx| window.blur(cx)).unwrap();
         let mut visual = VisualTestContext::from_window(handle.into(), cx);
-        let model = visual.debug_bounds("模型").unwrap();
+        let model = visual.debug_bounds("model-picker").unwrap();
         visual.simulate_click(model.center(), Default::default());
         visual.update(|window, cx| {
             let root = window.root::<TetherWindow>().unwrap().unwrap();
@@ -418,9 +419,7 @@ fn draft_composer_accepts_ime_after_model_menu_closes(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn composer_switches_models_clears_incompatible_effort_and_hides_fixed_options(
-    cx: &mut TestAppContext,
-) {
+fn composer_switches_to_compatible_defaults_and_persists_session_speed(cx: &mut TestAppContext) {
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let directory = tempfile::tempdir().unwrap();
     let workspace = runtime
@@ -437,6 +436,8 @@ fn composer_switches_models_clears_incompatible_effort_and_hides_fixed_options(
         ("fixed".into(), vec![]),
     ]
     .into();
+    add_test_speed_tiers(&mut info);
+    info.model_service_tiers.insert("fixed".into(), vec![]);
     runtime.register_runner(runner);
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
@@ -451,24 +452,17 @@ fn composer_switches_models_clears_incompatible_effort_and_hides_fixed_options(
         view
     });
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    let model = visual.debug_bounds("模型").unwrap();
-    visual.simulate_mouse_down(model.center(), MouseButton::Left, Default::default());
-    visual.simulate_keystrokes("down down enter");
+    let capsule = visual.debug_bounds("model-picker").unwrap();
+    visual.simulate_click(capsule.center(), Default::default());
+    let model = visual.debug_bounds("model-picker-model:low-only").unwrap();
+    visual.simulate_click(model.center(), Default::default());
+    assert!(visual.debug_bounds("model-picker-menu").is_none());
     handle
         .update(cx, |view, _, _| {
             let options = &view.session_draft.as_ref().unwrap().options;
             assert_eq!(options.model.as_deref(), Some("low-only"));
-            assert_eq!(options.thinking_level, None);
-        })
-        .unwrap();
-    let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    let thinking = visual.debug_bounds("思考程度").unwrap();
-    visual.simulate_mouse_down(thinking.center(), MouseButton::Left, Default::default());
-    visual.simulate_keystrokes("down enter");
-    handle
-        .update(cx, |view, _, _| {
-            let options = &view.session_draft.as_ref().unwrap().options;
             assert_eq!(options.thinking_level.as_deref(), Some("low"));
+            assert_eq!(options.service_tier.as_deref(), Some("default"));
         })
         .unwrap();
 
@@ -494,26 +488,28 @@ fn composer_switches_models_clears_incompatible_effort_and_hides_fixed_options(
         })
         .unwrap();
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    assert!(visual.debug_bounds("思考程度").is_none());
-    let model = visual.debug_bounds("模型").unwrap();
-    visual.simulate_click(model.center(), Default::default());
-    visual.simulate_keystrokes("down enter");
-    assert!(visual.debug_bounds("思考程度").is_some());
-    visual.simulate_keystrokes("enter");
-    handle
-        .update(cx, |view, _, _| {
-            assert!(view.toast.take().is_some());
-            assert!(runtime.list_session_events(&id).unwrap().is_empty());
-        })
-        .unwrap();
+    let capsule = visual.debug_bounds("model-picker").unwrap();
+    visual.simulate_click(capsule.center(), Default::default());
+    assert!(visual.debug_bounds("model-picker-runners").is_none());
+    let speed = visual.debug_bounds("model-picker-speed:priority").unwrap();
+    visual.simulate_click(speed.center(), Default::default());
+    assert!(visual.debug_bounds("model-picker-menu").is_some());
+    let persisted = runtime.get_session(&id).unwrap().unwrap();
+    assert_eq!(persisted.model.as_deref(), Some("test-model"));
+    assert_eq!(persisted.service_tier.as_deref(), Some("priority"));
 
-    let model = visual.debug_bounds("模型").unwrap();
-    visual.simulate_click(model.center(), Default::default());
-    visual.simulate_keystrokes("down down down enter");
-    assert!(visual.debug_bounds("思考程度").is_none());
+    let fixed = visual.debug_bounds("model-picker-model:fixed").unwrap();
+    visual.simulate_mouse_move(fixed.center(), None, Default::default());
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(120));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("model-picker-options").is_none());
+    visual.simulate_click(fixed.center(), Default::default());
+    assert!(visual.debug_bounds("model-picker-menu").is_none());
     let persisted = runtime.get_session(&id).unwrap().unwrap();
     assert_eq!(persisted.model.as_deref(), Some("fixed"));
     assert_eq!(persisted.thinking_level, None);
+    assert_eq!(persisted.service_tier, None);
     let send = visual.debug_bounds("composer-action").unwrap();
     visual.simulate_click(send.center(), Default::default());
     let request = calls.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -536,6 +532,7 @@ fn switching_draft_runner_keeps_only_compatible_options() {
         runner_id: Some("previous".into()),
         model: Some("model".into()),
         thinking_level: Some("high".into()),
+        service_tier: Some("priority".into()),
     };
     let mut runner = RunnerInfo {
         id: "next".into(),
@@ -550,6 +547,7 @@ fn switching_draft_runner_keeps_only_compatible_options() {
         supports_images: false,
         supports_steer: false,
         brand: None,
+        ..RunnerInfo::default()
     };
     let switched = options.for_runner(&runner);
     assert_eq!(switched.runner_id.as_deref(), Some("next"));
@@ -660,6 +658,8 @@ fn initializes_draft_from_most_recent_updated_local_session_with_a_model(cx: &mu
                 external_session_id: None,
                 model: model.map(str::to_owned),
                 thinking_level: Some("high".into()),
+                service_tier: None,
+                permission_mode: None,
                 unread: false,
                 created_at_ms: created,
                 updated_at_ms: updated,

@@ -1,6 +1,7 @@
 use crate::{
-    AccessMode, Session, SessionChange, SessionChangeKind, SessionChangesPage, SessionEvent,
-    SessionEventsPage, SessionOrigin, SessionStatus, SessionUsage, Workspace, WorkspaceGroup,
+    AccessMode, PermissionMode, Session, SessionChange, SessionChangeKind, SessionChangesPage,
+    SessionEvent, SessionEventsPage, SessionOrigin, SessionStatus, SessionUsage, Workspace,
+    WorkspaceGroup,
 };
 use rusqlite::{params, types::Type, Connection, OptionalExtension, Row};
 use serde::de::{value::StrDeserializer, DeserializeOwned};
@@ -64,6 +65,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     external_session_id TEXT,
     model TEXT,
     thinking_level TEXT,
+    service_tier TEXT,
+    permission_mode TEXT,
     unread INTEGER NOT NULL,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
@@ -105,10 +108,10 @@ CREATE INDEX IF NOT EXISTS session_changes_workspace_seq
 const WORKSPACE_COLUMNS: &str = "id, name, path, access_mode, default_runner, group_id, sort_order";
 const SESSION_COLUMNS: &str = "id, title, workspace_id, runner_id, origin, status,
     external_session_id, model, thinking_level, unread, created_at_ms, updated_at_ms,
-    last_attention_at_ms";
+    last_attention_at_ms, service_tier, permission_mode";
 const SESSION_COLUMNS_S: &str = "s.id, s.title, s.workspace_id, s.runner_id, s.origin, s.status,
     s.external_session_id, s.model, s.thinking_level, s.unread, s.created_at_ms, s.updated_at_ms,
-    s.last_attention_at_ms";
+    s.last_attention_at_ms, s.service_tier, s.permission_mode";
 
 // SQLite 的 trim 默认只去掉空格。指定 Unicode 空白字符以对齐 Rust 的 str::trim。
 const HAS_BRAIN_PROMPT: &str = "EXISTS(
@@ -205,6 +208,22 @@ impl SqliteStore {
         )?;
         if !has_usage {
             transaction.execute("ALTER TABLE sessions ADD COLUMN usage_json TEXT", [])?;
+        }
+        let has_service_tier: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'service_tier')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_service_tier {
+            transaction.execute("ALTER TABLE sessions ADD COLUMN service_tier TEXT", [])?;
+        }
+        let has_permission_mode: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'permission_mode')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_permission_mode {
+            transaction.execute("ALTER TABLE sessions ADD COLUMN permission_mode TEXT", [])?;
         }
         let has_session_counter: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM change_counters WHERE name = 'session')",
@@ -468,6 +487,8 @@ impl SqliteStore {
             external_session_id: Option<String>,
             model: Option<String>,
             thinking_level: Option<String>,
+            service_tier: Option<String>,
+            permission_mode: Option<PermissionMode>,
             updated_at_ms: i64,
             last_attention_at_ms: Option<i64>,
         }
@@ -475,7 +496,7 @@ impl SqliteStore {
         let previous = transaction
             .query_row(
                 "SELECT workspace_id, title, status, external_session_id, model, thinking_level,
-                        updated_at_ms, last_attention_at_ms
+                        updated_at_ms, last_attention_at_ms, service_tier, permission_mode
                  FROM sessions WHERE id = ?1",
                 [&session.id],
                 |row| {
@@ -488,6 +509,8 @@ impl SqliteStore {
                         thinking_level: row.get(5)?,
                         updated_at_ms: row.get(6)?,
                         last_attention_at_ms: row.get(7)?,
+                        service_tier: row.get(8)?,
+                        permission_mode: read_enum(row, 9).ok(),
                     })
                 },
             )
@@ -501,6 +524,8 @@ impl SqliteStore {
             || previous.external_session_id != session.external_session_id
             || previous.model != session.model
             || previous.thinking_level != session.thinking_level
+            || previous.service_tier != session.service_tier
+            || previous.permission_mode != session.permission_mode
             || previous.updated_at_ms != session.updated_at_ms
             || previous.last_attention_at_ms != session.last_attention_at_ms;
         if updated && substantive_changed {
@@ -920,7 +945,7 @@ fn read_session_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<Session> {
         workspace_id: row.get(offset + 2)?,
         runner_id: row.get(offset + 3)?,
         has_brain_prompt: matches!(origin, SessionOrigin::Brain { .. })
-            || row.get::<_, bool>(offset + 13)?,
+            || row.get::<_, bool>(offset + 15)?,
         origin,
         status: read_enum(row, offset + 5)?,
         external_session_id: row.get(offset + 6)?,
@@ -930,6 +955,8 @@ fn read_session_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<Session> {
         created_at_ms: row.get(offset + 10)?,
         updated_at_ms: row.get(offset + 11)?,
         last_attention_at_ms: row.get(offset + 12)?,
+        service_tier: row.get(offset + 13)?,
+        permission_mode: read_enum(row, offset + 14).ok(),
     })
 }
 
@@ -962,7 +989,7 @@ fn write_session_update(db: &Connection, session: &Session) -> Result<bool, Stor
     Ok(db.execute(
         "UPDATE sessions SET title = ?2, status = ?3, external_session_id = ?4,
          model = ?5, thinking_level = ?6, unread = ?7, updated_at_ms = ?8,
-         last_attention_at_ms = ?9 WHERE id = ?1",
+         last_attention_at_ms = ?9, service_tier = ?10, permission_mode = ?11 WHERE id = ?1",
         params![
             session.id,
             session.title,
@@ -973,6 +1000,8 @@ fn write_session_update(db: &Connection, session: &Session) -> Result<bool, Stor
             session.unread,
             session.updated_at_ms,
             session.last_attention_at_ms,
+            session.service_tier,
+            session.permission_mode.map(PermissionMode::as_str),
         ],
     )? != 0)
 }
@@ -981,7 +1010,7 @@ fn insert_session(db: &Connection, session: &Session) -> Result<(), StoreError> 
     db.execute(
         &format!(
             "INSERT INTO sessions ({SESSION_COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
         ),
         params![
             session.id,
@@ -997,6 +1026,8 @@ fn insert_session(db: &Connection, session: &Session) -> Result<(), StoreError> 
             session.created_at_ms,
             session.updated_at_ms,
             session.last_attention_at_ms,
+            session.service_tier,
+            session.permission_mode.map(PermissionMode::as_str),
         ],
     )?;
     Ok(())

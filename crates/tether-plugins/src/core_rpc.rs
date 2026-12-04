@@ -299,6 +299,10 @@ pub(crate) fn dispatch_core(
                 model: Option<String>,
                 #[serde(default)]
                 thinking_level: Option<String>,
+                #[serde(default)]
+                service_tier: Option<String>,
+                #[serde(default)]
+                permission_mode: Option<PermissionMode>,
             }
             fn default_origin() -> SessionOrigin {
                 SessionOrigin::Local
@@ -306,7 +310,7 @@ pub(crate) fn dispatch_core(
             let p: Params = parse(params)?;
             to_value(
                 runtime
-                    .create_session_with_external_id(
+                    .create_session_with_options(
                         &p.workspace_id,
                         &p.runner_id,
                         p.origin,
@@ -314,6 +318,8 @@ pub(crate) fn dispatch_core(
                         p.external_session_id,
                         p.model,
                         p.thinking_level,
+                        p.service_tier,
+                        p.permission_mode,
                     )
                     .map_err(runtime_err)?,
             )
@@ -399,13 +405,21 @@ pub(crate) fn dispatch_core(
                 #[serde(default)]
                 images: Vec<PromptAttachment>,
                 thinking_level: Option<String>,
+                service_tier: Option<String>,
             }
             let p: Params = parse(params)?;
             let sender = p.sender.unwrap_or_else(|| format!("plugin:{plugin_id}"));
             let (images, mut files) =
                 prepare_prompt_images(p.images, &data_dir.join("prompt-attachments"))?;
             let request_id = runtime
-                .send_prompt_with_options(&p.session_id, sender, p.prompt, images, p.thinking_level)
+                .send_prompt_with_options(
+                    &p.session_id,
+                    sender,
+                    p.prompt,
+                    images,
+                    p.thinking_level,
+                    p.service_tier,
+                )
                 .map_err(runtime_err)?;
             for file in &mut files {
                 file.disable_cleanup(true);
@@ -424,6 +438,7 @@ pub(crate) fn dispatch_core(
                 #[serde(default)]
                 mode: FollowUpMode,
                 thinking_level: Option<String>,
+                service_tier: Option<String>,
             }
             let p: Params = parse(params)?;
             let sender = p.sender.unwrap_or_else(|| format!("plugin:{plugin_id}"));
@@ -437,6 +452,7 @@ pub(crate) fn dispatch_core(
                     images,
                     p.mode,
                     p.thinking_level,
+                    p.service_tier,
                 )
                 .map_err(runtime_err)?;
             for file in &mut files {
@@ -583,6 +599,53 @@ mod tests {
     use tether_core::{
         AccessMode, SessionEvent, SessionEventKind, SessionOrigin, SqliteStore, TetherRuntime,
     };
+
+    #[test]
+    fn session_permission_rpcs_preserve_omitted_overrides_and_clear_on_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            TetherRuntime::with_default_runners(SqliteStore::open_in_memory().unwrap()).unwrap();
+        let workspace = runtime
+            .add_workspace(dir.path(), AccessMode::ReadOnly)
+            .unwrap();
+        let call =
+            |method, params| dispatch_core(&runtime, "test-plugin", dir.path(), method, params);
+        let created = call(
+            "core.create_session",
+            json!({
+                "workspace_id": workspace.id, "runner_id": "agy", "title": "权限",
+                "permission_mode": "full_access"
+            }),
+        )
+        .unwrap();
+        let session_id = created["id"].as_str().unwrap();
+        assert_eq!(created["permission_mode"], "full_access");
+        let summary = crate::PluginSessionSummary::new(
+            runtime.get_session(session_id).unwrap().unwrap(),
+            None,
+        );
+        assert_eq!(
+            serde_json::to_value(summary).unwrap()["permission_mode"],
+            "full_access"
+        );
+        for (params, expected) in [
+            (
+                json!({"session_id": session_id, "title": "改名"}),
+                json!("full_access"),
+            ),
+            (
+                json!({"session_id": session_id, "permission_mode": "cli_default"}),
+                json!("cli_default"),
+            ),
+            (
+                json!({"session_id": session_id, "permission_mode": null}),
+                Value::Null,
+            ),
+        ] {
+            let updated = call("core.update_session", params).unwrap();
+            assert_eq!(updated["permission_mode"], expected);
+        }
+    }
 
     #[test]
     fn list_session_events_keeps_legacy_array_and_returns_sequence_pages_on_request() {

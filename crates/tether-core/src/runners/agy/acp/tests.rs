@@ -368,7 +368,7 @@ fn reports_effective_options_from_new_resume_and_model_selection() {
         assert_eq!(messages[1]["method"], method);
         assert!(matches!(&events[..], [
             RunnerEvent::ExternalSessionId(id),
-            RunnerEvent::ResolvedOptions {model: Some(model), thinking_level: Some(level)}
+            RunnerEvent::ResolvedOptions {model: Some(model), thinking_level: Some(level), ..}
         ] if id == "native" && model == "active-model" && level == effort));
     }
 
@@ -383,8 +383,8 @@ fn reports_effective_options_from_new_resume_and_model_selection() {
     assert!(matches!(outcome.unwrap(), RunnerOutcome::Completed { .. }));
     assert!(matches!(&events[..], [
         RunnerEvent::ExternalSessionId(_),
-        RunnerEvent::ResolvedOptions {model: Some(previous), thinking_level: None},
-        RunnerEvent::ResolvedOptions {model: Some(model), thinking_level: Some(level)}
+        RunnerEvent::ResolvedOptions {model: Some(previous), thinking_level: None, ..},
+        RunnerEvent::ResolvedOptions {model: Some(model), thinking_level: Some(level), ..}
     ] if previous == "active-model" && model == "new-model" && level == "low"));
 }
 
@@ -591,6 +591,12 @@ printf '%s\n' '{"id":6,"result":{"stopReason":"end_turn"}}'
             Some("auto"),
         ),
         (
+            PermissionMode::FullAccess,
+            "acp\n--stdio\n",
+            "session/set_mode",
+            Some("auto"),
+        ),
+        (
             PermissionMode::CliDefault,
             "acp\n--stdio\n",
             "session/prompt",
@@ -617,6 +623,31 @@ printf '%s\n' '{"id":6,"result":{"stopReason":"end_turn"}}'
         assert_eq!(rpc["method"], method);
         assert_eq!(rpc["params"]["modeId"].as_str(), mode_id);
     }
+}
+
+#[test]
+fn full_access_automatically_selects_the_allow_option() {
+    let mut request = request();
+    request.model = None;
+    request.thinking_level = None;
+    request.permission_mode = PermissionMode::FullAccess;
+    let (outcome, messages, _) = scripted_rpc(
+        &request,
+        r#"
+{"id":1,"result":{}}
+{"id":2,"result":{"sessionId":"native-acp"}}
+{"id":3,"result":{}}
+{"id":"permission","method":"session/request_permission","params":{"sessionId":"native-acp","options":[{"optionId":"reject-once"},{"optionId":"allow-once"}]}}
+{"id":6,"result":{"stopReason":"end_turn"}}
+"#,
+    );
+    assert!(matches!(outcome.unwrap(), RunnerOutcome::Completed { .. }));
+    assert_eq!(
+        messages.last().unwrap(),
+        &json!({"jsonrpc":"2.0","id":"permission","result":{"outcome":{
+            "outcome":"selected","optionId":"allow-once"
+        }}})
+    );
 }
 
 #[cfg(unix)]

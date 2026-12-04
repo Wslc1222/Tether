@@ -6,12 +6,12 @@ import re
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from prompts import build_identity_prompt, build_prompt, build_summary_prompt
 import mcp
 from store import OPEN_RUNS, execution_key, execution_member, execution_name
-from ui import member_default_thinking_level, member_thinking_levels
+from ui import member_default_service_tier, member_default_thinking_level, member_thinking_levels
 
 
 HUMAN_SENDERS = {"user", "brain"}
@@ -162,6 +162,7 @@ class Turn:
     summary_until: int = 0
     summary_text: str = ""
     instance_slot: int | None = None
+    resume_submission: Callable[[], None] | None = None
 
     @property
     def key(self) -> str:
@@ -183,7 +184,7 @@ class Orchestrator:
         self.usages: dict[str, dict] = {}
         self._seen_ahead: dict[str, set[int]] = {}
         self._controls_since_init: dict[str, set[str]] = {}
-        self._pending_thinking_sync: dict[str, str] = {}
+        self._pending_option_sync: dict[str, dict[str, str | None]] = {}
 
     def initialize(self) -> None:
         for session_id in self.store.session_tags().keys() - self.app.sessions.keys():
@@ -280,7 +281,7 @@ class Orchestrator:
                     controls.pop(session_id)
         self._pump(group_id)
 
-    def start_new_topic(self, group_id: str, title: str = "") -> dict:
+    def start_new_topic(self, group_id: str) -> dict:
         group = self.store.get_group(group_id)
         if group is None or group["archived"]:
             raise ValueError("群聊不存在或已归档")
@@ -302,7 +303,7 @@ class Orchestrator:
         for session_id in active_sessions:
             self.app.rpc("core.cancel_session", {"session_id": session_id})
 
-        result = self.store.start_new_topic(group_id, title)
+        result = self.store.start_new_topic(group_id)
         for member in executions:
             self._seen_ahead.pop(execution_key(member["id"], member.get("instance_slot")), None)
             self.approvals.pop(member["session_id"], None)
@@ -673,6 +674,8 @@ class Orchestrator:
             return
 
         created_thinking_level = self._desired_thinking_level(member, turn.thinking_level)
+        service_tier = member["service_tier"]
+        permission_mode = member["permission_mode"]
 
         def created(ok: bool, result: Any, error: Any) -> None:
             if self.turns.get(turn.key) is not turn:
@@ -682,11 +685,16 @@ class Orchestrator:
                 turn.session_id = result["id"]
                 resolved = {**result}
                 resolved.setdefault("thinking_level", created_thinking_level)
+                resolved.setdefault("service_tier", service_tier)
+                resolved.setdefault("permission_mode", permission_mode)
                 existing = self.app.sessions.get(turn.session_id)
                 if existing is None:
                     self.app.sessions[turn.session_id] = resolved
                 else:
-                    existing.update({k: v for k, v in resolved.items() if k in ("model", "thinking_level", "status")})
+                    existing.update({
+                        k: v for k, v in resolved.items()
+                        if k in ("model", "thinking_level", "service_tier", "permission_mode", "status")
+                    })
                 current = self.store.update_execution(current, session_id=turn.session_id)
                 self._seen_ahead.pop(turn.key, None)
                 self.store.update_message(turn.message_id, session_id=turn.session_id)
@@ -716,6 +724,8 @@ class Orchestrator:
             "title": title or name,
             "model": member["model"],
             "thinking_level": created_thinking_level,
+            "service_tier": service_tier,
+            "permission_mode": permission_mode,
         }, created)
 
     def _identity_prompt(self, group: dict, member: dict) -> str:
@@ -779,7 +789,7 @@ class Orchestrator:
         if not member["prompt_seeded"] or member["identity_prompt_hash"] != sha256(identity.encode()).hexdigest():
             turn.identity_prompt = identity
         prompt = build_prompt(messages, turn.identity_prompt)
-        self._submit(turn, prompt, member["runner_id"], messages, member=member)
+        self._submit(turn, prompt, member, messages)
 
     def _desired_thinking_level(self, member: dict, override: str | None) -> str | None:
         return override if override is not None else member["thinking_level"]
@@ -799,30 +809,29 @@ class Orchestrator:
             return (True, default_level)
         return (False, None)
 
-    def _flush_pending_thinking_sync(self, session_id: str | None) -> None:
-        if not session_id or session_id not in self._pending_thinking_sync:
+    def _flush_pending_option_sync(self, session_id: str | None) -> None:
+        if not session_id or session_id not in self._pending_option_sync:
             return
         if any(turn.session_id == session_id and not turn.cancelled for turn in self.turns.values()):
             return
         session = self.app.sessions.get(session_id, {})
         if session.get("status") == "running":
             return
-        target = self._pending_thinking_sync.pop(session_id)
-        if session.get("thinking_level") == target:
+        changes = {key: value for key, value in self._pending_option_sync.pop(session_id).items()
+                   if session.get(key) != value}
+        if not changes:
             return
 
         def synced(ok: bool, result: Any, _error: Any) -> None:
             if ok:
                 current = self.app.sessions.get(session_id)
                 if current is not None:
-                    current["thinking_level"] = (result or {}).get("thinking_level", target)
+                    current.update({key: (result or {}).get(key, value) for key, value in changes.items()})
 
-        self.app.rpc("core.update_session", {"session_id": session_id, "thinking_level": target}, synced)
+        self.app.rpc("core.update_session", {"session_id": session_id, **changes}, synced)
 
-    def _submit(
-        self, turn: Turn, prompt: str, runner_id: str, messages: list[dict],
-        *, member: dict | None = None,
-    ) -> None:
+    def _submit(self, turn: Turn, prompt: str, member: dict, messages: list[dict]) -> None:
+        runner_id = member["runner_id"]
         base_params = {"session_id": turn.session_id, "sender": turn.sender, "prompt": prompt}
         if self.app.runners.get(runner_id, {}).get("supports_images"):
             images = {image["path"]: image for message in messages for image in message["images"]}
@@ -834,25 +843,48 @@ class Orchestrator:
             if attachments:
                 base_params["images"] = attachments
         session = self.app.sessions.get(turn.session_id, {})
-        current_level = session.get("thinking_level")
-        needs_sync, desired_level = (
-            self._sync_target_thinking_level(member, turn.thinking_level, current_level)
-            if turn.message_id is not None and member is not None
-            else (False, None)
-        )
+        changes = {}
+        default_service_tier = None
+        if turn.message_id is not None:
+            sync_thinking, desired_level = self._sync_target_thinking_level(
+                member, turn.thinking_level, session.get("thinking_level"),
+            )
+            if sync_thinking:
+                changes["thinking_level"] = desired_level
+            service_tier = member["service_tier"]
+            current_tier = session.get("service_tier")
+            if service_tier is None and current_tier is not None:
+                default_service_tier = member_default_service_tier(
+                    self.app.runners.get(runner_id, {}), session.get("model") or member["model"],
+                )
+            if current_tier != (service_tier or default_service_tier):
+                changes["service_tier"] = service_tier
+        if session.get("permission_mode") != member["permission_mode"]:
+            changes["permission_mode"] = member["permission_mode"]
 
-        def dispatch(synced_level: str | None) -> None:
+        def wait_for_permission_sync():
+            # 宿主队列不能覆盖权限，等会话空闲后在送出指令前同步。
+            self._pending_option_sync[turn.session_id] = changes
+            turn.resume_submission = lambda: self._submit(turn, prompt, member, messages)
+
+        if "permission_mode" in changes and session.get("status") == "running":
+            wait_for_permission_sync()
+            return
+
+        def dispatch(synced: dict) -> None:
             if self.turns.get(turn.key) is not turn:
                 return
             if turn.cancelled:
                 self._finish(turn, "cancelled")
                 return
             params = dict(base_params)
-            effective_override = turn.thinking_level
-            if needs_sync and desired_level is not None and desired_level != synced_level:
-                effective_override = desired_level
-            if effective_override is not None:
-                params["thinking_level"] = effective_override
+            if turn.thinking_level is not None:
+                params["thinking_level"] = turn.thinking_level
+            pending = {key: value for key, value in changes.items() if value != synced.get(key)}
+            params.update({key: value for key, value in pending.items()
+                           if value is not None and key != "permission_mode"})
+            if "service_tier" in pending and pending["service_tier"] is None and default_service_tier is not None:
+                params["service_tier"] = default_service_tier
 
             def queued(ok: bool, result: Any, error: Any) -> None:
                 if ok and result.get("outcome") == "queued":
@@ -866,40 +898,45 @@ class Orchestrator:
                 if ok and result.get("request_id"):
                     self._accepted(turn, result["request_id"])
                 elif not turn.cancelled and not turn.started and (error or {}).get("code") == "busy":
-                    if needs_sync and desired_level != synced_level:
-                        self._pending_thinking_sync[turn.session_id] = desired_level
+                    if pending:
+                        self._pending_option_sync[turn.session_id] = pending
                     self.app.rpc("core.submit_follow_up", {**params, "mode": "queue"}, queued)
                 elif not turn.started:
                     self._finish(turn, "failed", "发送成员指令失败")
 
             if self.app.sessions.get(turn.session_id, {}).get("status") == "running":
-                if needs_sync and desired_level != synced_level:
-                    self._pending_thinking_sync[turn.session_id] = desired_level
+                if pending:
+                    self._pending_option_sync[turn.session_id] = pending
                 self.app.rpc("core.submit_follow_up", {**params, "mode": "queue"}, queued)
             else:
                 self.app.rpc("core.send_prompt", params, sent)
 
-        if needs_sync and session.get("status") != "running":
-            def updated(ok: bool, result: Any, _error: Any) -> None:
+        if changes and session.get("status") != "running":
+            def updated(ok: bool, result: Any, error: Any) -> None:
                 if self.turns.get(turn.key) is not turn:
                     return
                 if turn.cancelled:
                     self._finish(turn, "cancelled")
                     return
                 if ok:
-                    synced = (result or {}).get("thinking_level", desired_level)
-                    self.app.sessions.setdefault(turn.session_id, {"id": turn.session_id})["thinking_level"] = synced
-                    self._pending_thinking_sync.pop(turn.session_id, None)
-                    dispatch(synced)
+                    synced = self.app.sessions.setdefault(turn.session_id, {"id": turn.session_id})
+                    synced.update({key: (result or {}).get(key, value) for key, value in changes.items()})
+                    self._pending_option_sync.pop(turn.session_id, None)
+                elif "permission_mode" in changes:
+                    if (error or {}).get("code") == "busy":
+                        wait_for_permission_sync()
+                    else:
+                        self._pending_option_sync.pop(turn.session_id, None)
+                        self._finish(turn, "failed", "同步成员执行权限失败")
+                    return
                 else:
-                    self._pending_thinking_sync[turn.session_id] = desired_level
-                    dispatch(self.app.sessions.get(turn.session_id, {}).get("thinking_level"))
+                    self._pending_option_sync[turn.session_id] = changes
+                    synced = self.app.sessions.get(turn.session_id, {})
+                dispatch(synced)
 
-            self.app.rpc("core.update_session", {
-                "session_id": turn.session_id, "thinking_level": desired_level,
-            }, updated)
+            self.app.rpc("core.update_session", {"session_id": turn.session_id, **changes}, updated)
         else:
-            dispatch(current_level)
+            dispatch(session)
 
     def _accepted(self, turn: Turn, request_id: str, queued: bool = False) -> None:
         if self.turns.get(turn.key) is not turn:
@@ -994,7 +1031,7 @@ class Orchestrator:
             if status in ("completed", "failed"):
                 self.app.received(turn.group_id)
 
-        self._flush_pending_thinking_sync(turn.session_id)
+        self._flush_pending_option_sync(turn.session_id)
         self._pump(turn.group_id)
         self.app.group_changed(turn.group_id)
 
@@ -1014,7 +1051,10 @@ class Orchestrator:
         if turn.cancelled:
             return
         turn.cancelled = True
-        if turn.request_id is not None:
+        if turn.resume_submission is not None:
+            self._pending_option_sync.pop(turn.session_id, None)
+            self._finish(turn, "cancelled")
+        elif turn.request_id is not None:
             self._cancel_request(turn)
             self._finish(turn, "cancelled")
         elif turn.message_id is not None:
@@ -1083,7 +1123,7 @@ class Orchestrator:
         turn = Turn(member_id, group["id"], member["session_id"], summary_until=safe, instance_slot=instance_slot)
         self.turns[turn.key] = turn
         messages = [message for message in messages if message["id"] <= safe]
-        self._submit(turn, build_summary_prompt(group, messages), member["runner_id"], messages)
+        self._submit(turn, build_summary_prompt(group, messages), member, messages)
         self.app.group_changed(group["id"])
 
     def respond_approval(self, session_id: str, approval_id: str, option_id: str | None) -> None:
@@ -1134,19 +1174,27 @@ class Orchestrator:
                 self.app.group_changed(member["group_id"])
         elif event == "core.session_updated":
             session_id = params["session"]["id"]
-            if params["session"]["status"] != "running":
-                self._flush_pending_thinking_sync(session_id)
             member = self.store.member_for_session(session_id)
+            idle = params["session"]["status"] != "running"
+            if idle:
+                self._flush_pending_option_sync(session_id)
             if member:
-                if member.get("instance_slot") is not None and params["session"]["status"] != "running":
-                    self._pump(member["group_id"])
+                if idle:
+                    turn = self.turns.get(execution_key(member["id"], member.get("instance_slot")))
+                    if turn and turn.resume_submission is not None:
+                        resume = turn.resume_submission
+                        turn.resume_submission = None
+                        self._pending_option_sync.pop(session_id, None)
+                        resume()
+                    elif member.get("instance_slot") is not None:
+                        self._pump(member["group_id"])
                 self.app.group_changed(member["group_id"])
         elif event == "core.session_deleted":
             session_id = params["session_id"]
             self.usages.pop(session_id, None)
             self.approvals.pop(session_id, None)
             self.questions.pop(session_id, None)
-            self._pending_thinking_sync.pop(session_id, None)
+            self._pending_option_sync.pop(session_id, None)
             member = self.store.member_for_session(session_id)
             if member:
                 topic_start = self.store.get_group(member["group_id"])["topic_start_msg_id"]

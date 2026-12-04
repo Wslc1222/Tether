@@ -52,9 +52,14 @@
           "display_name": {"type": "string", "pattern": "\\S"},
           "models": {"type": "array", "items": {"type": "string", "pattern": "\\S"}, "uniqueItems": true},
           "default_model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          "model_display_names": {"type": "object", "additionalProperties": {"type": "string"}},
+          "service_tiers": {"type": "array", "items": {"$ref": "#/$defs/ServiceTierOption"}},
+          "model_service_tiers": {"type": "object", "additionalProperties": {"type": "array", "items": {"$ref": "#/$defs/ServiceTierOption"}}},
+          "default_service_tier": {"type": ["string", "null"]},
+          "model_default_service_tiers": {"type": "object", "additionalProperties": {"type": "string"}},
           "supports_images": {"type": "boolean"},
           "supports_account": {"type": "boolean"},
-          "supports_steer": {"type": "boolean", "description": "支持在活跃轮次内实时插话。指定单轮思考档位的追加指令会排队启动新轮次。"},
+          "supports_steer": {"type": "boolean", "description": "支持在活跃轮次内实时插话。指定单轮思考档位或服务档位的追加指令会排队启动新轮次。"},
           "supports_commands": {"type": "boolean"},
           "commands": {"type": "array", "items": {"$ref": "#/$defs/RunnerSlashCommand"}}
         },
@@ -201,6 +206,15 @@
     }
   ],
   "$defs": {
+    "ServiceTierOption": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "label": {"type": "string"},
+        "description": {"type": ["string", "null"]}
+      },
+      "required": ["id", "label"]
+    },
     "FileHandler": {
       "type": "object",
       "properties": {
@@ -227,7 +241,7 @@
       "required": ["name", "description", "source"],
       "additionalProperties": false
     },
-    "Slot": {"enum": ["left_sidebar", "main_view", "popover", "right_panel", "settings_section"]},
+    "Slot": {"enum": ["left_sidebar", "main_view", "popover", "right_panel", "settings_section", "modal"]},
     "HeaderAction": {
       "type": "object",
       "properties": {

@@ -41,6 +41,7 @@ impl AgentRunner for TestRunner {
                 accent_light: 0x456789,
                 accent_dark: 0xABCDEF,
             }),
+            ..RunnerInfo::default()
         }
     }
 
@@ -471,6 +472,8 @@ fn sidebar_timestamps_advance_only_on_terminal_events() {
         external_session_id: None,
         model: None,
         thinking_level: None,
+        service_tier: None,
+        permission_mode: None,
         unread: false,
         created_at_ms: timestamp,
         updated_at_ms: timestamp,

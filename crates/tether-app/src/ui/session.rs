@@ -42,7 +42,7 @@ use tether_core::{
 
 use crate::{
     attachments::{self, AttachmentSource, MAX_IMAGES},
-    icons::{has_runner_icon, runner_icon_path, AppIcon},
+    icons::AppIcon,
     state::origin_label,
     terminal,
 };
@@ -1164,24 +1164,7 @@ impl TetherWindow {
     }
 
     pub(super) fn runner_icon(&self, runner_id: &str, size: Pixels, cx: &App) -> AnyElement {
-        let palette = Palette::current(cx);
-        if let Some(brand) = self
-            .state
-            .runner_brand(runner_id)
-            .filter(|_| has_runner_icon(runner_id))
-        {
-            return svg()
-                .path(runner_icon_path(runner_id))
-                .size(size)
-                .flex_shrink_0()
-                .text_color(palette.runner_brand_color(brand))
-                .into_any_element();
-        }
-        Icon::new(AppIcon::SquareTerminal)
-            .size(size)
-            .flex_shrink_0()
-            .text_color(palette.text_secondary)
-            .into_any_element()
+        super::model_picker::runner_icon(&self.state, runner_id, size, cx)
     }
 
     fn brain_badge_icon(size: Pixels, cx: &App) -> AnyElement {

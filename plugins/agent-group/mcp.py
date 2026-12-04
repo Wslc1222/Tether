@@ -69,7 +69,6 @@ TOOLS = [
     }, ("group_id",)),
     _tool("start_new_topic", "在原群聊中开启新话题，停止当前回复并让成员下次被点名时开启新会话。", {
         "group_id": GROUP_ID,
-        "title": {"type": "string", "description": "可选的话题标题"},
     }, ("group_id",)),
     _tool("stop_group_relay", "停止群聊接力。省略 run_id 时停止该群全部接力。", {
         "group_id": GROUP_ID,
@@ -215,7 +214,7 @@ def call_tool(app, params):
             )
             result = {"message": _public_message(message)}
         elif tool == "start_new_topic":
-            result = app.orchestrator.start_new_topic(group_id, args.get("title", ""))
+            result = app.orchestrator.start_new_topic(group_id)
             app.reset_topic_view(group_id)
         else:
             run_id = args.get("run_id")

@@ -8,7 +8,8 @@ use crate::{
 use gpui_kit::base::FocusTrapElement;
 use serde::Deserialize;
 use tether_plugins::{
-    DialogSpec, PluginAppState, PluginTheme, RpcError, SetRightPanelParams, SettingKind,
+    DialogSpec, PluginAppState, PluginTheme, RpcError, SetModalParams, SetRightPanelParams,
+    SettingKind,
 };
 use tokio::sync::oneshot;
 
@@ -89,7 +90,12 @@ impl TetherWindow {
                 }
             };
             self.close_plugin_popover(cx);
-            let return_focus = window.focused(cx);
+            let return_focus =
+                if self.plugins.modal.is_some() && self.close_model_picker(window, cx, false) {
+                    self.plugins.modal.as_ref().map(|modal| modal.focus.clone())
+                } else {
+                    window.focused(cx)
+                };
             let focus = cx.focus_handle();
             focus.focus(window, cx);
             self.plugins.dialog = Some(Dialog {
@@ -143,6 +149,9 @@ impl TetherWindow {
                     });
                     state["popover"] = json!(self.plugins.popover.as_ref().map(|(plugin, action)| {
                         json!({"plugin_id": plugin, "action_id": action, "pinned": self.plugins.popover_pinned})
+                    }));
+                    state["modal"] = json!(self.plugins.modal.as_ref().map(|modal| {
+                        json!({"plugin_id": modal.plugin_id, "title": modal.title, "size": modal.size})
                     }));
                     return Ok(state);
                 }
@@ -263,6 +272,62 @@ impl TetherWindow {
                         self.set_plugin_panel_open(false, cx);
                     }
                 }
+                "ui.set_modal" => {
+                    let SetModalParams { open, title, size } = SetModalParams::deserialize(&params)
+                        .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+                    if open {
+                        let card = self
+                            .plugins
+                            .cards
+                            .get(&plugin)
+                            .filter(|card| card.startup_enabled && card.snapshot.enabled)
+                            .ok_or_else(|| RpcError::unavailable("插件未启用"))?;
+                        let manifest = &card.snapshot.manifest;
+                        if !manifest.slots.contains(&PluginSlot::Modal) {
+                            return Err(RpcError::new("forbidden", "插件未声明 modal 槽位"));
+                        }
+                        let title = title
+                            .filter(|title| !title.trim().is_empty())
+                            .unwrap_or_else(|| manifest.name.clone());
+                        let size = size.unwrap_or_default();
+                        let restart_count = card.snapshot.restart_count;
+                        self.close_plugin_popover(cx);
+                        if let Some(modal) = self.plugins.modal.as_mut().filter(|modal| {
+                            modal.plugin_id == plugin && modal.restart_count == restart_count
+                        }) {
+                            modal.title = title;
+                            modal.size = size;
+                        } else {
+                            self.close_plugin_modal(window, cx);
+                            let return_focus = window.focused(cx);
+                            self.close_model_picker(window, cx, false);
+                            let focus = cx.focus_handle();
+                            let return_focus = if let Some(dialog) = self.plugins.dialog.as_mut() {
+                                dialog.return_focus.replace(focus.clone())
+                            } else {
+                                focus.focus(window, cx);
+                                return_focus
+                            };
+                            self.plugins.modal = Some(PluginModal {
+                                plugin_id: plugin,
+                                title,
+                                size,
+                                restart_count,
+                                focus,
+                                return_focus,
+                            });
+                            self.set_overlay_open("plugin-modal", true, cx);
+                        }
+                        cx.notify();
+                    } else if self
+                        .plugins
+                        .modal
+                        .as_ref()
+                        .is_some_and(|modal| modal.plugin_id == plugin)
+                    {
+                        self.close_plugin_modal(window, cx);
+                    }
+                }
                 "app.clipboard_read" => {
                     return Ok(json!({"text":cx.read_from_clipboard().and_then(|item|item.text())}))
                 }
@@ -277,6 +342,45 @@ impl TetherWindow {
             Ok(json!({}))
         })();
         let _ = reply.send(result);
+    }
+
+    pub(in crate::ui) fn close_plugin_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(modal) = self.plugins.modal.take() else {
+            return false;
+        };
+        self.close_model_picker(window, cx, false);
+        if let Some(dialog) = self.plugins.dialog.as_mut() {
+            dialog.return_focus = modal.return_focus;
+        } else if let Some(focus) = modal.return_focus {
+            focus.focus(window, cx);
+        } else {
+            window.blur(cx);
+        }
+        self.set_overlay_open("plugin-modal", false, cx);
+        cx.notify();
+        true
+    }
+
+    pub(in crate::ui) fn dismiss_plugin_overlay_on_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.plugins.dialog.is_some() {
+            return false;
+        }
+        if let Some(modal) = self.plugins.modal.as_ref() {
+            return !self.plugin_slot_menu_open(PluginSlot::Modal, &modal.plugin_id)
+                && self.close_plugin_modal(window, cx);
+        }
+        (!self.plugins.popover_pinned && self.close_plugin_popover(cx))
+            || (self.open_overlays.contains("plugin-right-panel")
+                && !self.right_panel_menu_open()
+                && self.set_plugin_panel_open(false, cx))
     }
 
     pub(in crate::ui) fn finish_plugin_dialog(

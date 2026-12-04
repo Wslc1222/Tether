@@ -205,12 +205,25 @@ impl TetherWindow {
             .child(sections)
     }
 
+    pub(super) fn apply_permission_mode(&mut self, mode: PermissionMode) {
+        self.permission_mode = mode;
+        #[cfg(target_os = "macos")]
+        // SAFETY: NSString 是 NSUserDefaults 支持的属性列表值。
+        unsafe {
+            super::NSUserDefaults::standardUserDefaults().setObject_forKey(
+                Some(&super::NSString::from_str(serialize_permission_mode(mode))),
+                &super::NSString::from_str(super::PERMISSION_MODE_KEY),
+            );
+        }
+    }
+
     fn permission_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let segments = [
             (PermissionMode::CliDefault, "跟随 CLI 原生"),
             (PermissionMode::ReadOnly, "只读"),
             (PermissionMode::AutoExecute, "自动执行"),
+            (PermissionMode::FullAccess, "完全访问"),
         ]
         .map(|(mode, label)| {
             let selected = mode == self.permission_mode;
@@ -224,18 +237,10 @@ impl TetherWindow {
                     .toggled(selected)
                     .accessibility_label(label)
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.permission_mode = mode;
                         if let Some(runtime) = &view.runtime {
                             runtime.set_permission_mode(mode);
                         }
-                        #[cfg(target_os = "macos")]
-                        // SAFETY: NSString 是 NSUserDefaults 支持的属性列表值。
-                        unsafe {
-                            super::NSUserDefaults::standardUserDefaults().setObject_forKey(
-                                Some(&super::NSString::from_str(id)),
-                                &super::NSString::from_str(super::PERMISSION_MODE_KEY),
-                            );
-                        }
+                        view.apply_permission_mode(mode);
                         cx.notify();
                     })),
                 SharedString::from(format!("permission-mode-{id}")),
@@ -253,6 +258,9 @@ impl TetherWindow {
             PermissionMode::CliDefault => "沿用执行器配置。CLI 请求审批时可在会话中确认。",
             PermissionMode::ReadOnly => "限制文件写入和出站网络，自动拒绝权限请求。",
             PermissionMode::AutoExecute => "可在工作区写入和访问网络，执行时免审批。",
+            PermissionMode::FullAccess => {
+                "允许读写工作区外目录（如 /Applications/）和访问网络，执行时免审批。"
+            }
         };
         v_flex()
             .gap_2()
@@ -369,6 +377,11 @@ impl TetherWindow {
                 permissions.map(|permissions| permissions.notifications.label()),
                 "x-apple.systempreferences:com.apple.preference.notifications",
             ),
+            (
+                "App 管理",
+                Some("允许更新或安装 /Applications/ 中的应用（请在系统设置中确认开启）"),
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles",
+            ),
         ];
         v_flex()
             .debug_selector(|| "settings-system-permissions".into())
@@ -395,19 +408,20 @@ impl TetherWindow {
                             ),
                     ),
             )
-            .children(rows.into_iter().map(|(label, status, url)| {
+            .children(rows.into_iter().map(|(label, detail, url)| {
                 h_flex()
                     .justify_between()
                     .gap_2()
                     .child(
                         v_flex().min_w_0().child(Label::new(label).text_sm()).child(
-                            Label::new(status.unwrap_or(status_placeholder))
+                            Label::new(detail.unwrap_or(status_placeholder))
                                 .text_xs()
                                 .text_color(palette.text_secondary),
                         ),
                     )
                     .child(
                         Button::new(url)
+                            .debug_selector(move || url.into())
                             .ghost()
                             .small()
                             .label("前往设置")
@@ -596,16 +610,13 @@ pub(super) fn parse_permission_mode(raw: &str) -> PermissionMode {
     match raw {
         "read_only" => PermissionMode::ReadOnly,
         "auto_execute" => PermissionMode::AutoExecute,
+        "full_access" => PermissionMode::FullAccess,
         _ => PermissionMode::CliDefault,
     }
 }
 
 pub(super) fn serialize_permission_mode(mode: PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::CliDefault => "cli_default",
-        PermissionMode::ReadOnly => "read_only",
-        PermissionMode::AutoExecute => "auto_execute",
-    }
+    mode.as_str()
 }
 
 #[cfg(any(target_os = "macos", test))]

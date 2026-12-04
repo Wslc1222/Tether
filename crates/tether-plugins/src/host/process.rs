@@ -564,7 +564,10 @@ async fn handle_method(ctx: &DispatchContext, method: &str, params: Value) -> Re
         "ui.set_right_panel" if !ctx.manifest.slots.contains(&PluginSlot::RightPanel) => {
             Err(RpcError::unavailable("插件未声明 right_panel 槽位"))
         }
-        "ui.show_dialog" | "ui.pick_path" | "ui.set_right_panel" => {
+        "ui.set_modal" if !ctx.manifest.slots.contains(&PluginSlot::Modal) => {
+            Err(RpcError::new("forbidden", "插件未声明 modal 槽位"))
+        }
+        "ui.show_dialog" | "ui.pick_path" | "ui.set_right_panel" | "ui.set_modal" => {
             ctx.bridge.call_app(&ctx.manifest.id, method, params).await
         }
 

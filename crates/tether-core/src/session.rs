@@ -1,3 +1,4 @@
+use crate::PermissionMode;
 use serde::{Deserialize, Serialize};
 
 /// 会话来源：本地前台发起，或由某个可插拔云端大脑远程触发。
@@ -36,6 +37,11 @@ pub struct Session {
     pub external_session_id: Option<String>,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
+    #[serde(default)]
+    pub service_tier: Option<String>,
+    /// 会话权限覆盖，省略时跟随全局默认权限。
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
     pub unread: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -65,6 +71,8 @@ impl Session {
             external_session_id: None,
             model,
             thinking_level,
+            service_tier: None,
+            permission_mode: None,
             unread: false,
             created_at_ms: now,
             updated_at_ms: now,

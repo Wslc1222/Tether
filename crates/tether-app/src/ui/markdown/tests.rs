@@ -489,6 +489,8 @@ fn saved_visualize_directive_renders_a_card_and_copies_the_html_fragment(cx: &mu
         external_session_id: None,
         model: None,
         thinking_level: None,
+        service_tier: None,
+        permission_mode: None,
         unread: false,
         created_at_ms: 0,
         updated_at_ms: 0,

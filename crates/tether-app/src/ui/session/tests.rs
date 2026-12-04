@@ -109,7 +109,7 @@ fn running_composer_supports_default_and_alternate_actions_and_removes_queue_ite
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(1208.), px(540.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, true);
-        view.load_test_right_panel(cx);
+        view.load_test_right_panel(window, cx);
         view.state = ConsoleState::load(&runtime).unwrap();
         view.state.runners = vec![RunnerInfo {
             display_name: "测试一个名称很长的执行器".into(),
@@ -168,14 +168,15 @@ fn running_composer_supports_default_and_alternate_actions_and_removes_queue_ite
     set_draft(&mut visual, "纠正");
     draw(&mut visual);
     let composer = visual.debug_bounds("composer").unwrap();
-    let model = visual.debug_bounds("模型").unwrap();
-    let thinking = visual.debug_bounds("思考程度").unwrap();
+    let model = visual.debug_bounds("model-picker").unwrap();
     let alternate = visual.debug_bounds("composer-alternate").unwrap();
     let stop = visual.debug_bounds("composer-stop").unwrap();
     let send = visual.debug_bounds("composer-action").unwrap();
-    assert!(model.right() <= thinking.left() && thinking.right() <= alternate.left());
+    assert!(model.right() <= alternate.left());
     assert!(alternate.right() <= stop.left() && stop.right() <= send.left());
     assert!(send.right() <= composer.right());
+    visual.simulate_click(model.center(), Default::default());
+    assert!(visual.debug_bounds("model-picker-menu").is_none());
     visual.simulate_keystrokes("shift-enter");
     handle
         .update(&mut visual, |view, _, cx| {
@@ -297,6 +298,8 @@ fn sidebar_session(id: &str, workspace: &str, title: &str) -> Session {
         external_session_id: None,
         model: None,
         thinking_level: None,
+        service_tier: None,
+        permission_mode: None,
         unread: false,
         created_at_ms: 0,
         updated_at_ms: 0,
@@ -686,6 +689,8 @@ fn sidebar_workspace_spacing_and_session_content_are_consistent(cx: &mut TestApp
                 external_session_id: None,
                 model: None,
                 thinking_level: None,
+                service_tier: None,
+                permission_mode: None,
                 unread: false,
                 created_at_ms: 0,
                 updated_at_ms: 0,
@@ -781,6 +786,8 @@ fn sidebar_session_actions_copy_ids_and_restore_composer(cx: &mut TestAppContext
                 external_session_id: external_id.map(str::to_owned),
                 model: None,
                 thinking_level: None,
+                service_tier: None,
+                permission_mode: None,
                 unread,
                 created_at_ms: 0,
                 updated_at_ms: 0,
@@ -2346,6 +2353,8 @@ fn timeline_discloses_brain_prompts_and_mixed_process_items_independently(cx: &m
         external_session_id: None,
         model: None,
         thinking_level: None,
+        service_tier: None,
+        permission_mode: None,
         unread: false,
         created_at_ms: 0,
         updated_at_ms: 0,
@@ -2532,6 +2541,8 @@ fn minimap_test_runtime(sessions: &[(&str, i64)]) -> Arc<TetherRuntime> {
                 external_session_id: None,
                 model: None,
                 thinking_level: None,
+                service_tier: None,
+                permission_mode: None,
                 unread: false,
                 created_at_ms: 0,
                 updated_at_ms: 0,
@@ -3402,6 +3413,8 @@ fn brain_web_clears_sidebar_session_highlight_until_returning_to_command(cx: &mu
             external_session_id: None,
             model: None,
             thinking_level: None,
+            service_tier: None,
+            permission_mode: None,
             unread: false,
             created_at_ms: 0,
             updated_at_ms: 0,
@@ -3460,6 +3473,8 @@ fn session_indicator_rules_cover_all_four_states_mutually_exclusively() {
         external_session_id: None,
         model: None,
         thinking_level: None,
+        service_tier: None,
+        permission_mode: None,
         unread,
         created_at_ms: 0,
         updated_at_ms: 0,
@@ -3591,6 +3606,8 @@ fn sidebar_session_rows_render_single_status_dot_for_running_failed_and_complete
                 external_session_id: None,
                 model: None,
                 thinking_level: None,
+                service_tier: None,
+                permission_mode: None,
                 unread,
                 created_at_ms: 0,
                 updated_at_ms: 0,

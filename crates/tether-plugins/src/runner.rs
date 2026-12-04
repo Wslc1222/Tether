@@ -24,6 +24,8 @@ pub enum PluginTurnEvent {
     ResolvedOptions {
         model: Option<String>,
         thinking_level: Option<String>,
+        #[serde(default)]
+        service_tier: Option<String>,
     },
     ThoughtDelta {
         text: String,
@@ -173,7 +175,6 @@ impl PluginRunner {
                 .display_name
                 .clone()
                 .unwrap_or_else(|| self.spec.id.clone()),
-            binary_path: None,
             available,
             detected_models: self.spec.models.clone(),
             default_model: self
@@ -181,12 +182,14 @@ impl PluginRunner {
                 .default_model
                 .clone()
                 .or_else(|| self.spec.models.first().cloned()),
-            default_thinking_level: None,
-            thinking_levels: Vec::new(),
-            model_thinking_levels: BTreeMap::new(),
+            model_display_names: self.spec.model_display_names.clone(),
+            service_tiers: self.spec.service_tiers.clone(),
+            model_service_tiers: self.spec.model_service_tiers.clone(),
+            default_service_tier: self.spec.default_service_tier.clone(),
+            model_default_service_tiers: self.spec.model_default_service_tiers.clone(),
             supports_images: self.spec.supports_images,
             supports_steer: self.spec.supports_steer,
-            brand: None,
+            ..RunnerInfo::default()
         }
     }
 }
@@ -490,9 +493,11 @@ impl AgentRunner for PluginRunner {
                     PluginTurnEvent::ResolvedOptions {
                         model,
                         thinking_level,
+                        service_tier,
                     } => RunnerEvent::ResolvedOptions {
                         model,
                         thinking_level,
+                        service_tier,
                     },
                     PluginTurnEvent::ThoughtDelta { text } => {
                         RunnerEvent::Progress(SessionEventKind::ThoughtDelta { text })

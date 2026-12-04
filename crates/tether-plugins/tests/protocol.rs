@@ -1,14 +1,14 @@
 use serde_json::{json, Value};
 use tether_plugins::{
-    MainLayout, PluginManifest, RightPanelMode, RpcError, RpcFrame, RpcId, SetRightPanelParams,
-    UiNode,
+    MainLayout, ModalSize, PluginManifest, RightPanelMode, RpcError, RpcFrame, RpcId,
+    SetModalParams, SetRightPanelParams, UiNode,
 };
 
 #[test]
 fn all_ui_nodes_round_trip_with_stable_wire_names() {
     let text = json!({"kind": "text", "value": "在线"});
     let nodes = [
-        json!({"kind":"box","direction":"row","surface":"lane","padding":"md","gap":"sm","radius":"lg","border":true,"justify":"between","align":"center","grow":true,"children":[text.clone()]}),
+        json!({"kind":"box","direction":"row","surface":"lane","padding":"md","padding_x":"lg","padding_y":"xs","gap":"sm","radius":"lg","border":true,"justify":"between","align":"center","grow":true,"children":[text.clone()]}),
         json!({"kind":"alert","title":"提醒","message":"连接正常","tone":"info","banner":false}),
         json!({"kind":"checkbox","label":"已完成","checked":true,"action_id":"check"}),
         json!({"kind":"avatar","name":"Dot","size":"sm"}),
@@ -28,6 +28,7 @@ fn all_ui_nodes_round_trip_with_stable_wire_names() {
         json!({"kind": "section", "title": "状态", "children": [text.clone()]}),
         json!({"kind": "tabs", "tabs": [{"id": "main", "label": "主面板", "children": [text.clone()]}], "active_tab": "main"}),
         json!({"kind": "divider"}),
+        json!({"kind": "divider", "orientation": "vertical"}),
         json!({"kind": "spacer", "size": "sm"}),
         text,
         json!({"kind": "badge", "label": "在线", "tone": "success", "icon": "check"}),
@@ -44,6 +45,7 @@ fn all_ui_nodes_round_trip_with_stable_wire_names() {
         json!({"kind": "select", "action_id": "filter", "options": [{"value": "all", "label": "全部"}], "selected": "all", "placeholder": "筛选"}),
         json!({"kind": "switch", "label": "启用", "checked": true, "action_id": "toggle"}),
         json!({"kind": "segmented", "options": [{"value": "all", "label": "全部"}], "selected": "all", "action_id": "filter"}),
+        json!({"kind":"model_picker","key":"picker","action_id":"pick","runner_id":"demo","model":"m","thinking_level":"high","service_tier":"priority","allow_runner_switch":false,"allow_default":true,"disabled":true,"full_width":true,"placeholder":"选择模型","payload":{"member_id":"42"}}),
     ];
     for wire in nodes {
         let node: UiNode = serde_json::from_value(wire.clone()).unwrap();
@@ -75,14 +77,14 @@ fn rejects_removed_protocol_shapes_and_invalid_grid_bounds() {
 
 #[test]
 fn patches_only_the_keyed_descendant() {
-    let original = json!({"kind":"scroll","children":[{"kind":"tabs","tabs":[{"id":"tab","label":"页","children":[{"kind":"collapsible","title":"表单","children":[{"kind":"list","items":[]},{"kind":"textarea","key":"draft","action_id":"edit","value":"旧值"}]}]}]}]});
+    let original = json!({"kind":"scroll","children":[{"kind":"tabs","tabs":[{"id":"tab","label":"页","children":[{"kind":"collapsible","title":"表单","children":[{"kind":"list","items":[]},{"kind":"model_picker","key":"picker","action_id":"pick","service_tier":"priority"}]}]}]}]});
     let mut tree: UiNode = serde_json::from_value(original.clone()).unwrap();
     let mut expected = original;
     let edit = &mut expected["children"][0]["tabs"][0]["children"][0]["children"][1];
-    edit["value"] = json!("新值");
+    edit["service_tier"] = json!("default");
     let replacement: UiNode = serde_json::from_value(edit.clone()).unwrap();
     assert!(!tree.patch_by_key("missing", replacement.clone()));
-    assert!(tree.patch_by_key("draft", replacement));
+    assert!(tree.patch_by_key("picker", replacement));
     assert_eq!(tree, serde_json::from_value::<UiNode>(expected).unwrap());
 }
 
@@ -124,6 +126,25 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         ),
         RpcFrame::request("9", "core.list_session_changes", json!(null)),
         RpcFrame::request(
+            "create-session",
+            "core.create_session",
+            json!({"workspace_id":"w","runner_id":"r","title":"会话","permission_mode":"full_access"}),
+        ),
+        RpcFrame::request(
+            "reset-permission",
+            "core.update_session",
+            json!({"session_id":"s","permission_mode":null}),
+        ),
+        RpcFrame::request(
+            "global-permission",
+            "core.set_permission_mode",
+            json!({"mode":"full_access"}),
+        ),
+        RpcFrame::event(
+            "core.permission_mode_updated",
+            json!({"mode":"full_access"}),
+        ),
+        RpcFrame::request(
             "legacy-events",
             "core.list_session_events",
             json!({"session_id":"s"}),
@@ -136,19 +157,42 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         RpcFrame::request(
             "turn",
             "core.send_prompt",
-            json!({"session_id":"s","prompt":"开始","thinking_level":"high"}),
+            json!({"session_id":"s","prompt":"开始","thinking_level":"high","service_tier":"priority"}),
         ),
         RpcFrame::request(
             "follow-up",
             "core.submit_follow_up",
-            json!({"session_id":"s","prompt":"继续","mode":"steer","thinking_level":null}),
+            json!({"session_id":"s","prompt":"继续","mode":"steer","thinking_level":null,"service_tier":"default"}),
         ),
         RpcFrame::event(
             "core.queue_updated",
             json!({"session_id":"s","queued":[
-                {"id":"q1","session_id":"s","sender":"plugin:group","text":"分析","thinking_level":"high"},
+                {"id":"q1","session_id":"s","sender":"plugin:group","text":"分析","thinking_level":"high","service_tier":"default"},
                 {"id":"q2","session_id":"s","sender":"plugin:group","text":"整理"}
             ]}),
+        ),
+        RpcFrame::event(
+            "runner.turn_event",
+            json!({"runner_id":"r","session_id":"s","request_id":"t","event":{"type":"resolved_options","service_tier":"priority"}}),
+        ),
+        RpcFrame::event(
+            "runner.run_turn",
+            json!({"runner_id":"r","request":{
+                "session_id":"s","request_id":"t","workspace_path":"/work","access_mode":"read_only",
+                "permission_mode":"full_access","prompt":"开始"
+            }}),
+        ),
+        RpcFrame::event(
+            "core.session_updated",
+            json!({"session":{
+                "id":"s","title":"会话","workspace_id":"w","runner_id":"r","origin":{"type":"local"},
+                "has_brain_prompt":false,"status":"idle","unread":false,"created_at_ms":0,"updated_at_ms":0,
+                "permission_mode":"full_access"
+            }}),
+        ),
+        RpcFrame::event(
+            "ui.render",
+            json!({"slot":"right_panel","root":{"kind":"model_picker","action_id":"pick","service_tier":"priority"}}),
         ),
         RpcFrame::ok(RpcId::Number(7), json!({"topics":["sessions"]})),
         RpcFrame::err(RpcId::String("7".into()), RpcError::not_found("未知方法")),
@@ -213,7 +257,9 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
     })));
     let mut extensions = json!({
         "protocol_version":3,"id":"extension","name":"扩展","version":"1.0.0","entry":"python3 main.py",
-        "runners":[{"id":"runner","supports_commands":true,"commands":[
+        "runners":[{"id":"runner","supports_commands":true,"model_display_names":{"m":"模型"},
+            "model_service_tiers":{"m":[{"id":"default","label":"标准"}]},
+            "model_default_service_tiers":{"m":"default"},"commands":[
             {"name":"code-review","description":"审查","source":"测试","kind":"skill"}
         ]}],
         "file_handlers":[{"id":"markdown","label":"预览 Markdown","extensions":["md","trace.json"]}]
@@ -260,6 +306,10 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         json!({"id":"events","method":"core.list_session_events","params":{"session_id":"s","before_id":42}}),
         json!({"id":"events","method":"core.list_session_events","params":{"session_id":"s","limit":-1}}),
         json!({"id":"turn","method":"core.send_prompt","params":{"session_id":"s","prompt":"开始","thinking_level":3}}),
+        json!({"id":"turn","method":"core.send_prompt","params":{"session_id":"s","prompt":"开始","service_tier":3}}),
+        json!({"id":"permission","method":"core.update_session","params":{"session_id":"s","permission_mode":""}}),
+        json!({"event":"core.permission_mode_updated","params":{"mode":"workspace_write"}}),
+        json!({"event":"ui.render","params":{"slot":"right_panel","root":{"kind":"model_picker","service_tier":"priority"}}}),
         json!({"id":"follow-up","method":"core.submit_follow_up","params":{"session_id":"s","prompt":"继续","thinking_level":false}}),
         json!({"event":"core.queue_updated","params":{"session_id":"s","queued":[
             {"id":"q","session_id":"s","sender":"plugin:group","text":"分析","thinking_level":[]}
@@ -332,6 +382,65 @@ fn manifest_schema_only_allows_hide_host_header_for_main_view() {
             hide_header == Some(true)
         );
     }
+}
+
+#[test]
+fn frame_schema_validates_modal_control_and_slot_operations() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let frames = jsonschema::draft202012::new(&schema).unwrap();
+    for (params, size) in [
+        (json!({"open":false}), ModalSize::Md),
+        (json!({"open":true,"title":null,"size":null}), ModalSize::Md),
+        (
+            json!({"open":true,"title":"详情","size":"sm"}),
+            ModalSize::Sm,
+        ),
+        (json!({"open":true,"size":"lg"}), ModalSize::Lg),
+    ] {
+        let request = RpcFrame::request("modal", "ui.set_modal", params.clone());
+        frames
+            .validate(&serde_json::to_value(request).unwrap())
+            .unwrap();
+        let parsed: SetModalParams = serde_json::from_value(params).unwrap();
+        assert_eq!(parsed.size.unwrap_or_default(), size);
+    }
+    for params in [
+        json!({"title":"详情"}),
+        json!({"open":true,"size":"wide"}),
+        json!({"open":true,"title":1}),
+        json!({"open":true,"plugin_id":"other"}),
+    ] {
+        assert!(!frames.is_valid(&json!({"id":1,"method":"ui.set_modal","params":params})));
+        assert!(serde_json::from_value::<SetModalParams>(params).is_err());
+    }
+    for frame in [
+        RpcFrame::request(
+            "render",
+            "ui.render",
+            json!({
+                "slot":"modal","root":{"kind":"box","padding_x":"lg","padding_y":"xs",
+                    "children":[{"kind":"divider","key":"separator","orientation":"vertical"}]}
+            }),
+        ),
+        RpcFrame::request(
+            "patch",
+            "ui.render_patch",
+            json!({
+                "slot":"modal","key":"separator","node":{"kind":"divider","key":"separator"}
+            }),
+        ),
+        RpcFrame::event("ui.slot_state", json!({"slot":"modal","visible":true})),
+    ] {
+        frames
+            .validate(&serde_json::to_value(frame).unwrap())
+            .unwrap();
+    }
+    assert!(!frames.is_valid(&json!({"event":"ui.render","params":{
+        "slot":"modal","root":{"kind":"divider","orientation":"diagonal"}
+    }})));
 }
 
 #[test]

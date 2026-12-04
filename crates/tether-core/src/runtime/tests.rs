@@ -53,6 +53,7 @@ impl AgentRunner for MockRunner {
             supports_images: self.supports_images(),
             supports_steer: self.supports_steer(),
             brand: None,
+            ..RunnerInfo::default()
         }
     }
 
@@ -78,6 +79,7 @@ impl AgentRunner for MockRunner {
         emit(RunnerEvent::ResolvedOptions {
             model: Some("resolved-model".into()),
             thinking_level: Some("xhigh".into()),
+            service_tier: None,
         })?;
         emit(RunnerEvent::Progress(SessionEventKind::ThoughtDelta {
             text: "检查工作区".into(),
@@ -362,6 +364,7 @@ fn per_turn_thinking_level_does_not_change_session_defaults_or_backfill_override
                 "深度检查",
                 vec![],
                 Some(" xhigh \n".into()),
+                None,
             )
             .unwrap();
         let call = calls.recv_timeout(WAIT).unwrap();
@@ -378,7 +381,14 @@ fn per_turn_thinking_level_does_not_change_session_defaults_or_backfill_override
         assert_eq!(stored.thinking_level, default_level);
 
         runtime
-            .send_prompt_with_options(&session.id, "你", "继续检查", vec![], Some(" \t".into()))
+            .send_prompt_with_options(
+                &session.id,
+                "你",
+                "继续检查",
+                vec![],
+                Some(" \t".into()),
+                None,
+            )
             .unwrap();
         let call = calls.recv_timeout(WAIT).unwrap();
         assert_eq!(call.request.thinking_level, default_level);
@@ -682,6 +692,7 @@ fn queued_follow_ups_run_in_order_and_can_be_removed() {
                 vec![],
                 FollowUpMode::Queue,
                 level.map(str::to_owned),
+                None,
             )
             .unwrap()
     };
@@ -762,6 +773,7 @@ fn steer_with_an_explicit_thinking_level_waits_for_a_new_turn() {
             vec![],
             FollowUpMode::Steer,
             Some("low".into()),
+            None,
         )
         .unwrap();
     let FollowUpOutcome::Queued { queued_id } = outcome else {
@@ -1569,6 +1581,8 @@ fn update_session_and_create_with_external_id_work_for_general_callers() {
                 title: Some("新标题".into()),
                 model: Some(Some("m2".into())),
                 thinking_level: Some(Some("high".into())),
+                service_tier: None,
+                permission_mode: None,
                 unread: Some(true),
             },
         )
@@ -1577,6 +1591,87 @@ fn update_session_and_create_with_external_id_work_for_general_callers() {
     assert_eq!(updated.model.as_deref(), Some("m2"));
     assert_eq!(updated.thinking_level.as_deref(), Some("high"));
     assert!(updated.unread);
+}
+
+#[test]
+fn global_permission_mode_notifies_subscribers_only_on_change() {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let events = runtime.subscribe();
+    runtime.set_permission_mode(PermissionMode::CliDefault);
+    assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    for mode in [PermissionMode::FullAccess, PermissionMode::ReadOnly] {
+        runtime.set_permission_mode(mode);
+        assert_eq!(runtime.permission_mode(), mode);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            RuntimeEvent::PermissionModeUpdated { mode: updated } if updated == mode
+        ));
+        runtime.set_permission_mode(mode);
+        assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+}
+
+#[test]
+fn session_permission_overrides_the_global_mode_until_cleared() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    runtime.set_permission_mode(PermissionMode::ReadOnly);
+    let session = runtime
+        .create_session_with_options(
+            &workspace.id,
+            "mock",
+            SessionOrigin::Local,
+            "会话权限",
+            None,
+            None,
+            None,
+            None,
+            Some(PermissionMode::FullAccess),
+        )
+        .unwrap();
+    for (update, expected) in [
+        (None, PermissionMode::FullAccess),
+        (
+            Some(Some(PermissionMode::AutoExecute)),
+            PermissionMode::AutoExecute,
+        ),
+        (Some(None), PermissionMode::ReadOnly),
+    ] {
+        let updated = runtime
+            .update_session(
+                &session.id,
+                SessionUpdate {
+                    title: Some("继续会话".into()),
+                    permission_mode: update,
+                    ..SessionUpdate::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            updated.permission_mode,
+            update.unwrap_or(session.permission_mode)
+        );
+        let events = runtime.subscribe();
+        runtime.send_prompt(&session.id, "你", "继续").unwrap();
+        let call = calls.recv_timeout(WAIT).unwrap();
+        assert_eq!(call.request.permission_mode, expected);
+        assert!(matches!(
+            runtime.update_session(
+                &session.id,
+                SessionUpdate {
+                    permission_mode: Some(None),
+                    ..SessionUpdate::default()
+                },
+            ),
+            Err(RuntimeError::SessionBusy(id)) if id == session.id
+        ));
+        call.finish.send(Finish::Success).unwrap();
+        wait_status(&events, &session.id, SessionStatus::Completed);
+    }
 }
 
 #[test]

@@ -104,8 +104,16 @@ impl<'a> RunnerSlashInvocation<'a> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceTierOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 /// 自动探测到的本地 CLI 运行时信息（用于极简零手填下拉菜单）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunnerInfo {
     pub id: String,
     pub display_name: String,
@@ -120,6 +128,16 @@ pub struct RunnerInfo {
     pub thinking_levels: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_thinking_levels: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_display_names: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_tiers: Vec<ServiceTierOption>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_service_tiers: BTreeMap<String, Vec<ServiceTierOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_default_service_tiers: BTreeMap<String, String>,
     #[serde(default)]
     pub supports_images: bool,
     #[serde(default)]
@@ -142,6 +160,30 @@ impl RunnerInfo {
             .filter(|level| self.thinking_levels_for(model).contains(level))
             .map(String::as_str)
     }
+
+    pub fn service_tiers_for(&self, model: Option<&str>) -> &[ServiceTierOption] {
+        model
+            .or(self.default_model.as_deref())
+            .and_then(|id| self.model_service_tiers.get(id))
+            .unwrap_or(&self.service_tiers)
+    }
+
+    pub fn default_service_tier_for(&self, model: Option<&str>) -> Option<&str> {
+        let options = self.service_tiers_for(model);
+        model
+            .or(self.default_model.as_deref())
+            .and_then(|id| self.model_default_service_tiers.get(id))
+            .into_iter()
+            .chain(self.default_service_tier.iter())
+            .find(|id| options.iter().any(|option| &option.id == *id))
+            .map(String::as_str)
+    }
+
+    pub fn model_display_name<'a>(&'a self, model: &'a str) -> &'a str {
+        self.model_display_names
+            .get(model)
+            .map_or(model, String::as_str)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -151,6 +193,18 @@ pub enum PermissionMode {
     CliDefault,
     ReadOnly,
     AutoExecute,
+    FullAccess,
+}
+
+impl PermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CliDefault => "cli_default",
+            Self::ReadOnly => "read_only",
+            Self::AutoExecute => "auto_execute",
+            Self::FullAccess => "full_access",
+        }
+    }
 }
 
 /// 发起或续接一次本地 CLI 执行的统一请求。
@@ -169,6 +223,8 @@ pub struct RunnerRequest {
     pub images: Vec<ImageAttachment>,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
+    #[serde(default)]
+    pub service_tier: Option<String>,
     /// 宿主为本次执行注入的运行期环境变量（例如 `TETHER_MCP_CONFIG`）。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -375,6 +431,7 @@ pub enum RunnerEvent {
     ResolvedOptions {
         model: Option<String>,
         thinking_level: Option<String>,
+        service_tier: Option<String>,
     },
     /// 支持思考摘要、回复正文与工具调用。
     Progress(SessionEventKind),

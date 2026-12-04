@@ -264,6 +264,7 @@ impl AgentRunner for TestRunner {
             supports_images: false,
             supports_steer: false,
             brand: None,
+            ..RunnerInfo::default()
         }
     }
 

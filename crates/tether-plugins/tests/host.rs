@@ -379,9 +379,11 @@ for line in sys.stdin:
             call("ui.render",slot="settings_section",root=dict(kind="text",key="title",value="旧"))
             call("ui.render_patch",slot="settings_section",key="title",node=dict(kind="text",key="title",value="新"))
             topics=["sessions"]
+        elif p["action_id"]=="subscribe_controls":
+            topics=["sessions","controls"]
         else:
             topics=["*"]
-        assert call("events.subscribe",topics=topics)["topics"]==topics
+        assert call("events.subscribe",topics=topics)["topics"]==sorted(topics)
         emit(event="app.log",params=dict(level="info",message="订阅完成"))
     elif name=="ui.render_block":
         emit(id=f["id"],ok=True,result=dict(label=p["language"],node=dict(kind="log_list",entries=seen)))
@@ -392,6 +394,8 @@ for line in sys.stdin:
         if name=="core.workspace_changed":
             assert p["workspace_groups"]==workspace_groups, p
             assert p["workspaces"][0]["group_id"]==workspace_groups[0]["id"], p
+        elif name=="core.permission_mode_updated":
+            assert p=={"mode":"full_access"}, p
         seen.append(name)
 "#,
     );
@@ -418,7 +422,11 @@ for line in sys.stdin:
     assert_eq!(*bridge.0.lock().unwrap(), [("panel".into(), "web".into())]);
     assert!(host.snapshot("panel").unwrap().pid.is_none());
     let mut changes = host.subscribe();
-    for (action, wildcard) in [("open", false), ("subscribe_all", true)] {
+    for (action, wildcard, controls) in [
+        ("open", false, false),
+        ("subscribe_controls", false, true),
+        ("subscribe_all", true, true),
+    ] {
         host.dispatch_action_from("panel", action, json!(null), "slot", None)
             .await
             .unwrap();
@@ -464,6 +472,9 @@ for line in sys.stdin:
                 session_id: sid.clone(),
                 approval: None,
             },
+            RuntimeEvent::PermissionModeUpdated {
+                mode: tether_core::PermissionMode::FullAccess,
+            },
             RuntimeEvent::RequestPersistenceFailed {
                 session_id: sid.clone(),
                 request_id: "r".into(),
@@ -492,8 +503,13 @@ for line in sys.stdin:
                 "core.workspace_changed",
                 "core.queue_updated",
                 "core.queue_start_failed",
+            ]);
+        }
+        if controls {
+            expected.extend([
                 "core.question_updated",
                 "core.approval_updated",
+                "core.permission_mode_updated",
             ]);
         }
         expected.extend([

@@ -11,18 +11,22 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tether_core::{RunnerInfo, Session, SessionOrigin, SessionStatus, Workspace};
+use tether_core::{RunnerInfo, Session, SessionOrigin, SessionStatus, SessionUpdate, Workspace};
 use uuid::Uuid;
 
 use crate::icons::AppIcon;
 
-use super::{palette::Palette, toast::ToastKind, TetherWindow, View};
+use super::{model_picker::ModelPicker, palette::Palette, toast::ToastKind, TetherWindow, View};
 
-#[derive(Clone, Default)]
+#[cfg(test)]
+use super::model_picker::thinking_label;
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct DraftOptions {
     pub(super) runner_id: Option<String>,
     pub(super) model: Option<String>,
     pub(super) thinking_level: Option<String>,
+    pub(super) service_tier: Option<String>,
 }
 
 impl DraftOptions {
@@ -37,10 +41,27 @@ impl DraftOptions {
                 .filter(|level| runner.thinking_levels_for(Some(model)).contains(level))
                 .cloned()
         });
+        let service_tier = model.as_deref().and_then(|model| {
+            self.service_tier
+                .as_ref()
+                .filter(|id| {
+                    runner
+                        .service_tiers_for(Some(model))
+                        .iter()
+                        .any(|tier| &tier.id == *id)
+                })
+                .cloned()
+                .or_else(|| {
+                    runner
+                        .default_service_tier_for(Some(model))
+                        .map(str::to_owned)
+                })
+        });
         Self {
             runner_id: Some(runner.id.clone()),
             model,
             thinking_level,
+            service_tier,
         }
     }
 }
@@ -51,6 +72,7 @@ impl From<&Session> for DraftOptions {
             runner_id: Some(session.runner_id.clone()),
             model: session.model.clone(),
             thinking_level: session.thinking_level.clone(),
+            service_tier: session.service_tier.clone(),
         }
     }
 }
@@ -59,12 +81,6 @@ pub(super) struct SessionDraft {
     pub(super) id: String,
     pub(super) workspace_id: String,
     pub(super) options: DraftOptions,
-}
-
-#[derive(Clone, Copy)]
-enum SessionOption {
-    Model,
-    ThinkingLevel,
 }
 
 impl TetherWindow {
@@ -213,13 +229,16 @@ impl TetherWindow {
             .take(60)
             .collect();
         let options = draft.options.for_runner(runner);
-        let session = match runtime.create_session(
+        let session = match runtime.create_session_with_options(
             &draft.workspace_id,
             &runner.id,
             SessionOrigin::Local,
             title,
+            None,
             options.model.clone(),
             options.thinking_level.clone(),
+            options.service_tier.clone(),
+            None,
         ) {
             Ok(session) => session,
             Err(error) => {
@@ -388,172 +407,71 @@ impl TetherWindow {
         session: Option<&Session>,
         runner: Option<&RunnerInfo>,
         cx: &Context<Self>,
-    ) -> Div {
-        let draft = self.session_draft.as_ref().filter(|_| session.is_none());
-        let (model, level) = session
-            .map(|session| (session.model.as_deref(), session.thinking_level.as_deref()))
+    ) -> AnyElement {
+        let selection = session
+            .map(DraftOptions::from)
             .or_else(|| {
-                draft.zip(runner).map(|(draft, runner)| {
-                    (
-                        draft.options.model.as_deref().filter(|model| {
-                            runner.detected_models.iter().any(|item| item == model)
-                        }),
-                        draft.options.thinking_level.as_deref(),
-                    )
-                })
+                self.session_draft
+                    .as_ref()
+                    .zip(runner)
+                    .map(|(draft, runner)| draft.options.for_runner(runner))
             })
             .unwrap_or_default();
-        let runner_id = runner
-            .map(|runner| runner.id.as_str())
-            .or_else(|| session.map(|session| session.runner_id.as_str()));
-        let runner_title = if let Some(id) = runner_id {
-            self.state.runner_display_name(id)
-        } else if self.state.detecting {
-            "探测执行器…"
-        } else {
-            "暂无可用执行器"
-        };
-        let runner_title: SharedString = runner_title.to_owned().into();
-        let runner_icon = runner_id.map(|id| self.runner_icon(id, px(13.), cx));
-        let runners: Vec<_> = self
-            .state
-            .runners
-            .iter()
-            .filter(|runner| draft.is_some() && runner.available)
-            .map(|runner| (runner.id.clone(), runner.display_name.clone().into()))
-            .collect();
-        let runner_control = if runners.len() > 1 {
-            composer_choice(
-                id,
-                "CLI 执行器",
-                runner_title,
-                runner_icon,
-                runner_id,
-                runners,
-                false,
-                |view, value, cx| {
-                    if let Some(runner) = view
-                        .state
-                        .runners
-                        .iter()
-                        .find(|runner| value == runner.id && runner.available)
-                    {
-                        if let Some(draft) = &mut view.session_draft {
-                            draft.options = draft.options.for_runner(runner);
-                            view.last_draft_options = Some(draft.options.clone());
-                            cx.notify();
+        let id_for_change = id.to_owned();
+        ModelPicker {
+            key: format!("composer-model-picker/{id}").into(),
+            selection,
+            state: self.composer_picker.clone(),
+            console: &self.state,
+            allow_runner_switch: session.is_none(),
+            allow_default: false,
+            disabled: session.is_some_and(|session| session.status == SessionStatus::Running),
+            full_width: false,
+            placeholder: if runner.is_some() {
+                "选择模型"
+            } else if self.state.detecting {
+                "探测执行器…"
+            } else {
+                "暂无可用执行器"
+            },
+            composer: Some(id),
+            right_panel_triggers: None,
+            popover_triggers: None,
+        }
+        .render(
+            move |view, selection, cx| {
+                if view.composer_id() != Some(id_for_change.as_str()) {
+                    return;
+                }
+                if let Some(session) = view.state.active().map(|row| &row.session) {
+                    let Some(runtime) = &view.runtime else { return };
+                    if DraftOptions::from(session) == selection {
+                        return;
+                    }
+                    match runtime.update_session(
+                        &session.id,
+                        SessionUpdate {
+                            model: Some(selection.model),
+                            thinking_level: Some(selection.thinking_level),
+                            service_tier: Some(selection.service_tier),
+                            ..SessionUpdate::default()
+                        },
+                    ) {
+                        Ok(session) => {
+                            view.last_draft_options = Some(DraftOptions::from(&session));
+                            view.state.upsert_session(session);
+                        }
+                        Err(error) => {
+                            view.toast(ToastKind::Warning, format!("切换会话参数失败：{error}"), cx)
                         }
                     }
-                },
-                cx,
-            )
-        } else {
-            h_flex()
-                .min_w_0()
-                .max_w(px(110.))
-                .px_1()
-                .gap(px(3.))
-                .children(runner_icon)
-                .child(
-                    Label::new(runner_title)
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(Palette::current(cx).text_secondary),
-                )
-                .into_any_element()
-        };
-
-        let running = session.is_some_and(|session| session.status == SessionStatus::Running);
-        let models: Vec<_> = runner
-            .into_iter()
-            .flat_map(|runner| &runner.detected_models)
-            .map(|model| (model.clone(), model.clone().into()))
-            .collect();
-        let model_control = composer_choice(
-            id,
-            "模型",
-            model.unwrap_or("选择模型").to_owned().into(),
-            None,
-            model,
-            models,
-            running,
-            |view, value, cx| view.set_composer_option(SessionOption::Model, value, cx),
+                } else if let Some(draft) = &mut view.session_draft {
+                    draft.options = selection;
+                    view.last_draft_options = Some(draft.options.clone());
+                }
+            },
             cx,
-        );
-        let thinking_levels = runner
-            .zip(model)
-            .map(|(runner, model)| runner.thinking_levels_for(Some(model)))
-            .unwrap_or_default();
-        let thinking_control = (!thinking_levels.is_empty()).then(|| {
-            let level = level.filter(|level| thinking_levels.iter().any(|item| item == level));
-            let levels = thinking_levels
-                .iter()
-                .map(|level| (level.clone(), thinking_label(level).to_owned().into()))
-                .collect();
-            composer_choice(
-                id,
-                "思考程度",
-                level.map_or("选择思考", thinking_label).to_owned().into(),
-                None,
-                level,
-                levels,
-                running,
-                |view, value, cx| view.set_composer_option(SessionOption::ThinkingLevel, value, cx),
-                cx,
-            )
-        });
-        h_flex()
-            .min_w_0()
-            .gap_1()
-            .child(runner_control)
-            .child(model_control)
-            .children(thinking_control)
-    }
-
-    fn set_composer_option(
-        &mut self,
-        option: SessionOption,
-        value: String,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(id) = self.composer_id() else { return };
-        let session = self.state.active().map(|row| &row.session);
-        let (model, level) = if let Some(session) = session {
-            (&session.model, &session.thinking_level)
-        } else if let Some(draft) = &self.session_draft {
-            (&draft.options.model, &draft.options.thinking_level)
-        } else {
-            return;
-        };
-        let (model, level) = match option {
-            SessionOption::Model => {
-                let level = level.clone().filter(|level| {
-                    self.composer_runner(id).is_some_and(|runner| {
-                        runner.thinking_levels_for(Some(&value)).contains(level)
-                    })
-                });
-                (Some(value), level)
-            }
-            SessionOption::ThinkingLevel => (model.clone(), Some(value)),
-        };
-        if let Some(session) = session {
-            let Some(runtime) = &self.runtime else { return };
-            match runtime.update_session_options(&session.id, model, level) {
-                Ok(session) => {
-                    self.last_draft_options = Some(DraftOptions::from(&session));
-                    self.state.upsert_session(session);
-                }
-                Err(error) => {
-                    self.toast(ToastKind::Warning, format!("切换会话参数失败：{error}"), cx)
-                }
-            }
-        } else if let Some(draft) = &mut self.session_draft {
-            draft.options.model = model;
-            draft.options.thinking_level = level;
-            self.last_draft_options = Some(draft.options.clone());
-        }
-        cx.notify();
+        )
     }
 }
 
@@ -578,18 +496,6 @@ pub(super) fn missing_composer_requirement(
         return Some("请先选择思考程度");
     }
     None
-}
-
-fn thinking_label(level: &str) -> &str {
-    match level {
-        "low" => "低",
-        "medium" => "中",
-        "high" => "高",
-        "xhigh" => "极高",
-        "max" => "最高",
-        "ultra" => "极限",
-        level => level,
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
