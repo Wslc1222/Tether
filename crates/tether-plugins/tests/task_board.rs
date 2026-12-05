@@ -205,32 +205,36 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     assert_eq!(created_data["task"]["session"]["title"], "修复登录状态机");
     assert_eq!(created_data["counts"]["todo"], 1);
 
-    // 进入面板前，创建和更新分别累加一次未读。
+    // 同一任务的新建、状态流转和关联会话变化共用一条未读。
     let update = runtime
         .brain_tools
         .get_for(ToolTarget::Brains, "task-board.update_task")
         .unwrap();
-    (update.call)(
-        "dot".into(),
-        serde_json::from_value(json!({
-            "task_id": task_id,
-            "status": "in_progress"
-        }))
-        .unwrap(),
-    )
-    .await
-    .unwrap();
-
     wait_for_change(&mut changes, |c| {
         *c == PluginChange::Render(PluginSlot::MainView)
     })
     .await;
-    wait_for_change(&mut changes, |c| {
-        *c == PluginChange::Render(PluginSlot::MainView)
-    })
-    .await;
+    assert_eq!(
+        host.snapshot(TASK_BOARD).unwrap().rail_badge.unwrap().count,
+        1
+    );
+    for status in ["in_progress", "needs_input", "in_progress"] {
+        (update.call)(
+            "dot".into(),
+            serde_json::from_value(json!({ "task_id": task_id, "status": status })).unwrap(),
+        )
+        .await
+        .unwrap();
+        wait_for_change(&mut changes, |c| {
+            *c == PluginChange::Render(PluginSlot::MainView)
+        })
+        .await;
+        assert_eq!(
+            host.snapshot(TASK_BOARD).unwrap().rail_badge.unwrap().count,
+            1
+        );
+    }
     let snap = host.snapshot(TASK_BOARD).unwrap();
-    assert_eq!(snap.rail_badge.unwrap().count, 2);
     let main_json = serde_json::to_value(&snap.views[&PluginSlot::MainView]).unwrap();
     assert!(main_json
         .to_string()
@@ -238,17 +242,24 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     assert!(main_json.to_string().contains("修复登录状态机"));
 
     // 3. 验证实时会话状态更新只展示徽标、不擅自修改任务所在列
-    let mut completed_session = session.clone();
-    completed_session.status = SessionStatus::Completed;
-    host.push_runtime_event(RuntimeEvent::SessionUpserted(completed_session));
-    wait_for_change(&mut changes, |c| {
-        *c == PluginChange::Render(PluginSlot::MainView)
-    })
-    .await;
-    assert_eq!(
-        host.snapshot(TASK_BOARD).unwrap().rail_badge.unwrap().count,
-        3
-    );
+    for status in [
+        SessionStatus::Running,
+        SessionStatus::Completed,
+        SessionStatus::Running,
+        SessionStatus::Completed,
+    ] {
+        let mut updated_session = session.clone();
+        updated_session.status = status;
+        host.push_runtime_event(RuntimeEvent::SessionUpserted(updated_session));
+        wait_for_change(&mut changes, |c| {
+            *c == PluginChange::Render(PluginSlot::MainView)
+        })
+        .await;
+        assert_eq!(
+            host.snapshot(TASK_BOARD).unwrap().rail_badge.unwrap().count,
+            1
+        );
+    }
 
     host.set_slot_visible(TASK_BOARD, PluginSlot::MainView, true)
         .unwrap();
@@ -502,6 +513,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     let store_path = data_dir.join(TASK_BOARD).join("tasks.json");
     let persisted: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
     assert_eq!(persisted["unread_count"], 0);
+    assert_eq!(persisted["unread_task_ids"], json!([]));
     assert_eq!(persisted["tasks"].as_array().unwrap().len(), 1);
     assert!(persisted["tasks"][0].get("events").is_none());
     assert!(persisted["tasks"][0].get("messages").is_none());
@@ -546,15 +558,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         *c == PluginChange::Render(PluginSlot::MainView)
     })
     .await;
-    assert_eq!(
-        host2
-            .snapshot(TASK_BOARD)
-            .unwrap()
-            .rail_badge
-            .unwrap()
-            .count,
-        1
-    );
+    assert!(host2.snapshot(TASK_BOARD).unwrap().rail_badge.is_none());
 
     let create2 = runtime
         .brain_tools
@@ -570,6 +574,19 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         .as_str()
         .unwrap()
         .to_owned();
+    wait_for_change(&mut changes2, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
+    assert_eq!(
+        host2
+            .snapshot(TASK_BOARD)
+            .unwrap()
+            .rail_badge
+            .unwrap()
+            .count,
+        1
+    );
 
     let delete = runtime
         .brain_tools
@@ -582,21 +599,13 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     .await
     .unwrap();
     assert_eq!(deleted.structured.unwrap()["deleted"], true);
-    for _ in 0..2 {
-        wait_for_change(&mut changes2, |c| {
-            *c == PluginChange::Render(PluginSlot::MainView)
-        })
-        .await;
-    }
-    assert_eq!(
-        host2
-            .snapshot(TASK_BOARD)
-            .unwrap()
-            .rail_badge
-            .unwrap()
-            .count,
-        3
-    );
+    wait_for_change(&mut changes2, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
+    assert!(host2.snapshot(TASK_BOARD).unwrap().rail_badge.is_none());
+    let persisted: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
+    assert_eq!(persisted["unread_task_ids"], json!([]));
     host2.push_app_state(PluginAppState {
         active_view: Some(format!("plugin:{TASK_BOARD}")),
         ..Default::default()
@@ -666,6 +675,30 @@ fn lane_task_ids<'a>(root: &'a Value, status: &str) -> Vec<&'a str> {
         .collect()
 }
 
+fn task_board_init(data_dir: &Path, workspaces: Value, sessions: Value) -> Value {
+    json!({
+        "event": "host.init",
+        "params": {
+            "protocol_version": 3,
+            "host_version": "0.1.0",
+            "plugin_id": TASK_BOARD,
+            "settings": {},
+            "data_dir": data_dir,
+            "cache_dir": data_dir,
+            "app": { "theme": "dark" },
+            "snapshot": { "workspaces": workspaces, "sessions": sessions, "accounts": [], "runners": [] }
+        }
+    })
+}
+
+fn rail_badge_counts(frames: &[Value]) -> Vec<u64> {
+    frames
+        .iter()
+        .filter(|frame| frame["event"] == "ui.set_badge" && frame["params"]["target"] == "rail")
+        .map(|frame| frame["params"]["count"].as_u64().unwrap())
+        .collect()
+}
+
 #[test]
 fn task_board_wave_two_frames_and_lane_order_survive_restart() {
     let manifest_schema = serde_json::from_str(include_str!(
@@ -689,6 +722,7 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
     let store_path = temp.path().join("tasks.json");
     let legacy_tasks = json!({
         "schema_version": 1,
+        "unread_count": 19,
         "tasks": [
             {"id":"a","content":"待办 A","status":"todo","assignee":"dot","updated_at_ms":1},
             {"id":"b","content":"进行中 B","status":"in_progress","updated_at_ms":2},
@@ -699,28 +733,15 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
         ]
     });
     fs::write(&store_path, legacy_tasks.to_string()).unwrap();
-    let init = json!({
-        "event": "host.init",
-        "params": {
-            "protocol_version": 3,
-            "host_version": "0.1.0",
-            "plugin_id": TASK_BOARD,
-            "settings": {},
-            "data_dir": temp.path().to_string_lossy(),
-            "cache_dir": temp.path().to_string_lossy(),
-            "app": { "theme": "dark" },
-            "snapshot": {
-                "workspaces": [],
-                "sessions": [{
-                    "id": "linked-session", "title": "关联合成会话", "workspace_id": "ws",
-                    "runner_id": "codex", "origin": {"type":"local"}, "has_brain_prompt": false,
-                    "status": "running", "unread": false, "created_at_ms": 1, "updated_at_ms": 1
-                }],
-                "accounts": [],
-                "runners": []
-            }
-        }
-    });
+    let init = task_board_init(
+        temp.path(),
+        json!([]),
+        json!([{
+            "id": "linked-session", "title": "关联合成会话", "workspace_id": "ws",
+            "runner_id": "codex", "origin": {"type":"local"}, "has_brain_prompt": false,
+            "status": "running", "unread": false, "created_at_ms": 1, "updated_at_ms": 1
+        }]),
+    );
     let action = |id, payload: Value| {
         json!({
             "event": "ui.action",
@@ -893,8 +914,13 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
         assert!(deleted["action_id"].is_null());
     }
 
-    let persisted: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
-    assert_eq!(persisted["unread_count"], 5);
+    assert_eq!(rail_badge_counts(&frames), [0, 1, 2, 2, 2, 3, 3, 3, 3, 3]);
+    let mut persisted: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
+    let new_task_id = &persisted["tasks"][0]["id"];
+    assert_eq!(persisted["unread_task_ids"], json!(["a", "d", new_task_id]));
+    assert_eq!(persisted["unread_count"], 3);
+    persisted["unread_task_ids"] = json!(["a", "d", "a", new_task_id, "missing-task", 42, {}]);
+    fs::write(&store_path, persisted.to_string()).unwrap();
     let restarted = run_task_board(
         &[
             init,
@@ -909,12 +935,96 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
         lane_task_ids(restored_board, "in_progress"),
         ["d", "a", "c", "b"]
     );
-    let badge_counts: Vec<_> = restarted
-        .iter()
-        .filter(|frame| frame["event"] == "ui.set_badge")
-        .map(|frame| frame["params"]["count"].as_u64().unwrap())
-        .collect();
-    assert_eq!(badge_counts, [5, 0, 5, 0]);
+    assert_eq!(rail_badge_counts(&restarted), [3, 0, 3, 0]);
     let persisted: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
     assert_eq!(persisted["unread_count"], 0);
+    assert_eq!(persisted["unread_task_ids"], json!([]));
+}
+
+#[test]
+fn task_board_unread_tracks_active_session_changes_and_removes_cleared_tasks() {
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let store_path = temp.path().join("tasks.json");
+    let tasks = json!({"schema_version": 2, "tasks": [
+        {"id":"active","content":"进行中任务","status":"in_progress","session_id":"active-session"},
+        {"id":"done","content":"已完成任务","status":"done","session_id":"reused-session"},
+        {"id":"edited","content":"待编辑任务","status":"todo"}
+    ]});
+    fs::write(&store_path, tasks.to_string()).unwrap();
+    let session = |id: &str, title: &str, workspace_id: &str, status: &str| {
+        json!({
+            "id": id, "title": title, "workspace_id": workspace_id,
+            "runner_id": "codex", "origin": {"type":"local"}, "has_brain_prompt": false,
+            "status": status, "unread": false, "created_at_ms": 1, "updated_at_ms": 1
+        })
+    };
+    let workspace = |id: &str, name: &str| json!({"id": id, "name": name, "path": temp.path(), "access_mode": "read_only"});
+    let session_updated =
+        |session: Value| json!({"event":"core.session_updated","params":{"session":session}});
+    let visible =
+        |visible| json!({"event":"ui.slot_state","params":{"slot":"main_view","visible":visible}});
+    let mcp = |name: &str, arguments: Value| {
+        json!({"id": name, "method": "mcp.call_tool", "params": {
+            "call_id": name, "caller": "dot", "tool_name": name, "arguments": arguments
+        }})
+    };
+    let active =
+        |title, workspace_id, status| session("active-session", title, workspace_id, status);
+    let reused = |status| session("reused-session", "复用会话", "ws", status);
+    let deleted = json!({"event":"core.session_deleted","params":{"session_id":"active-session"}});
+    let frames = run_task_board(
+        &[
+            task_board_init(
+                temp.path(),
+                json!([workspace("ws", "工作区"), workspace("other", "另一工作区")]),
+                json!([active("关联会话", "ws", "running"), reused("completed")]),
+            ),
+            mcp(
+                "update_task",
+                json!({
+                    "task_id":"edited", "content":"已编辑内容", "assignee":"codex",
+                    "session_id":"other-session", "workspace_id":"other", "status":"todo"
+                }),
+            ),
+            session_updated(active("会话改名", "ws", "running")),
+            session_updated(active("会话改名", "other", "running")),
+            json!({"event":"core.workspace_changed","params":{"workspaces":[workspace("ws", "工作区"), workspace("other", "工作区改名")]}}),
+            session_updated(reused("running")),
+            session_updated(reused("completed")),
+            session_updated(active("会话改名", "other", "completed")),
+            session_updated(active("会话改名", "other", "running")),
+            deleted.clone(),
+            visible(true),
+            session_updated(active("会话改名", "other", "running")),
+            visible(false),
+            deleted,
+            mcp("update_task", json!({"task_id":"active", "status":"done"})),
+            mcp("clear_completed", json!({})),
+        ],
+        &validator,
+    );
+    assert_eq!(
+        rail_badge_counts(&frames),
+        [
+            0, 0, 0, 0, 0, 0, 0, // 非状态变化和已完成任务的会话复用。
+            1, 1, 1, // 同一进行中任务的会话状态变化及删除。
+            0, 0, // 进入面板清零，可见期间的会话变化也不计未读。
+            1, 1,
+            0, // 会话删除可单独标记未读，清理已完成任务后移除该标记。
+        ]
+    );
+    let persisted: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
+    assert_eq!(persisted["unread_task_ids"], json!([]));
+    let tasks = persisted["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["id"], "edited");
+    assert_eq!(tasks[0]["content"], "已编辑内容");
+    assert_eq!(tasks[0]["assignee"], "codex");
+    assert_eq!(tasks[0]["session_id"], "other-session");
+    assert_eq!(tasks[0]["workspace_id"], "other");
 }

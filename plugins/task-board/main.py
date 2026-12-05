@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable
 
@@ -100,7 +101,11 @@ class TaskStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path
         self.tasks: list[dict[str, Any]] = []
-        self.unread_count = 0
+        self.unread_task_ids: list[str] = []
+
+    @property
+    def unread_count(self) -> int:
+        return len(self.unread_task_ids)
 
     def configure(self, data_dir: str | None) -> None:
         if not data_dir:
@@ -111,7 +116,7 @@ class TaskStore:
 
     def load(self) -> None:
         self.tasks = []
-        self.unread_count = 0
+        self.unread_task_ids = []
         if not self.path or not self.path.exists():
             return
         try:
@@ -132,22 +137,35 @@ class TaskStore:
         if raw.get("schema_version") in (None, 1):
             # 旧版看板按更新时间显示，首次加载时保留用户看到的顺序。
             self.tasks.sort(key=lambda task: -task["updated_at_ms"])
-        unread = raw.get("unread_count", 0)
-        if type(unread) is int and unread >= 0:
-            self.unread_count = unread
+        unread = raw.get("unread_task_ids")
+        if isinstance(unread, list):
+            task_ids = {task["id"] for task in self.tasks}
+            self.unread_task_ids = list(dict.fromkeys(
+                task_id for task_id in unread if isinstance(task_id, str) and task_id in task_ids
+            ))
 
-    def save(self, *, unread_delta: int = 0, tasks: list[dict[str, Any]] | None = None) -> None:
+    def save(
+        self,
+        *,
+        tasks: list[dict[str, Any]] | None = None,
+        mark_unread: Iterable[str] = (),
+        clear_unread: bool = False,
+    ) -> None:
         tasks = self.tasks if tasks is None else tasks
-        unread_count = self.unread_count + unread_delta
+        task_ids = {task["id"] for task in tasks}
+        unread_task_ids = [] if clear_unread else list(dict.fromkeys(
+            task_id for task_id in (*self.unread_task_ids, *mark_unread) if task_id in task_ids
+        ))
         if not self.path:
             self.tasks = tasks
-            self.unread_count = unread_count
+            self.unread_task_ids = unread_task_ids
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
             {
                 "schema_version": STORE_SCHEMA_VERSION,
-                "unread_count": unread_count,
+                "unread_count": len(unread_task_ids),
+                "unread_task_ids": unread_task_ids,
                 "tasks": tasks,
             },
             ensure_ascii=False,
@@ -169,7 +187,7 @@ class TaskStore:
                 pass
             raise
         self.tasks = tasks
-        self.unread_count = unread_count
+        self.unread_task_ids = unread_task_ids
 
     def _normalize_record(self, item: Any) -> dict[str, Any] | None:
         if not isinstance(item, dict):
@@ -238,7 +256,7 @@ class TaskStore:
             "updated_at_ms": ts,
             "completed_at_ms": None,
         }
-        self.save(tasks=[record, *self.tasks], unread_delta=int(unread))
+        self.save(tasks=[record, *self.tasks], mark_unread=(record["id"],) if unread else ())
         return record
 
     def update(
@@ -271,7 +289,7 @@ class TaskStore:
             updated["updated_at_ms"] = ts
             self.save(
                 tasks=[updated if item is task else item for item in self.tasks],
-                unread_delta=int(unread),
+                mark_unread=(task_id,) if unread and updated["status"] != task["status"] else (),
             )
         return updated
 
@@ -307,30 +325,29 @@ class TaskStore:
         else:
             index = remaining.index(destination[-1]) + 1 if destination else len(remaining)
 
-        if task["status"] == target_status:
+        status_changed = task["status"] != target_status
+        if not status_changed:
             current = [item for item in self.tasks if item["status"] == target_status]
             lane_index = destination.index(before) if before_task_id is not None else len(destination)
             if current.index(task) == lane_index:
                 return False
         moved = task.copy()
-        if task["status"] != target_status:
+        if status_changed:
             ts = now_ms()
             self._set_status(moved, target_status, ts)
             moved["updated_at_ms"] = ts
         remaining.insert(index, moved)
-        self.save(tasks=remaining, unread_delta=int(unread))
+        self.save(tasks=remaining, mark_unread=(task_id,) if unread and status_changed else ())
         return True
 
-    def delete(self, task_id: str, *, unread: bool = False) -> dict[str, Any]:
+    def delete(self, task_id: str) -> dict[str, Any]:
         task = self.get(task_id)
         if not task:
             raise KeyError(f"未找到任务：{task_id}")
-        self.save(tasks=[item for item in self.tasks if item is not task], unread_delta=int(unread))
+        self.save(tasks=[item for item in self.tasks if item is not task])
         return task
 
-    def clear_completed(
-        self, workspace_id: str | None = None, *, unread: bool = False
-    ) -> list[dict[str, Any]]:
+    def clear_completed(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
         ws = clean_optional_str(workspace_id, 128)
         removed: list[dict[str, Any]] = []
         kept: list[dict[str, Any]] = []
@@ -340,7 +357,7 @@ class TaskStore:
             else:
                 kept.append(task)
         if removed:
-            self.save(tasks=kept, unread_delta=len(removed) if unread else 0)
+            self.save(tasks=kept)
         return removed
 
 
@@ -753,7 +770,7 @@ class TaskBoardPlugin:
 
             if tool_name == "delete_task":
                 task_id = args.get("task_id", "")
-                removed = self.store.delete(task_id, unread=not self.main_view_visible)
+                removed = self.store.delete(task_id)
                 if self.selected_task_id == task_id:
                     self.selected_task_id = None
                 self.render_all()
@@ -773,9 +790,7 @@ class TaskBoardPlugin:
                 return
 
             if tool_name == "clear_completed":
-                removed = self.store.clear_completed(
-                    args.get("workspace_id"), unread=not self.main_view_visible
-                )
+                removed = self.store.clear_completed(args.get("workspace_id"))
                 removed_ids = {item["id"] for item in removed}
                 if self.selected_task_id in removed_ids:
                     self.selected_task_id = None
@@ -970,7 +985,7 @@ class TaskBoardPlugin:
         self.request("ui.show_dialog", dialog, on_confirm)
 
     def _perform_clear_done(self, workspace_id: str | None) -> None:
-        removed = self.store.clear_completed(workspace_id, unread=not self.main_view_visible)
+        removed = self.store.clear_completed(workspace_id)
         removed_ids = {item["id"] for item in removed}
         if self.selected_task_id in removed_ids:
             self.selected_task_id = None
@@ -1113,7 +1128,7 @@ class TaskBoardPlugin:
             task_id = (payload or {}).get("task_id") if isinstance(payload, dict) else None
             if isinstance(task_id, str):
                 try:
-                    removed = self.store.delete(task_id, unread=not self.main_view_visible)
+                    removed = self.store.delete(task_id)
                     if self.selected_task_id == task_id:
                         self.selected_task_id = None
                     self.toast(f"已删除「{truncate(removed['content'], 20)}」", "info")
@@ -1661,7 +1676,7 @@ class TaskBoardPlugin:
         self.main_view_visible = visible
         if visible and (became_visible or self.store.unread_count):
             if self.store.unread_count:
-                self.store.save(unread_delta=-self.store.unread_count)
+                self.store.save(clear_unread=True)
             self._render_rail_badge()
 
     def _update_app_state(self, app_state: dict[str, Any]) -> None:
@@ -1749,29 +1764,23 @@ class TaskBoardPlugin:
                 previous_fields.get(key) != current_fields.get(key) for key in ("title", "status")
             )
             workspace_changed = previous_fields.get("workspace_id") != current_fields.get("workspace_id")
-            affected = sum(
-                1 for task in self.store.tasks
-                if task.get("session_id") == session_id
-                and (badge_changed or (workspace_changed and not task.get("workspace_id")))
-            )
-            if affected:
-                if not self.main_view_visible:
-                    self.store.save(unread_delta=affected)
+            linked_tasks = [task for task in self.store.tasks if task.get("session_id") == session_id]
+            status_changed = session is None or previous is None or previous.get("status") != session.get("status")
+            mark_unread = []
+            if status_changed and not self.main_view_visible:
+                mark_unread = [task["id"] for task in linked_tasks if task["status"] != "done"]
+                if mark_unread:
+                    self.store.save(mark_unread=mark_unread)
+            if mark_unread or any(
+                badge_changed or (workspace_changed and not task.get("workspace_id"))
+                for task in linked_tasks
+            ):
                 self.render_all()
             return True
 
         if event == "core.workspace_changed":
-            previous = self.workspaces
             workspaces = params.get("workspaces") or []
             self.workspaces = {item["id"]: item for item in workspaces if "id" in item}
-            if not self.main_view_visible:
-                changed = {
-                    wid for wid in previous.keys() | self.workspaces.keys()
-                    if previous.get(wid, {}).get("name") != self.workspaces.get(wid, {}).get("name")
-                }
-                affected = sum(self._effective_workspace_id(task) in changed for task in self.store.tasks)
-                if affected:
-                    self.store.save(unread_delta=affected)
             if (
                 self.workspace_filter not in ("all", UNASSIGNED_WS)
                 and self.workspace_filter not in self.workspaces
