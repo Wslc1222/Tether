@@ -281,16 +281,17 @@ impl TetherWindow {
         true
     }
 
-    fn expand_session_workspace(&mut self, workspace_id: &str) {
-        self.collapsed_workspaces.remove(workspace_id);
-        if let Some(group_id) = self
+    pub(super) fn expand_session_workspace(&mut self, workspace_id: &str) {
+        let workspace_expanded = self.collapsed_workspaces.remove(workspace_id);
+        let group_expanded = self
             .state
             .workspaces
             .iter()
             .find(|workspace| workspace.id == workspace_id)
             .and_then(|workspace| workspace.group_id.as_ref())
-        {
-            self.collapsed_workspace_groups.remove(group_id);
+            .is_some_and(|group_id| self.collapsed_workspace_groups.remove(group_id));
+        if workspace_expanded || group_expanded {
+            self.persist_sidebar_collapse();
         }
     }
 
@@ -657,6 +658,7 @@ impl TetherWindow {
             self.collapsed_workspaces.insert(id.into());
             self.workspace_session_limits.remove(id);
         }
+        self.persist_sidebar_collapse();
     }
 
     fn reorder_workspace_session(

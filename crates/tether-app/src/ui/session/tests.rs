@@ -1316,6 +1316,112 @@ fn collapsing_a_workspace_resets_its_session_page(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn restored_sidebar_collapses_hide_sessions_and_persist_toggles_and_deletions(
+    cx: &mut TestAppContext,
+) {
+    let store = SqliteStore::open_in_memory().unwrap();
+    for id in ["top", "grouped"] {
+        store
+            .create_workspace(&Workspace {
+                id: id.into(),
+                name: id.into(),
+                path: std::env::temp_dir().join(id),
+                access_mode: AccessMode::ReadOnly,
+                default_runner: None,
+                group_id: None,
+                sort_order: 0,
+            })
+            .unwrap();
+        let mut session = sidebar_session(id, id, id);
+        if id == "grouped" {
+            session.updated_at_ms += 1;
+            session.unread = true;
+        }
+        store.create_session(&session).unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    let group = runtime.create_workspace_group("项目分组").unwrap();
+    runtime
+        .move_workspace("grouped", Some(&group.id), None)
+        .unwrap();
+    let events = runtime.subscribe();
+    let workspaces = HashSet::from(["top".into()]);
+    let groups = HashSet::from([group.id.clone()]);
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.sidebar_collapse_preferences.save(&workspaces, &groups);
+        (view.collapsed_workspaces, view.collapsed_workspace_groups) =
+            view.sidebar_collapse_preferences.load();
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime.clone());
+        view.restore_startup_session(window, cx);
+        assert_eq!(view.state.active().unwrap().session.id, "grouped");
+        assert_eq!(view.collapsed_workspaces, workspaces);
+        assert_eq!(view.collapsed_workspace_groups, groups);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("session-row:top").is_none());
+    assert!(visual.debug_bounds("workspace-header:grouped").is_none());
+    assert!(visual.debug_bounds("session-row:grouped").is_none());
+
+    let group_header: &'static str = format!("workspace-group-header:{}", group.id).leak();
+    for (header, session) in [
+        ("workspace-header:top", "session-row:top"),
+        (group_header, "session-row:grouped"),
+    ] {
+        let button = visual.debug_bounds(header).unwrap().center();
+        for expanded in [true, false] {
+            visual.simulate_click(button, Default::default());
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(visual.debug_bounds(session).is_some(), expanded);
+            handle
+                .update(&mut visual, |view, _, _| {
+                    let expected_workspaces = if expanded && header != group_header {
+                        HashSet::new()
+                    } else {
+                        workspaces.clone()
+                    };
+                    let expected_groups = if expanded && header == group_header {
+                        HashSet::new()
+                    } else {
+                        groups.clone()
+                    };
+                    assert_eq!(view.collapsed_workspaces, expected_workspaces);
+                    assert_eq!(view.collapsed_workspace_groups, expected_groups);
+                    assert_eq!(
+                        view.sidebar_collapse_preferences.load(),
+                        (expected_workspaces, expected_groups)
+                    );
+                })
+                .unwrap();
+        }
+    }
+
+    runtime.remove_workspace("top").unwrap();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.sync_events(events.try_iter(), window, cx);
+            assert!(view.collapsed_workspaces.is_empty());
+            assert_eq!(
+                view.sidebar_collapse_preferences.load(),
+                (HashSet::new(), groups)
+            );
+        })
+        .unwrap();
+    runtime.delete_workspace_group(&group.id).unwrap();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.sync_events(events.try_iter(), window, cx);
+            assert!(view.collapsed_workspace_groups.is_empty());
+            assert_eq!(view.sidebar_collapse_preferences.load(), Default::default());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
 fn session_notification_opens_a_collapsed_workspace_and_reveals_the_target_page(
     cx: &mut TestAppContext,
 ) {
@@ -1365,6 +1471,7 @@ fn session_notification_opens_a_collapsed_workspace_and_reveals_the_target_page(
                 assert_eq!(view.view, View::Command);
                 assert_eq!(view.state.active().unwrap().session.id, "session-6");
                 assert!(!view.collapsed_workspaces.contains("work"));
+                assert_eq!(view.sidebar_collapse_preferences.load(), Default::default());
             })
             .unwrap();
         visual.update(|window, cx| window.draw(cx).clear(cx));
@@ -1413,8 +1520,8 @@ fn locate_active_session_opens_groups_reveals_the_exact_row_and_keeps_the_main_v
         view.state.select(&runtime, "target-8").unwrap();
         view.runtime = Some(runtime);
         view.session_sort_mode = SessionSortMode::Title;
-        view.collapsed_workspaces.insert("target".into());
-        view.collapsed_workspace_groups.insert(group.id.clone());
+        view.toggle_workspace("target");
+        view.toggle_workspace_group(&group.id);
         cx.set_reduce_motion(true);
         view
     });
@@ -1436,6 +1543,7 @@ fn locate_active_session_opens_groups_reveals_the_exact_row_and_keeps_the_main_v
             assert_eq!(view.state.active().unwrap().session.id, "target-8");
             assert!(!view.collapsed_workspace_groups.contains(&group.id));
             assert!(!view.collapsed_workspaces.contains("target"));
+            assert_eq!(view.sidebar_collapse_preferences.load(), Default::default());
             assert_eq!(view.workspace_session_limits["target"], 10);
             assert!(view.sidebar_scroll.offset().y < px(0.));
         })
@@ -1537,7 +1645,24 @@ fn workspace_and_group_drag_moves_and_reorders_the_sidebar(cx: &mut TestAppConte
     drag(&mut visual, a, c, 6.);
     order(&mut visual, c, a);
 
+    let collapse_second = visual.debug_bounds(second_header).unwrap().center();
+    visual.simulate_click(collapse_second, Default::default());
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert!(view
+                .sidebar_collapse_preferences
+                .load()
+                .1
+                .contains(&second.id));
+        })
+        .unwrap();
     drag(&mut visual, a, second_header, 0.);
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert!(!view.collapsed_workspace_groups.contains(&second.id));
+            assert_eq!(view.sidebar_collapse_preferences.load(), Default::default());
+        })
+        .unwrap();
     assert_eq!(
         runtime
             .list_workspaces()

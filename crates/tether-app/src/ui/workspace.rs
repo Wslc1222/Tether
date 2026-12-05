@@ -234,9 +234,7 @@ impl TetherWindow {
                     .on_click(cx.listener({
                         let id = id.clone();
                         move |view, _, _, cx| {
-                            if !view.collapsed_workspace_groups.remove(&id) {
-                                view.collapsed_workspace_groups.insert(id.clone());
-                            }
+                            view.toggle_workspace_group(&id);
                             cx.notify();
                         }
                     })),
@@ -485,6 +483,13 @@ impl TetherWindow {
             }))
     }
 
+    pub(super) fn toggle_workspace_group(&mut self, id: &str) {
+        if !self.collapsed_workspace_groups.remove(id) {
+            self.collapsed_workspace_groups.insert(id.into());
+        }
+        self.persist_sidebar_collapse();
+    }
+
     fn move_sidebar_workspace(
         &mut self,
         workspace: &str,
@@ -495,8 +500,8 @@ impl TetherWindow {
         if let Some(runtime) = &self.runtime {
             match runtime.move_workspace(workspace, group, before) {
                 Ok(()) => {
-                    if let Some(group) = group {
-                        self.collapsed_workspace_groups.remove(group);
+                    if group.is_some_and(|group| self.collapsed_workspace_groups.remove(group)) {
+                        self.persist_sidebar_collapse();
                     }
                     cx.notify();
                 }

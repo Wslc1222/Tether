@@ -195,7 +195,7 @@ impl TetherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(runtime), Some(draft)) = (&self.runtime, &self.session_draft) else {
+        let (Some(runtime), Some(draft)) = (self.runtime.clone(), &self.session_draft) else {
             return;
         };
         let runner = self.draft_runner(draft);
@@ -246,17 +246,18 @@ impl TetherWindow {
                 return;
             }
         };
-        self.collapsed_workspaces.remove(&session.workspace_id);
         let id = session.id.clone();
-        let mut images = self.draft_images.remove(&draft.id).unwrap_or_default();
-        self.drafts.remove(&draft.id);
+        let draft_id = draft.id.clone();
+        self.expand_session_workspace(&session.workspace_id);
+        let mut images = self.draft_images.remove(&draft_id).unwrap_or_default();
+        self.drafts.remove(&draft_id);
         self.session_draft = None;
         self.open_overlays.clear();
         self.open_session_menu = None;
         self.state.select_created(session);
         let result = self
             .state
-            .submit_prompt_with_images(runtime, text, &mut images);
+            .submit_prompt_with_images(&runtime, text, &mut images);
         if matches!(result, Ok(true)) {
             self.last_draft_options = Some(options);
         }

@@ -10,6 +10,7 @@ mod plugin;
 mod reading_position;
 mod session;
 mod settings;
+mod sidebar_collapse;
 mod slash_composer;
 mod toast;
 mod workspace;
@@ -290,6 +291,7 @@ pub(crate) struct TetherWindow {
     active_sidebar_drag: Option<SidebarDragKind>,
     collapsed_workspaces: HashSet<String>,
     collapsed_workspace_groups: HashSet<String>,
+    sidebar_collapse_preferences: sidebar_collapse::Preferences,
     workspace_session_limits: HashMap<String, usize>,
     sidebar_scroll: ScrollHandle,
     locate_scroll_target: Option<String>,
@@ -368,6 +370,8 @@ impl TetherWindow {
                     session::parse_workspace_session_order(&order.to_string());
             }
         }
+        (view.collapsed_workspaces, view.collapsed_workspace_groups) =
+            view.sidebar_collapse_preferences.load();
         view.session_reading_anchors = reading_position::load();
         view.notifications = notifications;
         view.notifications.ensure_delegate();
@@ -410,14 +414,7 @@ impl TetherWindow {
                         if view.runtime.is_some() {
                             view.attach_bridge(bridge, window, cx);
                         }
-                        if let Some(id) = view.state.active().map(|row| row.session.id.clone()) {
-                            if view.view == View::Command {
-                                view.open_unread_session();
-                            }
-                            view.draft(&id, window, cx);
-                        } else if view.view == View::Command {
-                            view.begin_session(window, cx);
-                        }
+                        view.restore_startup_session(window, cx);
                         #[cfg(target_os = "macos")]
                         view.preload_brain_web(window);
                         view.detect_runners(cx);
@@ -442,6 +439,17 @@ impl TetherWindow {
         })
         .detach();
         view
+    }
+
+    fn restore_startup_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.state.active().map(|row| row.session.id.clone()) {
+            if self.view == View::Command {
+                self.open_unread_session();
+            }
+            self.draft(&id, window, cx);
+        } else if self.view == View::Command {
+            self.begin_session(window, cx);
+        }
     }
 
     fn open_notification(
@@ -568,6 +576,7 @@ impl TetherWindow {
             active_sidebar_drag: None,
             collapsed_workspaces: HashSet::new(),
             collapsed_workspace_groups: HashSet::new(),
+            sidebar_collapse_preferences: Default::default(),
             workspace_session_limits: HashMap::new(),
             sidebar_scroll: ScrollHandle::new(),
             locate_scroll_target: None,
@@ -882,6 +891,7 @@ impl TetherWindow {
             {
                 self.open_workspace_menu = None;
             }
+            let collapsed_workspace_count = self.collapsed_workspaces.len();
             self.collapsed_workspaces.retain(workspace_exists);
             let group_exists = |id: &String| {
                 self.state
@@ -889,6 +899,7 @@ impl TetherWindow {
                     .iter()
                     .any(|group| group.id == *id)
             };
+            let collapsed_group_count = self.collapsed_workspace_groups.len();
             self.collapsed_workspace_groups.retain(group_exists);
             if self
                 .open_workspace_group_menu
@@ -925,6 +936,11 @@ impl TetherWindow {
             self.workspace_session_order
                 .retain(|id, _| workspace_exists(id));
             order_changed |= workspace_count != self.workspace_session_order.len();
+            if collapsed_workspace_count != self.collapsed_workspaces.len()
+                || collapsed_group_count != self.collapsed_workspace_groups.len()
+            {
+                self.persist_sidebar_collapse();
+            }
             if self.view == View::Command
                 && self.state.active().is_none()
                 && self.session_draft.is_none()
@@ -1126,6 +1142,11 @@ impl TetherWindow {
             );
         }
         cx.notify();
+    }
+
+    fn persist_sidebar_collapse(&self) {
+        self.sidebar_collapse_preferences
+            .save(&self.collapsed_workspaces, &self.collapsed_workspace_groups);
     }
 
     fn persist_session_order(&self) {

@@ -115,6 +115,10 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
     let workspace = runtime
         .add_workspace(directory.path(), AccessMode::ReadOnly)
         .unwrap();
+    let group = runtime.create_workspace_group("项目分组").unwrap();
+    runtime
+        .move_workspace(&workspace.id, Some(&group.id), None)
+        .unwrap();
     let image = ImageAttachment {
         path: directory.path().join("test.png"),
         mime_type: "image/png".into(),
@@ -134,7 +138,8 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
     let text = format!("  \n {first_line} \n后续正文");
     let draft_id = handle
         .update(cx, |view, window, cx| {
-            view.collapsed_workspaces.insert(workspace.id.clone());
+            view.toggle_workspace(&workspace.id);
+            view.toggle_workspace_group(&group.id);
             view.begin_session(window, cx);
             let id = view.composer_id().unwrap().to_owned();
             let input = view.draft(&id, window, cx);
@@ -201,6 +206,8 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
             assert_eq!(row.session.workspace_id, workspace.id);
             assert!(view.session_draft.is_none());
             assert!(!view.collapsed_workspaces.contains(&workspace.id));
+            assert!(!view.collapsed_workspace_groups.contains(&group.id));
+            assert_eq!(view.sidebar_collapse_preferences.load(), Default::default());
             assert!(!view.drafts.contains_key(&draft_id));
             assert!(view.drafts[&row.session.id].read(cx).value().is_empty());
 
