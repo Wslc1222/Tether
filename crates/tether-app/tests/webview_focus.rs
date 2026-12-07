@@ -68,6 +68,10 @@ fn main() {
                 webview::tests::presentation_script_collapses_and_restores_the_dot_shell,
             ),
             (
+                "webkit_anchor_fix_paints_after_preload_and_presentation_toggle",
+                webview::tests::webkit_anchor_fix_paints_after_preload_and_presentation_toggle,
+            ),
+            (
                 "embedded_html_clips_and_restores_focus",
                 embed_webview::tests::embedded_html_clips_and_restores_focus,
             ),

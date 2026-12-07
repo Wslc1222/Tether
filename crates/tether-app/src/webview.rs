@@ -39,6 +39,7 @@ use crate::notifications::WebNotificationEvent;
 
 const NOTIFICATION_HANDLER: &str = "tetherNotify";
 const PROBE_HANDLER: &str = "tetherProbe";
+const WEBKIT_ANCHOR_FIX: &str = include_str!("webview/anchor_fix.js");
 const NOTIFICATION_DEDUP_WINDOW: Duration = Duration::from_secs(8);
 const AUTO_RELOAD_WINDOW: Duration = Duration::from_secs(15);
 const AUTO_RELOAD_LIMIT: usize = 2;
@@ -258,6 +259,7 @@ define_class!(
         fn did_finish_navigation(&self, view: &WKWebView, _navigation: Option<&WKNavigation>) {
             // 补注入尚未初始化的文档，并同步加载期间或缓存恢复后的开关状态。
             self.sync_presentation(view);
+            self.evaluate_script(view, &NSString::from_str(WEBKIT_ANCHOR_FIX));
             if let Some(notifications) = &self.ivars().notifications {
                 if let Some(page) = notifications.page.borrow().as_ref() {
                     let script = build_notification_script(
@@ -790,6 +792,15 @@ impl NativeWebView {
         unsafe {
             self.content_controller.removeAllUserScripts();
             let mtm = self.delegate.mtm();
+            let anchor_fix =
+                WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                    WKUserScript::alloc(mtm),
+                    &NSString::from_str(WEBKIT_ANCHOR_FIX),
+                    WKUserScriptInjectionTime::AtDocumentEnd,
+                    true,
+                    &WKContentWorld::defaultClientWorld(mtm),
+                );
+            self.content_controller.addUserScript(&anchor_fix);
             if let Some(presentation) = state.as_ref() {
                 let script =
                     WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
@@ -1702,13 +1713,45 @@ pub(crate) mod tests {
         }
     }
 
-    #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
-    pub(crate) fn hidden_webview_notifies_only_for_new_incoming_im_bubbles() {
+    fn serve_webview_fixture(
+        path: &'static str,
+        page: &'static str,
+    ) -> (String, std::thread::JoinHandle<()>) {
         use std::{
             io::{BufRead, BufReader, Write},
             net::{Ipv4Addr, TcpListener},
         };
 
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("监听本地测试页面");
+        let url = format!("http://{}{path}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(&stream).lines();
+            assert!(request
+                .next()
+                .unwrap()
+                .unwrap()
+                .starts_with(&format!("GET {path} ")));
+            for line in request {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            )
+            .unwrap();
+        });
+        (url, server)
+    }
+
+    #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
+    pub(crate) fn hidden_webview_notifies_only_for_new_incoming_im_bubbles() {
         use gpui_kit::base::async_util::unbounded;
 
         const PAGE: &str = r#"<!doctype html><title>im-ready</title>
@@ -1731,27 +1774,7 @@ pub(crate) mod tests {
                 }
             </script>"#;
         // 使用回环 HTTP 页面，走生产通知桥的导航和同源校验。
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("监听本地聊天测试页面");
-        let url = format!("http://{}/chat", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut request = BufReader::new(&stream).lines();
-            assert!(request.next().unwrap().unwrap().starts_with("GET /chat "));
-            for line in request {
-                if line.unwrap().is_empty() {
-                    break;
-                }
-            }
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
-                PAGE.len()
-            )
-            .unwrap();
-        });
+        let (url, server) = serve_webview_fixture("/chat", PAGE);
         let (send, receive) = unbounded();
         let (window, gpui_view, web) = mock_gpui_webview(
             Some(WebNotifications {
@@ -1865,6 +1888,120 @@ pub(crate) mod tests {
         collapse_variable: Some(std::borrow::Cow::Borrowed("--preview-rail")),
     };
 
+    #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
+    pub(crate) fn webkit_anchor_fix_paints_after_preload_and_presentation_toggle() {
+        use objc2_app_kit::{NSBitmapImageRep, NSColorSpace, NSImage};
+
+        const PAGE: &str = r#"<!doctype html><title>anchor-ready</title>
+            <style>
+                body { display: flex; margin: 0; background: white; }
+                aside { width: 80px; }
+                main { position: relative; flex: 1; }
+                #anchor { position: absolute; inset-inline: 0; top: 0; height: 0; pointer-events: none; }
+                .portal { display: contents; visibility: visible; }
+                .overlay { position: absolute; left: anchor(left); width: anchor-size(width); }
+                #fade { top: 0; height: 18px; background: linear-gradient(blue 70%, transparent); }
+                #header { top: 24px; display: flex; justify-content: center; }
+                #avatar { width: 24px; height: 24px; border-radius: 50%; background: red; }
+            </style>
+            <aside></aside><main>
+                <div id="anchor" aria-hidden="true" style="anchor-name: --test-header"></div>
+            </main>
+            <div class="portal">
+                <div id="fade" class="overlay" style="position-anchor: --test-header"></div>
+                <div id="header" class="overlay" style="position-anchor: --test-header"><div id="avatar"></div></div>
+            </div>"#;
+        const MARKED: &str = "String(document.querySelector('#anchor').hasAttribute('data-tether-webkit-anchor-fix'))";
+        let rule = BrainWebPresentation {
+            target: "aside".into(),
+            content: "main".into(),
+            required: std::borrow::Cow::Borrowed(&[]),
+            flush_overlay: None,
+            collapse_variable: None,
+            ..PREVIEW_RULE
+        };
+
+        for presentation in [None, Some(rule)] {
+            let (url, server) = serve_webview_fixture("/anchor", PAGE);
+            let (window, _gpui_view, web) = mock_gpui_webview(None, false);
+            let native = web.native.borrow();
+            let view = &native.as_ref().unwrap().view;
+            assert_eq!(view.frame().size, NSSize::ZERO);
+            assert!(web.navigate(&url, presentation, &url));
+            wait_for_webview_title(view, "anchor-ready");
+            server.join().unwrap();
+            if evaluate_editor_script(view, "String(CSS.supports('width', 'anchor-size(width)'))")
+                == "false"
+            {
+                println!("当前系统 WebKit 不支持 CSS Anchor Positioning，跳过像素验证");
+                window.close();
+                return;
+            }
+            assert_eq!(evaluate_editor_script(view, MARKED), "false");
+
+            window.makeKeyAndOrderFront(None);
+            web.show(Bounds::new(
+                gpui_kit::point(px(0.), px(0.)),
+                gpui_kit::size(px(320.), px(200.)),
+            ));
+            let assert_painted = |left: isize| {
+                let layout = r#"
+                    JSON.stringify(['#anchor', '#fade', '#header'].map((selector) => {
+                        const {left, width, height} = document.querySelector(selector).getBoundingClientRect();
+                        return [left, width, height];
+                    }))
+                "#;
+                let width = 320 - left;
+                let expected =
+                    format!("[[{left},{width},1],[{left},{width},18],[{left},{width},24]]");
+                wait_on_main_run_loop("锚点与覆盖层布局", || {
+                    (evaluate_editor_script(view, layout) == expected).then_some(())
+                });
+                assert_eq!(evaluate_editor_script(view, MARKED), "true");
+
+                let result = Rc::new(Cell::new(None));
+                let done = Rc::clone(&result);
+                let completion = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
+                    // SAFETY: WebKit 在回调期间借出图像或错误。
+                    let bitmap = unsafe { image.as_ref() }
+                        .and_then(NSImage::TIFFRepresentation)
+                        .and_then(|data| NSBitmapImageRep::imageRepWithData(&data));
+                    done.set(Some(bitmap.ok_or_else(|| {
+                        format!("截图失败：{:?}", unsafe { error.as_ref() })
+                    })));
+                });
+                // SAFETY: 在主线程为当前 WebView 请求截图。
+                unsafe { view.takeSnapshotWithConfiguration_completionHandler(None, &completion) };
+                let bitmap = wait_on_main_run_loop("网页快照", || result.take()).unwrap();
+                let pixel = |x, y| {
+                    bitmap
+                        .colorAtX_y(x * bitmap.pixelsWide() / 320, y * bitmap.pixelsHigh() / 200)
+                        .unwrap()
+                        .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+                        .unwrap()
+                };
+                let center = left + width / 2;
+                let avatar = pixel(center, 36);
+                assert!(
+                    avatar.redComponent() > 0.9 && avatar.blueComponent() < 0.1,
+                    "头像像素为 {avatar:?}"
+                );
+                let fade = pixel(center, 6);
+                assert!(
+                    fade.blueComponent() > 0.9 && fade.redComponent() < 0.1,
+                    "渐隐层像素为 {fade:?}"
+                );
+            };
+
+            if web.presentation_enabled() == Some(true) {
+                assert_painted(0);
+                web.toggle_presentation();
+            }
+            assert_painted(80);
+            window.close();
+        }
+    }
+
     #[test]
     fn presentation_script_injects_url_and_selectors_as_json() {
         let url = "http://127.0.0.1:8123/preview?value=\"a\\b\"\n#tools";
@@ -1887,6 +2024,80 @@ pub(crate) mod tests {
                     "collapseVariable": "--preview-rail",
                 },
                 false,
+            ])
+        );
+    }
+
+    #[test]
+    fn webkit_anchor_fix_marks_only_empty_noninteractive_zero_height_anchors() {
+        let source = NSString::from_str(&format!(
+            r#"
+            function run(protocol) {{
+                const location = {{protocol}};
+                const globalThis = {{}};
+                const CSS = {{supports: () => true}};
+                const tasks = [];
+                const events = {{}};
+                const window = {{addEventListener(name, callback) {{ events[name] = callback; }}}};
+                function queueMicrotask(callback) {{ tasks.push(callback); }}
+                let mutate, observers = 0, sheets = 0;
+                class MutationObserver {{
+                    constructor(callback) {{ mutate = callback; }}
+                    observe() {{ observers++; }}
+                }}
+                function anchor(overrides = {{}}) {{
+                    return Object.assign({{
+                        anchorName: '--header', pointerEvents: 'none', position: 'absolute',
+                        display: 'block', visibility: 'visible', children: [], textContent: ' ',
+                        width: 100, height: 0, marked: false,
+                        hasAttribute() {{ return this.marked; }},
+                        setAttribute() {{ this.marked = true; }},
+                        removeAttribute() {{ this.marked = false; }},
+                        getBoundingClientRect() {{ return {{width: this.width, height: this.marked ? 1 : this.height}}; }},
+                    }}, overrides);
+                }}
+                const target = anchor();
+                const resized = anchor({{width: 0, position: 'fixed'}});
+                const elements = [target, resized, anchor({{height: 5}}), anchor({{textContent: '名称'}}),
+                    anchor({{children: [{{}}]}}), anchor({{pointerEvents: 'auto'}}),
+                    anchor({{position: 'relative'}}), anchor({{visibility: 'hidden'}}),
+                    anchor({{display: 'none'}}), anchor({{anchorName: 'none'}})];
+                const document = {{
+                    head: {{append(style) {{ style.isConnected = true; sheets++; }}}},
+                    createElement() {{ return {{}}; }},
+                    querySelectorAll() {{ return elements; }},
+                    addEventListener: window.addEventListener,
+                }};
+                const getComputedStyle = element => element;
+                function flush() {{
+                    if (tasks.length !== 1) throw new Error('预期合并为一次扫描');
+                    tasks.shift()();
+                    return elements.filter(element => element.marked).length;
+                }}
+                {WEBKIT_ANCHOR_FIX}
+                {WEBKIT_ANCHOR_FIX}
+                if (protocol === 'data:') return {{observers, sheets, tasks: tasks.length}};
+                const initial = flush();
+                mutate();
+                mutate();
+                const stable = flush();
+                resized.width = 100;
+                events.resize();
+                const afterResize = flush();
+                target.anchorName = 'none';
+                resized.textContent = '名称';
+                mutate();
+                const cleaned = flush();
+                return {{initial, stable, afterResize, cleaned, observers, sheets}};
+            }}
+            JSON.stringify([run('https:'), run('data:')]);
+            "#
+        ));
+        assert_eq!(
+            evaluate_test_script(&source),
+            serde_json::json!([
+                {"initial": 1, "stable": 1, "afterResize": 2, "cleaned": 0, "observers": 1, "sheets": 1},
+                {"observers": 0, "sheets": 0, "tasks": 0},
             ])
         );
     }
