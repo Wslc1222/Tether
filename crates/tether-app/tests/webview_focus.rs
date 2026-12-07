@@ -23,6 +23,11 @@ mod ui {
 #[allow(dead_code)]
 mod embed_webview;
 
+#[cfg(target_os = "macos")]
+#[path = "../src/plugin_webview.rs"]
+#[allow(dead_code)]
+mod plugin_webview;
+
 // AppKit 和 WebKit 要求在进程主线程上创建窗口和视图。
 fn main() {
     #[cfg(target_os = "macos")]
@@ -78,6 +83,38 @@ fn main() {
             (
                 "embedded_html_preserves_webview_while_occluded",
                 embed_webview::tests::embedded_html_preserves_webview_while_occluded,
+            ),
+            (
+                "embedded_html_evicts_least_recent_offscreen_webview_and_keeps_height",
+                embed_webview::tests::embedded_html_evicts_least_recent_offscreen_webview_and_keeps_height,
+            ),
+            (
+                "plugin_webview_loads_local_resources_with_csp",
+                plugin_webview::tests::plugin_webview_loads_local_resources_with_csp,
+            ),
+            (
+                "plugin_webview_does_not_open_scripted_links",
+                plugin_webview::tests::plugin_webview_does_not_open_scripted_links,
+            ),
+            (
+                "plugin_webview_network_hints_make_no_loopback_connections",
+                plugin_webview::tests::plugin_webview_network_hints_make_no_loopback_connections,
+            ),
+            (
+                "plugin_webview_disables_webrtc",
+                plugin_webview::tests::plugin_webview_disables_webrtc,
+            ),
+            (
+                "plugin_webview_bridges_requests_events_and_filters_old_pages",
+                plugin_webview::tests::plugin_webview_bridges_requests_events_and_filters_old_pages,
+            ),
+            (
+                "plugin_webview_retains_occluded_state_and_releases_on_idle",
+                plugin_webview::tests::plugin_webview_retains_occluded_state_and_releases_on_idle,
+            ),
+            (
+                "plugin_webview_rebuilds_after_termination_with_a_limit",
+                plugin_webview::tests::plugin_webview_rebuilds_after_termination_with_a_limit,
             ),
             (
                 "expanded_html_window_releases_its_webview_on_close",

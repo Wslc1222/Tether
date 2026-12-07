@@ -1,3 +1,4 @@
+use super::webview::FRONTEND_MANIFEST;
 use super::{discover, example_root, runtime, wait_change, HELLO};
 use std::{
     fs::{self, File},
@@ -131,4 +132,31 @@ fn rejects_conflicting_or_invalid_packages_without_publishing_files() {
         .to_string()
         .contains("符号链接"));
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+}
+
+#[test]
+fn installs_webview_assets_only_after_the_entry_is_validated() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("plugins");
+    let archive = temp.path().join("frontend.zip");
+    let host = discover(runtime(), temp.path(), [&root]);
+    package(&archive, &[("frontend/plugin.toml", FRONTEND_MANIFEST)]);
+    assert_eq!(
+        host.install_plugin(&archive).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert!(!root.join("frontend").exists());
+
+    package(
+        &archive,
+        &[
+            ("frontend/plugin.toml", FRONTEND_MANIFEST),
+            ("frontend/dist/index.HTmL", "<html></html>"),
+            ("frontend/dist/style.css", "body { margin: 0; }"),
+        ],
+    );
+    let manifest = host.install_plugin(&archive).unwrap();
+    assert_eq!(manifest.webview.unwrap().entry, "dist/index.HTmL");
+    assert!(!host.snapshot("frontend").unwrap().enabled);
+    assert!(root.join("frontend/dist/style.css").is_file());
 }

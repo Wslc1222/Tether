@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tether.local/schemas/plugin-manifest-v3.schema.json",
   "title": "Tether 插件清单 v3",
-  "description": "plugin.toml 转为 JSON 后的核心子集。启动命令、设置范围、引用和 ID 唯一性由宿主校验。",
+  "description": "plugin.toml 转为 JSON 后的核心子集。启动命令、WebView 入口文件、设置范围、引用和 ID 唯一性由宿主校验。",
   "type": "object",
   "properties": {
     "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
@@ -10,6 +10,19 @@
     "version": {"type": "string", "pattern": "\\S"},
     "protocol_version": {"const": 3},
     "entry": {"type": "string", "pattern": "\\S"},
+    "webview": {
+      "type": "object",
+      "description": "以插件目录中的本地网页呈现 main_view。入口须为目录内的常规文件。",
+      "properties": {
+        "entry": {
+          "type": "string",
+          "pattern": "^(?!/|[A-Za-z]:)([^/\\\\\\u0000]*/)*[^/\\\\\\u0000]+\\.[Hh][Tt][Mm][Ll]?$",
+          "not": {"pattern": "(^|/)\\.\\.(/|$)"}
+        }
+      },
+      "required": ["entry"],
+      "additionalProperties": false
+    },
     "slots": {"type": "array", "items": {"$ref": "#/$defs/Slot"}, "uniqueItems": true},
     "description": {"type": "string"},
     "icon": {"type": "string"},
@@ -192,7 +205,43 @@
       }
     },
     {
-      "if": {"not": {"required": ["entry"]}},
+      "if": {"required": ["webview"]},
+      "then": {
+        "required": ["slots", "entries"],
+        "properties": {
+          "slots": {"contains": {"const": "main_view"}},
+          "entries": {
+            "required": ["rail"],
+            "properties": {"rail": {"properties": {"target": {"const": "main_view"}}}}
+          }
+        }
+      }
+    },
+    {
+      "if": {"required": ["webview"], "not": {"required": ["entry"]}},
+      "then": {
+        "properties": {
+          "slots": {"const": ["main_view"]},
+          "runners": {"maxItems": 0},
+          "mcp": false,
+          "file_handlers": {"maxItems": 0},
+          "rich_blocks": {"maxItems": 0},
+          "brains": {"items": {"properties": {"managed": {"const": false}}}},
+          "menus": {"properties": {"session": {"maxItems": 0}, "message": {"maxItems": 0}}},
+          "entries": {
+            "properties": {
+              "header_actions": {"maxItems": 0},
+              "composer_footer": {"const": false},
+              "session_tags": {"const": false},
+              "turn_annotations": {"const": false},
+              "rail": {"properties": {"sidebar_mode": {"enum": ["sessions", "none"]}}}
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {"not": {"anyOf": [{"required": ["entry"]}, {"required": ["webview"]}]}},
       "then": {
         "required": ["brains"],
         "properties": {

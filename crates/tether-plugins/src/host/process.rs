@@ -1,4 +1,4 @@
-use super::{PluginChange, PluginState, PluginView, LOG_MESSAGE_BYTES};
+use super::{PluginChange, PluginState, PluginView, WebViewEvents, LOG_MESSAGE_BYTES};
 use crate::{
     bridge::HostBridge,
     core_rpc::dispatch_core,
@@ -68,14 +68,10 @@ impl PluginChild {
         self.child.id().expect("新创建的插件进程尚未回收")
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn supervise(
         mut self,
-        manifest: PluginManifest,
-        view: Arc<PluginView>,
-        runtime: Arc<TetherRuntime>,
-        bridge: Arc<dyn HostBridge>,
-        settings: Arc<PluginSettingsStore>,
+        dispatcher: RpcDispatcher,
+        webviews: Arc<WebViewEvents>,
         (init, inbox, rpc, runners, mcp): (
             RpcFrame,
             mpsc::Receiver<RpcFrame>,
@@ -114,12 +110,10 @@ impl PluginChild {
             exited.cancel();
             (exit, write_error)
         };
-        let ctx = DispatchContext {
-            manifest: Arc::new(manifest),
-            view: view.clone(),
-            runtime,
-            bridge,
-            settings,
+        let view = dispatcher.view.clone();
+        let ctx = ProcessContext {
+            dispatcher,
+            webviews,
             rpc: rpc.clone(),
             runners: runners.clone(),
             mcp: mcp.clone(),
@@ -171,12 +165,18 @@ impl Drop for PluginChild {
 }
 
 #[derive(Clone)]
-struct DispatchContext {
-    manifest: Arc<PluginManifest>,
-    view: Arc<PluginView>,
-    runtime: Arc<TetherRuntime>,
-    bridge: Arc<dyn HostBridge>,
-    settings: Arc<PluginSettingsStore>,
+pub(super) struct RpcDispatcher {
+    pub(super) manifest: Arc<PluginManifest>,
+    pub(super) view: Arc<PluginView>,
+    pub(super) runtime: Arc<TetherRuntime>,
+    pub(super) bridge: Arc<dyn HostBridge>,
+    pub(super) settings: Arc<PluginSettingsStore>,
+}
+
+#[derive(Clone)]
+struct ProcessContext {
+    dispatcher: RpcDispatcher,
+    webviews: Arc<WebViewEvents>,
     rpc: Arc<RpcClient>,
     runners: Arc<RegisteredRunners>,
     mcp: Arc<RegisteredMcp>,
@@ -232,7 +232,7 @@ async fn read_stderr(mut stderr: ChildStderr, tail: &mut Vec<u8>) {
     }
 }
 
-async fn read_stdout(stdout: ChildStdout, ctx: DispatchContext) -> io::Result<()> {
+async fn read_stdout(stdout: ChildStdout, ctx: ProcessContext) -> io::Result<()> {
     let mut stdout = BufReader::new(stdout);
     let mut line = Vec::new();
     let mut discarding = false;
@@ -247,7 +247,9 @@ async fn read_stdout(stdout: ChildStdout, ctx: DispatchContext) -> io::Result<()
         }
         if discarding || count > MAX_IMAGE_LINE_BYTES {
             if !discarding {
-                ctx.view.log("error", "插件 NDJSON 行超过 162 MiB");
+                ctx.dispatcher
+                    .view
+                    .log("error", "插件 NDJSON 行超过 162 MiB");
             }
             discarding = !line.ends_with(b"\n");
             continue;
@@ -268,7 +270,7 @@ async fn read_stdout(stdout: ChildStdout, ctx: DispatchContext) -> io::Result<()
                 method,
                 "core.send_prompt" | "core.submit_follow_up" | "ui.render" | "ui.render_patch"
             ) {
-                ctx.view.log("error", "插件 NDJSON 行超过 2 MiB");
+                ctx.dispatcher.view.log("error", "插件 NDJSON 行超过 2 MiB");
                 continue;
             }
         }
@@ -286,8 +288,10 @@ async fn read_stdout(stdout: ChildStdout, ctx: DispatchContext) -> io::Result<()
                     let ctx = ctx.clone();
                     tokio::spawn(async move {
                         if let Err(error) = handle_method(&ctx, &event, params).await {
-                            ctx.view
-                                .log("warning", format!("事件 {event} 处理失败：{}", error.message));
+                            ctx.dispatcher.view.log(
+                                "warning",
+                                format!("事件 {event} 处理失败：{}", error.message),
+                            );
                         }
                     });
                 }
@@ -300,12 +304,12 @@ async fn read_stdout(stdout: ChildStdout, ctx: DispatchContext) -> io::Result<()
                     });
                 }
             }
-            Err(_) => ctx.view.log("error", "无效的插件 JSON-RPC 帧"),
+            Err(_) => ctx.dispatcher.view.log("error", "无效的插件 JSON-RPC 帧"),
         }
     }
 }
 
-async fn dispatch_request(ctx: DispatchContext, id: RpcId, method: String, params: Value) {
+async fn dispatch_request(ctx: ProcessContext, id: RpcId, method: String, params: Value) {
     let reply = match handle_method(&ctx, &method, params).await {
         Ok(result) => RpcFrame::ok(id, result),
         Err(error) => RpcFrame::err(id, error),
@@ -313,40 +317,33 @@ async fn dispatch_request(ctx: DispatchContext, id: RpcId, method: String, param
     let _ = ctx.rpc.send_frame(reply).await;
 }
 
-fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
+pub(super) fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|error| RpcError::invalid_params(error.to_string()))
 }
 
-async fn handle_method(ctx: &DispatchContext, method: &str, params: Value) -> Result<Value, RpcError> {
-    if method.starts_with("core.") {
-        let runtime = ctx.runtime.clone();
-        let plugin_id = ctx.manifest.id.clone();
-        let data_dir = ctx.settings.data_dir.join(&plugin_id);
-        let method = method.to_owned();
-        return tokio::task::spawn_blocking(move || {
-            dispatch_core(&runtime, &plugin_id, &data_dir, &method, params)
-        })
-        .await
-        .map_err(|_| RpcError::internal("内核调用任务异常退出"))?;
-    }
+#[derive(Deserialize)]
+pub(super) struct SubscribeParams {
+    pub(super) topics: BTreeSet<String>,
+}
 
-    if method.starts_with("brains.") {
-        return ctx
-            .bridge
-            .call_brains(&ctx.manifest.id, method, params)
-            .await;
+pub(super) fn webview_message_payload(params: Value) -> Result<Value, RpcError> {
+    match params {
+        Value::Object(mut params) => params.remove("payload"),
+        _ => None,
     }
+    .ok_or_else(|| RpcError::invalid_params("webview.post_message 需要对象参数和 payload 字段"))
+}
 
+async fn handle_method(
+    ctx: &ProcessContext,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
     match method {
         // ---- 事件主题订阅 ----
         "events.subscribe" => {
-            #[derive(Deserialize)]
-            struct Params {
-                topics: Vec<String>,
-            }
-            let p: Params = parse(params)?;
-            let topics: BTreeSet<String> = p.topics.into_iter().collect();
-            ctx.view.data.lock().unwrap().topics = topics.clone();
+            let SubscribeParams { topics } = parse(params)?;
+            ctx.dispatcher.view.data.lock().unwrap().topics = topics.clone();
             Ok(json!({ "topics": topics }))
         }
 
@@ -407,7 +404,7 @@ async fn handle_method(ctx: &DispatchContext, method: &str, params: Value) -> Re
             }
             let p: Params = parse(params)?;
             if let Some(message) = p.message {
-                ctx.view.log(
+                ctx.dispatcher.view.log(
                     "debug",
                     format!(
                         "MCP 进度 {} ({}/{}): {}",
@@ -429,15 +426,20 @@ async fn handle_method(ctx: &DispatchContext, method: &str, params: Value) -> Re
                 root: UiNode,
             }
             let p: Params = parse(params)?;
-            if !ctx.manifest.slots.contains(&p.slot) {
+            if p.slot == PluginSlot::MainView && ctx.dispatcher.manifest.webview.is_some() {
+                return Err(RpcError::invalid_params("main_view 由 WebView 独占"));
+            }
+            if !ctx.dispatcher.manifest.slots.contains(&p.slot) {
                 return Err(RpcError::invalid_params(format!(
                     "清单未声明槽位 {:?}",
                     p.slot
                 )));
             }
-            ctx.view.update(PluginChange::Render(p.slot), |data| {
-                data.snapshot.views.insert(p.slot, p.root);
-            });
+            ctx.dispatcher
+                .view
+                .update(PluginChange::Render(p.slot), |data| {
+                    data.snapshot.views.insert(p.slot, p.root);
+                });
             Ok(json!({ "ok": true }))
         }
         "ui.render_patch" => {
@@ -448,21 +450,74 @@ async fn handle_method(ctx: &DispatchContext, method: &str, params: Value) -> Re
                 node: UiNode,
             }
             let p: Params = parse(params)?;
+            if p.slot == PluginSlot::MainView && ctx.dispatcher.manifest.webview.is_some() {
+                return Err(RpcError::invalid_params("main_view 由 WebView 独占"));
+            }
             if p.node.key() != Some(p.key.as_str()) {
-                return Err(RpcError::invalid_params("补丁节点的 key 必须与参数 key 一致"));
+                return Err(RpcError::invalid_params(
+                    "补丁节点的 key 必须与参数 key 一致",
+                ));
             }
             let mut patched = false;
-            ctx.view.update(PluginChange::Render(p.slot), |data| {
-                if let Some(root) = data.snapshot.views.get_mut(&p.slot) {
-                    patched = root.patch_by_key(&p.key, p.node);
-                }
-            });
+            ctx.dispatcher
+                .view
+                .update(PluginChange::Render(p.slot), |data| {
+                    if let Some(root) = data.snapshot.views.get_mut(&p.slot) {
+                        patched = root.patch_by_key(&p.key, p.node);
+                    }
+                });
             if patched {
                 Ok(json!({ "patched": true }))
             } else {
-                Err(RpcError::not_found(format!("槽位 {:?} 中未找到 key={}", p.slot, p.key)))
+                Err(RpcError::not_found(format!(
+                    "槽位 {:?} 中未找到 key={}",
+                    p.slot, p.key
+                )))
             }
         }
+        "webview.post_message" => {
+            if ctx.dispatcher.manifest.webview.is_none() {
+                return Err(RpcError::invalid_params("插件未声明 webview"));
+            }
+            let payload = webview_message_payload(params)?;
+            let delivered = ctx.webviews.notify(
+                Some(&ctx.dispatcher.manifest.id),
+                &[],
+                "webview.message",
+                || json!({ "payload": payload }),
+            );
+            Ok(json!({ "delivered": delivered }))
+        }
+
+        _ => dispatch_shared(&ctx.dispatcher, method, params).await,
+    }
+}
+
+pub(super) async fn dispatch_shared(
+    ctx: &RpcDispatcher,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    if method.starts_with("core.") {
+        let runtime = ctx.runtime.clone();
+        let plugin_id = ctx.manifest.id.clone();
+        let data_dir = ctx.settings.data_dir.join(&plugin_id);
+        let method = method.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            dispatch_core(&runtime, &plugin_id, &data_dir, &method, params)
+        })
+        .await
+        .map_err(|_| RpcError::internal("内核调用任务异常退出"))?;
+    }
+
+    if method.starts_with("brains.") {
+        return ctx
+            .bridge
+            .call_brains(&ctx.manifest.id, method, params)
+            .await;
+    }
+
+    match method {
         "ui.set_status_items" => {
             #[derive(Deserialize)]
             struct Params {
@@ -627,9 +682,7 @@ async fn handle_method(ctx: &DispatchContext, method: &str, params: Value) -> Re
 
         // ---- 其余 app.* 全部委托 HostBridge ----
         _ if method.starts_with("app.") => {
-            ctx.bridge
-                .call_app(&ctx.manifest.id, method, params)
-                .await
+            ctx.bridge.call_app(&ctx.manifest.id, method, params).await
         }
 
         _ => Err(RpcError::not_found(format!("未知方法 {method}"))),

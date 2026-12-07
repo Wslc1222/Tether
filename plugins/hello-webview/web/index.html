@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' tether-plugin:; style-src 'self' tether-plugin: 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebView 示例</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="page-header">
+      <div>
+        <h1>WebView 示例</h1>
+        <p>纯前端模式（无子进程）</p>
+      </div>
+      <p id="connection" class="connection" role="status">正在连接宿主…</p>
+    </header>
+
+    <section class="snapshot" aria-labelledby="snapshot-heading">
+      <div class="section-header">
+        <h2 id="snapshot-heading">初始化快照</h2>
+        <button id="refresh" type="button" data-rpc disabled>刷新快照</button>
+      </div>
+      <p id="greeting" class="greeting">等待欢迎语</p>
+      <dl class="snapshot-meta">
+        <div><dt>插件 ID</dt><dd id="plugin-id">—</dd></div>
+        <div><dt>宿主版本</dt><dd id="host-version">—</dd></div>
+        <div><dt>主题</dt><dd id="theme">—</dd></div>
+      </dl>
+      <dl class="metrics">
+        <div><dt>工作区</dt><dd id="workspace-count">—</dd></div>
+        <div><dt>会话</dt><dd id="session-count">—</dd></div>
+        <div><dt>执行器</dt><dd id="runner-count">—</dd></div>
+      </dl>
+      <p id="snapshot-feedback" class="feedback" role="status"></p>
+    </section>
+
+    <div class="actions-grid">
+      <section aria-labelledby="query-heading">
+        <div class="section-header">
+          <h2 id="query-heading">内核查询</h2>
+          <button id="query" class="primary" type="button" data-rpc disabled>查询工作区与会话</button>
+        </div>
+        <p id="query-feedback" class="feedback" role="status">查询后显示最近会话。</p>
+        <table id="sessions" hidden>
+          <caption class="visually-hidden">最近会话</caption>
+          <thead><tr><th scope="col">会话</th><th scope="col">执行器</th><th scope="col">状态</th></tr></thead>
+          <tbody id="session-rows"></tbody>
+        </table>
+      </section>
+
+      <section aria-labelledby="actions-heading">
+        <div class="section-header"><h2 id="actions-heading">宿主动作</h2></div>
+        <div class="button-row">
+          <button id="toast" type="button" data-rpc disabled>发送提示</button>
+          <button id="copy" type="button" data-rpc disabled>复制状态摘要</button>
+          <button id="get-state" type="button" data-rpc disabled>查询宿主状态</button>
+        </div>
+        <div class="badge-controls">
+          <span>侧栏角标 <output id="badge-count">0</output></span>
+          <div class="button-row">
+            <button id="badge-set" type="button" data-rpc disabled>设为 1</button>
+            <button id="badge-increment" type="button" data-rpc disabled>加 1</button>
+            <button id="badge-clear" type="button" data-rpc disabled>清除</button>
+          </div>
+        </div>
+        <p id="action-feedback" class="feedback" role="status"></p>
+        <dl id="host-state" class="host-state" hidden>
+          <div><dt>活动视图</dt><dd id="active-view"></dd></div>
+          <div><dt>活动工作区</dt><dd id="active-workspace"></dd></div>
+          <div><dt>活动会话</dt><dd id="active-session"></dd></div>
+        </dl>
+      </section>
+    </div>
+
+    <section class="events" aria-labelledby="events-heading">
+      <div class="section-header">
+        <h2 id="events-heading">实时事件</h2>
+        <button id="clear-events" type="button" disabled>清空记录</button>
+      </div>
+      <fieldset id="topics" class="topics" disabled>
+        <legend class="visually-hidden">订阅主题</legend>
+        <label><input type="checkbox" value="sessions" checked>会话</label>
+        <label><input type="checkbox" value="workspaces" checked>工作区</label>
+        <label><input type="checkbox" value="usage" checked>用量</label>
+        <label><input type="checkbox" value="accounts" checked>账号</label>
+      </fieldset>
+      <p id="topics-feedback" class="feedback" role="status"></p>
+      <p id="events-empty">暂无事件。可在宿主切换会话或修改欢迎语。</p>
+      <ol id="event-log" class="event-log" aria-label="事件记录"></ol>
+    </section>
+
+    <section aria-labelledby="checks-heading">
+      <div class="section-header"><h2 id="checks-heading">边界自检</h2></div>
+      <div class="button-row">
+        <button id="check-rpc" type="button" data-rpc disabled>验证越权 RPC 拦截</button>
+        <button id="check-message" type="button" data-rpc disabled>测试子进程消息</button>
+        <a href="https://example.com">测试外部链接</a>
+      </div>
+      <p id="check-feedback" class="feedback" role="status"></p>
+    </section>
+  </main>
+</body>
+</html>

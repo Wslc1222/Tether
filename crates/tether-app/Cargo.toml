@@ -32,6 +32,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSBundle", "NSDate", "NSDictionary", "NSError", "NSGeometry", "NSKeyValueCoding", "NSObject",
     "NSRunLoop", "NSString", "NSTimer", "NSURL",
     "NSNotification", "NSURLRequest", "NSUserDefaults",
+    "NSData", "NSSet", "NSURLResponse",
 ] }
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = [
     "std", "block2", "UNNotification", "UNNotificationContent",
@@ -44,6 +45,7 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "WKOpenPanelParameters", "WKScriptMessage", "WKScriptMessageHandler",
     "WKUIDelegate", "WKUserContentController", "WKUserScript", "WKWebView",
     "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWindowFeatures",
+    "WKURLSchemeHandler", "WKURLSchemeTask", "WKPreferences",
 ] }
 raw-window-handle = "0.6"
 

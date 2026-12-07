@@ -334,7 +334,7 @@ impl TetherWindow {
                 "app.clipboard_write" => {
                     cx.write_to_clipboard(ClipboardItem::new_string(string("text")?.to_owned()))
                 }
-                "app.open_url" => cx.open_url(string("url")?),
+                "app.open_url" => cx.open_url(plugin_open_url(string("url")?)?.as_str()),
                 "app.open_path" => cx.open_with_system(std::path::Path::new(string("path")?)),
                 "app.reveal_in_finder" => cx.reveal_path(std::path::Path::new(string("path")?)),
                 _ => return Err(RpcError::not_found(method)),
@@ -541,5 +541,50 @@ impl TetherWindow {
                         .focus_trap("plugin-dialog-focus", &dialog.focus),
                 ),
         )
+    }
+}
+
+fn plugin_open_url(raw: &str) -> Result<url::Url, RpcError> {
+    url::Url::parse(raw)
+        .ok()
+        .filter(|url| {
+            matches!(
+                url.scheme(),
+                "http" | "https" | "mailto" | "x-apple.systempreferences"
+            )
+        })
+        .ok_or_else(|| RpcError::invalid_params("仅支持 HTTP、HTTPS、邮件和系统设置链接"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plugin_open_url;
+
+    #[test]
+    fn open_url_requires_an_allowed_absolute_url() {
+        for url in [
+            "http://example.invalid/",
+            "HTTPS://example.invalid/",
+            "mailto:test@example.invalid",
+            "x-apple.systempreferences:com.apple.preference.notifications",
+        ] {
+            assert!(plugin_open_url(url).is_ok(), "{url}");
+        }
+        for url in [
+            "",
+            "relative/path",
+            "https://",
+            "file:///tmp/example",
+            "javascript:void(0)",
+            "data:text/plain,example",
+            "tether-plugin://example/index.html",
+            "x-test:example",
+        ] {
+            assert_eq!(
+                plugin_open_url(url).unwrap_err().code,
+                "invalid_params",
+                "{url}"
+            );
+        }
     }
 }

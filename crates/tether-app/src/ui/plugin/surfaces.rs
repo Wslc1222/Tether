@@ -17,6 +17,11 @@ use crate::{
     icons::AppIcon,
     ui::{palette::Palette, CHROME_TOP, READING_WIDTH},
 };
+#[cfg(target_os = "macos")]
+use crate::{
+    plugin_webview::{PluginPage, PluginWebReply, PluginWebRequest, PluginWebViewHost},
+    webview::{ensure_gpui_first_responder, gpui_native_view},
+};
 
 pub(in crate::ui) fn plugin_icon(name: &str) -> Option<AppIcon> {
     AppIcon::ALL.iter().copied().find(|icon| {
@@ -35,6 +40,41 @@ impl PluginCard {
 }
 
 impl TetherWindow {
+    #[cfg(target_os = "macos")]
+    pub(in crate::ui) fn sync_plugin_webview(&self, window: &Window) {
+        let page = (|| {
+            let View::Plugin(id) = &self.view else {
+                return None;
+            };
+            let snapshot = &self.plugins.cards.get(id)?.snapshot;
+            let spec = snapshot
+                .manifest
+                .webview
+                .as_ref()
+                .filter(|_| snapshot.enabled)?;
+            Some(PluginPage {
+                id: id.clone(),
+                directory: snapshot.manifest_path.parent()?.to_owned(),
+                entry: spec.entry.clone(),
+            })
+        })();
+        let id = page.as_ref().map(|page| page.id.clone());
+        if let Some(generation) = PluginWebViewHost::activate(&self.plugin_webview, page) {
+            ensure_gpui_first_responder(window);
+            if let Some(worker) = &self.plugins.worker {
+                worker.set_active_webview(id, generation);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(in crate::ui) fn plugin_webview_occluded(&self) -> bool {
+        !self.open_overlays.is_empty()
+            || self.open_session_menu.is_some()
+            || self.open_workspace_menu.is_some()
+            || self.open_workspace_group_menu.is_some()
+    }
+
     pub(in crate::ui) fn plugin_header_actions(&self, cx: &Context<Self>) -> Option<Div> {
         let buttons: Vec<_> = self
             .plugins
@@ -613,6 +653,12 @@ fn badge(state: Option<&BadgeState>, cx: &App) -> Option<Div> {
 }
 
 impl super::PluginsState {
+    pub(in crate::ui) fn has_webview(&self, plugin: &str) -> bool {
+        self.cards
+            .get(plugin)
+            .is_some_and(|card| card.snapshot.manifest.webview.is_some())
+    }
+
     pub(in crate::ui) fn sidebar_mode(&self, plugin: &str) -> SidebarMode {
         self.cards
             .get(plugin)
@@ -630,7 +676,7 @@ impl super::PluginsState {
     ) -> impl Iterator<Item = (&str, (&RailEntrySpec, Option<&BadgeState>))> {
         self.cards
             .iter()
-            .filter(|(_, card)| card.startup_enabled)
+            .filter(|(_, card)| card.rail_enabled())
             .filter_map(|(id, card)| {
                 let entry = card.snapshot.manifest.entries.rail.as_ref()?;
                 Some((id.as_str(), (entry, card.snapshot.rail_badge.as_ref())))
@@ -654,24 +700,115 @@ impl TetherWindow {
             .as_ref()
             .map(|c| c.snapshot.manifest.name.clone())
             .unwrap_or_default();
-        let fixed = card.as_ref().is_some_and(|card| card.fixed_main(slot));
+        let webview = slot == PluginSlot::MainView
+            && card
+                .as_ref()
+                .is_some_and(|card| card.snapshot.manifest.webview.is_some());
+        let fixed = webview || card.as_ref().is_some_and(|card| card.fixed_main(slot));
         let hide_header = slot == PluginSlot::MainView
             && card
                 .as_ref()
                 .and_then(|card| card.snapshot.manifest.entries.rail.as_ref())
                 .is_some_and(|entry| entry.hides_host_header());
-        let content = card.and_then(|card| {
-            card.render_slot(
-                slot,
-                workspace.as_deref(),
-                &self.state,
-                &self.plugins.right_panel_triggers,
-                window,
-                cx,
-            )
-        });
+        let content = if webview {
+            let enabled = card.is_some_and(|card| card.snapshot.enabled);
+            Some(if !enabled {
+                Label::new("插件主视图已停用")
+                    .px_3()
+                    .py_2()
+                    .into_any_element()
+            } else {
+                #[cfg(not(target_os = "macos"))]
+                let content = Label::new("主视图 WebView 仅在 macOS 上可用")
+                    .px_3()
+                    .py_2()
+                    .into_any_element();
+                #[cfg(target_os = "macos")]
+                let content = if self.plugin_webview.borrow().failed() {
+                    Label::new("插件网页无法加载，请重新打开主视图")
+                        .px_3()
+                        .py_2()
+                        .into_any_element()
+                } else {
+                    let host = self.plugin_webview.clone();
+                    let occluded = self.plugin_webview_occluded();
+                    let view = cx.weak_entity();
+                    let window_cx = window.to_async(cx);
+                    let dispatch = std::rc::Rc::new(
+                        move |plugin: String, generation, request, reply: PluginWebReply| {
+                            let view = view.clone();
+                            window_cx
+                                .spawn(async move |cx| {
+                                    let (sender, receiver) = tokio::sync::oneshot::channel();
+                                    let _ = view.update(cx, |view, _| {
+                                        if view
+                                            .plugin_webview
+                                            .borrow()
+                                            .is_current(&plugin, generation)
+                                        {
+                                            if let Some(worker) = &view.plugins.worker {
+                                                match request {
+                                                    PluginWebRequest::Init => {
+                                                        worker.webview_init(plugin, sender)
+                                                    }
+                                                    PluginWebRequest::Invoke(method, params) => {
+                                                        worker.webview_rpc(
+                                                            plugin, method, params, sender,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    reply(receiver.await.unwrap_or_else(|_| {
+                                        Err(tether_plugins::RpcError::unavailable("插件后台不可用"))
+                                    }));
+                                })
+                                .detach();
+                        },
+                    );
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, cx| {
+                            let bounds = bounds.intersect(&window.content_mask().bounds);
+                            if occluded {
+                                window.paint_quad(gpui_kit::fill(bounds, palette.canvas_bg));
+                            }
+                            if let Some(gpui) = gpui_native_view(window) {
+                                let cx = window.to_async(cx);
+                                let redraw = std::rc::Rc::new(move || {
+                                    cx.spawn(async |cx| {
+                                        let _ = cx.update(|window, _| window.refresh());
+                                    })
+                                    .detach();
+                                });
+                                PluginWebViewHost::paint(
+                                    &host, gpui, bounds, palette, occluded, dispatch, redraw,
+                                );
+                            }
+                        },
+                    )
+                    .size_full()
+                    .into_any_element()
+                };
+                content
+            })
+        } else {
+            card.and_then(|card| {
+                card.render_slot(
+                    slot,
+                    workspace.as_deref(),
+                    &self.state,
+                    &self.plugins.right_panel_triggers,
+                    window,
+                    cx,
+                )
+            })
+        };
         let content_id = if sidebar {
             "plugin-sidebar-scroll"
+        } else if webview {
+            "plugin-main-webview"
         } else if fixed {
             "plugin-main-fixed"
         } else {
@@ -682,10 +819,18 @@ impl TetherWindow {
             .debug_selector(move || content_id.into())
             .min_h_0()
             .flex_1()
-            .when(!(fixed && hide_header), |el| el.p_3())
+            .when(!(webview || fixed && hide_header), |el| el.p_3())
             .when(fixed, |el| el.overflow_hidden())
             .when(!fixed, |el| el.overflow_y_scroll())
             .children(content);
+        let toast = webview
+            .then(|| self.toast_element(true, window, cx))
+            .flatten();
+        let (header_toast, standalone_toast) = if hide_header {
+            (None, toast)
+        } else {
+            (toast, None)
+        };
         v_flex()
             .debug_selector(move || {
                 if sidebar {
@@ -710,13 +855,38 @@ impl TetherWindow {
                     h_flex()
                         .debug_selector(|| "plugin-main-header".into())
                         .h(px(CHROME_TOP))
+                        .items_center()
+                        .gap_3()
                         .px_4()
                         .flex_shrink_0()
                         .border_b_1()
                         .border_color(palette.hairline)
-                        .child(Label::new(title).text_sm().font_medium()),
+                        .child(
+                            Label::new(title)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_medium(),
+                        )
+                        .children(
+                            header_toast
+                                .map(|toast| toast.debug_selector(|| "plugin-header-toast".into())),
+                        ),
                 )
             })
+            .children(standalone_toast.map(|toast| {
+                h_flex()
+                    .debug_selector(|| "plugin-toast-strip".into())
+                    .h(px(CHROME_TOP))
+                    .px_4()
+                    .items_center()
+                    .justify_end()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(palette.hairline)
+                    .child(toast)
+            }))
             .child(content)
     }
 
@@ -725,7 +895,7 @@ impl TetherWindow {
             return;
         };
         let mut visible = std::collections::BTreeSet::new();
-        for (id, card) in self.plugins.cards.iter().filter(|(_, c)| c.startup_enabled) {
+        for (id, card) in self.plugins.cards.iter().filter(|(_, c)| c.rail_enabled()) {
             for &slot in &card.snapshot.manifest.slots {
                 let show = match slot {
                     PluginSlot::RightPanel => {

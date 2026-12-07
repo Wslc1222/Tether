@@ -13,6 +13,8 @@ use gpui_kit::{
 };
 use serde_json::Value;
 use tether_core::{RuntimeEvent, TetherRuntime};
+#[cfg(target_os = "macos")]
+use tether_plugins::PluginWebViewEvent;
 use tether_plugins::{
     HostBridge, PluginAppState, PluginDiscoveryIssue, PluginHost, PluginHostEvent, PluginSlot,
     PluginSnapshot, RichBlockOutput, RpcError,
@@ -26,8 +28,8 @@ use tokio::{
 mod tests;
 
 mod bridge;
-use bridge::DesktopBridge;
 use crate::runner_mcp::RunnerMcpHandle;
+use bridge::DesktopBridge;
 use tether_brains::BrainManager;
 
 pub(crate) struct AppCall {
@@ -53,6 +55,8 @@ pub(crate) struct PluginCatalog {
 }
 
 type RequestResult = Result<(), String>;
+#[cfg(target_os = "macos")]
+type WebViewReply = oneshot::Sender<Result<Value, RpcError>>;
 
 enum Request {
     Manage(PluginOperation, oneshot::Sender<RequestResult>),
@@ -80,6 +84,12 @@ enum Request {
     OpenFile(PathBuf, Option<String>, oneshot::Sender<bool>),
     Runtime(RuntimeEvent),
     App(PluginAppState),
+    #[cfg(target_os = "macos")]
+    ActiveWebView(Option<String>, u64),
+    #[cfg(target_os = "macos")]
+    WebViewInit(String, WebViewReply),
+    #[cfg(target_os = "macos")]
+    WebViewRpc(String, String, Value, WebViewReply),
 }
 
 pub(crate) struct PluginStartup {
@@ -92,6 +102,8 @@ pub(crate) struct PluginStartup {
 pub(crate) struct PluginWorker {
     requests: Sender<Request>,
     app: PluginAppState,
+    #[cfg(target_os = "macos")]
+    pub(crate) webview_events: Receiver<(u64, PluginWebViewEvent)>,
 }
 
 impl PluginWorker {
@@ -106,6 +118,8 @@ impl PluginWorker {
         let (requests, receive) = unbounded();
         let (send, updates) = watch::channel(PluginCatalog::default());
         let (calls_send, calls) = unbounded();
+        #[cfg(target_os = "macos")]
+        let (webview_send, webview_events) = unbounded();
         let (finished, stopped) = mpsc::channel();
 
         thread::Builder::new()
@@ -133,8 +147,25 @@ impl PluginWorker {
                         }
                     };
                     let mut changes = publish_discovery(&host, &send).await;
+                    #[cfg(target_os = "macos")]
+                    let mut webview_updates = host.subscribe_webview_events();
+                    #[cfg(target_os = "macos")]
+                    let mut active_generation = 0;
                     loop {
+                        let webview_event = async {
+                            #[cfg(target_os = "macos")]
+                            return webview_updates.recv().await;
+                            #[cfg(not(target_os = "macos"))]
+                            future::pending::<()>().await
+                        };
                         let request = tokio::select! {
+                            _event = webview_event => {
+                                #[cfg(target_os = "macos")]
+                                if let Ok(event) = _event {
+                                    let _ = webview_send.try_send((active_generation, event));
+                                }
+                                continue;
+                            }
                             request = receive.recv() => {
                                 let Ok(request) = request else { break };
                                 if receive.is_closed() { break; }
@@ -224,6 +255,33 @@ impl PluginWorker {
                                     }
                                     Request::Runtime(event) => host.push_runtime_event(event),
                                     Request::App(state) => host.push_app_state(state),
+                                    #[cfg(target_os = "macos")]
+                                    Request::ActiveWebView(id, generation) => {
+                                        // 清空切换前的广播积压，避免快速往返同一插件时交付旧事件。
+                                        let _ = host.set_active_webview(None);
+                                        webview_updates = host.subscribe_webview_events();
+                                        active_generation = generation;
+                                        if let Some(id) = id {
+                                            if let Err(error) = host.set_active_webview(Some(&id)) {
+                                                eprintln!("激活插件网页失败：{error}");
+                                            }
+                                        }
+                                    }
+                                    #[cfg(target_os = "macos")]
+                                    Request::WebViewInit(id, reply) => {
+                                        let _ = reply.send(host.webview_init_payload(&id));
+                                    }
+                                    #[cfg(target_os = "macos")]
+                                    Request::WebViewRpc(id, method, params, reply) => {
+                                        if method == "events.subscribe" {
+                                            let _ = reply.send(host.call_webview_rpc(&id, &method, params).await);
+                                        } else {
+                                            let host = host.clone();
+                                            tokio::spawn(async move {
+                                                let _ = reply.send(host.call_webview_rpc(&id, &method, params).await);
+                                            });
+                                        }
+                                    }
                                 }
                     }
                     if let Some(handle) = runner_mcp {
@@ -237,6 +295,8 @@ impl PluginWorker {
             worker: Self {
                 requests,
                 app: PluginAppState::default(),
+                #[cfg(target_os = "macos")]
+                webview_events,
             },
             updates,
             calls,
@@ -248,6 +308,33 @@ impl PluginWorker {
         let _ = self
             .requests
             .try_send(Request::Visible(id.to_owned(), slot, visible));
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_active_webview(&self, plugin_id: Option<String>, generation: u64) {
+        let _ = self
+            .requests
+            .try_send(Request::ActiveWebView(plugin_id, generation));
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn webview_init(&self, plugin_id: String, reply: WebViewReply) {
+        let _ = self
+            .requests
+            .try_send(Request::WebViewInit(plugin_id, reply));
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn webview_rpc(
+        &self,
+        plugin_id: String,
+        method: String,
+        params: Value,
+        reply: WebViewReply,
+    ) {
+        let _ = self
+            .requests
+            .try_send(Request::WebViewRpc(plugin_id, method, params, reply));
     }
 
     pub(crate) fn render_rich_block(

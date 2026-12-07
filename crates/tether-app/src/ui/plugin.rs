@@ -605,6 +605,23 @@ impl TetherWindow {
             }
         };
         worker.observe_app_quit(stopped, cx);
+        #[cfg(target_os = "macos")]
+        {
+            let events = worker.webview_events.clone();
+            cx.spawn_in(window, async move |view, cx| {
+                while let Ok((generation, event)) = events.recv().await {
+                    if view
+                        .update(cx, |view, _| {
+                            view.plugin_webview.borrow_mut().event(generation, event);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         self.plugins.worker = Some(worker);
         let mut discovery = updates.clone();
         cx.spawn_in(window, async move |view, cx| {
@@ -983,6 +1000,19 @@ slots = ["right_panel"]
 }
 
 impl PluginCard {
+    fn frontend_only(&self) -> bool {
+        let manifest = &self.snapshot.manifest;
+        manifest.webview.is_some() && manifest.entry.is_none()
+    }
+
+    fn rail_enabled(&self) -> bool {
+        if self.frontend_only() {
+            self.snapshot.enabled
+        } else {
+            self.startup_enabled
+        }
+    }
+
     fn running(&self) -> bool {
         self.snapshot.state == PluginState::Running
     }

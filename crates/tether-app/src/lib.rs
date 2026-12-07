@@ -6,6 +6,8 @@ mod embed_webview;
 mod icons;
 mod notifications;
 mod permissions;
+#[cfg(target_os = "macos")]
+mod plugin_webview;
 mod plugin_worker;
 mod runner_mcp;
 mod state;

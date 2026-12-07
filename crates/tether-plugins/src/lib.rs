@@ -1,4 +1,4 @@
-//! 路线 1 纯 GPUI 声明式插件宿主与 v3 双向 JSON-RPC 协议。
+//! 声明式 UI、子进程与主视图 WebView 的 v3 插件宿主。
 
 use serde::{Deserialize, Serialize};
 use tether_core::{
@@ -19,14 +19,14 @@ pub mod ui;
 pub use bridge::{BridgeFuture, HostBridge, NoopHostBridge, PluginBrainHook};
 pub use host::{
     PluginChange, PluginHost, PluginHostError, PluginHostEvent, PluginLog, PluginSnapshot,
-    PluginState,
+    PluginState, PluginWebViewEvent,
 };
 pub use manifest::{
     ActivationMode, HeaderActionMode, HeaderActionSpec, MainLayout, MenuItemSpec,
     PluginBrainFieldSpec, PluginBrainSpec, PluginBrainWebNotification, PluginBrainWebPresentation,
     PluginDiscoveryIssue, PluginEntries, PluginManifest, PluginMcp, PluginMenus, PluginRunnerSpec,
-    PopoverSize, RailEntrySpec, RailTarget, RightPanelScope, SettingFieldSpec, SettingKind,
-    SidebarMode,
+    PluginWebViewSpec, PopoverSize, RailEntrySpec, RailTarget, RightPanelScope, SettingFieldSpec,
+    SettingKind, SidebarMode,
 };
 pub use rpc::{RpcError, RpcFrame, RpcId};
 pub use runner::{ControlResponse, PluginTurnEvent};

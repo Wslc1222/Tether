@@ -273,6 +273,8 @@ fn parse_rail_order(raw: &str) -> Vec<RailItem> {
 pub(crate) struct TetherWindow {
     #[cfg(target_os = "macos")]
     embed_webviews: std::rc::Rc<std::cell::RefCell<crate::embed_webview::EmbedWebViewHost>>,
+    #[cfg(target_os = "macos")]
+    plugin_webview: std::rc::Rc<std::cell::RefCell<crate::plugin_webview::PluginWebViewHost>>,
     runtime: Option<Arc<TetherRuntime>>,
     _runtime_events: Option<Task<()>>,
     startup_error: Option<SharedString>,
@@ -558,6 +560,8 @@ impl TetherWindow {
         Self {
             #[cfg(target_os = "macos")]
             embed_webviews: Default::default(),
+            #[cfg(target_os = "macos")]
+            plugin_webview: Default::default(),
             runtime: None,
             _runtime_events: None,
             startup_error: None,
@@ -1051,6 +1055,8 @@ impl TetherWindow {
         }
         self.close_model_picker(_window, cx, false);
         self.view = view.clone();
+        #[cfg(target_os = "macos")]
+        self.sync_plugin_webview(_window);
         self.open_overlays.retain(|key| {
             matches!(
                 key.as_str(),
@@ -1518,6 +1524,8 @@ impl Render for RailTooltip {
 
 impl Render for TetherWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "macos")]
+        self.sync_plugin_webview(window);
         let app_state = self.plugin_app_state(cx);
         if let Some(worker) = &mut self.plugins.worker {
             worker.push_app_state(app_state);
@@ -1527,7 +1535,8 @@ impl Render for TetherWindow {
         if let Some(picker) = &self.model_picker {
             picker.begin_frame();
         }
-        let showing_web = self.view == View::BrainWeb;
+        let showing_web = self.view == View::BrainWeb
+            || matches!(&self.view, View::Plugin(id) if self.plugins.has_webview(id));
         let show_panel = self.plugin_panel_visible(window);
         if show_panel && self.plugins.panel_plugin.is_none() {
             self.plugins.panel_plugin = self

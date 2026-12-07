@@ -10,9 +10,12 @@ use crate::{
     ActivationMode, PluginAppState, PluginDiscoveryIssue, PluginManifest, PluginSessionSummary,
     PROTOCOL_VERSION,
 };
-use process::PluginChild;
+use process::{
+    dispatch_shared, parse, webview_message_payload, PluginChild, RpcDispatcher, SubscribeParams,
+};
 use serde_json::{json, Value};
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     env, fs, io,
     path::{Path, PathBuf},
@@ -71,6 +74,13 @@ pub struct PluginHostEvent {
     pub change: PluginChange,
 }
 
+#[derive(Debug, Clone)]
+pub struct PluginWebViewEvent {
+    pub plugin_id: String,
+    pub event: String,
+    pub params: Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginChange {
     Enabled(bool),
@@ -112,6 +122,7 @@ pub struct PluginHost {
     settings: Arc<PluginSettingsStore>,
     app: Mutex<PluginAppState>,
     events: broadcast::Sender<PluginHostEvent>,
+    webviews: Arc<WebViewEvents>,
 }
 
 impl PluginHost {
@@ -205,6 +216,10 @@ impl PluginHost {
             settings: Arc::new(settings),
             app: Mutex::default(),
             events,
+            webviews: Arc::new(WebViewEvents {
+                active: Mutex::default(),
+                events: broadcast::channel(OUTGOING_CAPACITY).0,
+            }),
         }
     }
 
@@ -249,6 +264,170 @@ impl PluginHost {
 
     pub fn subscribe(&self) -> broadcast::Receiver<PluginHostEvent> {
         self.events.subscribe()
+    }
+
+    pub fn subscribe_webview_events(&self) -> broadcast::Receiver<PluginWebViewEvent> {
+        self.webviews.events.subscribe()
+    }
+
+    /// 激活唯一的插件 WebView，并恢复清单中的初始订阅。
+    pub fn set_active_webview(&self, plugin_id: Option<&str>) -> Result<(), PluginHostError> {
+        let Some(plugin_id) = plugin_id else {
+            *self.webviews.active.lock().unwrap() = None;
+            return Ok(());
+        };
+        let plugin = self.plugin(plugin_id)?;
+        let data = plugin.view.data.lock().unwrap();
+        let manifest = data.webview_manifest()?;
+        *self.webviews.active.lock().unwrap() = Some(ActiveWebView {
+            plugin_id: plugin_id.into(),
+            topics: manifest.subscribe.iter().cloned().collect(),
+        });
+        Ok(())
+    }
+
+    /// 返回与子进程 host.init 相同的初始化载荷。
+    pub fn webview_init_payload(&self, plugin_id: &str) -> Result<Value, RpcError> {
+        let plugin = self.plugin(plugin_id).map_err(webview_rpc_error)?;
+        let app = self.app.lock().unwrap();
+        let data = plugin.view.data.lock().unwrap();
+        let manifest = data.webview_manifest().map_err(webview_rpc_error)?;
+        let (payload, _) = self
+            .init_payload(manifest, &app)
+            .map_err(RpcError::internal)?;
+        Ok(payload)
+    }
+
+    pub async fn call_webview_rpc(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let plugin = self.plugin(plugin_id).map_err(webview_rpc_error)?;
+        let manifest = plugin
+            .view
+            .data
+            .lock()
+            .unwrap()
+            .webview_manifest()
+            .map_err(webview_rpc_error)?
+            .clone();
+        match method {
+            "runner.turn_event"
+            | "mcp.register_tools"
+            | "mcp.register_resources"
+            | "mcp.tool_progress"
+            | "ui.render"
+            | "ui.render_patch" => Err(RpcError::new(
+                "forbidden",
+                format!("{method} 仅限插件子进程调用"),
+            )),
+            "events.subscribe" => {
+                let SubscribeParams { topics } = parse(params)?;
+                if let Some(active) = self
+                    .webviews
+                    .active
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .filter(|active| active.plugin_id == plugin_id)
+                {
+                    active.topics = topics.clone();
+                }
+                Ok(json!({ "topics": topics }))
+            }
+            "webview.post_message" => {
+                let payload = webview_message_payload(params)?;
+                if manifest.entry.is_none() {
+                    return Err(RpcError::unavailable("插件没有子进程"));
+                }
+                self.ensure_started(plugin_id)
+                    .await
+                    .map_err(webview_rpc_error)?;
+                let rpc = plugin
+                    .view
+                    .data
+                    .lock()
+                    .unwrap()
+                    .rpc
+                    .clone()
+                    .ok_or_else(|| RpcError::unavailable("插件子进程未运行"))?;
+                rpc.send_frame(RpcFrame::event(
+                    "webview.message",
+                    json!({ "payload": payload }),
+                ))
+                .await?;
+                Ok(json!({ "ok": true }))
+            }
+            _ => {
+                dispatch_shared(
+                    &self.dispatcher(manifest, plugin.view.clone()),
+                    method,
+                    params,
+                )
+                .await
+            }
+        }
+    }
+
+    fn dispatcher(&self, manifest: PluginManifest, view: Arc<PluginView>) -> RpcDispatcher {
+        RpcDispatcher {
+            manifest: Arc::new(manifest),
+            view,
+            runtime: self.runtime.clone(),
+            bridge: self.bridge.clone(),
+            settings: self.settings.clone(),
+        }
+    }
+
+    fn init_payload(
+        &self,
+        manifest: &PluginManifest,
+        app: &PluginAppState,
+    ) -> Result<(Value, Settings), String> {
+        let (_, settings) = self
+            .settings
+            .load(manifest)
+            .map_err(|error| error.to_string())?;
+        let data_dir = self.settings.data_dir.join(&manifest.id);
+        let cache_dir = self.settings.cache_dir.join(&manifest.id);
+        for dir in [&data_dir, &cache_dir] {
+            fs::create_dir_all(dir).map_err(|error| format!("无法创建插件数据目录（{error}）"))?;
+        }
+        let runtime = &self.runtime;
+        let usages = runtime.all_session_usages();
+        let sessions = runtime
+            .list_sessions()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|session| {
+                let usage = usages.get(&session.id).cloned();
+                PluginSessionSummary::new(session, usage)
+            })
+            .collect();
+        let snapshot = crate::PluginSnapshotData {
+            sessions,
+            accounts: runtime.accounts(),
+            runners: runtime.runners(),
+            workspaces: runtime
+                .list_workspaces()
+                .map_err(|error| error.to_string())?,
+            workspace_groups: runtime
+                .list_workspace_groups()
+                .map_err(|error| error.to_string())?,
+        };
+        let payload = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "plugin_id": manifest.id,
+            "host_version": env!("CARGO_PKG_VERSION"),
+            "data_dir": data_dir.to_string_lossy(),
+            "cache_dir": cache_dir.to_string_lossy(),
+            "app": app,
+            "snapshot": snapshot,
+            "settings": settings,
+        });
+        Ok((payload, settings))
     }
 
     /// 启动期一次性拉起所有已启用的 startup 插件，并注册所有已启用插件声明的大脑。
@@ -340,7 +519,7 @@ impl PluginHost {
         enabled: bool,
     ) -> Result<(), PluginHostError> {
         let plugin = self.plugin(plugin_id)?;
-        plugin.set_enabled(&self.settings, enabled)?;
+        plugin.set_enabled(self, enabled)?;
         Ok(())
     }
 
@@ -367,7 +546,7 @@ impl PluginHost {
     pub async fn start_plugin(&self, plugin_id: &str) -> Result<(), PluginHostError> {
         let plugin = self.plugin(plugin_id)?;
         let mut process = plugin.process.lock().await;
-        plugin.set_enabled(&self.settings, true)?;
+        plugin.set_enabled(self, true)?;
         if let Some(running) = process.as_mut() {
             if !running.task.is_finished()
                 && !running.stop.is_cancelled()
@@ -387,7 +566,7 @@ impl PluginHost {
     pub async fn stop_plugin(&self, plugin_id: &str) -> Result<(), PluginHostError> {
         let plugin = self.plugin(plugin_id)?;
         let mut process = plugin.process.lock().await;
-        plugin.set_enabled(&self.settings, false)?;
+        plugin.set_enabled(self, false)?;
         plugin.stop(plugin_id, &mut process).await
     }
 
@@ -406,11 +585,7 @@ impl PluginHost {
     pub fn push_app_state(&self, app: PluginAppState) {
         let mut previous = self.app.lock().unwrap();
         if *previous != app {
-            let payload = json!({ "app": app });
-            for plugin in self.plugins.read().unwrap().values() {
-                let data = plugin.view.data.lock().unwrap();
-                PluginView::notify(&data, "app.changed", payload.clone());
-            }
+            self.broadcast_topic(&[], "app.changed", || json!({ "app": app }));
             *previous = app;
         }
     }
@@ -419,7 +594,7 @@ impl PluginHost {
         self.broadcast_topic(
             &["sessions"],
             "core.session_updated",
-            json!({ "session": session }),
+            || json!({ "session": session }),
         );
     }
 
@@ -427,7 +602,7 @@ impl PluginHost {
         self.broadcast_topic(
             &["accounts"],
             "core.account_updated",
-            json!({ "account": account }),
+            || json!({ "account": account }),
         );
     }
 
@@ -435,7 +610,7 @@ impl PluginHost {
         self.broadcast_topic(
             &["runners"],
             "core.runners_updated",
-            json!({ "runners": runners }),
+            || json!({ "runners": runners }),
         );
     }
 
@@ -443,7 +618,7 @@ impl PluginHost {
         self.broadcast_topic(
             &["brains"],
             "brains.status_changed",
-            json!({ "status": status }),
+            || json!({ "status": status }),
         );
     }
 
@@ -451,16 +626,31 @@ impl PluginHost {
         self.broadcast_topic(
             &["mcp_audit"],
             "brains.mcp_audit",
-            json!({ "audit": audit }),
+            || json!({ "audit": audit }),
         );
     }
 
-    fn broadcast_topic(&self, topics: &[&str], event: &str, params: Value) {
+    fn broadcast_topic(&self, topics: &[&str], event: &str, params: impl Fn() -> Value) {
+        let serialized = OnceCell::new();
+        let payload = || serialized.get_or_init(&params).clone();
+        self.webviews.notify(None, topics, event, payload);
         for plugin in self.plugins.read().unwrap().values() {
             let data = plugin.view.data.lock().unwrap();
-            if data.subscribes_any(topics) {
-                PluginView::notify(&data, event, params.clone());
+            if let Some(rpc) = &data.rpc {
+                if subscribes_any(&data.topics, topics) {
+                    rpc.try_notify(event, payload());
+                }
             }
+        }
+    }
+
+    fn notify_plugin(&self, data: &PluginData, event: &str, params: impl Fn() -> Value) {
+        let serialized = OnceCell::new();
+        let payload = || serialized.get_or_init(&params).clone();
+        self.webviews
+            .notify(Some(&data.snapshot.manifest.id), &[], event, payload);
+        if let Some(rpc) = &data.rpc {
+            rpc.try_notify(event, payload());
         }
     }
 
@@ -474,14 +664,14 @@ impl PluginHost {
                 self.broadcast_topic(
                     &["sessions"],
                     "core.session_deleted",
-                    json!({ "session_id": session_id }),
+                    || json!({ "session_id": session_id }),
                 );
             }
             RuntimeEvent::UsageUpdated { session_id, usage } => {
                 self.broadcast_topic(
                     &["usage"],
                     "core.usage_updated",
-                    json!({ "session_id": session_id, "usage": usage }),
+                    || json!({ "session_id": session_id, "usage": usage }),
                 );
                 if let Ok(Some(session)) = self.runtime.get_session(&session_id) {
                     self.push_session_updated(PluginSessionSummary::new(session, Some(usage)));
@@ -495,21 +685,21 @@ impl PluginHost {
                 self.broadcast_topic(
                     &["workspaces"],
                     "core.workspace_changed",
-                    json!({ "workspaces": workspaces, "workspace_groups": workspace_groups }),
+                    || json!({ "workspaces": workspaces, "workspace_groups": workspace_groups }),
                 );
             }
             RuntimeEvent::SessionEventAppended(event) => {
                 self.broadcast_topic(
                     &["session_events"],
                     "core.session_event",
-                    json!({ "event": event }),
+                    || json!({ "event": event }),
                 );
             }
             RuntimeEvent::QueueUpdated { session_id, queued } => {
                 self.broadcast_topic(
                     &["queues"],
                     "core.queue_updated",
-                    json!({ "session_id": session_id, "queued": queued }),
+                    || json!({ "session_id": session_id, "queued": queued }),
                 );
             }
             RuntimeEvent::QueueStartFailed {
@@ -519,7 +709,7 @@ impl PluginHost {
                 self.broadcast_topic(
                     &["queues"],
                     "core.queue_start_failed",
-                    json!({ "session_id": session_id, "message": message }),
+                    || json!({ "session_id": session_id, "message": message }),
                 );
             }
             RuntimeEvent::QuestionUpdated {
@@ -529,7 +719,7 @@ impl PluginHost {
                 self.broadcast_topic(
                     &["controls"],
                     "core.question_updated",
-                    json!({ "session_id": session_id, "question": question }),
+                    || json!({ "session_id": session_id, "question": question }),
                 );
             }
             RuntimeEvent::ApprovalUpdated {
@@ -539,14 +729,14 @@ impl PluginHost {
                 self.broadcast_topic(
                     &["controls"],
                     "core.approval_updated",
-                    json!({ "session_id": session_id, "approval": approval }),
+                    || json!({ "session_id": session_id, "approval": approval }),
                 );
             }
             RuntimeEvent::PermissionModeUpdated { mode } => {
                 self.broadcast_topic(
                     &["controls"],
                     "core.permission_mode_updated",
-                    json!({ "mode": mode }),
+                    || json!({ "mode": mode }),
                 );
             }
             RuntimeEvent::RequestPersistenceFailed {
@@ -554,15 +744,13 @@ impl PluginHost {
                 request_id,
                 message,
             } => {
-                self.broadcast_topic(
-                    &["sessions"],
-                    "core.request_persistence_failed",
+                self.broadcast_topic(&["sessions"], "core.request_persistence_failed", || {
                     json!({
                         "session_id": session_id,
                         "request_id": request_id,
                         "message": message,
-                    }),
-                );
+                    })
+                });
             }
         }
     }
@@ -580,10 +768,10 @@ impl PluginHost {
             return Ok(());
         }
         data.slot_visibility.insert(slot, visible);
-        PluginView::notify(
+        self.notify_plugin(
             &data,
             "ui.slot_state",
-            json!({ "slot": slot, "visible": visible }),
+            || json!({ "slot": slot, "visible": visible }),
         );
         Ok(())
     }
@@ -694,7 +882,11 @@ impl PluginHost {
             .settings
             .update(manifest, &self.runtime, values, clear)?;
         let visible = visible_settings(manifest, &settings);
-        PluginView::notify(&data, "settings.updated", json!({ "settings": settings }));
+        self.notify_plugin(
+            &data,
+            "settings.updated",
+            || json!({ "settings": settings }),
+        );
         data.snapshot.settings_values = visible;
         let _ = self.events.send(PluginHostEvent {
             plugin_id: plugin_id.into(),
@@ -787,14 +979,20 @@ impl Plugin {
         }
     }
 
-    fn set_enabled(
-        &self,
-        settings: &PluginSettingsStore,
-        enabled: bool,
-    ) -> Result<(), PluginSettingsError> {
+    fn set_enabled(&self, host: &PluginHost, enabled: bool) -> Result<(), PluginSettingsError> {
         let mut data = self.view.data.lock().unwrap();
         if data.snapshot.enabled != enabled {
-            settings.set_enabled(&data.snapshot.manifest.id, enabled)?;
+            let plugin_id = &data.snapshot.manifest.id;
+            host.settings.set_enabled(plugin_id, enabled)?;
+            if !enabled {
+                let mut active = host.webviews.active.lock().unwrap();
+                if active
+                    .as_ref()
+                    .is_some_and(|active| active.plugin_id == *plugin_id)
+                {
+                    *active = None;
+                }
+            }
             data.snapshot.enabled = enabled;
             let _ = self.view.events.send(PluginHostEvent {
                 plugin_id: data.snapshot.manifest.id.clone(),
@@ -821,52 +1019,8 @@ impl Plugin {
             let Some(argv) = argv else {
                 return Ok(None);
             };
-            let (_, settings) = host
-                .settings
-                .load(&manifest)
-                .map_err(|error| error.to_string())?;
-            let data_dir = host.settings.data_dir.join(plugin_id);
-            let cache_dir = host.settings.cache_dir.join(plugin_id);
-            for dir in [&data_dir, &cache_dir] {
-                fs::create_dir_all(dir)
-                    .map_err(|error| format!("无法创建插件数据目录（{error}）"))?;
-            }
-            let runtime = &host.runtime;
-            let usages = runtime.all_session_usages();
-            let sessions = runtime
-                .list_sessions()
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .map(|session| {
-                    let usage = usages.get(&session.id).cloned();
-                    PluginSessionSummary::new(session, usage)
-                })
-                .collect::<Vec<_>>();
-            let workspaces = runtime
-                .list_workspaces()
-                .map_err(|error| error.to_string())?;
-            let snapshot = crate::PluginSnapshotData {
-                sessions,
-                accounts: runtime.accounts(),
-                runners: runtime.runners(),
-                workspaces,
-                workspace_groups: runtime
-                    .list_workspace_groups()
-                    .map_err(|error| error.to_string())?,
-            };
-            let init = RpcFrame::event(
-                "host.init",
-                json!({
-                    "protocol_version": PROTOCOL_VERSION,
-                    "plugin_id": plugin_id,
-                    "host_version": env!("CARGO_PKG_VERSION"),
-                    "data_dir": data_dir.to_string_lossy(),
-                    "cache_dir": cache_dir.to_string_lossy(),
-                    "app": *app,
-                    "snapshot": snapshot,
-                    "settings": settings,
-                }),
-            );
+            let (payload, settings) = host.init_payload(&manifest, &app)?;
+            let init = RpcFrame::event("host.init", payload);
             let child = PluginChild::spawn(path, &argv)
                 .map_err(|error| format!("无法创建子进程（{error}）"))?;
             Ok(Some((manifest, init, settings, child)))
@@ -938,11 +1092,8 @@ impl Plugin {
             rpc.clone(),
         ));
         let task = tokio::spawn(child.supervise(
-            manifest,
-            self.view.clone(),
-            host.runtime.clone(),
-            host.bridge.clone(),
-            host.settings.clone(),
+            host.dispatcher(manifest, self.view.clone()),
+            host.webviews.clone(),
             (init, receiver, rpc, runners, mcp),
             stop.clone(),
         ));
@@ -998,18 +1149,72 @@ pub(super) struct PluginData {
 }
 
 impl PluginData {
-    fn subscribes_any(&self, candidates: &[&str]) -> bool {
-        self.topics.contains("*") || candidates.iter().any(|topic| self.topics.contains(*topic))
+    fn webview_manifest(&self) -> Result<&PluginManifest, PluginHostError> {
+        let manifest = &self.snapshot.manifest;
+        if !self.snapshot.enabled {
+            return Err(PluginHostError::Disabled(manifest.id.clone()));
+        }
+        if manifest.webview.is_none() {
+            return Err(PluginHostError::NotFound(format!(
+                "{} 的 WebView",
+                manifest.id
+            )));
+        }
+        Ok(manifest)
     }
 }
 
-impl PluginView {
-    fn notify(data: &PluginData, event: &str, params: Value) {
-        if let Some(rpc) = &data.rpc {
-            rpc.try_notify(event, params);
-        }
+fn webview_rpc_error(error: PluginHostError) -> RpcError {
+    match error {
+        PluginHostError::NotFound(_) => RpcError::not_found(error.to_string()),
+        PluginHostError::Disabled(_) => RpcError::unavailable(error.to_string()),
+        _ => RpcError::internal(error.to_string()),
     }
+}
 
+struct ActiveWebView {
+    plugin_id: String,
+    topics: BTreeSet<String>,
+}
+
+struct WebViewEvents {
+    active: Mutex<Option<ActiveWebView>>,
+    events: broadcast::Sender<PluginWebViewEvent>,
+}
+
+impl WebViewEvents {
+    fn notify(
+        &self,
+        plugin_id: Option<&str>,
+        topics: &[&str],
+        event: &str,
+        params: impl FnOnce() -> Value,
+    ) -> bool {
+        let active = self.active.lock().unwrap();
+        let Some(active) = active.as_ref().filter(|active| {
+            plugin_id.is_none_or(|id| active.plugin_id == id)
+                && subscribes_any(&active.topics, topics)
+        }) else {
+            return false;
+        };
+        if self.events.receiver_count() > 0 {
+            let _ = self.events.send(PluginWebViewEvent {
+                plugin_id: active.plugin_id.clone(),
+                event: event.into(),
+                params: params(),
+            });
+        }
+        true
+    }
+}
+
+fn subscribes_any(subscriptions: &BTreeSet<String>, topics: &[&str]) -> bool {
+    topics.is_empty()
+        || subscriptions.contains("*")
+        || topics.iter().any(|topic| subscriptions.contains(*topic))
+}
+
+impl PluginView {
     fn snapshot(&self) -> PluginSnapshot {
         self.data.lock().unwrap().snapshot.clone()
     }

@@ -1,9 +1,21 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Tether v3 双向 NDJSON 帧",
-  "description": "每行一个 v3 帧。双方使用相同的请求 ID 和响应格式。已列出的操作校验各自的参数，开放方法名支持 HostBridge 转发。",
+  "description": "子进程每行传输一个 v3 帧。主视图 WebView 复用请求、响应、事件与初始化载荷。已列出的操作校验各自的参数，开放方法名支持 HostBridge 转发。",
   "oneOf": [{"$ref": "#/$defs/Request"}, {"$ref": "#/$defs/Response"}, {"$ref": "#/$defs/Event"}],
   "allOf": [
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "webview.post_message"}}},
+          {"required": ["event"], "properties": {"event": {"enum": ["webview.post_message", "webview.message"]}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {"params": {"$ref": "#/$defs/WebViewMessage"}}
+      }
+    },
     {
       "if": {"required": ["method"], "properties": {"method": {"const": "core.list_workspace_groups"}}},
       "then": {
@@ -2315,6 +2327,12 @@
       },
       "additionalProperties": false,
       "required": ["id", "label"]
+    },
+    "WebViewMessage": {
+      "type": "object",
+      "description": "同一插件的主视图 WebView 与子进程交换的 JSON 消息。允许 payload 为 null。",
+      "properties": {"payload": {}},
+      "required": ["payload"]
     },
     "Slot": {"enum": ["left_sidebar", "main_view", "popover", "right_panel", "settings_section", "modal"]},
     "ListItem": {

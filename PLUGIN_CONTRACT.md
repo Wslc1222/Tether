@@ -1,6 +1,6 @@
 # Tether 插件协议 v3
 
-插件位于独立目录，由 `plugin.toml` 描述。桌面宿主负责 GPUI 渲染，`tether-plugins` 管理子进程、双向 RPC 和执行器注册，`HostBridge` 提供大脑管理与桌面操作的注入点。开发时可对 TOML 转换后的 JSON 和每一行消息执行 Draft 2020-12 校验。跨字段引用、ID 唯一性和设置默认值还由清单加载器检查。[清单 Schema](schemas/plugin-manifest-v3.schema.json) · [协议 Schema](schemas/plugin-protocol-v3.schema.json)
+插件位于独立目录，由 `plugin.toml` 描述。桌面宿主默认以 GPUI 渲染声明式界面，`main_view` 可选用本地 WebView。`tether-plugins` 管理子进程、双向 RPC 和执行器注册，`HostBridge` 提供大脑管理与桌面操作的注入点。开发时可对 TOML 转换后的 JSON 和 v3 消息执行 Draft 2020-12 校验。跨字段引用、ID 唯一性和设置默认值还由清单加载器检查。[清单 Schema](schemas/plugin-manifest-v3.schema.json) · [协议 Schema](schemas/plugin-protocol-v3.schema.json)
 
 ## 清单与生命周期
 
@@ -22,9 +22,9 @@ sidebar_mode = "plugin"
 main_layout = "scroll"
 ```
 
-启动期依次扫描用户配置目录、工作目录和应用资源中的 `plugins/`，同 ID 取首个有效清单。`TETHER_PLUGINS_DIR` 可指定唯一根目录。进程以当前用户身份运行，工作目录为清单所在目录。`entry` 按命令和参数拆分。纯声明式网页大脑可省略入口。
+启动期依次扫描用户配置目录、工作目录和应用资源中的 `plugins/`，同 ID 取首个有效清单。`TETHER_PLUGINS_DIR` 可指定唯一根目录。进程以当前用户身份运行，工作目录为清单所在目录。顶层 `entry` 按命令和参数拆分。纯声明网页大脑和纯前端 WebView 插件可省略顶层 `entry`。
 
-默认激活方式为 `startup`。`start_enabled_plugins` 启动已启用的启动期插件，并登记已启用插件的 `[[brains]]`。`on_demand` 插件在动作投递、富内容渲染、匹配的文件打开请求或显式调用 `ensure_started` 时启动。`set_slot_visible` 只更新可见性。`set_plugin_enabled` 保存启停偏好，现有进程继续运行，下次启动按保存值加载。
+默认激活方式为 `startup`。`start_enabled_plugins` 启动已启用的启动期插件，并登记已启用插件的 `[[brains]]`。`on_demand` 插件在动作投递、富内容渲染、匹配的文件打开请求、接收 WebView 消息或显式调用 `ensure_started` 时启动。`set_slot_visible` 只更新可见性。`set_plugin_enabled` 保存启停偏好，现有进程继续运行，下次启动按保存值加载。停用插件时其活跃 WebView 停止接收事件。
 
 `install_plugin` 从 ZIP 根目录或一个一级目录读取清单，先在首个扫描根目录暂存并校验，再按插件 ID 安装。宿主拒绝越界路径、符号链接和已有 ID，新安装的插件默认为停用。迁移 v2 插件时移除 `permissions`，将版本改为 3，并改写消息收发。更新插件文件后重启 Tether 以加载新版本。
 
@@ -40,6 +40,51 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 ```
 
 首个事件 `host.init` 提供 `protocol_version`、`plugin_id`、`host_version`、`data_dir`、`cache_dir`、`settings`、`app` 和 `snapshot`。当前宿主在快照中发送 `sessions`、`runners`、`accounts`、`workspaces` 和 `workspace_groups` 数组。读取旧版 v3 帧时，缺省 `workspace_groups` 表示空数组。会话摘要的 `last_attention_at_ms` 在完成、失败或产生待回答问题、待审批时推进，尚未发生上述事件时为 null。宿主用 `app.changed` 同步主题及活动视图、工作区、会话，用 `settings.updated` 交付有效设置，停止时发送 `host.shutdown`。
+
+## 主视图 WebView
+
+```toml
+protocol_version = 3
+id = "notes-web"
+name = "笔记"
+version = "1.0.0"
+slots = ["main_view"]
+subscribe = ["sessions"]
+
+[entries.rail]
+icon = "list"
+label = "笔记"
+target = "main_view"
+sidebar_mode = "sessions"
+
+[webview]
+entry = "dist/index.html"
+```
+
+- `[webview]` 需要 `main_view` 槽位和 `target = "main_view"` 的 `entries.rail`。`webview.entry` 是以 `/` 分隔的插件目录相对路径，禁止绝对路径、`..` 段和 NUL。扩展名为 `.html` 或 `.htm`，忽略大小写。宿主校验真实路径严格位于插件目录内并指向常规文件。ZIP 可携带前端文件，继续沿用越界路径和符号链接拒绝规则。
+- 纯前端插件只声明 `main_view`，侧栏可用 `sessions` 或 `none`，支持 `subscribe`、`settings` 和非托管 `brains`。声明执行器、MCP、文件处理器、富内容、托管大脑、会话或消息菜单、顶栏动作、输入区状态、会话标签或轮次注释时，必须同时提供顶层 `entry`。混合插件可声明其他 GPUI 槽位。其子进程对 WebView 独占的 `main_view` 调用 `ui.render` 或 `ui.render_patch` 返回 `invalid_params`。
+- 桌面对接复用单一原生 `WKWebView`，通过 `tether-plugin://<插件 ID>/<路径>` 加载同一插件目录内的资源，使用严格的本地 CSP。离开主视图后停止 WebView 事件投递并在闲置时回收实例。WebContent 终止时仅重建插件 WebView。
+- `PluginHost::webview_init_payload` 创建插件数据和缓存目录，返回 `host.init` 的 `params`，含该插件的有效设置。`PluginHost::call_webview_rpc` 复用 `core.*`、`brains.*`、`app.*` 与通用 `ui.*` 处理。`runner.turn_event`、`mcp.register_tools`、`mcp.register_resources`、`mcp.tool_progress`、`ui.render`、`ui.render_patch` 在 WebView 中返回 `forbidden`。
+- `PluginHost::set_active_webview(Some(id))` 激活已启用且声明 `[webview]` 的插件，并从清单 `subscribe` 初始化订阅。传 `None` 清空活跃状态。活跃 WebView 的 `events.subscribe` 仅替换自身订阅，子进程订阅独立维护。`PluginHost::subscribe_webview_events` 提供带 `plugin_id` 的事件。`app.changed`、本插件的 `settings.updated` 和 `ui.slot_state` 始终发送给相应的活跃 WebView，其余主题事件按订阅匹配。
+
+| 方向 | 请求及结果 |
+| --- | --- |
+| WebView → 子进程 | `webview.post_message({payload})` 按需启动同插件子进程并排入 `webview.message({payload})` 事件，返回 `{ok:true}`。纯前端插件返回 `unavailable`。 |
+| 子进程 → WebView | `webview.post_message({payload})` 向同插件的活跃 WebView 发送 `webview.message({payload})`，返回 `{delivered:true}`。WebView 未激活时返回 `{delivered:false}`，插件未声明 `[webview]` 时返回 `invalid_params`。 |
+
+`payload` 为任意 JSON 值，包括 null。`webview.message` 由请求直接触发，独立于主题订阅。
+
+桌面宿主在页面脚本执行前注入 `window.tether`。
+
+| 接口 | 行为 |
+| --- | --- |
+| `ready()` | 返回 Promise，解析为 `host.init` 的 `params`。同一页面复用初始化结果。 |
+| `invoke(method, params = {})` | 调用 v3 RPC。Promise 成功时返回 RPC 结果，失败时以带有 `code` 和 `message` 的 `Error` 拒绝。 |
+| `subscribe(topics)` | 调用 `events.subscribe({topics})` 替换当前 WebView 的订阅。Promise 返回实际生效的 `{topics}`。 |
+| `postMessage(payload)` | 调用 `webview.post_message({payload})` 向同插件的子进程发送消息。纯前端插件的 Promise 以 `unavailable` 拒绝。 |
+| `on(event, listener)` | 注册宿主事件监听器。监听器接收该事件的 `params`，调用返回的函数可取消监听。 |
+
+宿主在页面根元素上同步 `--tether-*` CSS 变量和 `html.light` 或 `html.dark`。亮暗主题变化时，宿主在 `window` 派发 `themechange` 事件，`event.detail.theme` 为 `light` 或 `dark`。
 
 ## 内核调用与订阅
 
@@ -114,6 +159,8 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 `app.secrets_set({key,value})`、`app.secrets_get({key})`、`app.secrets_delete({key})`、`app.secrets_list({})` 按插件 ID 隔离运行时密钥；读取返回 `{value}`，枚举返回 `{keys}`。托管设置 `[[settings]]` 支持文本、多行文本、数字、开关、选项、执行器、工作区和大脑。密钥值交给密钥存储，设置文件记录普通设置与运行时密钥的键名。插件应避免向 `app.log` 或 stderr 输出密钥。
 
 `app.log({level,message})` 进入插件日志。其余 `app.*`（如内置面板调用的 `app.toast`）以及 `ui.show_dialog`、`ui.pick_path`、`ui.set_right_panel`、`ui.set_modal` 交给 `HostBridge::call_app`。具体桌面动作由注入的桥接实现决定，默认桥接返回 `unavailable`。
+
+桌面宿主的 `app.open_url({url})` 仅接受 `http`、`https`、`mailto` 和 `x-apple.systempreferences` 协议。使用其他协议时返回 `invalid_params`。
 
 `app.locate_active_session({})` 在侧栏展开并定位活动会话，主区维持当前视图。当前无活动会话时返回 `unavailable`。
 

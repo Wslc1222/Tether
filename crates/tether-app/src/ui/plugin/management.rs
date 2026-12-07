@@ -183,6 +183,13 @@ impl TetherWindow {
         let manifest = &snapshot.manifest;
         let id = manifest.id.clone();
         let (status, color, problem) = match &snapshot.state {
+            _ if card.frontend_only() => {
+                if snapshot.enabled {
+                    ("主视图网页 · 就绪", theme.success, None)
+                } else {
+                    ("主视图网页 · 已停用", theme.muted_foreground, None)
+                }
+            }
             PluginState::Running => ("运行中", theme.success, None),
             PluginState::Stopped => ("已停止", theme.muted_foreground, None),
             PluginState::Crashed { message } => ("已崩溃", theme.danger, Some(message)),
@@ -251,9 +258,11 @@ impl TetherWindow {
                                         view.manage_plugin(operation.clone(), cx)
                                     })),
                             )
-                            .when(snapshot.enabled != card.startup_enabled, |row| {
-                                row.child(pill("重启生效", cx))
-                            }),
+                            .when(
+                                (!card.frontend_only() || !manifest.brains.is_empty())
+                                    && snapshot.enabled != card.startup_enabled,
+                                |row| row.child(pill("重启生效", cx)),
+                            ),
                     ),
             )
             .children(problem.map(|message| {

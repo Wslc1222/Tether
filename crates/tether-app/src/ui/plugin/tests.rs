@@ -3925,3 +3925,134 @@ for line in sys.stdin:
     });
     assert_eq!(frames, expected);
 }
+
+#[gpui_kit::test]
+fn frontend_plugin_has_a_rail_entry_and_uses_the_main_view_overlay_state(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("frontend");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(plugin.join("index.html"), "<title>纯前端插件</title>").unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "frontend"
+name = "纯前端插件"
+version = "1"
+slots = ["main_view"]
+[entries.rail]
+icon = "blocks"
+label = "纯前端插件"
+target = "main_view"
+sidebar_mode = "none"
+main_layout = "fixed"
+hide_host_header = true
+[webview]
+entry = "index.html"
+[[brains]]
+id = "frontend-brain"
+display_name = "测试大脑"
+web_url = "https://example.invalid/"
+"#,
+    )
+    .unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let host = PluginHost::discover_in_with_settings(
+        runtime,
+        [dir.path()],
+        PluginSettingsStore::new(
+            dir.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    );
+    let snapshot = host.snapshot("frontend").unwrap();
+    assert_eq!(snapshot.state, PluginState::Stopped);
+    let catalog = |enabled, hide_header| {
+        let mut snapshot = snapshot.clone();
+        snapshot.enabled = enabled;
+        snapshot
+            .manifest
+            .entries
+            .rail
+            .as_mut()
+            .unwrap()
+            .hide_host_header = Some(hide_header);
+        PluginCatalog {
+            scan: 1,
+            plugins: BTreeMap::from([("frontend".into(), Arc::new(snapshot))]),
+            ..Default::default()
+        }
+    };
+
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(900.), px(650.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Plugins, false);
+        view.sync_plugin_catalog(catalog(false, true), window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    draw(&mut visual);
+    assert!(visual.debug_bounds("plugin-rail:frontend").is_none());
+    wait_for_plugin_text(&mut visual, "主视图网页 · 已停用");
+
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.sync_plugin_catalog(catalog(true, true), window, cx);
+        })
+        .unwrap();
+    wait_for_plugin_text(&mut visual, "主视图网页 · 就绪");
+    wait_for_plugin_text(&mut visual, "重启生效");
+    draw(&mut visual);
+    let entry = visual.debug_bounds("plugin-rail:frontend").unwrap();
+    visual.simulate_click(entry.center(), Default::default());
+    draw(&mut visual);
+    assert!(visual.debug_bounds("plugin-main-header").is_none());
+    assert_eq!(
+        visual.debug_bounds("plugin-main-webview").unwrap(),
+        visual.debug_bounds("plugin-main-view").unwrap(),
+    );
+
+    handle
+        .update(&mut visual, |view, _, cx| {
+            view.toast(crate::ui::toast::ToastKind::Info, "网页操作已完成", cx);
+        })
+        .unwrap();
+    draw(&mut visual);
+    let strip = visual.debug_bounds("plugin-toast-strip").unwrap();
+    assert_eq!(
+        strip.bottom(),
+        visual.debug_bounds("plugin-main-webview").unwrap().top()
+    );
+    assert!(visual.debug_bounds("plugin-header-toast").is_none());
+    wait_for_plugin_text(&mut visual, "网页操作已完成");
+
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.sync_plugin_catalog(catalog(true, false), window, cx);
+        })
+        .unwrap();
+    draw(&mut visual);
+    let header = visual.debug_bounds("plugin-main-header").unwrap();
+    let toast = visual.debug_bounds("plugin-header-toast").unwrap();
+    assert!(toast.right() <= header.right() && toast.center().x > header.center().x);
+    assert!(toast.bottom() <= visual.debug_bounds("plugin-main-webview").unwrap().top());
+    assert!(visual.debug_bounds("plugin-toast-strip").is_none());
+
+    handle
+        .update(&mut visual, |view, _, cx| {
+            for overlay in [
+                "plugin-modal",
+                "plugin-popover",
+                "plugin-dialog",
+                "plugin-right-panel",
+                "plugin-select",
+            ] {
+                assert!(!view.plugin_webview_occluded());
+                view.set_overlay_open(overlay, true, cx);
+                assert!(view.plugin_webview_occluded());
+                view.set_overlay_open(overlay, false, cx);
+            }
+            assert!(!view.plugin_webview_occluded());
+        })
+        .unwrap();
+}

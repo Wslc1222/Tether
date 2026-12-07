@@ -23,7 +23,7 @@
 | --- | --- |
 | `tether-core` | `runtime` 协调工作区白名单、会话状态与请求执行。通过 `session`、`event`、`storage` 持久化统一记录，通过 `bus` 发布 `RuntimeEvent`。依赖范围排除 UI、HTTP 框架与特定大脑 SDK。 |
 | `tether-brains` | `manager` 管理适配器描述符、配置及连接生命周期，`dot` 和 `grok` 实现传输适配，`mcp` 将远程工具调用映射到同一个 `TetherRuntime`。状态和事件由宿主订阅。 |
-| `tether-plugins` | `manifest` 发现并验证清单，`host` 管理独立插件进程、生命周期和视图快照，`rpc` 定义双向帧，`ui` 定义声明式视图。 |
+| `tether-plugins` | `manifest` 发现并验证清单，`host` 管理独立插件进程、生命周期、视图快照和活跃插件 WebView 的 v3 RPC 与事件投递，`rpc` 定义双向帧，`ui` 定义声明式视图。 |
 | `tether-app` | `state` 将内核事件投影为界面状态，`ui` 负责指挥台、设置及声明式插件渲染。大脑网页由 `webview` 承载，交互 HTML 由 `embed_webview` 承载，`notifications` 负责 macOS 原生交付。执行器和隧道的启动分别由 `tether-core` 和 `tether-brains` 负责。 |
 
 ## 2. 核心设计
@@ -69,13 +69,14 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 - **Codex（`codex`）**。从 `CODEX_HOME`（默认 `~/.codex`）下的 `config.toml` 和 `models_cache.json` 探测默认选择、可用模型和思考档位。每轮通过 `codex app-server --listen stdio://` 使用 JSON-RPC，`thread/start` 创建持久线程，`thread/resume` 按线程 ID 续聊，`turn/start` 将图片作为 `localImage` 路径传入。轮次结束后收尾子进程，后续请求沿用持久线程。只读和自动执行分别使用 `read-only` 与 `workspace-write`。从 `thread/tokenUsage/updated` 采集实际用量，从 `account/rateLimits/updated` 与 `account/rateLimits/read` 采集账号套餐和额度。终端接管命令为 `codex resume -- <id>`。
 - **账号额度**。启动时在后台探测执行器与账号额度，由 `RunnerListUpdated` 和 `AccountUpdated` 广播。账号探测复用执行器的会话外查询入口，同一执行器合并并发查询并短时缓存。宿主按执行器返回的账号状态和限额窗口展示结果。
 
-### 2.4 路线 1 声明式 UI 与执行器插件协议（`tether-plugins`）
+### 2.4 声明式 UI 与插件协议（`tether-plugins`）
 
 - **发现**。按优先级扫描 `~/.config/tether/plugins/`、工作目录的 `plugins/`、macOS 应用包的 `Contents/Resources/plugins/` 中的 `<id>/plugin.toml`。同 ID 取首个有效清单。非空的 `TETHER_PLUGINS_DIR` 可指定唯一根目录。
 - **生命周期**。启动期加载已启用的 `startup` 插件并注册大脑描述符。`on_demand` 插件在动作或富内容请求时按需启动。ZIP 导入完成后默认为停用，启停选择持久化，重启生效。
 - **数据与控制**。子进程以当前用户身份运行，stdin/stdout 交换 v3 Request、Response、Event 三种 NDJSON 帧。初始化快照包含工作区、工作区分组、会话、执行器和账号。`RuntimeEvent` 按主题推送，流式事件需订阅 `session_events` 或 `*`。
 - **扩展边界**。插件执行器映射到 `AgentRunner` 的动态探测、命令发现、轮次、插话、取消、问答、审批、额度及终端接管。MCP 工具和资源可面向大脑与执行器注册。`HostBridge` 接收清单中的大脑描述符，转发大脑调用和桌面操作。
 - **设置与呈现**。托管表单由清单描述，普通值写入配置文件，密钥交给密钥存储。六个槽位复用 38 个 GPUI 原语，支持整树渲染和按 key 更新。插件还可提供会话标签、轮次注释、角标与富内容节点。
+- **主视图 WebView 扩展**。默认使用路线 1 的声明式 UI。插件以 `[webview]` 声明本地 HTML 入口后，WebView 独占 `main_view`，其他槽位继续使用声明式 UI。纯前端插件可省略子进程入口。WebView 和子进程复用 v3 初始化载荷及公共 RPC，各自维护主题订阅，混合插件可用 `webview.post_message` 双向通信。
 
 | 入口或槽位 | 界面落点 |
 | --- | --- |
@@ -92,6 +93,8 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 
 **大脑网页。** 宿主按 `brain_id` 懒加载原生 `WKWebView`，使用 WebKit 默认网站数据存储。切换大脑或离开页面时隐藏并保留已加载实例。网页持有焦点时，`performKeyEquivalent:` 护栏将按键留给 WebKit 原生编辑，方向键可正常移动光标。离开网页时恢复 GPUI 的 AppKit 第一响应者，以便输入框继续接收 IME 输入。
 
+**插件主视图。** 桌面对接使用单一复用的原生 `WKWebView`，同一时间只激活一个插件。`tether-plugin://` 解析到当前插件根目录，资源须留在目录内。严格的本地 CSP 限制资源加载，页面桥接仅接受活跃插件的本地主框架。离开主视图时停发 WebView 事件，闲置后回收实例。WebContent 终止时仅重建插件 WebView，插件子进程、主程序及运行中的 CLI 会话继续运行。
+
 `webViewWebContentProcessDidTerminate:` 在滑动窗口内限次自动重载原视图。用户点击「刷新」时，宿主先在隔离内容世界向主框架发起 `tetherProbe` 探测。有回包则重载，超时无回包则关闭旧视图并用同一网站数据存储重建，保留登录态和精简模式开关，优先恢复当前 URL，缺失时回到配置入口。
 
 **网页通知和未读。** 宿主同时接收页面世界的 `window.Notification` 桥接事件和隔离内容世界的 DOM 观测事件，校验主框架及入口同源，并在短窗口内抑制同一 URL 的跨通道重复通知。DOM 观测器既监测停止按钮等生成状态由忙转闲，也在 IM 消息区建立初始基线，增量识别底部出现且已稳定的新收到气泡。观测会排除历史气泡、用户自发消息和发送回显。
@@ -104,7 +107,7 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 
 四列及以内的 Markdown 表格使用阅读区宽度，单元格可折行。五列及以上保留横向滚动，便于查看超出阅读区的列。
 
-交互 HTML 使用独立的非持久化 `WKWebView`。CSP 禁用任意连接和表单提交，仅放行限定的脚本、样式和字体资源，以及数据或 Blob 图片。卡片支持亮暗主题变量同步、自动测高、随对话视口裁剪、独立放大窗。GPUI 弹出菜单打开时暂时隐藏原生卡片容器，菜单关闭后恢复原视图。两类 WebKit 集成均属于 `tether-app` 主宿主能力，路线 1 插件宿主继续使用 NDJSON 和 GPUI 声明式渲染。
+交互 HTML 使用独立的非持久化 `WKWebView`。CSP 禁用任意连接和表单提交，仅放行限定的脚本、样式和字体资源，以及数据或 Blob 图片。卡片支持亮暗主题变量同步、自动测高、随对话视口裁剪、独立放大窗。GPUI 弹出菜单打开时暂时隐藏原生卡片容器，菜单关闭后恢复原视图。
 
 ## 3. 界面布局约定（GPUI + `gpui-kit`）
 

@@ -657,3 +657,67 @@ fn settings_anchors_align_cards_and_permissions_sync_both_ways(cx: &mut TestAppC
         defaults.setObject_forKey(previous.as_deref(), &key);
     }
 }
+
+#[gpui_kit::test]
+fn settings_sections_render_runner_rows_with_a_matching_accessibility_tree(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::base::test_support::texts;
+    use tether_core::RunnerInfo;
+
+    cx.update(gpui_kit::init);
+    let names = ["可用测试执行器", "离线测试执行器"];
+    let handle = cx.open_window(size(px(1100.), px(900.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Settings, false);
+        view.state.runners = names
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| RunnerInfo {
+                id: format!("test-runner-{index}"),
+                display_name: name.into(),
+                available: index == 0,
+                detected_models: vec!["test-model".into()],
+                ..Default::default()
+            })
+            .collect();
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    for (nav, card) in [
+        ("settings-nav-general", "settings-card-general"),
+        ("settings-nav-brains", "settings-card-brains"),
+        ("settings-nav-plugins", "settings-card-plugins"),
+        ("settings-nav-runners", "settings-card-runners"),
+    ] {
+        let nav = visual.debug_bounds(nav).unwrap();
+        visual.simulate_click(nav.center(), Default::default());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds(card).is_some());
+    }
+    visual.update(|window, _| {
+        let visible = texts(window);
+        for text in names.into_iter().chain(["可用", "不可用", "1 个模型"]) {
+            assert!(
+                visible
+                    .iter()
+                    .any(|entry| entry.visible() && entry.text() == text),
+                "{text}"
+            );
+        }
+        if let Some(tree) = window.debug_a11y_tree_json() {
+            let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+            let nodes = tree["nodes"].as_object().unwrap();
+            for name in names {
+                assert_eq!(
+                    nodes
+                        .values()
+                        .filter(|node| node["aria"]["label"] == name)
+                        .count(),
+                    1,
+                    "{name}"
+                );
+            }
+        }
+    });
+}

@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use tether_core::brain_tools::ToolTarget;
 use tether_core::{RunnerSlashCommand, ServiceTierOption};
@@ -21,8 +21,10 @@ pub struct PluginManifest {
     pub id: String,
     pub name: String,
     pub version: String,
-    /// 可选启动命令；纯声明网页大脑的插件可省略。
+    /// 可选启动命令；纯声明网页大脑或纯前端 WebView 插件可省略。
     pub entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webview: Option<PluginWebViewSpec>,
     pub description: Option<String>,
     pub icon: Option<String>,
     #[serde(default)]
@@ -75,6 +77,12 @@ pub enum RightPanelScope {
     OwnMainView,
     Command,
     All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginWebViewSpec {
+    pub entry: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,7 +448,9 @@ pub(crate) fn read_manifest(
 
     if let Some(rail) = &manifest.entries.rail {
         if rail.icon.trim().is_empty() || rail.label.trim().is_empty() {
-            return Err(ManifestError::Invalid("entries.rail 的 icon 和 label 不能为空"));
+            return Err(ManifestError::Invalid(
+                "entries.rail 的 icon 和 label 不能为空",
+            ));
         }
         match rail.target {
             RailTarget::MainView if !slots.contains(&PluginSlot::MainView) => {
@@ -476,6 +486,47 @@ pub(crate) fn read_manifest(
         return Err(ManifestError::Invalid(
             "声明 main_view 或 left_sidebar 槽位需要配置 entries.rail",
         ));
+    }
+
+    if let Some(webview) = &manifest.webview {
+        if !slots.contains(&PluginSlot::MainView)
+            || !manifest
+                .entries
+                .rail
+                .as_ref()
+                .is_some_and(|rail| rail.target == RailTarget::MainView)
+        {
+            return Err(ManifestError::Invalid(
+                "webview 需要 main_view 槽位和指向 main_view 的 entries.rail",
+            ));
+        }
+        let entry = Path::new(&webview.entry);
+        if entry.is_absolute()
+            || webview.entry.contains(['\0', '\\'])
+            || matches!(webview.entry.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
+            || entry.components().any(|part| part == Component::ParentDir)
+            || !entry
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
+                })
+        {
+            return Err(ManifestError::Invalid(
+                "webview.entry 需要插件目录内的 .html 或 .htm 相对路径",
+            ));
+        }
+        let plugin_dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        let entry = plugin_dir.join(entry).canonicalize()?;
+        if !entry.starts_with(&plugin_dir) || entry == plugin_dir || !entry.is_file() {
+            return Err(ManifestError::Invalid(
+                "webview.entry 必须指向插件目录内的常规文件",
+            ));
+        }
     }
 
     let mut runner_ids = BTreeSet::new();
@@ -665,15 +716,32 @@ pub(crate) fn read_manifest(
             Some(args)
         }
         None => {
-            if manifest.brains.is_empty()
-                || manifest.brains.iter().any(|brain| brain.managed)
+            if manifest.brains.iter().any(|brain| brain.managed)
                 || !manifest.runners.is_empty()
-                || !manifest.slots.is_empty()
                 || !manifest.file_handlers.is_empty()
                 || manifest.mcp.is_some()
             {
                 return Err(ManifestError::Invalid(
-                    "省略 entry 仅适用于纯声明网页大脑插件",
+                    "执行器、文件处理器、MCP 和托管大脑需要声明 entry",
+                ));
+            }
+            if manifest.webview.is_some() {
+                if manifest.slots != [PluginSlot::MainView]
+                    || !manifest.rich_blocks.is_empty()
+                    || !manifest.menus.session.is_empty()
+                    || !manifest.menus.message.is_empty()
+                    || !manifest.entries.header_actions.is_empty()
+                    || manifest.entries.composer_footer
+                    || manifest.entries.session_tags
+                    || manifest.entries.turn_annotations
+                {
+                    return Err(ManifestError::Invalid(
+                        "纯前端 WebView 插件仅支持 main_view 槽位，菜单、富内容和微位需要声明 entry",
+                    ));
+                }
+            } else if manifest.brains.is_empty() || !manifest.slots.is_empty() {
+                return Err(ManifestError::Invalid(
+                    "省略 entry 仅适用于纯声明网页大脑或纯前端 WebView 插件",
                 ));
             }
             None
@@ -809,7 +877,10 @@ sidebar_mode = "plugin"
 
         for (old, new) in [
             ("protocol_version = 3", "protocol_version = 2"),
-            ("protocol_version = 3", "protocol_version = 3\npermissions = []"),
+            (
+                "protocol_version = 3",
+                "protocol_version = 3\npermissions = []",
+            ),
             ("id = \"demo\"", "id = '../demo'"),
             ("entry = 'python3 \"main script.py\"'", "entry = ' '"),
             (

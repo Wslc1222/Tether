@@ -8,7 +8,8 @@ use std::{
 use zip::{read::root_dir_common_filter, ZipArchive};
 
 impl PluginHost {
-    /// 将 ZIP 插件包安装到第一个发现目录。新插件由用户手动启动。
+    /// 将 ZIP 插件包安装到第一个发现目录，发布前校验清单和 WebView 入口。
+    /// 新插件由用户手动启用。
     pub fn install_plugin(&self, archive: &Path) -> io::Result<PluginManifest> {
         let root = self
             .install_root

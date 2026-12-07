@@ -1,0 +1,24 @@
+protocol_version = 3
+id = "hello-webview"
+name = "WebView 示例"
+version = "0.1.0"
+description = "演示纯前端 WebView 插件的宿主调用、事件订阅与主题同步。"
+icon = "blocks"
+subscribe = ["sessions", "workspaces", "usage", "accounts"]
+slots = ["main_view"]
+
+[entries.rail]
+icon = "blocks"
+label = "WebView 示例"
+target = "main_view"
+sidebar_mode = "sessions"
+main_layout = "fixed"
+
+[webview]
+entry = "web/index.html"
+
+[[settings]]
+key = "greeting"
+kind = "text"
+label = "欢迎语"
+default = "你好，Tether WebView！"

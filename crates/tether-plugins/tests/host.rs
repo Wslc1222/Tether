@@ -13,6 +13,7 @@ const HELLO: &str = "hello-status";
 const WAIT: Duration = Duration::from_secs(5);
 
 mod install;
+mod webview;
 
 #[tokio::test]
 async fn file_handlers_receive_local_files_on_demand_and_can_decline() {

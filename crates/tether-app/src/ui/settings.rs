@@ -76,7 +76,7 @@ impl TetherWindow {
                     .map(|(index, section)| {
                         let id = section.id();
                         let selected = self.settings_section == section;
-                        let button = Button::new(id)
+                        let button = Button::new(("settings-nav-button", index))
                             .w_full()
                             .h(px(32.))
                             .px_3()
@@ -191,7 +191,7 @@ impl TetherWindow {
                                 section.min_h(viewport_height)
                             })
                             .child(
-                                card.id(id)
+                                card.id(SharedString::from(format!("settings-section-{id}")))
                                     .debug_selector(move || format!("settings-card-{id}")),
                             )
                     }),
@@ -304,12 +304,15 @@ impl TetherWindow {
                     ),
             )
             .children(self.state.runners.iter().map(|runner| {
+                let row_id = format!("settings-runner:{}", runner.id);
                 let (status, color) = if runner.available {
                     ("可用", palette.status_ok)
                 } else {
                     ("不可用", palette.text_secondary)
                 };
                 v_flex()
+                    .id(SharedString::from(row_id.clone()))
+                    .debug_selector(move || row_id.clone())
                     .gap_1p5()
                     .border_t_1()
                     .border_color(palette.hairline)
@@ -408,30 +411,35 @@ impl TetherWindow {
                             ),
                     ),
             )
-            .children(rows.into_iter().map(|(label, detail, url)| {
-                h_flex()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        v_flex().min_w_0().child(Label::new(label).text_sm()).child(
-                            Label::new(detail.unwrap_or(status_placeholder))
-                                .text_xs()
-                                .text_color(palette.text_secondary),
-                        ),
-                    )
-                    .child(
-                        Button::new(url)
-                            .debug_selector(move || url.into())
-                            .ghost()
-                            .small()
-                            .label("前往设置")
-                            .accessibility_label(format!("前往系统设置管理{label}"))
-                            .disabled(!cfg!(target_os = "macos"))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                Self::open_macos_location(url.into(), cx)
-                            })),
-                    )
-            }))
+            .children(
+                rows.into_iter()
+                    .enumerate()
+                    .map(|(index, (label, detail, url))| {
+                        h_flex()
+                            .id(("settings-system-permission-row", index))
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                v_flex().min_w_0().child(Label::new(label).text_sm()).child(
+                                    Label::new(detail.unwrap_or(status_placeholder))
+                                        .text_xs()
+                                        .text_color(palette.text_secondary),
+                                ),
+                            )
+                            .child(
+                                Button::new(url)
+                                    .debug_selector(move || url.into())
+                                    .ghost()
+                                    .small()
+                                    .label("前往设置")
+                                    .accessibility_label(format!("前往系统设置管理{label}"))
+                                    .disabled(!cfg!(target_os = "macos"))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        Self::open_macos_location(url.into(), cx)
+                                    })),
+                            )
+                    }),
+            )
     }
 
     pub(super) fn open_macos_location(location: PathBuf, cx: &mut Context<Self>) {

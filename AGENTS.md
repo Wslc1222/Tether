@@ -20,15 +20,16 @@
    - 启动时自动探测本机 CLI 与可用模型，尽量不让用户手填底层 Provider ID 或模型原始字符串。
    - 凭据使用 macOS Keychain 托管，不落明文配置或日志，也不要求每次重启重新粘贴。
    - 执行器采用全局默认权限，可选「跟随 CLI 原生」「只读」「自动执行」，运行中可随时取消。CLI 请求审批时，在输入框上方显示行内轻卡片，**不要**引入阻塞式审批弹窗队列。
-4. **插件走「路线 1：声明式 UI + 进程隔离」**
-   - 插件通过 `plugins/<id>/plugin.toml` 独立子进程接入，由宿主渲染声明式 UI；插件路线不引入 WebKit、ExtensionKit 或复杂跨进程原生 UI 渲染，崩溃不得影响主程序与正在运行的 CLI 会话。
-   - `tether-app` 可在「大脑网页」分栏使用 macOS 原生 `WKWebView` 承载由大脑适配器描述符提供的网页，也可在对话消息中使用独立沙箱预览交互式 HTML，插件宿主继续遵守路线 1 的隔离边界。
+4. **插件以「路线 1：声明式 UI + 进程隔离」为默认轻量轨道**
+   - 插件通过 `plugins/<id>/plugin.toml` 接入。微位、侧栏、浮卡和弹窗等由宿主渲染声明式 UI，插件后端在独立子进程中运行。
+   - 插件仅可在 `main_view` 通过 `[webview]` 启用受控的原生 `WKWebView` 扩展。桌面宿主复用单一插件 WebView，通过 `tether-plugin://` 加载插件目录内的文件并施加严格的本地 CSP。离开主视图后闲置自动回收。WebView 崩溃仅重建插件 WebView，插件进程和 WebView 的故障均不得影响主程序及正在运行的 CLI 会话。
+   - `tether-app` 仍可在「大脑网页」分栏承载大脑描述符提供的网页，并在对话消息中使用独立沙箱预览交互式 HTML。
 5. **真实边界与诚实验证**
    - 区分“本机单元/合成检查通过”与“真实账号/云端隧道端到端通过”，不得将合成测试结果写成云端已验证。
    - 不在未授权情况下修改系统网络/代理配置；隧道进程仅在启动时继承系统代理，本机回环通信保持直连。
 6. **新功能默认同步暴露给插件（Plugin-First 能力对齐）**
    - 新增面向内核、执行器、大脑、MCP 或桌面宿主的用户可见/可编排能力时，**默认必须同步暴露给 v3 插件协议**，保持插件与主宿主的一等能力对齐。
-   - 仅当触发安全/架构红线（如明文暴露 Keychain 密钥、绕过路线 1 进程隔离在插件中引入 WebKit、擅自修改系统网络/代理）或纯内部实现细节时才可豁免，且须在变更说明中明确给出不暴露理由；涉及 `TetherRuntime` / `BrainManager` 公开方法时，须在 [surface_parity.rs](crates/tether-plugins/tests/surface_parity.rs) 的豁免表显式登记理由。
+   - 仅当触发安全/架构红线（如明文暴露 Keychain 密钥、绕过插件进程隔离或 `main_view` WebView 的受控边界、擅自修改系统网络/代理）或纯内部实现细节时才可豁免，且须在变更说明中明确给出不暴露理由。涉及 `TetherRuntime` / `BrainManager` 公开方法时，须在 [surface_parity.rs](crates/tether-plugins/tests/surface_parity.rs) 的豁免表显式登记理由。
    - 插件能力变更必须同步更新 [PLUGIN_CONTRACT.md](PLUGIN_CONTRACT.md)、`schemas/plugin-manifest-v3.schema.json` / `schemas/plugin-protocol-v3.schema.json` 与对应测试。
 
 ## 3. 代码组织边界

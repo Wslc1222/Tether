@@ -37,23 +37,38 @@ const REFRESH_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::BrainWebState;
+    use super::{BrainDescriptor, BrainWebState};
 
     #[test]
-    fn startup_preloads_auto_connected_and_last_selected_brains() {
+    fn startup_preloads_only_one_brain_web_page() {
         let mut state = BrainWebState {
             preview_url: None,
             ..BrainWebState::new()
         };
-        assert!(state.should_preload("auto", true));
-        assert!(!state.should_preload("last", false));
+        let candidate = |state: &BrainWebState| {
+            let brains =
+                ["manual", "first-auto", "second-auto", "last"].map(|id| BrainDescriptor {
+                    id: id.into(),
+                    display_name: id.into(),
+                    web_url: Some("https://example.invalid".into()),
+                    web_presentation: None,
+                    web_notification: None,
+                    fields: (&[][..]).into(),
+                });
+            state
+                .preload_candidate(brains.into_iter(), |id| id.ends_with("-auto"))
+                .map(|brain| brain.id)
+        };
+        assert_eq!(candidate(&state).as_deref(), Some("first-auto"));
         state.selected = Some("last".into());
-        assert!(state.should_preload("auto", true));
-        assert!(state.should_preload("last", false));
-        assert!(state.should_preload("last", true));
-        assert!(!state.should_preload("other", false));
+        assert_eq!(candidate(&state).as_deref(), Some("last"));
+        state.selected = Some("removed".into());
+        assert_eq!(candidate(&state), None);
+        state.selected = Some("second-auto".into());
         state.preview_url = Some("https://example.com".into());
-        assert!(!state.should_preload("last", true));
+        assert_eq!(candidate(&state), None);
+        state.selected = None;
+        assert_eq!(candidate(&state), None);
     }
 }
 
@@ -145,9 +160,19 @@ impl BrainWebState {
     }
 
     #[cfg(target_os = "macos")]
-    fn should_preload(&self, id: &str, auto_connect: bool) -> bool {
+    fn preload_candidate(
+        &self,
+        mut brains: impl Iterator<Item = BrainDescriptor>,
+        auto_connect: impl Fn(&str) -> bool,
+    ) -> Option<BrainDescriptor> {
         // 开发预览依然由用户最先打开的网页取得。
-        self.preview_url.is_none() && (self.selected.as_deref() == Some(id) || auto_connect)
+        if self.preview_url.is_some() {
+            return None;
+        }
+        match self.selected.as_deref() {
+            Some(id) => brains.find(|brain| brain.id == id),
+            None => brains.find(|brain| auto_connect(&brain.id)),
+        }
     }
 }
 
@@ -265,13 +290,12 @@ impl TetherWindow {
         let Some(manager) = self.bridge.manager() else {
             return;
         };
-        for (brain, _) in self.bridge.web_brains() {
-            if let Some(url) = self
-                .brain_web
-                .should_preload(&brain.id, manager.auto_connect(brain.id.as_ref()))
-                .then(|| manager.web_url(brain.id.as_ref()))
-                .flatten()
-            {
+        let brains = self.bridge.web_brains().map(|(brain, _)| brain);
+        if let Some(brain) = self
+            .brain_web
+            .preload_candidate(brains, |id| manager.auto_connect(id))
+        {
+            if let Some(url) = manager.web_url(&brain.id) {
                 // page 只创建和导航，布局网页分栏时才调用 show。
                 self.brain_web.page(&brain, url, window);
             }
