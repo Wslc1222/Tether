@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{json, Value};
 use tether_plugins::{SelectOption, TabItem};
 
 use super::{
@@ -163,6 +163,7 @@ fn start_panel_fixture(
     cx: &mut TestAppContext,
     root: &Path,
     initial_view: View,
+    width: gpui_kit::Pixels,
 ) -> WindowHandle<TetherWindow> {
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     runtime.add_workspace(root, AccessMode::ReadOnly).unwrap();
@@ -180,7 +181,7 @@ fn start_panel_fixture(
         ))
     });
     cx.update(gpui_kit::init);
-    cx.open_window(size(px(1000.), px(600.)), |window, cx| {
+    cx.open_window(size(width, px(600.)), |window, cx| {
         let command = initial_view == View::Command;
         let mut view = TetherWindow::loading(window, cx, initial_view, false);
         view.state = ConsoleState::load(&runtime).unwrap();
@@ -571,7 +572,7 @@ for line in sys.stdin:
         )
         .unwrap();
     }
-    let handle = start_panel_fixture(cx, directory.path(), View::Plugin("zeta".into()));
+    let handle = start_panel_fixture(cx, directory.path(), View::Plugin("zeta".into()), px(1000.));
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     let threshold = px(crate::ui::RAIL_WIDTH + crate::ui::PLUGIN_PANEL_WIDTH + 640.);
     let resize = |visual: &mut VisualTestContext, width| {
@@ -863,6 +864,12 @@ label = "打开"
         }))
         .unwrap(),
     );
+    snapshot.status_items.push(
+        serde_json::from_value(json!({
+            "id": "display", "label": "只读", "popover_trigger": true
+        }))
+        .unwrap(),
+    );
     let catalog = |snapshot| PluginCatalog {
         scan: 1,
         plugins: BTreeMap::from([("sample".into(), Arc::new(snapshot))]),
@@ -878,6 +885,12 @@ label = "打开"
         view
     });
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.simulate_resize(size(px(1350.), px(570.)));
+    draw(&mut visual);
+    assert!(visual.debug_bounds("plugin-right-panel").is_some());
+    assert!(visual.debug_bounds("plugin-popover").is_none());
+
+    visual.simulate_resize(size(px(1000.), px(570.)));
     draw(&mut visual);
     let footer = visual.debug_bounds("composer-footer").unwrap();
     let composer = visual.debug_bounds("composer").unwrap();
@@ -889,7 +902,7 @@ label = "打开"
     draw(&mut visual);
     let popover = visual.debug_bounds("plugin-popover").unwrap();
     assert_eq!(popover.size.width, px(288.));
-    assert_eq!(popover.size.height, px(420.));
+    assert_eq!(popover.size.height, px(468.));
     assert!(popover.bottom() < visual.debug_bounds("composer-footer").unwrap().top());
     assert!(visual.debug_bounds("plugin-panel-header").is_none());
     for selector in [
@@ -957,33 +970,43 @@ label = "打开"
     click(&mut visual, "plugin-header-action:sample:open");
     assert!(overlay(&mut visual));
     visual.simulate_keystrokes("escape");
-    assert!(overlay(&mut visual));
-    click(&mut visual, "plugin-popover-pin");
-    assert!(overlay(&mut visual));
-    visual.simulate_keystrokes("escape");
     assert!(!overlay(&mut visual));
     click(&mut visual, "plugin-header-action:sample:open");
-    click(&mut visual, "plugin-popover-pin");
+    click(&mut visual, "plugin-status-item:sample:display");
+    assert!(!overlay(&mut visual));
+    click(&mut visual, "plugin-header-action:sample:open");
     visual.simulate_click(point(px(400.), px(100.)), Default::default());
     assert!(!overlay(&mut visual));
 
-    click(&mut visual, "plugin-header-action:sample:open");
-    handle
-        .update(&mut visual, |view, _, cx| {
-            view.set_plugin_panel_open(true, cx)
-        })
-        .unwrap();
-    assert!(overlay(&mut visual));
-    draw(&mut visual);
-    let panel = visual.debug_bounds("plugin-right-panel").unwrap();
-    let popover = visual.debug_bounds("plugin-popover").unwrap();
-    assert_eq!(popover.right() + px(12.), panel.left());
+    for open_panel_with_rpc in [false, true] {
+        click(&mut visual, "plugin-header-action:sample:open");
+        if open_panel_with_rpc {
+            plugin_call(
+                handle,
+                &mut visual,
+                "sample",
+                "ui.set_right_panel",
+                json!({"open": true}),
+            )
+            .try_recv()
+            .unwrap()
+            .unwrap();
+        } else {
+            handle
+                .update(&mut visual, |view, _, cx| {
+                    assert!(view.set_plugin_panel_open(true, cx));
+                })
+                .unwrap();
+        }
+        assert!(!overlay(&mut visual));
+        draw(&mut visual);
+        assert!(visual.debug_bounds("plugin-right-panel").is_some());
+    }
     handle
         .update(&mut visual, |view, window, cx| {
             view.set_view(View::BrainWeb, window, cx)
         })
         .unwrap();
-    assert!(!overlay(&mut visual));
     handle
         .update(&mut visual, |view, window, cx| {
             assert!(!view.plugin_panel_open);
@@ -1005,7 +1028,7 @@ label = "打开"
 }
 
 #[gpui_kit::test]
-fn popover_pin_keeps_main_interactive_and_switches_between_plugin_actions(cx: &mut TestAppContext) {
+fn popover_docks_responsively_and_switches_between_plugin_actions(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     for (id, activation, title, action) in [
         ("first", "startup", "最近活动", "activity"),
@@ -1013,6 +1036,12 @@ fn popover_pin_keeps_main_interactive_and_switches_between_plugin_actions(cx: &m
     ] {
         let plugin = directory.path().join(id);
         fs::create_dir(&plugin).unwrap();
+        let composer_footer = id == "first";
+        let slots = if composer_footer {
+            r#"["popover", "right_panel", "modal"]"#
+        } else {
+            r#"["popover"]"#
+        };
         let additional_action = if id == "first" {
             r#"
 [[entries.header_actions]]
@@ -1034,7 +1063,9 @@ name = "{id}"
 version = "1"
 entry = "python3 main.py"
 activation = "{activation}"
-slots = ["popover"]
+slots = {slots}
+[entries]
+composer_footer = {composer_footer}
 [[entries.header_actions]]
 id = "{action}"
 mode = "popover"
@@ -1050,12 +1081,27 @@ label = "{title}"
             r#"
 import json, sys
 
+counts = {}
 for line in sys.stdin:
     frame = json.loads(line)
     event = frame.get("event")
-    if event == "ui.action":
+    if event == "host.init":
+        print(json.dumps({"event": "ui.set_status_items", "params": {"items": [
+            {"id": "custom", "label": "自定义动作", "action_id": "capsule", "popover_trigger": True}
+        ]}}), flush=True)
+    elif frame.get("id") == "state":
+        popover = frame["result"]["popover"]
+        print(json.dumps({"id": "toggle", "method": "ui.set_popover",
+                          "params": {"open": popover is None}}), flush=True)
+    elif event == "ui.action":
         params = frame["params"]
-        value = " / ".join([params["action_id"], params["source"], params["slot"]])
+        if params["action_id"] == "capsule":
+            assert params["source"] == "status_item" and params["slot"] is None
+            print(json.dumps({"id": "state", "method": "app.get_state", "params": {}}), flush=True)
+            continue
+        action = params["action_id"]
+        counts[action] = counts.get(action, 0) + 1
+        value = " / ".join([action, params["source"], params["slot"], str(counts[action])])
         print(json.dumps({"event":"ui.render", "params":{"slot":"popover", "root":{"kind":"text", "value":value}}}), flush=True)
     elif event == "host.shutdown":
         break
@@ -1063,47 +1109,56 @@ for line in sys.stdin:
         )
         .unwrap();
     }
-    let handle = start_panel_fixture(cx, directory.path(), View::Command);
+    let threshold = px(crate::ui::RAIL_WIDTH + crate::ui::SIDEBAR_WIDTH + 288. + 12. + 640.);
+    let handle = start_panel_fixture(cx, directory.path(), View::Command, threshold);
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        visual.run_until_parked();
-        draw(&mut visual);
-        if visual
-            .debug_bounds("plugin-header-action:first:activity")
-            .is_some()
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "浮卡插件头部动作未渲染");
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_plugin_text(&mut visual, "activity / header_action / popover / 1");
 
     let first = "plugin-header-action:first:activity";
-    let pin = "plugin-popover-pin";
     let closed = |visual: &mut VisualTestContext| {
         draw(visual);
         assert!(visual.debug_bounds("plugin-popover").is_none());
         handle
             .read_with(visual, |view, _| {
                 assert!(view.plugins.popover.is_none());
-                assert!(!view.plugins.popover_pinned);
                 assert!(!view.open_overlays.contains("plugin-popover"));
             })
             .unwrap();
     };
-    let assert_pinned = |visual: &mut VisualTestContext, plugin, action| {
-        let state = plugin_call(handle, visual, "first", "app.get_state", json!({}))
+    let state = |visual: &mut VisualTestContext| {
+        plugin_call(handle, visual, "first", "app.get_state", json!({}))
             .try_recv()
             .unwrap()
-            .unwrap();
-        assert_eq!(
-            state["popover"],
-            json!({"plugin_id":plugin,"action_id":action,"pinned":true})
-        );
+            .unwrap()["popover"]
+            .clone()
     };
+    let assert_docked = |visual: &mut VisualTestContext, plugin, action| {
+        assert_eq!(
+            state(visual),
+            json!({"plugin_id":plugin,"action_id":action,"mode":"docked","pinned":true})
+        );
+        handle
+            .read_with(visual, |view, _| {
+                assert!(!view.open_overlays.contains("plugin-popover"));
+            })
+            .unwrap();
+    };
+    let resize = |visual: &mut VisualTestContext, width| {
+        visual.simulate_resize(size(width, px(600.)));
+        draw(visual);
+    };
+    assert_docked(&mut visual, "first", "activity");
+    let initial_trigger = visual.debug_bounds(first).unwrap();
+    let composer = visual.debug_bounds("composer").unwrap();
+    click(&mut visual, "close-plugin-popover");
+    closed(&mut visual);
+    resize(&mut visual, threshold - px(1.));
+    resize(&mut visual, threshold);
+    closed(&mut visual);
+
+    let initial_composer = visual.debug_bounds("composer").unwrap();
     click(&mut visual, first);
-    wait_for_plugin_text(&mut visual, "activity / header_action / popover");
+    wait_for_plugin_text(&mut visual, "activity / header_action / popover / 2");
     assert_eq!(
         visual
             .debug_bounds("plugin-popover-header")
@@ -1113,8 +1168,18 @@ for line in sys.stdin:
         px(32.)
     );
     wait_for_plugin_text(&mut visual, "最近活动");
-    assert_pinned(&mut visual, "first", "activity");
-    let composer = visual.debug_bounds("composer").unwrap();
+    assert_docked(&mut visual, "first", "activity");
+    assert_eq!(visual.debug_bounds("composer").unwrap(), composer);
+    let dock = visual.debug_bounds("plugin-popover").unwrap();
+    assert!(composer.right() < initial_composer.right());
+    assert!(composer.right() <= dock.left());
+    assert_eq!(visual.debug_bounds(first).unwrap(), initial_trigger);
+    assert_eq!(
+        dock.top(),
+        visual.debug_bounds("command-header").unwrap().bottom() + px(6.)
+    );
+    assert_eq!(dock.right() + px(12.), threshold);
+    assert!(dock.size.height < px(100.));
     visual.simulate_click(
         point(composer.left() + px(90.), composer.top() + px(18.)),
         Default::default(),
@@ -1127,35 +1192,92 @@ for line in sys.stdin:
         })
         .unwrap();
     visual.simulate_keystrokes("escape");
-    assert_pinned(&mut visual, "first", "activity");
+    assert_docked(&mut visual, "first", "activity");
 
     click(&mut visual, "plugin-popover-previous");
-    wait_for_plugin_text(&mut visual, "notes / header_action / popover");
+    wait_for_plugin_text(&mut visual, "notes / header_action / popover / 1");
     wait_for_plugin_text(&mut visual, "快速笔记");
-    assert_pinned(&mut visual, "last", "notes");
+    assert_docked(&mut visual, "last", "notes");
     click(&mut visual, "plugin-popover-next");
-    wait_for_plugin_text(&mut visual, "activity / header_action / popover");
-    assert_pinned(&mut visual, "first", "activity");
+    wait_for_plugin_text(&mut visual, "activity / header_action / popover / 3");
+    assert_docked(&mut visual, "first", "activity");
     click(&mut visual, "plugin-popover-next");
-    wait_for_plugin_text(&mut visual, "archive / header_action / popover");
-    assert_pinned(&mut visual, "first", "archive");
+    wait_for_plugin_text(&mut visual, "archive / header_action / popover / 1");
+    assert_docked(&mut visual, "first", "archive");
 
-    click(&mut visual, pin);
-    let assert_unpinned = |visual: &mut VisualTestContext, action| {
-        let state = plugin_call(handle, visual, "first", "app.get_state", json!({}))
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.set_view(View::Settings, window, cx);
+        })
+        .unwrap();
+    draw(&mut visual);
+    assert_docked(&mut visual, "first", "archive");
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.set_view(View::Command, window, cx)
+        })
+        .unwrap();
+
+    resize(&mut visual, threshold - px(1.));
+    closed(&mut visual);
+    assert!(state(&mut visual).is_null());
+    resize(&mut visual, threshold);
+    wait_for_plugin_text(&mut visual, "archive / header_action / popover / 2");
+    assert_docked(&mut visual, "first", "archive");
+    resize(&mut visual, threshold - px(1.));
+    closed(&mut visual);
+
+    let custom = "plugin-status-item:first:custom";
+    let overlay_state =
+        json!({"plugin_id":"first","action_id":"activity","mode":"overlay","pinned":false});
+    for expected in [&overlay_state, &Value::Null, &overlay_state] {
+        click(&mut visual, custom);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            visual.run_until_parked();
+            draw(&mut visual);
+            if &state(&mut visual) == expected {
+                break;
+            }
+            assert!(Instant::now() < deadline, "胶囊未切换浮卡到 {expected}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    for (plugin, params, expected) in [
+        ("last", json!({"open": false}), overlay_state.clone()),
+        (
+            "first",
+            json!({"open": true, "action_id": "activity"}),
+            overlay_state.clone(),
+        ),
+        (
+            "first",
+            json!({"open": true, "action_id": "archive"}),
+            json!({"plugin_id":"first","action_id":"archive","mode":"overlay","pinned":false}),
+        ),
+    ] {
+        plugin_call(handle, &mut visual, plugin, "ui.set_popover", params)
             .try_recv()
             .unwrap()
             .unwrap();
-        assert_eq!(
-            state["popover"],
-            json!({"plugin_id":"first","action_id":action,"pinned":false})
-        );
-    };
-    assert_unpinned(&mut visual, "archive");
+        assert_eq!(state(&mut visual), expected);
+    }
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.set_view(View::Settings, window, cx)
+        })
+        .unwrap();
+    closed(&mut visual);
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.set_view(View::Command, window, cx)
+        })
+        .unwrap();
     click(&mut visual, first);
-    wait_for_plugin_text(&mut visual, "activity / header_action / popover");
-    assert_unpinned(&mut visual, "activity");
-    visual.simulate_keystrokes("escape");
+    assert_eq!(state(&mut visual), overlay_state);
+    resize(&mut visual, threshold);
+    assert_docked(&mut visual, "first", "activity");
+    click(&mut visual, "close-plugin-popover");
     closed(&mut visual);
     for close in ["close-plugin-popover", first] {
         click(&mut visual, first);
@@ -1163,19 +1285,71 @@ for line in sys.stdin:
         closed(&mut visual);
     }
 
-    click(&mut visual, first);
-    let mut reply = plugin_call(
-        handle,
-        &mut visual,
-        "first",
-        "ui.show_dialog",
-        json!({"title":"确认操作","fields":[]}),
-    );
-    closed(&mut visual);
-    click(&mut visual, "plugin-dialog-cancel");
-    assert_eq!(reply.try_recv().unwrap().unwrap()["submitted"], false);
+    for (method, params) in [
+        ("ui.set_popover", json!({"open": false})),
+        ("app.dismiss_popover", json!({})),
+        ("ui.set_right_panel", json!({"open": true})),
+    ] {
+        click(&mut visual, first);
+        assert_docked(&mut visual, "first", "activity");
+        plugin_call(handle, &mut visual, "first", method, params)
+            .try_recv()
+            .unwrap()
+            .unwrap();
+        closed(&mut visual);
+        if method == "ui.set_right_panel" {
+            assert!(visual.debug_bounds("plugin-right-panel").is_some());
+            plugin_call(handle, &mut visual, "first", method, json!({"open": false}))
+                .try_recv()
+                .unwrap()
+                .unwrap();
+            closed(&mut visual);
+        }
+    }
+
+    for dialog in [true, false] {
+        click(&mut visual, first);
+        assert_docked(&mut visual, "first", "activity");
+        if dialog {
+            let mut reply = plugin_call(
+                handle,
+                &mut visual,
+                "first",
+                "ui.show_dialog",
+                json!({"title":"确认操作","fields":[]}),
+            );
+            closed(&mut visual);
+            click(&mut visual, "plugin-dialog-cancel");
+            assert_eq!(reply.try_recv().unwrap().unwrap()["submitted"], false);
+        } else {
+            plugin_call(
+                handle,
+                &mut visual,
+                "first",
+                "ui.set_modal",
+                json!({"open":true}),
+            )
+            .try_recv()
+            .unwrap()
+            .unwrap();
+            closed(&mut visual);
+            assert!(visual.debug_bounds("plugin-modal").is_some());
+            plugin_call(
+                handle,
+                &mut visual,
+                "first",
+                "ui.set_modal",
+                json!({"open":false}),
+            )
+            .try_recv()
+            .unwrap()
+            .unwrap();
+        }
+        closed(&mut visual);
+    }
 
     click(&mut visual, first);
+    assert_docked(&mut visual, "first", "activity");
     handle
         .update(&mut visual, |view, window, cx| {
             view.set_view(View::BrainWeb, window, cx)
@@ -1409,7 +1583,12 @@ for line in sys.stdin:
 "#,
     )
     .unwrap();
-    let handle = start_panel_fixture(cx, directory.path(), View::Plugin("completion-test".into()));
+    let handle = start_panel_fixture(
+        cx,
+        directory.path(),
+        View::Plugin("completion-test".into()),
+        px(1000.),
+    );
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     visual.simulate_resize(size(px(950.), px(600.)));
     wait_for_plugin_text(&mut visual, "未提交");
@@ -2501,7 +2680,7 @@ for line in sys.stdin:
 "#,
     )
     .unwrap();
-    let handle = start_panel_fixture(cx, dir.path(), View::Command);
+    let handle = start_panel_fixture(cx, dir.path(), View::Command, px(1000.));
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     let call = |visual: &mut VisualTestContext, method, params| {
         plugin_call(handle, visual, "modal-test", method, params)
@@ -3264,6 +3443,7 @@ for line in sys.stdin:
         cx,
         directory.path(),
         View::Plugin("interaction-test".into()),
+        px(1000.),
     );
     cx.update(|cx| cx.set_reduce_motion(true));
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
@@ -3777,7 +3957,12 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let handle = start_panel_fixture(cx, directory.path(), View::Plugin("picker".into()));
+    let handle = start_panel_fixture(
+        cx,
+        directory.path(),
+        View::Plugin("picker".into()),
+        px(1000.),
+    );
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     visual.simulate_resize(size(px(820.), px(520.)));
     wait_for_plugin_text(&mut visual, "选择器测试已就绪");

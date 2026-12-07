@@ -7,7 +7,7 @@ use crate::{
     RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest,
     RunnerSlashCommand, RunnerSteer, RuntimeEvent, Session, SessionEvent, SessionEventKind,
     SessionEventsPage, SessionOrigin, SessionStatus, SessionUsage, SqliteStore, StoreError,
-    UserQuestionResponse, Workspace, WorkspaceGroup,
+    TokenBreakdown, TurnMetrics, UserQuestionResponse, Workspace, WorkspaceGroup,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -207,6 +207,30 @@ struct ActiveRequest {
     interrupt_for_steer: bool,
     requeued_steers: usize,
     usage_updated: bool,
+    timing: TurnTiming,
+}
+
+struct TurnTiming {
+    // 各采样点用单调时钟相对 Prompt 的毫秒数表示。
+    started_at: Instant,
+    dispatched_at_ms: Option<u64>,
+    first_output_at_ms: Option<u64>,
+    first_text_at_ms: Option<u64>,
+    active_tools: HashMap<String, u32>,
+    tool_calls: u32,
+    pause_started_at_ms: Option<u64>,
+    tool_and_wait_ms: u64,
+    post_first_output_pause_ms: u64,
+    output_tokens: TurnTokenCount,
+    reasoning_tokens: TurnTokenCount,
+}
+
+#[derive(Default)]
+struct TurnTokenCount {
+    baseline_total: Option<u64>,
+    turn_last_total: Option<u64>,
+    accumulated: Option<u64>,
+    last_reported: Option<u64>,
 }
 
 impl TetherRuntime {
@@ -1120,6 +1144,7 @@ impl TetherRuntime {
         }
         active.pending_question = None;
         let resolved = active.control.resolve_question(question_id, response);
+        active.update_pause(active.elapsed_ms());
         self.inner.bus.publish(RuntimeEvent::QuestionUpdated {
             session_id: session_id.into(),
             question: None,
@@ -1315,6 +1340,7 @@ impl TetherRuntime {
             .map_err(RuntimeError::Worker)?;
 
         session.has_brain_prompt |= is_brain_prompt_sender(&sender);
+        let started_at = Instant::now();
         self.record_event(
             &mut state.store,
             session,
@@ -1327,6 +1353,11 @@ impl TetherRuntime {
             Some(SessionStatus::Running),
             None,
         )?;
+        let baseline = control
+            .previous_usage
+            .as_ref()
+            .and_then(|usage| usage.session_total.as_ref());
+        let timing = TurnTiming::new(started_at, baseline);
         state.active.insert(
             session_id,
             ActiveRequest {
@@ -1343,6 +1374,7 @@ impl TetherRuntime {
                 interrupt_for_steer: false,
                 requeued_steers: 0,
                 usage_updated: false,
+                timing,
             },
         );
         let _ = start.send(());
@@ -1467,9 +1499,9 @@ impl TetherRuntime {
 
         let mut state = self.inner.state.lock().unwrap();
         self.requeue_steers(&mut state, &session_id, control.drain_remaining_steers());
-        let active = state.active.get_mut(&session_id).unwrap();
-        self.clear_pending_question(active);
-        self.clear_pending_approvals(active);
+        let RuntimeState { active, usages, .. } = &mut *state;
+        let active = active.get_mut(&session_id).unwrap();
+        let ended_at_ms = active.elapsed_ms();
         let (status, kind) = if cancellation.is_cancelled() {
             (SessionStatus::Cancelled, SessionEventKind::Cancelled)
         } else {
@@ -1495,9 +1527,18 @@ impl TetherRuntime {
                 ),
             }
         };
-        let usage = active
-            .usage_updated
-            .then(|| state.usages[&session_id].clone());
+        let save_metrics = status == SessionStatus::Completed
+            || (status == SessionStatus::Cancelled && active.timing.first_output_at_ms.is_some());
+        let usage = if save_metrics {
+            let mut usage = usages.get(&session_id).cloned().unwrap_or_default();
+            usage.last_turn_metrics = Some(active.timing.finish(ended_at_ms));
+            usage.updated_at_ms = now_ms();
+            Some(usage)
+        } else {
+            active.usage_updated.then(|| usages[&session_id].clone())
+        };
+        self.clear_pending_question(active);
+        self.clear_pending_approvals(active);
         let result = state.session(&session_id).and_then(|session| {
             self.record_event(
                 &mut state.store,
@@ -1518,6 +1559,13 @@ impl TetherRuntime {
                     message: error.to_string(),
                 });
             return;
+        }
+        if let Some(usage) = usage.filter(|_| save_metrics) {
+            state.usages.insert(session_id.clone(), usage.clone());
+            self.inner.bus.publish(RuntimeEvent::UsageUpdated {
+                session_id: session_id.clone(),
+                usage,
+            });
         }
         let advance_queue = match status {
             SessionStatus::Completed => true,
@@ -1546,8 +1594,20 @@ impl TetherRuntime {
     ) -> Result<(), RuntimeError> {
         let mut state = self.inner.state.lock().unwrap();
         let event = match event {
+            RunnerEvent::TurnDispatched => {
+                let active = state.active.get_mut(session_id).unwrap();
+                active.timing.dispatch(active.elapsed_ms());
+                return Ok(());
+            }
             RunnerEvent::UsageUpdated(usage) => {
-                state.active.get_mut(session_id).unwrap().usage_updated = true;
+                let mut usage = *usage;
+                let active = state.active.get_mut(session_id).unwrap();
+                active.usage_updated = true;
+                active.timing.observe_usage(&usage);
+                usage.last_turn_metrics = state
+                    .usages
+                    .get(session_id)
+                    .and_then(|previous| previous.last_turn_metrics.clone());
                 state.usages.insert(session_id.into(), usage.clone());
                 self.inner.bus.publish(RuntimeEvent::UsageUpdated {
                     session_id: session_id.into(),
@@ -1601,6 +1661,7 @@ impl TetherRuntime {
                     questions: request.questions,
                 };
                 active.pending_question = Some(question.clone());
+                active.update_pause(active.elapsed_ms());
                 self.inner.bus.publish(RuntimeEvent::QuestionUpdated {
                     session_id: session_id.into(),
                     question: Some(question),
@@ -1634,6 +1695,7 @@ impl TetherRuntime {
                         });
                     }
                     active.approvals.push_back(approval);
+                    active.update_pause(active.elapsed_ms());
                 }
                 return Ok(());
             }
@@ -1693,7 +1755,11 @@ impl TetherRuntime {
                 kind @ (SessionEventKind::ThoughtDelta { .. }
                 | SessionEventKind::AssistantDelta { .. }
                 | SessionEventKind::ToolCall { .. }),
-            ) => return self.record_event(&mut state.store, session, request_id, kind, None, None),
+            ) => {
+                let active = state.active.get_mut(session_id).unwrap();
+                active.observe_progress(&kind, active.elapsed_ms());
+                return self.record_event(&mut state.store, session, request_id, kind, None, None);
+            }
             _ => return Err(RuntimeError::InvalidRunnerEvent),
         }
         state.store.update_session(&session)?;
@@ -1706,6 +1772,7 @@ impl TetherRuntime {
     fn clear_pending_question(&self, active: &mut ActiveRequest) {
         if let Some(question) = active.pending_question.take() {
             active.control.clear_question(&question.question_id);
+            active.update_pause(active.elapsed_ms());
             self.inner.bus.publish(RuntimeEvent::QuestionUpdated {
                 session_id: question.session_id,
                 question: None,
@@ -1729,6 +1796,7 @@ impl TetherRuntime {
         };
         active.approvals.remove(index);
         active.control.clear_approval(approval_id);
+        active.update_pause(active.elapsed_ms());
         if index == 0 {
             let approval = active.approvals.front().cloned();
             let promotion = approval
@@ -1763,6 +1831,7 @@ impl TetherRuntime {
             for approval in active.approvals.drain(..) {
                 active.control.clear_approval(&approval.approval_id);
             }
+            active.update_pause(active.elapsed_ms());
             self.inner.bus.publish(RuntimeEvent::ApprovalUpdated {
                 session_id: first.session_id,
                 approval: None,
@@ -1816,6 +1885,57 @@ impl TetherRuntime {
 }
 
 impl ActiveRequest {
+    fn elapsed_ms(&self) -> u64 {
+        let end = self
+            .control
+            .turn_ended_at
+            .get()
+            .copied()
+            .unwrap_or_else(Instant::now);
+        end.duration_since(self.timing.started_at).as_millis() as u64
+    }
+
+    fn observe_progress(&mut self, kind: &SessionEventKind, elapsed_ms: u64) {
+        let timing = &mut self.timing;
+        match kind {
+            SessionEventKind::AssistantDelta { text } if !text.is_empty() => {
+                timing.first_text_at_ms.get_or_insert(elapsed_ms);
+            }
+            SessionEventKind::ThoughtDelta { text } if !text.is_empty() => {}
+            SessionEventKind::ToolCall { tool_name, ok, .. } => {
+                if ok.is_none() {
+                    *timing.active_tools.entry(tool_name.clone()).or_default() += 1;
+                    timing.tool_calls += 1;
+                } else if let Some(active) = timing.active_tools.get_mut(tool_name) {
+                    *active -= 1;
+                    if *active == 0 {
+                        timing.active_tools.remove(tool_name);
+                    }
+                } else {
+                    // 只上报终态的执行器也应计入调用次数。
+                    timing.tool_calls += 1;
+                }
+                self.update_pause(elapsed_ms);
+            }
+            _ => return,
+        }
+        self.timing.first_output_at_ms.get_or_insert(elapsed_ms);
+    }
+
+    fn update_pause(&mut self, elapsed_ms: u64) {
+        let blocked = !self.timing.active_tools.is_empty()
+            || self.pending_question.is_some()
+            || !self.approvals.is_empty();
+        if blocked {
+            self.timing.pause_started_at_ms.get_or_insert(elapsed_ms);
+        } else {
+            let (total, post_first_output) = self.timing.open_pause_duration(elapsed_ms);
+            self.timing.tool_and_wait_ms += total;
+            self.timing.post_first_output_pause_ms += post_first_output;
+            self.timing.pause_started_at_ms = None;
+        }
+    }
+
     fn has_pending_question(&self, question_id: &str) -> bool {
         self.pending_question
             .as_ref()
@@ -1825,6 +1945,128 @@ impl ActiveRequest {
     fn stop(&mut self) {
         self.interrupt_for_steer = false;
         self.control.cancellation().cancel();
+    }
+}
+
+impl TurnTiming {
+    fn new(started_at: Instant, baseline: Option<&TokenBreakdown>) -> Self {
+        Self {
+            started_at,
+            dispatched_at_ms: None,
+            first_output_at_ms: None,
+            first_text_at_ms: None,
+            active_tools: HashMap::new(),
+            tool_calls: 0,
+            pause_started_at_ms: None,
+            tool_and_wait_ms: 0,
+            post_first_output_pause_ms: 0,
+            output_tokens: TurnTokenCount {
+                baseline_total: baseline.and_then(TokenBreakdown::effective_output_tokens),
+                ..Default::default()
+            },
+            reasoning_tokens: TurnTokenCount {
+                baseline_total: baseline.and_then(|tokens| tokens.reasoning_tokens),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn observe_usage(&mut self, usage: &SessionUsage) {
+        let total = usage.session_total.as_ref();
+        let last = usage.last_turn.as_ref();
+        self.output_tokens.observe(
+            total.and_then(TokenBreakdown::effective_output_tokens),
+            last.and_then(TokenBreakdown::effective_output_tokens),
+        );
+        self.reasoning_tokens.observe(
+            total.and_then(|tokens| tokens.reasoning_tokens),
+            last.and_then(|tokens| tokens.reasoning_tokens),
+        );
+    }
+
+    fn dispatch(&mut self, elapsed_ms: u64) {
+        if self.dispatched_at_ms.is_none() {
+            self.dispatched_at_ms = Some(elapsed_ms);
+            self.tool_and_wait_ms = 0;
+            self.post_first_output_pause_ms = 0;
+        }
+    }
+
+    fn open_pause_duration(&self, end_ms: u64) -> (u64, u64) {
+        let Some(start_ms) = self.pause_started_at_ms else {
+            return (0, 0);
+        };
+        let start_ms = start_ms.max(self.dispatched_at_ms.unwrap_or_default());
+        let total = end_ms.saturating_sub(start_ms);
+        let post_first_output = self
+            .first_output_at_ms
+            .map_or(0, |first_ms| end_ms.saturating_sub(start_ms.max(first_ms)));
+        (total, post_first_output)
+    }
+
+    fn finish(&self, ended_at_ms: u64) -> TurnMetrics {
+        let start_ms = self.dispatched_at_ms.unwrap_or_default();
+        let (open_pause_ms, open_post_first_output_ms) = self.open_pause_duration(ended_at_ms);
+        let generation_ms = self.first_output_at_ms.map(|first_ms| {
+            ended_at_ms
+                .saturating_sub(first_ms.max(start_ms))
+                .saturating_sub(self.post_first_output_pause_ms + open_post_first_output_ms)
+        });
+        let output_tokens = self
+            .output_tokens
+            .accumulated
+            .or(self.output_tokens.last_reported);
+        let reasoning_tokens = self
+            .reasoning_tokens
+            .accumulated
+            .or(self.reasoning_tokens.last_reported);
+        let output_tps = generation_ms
+            .filter(|ms| *ms >= 50)
+            .zip(output_tokens.filter(|tokens| *tokens > 0))
+            .map(|(ms, tokens)| tokens as f64 * 1_000.0 / ms as f64);
+        TurnMetrics {
+            ttft_ms: self
+                .first_output_at_ms
+                .map(|ms| ms.saturating_sub(start_ms)),
+            first_text_ms: self.first_text_at_ms.map(|ms| ms.saturating_sub(start_ms)),
+            duration_ms: Some(ended_at_ms.saturating_sub(start_ms)),
+            generation_ms,
+            tool_and_wait_ms: Some(self.tool_and_wait_ms + open_pause_ms),
+            startup_ms: self.dispatched_at_ms,
+            output_tps,
+            output_tokens,
+            reasoning_tokens,
+            tool_calls: Some(self.tool_calls),
+        }
+    }
+}
+
+impl TurnTokenCount {
+    fn observe(&mut self, total: Option<u64>, last: Option<u64>) {
+        let Some(total) = total else {
+            self.last_reported = last.or(self.last_reported);
+            return;
+        };
+        let increment = if let Some(previous) = self.turn_last_total {
+            let Some(increment) = total.checked_sub(previous) else {
+                return;
+            };
+            Some(increment)
+        } else {
+            if self.baseline_total == Some(total) {
+                return;
+            }
+            // 本地基线可能落后于执行器，例如用户在系统终端续聊后。
+            last.or_else(|| total.checked_sub(self.baseline_total?))
+        };
+        self.turn_last_total = Some(total);
+        if let Some(increment) = increment {
+            self.accumulated = Some(
+                self.accumulated
+                    .unwrap_or_default()
+                    .saturating_add(increment),
+            );
+        }
     }
 }
 

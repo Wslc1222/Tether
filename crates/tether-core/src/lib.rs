@@ -34,6 +34,6 @@ pub use session::{
 pub use storage::{SqliteStore, StoreError};
 pub use usage::{
     AccountLimit, AccountPlan, AccountState, ContextUsage, RunnerAccountInfo, SessionUsage,
-    TokenBreakdown,
+    TokenBreakdown, TurnMetrics,
 };
 pub use workspace::{AccessMode, Workspace, WorkspaceGroup};

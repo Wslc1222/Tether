@@ -120,6 +120,7 @@ fn new_session_sends_native_image_and_streams_text_thoughts_and_tool_results() {
     );
     assert!(matches!(&events[..], [
         RunnerEvent::ExternalSessionId(id),
+        RunnerEvent::TurnDispatched,
         RunnerEvent::Progress(SessionEventKind::ThoughtDelta { text: thought }),
         RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: first }),
         RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name: edit, summary: title, ok: None }),
@@ -209,6 +210,7 @@ fn text_session_handles_elicitation_answers_dismissal_and_cancellation() {
             "sessionId": "native-acp", "prompt": [{"type": "text", "text": request().prompt}]
         }})
     );
+    assert!(matches!(next_event(), RunnerEvent::TurnDispatched));
 
     respond(json!({
         "id": 10, "method": "elicitation/create",
@@ -417,7 +419,8 @@ fn reports_effective_options_from_new_resume_and_model_selection() {
         assert_eq!(messages[1]["method"], method);
         assert!(matches!(&events[..], [
             RunnerEvent::ExternalSessionId(id),
-            RunnerEvent::ResolvedOptions {model: Some(model), thinking_level: Some(level), ..}
+            RunnerEvent::ResolvedOptions {model: Some(model), thinking_level: Some(level), ..},
+            RunnerEvent::TurnDispatched,
         ] if id == "native" && model == "active-model" && level == effort));
     }
 
@@ -433,7 +436,8 @@ fn reports_effective_options_from_new_resume_and_model_selection() {
     assert!(matches!(&events[..], [
         RunnerEvent::ExternalSessionId(_),
         RunnerEvent::ResolvedOptions {model: Some(previous), thinking_level: None, ..},
-        RunnerEvent::ResolvedOptions {model: Some(model), thinking_level: Some(level), ..}
+        RunnerEvent::ResolvedOptions {model: Some(model), thinking_level: Some(level), ..},
+        RunnerEvent::TurnDispatched,
     ] if previous == "active-model" && model == "new-model" && level == "low"));
 }
 
@@ -466,7 +470,8 @@ fn resumes_with_the_discovered_default_instead_of_the_previous_override() {
     assert!(matches!(&events[..], [
         RunnerEvent::ExternalSessionId(_),
         RunnerEvent::ResolvedOptions { thinking_level: None, .. },
-        RunnerEvent::ResolvedOptions { thinking_level: Some(level), .. }
+        RunnerEvent::ResolvedOptions { thinking_level: Some(level), .. },
+        RunnerEvent::TurnDispatched,
     ] if level == "medium"));
 }
 
@@ -562,7 +567,9 @@ fn resumes_existing_session_with_an_image_only_prompt_and_read_only_permissions(
         ),
     );
     assert!(matches!(result.unwrap(), RunnerOutcome::Cancelled));
-    assert!(matches!(&events[..], [RunnerEvent::ExternalSessionId(id)] if id == "existing"));
+    assert!(
+        matches!(&events[..], [RunnerEvent::ExternalSessionId(id), RunnerEvent::TurnDispatched] if id == "existing")
+    );
     assert_eq!(messages[1]["method"], "session/resume");
     assert_eq!(
         messages[1]["params"],
@@ -701,7 +708,7 @@ fn full_access_automatically_selects_the_allow_option() {
 
 #[cfg(unix)]
 #[test]
-fn sends_cancel_notification_and_waits_for_the_cli_to_finish() {
+fn sends_cancel_notification_and_marks_end_without_a_prompt_response() {
     use crate::runners::executable;
 
     let directory = tempfile::tempdir().unwrap();
@@ -726,7 +733,6 @@ case "$cancel" in
     *'"method":"session/cancel"'*'"sessionId":"native-acp"'*) printf '%s' "$cancel" > cancellation.json ;;
     *) exit 2 ;;
 esac
-printf '%s\n' '{"id":6,"result":{"stopReason":"cancelled"}}'
 "#,
     );
     let control = RunnerControl::default();
@@ -748,6 +754,7 @@ printf '%s\n' '{"id":6,"result":{"stopReason":"cancelled"}}'
     )
     .unwrap();
     assert!(matches!(result, RunnerOutcome::Cancelled));
+    assert!(control.turn_ended_at.get().is_some());
     let notification: Value =
         serde_json::from_slice(&fs::read(directory.path().join("cancellation.json")).unwrap())
             .unwrap();
@@ -795,6 +802,7 @@ fn cli_default_preserves_the_session_mode_and_waits_for_permission_choices() {
     assert_eq!(next_rpc()["params"]["configId"], "thought_level");
     respond(json!({"id": 5, "result": {}}));
     assert_eq!(next_rpc()["method"], "session/prompt");
+    assert!(matches!(next_event(), RunnerEvent::TurnDispatched));
 
     let ask = |id| {
         respond(
@@ -899,6 +907,7 @@ fn uses_live_context_and_accumulates_only_reported_prompt_usage() {
     let [live, completed] = &updates[..] else {
         panic!("应上报上下文和本轮用量");
     };
+    assert!(control.turn_ended_at.get().is_some());
     assert_eq!(
         live.context,
         Some(ContextUsage {
@@ -907,6 +916,7 @@ fn uses_live_context_and_accumulates_only_reported_prompt_usage() {
         })
     );
     assert_eq!(live.context, completed.context);
+    assert!(live.last_turn.is_none());
     let last = completed.last_turn.as_ref().unwrap();
     assert_eq!(last.input_tokens, Some(120));
     assert_eq!(last.cached_input_tokens, Some(80));

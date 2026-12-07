@@ -277,10 +277,37 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
                     .iter()
                     .any(|item| item.label == "上下文 25%")
                 {
-                    assert!(serde_json::to_string(tree).unwrap().contains("测试执行器"));
+                    assert!(serde_json::to_string(tree)
+                        .unwrap()
+                        .contains("25 / 100 (25%)"));
                     break;
                 }
             }
+        }
+    })
+    .await
+    .unwrap();
+    host.dispatch_action_from(
+        "usage-panel",
+        "open_panel",
+        serde_json::json!({"panel": "quota"}),
+        "status_item",
+        None,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = host.snapshot("usage-panel").unwrap();
+            if let Some(tree) = snap.views.get(&tether_plugins::PluginSlot::Popover) {
+                if serde_json::to_string(tree)
+                    .unwrap()
+                    .contains("额度 · 测试执行器")
+                {
+                    break;
+                }
+            }
+            changes.recv().await.unwrap();
         }
     })
     .await

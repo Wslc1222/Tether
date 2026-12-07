@@ -206,6 +206,25 @@
     {
       "if": {
         "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "ui.set_popover"}}},
+          {"required": ["event"], "properties": {"event": {"const": "ui.set_popover"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"open": {"type": "boolean"}, "action_id": {"type": "string"}},
+            "additionalProperties": false,
+            "required": ["open"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
           {"required": ["method"], "properties": {"method": {"const": "ui.set_modal"}}},
           {"required": ["event"], "properties": {"event": {"const": "ui.set_modal"}}}
         ]
@@ -2323,6 +2342,7 @@
         "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "tooltip": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "action_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "popover_trigger": {"type": "boolean", "default": false},
         "payload": {}
       },
       "additionalProperties": false,
@@ -2392,7 +2412,42 @@
         "theme": {"enum": ["light", "dark"]},
         "active_session_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "active_view": {"type": ["string", "null"]},
-        "active_workspace_id": {"type": ["string", "null"]}
+        "active_workspace_id": {"type": ["string", "null"]},
+        "right_panel": {
+          "type": "object",
+          "properties": {
+            "open": {"type": "boolean"},
+            "mode": {"enum": ["docked", "overlay"]},
+            "plugin_id": {"type": ["string", "null"]}
+          },
+          "required": ["open", "mode", "plugin_id"],
+          "additionalProperties": false
+        },
+        "popover": {
+          "type": ["object", "null"],
+          "description": "桌面宿主 app.get_state 的浮卡状态。",
+          "properties": {
+            "plugin_id": {"type": "string"},
+            "action_id": {"type": "string"},
+            "mode": {"enum": ["docked", "overlay"]},
+            "pinned": {"type": "boolean", "description": "v3 过渡兼容字段，等价于 mode 为 docked。"}
+          },
+          "required": ["plugin_id", "action_id", "mode"],
+          "if": {"required": ["mode"], "properties": {"mode": {"const": "docked"}}},
+          "then": {"properties": {"pinned": {"const": true}}},
+          "else": {"properties": {"pinned": {"const": false}}},
+          "additionalProperties": false
+        },
+        "modal": {
+          "type": ["object", "null"],
+          "properties": {
+            "plugin_id": {"type": "string"},
+            "title": {"type": "string"},
+            "size": {"enum": ["sm", "md", "lg"]}
+          },
+          "required": ["plugin_id", "title", "size"],
+          "additionalProperties": false
+        }
       },
       "additionalProperties": false,
       "required": ["theme"]
@@ -2599,6 +2654,22 @@
       "additionalProperties": false,
       "required": ["used_tokens"]
     },
+    "TurnMetrics": {
+      "type": "object",
+      "properties": {
+        "ttft_ms": {"type": ["integer", "null"], "minimum": 0},
+        "first_text_ms": {"type": ["integer", "null"], "minimum": 0},
+        "duration_ms": {"type": ["integer", "null"], "minimum": 0},
+        "generation_ms": {"type": ["integer", "null"], "minimum": 0},
+        "tool_and_wait_ms": {"type": ["integer", "null"], "minimum": 0},
+        "startup_ms": {"type": ["integer", "null"], "minimum": 0},
+        "output_tps": {"type": ["number", "null"], "minimum": 0},
+        "output_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "reasoning_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "tool_calls": {"type": ["integer", "null"], "minimum": 0, "maximum": 4294967295}
+      },
+      "additionalProperties": false
+    },
     "SessionUsage": {
       "type": "object",
       "properties": {
@@ -2606,6 +2677,7 @@
         "model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "context": {"anyOf": [{"$ref": "#/$defs/ContextUsage"}, {"type": "null"}]},
         "last_turn": {"anyOf": [{"$ref": "#/$defs/TokenBreakdown"}, {"type": "null"}]},
+        "last_turn_metrics": {"anyOf": [{"$ref": "#/$defs/TurnMetrics"}, {"type": "null"}]},
         "session_total": {"anyOf": [{"$ref": "#/$defs/TokenBreakdown"}, {"type": "null"}]}
       },
       "additionalProperties": false,
@@ -2802,6 +2874,12 @@
     },
     "PluginRunnerEvent": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {"type": {"const": "turn_dispatched"}},
+          "required": ["type"],
+          "additionalProperties": false
+        },
         {
           "type": "object",
           "properties": {"type": {"const": "external_session_id"}, "external_session_id": {"type": "string"}},

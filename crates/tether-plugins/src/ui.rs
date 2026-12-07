@@ -47,17 +47,30 @@ pub struct SetRightPanelParams {
     pub open: bool,
     #[serde(
         default,
-        deserialize_with = "deserialize_right_panel_mode",
+        deserialize_with = "deserialize_some",
         skip_serializing_if = "Option::is_none"
     )]
     pub mode: Option<RightPanelMode>,
 }
 
-fn deserialize_right_panel_mode<'de, D>(deserializer: D) -> Result<Option<RightPanelMode>, D::Error>
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPopoverParams {
+    pub open: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub action_id: Option<String>,
+}
+
+fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    RightPanelMode::deserialize(deserializer).map(Some)
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -79,6 +92,8 @@ impl BadgeState {
 pub struct StatusItem {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub popover_trigger: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

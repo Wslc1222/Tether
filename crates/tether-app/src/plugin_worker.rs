@@ -82,7 +82,7 @@ enum Request {
         oneshot::Sender<Result<RichBlockOutput, String>>,
     ),
     OpenFile(PathBuf, Option<String>, oneshot::Sender<bool>),
-    Runtime(RuntimeEvent),
+    Runtime(Box<RuntimeEvent>),
     App(PluginAppState),
     #[cfg(target_os = "macos")]
     ActiveWebView(Option<String>, u64),
@@ -253,7 +253,7 @@ impl PluginWorker {
                                             let _ = reply.send(result);
                                         });
                                     }
-                                    Request::Runtime(event) => host.push_runtime_event(event),
+                                    Request::Runtime(event) => host.push_runtime_event(*event),
                                     Request::App(state) => host.push_app_state(state),
                                     #[cfg(target_os = "macos")]
                                     Request::ActiveWebView(id, generation) => {
@@ -415,7 +415,7 @@ impl PluginWorker {
     pub(crate) fn relay_runtime_events(&self) -> impl Fn(&RuntimeEvent) + Send + 'static + use<> {
         let requests = self.requests.clone();
         move |event| {
-            let _ = requests.try_send(Request::Runtime(event.clone()));
+            let _ = requests.try_send(Request::Runtime(Box::new(event.clone())));
         }
     }
 

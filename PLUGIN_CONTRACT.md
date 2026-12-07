@@ -143,6 +143,18 @@ entry = "dist/index.html"
 | 宿主事件 | `runner.control_response` | `response.type` 为 `question` 或 `approval`，附对应 ID 和答复 |
 | 宿主请求 | `runner.probe_account`、`runner.terminal_handoff` | 分别返回账号信息或 null、接管命令字符串或含 `command` 的对象。接管请求包含 `external_session_id` |
 
+执行器将本轮指令送出后，可通过 `runner.turn_event` 上报 `event: {type: "turn_dispatched"}`，供宿主区分执行器准备耗时和模型响应耗时。宿主通过 `core.session_usage`、`core.all_session_usages` 和 `core.usage_updated` 提供可选的 `SessionUsage.last_turn_metrics`。各指标可缺省或为 null。执行器省略派发事件时，宿主从本轮开始计时，并省略 `startup_ms`。
+
+| 指标 | 含义 |
+| --- | --- |
+| `startup_ms` | 内核开始本轮到执行器发出指令的毫秒数 |
+| `ttft_ms`、`first_text_ms` | 指令发出到首段输出及首段正文的毫秒数 |
+| `duration_ms` | 指令发出到轮次结束的毫秒数 |
+| `generation_ms` | 首段输出到轮次结束的毫秒数，扣除工具和等待时间 |
+| `tool_and_wait_ms`、`tool_calls` | 工具和等待的毫秒数及工具调用次数 |
+| `output_tps` | 按本轮输出 token 和 `generation_ms` 估算的每秒输出 token 数 |
+| `output_tokens`、`reasoning_tokens` | 执行器报告的本轮输出 token 数和思考 token 数 |
+
 执行器可在清单 `[[runners]]` 或 `runner.detect` 返回的 `RunnerInfo` 声明以下可选字段。宿主在 `core.list_runners`、`core.detect_runners`、`core.runners_updated` 和 `host.init` 快照中透传这些元数据。
 
 | 字段 | 格式与用途 |
@@ -158,13 +170,13 @@ entry = "dist/index.html"
 
 `app.secrets_set({key,value})`、`app.secrets_get({key})`、`app.secrets_delete({key})`、`app.secrets_list({})` 按插件 ID 隔离运行时密钥；读取返回 `{value}`，枚举返回 `{keys}`。托管设置 `[[settings]]` 支持文本、多行文本、数字、开关、选项、执行器、工作区和大脑。密钥值交给密钥存储，设置文件记录普通设置与运行时密钥的键名。插件应避免向 `app.log` 或 stderr 输出密钥。
 
-`app.log({level,message})` 进入插件日志。其余 `app.*`（如内置面板调用的 `app.toast`）以及 `ui.show_dialog`、`ui.pick_path`、`ui.set_right_panel`、`ui.set_modal` 交给 `HostBridge::call_app`。具体桌面动作由注入的桥接实现决定，默认桥接返回 `unavailable`。
+`app.log({level,message})` 进入插件日志。其余 `app.*`（如内置面板调用的 `app.toast`）以及 `ui.show_dialog`、`ui.pick_path`、`ui.set_right_panel`、`ui.set_popover`、`ui.set_modal` 交给 `HostBridge::call_app`。具体桌面动作由注入的桥接实现决定，默认桥接返回 `unavailable`。
 
 桌面宿主的 `app.open_url({url})` 仅接受 `http`、`https`、`mailto` 和 `x-apple.systempreferences` 协议。使用其他协议时返回 `invalid_params`。
 
 `app.locate_active_session({})` 在侧栏展开并定位活动会话，主区维持当前视图。当前无活动会话时返回 `unavailable`。
 
-桌面宿主的 `app.get_state({})` 还返回 `right_panel: {open, mode, plugin_id}`、`popover` 和 `modal`。`right_panel.open` 表示右侧面板当前是否可见，`mode` 为 `overlay` 或 `docked`，无选定插件时 `plugin_id` 为 null。`popover` 打开时为 `{plugin_id, action_id, pinned}`。`modal` 打开时为 `{plugin_id, title, size}`。两者关闭时各自返回 null。
+桌面宿主的 `app.get_state({})` 还返回 `right_panel: {open, mode, plugin_id}`、`popover` 和 `modal`。`right_panel.open` 表示右侧面板当前是否可见，`mode` 为 `overlay` 或 `docked`，无选定插件时 `plugin_id` 为 null。`popover` 打开时为 `{plugin_id, action_id, mode, pinned}`，其中 `mode` 为 `docked` 或 `overlay`。`pinned` 是 v3 过渡兼容布尔字段，等价于 `mode == "docked"`。`modal` 打开时为 `{plugin_id, title, size}`。两者关闭时各自返回 null。
 
 ## MCP 工具与资源
 
@@ -186,7 +198,15 @@ entry = "dist/index.html"
 
 打开或切换右侧面板的 `button` 和可点击 `box` 可声明 `right_panel_trigger: true`（默认 `false`）。宿主将该控件视为关联触发区，点击时保留右侧面板的当前状态，并照常向插件发出 `ui.action`。插件可在处理动作时调用 `ui.set_right_panel`。禁用的按钮和省略 `action_id` 的 `box` 按普通外部区域处理。
 
-右上角 `popover` 的 `sm`、`md`、`lg` 宽度分别为 260、288、340px，最大高度为 420px，并为右侧面板预留位置。顶栏图标直达对应浮卡页，浮卡内可按插件 ID 和清单中的动作顺序前后翻页，切换时派发 `source: "header_action"`、`slot: "popover"` 的 `ui.action`。浮卡打开时默认固定，换页时沿用当前固定状态。点击图钉切换状态，解除固定后可点击外部或按 Escape 关闭。关闭按钮、再次点击当前入口、进入大脑网页或打开 `ui.show_dialog` 均会关闭浮卡。
+右上角 `popover` 的 `sm`、`md`、`lg` 宽度分别为 260、288、340px。扣除左侧导航栏、可见的次级侧栏、卡片及右侧 12px 留白后，主区至少有 640px 时，卡片停靠在顶栏下方并给会话和输入框预留空间。停靠态在窗口缩至阈值以下时关闭，点击外部或按 Escape 时保留。空间不足时打开浮卡会悬浮在右上角，可点击外部或按 Escape 关闭。触发区和槽位内的下拉控件可继续交互。拉宽到阈值时，悬浮卡片自动停靠。卡片随内容定高且支持滚动。停靠态和悬浮态的高度上限分别为 560px 和 480px，随视口高度进一步收窄。
+
+有可停靠动作时，宽窗会自动停靠展开浮卡，并派发一次该动作的 `ui.action`。宿主在当前应用运行期间记住最近展开的动作，缩窄自动收起后，拉宽会恢复该动作。没有可用的记忆项时，使用按插件 ID 和清单顺序排列的首个可停靠动作。右侧面板、插件弹窗或插件表单可见期间暂停自动展开。用户或插件主动关闭浮卡，或打开右侧面板、插件弹窗或插件表单替换当前浮卡后，自动展开暂停，直到再次主动打开浮卡。
+
+顶栏图标打开对应浮卡页，再次点击同一入口可关闭。卡片可按插件 ID 和清单动作顺序前后翻页，翻页派发 `source: "header_action"`、`slot: "popover"` 的 `ui.action`。浮卡和右侧面板互斥，打开一方立即关闭另一方。切换视图时关闭悬浮卡片，停靠卡片随视图保留并按可用空间重新判断。进入大脑网页、打开 `ui.show_dialog` 或点击关闭按钮时关闭浮卡。
+
+声明 `popover` 的插件可调用 `ui.set_popover({open, action_id?})`。传 `open: true` 打开或保留指定浮卡，省略 `action_id` 时使用清单中第一个 `mode = "popover"` 动作。传 `open: false` 仅关闭调用方的浮卡。`app.dismiss_popover({})` 保留相同的关闭行为。未声明槽位返回 `forbidden`，指定的动作须为调用方清单中 `mode = "popover"` 的项，否则返回 `invalid_params`。大脑网页中的打开请求返回 `unavailable`。
+
+输入区 `StatusItem` 的 `action_id` 匹配本插件浮卡动作时，宿主切换对应浮卡并派发 `ui.action`。自定义动作的胶囊可设置 `popover_trigger: true`（默认 `false`），使点击保留浮卡当前状态。此时宿主派发 `source: "status_item"`、`slot: null` 的 `ui.action`，插件可读取 `app.get_state` 后调用 `ui.set_popover` 控制开关或切页。省略 `action_id` 的状态项按普通外部区域处理。
 
 - `ui.render({slot,root})` 替换已声明槽位的整棵树。`ui.render_patch({slot,key,node})` 替换首次匹配的子树，替换节点必须带相同的 key。找不到节点时返回 `not_found`。
 - 声明 `modal` 的插件可调用 `ui.set_modal({open,title?,size?})`。打开时关闭浮卡，并在窗口中央展示调用方的 `modal` 槽位。窗口同一时间展示一个插件弹窗。`sm`、`md`、`lg` 的目标宽度分别为 420、540、680px，随窗口缩小，最大高度为视口的 82%，内容可滚动。默认尺寸为 `md`，标题缺省或为空白时取插件名。未声明槽位返回 `forbidden`。传 `open: false` 只关闭调用方的弹窗。

@@ -10,9 +10,11 @@ use gpui_kit::{
     *,
 };
 use serde_json::Value;
-use tether_plugins::{ActivationMode, HeaderActionMode, ModalSize, PluginSlot, PopoverSize};
+use tether_plugins::{
+    ActivationMode, HeaderActionMode, HeaderActionSpec, ModalSize, PluginSlot, PopoverSize,
+};
 
-use super::{icon_button, tone_color, PluginCard, TetherWindow};
+use super::{icon_button, tone_color, PluginCard, PluginPopoverState, PluginsState, TetherWindow};
 use crate::{
     icons::AppIcon,
     ui::{palette::Palette, CHROME_TOP, READING_WIDTH},
@@ -33,9 +35,34 @@ pub(in crate::ui) fn plugin_icon(name: &str) -> Option<AppIcon> {
 }
 
 impl PluginCard {
+    fn popover_width(&self) -> Pixels {
+        px(match self.snapshot.manifest.popover_size {
+            PopoverSize::Sm => 260.,
+            PopoverSize::Md => 288.,
+            PopoverSize::Lg => 340.,
+        })
+    }
+
     pub(super) fn popover_available(&self) -> bool {
         self.startup_enabled
             && (self.running() || self.snapshot.manifest.activation == ActivationMode::OnDemand)
+    }
+}
+
+impl PluginsState {
+    fn popover_actions(&self) -> impl Iterator<Item = (&String, &HeaderActionSpec)> {
+        self.cards
+            .iter()
+            .filter(|(_, card)| card.popover_available())
+            .flat_map(|(plugin, card)| {
+                card.snapshot
+                    .manifest
+                    .entries
+                    .header_actions
+                    .iter()
+                    .filter(|action| action.mode == HeaderActionMode::Popover)
+                    .map(move |action| (plugin, action))
+            })
     }
 }
 
@@ -93,11 +120,9 @@ impl TetherWindow {
                         let id = action.id.clone();
                         let selector = format!("plugin-header-action:{plugin}:{id}");
                         let popover = action.mode == HeaderActionMode::Popover;
-                        let selected = self
-                            .plugins
-                            .popover
-                            .as_ref()
-                            .is_some_and(|(owner, trigger)| owner == &plugin && trigger == &id);
+                        let selected = self.plugins.popover.as_ref().is_some_and(|popover| {
+                            popover.plugin_id == plugin && popover.action_id == id
+                        });
                         let header_badge = badge(card.snapshot.header_badges.get(&id), cx);
                         let button = Button::new(SharedString::from(selector.clone()))
                             .debug_selector(move || selector.clone())
@@ -113,8 +138,10 @@ impl TetherWindow {
                             )
                             .tooltip(action.label.clone())
                             .accessibility_label(action.label.clone())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.activate_plugin_header_action(&plugin, &id, popover, cx);
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.activate_plugin_header_action(
+                                    &plugin, &id, popover, window, cx,
+                                );
                             }));
                         div()
                             .relative()
@@ -147,6 +174,7 @@ impl TetherWindow {
                                 &entry.id == id && entry.mode == HeaderActionMode::Popover
                             })
                         });
+                        let trigger = action.is_some() && (popover || item.popover_trigger);
                         let content = h_flex()
                             .gap_1()
                             .min_w_0()
@@ -179,9 +207,9 @@ impl TetherWindow {
                                 .tooltip(tooltip)
                                 .accessibility_label(item.label.clone())
                                 .child(content)
-                                .on_click(cx.listener(move |view, _, _, cx| {
+                                .on_click(cx.listener(move |view, _, window, cx| {
                                     if popover {
-                                        view.toggle_plugin_popover(&plugin, &action, cx);
+                                        view.toggle_plugin_popover(&plugin, &action, window, cx);
                                     }
                                     view.plugin_action(
                                         &plugin,
@@ -195,7 +223,8 @@ impl TetherWindow {
                                 .into_any_element()
                         } else {
                             h_flex()
-                                .id(SharedString::from(selector))
+                                .id(SharedString::from(selector.clone()))
+                                .debug_selector(move || selector.clone())
                                 .h(px(22.))
                                 .px_2()
                                 .min_w_0()
@@ -217,7 +246,7 @@ impl TetherWindow {
                             .max_w_full()
                             .flex_shrink_0()
                             .child(element)
-                            .children(popover.then(|| self.plugin_popover_trigger()))
+                            .children(trigger.then(|| self.plugin_popover_trigger()))
                     })
                 })
                 .collect();
@@ -253,9 +282,10 @@ impl TetherWindow {
         plugin: &str,
         action: &str,
         popover: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if !popover || self.toggle_plugin_popover(plugin, action, cx) {
+        if !popover || self.toggle_plugin_popover(plugin, action, window, cx) {
             self.plugin_action(
                 plugin,
                 action,
@@ -270,29 +300,68 @@ impl TetherWindow {
     fn toggle_plugin_popover(
         &mut self,
         plugin: &str,
-        trigger: &str,
+        action_id: &str,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if self
             .plugins
             .popover
             .as_ref()
-            .is_some_and(|(id, action)| id == plugin && action == trigger)
+            .is_some_and(|popover| popover.plugin_id == plugin && popover.action_id == action_id)
         {
-            self.close_plugin_popover(cx);
+            self.dismiss_plugin_popover(cx);
             return false;
         }
-        if self.plugins.popover.is_none() {
-            self.plugins.popover_pinned = true;
+        self.open_plugin_popover(plugin, action_id, window, cx)
+    }
+
+    pub(super) fn open_plugin_popover(
+        &mut self,
+        plugin: &str,
+        action_id: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(card) = self
+            .plugins
+            .cards
+            .get(plugin)
+            .filter(|card| self.view != View::BrainWeb && card.popover_available())
+        else {
+            return false;
+        };
+        let docked = self.popover_can_dock(window, card.popover_width());
+        self.set_plugin_panel_open(false, cx);
+        self.plugins.popover_user_dismissed = false;
+        if self
+            .plugins
+            .popover
+            .as_ref()
+            .is_some_and(|popover| popover.plugin_id == plugin && popover.action_id == action_id)
+        {
+            return true;
         }
-        self.plugins.popover = Some((plugin.into(), trigger.into()));
-        self.set_overlay_open("plugin-popover", true, cx);
+        self.plugins.last_popover = Some((plugin.into(), action_id.into()));
+        self.plugins.popover = Some(PluginPopoverState {
+            plugin_id: plugin.into(),
+            action_id: action_id.into(),
+            docked,
+        });
+        self.set_overlay_open("plugin-popover", !docked, cx);
         cx.notify();
         true
     }
 
+    pub(super) fn dismiss_plugin_popover(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.close_plugin_popover(cx) {
+            self.plugins.popover_user_dismissed = true;
+            return true;
+        }
+        false
+    }
+
     pub(in crate::ui) fn close_plugin_popover(&mut self, cx: &mut Context<Self>) -> bool {
-        self.plugins.popover_pinned = false;
         if self.plugins.popover.take().is_none() {
             return false;
         }
@@ -424,7 +493,9 @@ impl TetherWindow {
         open: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !open {
+        if open {
+            self.dismiss_plugin_popover(cx);
+        } else {
             self.set_overlay_open("plugin-right-panel", false, cx);
         }
         let changed = self.plugin_panel_open != open;
@@ -433,37 +504,69 @@ impl TetherWindow {
         changed
     }
 
+    pub(in crate::ui) fn auto_open_plugin_popover(
+        &mut self,
+        panel_visible: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugins.popover.is_some()
+            || self.plugins.popover_user_dismissed
+            || self.view == View::BrainWeb
+            || panel_visible
+            || self.plugins.dialog.is_some()
+            || self.plugins.modal.is_some()
+        {
+            return;
+        }
+        let can_dock = |plugin: &String| {
+            self.popover_can_dock(window, self.plugins.cards[plugin].popover_width())
+        };
+        let preferred = self.plugins.last_popover.as_ref().and_then(|(plugin, id)| {
+            self.plugins
+                .popover_actions()
+                .find(|(owner, action)| *owner == plugin && &action.id == id)
+        });
+        let Some((plugin, action)) = preferred.or_else(|| {
+            self.plugins
+                .popover_actions()
+                .find(|(plugin, _)| can_dock(plugin))
+        }) else {
+            return;
+        };
+        if can_dock(plugin) {
+            let (plugin, action) = (plugin.clone(), action.id.clone());
+            self.activate_plugin_header_action(&plugin, &action, true, window, cx);
+        }
+    }
+
     pub(in crate::ui) fn plugin_popover(
         &mut self,
-        right_panel_width: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<Deferred> {
-        let (plugin, trigger) = self.plugins.popover.as_ref()?;
-        let actions: Vec<_> = self
-            .plugins
-            .cards
-            .iter()
-            .filter(|(_, card)| card.popover_available())
-            .flat_map(|(plugin, card)| {
-                card.snapshot
-                    .manifest
-                    .entries
-                    .header_actions
-                    .iter()
-                    .filter(|action| action.mode == HeaderActionMode::Popover)
-                    .map(move |action| (plugin, &action.id, &action.label))
-            })
-            .collect();
+    ) -> Option<(bool, Stateful<Div>)> {
+        let popover = self.plugins.popover.as_ref()?;
+        let plugin = popover.plugin_id.clone();
+        let action_id = popover.action_id.clone();
+        let width = self.plugins.cards.get(&plugin)?.popover_width();
+        let docked = self.popover_can_dock(window, width);
+        if popover.docked && !docked {
+            self.close_plugin_popover(cx);
+            return None;
+        }
+        self.plugins.popover.as_mut()?.docked = docked;
+        self.set_overlay_open("plugin-popover", !docked, cx);
+
+        let actions: Vec<_> = self.plugins.popover_actions().collect();
         let Some(index) = actions
             .iter()
-            .position(|(owner, action, _)| *owner == plugin && *action == trigger)
+            .position(|(owner, action)| **owner == plugin && action.id == action_id)
         else {
             self.close_plugin_popover(cx);
             return None;
         };
         let count = actions.len();
-        let scroll_id = SharedString::from(format!("plugin-popover-scroll:{plugin}:{trigger}"));
+        let scroll_id = SharedString::from(format!("plugin-popover-scroll:{plugin}:{action_id}"));
         let palette = Palette::current(cx);
         let navigation = (count > 1).then(|| {
             [
@@ -481,8 +584,8 @@ impl TetherWindow {
                 ),
             ]
             .map(|(target, selector, glyph, label)| {
-                let (owner, action, _) = actions[target];
-                let (owner, action) = (owner.clone(), action.clone());
+                let (owner, action) = actions[target];
+                let (owner, action) = (owner.clone(), action.id.clone());
                 Button::new(selector)
                     .debug_selector(move || selector.into())
                     .ghost()
@@ -492,19 +595,14 @@ impl TetherWindow {
                     .child(glyph)
                     .tooltip(label)
                     .accessibility_label(label)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.activate_plugin_header_action(&owner, &action, true, cx);
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.activate_plugin_header_action(&owner, &action, true, window, cx);
                     }))
             })
         });
-        let title = actions[index].2.clone();
+        let title = actions[index].1.label.clone();
         let workspace = self.plugin_markdown_workspace();
-        let card = self.plugins.cards.get_mut(plugin)?;
-        let width = match card.snapshot.manifest.popover_size {
-            PopoverSize::Sm => 260.,
-            PopoverSize::Md => 288.,
-            PopoverSize::Lg => 340.,
-        };
+        let card = self.plugins.cards.get_mut(&plugin)?;
         let content = card.render_slot(
             PluginSlot::Popover,
             workspace.as_deref(),
@@ -513,118 +611,96 @@ impl TetherWindow {
             window,
             cx,
         );
-        let pinned = self.plugins.popover_pinned;
-        let pin_label = if pinned {
-            "已固定（点击取消固定）"
-        } else {
-            "固定浮卡"
-        };
-        let triggers = self.plugins.popover_triggers.clone();
-        let plugin = plugin.clone();
-        let right = right_panel_width + px(12.);
-        let available_width = (window.viewport_size().width - right - px(12.)).max(px(0.));
         let top = px(CHROME_TOP + 6.);
-        // 浮卡滚动时也留出输入框底栏，保留状态胶囊的点击入口。
-        let height = (window.viewport_size().height - top - px(56.))
-            .min(px(420.))
+        let viewport = window.viewport_size();
+        let (bottom_space, height_limit) = if docked { (16., 560.) } else { (56., 480.) };
+        let height = (viewport.height - top - px(bottom_space))
+            .min(px(height_limit))
             .max(px(0.));
-        Some(deferred(
-            v_flex()
-                .id("plugin-popover")
-                .debug_selector(|| "plugin-popover".into())
-                .absolute()
-                .top(top)
-                .right(right)
-                .w(px(width).min(available_width))
-                .max_h(height)
-                .rounded(px(12.))
-                .border_1()
-                .border_color(palette.control_border)
-                .bg(palette.surface_bg)
-                .shadow_lg()
-                .occlude()
-                .on_mouse_down_out(cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                    if !view.plugins.popover_pinned
-                        && !triggers
+        let triggers = self.plugins.popover_triggers.clone();
+        let card = v_flex()
+            .id("plugin-popover")
+            .debug_selector(|| "plugin-popover".into())
+            .flex_shrink_0()
+            .w(width)
+            .max_w((viewport.width - px(24.)).max(px(0.)))
+            .max_h(height)
+            .rounded(px(12.))
+            .border_1()
+            .border_color(palette.control_border)
+            .bg(palette.surface_bg)
+            .when(docked, |card| card.shadow_sm())
+            .when(!docked, |card| {
+                card.absolute()
+                    .top(top)
+                    .right(px(12.))
+                    .shadow_lg()
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                        if !triggers
                             .borrow()
                             .iter()
                             .any(|bounds| bounds.contains(&event.position))
-                        && !view.plugin_slot_menu_open(PluginSlot::Popover, &plugin)
-                    {
-                        view.close_plugin_popover(cx);
-                    }
-                }))
-                .child(
-                    h_flex()
-                        .debug_selector(|| "plugin-popover-header".into())
-                        .h(px(32.))
-                        .flex_shrink_0()
-                        .gap_1()
-                        .px_2()
-                        .border_b_1()
-                        .border_color(palette.hairline)
-                        .children(navigation.into_iter().flatten())
-                        .child(
-                            Label::new(title)
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .font_medium(),
-                        )
-                        .when(count > 1, |header| {
-                            header.child(
-                                div()
-                                    .debug_selector(|| "plugin-popover-position".into())
-                                    .flex_shrink_0()
-                                    .child(
-                                        Label::new(format!("{}/{count}", index + 1))
-                                            .text_xs()
-                                            .text_color(palette.text_secondary),
-                                    ),
-                            )
-                        })
-                        .child(
-                            icon_button("plugin-popover-pin", AppIcon::Pin, pin_label)
-                                .debug_selector(|| "plugin-popover-pin".into())
-                                .selected(pinned)
-                                .toggled(pinned)
-                                .size(px(22.))
+                            && !view.plugin_slot_menu_open(PluginSlot::Popover, &plugin)
+                        {
+                            view.dismiss_plugin_popover(cx);
+                        }
+                    }))
+            })
+            .child(
+                h_flex()
+                    .debug_selector(|| "plugin-popover-header".into())
+                    .h(px(32.))
+                    .flex_shrink_0()
+                    .gap_1()
+                    .px_2()
+                    .border_b_1()
+                    .border_color(palette.hairline)
+                    .children(navigation.into_iter().flatten())
+                    .child(
+                        Label::new(title)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_medium(),
+                    )
+                    .when(count > 1, |header| {
+                        header.child(
+                            div()
+                                .debug_selector(|| "plugin-popover-position".into())
                                 .flex_shrink_0()
-                                .text_color(if pinned {
-                                    palette.accent
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.plugins.popover_pinned = !view.plugins.popover_pinned;
-                                    cx.notify();
-                                })),
+                                .child(
+                                    Label::new(format!("{}/{count}", index + 1))
+                                        .text_xs()
+                                        .text_color(palette.text_secondary),
+                                ),
                         )
-                        .child(
-                            icon_button("close-plugin-popover", AppIcon::Close, "关闭浮卡")
-                                .debug_selector(|| "close-plugin-popover".into())
-                                .size(px(22.))
-                                .text_color(palette.text_secondary)
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.close_plugin_popover(cx);
-                                })),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .id(scroll_id)
-                        .min_h_0()
-                        .p_2p5()
-                        .overflow_y_scroll()
-                        .child(content.unwrap_or_else(|| {
-                            Label::new("正在加载…")
-                                .text_sm()
-                                .text_color(palette.text_secondary)
-                                .into_any_element()
-                        })),
-                ),
-        ))
+                    })
+                    .child(
+                        icon_button("close-plugin-popover", AppIcon::Close, "关闭浮卡")
+                            .debug_selector(|| "close-plugin-popover".into())
+                            .size(px(22.))
+                            .text_color(palette.text_secondary)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.dismiss_plugin_popover(cx);
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id(scroll_id)
+                    .min_h_0()
+                    .p_2p5()
+                    .overflow_y_scroll()
+                    .child(content.unwrap_or_else(|| {
+                        Label::new("正在加载…")
+                            .text_sm()
+                            .text_color(palette.text_secondary)
+                            .into_any_element()
+                    })),
+            );
+        Some((docked, card))
     }
 }
 
@@ -910,7 +986,7 @@ impl TetherWindow {
                         .plugins
                         .popover
                         .as_ref()
-                        .is_some_and(|(owner, _)| owner == id),
+                        .is_some_and(|popover| &popover.plugin_id == id),
                     PluginSlot::SettingsSection => self.view == View::Settings,
                     PluginSlot::Modal => self
                         .plugins

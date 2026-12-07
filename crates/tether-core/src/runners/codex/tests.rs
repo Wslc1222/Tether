@@ -88,12 +88,16 @@ fn skill_discovery_produces_native_skill_input_with_prompt_context() {
 {"id":"skills","result":{"data":[{"skills":[{"name":"code-review","description":"审查改动","scope":"repo","enabled":true,"path":"/work/.agents/skills/code-review/SKILL.md"}]}]}}
 {"method":"turn/completed","params":{"threadId":"native","turn":{"id":"turn","status":"completed"}}}"#;
     let mut messages = Vec::new();
+    let mut events = Vec::new();
     run_rpc(
         &request,
         &mut messages,
         output_from(output),
         &RunnerControl::default(),
-        &mut |_| Ok(()),
+        &mut |event| {
+            events.push(event);
+            Ok(())
+        },
     )
     .unwrap();
     let messages: Vec<Value> = messages
@@ -101,6 +105,13 @@ fn skill_discovery_produces_native_skill_input_with_prompt_context() {
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
         .collect();
     assert_eq!(messages[3]["method"], "skills/list");
+    assert!(matches!(
+        &events[..],
+        [
+            RunnerEvent::ExternalSessionId(_),
+            RunnerEvent::TurnDispatched
+        ]
+    ));
     assert_eq!(
         messages[3]["params"]["cwds"],
         json!([request.workspace_path])
@@ -187,6 +198,7 @@ fn streams_app_server_events_and_sends_read_only_turn_parameters() {
     assert!(matches!(&events[..], [
         RunnerEvent::ExternalSessionId(id),
         RunnerEvent::ResolvedOptions { model: Some(model), thinking_level: Some(level), .. },
+        RunnerEvent::TurnDispatched,
         RunnerEvent::Progress(SessionEventKind::ThoughtDelta { text: thought }),
         RunnerEvent::Progress(SessionEventKind::ToolCall { ok: None, .. }),
         RunnerEvent::Progress(SessionEventKind::ToolCall { tool_name, summary, ok: Some(true) }),
@@ -365,7 +377,7 @@ fn forks_a_thread_held_by_the_terminal_and_starts_the_turn_on_the_new_thread() {
         if reply == complete {
             assert!(matches!(result, Ok(RunnerOutcome::Completed { .. })));
             assert!(
-                matches!(&events[..], [RunnerEvent::ExternalSessionId(id)] if id == "forked-thread")
+                matches!(&events[..], [RunnerEvent::ExternalSessionId(id), RunnerEvent::TurnDispatched] if id == "forked-thread")
             );
             assert_eq!(rpc[4]["method"], "turn/start");
             assert_eq!(rpc[4]["params"]["threadId"], "forked-thread");
@@ -551,6 +563,7 @@ fn steers_a_silent_active_turn_and_returns_unaccepted_prompts() {
     let events: Vec<_> = received_events.into_iter().collect();
     assert!(matches!(&events[..], [
         RunnerEvent::ExternalSessionId(_),
+        RunnerEvent::TurnDispatched,
         RunnerEvent::SteerAccepted(accepted),
         RunnerEvent::SteerRejected(rejected),
         RunnerEvent::Progress(SessionEventKind::AssistantDelta { text }),
@@ -595,6 +608,7 @@ fn exchanges_user_input_without_blocking_output_and_replies_before_interrupt() {
     respond(json!({"id": "thread", "result": {"thread": {"id": "native-id"}}}));
     assert!(matches!(next_event(), RunnerEvent::ExternalSessionId(_)));
     assert_eq!(next_rpc()["method"], "turn/start");
+    assert!(matches!(next_event(), RunnerEvent::TurnDispatched));
     respond(json!({"id": "turn", "result": {"turn": {"id": "active-turn"}}}));
 
     respond(json!({
@@ -967,6 +981,7 @@ fn cli_default_waits_for_native_approvals_and_declines_before_interrupting() {
     assert!(matches!(next_event(), RunnerEvent::ExternalSessionId(_)));
     let turn = next_rpc();
     assert_eq!(turn["method"], "turn/start");
+    assert!(matches!(next_event(), RunnerEvent::TurnDispatched));
     assert!(turn["params"].get("approvalPolicy").is_none());
     assert!(turn["params"].get("sandboxPolicy").is_none());
     respond(json!({"id": "turn", "result": {"turn": {"id": "active"}}}));
@@ -1125,15 +1140,19 @@ fn maps_thread_usage_and_account_notifications_before_thread_start() {
 {"method":"account/rateLimits/updated","params":{"rateLimits":{"planType":"plus","primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":1800000000},"secondary":{"usedPercent":9,"windowDurationMins":10080}}}}
 {"id":"thread","result":{"thread":{"id":"t"},"model":"actual-model"}}
 {"id":"turn","result":{"turn":{"id":"active"}}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"active","tokenUsage":{"modelContextWindow":128000,"last":{"inputTokens":290,"cachedInputTokens":10,"outputTokens":8,"reasoningOutputTokens":2,"totalTokens":298},"total":{"inputTokens":290,"cachedInputTokens":10,"cacheWriteInputTokens":3,"outputTokens":8,"reasoningOutputTokens":2,"totalTokens":298}}}}
+{"method":"item/started","params":{"threadId":"t","turnId":"active","item":{"id":"c","type":"commandExecution","command":"pwd","status":"inProgress"}}}
+{"method":"item/completed","params":{"threadId":"t","turnId":"active","item":{"id":"c","type":"commandExecution","command":"pwd","status":"completed","exitCode":0}}}
 {"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"active","tokenUsage":{"modelContextWindow":128000,"last":{"inputTokens":110,"cachedInputTokens":80,"outputTokens":12,"reasoningOutputTokens":4,"totalTokens":122},"total":{"inputTokens":400,"cachedInputTokens":90,"cacheWriteInputTokens":3,"outputTokens":20,"reasoningOutputTokens":6,"totalTokens":420}}}}
 {"method":"turn/completed","params":{"threadId":"t","turn":{"id":"active","status":"completed"}}}
 "#.trim();
     let mut events = Vec::new();
+    let control = RunnerControl::default();
     run_rpc(
         &request(),
         Vec::new(),
         output_from(output),
-        &RunnerControl::default(),
+        &control,
         &mut |event| {
             events.push(event);
             Ok(())
@@ -1149,6 +1168,16 @@ fn maps_thread_usage_and_account_notifications_before_thread_start() {
     assert_eq!(account.limits[0].resets_at_ms, Some(1_800_000_000_000));
     assert!(account.limits[0].reached);
     assert_eq!(account.limits[1].id, "secondary");
+    assert!(control.turn_ended_at.get().is_some());
+    assert!(matches!(
+        &events[4..],
+        [
+            RunnerEvent::UsageUpdated(first),
+            RunnerEvent::Progress(SessionEventKind::ToolCall { ok: None, .. }),
+            RunnerEvent::Progress(SessionEventKind::ToolCall { ok: Some(true), .. }),
+            RunnerEvent::UsageUpdated(_)
+        ] if first.session_total.as_ref().unwrap().output_tokens == Some(8)
+    ));
     assert!(!account.limits[1].reached);
     let RunnerEvent::UsageUpdated(usage) = events.last().unwrap() else {
         panic!("应收到线程用量");

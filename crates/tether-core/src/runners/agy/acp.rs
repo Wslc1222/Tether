@@ -69,6 +69,7 @@ pub(super) fn run_with_control(
         catalog,
         emit,
     );
+    control.mark_turn_ended();
     let exit = process.wait_for_exit(CANCEL_GRACE);
     if cancellation.is_cancelled() {
         return Ok(RunnerOutcome::Cancelled);
@@ -413,6 +414,7 @@ fn drive_session(
     };
     turn.usage.model = None;
     turn.usage.context = None;
+    turn.usage.last_turn = None;
     let mut cancel_deadline = None;
     loop {
         let cancelled = cancellation.is_cancelled();
@@ -588,6 +590,9 @@ fn drive_session(
                 }
             }
             (None, Some(id)) if id.as_u64() == Some(pending as u64) => {
+                if pending == Request::Prompt {
+                    control.mark_turn_ended();
+                }
                 if cancel_deadline.is_some() {
                     if pending == Request::Prompt {
                         turn.finish_usage(&message.result["usage"], emit)?;
@@ -776,6 +781,7 @@ fn drive_session(
                                     "session/prompt",
                                     json!({"sessionId": sid, "prompt": prompt}),
                                 )?;
+                                emit(RunnerEvent::TurnDispatched)?;
                             }
                         }
                     }
@@ -928,7 +934,7 @@ impl Turn {
         emit: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
     ) -> Result<(), RunnerError> {
         self.usage.updated_at_ms = now_ms();
-        emit(RunnerEvent::UsageUpdated(self.usage.clone()))
+        emit(RunnerEvent::UsageUpdated(Box::new(self.usage.clone())))
     }
 
     fn finish_usage(

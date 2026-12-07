@@ -367,9 +367,13 @@ fn workspace_and_native_interaction_contracts_are_synced() {
         ),
         (
             APP_RPC_SRC,
-            &["app.locate_active_session", "ui.set_modal"][..],
+            &[
+                "app.locate_active_session",
+                "ui.set_modal",
+                "ui.set_popover",
+            ][..],
         ),
-        (PLUGIN_PROCESS_SRC, &["ui.set_modal"][..]),
+        (PLUGIN_PROCESS_SRC, &["ui.set_modal", "ui.set_popover"][..]),
         (
             PLUGIN_HOST_SRC,
             &[
@@ -391,6 +395,13 @@ fn workspace_and_native_interaction_contracts_are_synced() {
                 "{method} 缺少协议 Schema"
             );
         }
+    }
+    for field in ["popover_trigger", "last_turn_metrics", "turn_dispatched"] {
+        assert!(PLUGIN_CONTRACT_DOC.contains(field), "{field} 缺少契约");
+        assert!(
+            PROTOCOL_SCHEMA_SRC.contains(&format!("\"{field}\"")),
+            "{field} 缺少协议 Schema"
+        );
     }
     for field in ["file_handlers", "supports_commands", "commands"] {
         assert!(MANIFEST_SCHEMA_SRC.contains(&format!("\"{field}\"")));

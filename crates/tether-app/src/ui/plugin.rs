@@ -81,10 +81,17 @@ pub(super) struct PluginsState {
     scan: u64,
     error: Option<SharedString>,
     pending: Option<PluginOperation>,
-    popover: Option<(String, String)>,
-    pub(super) popover_pinned: bool,
+    pub(super) popover: Option<PluginPopoverState>,
+    last_popover: Option<(String, String)>,
+    popover_user_dismissed: bool,
     pub(super) popover_triggers: OverlayTriggers,
     completion_escape_installed: bool,
+}
+
+pub(super) struct PluginPopoverState {
+    plugin_id: String,
+    action_id: String,
+    pub(super) docked: bool,
 }
 
 struct PluginModal {
@@ -627,8 +634,10 @@ impl TetherWindow {
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(call) = calls.recv().await {
                 // host.init 可以早于首次目录快照，等待清单以判断槽位是否可用。
-                let needs_catalog =
-                    matches!(call.method.as_str(), "ui.set_right_panel" | "ui.set_modal");
+                let needs_catalog = matches!(
+                    call.method.as_str(),
+                    "ui.set_right_panel" | "ui.set_modal" | "ui.set_popover"
+                );
                 let catalog = if needs_catalog && discovery.borrow().scan == 0 {
                     discovery
                         .wait_for(|catalog| catalog.scan != 0)
@@ -707,11 +716,11 @@ impl TetherWindow {
         }) {
             self.close_plugin_modal(window, cx);
         }
-        if self.plugins.popover.as_ref().is_some_and(|(id, _)| {
+        if self.plugins.popover.as_ref().is_some_and(|popover| {
             !self
                 .plugins
                 .cards
-                .get(id)
+                .get(&popover.plugin_id)
                 .is_some_and(PluginCard::popover_available)
         }) {
             self.close_plugin_popover(cx);

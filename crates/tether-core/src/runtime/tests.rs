@@ -82,6 +82,7 @@ impl AgentRunner for MockRunner {
             thinking_level: Some("xhigh".into()),
             service_tier: None,
         })?;
+        emit(RunnerEvent::TurnDispatched)?;
         emit(RunnerEvent::Progress(SessionEventKind::ThoughtDelta {
             text: "检查工作区".into(),
         }))?;
@@ -105,7 +106,7 @@ impl AgentRunner for MockRunner {
                 }
                 Ok(Finish::Fail) => return Err(RunnerError::Runtime("测试失败".into())),
                 Ok(Finish::Panic) => panic!("测试 Runner 异常退出"),
-                Ok(Finish::Usage(usage)) => emit(RunnerEvent::UsageUpdated(*usage))?,
+                Ok(Finish::Usage(usage)) => emit(RunnerEvent::UsageUpdated(usage))?,
                 Ok(Finish::AcceptSteer) => {
                     emit(RunnerEvent::SteerAccepted(control.try_pop_steer().unwrap()))?;
                 }
@@ -1637,10 +1638,331 @@ fn usage_is_readable_while_streaming_and_persists_with_terminal_event() {
         .is_empty());
     call.finish.send(Finish::Success).unwrap();
     wait_status(&events, &session.id, SessionStatus::Completed);
+    let RuntimeEvent::UsageUpdated {
+        usage: finished, ..
+    } = next_event(&events, |event| {
+        matches!(event, RuntimeEvent::UsageUpdated { session_id, usage }
+            if session_id == &session.id && usage.last_turn_metrics.is_some())
+    })
+    else {
+        unreachable!();
+    };
+    let metrics = finished.last_turn_metrics.as_ref().unwrap();
+    assert_eq!(finished.context, usage.context);
+    assert!(metrics.startup_ms.is_some());
+    assert!(metrics.ttft_ms.is_some());
+    assert!(metrics.first_text_ms.is_some());
+    assert_eq!(metrics.tool_calls, Some(1));
+
+    runtime
+        .send_prompt(&session.id, "本地", "检查下一轮用量")
+        .unwrap();
+    let call = calls.recv_timeout(WAIT).unwrap();
+    let next_usage = SessionUsage {
+        updated_at_ms: 5678,
+        last_turn_metrics: Some(TurnMetrics::default()),
+        ..usage.clone()
+    };
+    call.finish
+        .send(Finish::Usage(Box::new(next_usage.clone())))
+        .unwrap();
+    let preserved = SessionUsage {
+        last_turn_metrics: finished.last_turn_metrics.clone(),
+        ..next_usage
+    };
+    next_event(&events, |event| {
+        matches!(event, RuntimeEvent::UsageUpdated { session_id, usage }
+            if session_id == &session.id && usage == &preserved)
+    });
+    assert!(runtime.cancel_request(&call.request.request_id));
+    wait_status(&events, &session.id, SessionStatus::Cancelled);
+    let RuntimeEvent::UsageUpdated {
+        usage: cancelled, ..
+    } = next_event(
+        &events,
+        |event| matches!(event, RuntimeEvent::UsageUpdated { session_id, .. } if session_id == &session.id),
+    )
+    else {
+        unreachable!();
+    };
+    assert!(cancelled
+        .last_turn_metrics
+        .as_ref()
+        .unwrap()
+        .ttft_ms
+        .is_some());
+    let current = runtime.session_usage(&session.id).unwrap();
+    assert_eq!(current, cancelled);
+
+    let legacy = runtime
+        .create_session(
+            &workspace.id,
+            "mock",
+            SessionOrigin::Local,
+            "旧用量",
+            None,
+            None,
+        )
+        .unwrap();
+    let legacy_json = serde_json::json!({
+        "model": null,
+        "context": {"used_tokens": 75},
+        "last_turn": null,
+        "session_total": null,
+        "updated_at_ms": 1234
+    });
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET usage_json = ?2 WHERE id = ?1",
+            rusqlite::params![legacy.id, legacy_json.to_string()],
+        )
+        .unwrap();
     let reopened = TetherRuntime::new(SqliteStore::open(&db).unwrap()).unwrap();
-    assert_eq!(reopened.session_usage(&session.id), Some(usage));
+    assert_eq!(reopened.session_usage(&session.id), Some(current));
+    assert_eq!(reopened.session_usage(&legacy.id), Some(usage));
     reopened.delete_session(&session.id).unwrap();
-    assert!(reopened.all_session_usages().is_empty());
+    assert!(reopened.session_usage(&session.id).is_none());
+}
+
+#[test]
+fn turn_metrics_use_dispatch_and_count_overlapping_pauses_once() {
+    let mut active = ActiveRequest {
+        request_id: String::new(),
+        workspace_id: String::new(),
+        control: Arc::default(),
+        pending_question: None,
+        approvals: VecDeque::new(),
+        supports_steer: false,
+        thinking_level: None,
+        service_tier: None,
+        has_thinking_override: false,
+        has_service_tier_override: false,
+        interrupt_for_steer: false,
+        requeued_steers: 0,
+        usage_updated: false,
+        timing: TurnTiming::new(Instant::now(), None),
+    };
+    let tool = |tool_name: &str, ok| SessionEventKind::ToolCall {
+        tool_name: tool_name.into(),
+        summary: String::new(),
+        ok,
+    };
+    let empty = SessionEventKind::AssistantDelta {
+        text: String::new(),
+    };
+    let thought = SessionEventKind::ThoughtDelta {
+        text: "思考".into(),
+    };
+    let text = SessionEventKind::AssistantDelta {
+        text: "正文".into(),
+    };
+    let question = PendingUserQuestion {
+        question_id: "question".into(),
+        session_id: "session".into(),
+        request_id: "request".into(),
+        message: None,
+        questions: vec![],
+    };
+    active.pending_question = Some(question.clone());
+    active.update_pause(60);
+    active.pending_question = None;
+    active.update_pause(80);
+    active.pending_question = Some(question);
+    active.update_pause(90);
+    assert_eq!(active.timing.finish(95).tool_and_wait_ms, Some(25));
+    assert_eq!(active.timing.finish(95).duration_ms, Some(95));
+    assert_eq!(active.timing.finish(95).startup_ms, None);
+
+    active.timing.dispatch(100);
+    active.observe_progress(&empty, 115);
+    active.observe_progress(&thought, 140);
+    active.observe_progress(&tool("shell", None), 150);
+    active.pending_question = None;
+    active.update_pause(160);
+    active.observe_progress(&tool("shell", None), 170);
+    active.approvals.push_back(PendingApproval {
+        approval_id: "approval".into(),
+        session_id: "session".into(),
+        request_id: "request".into(),
+        title: "审批".into(),
+        detail: None,
+        options: vec![],
+    });
+    active.update_pause(180);
+    active.observe_progress(&tool("shell", Some(true)), 200);
+    active.observe_progress(&tool("stat", Some(true)), 205);
+    active.observe_progress(&text, 240);
+    active.observe_progress(&tool("shell", Some(false)), 260);
+    active.approvals.clear();
+    active.update_pause(290);
+
+    let mut usage = SessionUsage {
+        last_turn: Some(TokenBreakdown {
+            input_tokens: Some(100),
+            output_tokens: Some(32),
+            reasoning_tokens: Some(7),
+            total_tokens: Some(139),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(active.timing.finish(338).output_tps, None);
+    active.timing.observe_usage(&usage);
+    assert_eq!(active.timing.finish(338).output_tps, None);
+    active.observe_progress(&tool("read", None), 450);
+    assert_eq!(
+        active.timing.finish(500),
+        TurnMetrics {
+            startup_ms: Some(100),
+            ttft_ms: Some(40),
+            first_text_ms: Some(140),
+            duration_ms: Some(400),
+            generation_ms: Some(160),
+            tool_and_wait_ms: Some(240),
+            output_tps: Some(243.75),
+            output_tokens: Some(39),
+            reasoning_tokens: Some(7),
+            tool_calls: Some(4),
+        }
+    );
+    usage.last_turn.as_mut().unwrap().total_tokens = Some(132);
+    active.timing.observe_usage(&usage);
+    assert_eq!(active.timing.finish(500).output_tps, Some(200.0));
+    usage.last_turn.as_mut().unwrap().output_tokens = None;
+    active.timing.observe_usage(&usage);
+    assert_eq!(active.timing.finish(500).output_tps, Some(43.75));
+}
+
+#[test]
+fn turn_metrics_accumulate_codex_usage_across_tool_steps() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let session_id = &session.id;
+    let events = runtime.subscribe();
+    let tokens = |output, reasoning| TokenBreakdown {
+        output_tokens: Some(output),
+        reasoning_tokens: Some(reasoning),
+        ..Default::default()
+    };
+    let baseline = tokens(900, 300);
+    let first = tokens(100, 12);
+    let last = tokens(20, 5);
+    for with_baseline in [true, false] {
+        {
+            let mut state = runtime.inner.state.lock().unwrap();
+            state.usages.remove(session_id);
+            if with_baseline {
+                state.usages.insert(
+                    session_id.clone(),
+                    SessionUsage {
+                        session_total: Some(baseline.clone()),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        runtime
+            .send_prompt(session_id, "本地", "运行两步工具")
+            .unwrap();
+        let call = calls.recv_timeout(WAIT).unwrap();
+        // 固定逻辑时钟，模拟协议结束后执行器仍在回收进程。
+        {
+            let mut state = runtime.inner.state.lock().unwrap();
+            let active = state.active.get_mut(session_id).unwrap();
+            let ended_at = Instant::now() - Duration::from_secs(5);
+            active.timing.started_at = ended_at - Duration::from_millis(2400);
+            active.timing.dispatched_at_ms = Some(100);
+            active.timing.first_output_at_ms = Some(200);
+            active.timing.first_text_at_ms = Some(300);
+            active.timing.tool_and_wait_ms = 200;
+            active.timing.post_first_output_pause_ms = 200;
+            active.control.turn_ended_at.set(ended_at).unwrap();
+            active.control.mark_turn_ended();
+        }
+        for (last, total, context) in [
+            (&first, tokens(1000, 312), 5100),
+            (&last, tokens(1020, 317), 6020),
+            (&last, tokens(1020, 317), 6020),
+        ] {
+            call.finish
+                .send(Finish::Usage(Box::new(SessionUsage {
+                    context: Some(crate::ContextUsage {
+                        used_tokens: context,
+                        window_tokens: None,
+                    }),
+                    last_turn: Some(last.clone()),
+                    session_total: Some(total),
+                    ..Default::default()
+                })))
+                .unwrap();
+        }
+        call.finish.send(Finish::Success).unwrap();
+        wait_status(&events, session_id, SessionStatus::Completed);
+        let usage = runtime.session_usage(session_id).unwrap();
+        assert_eq!(usage.context.unwrap().used_tokens, 6020);
+        assert_eq!(usage.last_turn, Some(last.clone()));
+        let metrics = usage.last_turn_metrics.unwrap();
+        assert_eq!(metrics.duration_ms, Some(2300));
+        assert_eq!(metrics.generation_ms, Some(2000));
+        assert_eq!(metrics.output_tokens, Some(120));
+        assert_eq!(metrics.reasoning_tokens, Some(17));
+        assert_eq!(metrics.output_tps, Some(60.0));
+    }
+}
+
+#[test]
+fn turn_metrics_exclude_tokens_from_terminal_continuation() {
+    let tokens = |output_tokens, reasoning_tokens| TokenBreakdown {
+        output_tokens: Some(output_tokens),
+        reasoning_tokens: Some(reasoning_tokens),
+        ..Default::default()
+    };
+    let baseline = tokens(100, 0);
+    let mut timing = TurnTiming::new(Instant::now(), Some(&baseline));
+    timing.first_output_at_ms = Some(100);
+    timing.observe_usage(&SessionUsage {
+        session_total: Some(baseline),
+        last_turn: Some(tokens(100, 0)),
+        ..Default::default()
+    });
+    assert_eq!(timing.finish(100).output_tokens, None);
+    assert_eq!(timing.finish(100).reasoning_tokens, None);
+
+    for (last, total) in [
+        (tokens(100, 0), tokens(700, 100)),
+        (tokens(20, 17), tokens(720, 117)),
+        (tokens(20, 17), tokens(720, 117)),
+    ] {
+        timing.observe_usage(&SessionUsage {
+            session_total: Some(total),
+            last_turn: Some(last),
+            ..Default::default()
+        });
+    }
+
+    let metrics = timing.finish(2100);
+    assert_eq!(metrics.output_tokens, Some(120));
+    assert_eq!(metrics.reasoning_tokens, Some(17));
+    assert_eq!(metrics.output_tps, Some(60.0));
+}
+
+#[test]
+fn turn_token_totals_without_last_use_local_baseline() {
+    let mut count = TurnTokenCount {
+        baseline_total: Some(100),
+        ..Default::default()
+    };
+    count.observe(Some(100), None);
+    assert_eq!(count.accumulated, None);
+    count.observe(Some(140), None);
+    count.observe(Some(155), None);
+    count.observe(Some(155), None);
+    assert_eq!(count.accumulated, Some(55));
 }
 
 #[test]

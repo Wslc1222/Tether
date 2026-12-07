@@ -1044,7 +1044,14 @@ impl TetherWindow {
         if view == View::BrainWeb && self.view != View::BrainWeb {
             _window.blur(cx);
         }
-        if view == View::BrainWeb || (view != self.view && !self.plugins.popover_pinned) {
+        if view == View::BrainWeb
+            || (view != self.view
+                && self
+                    .plugins
+                    .popover
+                    .as_ref()
+                    .is_some_and(|popover| !popover.docked))
+        {
             self.close_plugin_popover(cx);
         }
         if view != self.view {
@@ -1075,13 +1082,22 @@ impl TetherWindow {
         cx.notify();
     }
 
-    fn effective_right_panel_mode(&self, window: &Window) -> RightPanelMode {
+    fn left_chrome_width(&self) -> Pixels {
         let sidebar = self.session_list_visible()
             || self.view == View::Settings
             || matches!(&self.view, View::Plugin(id)
                 if self.plugins.sidebar_mode(id) == tether_plugins::SidebarMode::Plugin);
-        let left_chrome = RAIL_WIDTH + if sidebar { SIDEBAR_WIDTH } else { 0. };
-        if window.viewport_size().width - px(left_chrome + PLUGIN_PANEL_WIDTH) >= px(640.) {
+        px(RAIL_WIDTH + if sidebar { SIDEBAR_WIDTH } else { 0. })
+    }
+
+    fn popover_can_dock(&self, window: &Window, width: Pixels) -> bool {
+        window.viewport_size().width - self.left_chrome_width() - (width + px(12.)) >= px(640.)
+    }
+
+    fn effective_right_panel_mode(&self, window: &Window) -> RightPanelMode {
+        if window.viewport_size().width - self.left_chrome_width() - px(PLUGIN_PANEL_WIDTH)
+            >= px(640.)
+        {
             RightPanelMode::Docked
         } else {
             RightPanelMode::Overlay
@@ -1538,6 +1554,7 @@ impl Render for TetherWindow {
         let showing_web = self.view == View::BrainWeb
             || matches!(&self.view, View::Plugin(id) if self.plugins.has_webview(id));
         let show_panel = self.plugin_panel_visible(window);
+        self.auto_open_plugin_popover(show_panel, window, cx);
         if show_panel && self.plugins.panel_plugin.is_none() {
             self.plugins.panel_plugin = self
                 .plugins
@@ -1548,6 +1565,11 @@ impl Render for TetherWindow {
             show_panel && self.effective_right_panel_mode(window) == RightPanelMode::Overlay;
         self.set_overlay_open("plugin-right-panel", overlay_panel, cx);
         let panel = show_panel.then(|| self.plugin_panel(window, cx));
+        let (docked_popover, overlay_popover) = match self.plugin_popover(window, cx) {
+            Some((true, card)) => (Some(card.mt(px(6.)).mr(px(12.)).mb(px(12.))), None),
+            Some((false, card)) => (None, Some(deferred(card))),
+            None => (None, None),
+        };
         self.sync_plugin_visibility(show_panel);
         let palette = Palette::current(cx);
         let command_header_inset = overlay_panel && self.view == View::Command;
@@ -1665,7 +1687,6 @@ impl Render for TetherWindow {
         };
 
         let panel_width = px(if show_panel { PLUGIN_PANEL_WIDTH } else { 0. });
-        let popover = self.plugin_popover(panel_width, window, cx);
         let modal = self.plugin_modal(window, cx);
         if self
             .model_picker
@@ -1725,12 +1746,24 @@ impl Render for TetherWindow {
                         )
                     })
                     .child(
-                        v_flex().flex_1().min_h_0().child(body).with_animation(
-                            SharedString::from(format!("view/{}", self.view.key())),
-                            Animation::new(Duration::from_millis(120))
-                                .with_easing(gpui_kit::base::animation::ease_out_cubic),
-                            |body, progress| body.opacity(0.94 + 0.06 * progress),
-                        ),
+                        h_flex()
+                            .items_start()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .child(body)
+                                    .with_animation(
+                                        SharedString::from(format!("view/{}", self.view.key())),
+                                        Animation::new(Duration::from_millis(120))
+                                            .with_easing(gpui_kit::base::animation::ease_out_cubic),
+                                        |body, progress| body.opacity(0.94 + 0.06 * progress),
+                                    ),
+                            )
+                            .children(docked_popover),
                     )
                     .children(
                         toast.map(|toast| div().absolute().right(px(21.)).bottom_6().child(toast)),
@@ -1738,7 +1771,7 @@ impl Render for TetherWindow {
             )
             .children(docked_panel)
             .children(overlay_panel)
-            .children(popover)
+            .children(overlay_popover)
             .children(modal)
             .children(
                 self.plugin_dialog(window, cx)

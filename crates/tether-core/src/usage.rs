@@ -24,6 +24,23 @@ pub struct TokenBreakdown {
 }
 
 impl TokenBreakdown {
+    pub(crate) fn effective_output_tokens(&self) -> Option<u64> {
+        match (self.output_tokens, self.reasoning_tokens) {
+            (Some(output), Some(reasoning)) => {
+                let remainder = self
+                    .total_tokens
+                    .zip(self.input_tokens)
+                    .and_then(|(total, input)| total.checked_sub(input)?.checked_sub(output));
+                Some(if remainder == Some(reasoning) {
+                    output + reasoning
+                } else {
+                    output
+                })
+            }
+            (output, reasoning) => output.or(reasoning),
+        }
+    }
+
     pub(crate) fn checked_sum(&self, next: &Self) -> Self {
         let add = |a: Option<u64>, b: Option<u64>| a?.checked_add(b?);
         Self {
@@ -38,12 +55,38 @@ impl TokenBreakdown {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_text_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_and_wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionUsage {
     pub model: Option<String>,
     pub context: Option<ContextUsage>,
     pub last_turn: Option<TokenBreakdown>,
     pub session_total: Option<TokenBreakdown>,
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_metrics: Option<TurnMetrics>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

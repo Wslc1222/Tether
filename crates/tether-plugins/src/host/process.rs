@@ -6,8 +6,8 @@ use crate::{
     rpc::{RpcClient, RpcError, RpcFrame, RpcId},
     runner::{PluginTurnEvent, RegisteredRunners},
     settings::PluginSettingsStore,
-    ui::{BadgeState, PluginSlot, StatusItem, UiNode},
-    PluginManifest,
+    ui::{BadgeState, PluginSlot, SetPopoverParams, StatusItem, UiNode},
+    HeaderActionMode, PluginManifest,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -621,6 +621,31 @@ pub(super) async fn dispatch_shared(
         }
         "ui.set_modal" if !ctx.manifest.slots.contains(&PluginSlot::Modal) => {
             Err(RpcError::new("forbidden", "插件未声明 modal 槽位"))
+        }
+        "ui.set_popover" => {
+            if !ctx.manifest.slots.contains(&PluginSlot::Popover) {
+                return Err(RpcError::new("forbidden", "插件未声明 popover 槽位"));
+            }
+            if !params.is_object() {
+                return Err(RpcError::invalid_params("浮卡参数必须为对象"));
+            }
+            let mut params: SetPopoverParams = parse(params)?;
+            if params.open || params.action_id.is_some() {
+                let action = ctx
+                    .manifest
+                    .entries
+                    .header_actions
+                    .iter()
+                    .find(|action| {
+                        action.mode == HeaderActionMode::Popover
+                            && params.action_id.as_ref().is_none_or(|id| &action.id == id)
+                    })
+                    .ok_or_else(|| RpcError::invalid_params("未找到本插件对应的浮卡动作"))?;
+                params.action_id = Some(action.id.clone());
+            }
+            ctx.bridge
+                .call_app(&ctx.manifest.id, method, json!(params))
+                .await
         }
         "ui.show_dialog" | "ui.pick_path" | "ui.set_right_panel" | "ui.set_modal" => {
             ctx.bridge.call_app(&ctx.manifest.id, method, params).await

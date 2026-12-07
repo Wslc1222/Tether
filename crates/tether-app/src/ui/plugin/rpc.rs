@@ -8,8 +8,8 @@ use crate::{
 use gpui_kit::base::FocusTrapElement;
 use serde::Deserialize;
 use tether_plugins::{
-    DialogSpec, PluginAppState, PluginTheme, RpcError, SetModalParams, SetRightPanelParams,
-    SettingKind,
+    ui::SetPopoverParams, DialogSpec, PluginAppState, PluginTheme, RpcError, SetModalParams,
+    SetRightPanelParams, SettingKind,
 };
 use tokio::sync::oneshot;
 
@@ -89,7 +89,7 @@ impl TetherWindow {
                     return;
                 }
             };
-            self.close_plugin_popover(cx);
+            self.dismiss_plugin_popover(cx);
             let return_focus =
                 if self.plugins.modal.is_some() && self.close_model_picker(window, cx, false) {
                     self.plugins.modal.as_ref().map(|modal| modal.focus.clone())
@@ -147,8 +147,13 @@ impl TetherWindow {
                         "mode": self.effective_right_panel_mode(window),
                         "plugin_id": self.plugins.panel_plugin,
                     });
-                    state["popover"] = json!(self.plugins.popover.as_ref().map(|(plugin, action)| {
-                        json!({"plugin_id": plugin, "action_id": action, "pinned": self.plugins.popover_pinned})
+                    state["popover"] = json!(self.plugins.popover.as_ref().map(|popover| {
+                        json!({
+                            "plugin_id": popover.plugin_id,
+                            "action_id": popover.action_id,
+                            "mode": if popover.docked {"docked"} else {"overlay"},
+                            "pinned": popover.docked,
+                        })
                     }));
                     state["modal"] = json!(self.plugins.modal.as_ref().map(|modal| {
                         json!({"plugin_id": modal.plugin_id, "title": modal.title, "size": modal.size})
@@ -239,14 +244,28 @@ impl TetherWindow {
                         target: NotificationTarget::Plugin(callback),
                     });
                 }
-                "app.dismiss_popover" => {
+                "app.dismiss_popover" | "ui.set_popover" => {
+                    if method == "ui.set_popover" {
+                        // 共享协议路由已校验动作归属并填入缺省动作。
+                        let SetPopoverParams { open, action_id } =
+                            SetPopoverParams::deserialize(&params)
+                                .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+                        if open {
+                            let action_id = action_id
+                                .ok_or_else(|| RpcError::invalid_params("缺少浮卡动作"))?;
+                            if !self.open_plugin_popover(&plugin, &action_id, window, cx) {
+                                return Err(RpcError::unavailable("插件浮卡在当前视图不可用"));
+                            }
+                            return Ok(json!({}));
+                        }
+                    }
                     if self
                         .plugins
                         .popover
                         .as_ref()
-                        .is_some_and(|(owner, _)| owner == &plugin)
+                        .is_some_and(|popover| popover.plugin_id == plugin)
                     {
-                        self.close_plugin_popover(cx);
+                        self.dismiss_plugin_popover(cx);
                     }
                 }
                 "ui.set_right_panel" => {
@@ -291,7 +310,7 @@ impl TetherWindow {
                             .unwrap_or_else(|| manifest.name.clone());
                         let size = size.unwrap_or_default();
                         let restart_count = card.snapshot.restart_count;
-                        self.close_plugin_popover(cx);
+                        self.dismiss_plugin_popover(cx);
                         if let Some(modal) = self.plugins.modal.as_mut().filter(|modal| {
                             modal.plugin_id == plugin && modal.restart_count == restart_count
                         }) {
@@ -377,7 +396,9 @@ impl TetherWindow {
             return !self.plugin_slot_menu_open(PluginSlot::Modal, &modal.plugin_id)
                 && self.close_plugin_modal(window, cx);
         }
-        (!self.plugins.popover_pinned && self.close_plugin_popover(cx))
+        (self.plugins.popover.as_ref().is_some_and(|popover| {
+            !popover.docked && !self.plugin_slot_menu_open(PluginSlot::Popover, &popover.plugin_id)
+        }) && self.dismiss_plugin_popover(cx))
             || (self.open_overlays.contains("plugin-right-panel")
                 && !self.right_panel_menu_open()
                 && self.set_plugin_panel_open(false, cx))

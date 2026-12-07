@@ -11,6 +11,7 @@ MISSING = "未提供"
 SUMMARY = "usage_summary"
 REFRESH = "refresh_accounts"
 GENERIC_LIMIT_LABELS = {"主要额度", "次要额度", "额度窗口"}
+SESSION_PANELS = {"context": "上下文", "cache": "缓存", "perf": "性能"}
 
 
 def notify(event, **params):
@@ -65,7 +66,34 @@ def risk(percent, warn=80, danger=95):
 
 
 def text(value, style="body", tone=None):
-    return {"kind": "text", "value": value, "style": style, "tone": tone}
+    return {"kind": "text", "value": value, "style": style, "tone": tone, "max_lines": 1}
+
+
+def key_value(*items):
+    return {
+        "kind": "key_value",
+        "items": [{"key": label, "value": value} for label, value in items],
+    }
+
+
+def stats(*items):
+    return {
+        "kind": "grid", "columns": 2, "gap": "sm",
+        "children": [{"kind": "stat", **item} for item in items],
+    }
+
+
+def percent_label(percent):
+    return f"{percent:.0f}%" if percent is not None else MISSING
+
+
+def latency(ms):
+    if ms is None:
+        return MISSING
+    if ms < 500:
+        return f"{ms}ms"
+    seconds = f"{ms / 1000:.2f}".rstrip("0").rstrip(".")
+    return f"{seconds}s"
 
 
 def progress(label, value, percent, tone):
@@ -145,107 +173,124 @@ def limit_value(limit):
     return MISSING
 
 
-def session_card(session, warn):
-    usage = (session or {}).get("usage")
-    if not usage or not any(usage.get(key) for key in ("context", "last_turn", "session_total")):
-        return {
-            "kind": "card",
-            "title": "当前会话",
-            "children": [text("执行器尚未提供用量", "caption", "muted")],
-        }
-
+def context_panel(usage, warn):
     used, window, percent = context_values(usage)
-    context = f"{compact(used)} / {compact(window)}"
-    if percent is not None:
-        context += f" ({percent:.0f}%)"
+    context = MISSING
+    if used is not None:
+        context = compact(used)
+        if percent is not None:
+            context += f" / {compact(window)} ({percent_label(percent)})"
+    remaining = max(0, window - used) if percent is not None else None
     turn = usage.get("last_turn") or {}
-    turn_input = normalized_input_tokens(turn)
-    cache = cache_percent(turn)
     total = usage.get("session_total") or {}
-    total_values = {**total, "input_tokens": normalized_input_tokens(total)}
-    return {
-        "kind": "card",
-        "title": "当前会话",
-        "children": [
-            progress("上下文占用", context, percent, risk(percent, warn)),
-            {"kind": "grid", "columns": 2, "children": [
-                {"kind": "stat", "label": "缓存命中率",
-                 "value": f"{cache:.0f}" if cache is not None else MISSING,
-                 "unit": "%" if cache is not None else None,
-                 "tone": "success" if cache is not None and cache >= 50 else None},
-                {"kind": "stat", "label": "本轮输入 / 输出",
-                 "value": f"{compact(turn_input)} / {compact(turn.get('output_tokens'))}"},
-            ]},
-            {"kind": "section", "title": "会话累计 Token", "children": [
-                {"kind": "key_value", "items": [
-                    {"key": label, "value": f"{total_values[key]:,}" if total_values.get(key) is not None else MISSING,
-                     "mono": total_values.get(key) is not None}
-                    for key, label in (("input_tokens", "输入"), ("cached_input_tokens", "缓存命中"),
-                                       ("output_tokens", "输出"), ("reasoning_tokens", "推理"),
-                                       ("total_tokens", "总计"))
-                ]},
-            ]},
-        ],
-    }
+    turn_input, turn_output = normalized_input_tokens(turn), turn.get("output_tokens")
+    turn_value = MISSING
+    if turn_input is not None or turn_output is not None:
+        turn_value = f"{compact(turn_input)} / {compact(turn_output)}"
+    rows = [
+        ("累计输入", compact(normalized_input_tokens(total))),
+        ("累计输出", compact(total.get("output_tokens"))),
+    ]
+    if total.get("reasoning_tokens"):
+        rows.append(("累计推理", compact(total["reasoning_tokens"])))
+    rows.append(("累计总计", compact(total.get("total_tokens"))))
+    return [
+        progress("上下文占用", context, percent, risk(percent, warn)),
+        stats({"label": "剩余空间", "value": compact(remaining)},
+              {"label": "本轮输入 / 输出", "value": turn_value}),
+        key_value(*rows),
+    ]
 
 
-def accounts_card(runners, accounts):
-    sections = []
+def cache_panel(usage):
+    turn = usage.get("last_turn") or {}
+    total = usage.get("session_total") or {}
+    turn_input, cached = normalized_input_tokens(turn), turn.get("cached_input_tokens")
+    percent = cache_percent(turn)
+    missed = turn_input - cached if turn_input is not None and cached is not None else None
+    rows = [("本轮未命中", compact(missed))]
+    if turn.get("cache_write_tokens") is not None:
+        rows.append(("本轮缓存写入", compact(turn["cache_write_tokens"])))
+    rows.extend([
+        ("累计缓存命中", compact(total.get("cached_input_tokens"))),
+        ("累计总输入", compact(normalized_input_tokens(total))),
+    ])
+    return [
+        progress("本轮缓存命中率", percent_label(percent), percent,
+                 "success" if percent is not None and percent >= 50 else "info"),
+        stats({"label": "本轮命中", "value": compact(cached)},
+              {"label": "累计命中率", "value": percent_label(cache_percent(total))}),
+        key_value(*rows),
+    ]
+
+
+def performance_panel(usage):
+    metrics = usage.get("last_turn_metrics") or {}
+    if not any(value is not None for value in metrics.values()):
+        return [text("执行器尚未提供本轮性能指标", "caption", "muted")]
+
+    ttft, tps = metrics.get("ttft_ms"), metrics.get("output_tps")
+    elapsed = latency(metrics.get("duration_ms"))
+    if metrics.get("startup_ms") is not None:
+        elapsed += f" · 启动 {latency(metrics['startup_ms'])}"
+    generation, wait = latency(metrics.get("generation_ms")), latency(metrics.get("tool_and_wait_ms"))
+    breakdown = f"{generation} / {wait}" if generation != MISSING or wait != MISSING else MISSING
+    if metrics.get("tool_calls") is not None:
+        breakdown += f" · {metrics['tool_calls']} 次"
+    rows = [
+        ("首正文 (TTFAT)", latency(metrics.get("first_text_ms"))),
+        ("本轮总耗时", elapsed),
+        ("净生成 / 工具等待", breakdown),
+    ]
+    reasoning, output = metrics.get("reasoning_tokens"), metrics.get("output_tokens")
+    if reasoning is not None and output is not None and output > 0:
+        rows.append(("推理占比", percent_label(100 * reasoning / output)))
+    return [
+        stats(
+            {"label": "TTFT 首响", "value": latency(ttft), "hint": "含思考"},
+            {"label": "输出速率", "value": f"{tps:.1f}" if tps is not None else MISSING,
+             "unit": "tok/s" if tps is not None else None,
+             "hint": f"TPOT {1000 / tps:.0f} ms/tok" if tps and tps > 0 else None},
+        ),
+        key_value(*rows),
+        text("速率已扣除工具与等待耗时", "caption", "muted"),
+    ]
+
+
+def quota_panel(account, limits):
+    state = account.get("state")
+    if state != "ok":
+        status = {
+            "unsupported": MISSING,
+            "signed_out": "未登录",
+            "error": account.get("message") or "获取额度失败",
+        }.get(state, "尚未获取")
+        return [text(status, "caption", "warning" if state == "error" else "muted")]
+
+    plan_label = (account.get("plan") or {}).get("label")
+    items = [key_value(("套餐", plan_label))] if plan_label else []
+    if not limits:
+        return [*items, text(f"额度{MISSING}", "caption", "muted")]
     now = time.time() * 1000
-    for runner_id, runner in runners.items():
-        account = accounts.get(runner_id) or {}
-        state = account.get("state")
-        if state == "ok":
-            plan = account.get("plan") or {}
-            plan_label = plan.get("label")
-            limits = account.get("limits") or []
-            items = []
-            if plan_label or not limits:
-                items.append({"kind": "key_value", "items": [
-                    {"key": "套餐", "value": plan_label or MISSING},
-                ]})
-            if not limits:
-                items.append(text(f"额度{MISSING}", "caption", "muted"))
-            for limit in limits:
-                percent = limit.get("used_percent")
-                items.append(progress(
-                    limit_label(limit), limit_value(limit), percent,
-                    "danger" if limit.get("reached") else risk(percent),
-                ))
-                resets = limit.get("resets_at_ms")
-                if resets is None:
-                    if percent is not None and percent <= 0 and not limit.get("reached"):
-                        reset_label = "尚未使用（未开始计时）"
-                    else:
-                        reset_label = f"重置时间{MISSING}"
-                elif resets > now:
-                    reset_label = f"{duration(math.ceil((resets - now) / 60_000))}后重置"
-                else:
-                    reset_label = "已到重置时间"
-                items.append(text(reset_label, "caption", "muted"))
+    for limit in limits:
+        percent = limit.get("used_percent")
+        resets = limit.get("resets_at_ms")
+        if resets is None:
+            reset_label = f"重置时间{MISSING}"
+            if percent == 0 and not limit.get("reached"):
+                reset_label = "尚未使用（未开始计时）"
+        elif resets > now:
+            reset_label = f"{duration(math.ceil((resets - now) / 60_000))}后重置"
         else:
-            status = {
-                "unsupported": MISSING,
-                "signed_out": "未登录",
-                "error": account.get("message") or "获取额度失败",
-            }.get(state, "尚未获取")
-            items = [text(status, "caption", "warning" if state == "error" else "muted")]
-        sections.append({
-            "kind": "section",
-            "title": runner.get("display_name") or runner_id,
-            "children": items,
+            reset_label = "已到重置时间"
+        items.append({
+            "kind": "column", "gap": "xs", "children": [
+                progress(limit_label(limit), limit_value(limit), percent,
+                         "danger" if limit.get("reached") else risk(percent)),
+                text(reset_label, "caption", "muted"),
+            ],
         })
-    return {
-        "kind": "card",
-        "children": [
-            {"kind": "row", "align": "center", "justify": "between", "wrap": False, "children": [
-                text("执行器套餐与额度", "label"),
-                {"kind": "button", "label": "刷新额度", "action_id": REFRESH,
-                 "icon": "refresh-cw", "icon_only": True, "tone": "ghost", "size": "xs"},
-            ]},
-            *(sections or [{"kind": "empty_state", "title": "暂无执行器"}]),
-        ],
-    }
+    return items
 
 
 class UsagePanel:
@@ -255,6 +300,8 @@ class UsagePanel:
         self.runners = {}
         self.accounts = {}
         self.settings = {}
+        self.popover_visible = False
+        self.page = ("context", None, 0)
 
     def handle(self, event, params):
         if event == "host.init":
@@ -280,11 +327,43 @@ class UsagePanel:
             self.accounts[account["runner_id"]] = account
         elif event == "settings.updated":
             self.settings = params["settings"]
+        elif event == "ui.slot_state":
+            if params["slot"] == "popover":
+                self.popover_visible = params["visible"]
+            return
         elif event == "ui.action":
             action = params["action_id"]
-            if action == REFRESH:
-                session = self.sessions.get(self.active_session_id)
-                runner_ids = [session["runner_id"]] if session else [
+            session = self.sessions.get(self.active_session_id) or {}
+            if action == "open_panel":
+                panel = (params.get("payload") or {}).get("panel")
+                pages = self.pages(session)
+                target = next((page for page in pages if page[0] == panel), None)
+                if target is None:
+                    return
+                if panel == "quota":
+                    runner_id = session.get("runner_id")
+                    account = self.accounts.get(runner_id) or {}
+                    limit = pick_footer_limit(account.get("limits"), session.get("model"))
+                    if limit is not None:
+                        target = next((
+                            page for page, (_, limits) in pages.items()
+                            if page[:2] == ("quota", runner_id)
+                            and any(window is limit for window in limits)
+                        ), target)
+                if self.popover_visible and self.page == target:
+                    notify("ui.set_popover", open=False, action_id=SUMMARY)
+                    return
+                self.page = target
+                self.render()
+                notify("ui.set_popover", open=True, action_id=SUMMARY)
+                return
+            if action in ("page_prev", "page_next"):
+                pages = list(self.pages(session))
+                step = -1 if action == "page_prev" else 1
+                self.page = pages[(pages.index(self.page) + step) % len(pages)]
+            elif action == REFRESH:
+                runner_id = self.page[1] or session.get("runner_id")
+                runner_ids = [runner_id] if runner_id else [
                     runner_id for runner_id, runner in self.runners.items() if runner.get("available")
                 ]
                 if not runner_ids:
@@ -294,23 +373,46 @@ class UsagePanel:
                     notify("core.refresh_account", runner_id=runner_id)
                 notify("app.toast", message="已请求刷新额度", tone="info")
                 return
-            if action != SUMMARY:
+            elif action != SUMMARY:
                 return
         else:
             return
         self.render()
 
+    def pages(self, session):
+        pages = {(panel, None, 0): (title, []) for panel, title in SESSION_PANELS.items()}
+        active_runner = session.get("runner_id")
+        runner_ids = dict.fromkeys(
+            ([active_runner] if active_runner else []) + list(self.runners) + list(self.accounts)
+        )
+        for runner_id in runner_ids:
+            account = self.accounts.get(runner_id) or {}
+            limits = (account.get("limits") or []) if account.get("state") == "ok" else []
+            page_size = 2 if (account.get("plan") or {}).get("label") else 3
+            count = max(1, (len(limits) + page_size - 1) // page_size)
+            name = (self.runners.get(runner_id) or {}).get("display_name") or runner_id
+            for index in range(count):
+                title = f"额度 · {name}"
+                if count > 1:
+                    title += f" ({index + 1}/{count})"
+                start = index * page_size
+                pages["quota", runner_id, index] = (title, limits[start:start + page_size])
+        if not runner_ids:
+            pages["quota", None, 0] = ("额度", [])
+        return pages
+
     def render(self):
-        session = self.sessions.get(self.active_session_id)
-        usage = ((session or {}).get("usage")) or {}
-        account = self.accounts.get((session or {}).get("runner_id")) or {}
+        session = self.sessions.get(self.active_session_id) or {}
+        usage = session.get("usage") or {}
+        account = self.accounts.get(session.get("runner_id")) or {}
         warn = self.settings.get("warn_context_percent", 80)
         items = []
         if self.settings.get("show_footer", True):
-            def item(key, label, icon, tone, tooltip):
+            def item(key, label, icon, tone, tooltip, panel=None):
                 items.append({
                     "id": key, "label": label, "icon": icon, "tone": tone,
-                    "tooltip": tooltip, "action_id": SUMMARY,
+                    "tooltip": tooltip, "action_id": "open_panel",
+                    "popover_trigger": True, "payload": {"panel": panel or key},
                 })
 
             used, window, percent = context_values(usage)
@@ -325,9 +427,19 @@ class UsagePanel:
                 item("cache", f"缓存 {cache:.0f}%", "layers",
                      "success" if cache >= 50 else "info",
                      f"本轮缓存命中 {turn['cached_input_tokens']:,} / {turn_input:,}")
+            metrics = usage.get("last_turn_metrics") or {}
+            tps, ttft = metrics.get("output_tps"), metrics.get("ttft_ms")
+            if self.settings.get("show_perf_capsule", True) and (tps is not None or ttft is not None):
+                rate = f"{tps:.0f} tok/s" if tps is not None else None
+                delay = latency(ttft) if ttft is not None else None
+                item("perf", " · ".join(filter(None, (rate, delay))), "sparkles", "info",
+                     " · ".join(filter(None, (
+                         f"净输出速率 {tps:.1f} tok/s" if rate else None,
+                         f"TTFT 首响 {latency(ttft)}" if delay else None,
+                     ))))
             limits = account.get("limits")
             if account.get("state") == "ok" and limits:
-                limit = pick_footer_limit(limits, (session or {}).get("model"))
+                limit = pick_footer_limit(limits, session.get("model"))
                 label, value = limit_label(limit), limit_value(limit)
                 if len(limits) > 1:
                     tooltip = " · ".join(
@@ -337,19 +449,50 @@ class UsagePanel:
                     tooltip = f"{label}套餐额度 · {value}"
                 item("account", f"{label} {value}", "clock",
                      "danger" if limit.get("reached") else risk(limit.get("used_percent")),
-                     tooltip)
+                     tooltip, panel="quota")
         notify("ui.set_status_items", items=items)
 
-        runners = dict(self.runners)
-        for runner_id in self.accounts:
-            runners.setdefault(runner_id, {})
-        root = {
-            "kind": "column",
-            "gap": "sm",
+        pages = self.pages(session)
+        group, runner_id, _ = self.page
+        if self.page not in pages:
+            first_runner_page = (group, runner_id, 0)
+            self.page = first_runner_page if first_runner_page in pages else next(
+                page for page in pages if page[0] == group
+            )
+        title, limits = pages[self.page]
+        position = list(pages).index(self.page) + 1
+        prev_button = {"kind": "button", "label": "‹", "action_id": "page_prev",
+                       "tone": "ghost", "size": "xs", "tooltip": "上一页"}
+        next_button = {"kind": "button", "label": "›", "action_id": "page_next",
+                       "tone": "ghost", "size": "xs", "tooltip": "下一页"}
+        right = [next_button]
+        if group == "quota":
+            right.insert(0, {"kind": "button", "label": "刷新额度", "action_id": REFRESH,
+                             "icon": "refresh-cw", "icon_only": True, "tone": "ghost", "size": "xs"})
+        header = {
+            "kind": "box", "direction": "row", "align": "center", "gap": "xs",
             "children": [
-                session_card(session, warn),
-                accounts_card(runners, self.accounts),
+                {"kind": "box", "direction": "row", "width": 48, "children": [prev_button]},
+                {"kind": "box", "grow": True, "children": [
+                    {**text(f"{title} · {position}/{len(pages)}", "caption"), "align": "center"},
+                ]},
+                {"kind": "box", "direction": "row", "justify": "end", "gap": "none",
+                 "width": 48, "children": right},
             ],
+        }
+        if group == "quota":
+            runner_id = self.page[1]
+            content = (quota_panel(self.accounts.get(runner_id) or {}, limits)
+                       if runner_id else [text("暂无执行器", "caption", "muted")])
+        elif group == "context":
+            content = context_panel(usage, warn)
+        elif group == "cache":
+            content = cache_panel(usage)
+        else:
+            content = performance_panel(usage)
+
+        root = {
+            "kind": "box", "min_height": 168, "gap": "xs", "children": [header, *content],
         }
         notify("ui.render", slot="popover", root=root)
 

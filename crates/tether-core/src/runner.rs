@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::Instant;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -329,6 +330,7 @@ pub enum ApprovalDecision {
 #[derive(Default)]
 pub struct RunnerControl {
     pub(crate) previous_usage: Option<crate::SessionUsage>,
+    pub(crate) turn_ended_at: OnceLock<Instant>,
     cancellation: CancellationToken,
     steers: Mutex<VecDeque<RunnerSteer>>,
     question: Mutex<Option<(String, mpsc::Sender<UserQuestionResponse>)>>,
@@ -352,6 +354,10 @@ impl RunnerControl {
 
     pub fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
+    }
+
+    pub(crate) fn mark_turn_ended(&self) {
+        self.turn_ended_at.get_or_init(Instant::now);
     }
 
     pub fn push_steer(&self, steer: RunnerSteer) {
@@ -415,7 +421,9 @@ impl RunnerControl {
 /// Runner 在一轮对话中的增量输出。
 #[derive(Debug)]
 pub enum RunnerEvent {
-    UsageUpdated(crate::SessionUsage),
+    /// 执行器已发送本轮请求。
+    TurnDispatched,
+    UsageUpdated(Box<crate::SessionUsage>),
     AccountUpdated(crate::RunnerAccountInfo),
     SteerAccepted(RunnerSteer),
     SteerRejected(RunnerSteer),

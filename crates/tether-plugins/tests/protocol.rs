@@ -507,6 +507,259 @@ fn frame_schema_validates_right_panel_control() {
 }
 
 #[test]
+fn frame_schema_validates_popover_control_and_status_triggers() {
+    use tether_plugins::{ui::SetPopoverParams, StatusItem};
+
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let frames = jsonschema::draft202012::new(&schema).unwrap();
+    for (params, valid) in [
+        (json!({"open": true}), true),
+        (json!({"open": false, "action_id": "summary"}), true),
+        (json!({"action_id": "summary"}), false),
+        (json!({"open": "true"}), false),
+        (json!({"open": true, "action_id": null}), false),
+        (json!({"open": true, "plugin_id": "other"}), false),
+    ] {
+        let frame = json!({"id": "popover", "method": "ui.set_popover", "params": params});
+        assert_eq!(frames.is_valid(&frame), valid, "{params}");
+        let decoded = serde_json::from_value::<SetPopoverParams>(params.clone());
+        assert_eq!(decoded.is_ok(), valid, "{params}");
+        if let Ok(decoded) = decoded {
+            assert_eq!(serde_json::to_value(decoded).unwrap(), params);
+        }
+    }
+    for (trigger, valid) in [
+        (json!(true), true),
+        (json!(false), true),
+        (json!(null), false),
+    ] {
+        let item = json!({"id": "capsule", "label": "摘要", "action_id": "custom", "popover_trigger": trigger});
+        let frame = json!({"event": "ui.set_status_items", "params": {"items": [item]}});
+        assert_eq!(frames.is_valid(&frame), valid);
+        let decoded = serde_json::from_value::<StatusItem>(item);
+        assert_eq!(decoded.is_ok(), valid);
+        if let Ok(decoded) = decoded {
+            assert_eq!(decoded.popover_trigger, trigger == true);
+            assert_eq!(
+                serde_json::to_value(decoded)
+                    .unwrap()
+                    .get("popover_trigger"),
+                (trigger == true).then_some(&trigger)
+            );
+        }
+    }
+    let states = jsonschema::draft202012::new(&json!({
+        "$defs": schema["$defs"],
+        "$ref": "#/$defs/AppState"
+    }))
+    .unwrap();
+    for (popover, valid) in [
+        (Value::Null, true),
+        (
+            json!({"plugin_id": "sample", "action_id": "summary", "mode": "docked"}),
+            true,
+        ),
+        (
+            json!({"plugin_id": "sample", "action_id": "summary", "mode": "docked", "pinned": true}),
+            true,
+        ),
+        (
+            json!({"plugin_id": "sample", "action_id": "summary", "mode": "overlay", "pinned": false}),
+            true,
+        ),
+        (
+            json!({"plugin_id": "sample", "action_id": "summary", "mode": "overlay", "pinned": true}),
+            false,
+        ),
+        (
+            json!({"plugin_id": "sample", "action_id": "summary", "pinned": true}),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            states.is_valid(&json!({"theme": "light", "popover": popover})),
+            valid
+        );
+    }
+}
+
+#[tokio::test]
+async fn popover_route_checks_manifest_and_selects_default_action() {
+    use std::{fs, sync::Arc};
+    use tether_core::{SqliteStore, TetherRuntime};
+    use tether_plugins::{
+        settings::{MemorySecretStore, PluginSettingsStore},
+        BridgeFuture, HostBridge, PluginHost,
+    };
+
+    struct EchoBridge;
+
+    impl HostBridge for EchoBridge {
+        fn call_app(&self, plugin_id: &str, method: &str, params: Value) -> BridgeFuture {
+            let result = json!({"plugin_id": plugin_id, "method": method, "params": params});
+            Box::pin(async move { Ok(result) })
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    for (plugin, slots, actions) in [
+        ("plain", r#"["main_view"]"#, ""),
+        (
+            "card",
+            r#"["main_view", "popover"]"#,
+            r#"
+[[entries.header_actions]]
+id = "refresh"
+mode = "action"
+icon = "refresh"
+label = "刷新"
+[[entries.header_actions]]
+id = "summary"
+mode = "popover"
+icon = "gauge"
+label = "摘要"
+"#,
+        ),
+    ] {
+        let directory = root.path().join(plugin);
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("index.html"), "<html></html>").unwrap();
+        fs::write(
+            directory.join("plugin.toml"),
+            format!(
+                r#"
+protocol_version = 3
+id = "{plugin}"
+name = "{plugin}"
+version = "1"
+entry = "python3 main.py"
+slots = {slots}
+[entries.rail]
+target = "main_view"
+icon = "list"
+label = "测试"
+[webview]
+entry = "index.html"
+{actions}
+"#
+            ),
+        )
+        .unwrap();
+    }
+    let host = PluginHost::discover_in_with_settings_and_bridge(
+        Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap()),
+        [root.path()],
+        PluginSettingsStore::new(
+            root.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+        Arc::new(EchoBridge),
+    );
+    assert!(
+        host.discovery_issues().is_empty(),
+        "{:?}",
+        host.discovery_issues()
+    );
+    for (plugin, params, code) in [
+        ("plain", json!({"open": true}), "forbidden"),
+        (
+            "card",
+            json!({"open": true, "action_id": "refresh"}),
+            "invalid_params",
+        ),
+        (
+            "card",
+            json!({"open": false, "action_id": "missing"}),
+            "invalid_params",
+        ),
+        ("card", json!([true]), "invalid_params"),
+    ] {
+        let error = host
+            .call_webview_rpc(plugin, "ui.set_popover", params)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code);
+    }
+    for (params, expected) in [
+        (
+            json!({"open": true}),
+            json!({"open": true, "action_id": "summary"}),
+        ),
+        (json!({"open": false}), json!({"open": false})),
+    ] {
+        assert_eq!(
+            host.call_webview_rpc("card", "ui.set_popover", params)
+                .await
+                .unwrap(),
+            json!({"plugin_id": "card", "method": "ui.set_popover", "params": expected})
+        );
+    }
+}
+
+#[test]
+fn frame_schema_validates_turn_dispatch_and_metrics() {
+    use tether_core::{SessionUsage, TurnMetrics};
+    use tether_plugins::PluginTurnEvent;
+
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let frames = jsonschema::draft202012::new(&schema).unwrap();
+    let dispatched = json!({"type": "turn_dispatched"});
+    let event = serde_json::from_value::<PluginTurnEvent>(dispatched.clone()).unwrap();
+    assert_eq!(serde_json::to_value(event).unwrap(), dispatched);
+    frames
+        .validate(&json!({"event": "runner.turn_event", "params": {
+            "runner_id": "demo", "session_id": "s", "request_id": "r", "event": dispatched
+        }}))
+        .unwrap();
+
+    let usage = SessionUsage {
+        updated_at_ms: 42,
+        last_turn_metrics: Some(TurnMetrics {
+            ttft_ms: Some(125),
+            first_text_ms: Some(200),
+            duration_ms: Some(1200),
+            generation_ms: Some(1025),
+            tool_and_wait_ms: Some(50),
+            startup_ms: Some(95),
+            output_tps: Some(11.7),
+            output_tokens: Some(12),
+            reasoning_tokens: Some(3),
+            tool_calls: Some(1),
+        }),
+        ..Default::default()
+    };
+    let mut event =
+        json!({"event": "core.usage_updated", "params": {"session_id": "s", "usage": usage}});
+    assert!(frames.is_valid(&event));
+    let metrics = event["params"]["usage"]["last_turn_metrics"]
+        .as_object_mut()
+        .unwrap();
+    assert_eq!(metrics["output_tokens"], 12);
+    assert_eq!(metrics["reasoning_tokens"], 3);
+    metrics.values_mut().for_each(|value| *value = Value::Null);
+    assert!(frames.is_valid(&event));
+    assert_eq!(
+        serde_json::from_value::<SessionUsage>(event["params"]["usage"].clone())
+            .unwrap()
+            .last_turn_metrics,
+        Some(TurnMetrics::default())
+    );
+    event["params"]["usage"]["last_turn_metrics"]["ttft_ms"] = json!(-1);
+    assert!(!frames.is_valid(&event));
+    event["params"]["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("last_turn_metrics");
+    assert!(frames.is_valid(&event));
+}
+
+#[test]
 fn frame_schema_validates_scroll_and_form_extensions() {
     let schema = serde_json::from_str(include_str!(
         "../../../schemas/plugin-protocol-v3.schema.json"

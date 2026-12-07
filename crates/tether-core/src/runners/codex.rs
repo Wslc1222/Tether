@@ -189,6 +189,7 @@ impl AgentRunner for CodexRunner {
             control,
             emit,
         );
+        control.mark_turn_ended();
         // turn/completed 之后关闭 stdin，让 app-server 完成会话收尾。
         process.wait_for_exit(SHUTDOWN_GRACE)?;
         if cancellation.is_cancelled() {
@@ -1041,6 +1042,7 @@ fn drive_server(
             (Some(method), None) => {
                 if let Some(turn) = &mut turn {
                     if let Some(outcome) = turn.on_notification(method, message.params, emit)? {
+                        control.mark_turn_ended();
                         return Ok(outcome);
                     }
                 }
@@ -1060,6 +1062,7 @@ fn drive_server(
                             message["params"]["input"] = json!(items);
                         }
                         send_rpc(&mut input, message)?;
+                        emit(RunnerEvent::TurnDispatched)?;
                         turn.as_mut().unwrap().sent = true;
                     }
                     continue;
@@ -1191,6 +1194,7 @@ fn drive_server(
                             send_rpc(&mut input, commands::skills_request(cwd))?;
                         } else {
                             send_rpc(&mut input, turn_request(request, cwd, &thread_id))?;
+                            emit(RunnerEvent::TurnDispatched)?;
                         }
                         turn = Some(CodexTurn {
                             thread_id,
@@ -1651,7 +1655,7 @@ impl CodexTurn {
                 }
                 if let Ok(update) = serde_json::from_value::<TokenUsageUpdated>(params) {
                     let usage = update.token_usage;
-                    emit(RunnerEvent::UsageUpdated(SessionUsage {
+                    emit(RunnerEvent::UsageUpdated(Box::new(SessionUsage {
                         model: self.model.clone(),
                         context: Some(ContextUsage {
                             used_tokens: usage.last.total_tokens,
@@ -1660,7 +1664,8 @@ impl CodexTurn {
                         last_turn: Some(usage.last.into()),
                         session_total: Some(usage.total.into()),
                         updated_at_ms: now_ms(),
-                    }))?;
+                        last_turn_metrics: None,
+                    })))?;
                 }
                 None
             }
