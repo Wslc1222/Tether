@@ -64,6 +64,10 @@ fn main() {
                 hidden_webview_notifies_only_for_new_incoming_im_bubbles,
             ),
             (
+                "presentation_script_collapses_and_restores_the_dot_shell",
+                webview::tests::presentation_script_collapses_and_restores_the_dot_shell,
+            ),
+            (
                 "embedded_html_clips_and_restores_focus",
                 embed_webview::tests::embedded_html_clips_and_restores_focus,
             ),

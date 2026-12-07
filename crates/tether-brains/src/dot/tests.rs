@@ -32,16 +32,13 @@ fn dot_web_defaults_to_home_with_a_presentation() {
                 Cow::Borrowed("/dots/settings"),
             ]),
             target: Cow::Borrowed("aside.app-shell-left-panel"),
-            content: Cow::Borrowed("main.thread-pane"),
+            content: Cow::Borrowed("main[data-app-shell-main-surface]"),
             required: Cow::Borrowed(&[
-                Cow::Borrowed("#app-shell-sidebar > div > nav"),
-                Cow::Borrowed("#app-shell-sidebar > div > .sidebar-navigation"),
+                Cow::Borrowed("aside.app-shell-left-panel #app-shell-sidebar"),
+                Cow::Borrowed("#app-shell-sidebar nav[data-app-navigation-rail='true']"),
             ]),
-            flush_overlay: Some(Cow::Borrowed(concat!(
-                "aside.app-shell-left-panel ~ div[aria-hidden=true]",
-                "[class*='PageSurface-'][class*='FullHeightPageSurface-']",
-            ))),
-            collapse_variable: Some(Cow::Borrowed("--app-shell-navigation-rail-width")),
+            flush_overlay: None,
+            collapse_variable: Some(Cow::Borrowed("--app-shell-left-panel-width")),
         })
     );
 }

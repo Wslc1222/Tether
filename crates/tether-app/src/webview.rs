@@ -2027,6 +2027,80 @@ pub(crate) mod tests {
         assert!(!css.contains(r"\-\-"));
     }
 
+    #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
+    pub(crate) fn presentation_script_collapses_and_restores_the_dot_shell() {
+        use tether_brains::{BrainAdapter, DotBrainAdapter};
+        use tether_core::{SqliteStore, TetherRuntime};
+
+        const PAGE: &str = r#"<!doctype html><title>dot-shell-ready</title>
+            <style>
+                [data-app-shell-frame] {
+                    --app-shell-animated-left-panel-width: 340px;
+                    --app-shell-left-panel-width: var(--app-shell-animated-left-panel-width);
+                    width: 900px;
+                }
+                [data-app-shell-workspace], .shell-header-controls { display: flex; }
+                .shell-header-controls { padding-left: 16px; }
+                .app-shell-left-panel { width: var(--app-shell-left-panel-width); }
+                main { flex: 1; }
+            </style>
+            <div data-app-shell-frame="true">
+                <div data-app-shell-workspace="true">
+                    <aside class="app-shell-left-panel">
+                        <div id="app-shell-sidebar"><div>
+                            <nav data-app-navigation-rail="true"><div class="sidebar-navigation"></div></nav>
+                            <div class="flex min-h-0 min-w-0 flex-1">
+                                <nav class="sidebar-navigation" role="navigation"></nav>
+                            </div>
+                        </div></div>
+                    </aside>
+                    <main data-app-shell-main-surface>
+                        <header class="shell-header-controls">
+                            <div style="width: var(--app-shell-left-panel-width);"></div>
+                            <button>操作</button>
+                        </header>
+                    </main>
+                </div>
+            </div>"#;
+        const LAYOUT: &str = r#"
+            JSON.stringify([
+                document.querySelector('aside').getBoundingClientRect().width,
+                document.querySelector('main').getBoundingClientRect().width,
+                document.querySelector('header > button').getBoundingClientRect().left -
+                    document.querySelector('header').getBoundingClientRect().left,
+            ])
+        "#;
+
+        let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+        let adapter = DotBrainAdapter::new(std::sync::Arc::new(runtime));
+        let rule = adapter.descriptor().web_presentation.as_ref().unwrap();
+        let url = "https://example.com/dots/home";
+        let (window, _gpui_view, web) = mock_gpui_webview(None, true);
+        let native = web.native.borrow();
+        let view = &native.as_ref().unwrap().view;
+        // SAFETY: 在主线程向非持久化 WebView 加载测试页面。
+        unsafe {
+            view.loadHTMLString_baseURL(&NSString::from_str(PAGE), navigation_url(url).as_deref());
+        }
+        wait_for_webview_title(view, "dot-shell-ready");
+        assert_eq!(evaluate_editor_script(view, LAYOUT), "[340,560,356]");
+
+        for (enabled, expected) in [(true, "[0,900,16]"), (false, "[340,560,356]")] {
+            let script = build_presentation_script(url, rule, enabled, false);
+            evaluate_editor_script(view, &format!("{script}\n'scheduled'"));
+            assert_eq!(evaluate_editor_script(view, LAYOUT), expected);
+        }
+
+        evaluate_editor_script(
+            view,
+            "document.querySelector('nav[role]').remove(); 'closed'",
+        );
+        let script = build_presentation_script(url, rule, true, false);
+        evaluate_editor_script(view, &format!("{script}\n'scheduled'"));
+        assert_eq!(evaluate_editor_script(view, LAYOUT), "[0,900,16]");
+        window.close();
+    }
+
     #[test]
     fn diagnostic_script_reports_structure_without_message_text_and_resamples_after_navigation() {
         let diagnostics = build_diagnostic_script(
