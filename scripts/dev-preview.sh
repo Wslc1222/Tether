@@ -18,6 +18,7 @@ usage() {
   --build, -b                启动前强制重新编译对应版本的 tether-app
   --sandbox <目录>           复用指定沙箱目录（退出时不删除）
   --keep-sandbox             保留自动创建的临时沙箱目录，便于排查数据库与插件状态
+  --use-keychain             使用真实 macOS Keychain（默认使用内存密钥存储）
   --print-env                仅打印解析后的二进制路径与环境变量，不启动窗口
   -h, --help                 显示本帮助
 EOF
@@ -38,6 +39,7 @@ open_plugins=0
 custom_plugins_dir=""
 sandbox_dir=""
 keep_sandbox=0
+use_keychain=0
 print_env=0
 selected_plugins=()
 
@@ -84,6 +86,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --keep-sandbox)
             keep_sandbox=1
+            shift
+            ;;
+        --use-keychain)
+            use_keychain=1
             shift
             ;;
         --print-env)
@@ -235,27 +241,6 @@ db_path="$sandbox_dir/tether.db"
 plugin_settings_path="$sandbox_dir/plugin-settings.json"
 brains_config_path="$sandbox_dir/brains.json"
 
-if [[ $print_env -eq 1 ]]; then
-    printf 'TETHER_BIN=%s\n' "$binary"
-    printf 'TETHER_SANDBOX_DIR=%s\n' "$sandbox_dir"
-    printf 'TETHER_PLUGINS_DIR=%s\n' "$plugins_dir"
-    printf 'TETHER_DB_PATH=%s\n' "$db_path"
-    printf 'TETHER_PLUGIN_SETTINGS_PATH=%s\n' "$plugin_settings_path"
-    printf 'TETHER_BRAINS_CONFIG_PATH=%s\n' "$brains_config_path"
-    printf 'TETHER_INITIAL_VIEW=%s\n' "$initial_view"
-    if [[ $open_plugins -eq 1 ]]; then
-        printf 'TETHER_OPEN_PLUGINS=1\n'
-    fi
-    exit 0
-fi
-
-printf '[dev-preview] 二进制: %s\n' "$binary" >&2
-printf '[dev-preview] 插件目录: %s\n' "$plugins_dir" >&2
-printf '[dev-preview] 沙箱目录: %s\n' "$sandbox_dir" >&2
-if [[ -z "$build_target" ]]; then
-    printf '[dev-preview] 提示: 已复用现有二进制（改动 Rust 代码后请加 --build 重新编译）\n' >&2
-fi
-
 env_args=(
     "TETHER_PLUGINS_DIR=$plugins_dir"
     "TETHER_DB_PATH=$db_path"
@@ -265,6 +250,25 @@ env_args=(
 )
 if [[ $open_plugins -eq 1 ]]; then
     env_args+=("TETHER_OPEN_PLUGINS=1")
+fi
+if [[ $use_keychain -eq 1 ]]; then
+    unset TETHER_SECRET_STORE
+else
+    env_args+=("TETHER_SECRET_STORE=memory")
+fi
+
+if [[ $print_env -eq 1 ]]; then
+    printf 'TETHER_BIN=%s\n' "$binary"
+    printf 'TETHER_SANDBOX_DIR=%s\n' "$sandbox_dir"
+    printf '%s\n' "${env_args[@]}"
+    exit 0
+fi
+
+printf '[dev-preview] 二进制: %s\n' "$binary" >&2
+printf '[dev-preview] 插件目录: %s\n' "$plugins_dir" >&2
+printf '[dev-preview] 沙箱目录: %s\n' "$sandbox_dir" >&2
+if [[ -z "$build_target" ]]; then
+    printf '[dev-preview] 提示: 已复用现有二进制（改动 Rust 代码后请加 --build 重新编译）\n' >&2
 fi
 
 if [[ $auto_sandbox -eq 1 && $keep_sandbox -eq 0 ]]; then

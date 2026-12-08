@@ -65,6 +65,7 @@
      - 加载仓库全部插件并直达插件页：`./scripts/dev-preview.sh --view plugins`
      - 改动了 Rust 代码时加 `--build` 重新编译：`./scripts/dev-preview.sh --build --plugin <插件名或目录> --open-plugins`
      - 需要跨重启验证持久化状态时加 `--sandbox /tmp/tether-qa`（否则退出自动清理临时目录）
+   - 预览默认使用内存密钥存储隔离 macOS Keychain，密钥仅在当前进程中有效。需要实测真实钥匙串时可加 `--use-keychain`。
    - 默认会直接复用本机最新的 `target/release/tether-app` 或 `target/debug/tether-app`；**只改 `plugins/` 下的插件脚本时无需重新编译 Rust**。
    - 窗口启动后，可配合本机桌面观察/操作工具（如 Peekaboo 截图与点击）核对真实布局、文本截断、主题对比度与交互反馈，验收完成后结束该预览进程。
 3. **控制 Rust 编译缓存体积**

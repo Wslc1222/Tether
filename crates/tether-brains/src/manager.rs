@@ -285,11 +285,14 @@ impl BrainManager {
             Arc::new(DotBrainAdapter::new(runtime.clone())),
             Arc::new(GrokBrainAdapter::new(runtime)),
         ];
-        Self::open(
-            Self::default_config_path()?,
-            Arc::new(MacOsKeychainStore),
-            adapters,
-        )
+        let secrets: Arc<dyn SecretStore> = if env::var("TETHER_SECRET_STORE")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("memory"))
+        {
+            Arc::new(crate::MemorySecretStore::default())
+        } else {
+            Arc::new(MacOsKeychainStore)
+        };
+        Self::open(Self::default_config_path()?, secrets, adapters)
     }
 
     pub fn default_config_path() -> Result<PathBuf, BrainError> {
@@ -814,6 +817,7 @@ mod tests {
                     "manager::tests::open_default_exposes_dot_and_grok",
                 ])
                 .env(ISOLATED, "1")
+                .env("TETHER_SECRET_STORE", "memory")
                 .env(
                     "TETHER_BRAINS_CONFIG_PATH",
                     directory.path().join("brains.json"),
@@ -830,7 +834,23 @@ mod tests {
             return;
         }
         let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
-        let manager = BrainManager::open_default(runtime).unwrap();
+        let manager = BrainManager::open_default(runtime.clone()).unwrap();
+        let account = manager.config_path.to_string_lossy();
+        let secret = "preview-test-credential";
+        manager.secrets.set(&account, secret).unwrap();
+        assert_eq!(
+            manager.secrets.get(&account).unwrap().as_deref(),
+            Some(secret)
+        );
+        assert!(!manager.config_path.exists());
+        let reopened_secret = BrainManager::open_default(runtime)
+            .unwrap()
+            .secrets
+            .get(&account)
+            .unwrap();
+        manager.secrets.delete(&account).unwrap();
+        assert_eq!(manager.secrets.get(&account).unwrap(), None);
+        assert_eq!(reopened_secret, None);
         let descriptors = manager.descriptors();
         assert_eq!(
             descriptors

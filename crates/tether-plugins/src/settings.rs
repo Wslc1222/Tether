@@ -138,7 +138,13 @@ pub struct PluginSettingsStore {
 
 impl Default for PluginSettingsStore {
     fn default() -> Self {
-        let secrets = Arc::new(MacOsKeychainStore);
+        let secrets: Arc<dyn PluginSecretStore> = if env::var("TETHER_SECRET_STORE")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("memory"))
+        {
+            Arc::new(MemorySecretStore::default())
+        } else {
+            Arc::new(MacOsKeychainStore)
+        };
         if let Some(path) =
             env::var_os("TETHER_PLUGIN_SETTINGS_PATH").filter(|path| !path.is_empty())
         {
@@ -418,4 +424,64 @@ pub(crate) fn visible_settings(manifest: &PluginManifest, effective: &Settings) 
         );
     }
     visible
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_settings_keep_preview_secrets_in_memory() {
+        const ISOLATED: &str = "TETHER_TEST_PLUGIN_SECRETS_ISOLATED";
+        if env::var_os(ISOLATED).is_none() {
+            let directory = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "settings::tests::default_settings_keep_preview_secrets_in_memory",
+                ])
+                .env(ISOLATED, "1")
+                .env("TETHER_SECRET_STORE", " \tMeMoRy ")
+                .env(
+                    "TETHER_PLUGIN_SETTINGS_PATH",
+                    directory.path().join("plugin-settings.json"),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let store = PluginSettingsStore::default();
+        let plugin = store
+            .path
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let secret = "preview-test-credential";
+        store.runtime_secret_set(plugin, "token", secret).unwrap();
+        assert_eq!(
+            store
+                .runtime_secret_get(plugin, "token")
+                .unwrap()
+                .as_deref(),
+            Some(secret)
+        );
+        assert!(!fs::read_to_string(&store.path).unwrap().contains(secret));
+        let reopened_secret = PluginSettingsStore::default()
+            .runtime_secret_get(plugin, "token")
+            .unwrap();
+        store.runtime_secret_delete(plugin, "token").unwrap();
+        assert_eq!(store.runtime_secret_get(plugin, "token").unwrap(), None);
+        assert_eq!(reopened_secret, None);
+    }
 }
