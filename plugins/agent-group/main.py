@@ -9,7 +9,7 @@ import time
 
 import mcp
 import ui
-from orchestrator import Orchestrator
+from orchestrator import STREAM_FLUSH_INTERVAL, Orchestrator
 from store import (
     MEMBER_CONFIG_FIELDS, MEMBER_PERMISSION_MODES, MEMBER_SELECTION_FIELDS, OPEN_RUNS, Store, execution_key,
     execution_name, same_member_selection,
@@ -76,6 +76,7 @@ class AgentGroupPlugin:
         self.member_filter = None
         self.expanded_messages = set()
         self.needs_render = False
+        self.dirty_slots = {"main_view", "right_panel"}
         self.render_requests = 0
         self.patch_ids = set()
         self.next_patch_at = 0.0
@@ -114,7 +115,6 @@ class AgentGroupPlugin:
         self.workspaces = {item["id"]: item for item in snapshot["workspaces"]}
         self.runners = {item["id"]: item for item in snapshot["runners"]}
         self.orchestrator = Orchestrator(self)
-        self.next_watchdog_at = self.clock() + WATCHDOG_INTERVAL
         groups = self.store.list_groups()
         self.group_id = groups[0]["id"] if groups else None
         self.update_app(params.get("app", {}))
@@ -136,9 +136,10 @@ class AgentGroupPlugin:
     def group_changed(self, group_id=None):
         # 侧栏也反映未读和后台接力状态。
         self.needs_render = True
+        self.dirty_slots.update(("main_view", "right_panel"))
 
     def message_changed(self, group_id, message_id):
-        if group_id == self.group_id and message_id in self.displayed:
+        if self.visible and group_id == self.group_id and message_id in self.displayed:
             self.patch_ids.add(message_id)
 
     def received(self, group_id):
@@ -167,10 +168,17 @@ class AgentGroupPlugin:
             self.set_visible(state["active_view"] == "plugin:agent-group")
 
     def set_visible(self, visible):
+        if visible == self.visible:
+            return
         self.visible = visible
         if visible and self.group_id:
             self.store.mark_read(self.group_id)
             self.group_changed()
+        self.dirty_slots.add("main_view")
+        if not visible:
+            self.patch_ids.clear()
+            self.displayed.clear()
+            self.composer_actions_dirty = False
 
     def _reset_history_view(self):
         self.before_id = None
@@ -218,35 +226,20 @@ class AgentGroupPlugin:
         self, group_id, *, after_id=0, before_id=None, limit=PAGE_SIZE,
         remaining_bytes=PAGE_CONTENT_BYTES, allow_empty=False, message_filter=None,
     ):
-        if message_filter:
-            predicate, params = message_filter
-            where = f"group_id = ? AND id > ? AND ({predicate})"
-            query_params = (group_id, after_id, *params)
-            cursor = " AND id < ?" if before_id is not None else ""
-            page_params = (*query_params, before_id) if cursor else query_params
-            page = self.store._many(
-                f"SELECT * FROM group_messages WHERE {where}{cursor} ORDER BY id DESC LIMIT ?",
-                (*page_params, limit),
-            )[::-1]
-        else:
-            page = self.store.list_messages(
-                group_id, after_id=after_id, before_id=before_id, limit=limit, latest=True,
-            )
+        page = self.store.list_messages(
+            group_id, after_id=after_id, before_id=before_id, limit=limit, latest=True,
+            message_filter=message_filter,
+        )
         messages, byte_capped, remaining_bytes = self._slice_page(
             page, remaining_bytes=remaining_bytes, allow_empty=allow_empty,
         )
         oldest_id = messages[0]["id"] if messages else before_id
         earlier_count = 0
         if oldest_id is not None:
-            if message_filter:
-                earlier_count = self.store.connection.execute(
-                    f"SELECT count(*) FROM group_messages WHERE {where} AND id < ?",
-                    (*query_params, oldest_id),
-                ).fetchone()[0]
-            else:
-                earlier_count = self.store.count_messages(
-                    group_id, after_id=after_id, before_id=oldest_id, include_system=False,
-                )
+            earlier_count = self.store.count_messages(
+                group_id, after_id=after_id, before_id=oldest_id,
+                include_system=message_filter is not None, message_filter=message_filter,
+            )
         return messages, earlier_count, byte_capped, remaining_bytes
 
     def _composer_target(self, group, members_by_id, reply_to):
@@ -269,17 +262,15 @@ class AgentGroupPlugin:
             "model": session.get("model"),
         }
 
-    def render_views(self):
-        groups = self.store.list_groups()
-        active_ids = {run["group_id"] for run in self.store.list_runs(statuses=OPEN_RUNS)}
-        active_ids.update(turn.group_id for turn in self.orchestrator.turns.values() if not turn.cancelled)
-        pending_control = any(self.orchestrator.controls_for_group(group["id"]) for group in groups)
-        badge = {"target": "rail", "count": 0, "dot": False}
-        if self.settings["show_rail_badge"]:
-            badge["count"] = sum(group["unread_count"] for group in groups)
-            badge["dot"] = pending_control
-        group = self.store.get_group(self.group_id) if self.group_id else None
-        members, executions, member_states, token_total = [], [], {}, None
+    def render_views(self, sidebar):
+        main_visible = self.visible and "main_view" in self.dirty_slots
+        panel_visible = self.right_panel_visible and "right_panel" in self.dirty_slots
+        if sidebar or main_visible:
+            groups = self.store.list_groups()
+            active_ids = {run["group_id"] for run in self.store.list_runs(statuses=OPEN_RUNS)}
+            active_ids.update(turn.group_id for turn in self.orchestrator.turns.values() if not turn.cancelled)
+        group = self.store.get_group(self.group_id) if self.group_id and (main_visible or panel_visible) else None
+        members, executions, member_states = [], [], {}
         if group:
             members = self.store.list_members(self.group_id)
             topic_start = group["topic_start_msg_id"]
@@ -288,6 +279,7 @@ class AgentGroupPlugin:
                 execution_key(member["id"], member.get("instance_slot")): self.orchestrator.member_state(member)
                 for member in executions
             }
+        if main_visible and group:
             members_by_id = {member["id"]: member for member in members}
             if self.member_filter:
                 member_id, slot = self.member_filter
@@ -346,15 +338,9 @@ class AgentGroupPlugin:
             pinned_streaming = []
             if self.before_id is None:
                 page_ids = {message["id"] for message in messages}
-                if message_filter:
-                    predicate, params = message_filter
-                    streaming = self.store._many(
-                        f"""SELECT * FROM group_messages WHERE group_id = ? AND id > ?
-                            AND status = 'streaming' AND ({predicate}) ORDER BY id""",
-                        (self.group_id, topic_start, *params),
-                    )
-                else:
-                    streaming = self.store.list_streaming_messages(self.group_id, after_id=topic_start)
+                streaming = self.store.list_streaming_messages(
+                    self.group_id, after_id=topic_start, message_filter=message_filter,
+                )
                 pinned_streaming, _, remaining = self._slice_page(
                     [message for message in streaming if message["id"] not in page_ids],
                     remaining_bytes=remaining, allow_empty=True,
@@ -442,7 +428,6 @@ class AgentGroupPlugin:
             )
             controls = self.orchestrator.controls_for_group(self.group_id)
             self.control_index %= len(controls) or 1
-            token_total = self.orchestrator.group_token_total(self.group_id)
             main = ui.build_main_view(
                 group, members, [self.display_message(message) for message in messages],
                 workspace_name=self.workspaces.get(group["workspace_id"], {}).get("name", ""),
@@ -460,25 +445,34 @@ class AgentGroupPlugin:
                 view_mode=self.view_mode, member_filter=self.member_filter, activity=activity, queue_items=queue_items,
                 pinned_streaming=[self.display_message(message) for message in pinned_streaming],
             )
-        else:
+        elif main_visible:
             self.displayed.clear()
             main = ui.build_main_view(None)
 
-        templates = self.store.list_member_templates()
-        panel = ui.build_right_panel(
-            group, members, workspaces=self.workspaces, runners=self.runners,
-            member_states=member_states, tab=self.panel_tab, member_form=self.panel_member_form,
-            group_settings=self.panel_group_settings, revision=self.panel_revision,
-            token_total=token_total, context_warn_percent=self.settings["context_warn_percent"],
-            executions=executions, templates=templates,
-        )
-
-        sidebar = ui.build_left_sidebar(groups, self.workspaces, self.group_id, active_ids, len(templates))
-        self.send_render("ui.set_badge", badge)
-        self.send_render("ui.render", {"slot": "left_sidebar", "root": sidebar})
-        self.send_render("ui.render", {"slot": "main_view", "root": main})
-        self.send_render("ui.render", {"slot": "right_panel", "root": panel})
-        if self.modal_open:
+        templates = self.store.list_member_templates() if sidebar or panel_visible or self.modal_open else []
+        if sidebar:
+            badge = {"target": "rail", "count": 0, "dot": False}
+            if self.settings["show_rail_badge"]:
+                badge["count"] = sum(group["unread_count"] for group in groups)
+                badge["dot"] = any(self.orchestrator.controls_for_group(group["id"]) for group in groups)
+            self.send_render("ui.set_badge", badge)
+            root = ui.build_left_sidebar(groups, self.workspaces, self.group_id, active_ids, len(templates))
+            self.send_render("ui.render", {"slot": "left_sidebar", "root": root})
+        if main_visible:
+            self.send_render("ui.render", {"slot": "main_view", "root": main})
+            self.dirty_slots.remove("main_view")
+        if panel_visible:
+            panel = ui.build_right_panel(
+                group, members, workspaces=self.workspaces, runners=self.runners,
+                member_states=member_states, tab=self.panel_tab, member_form=self.panel_member_form,
+                group_settings=self.panel_group_settings, revision=self.panel_revision,
+                token_total=self.orchestrator.group_token_total(self.group_id) if group else None,
+                context_warn_percent=self.settings["context_warn_percent"],
+                executions=executions, templates=templates,
+            )
+            self.send_render("ui.render", {"slot": "right_panel", "root": panel})
+            self.dirty_slots.remove("right_panel")
+        if sidebar and self.modal_open:
             modal = ui.build_templates_modal(templates, self.runners, self.modal_template_form, self.modal_revision)
             self.send_render("ui.render", {"slot": "modal", "root": modal})
 
@@ -498,11 +492,16 @@ class AgentGroupPlugin:
     def flush_render(self):
         if self.render_requests:
             return
-        if self.needs_render:
+        refresh_main = self.visible and "main_view" in self.dirty_slots
+        refresh_panel = self.right_panel_visible and "right_panel" in self.dirty_slots
+        if self.needs_render or refresh_main or refresh_panel:
+            sidebar = self.needs_render
             self.needs_render = False
-            self.patch_ids.clear()
-            self.composer_actions_dirty = False
-            self.render_views()
+            if refresh_main:
+                self.patch_ids.clear()
+                self.composer_actions_dirty = False
+            self.render_views(sidebar)
+        if self.render_requests or not self.visible:
             return
         if self.composer_actions_dirty:
             self.composer_actions_dirty = False
@@ -532,21 +531,46 @@ class AgentGroupPlugin:
 
     def wait_seconds(self):
         deadlines = []
-        if not self.render_requests and self.composer_actions_dirty:
+        if self.visible and not self.render_requests and self.composer_actions_dirty:
             return 0.0
         if not self.render_requests and self.patch_ids:
             deadlines.append(self.next_patch_at)
         if self.next_watchdog_at is not None:
             deadlines.append(self.next_watchdog_at)
-        if self.store and (deadline := self.orchestrator.next_dispatch_deadline()) is not None:
-            deadlines.append(deadline)
+        if self.store:
+            if (deadline := self.orchestrator.next_dispatch_deadline()) is not None:
+                deadlines.append(deadline)
+            if self.orchestrator.next_stream_flush_at is not None:
+                deadlines.append(self.orchestrator.next_stream_flush_at)
         return max(0.0, min(deadlines) - self.clock()) if deadlines else None
 
     def poll_watchdog(self):
         now = self.clock()
-        if self.store:
-            self.orchestrator.expire_dispatches(now)
-        if self.next_watchdog_at is not None and now >= self.next_watchdog_at:
+        if not self.store:
+            return
+        self.orchestrator.expire_dispatches(now)
+        deadline = self.orchestrator.next_stream_flush_at
+        if deadline is not None and now >= deadline:
+            try:
+                self.store.flush_message_deltas()
+            except sqlite3.OperationalError as error:
+                code = getattr(error, "sqlite_errorcode", None)
+                if code is None:
+                    # Python 3.10 的 sqlite3 异常只提供错误消息。
+                    locked = str(error).startswith(("database is locked", "database table is locked",
+                                                    "database schema is locked"))
+                else:
+                    locked = (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                if not locked:
+                    raise
+                self.orchestrator.next_stream_flush_at = self.clock() + STREAM_FLUSH_INTERVAL
+            else:
+                self.orchestrator.next_stream_flush_at = None
+        if not any(turn.started and not turn.cancelled for turn in self.orchestrator.turns.values()):
+            self.next_watchdog_at = None
+        elif self.next_watchdog_at is None:
+            self.next_watchdog_at = now + WATCHDOG_INTERVAL
+        elif now >= self.next_watchdog_at:
             self.next_watchdog_at = now + WATCHDOG_INTERVAL
             self.orchestrator.check_watchdog()
 
@@ -1134,6 +1158,8 @@ class AgentGroupPlugin:
 
         event = frame.get("event")
         if event == "host.shutdown":
+            if self.store:
+                self.store.flush_message_deltas()
             return False
         if event == "host.init":
             self.initialize(params)
@@ -1147,7 +1173,9 @@ class AgentGroupPlugin:
                 if params["slot"] == "main_view":
                     self.set_visible(params["visible"])
                 elif params["slot"] == "right_panel":
-                    self.right_panel_visible = params["visible"]
+                    if self.right_panel_visible != params["visible"]:
+                        self.right_panel_visible = params["visible"]
+                        self.dirty_slots.add("right_panel")
                 elif params["slot"] == "modal" and not params["visible"]:
                     self.modal_open = False
                     self.modal_template_form = None

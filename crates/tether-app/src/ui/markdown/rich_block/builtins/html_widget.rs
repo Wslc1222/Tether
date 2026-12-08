@@ -1,16 +1,17 @@
 use std::{cell::RefCell, fs::File, io::Read, sync::LazyLock};
 
-use gpui_kit::{div, px, App, IntoElement, ParentElement, SharedString, Styled, Window};
+use gpui_kit::{div, px, App, EntityId, IntoElement, ParentElement, SharedString, Styled, Window};
 use regex::Regex;
 use url::Url;
 
 use super::super::{RichBlockInput, RichBlockRender, RichBlockRenderer};
-use crate::ui::markdown::EmbedReference;
+use crate::ui::markdown::{EmbedReference, RenderCache};
 
 const MAX_HTML_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(super) struct HtmlWidgetRenderer;
 
+#[derive(Clone)]
 struct WidgetDocument {
     language: SharedString,
     source: SharedString,
@@ -31,26 +32,33 @@ impl RichBlockRenderer for HtmlWidgetRenderer {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<RichBlockRender> {
-        let state =
-            window.use_keyed_state(("html-widget-document", input.block_key), cx, |_, _| {
-                RefCell::new(None::<WidgetDocument>)
-            });
-        let mut cached = state.read(cx).borrow_mut();
-        if cached.as_ref().is_none_or(|cached| {
-            cached.source.as_ref() != input.code || cached.language.as_ref() != input.language
-        }) {
+        thread_local! {
+            static DOCUMENTS: RefCell<RenderCache<EntityId, WidgetDocument>> =
+                RefCell::new(RenderCache::new(32, 16 * 1024 * 1024));
+        }
+        // 缓存按卡片的挂载实例区分，重新打开本地文件时可读取更新后的内容。
+        let mount =
+            window.use_keyed_state(("html-widget-document", input.block_key), cx, |_, _| ());
+        let WidgetDocument { html, title, .. } = DOCUMENTS.with_borrow_mut(|documents| {
+            let key = mount.entity_id();
+            if let Some(document) = documents.get_mut(&key) {
+                if document.source.as_ref() == input.code
+                    && document.language.as_ref() == input.language
+                {
+                    return Some(document.clone());
+                }
+            }
             let (html, title) = widget_source(input.language, input.code)?;
-            *cached = Some(WidgetDocument {
+            let bytes = html.len() + title.len() + input.code.len() + input.language.len();
+            let document = WidgetDocument {
                 language: input.language.into(),
                 source: input.code.into(),
                 html,
                 title,
-            });
-        }
-        let document = cached.as_ref()?;
-        let html = document.html.clone();
-        let title = document.title.clone();
-        drop(cached);
+            };
+            documents.insert(key, document.clone(), bytes);
+            Some(document)
+        })?;
 
         #[cfg(target_os = "macos")]
         if let Some(root) = window
@@ -186,7 +194,7 @@ fn widget_title(html: &str) -> SharedString {
             r#"|<title(?:\s+(?:[^"'>]|"[^"]*"|'[^']*')*)?>(?<title>.*?)</title\s*>"#,
             r#"|<h[12](?:\s+(?:[^"'>]|"[^"]*"|'[^']*')*)?>(?<heading>.*?)</h[12]\s*>"#,
         ))
-            .expect("HTML 标题语法有效")
+        .expect("HTML 标题语法有效")
     });
     static HEADING_TAGS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?is)<!--.*?-->|</?[a-z](?:[^"'>]|"[^"]*"|'[^']*')*>"#)

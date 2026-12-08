@@ -10,7 +10,7 @@ mod tests;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{btree_map::Entry, BTreeMap, HashMap},
+    collections::{btree_map::Entry, BTreeMap, HashMap, HashSet},
     io,
     ops::Range,
     rc::Rc,
@@ -35,7 +35,7 @@ use gpui_kit::{
         switch::Switch,
         tab::{Tab, TabBar},
         tooltip::Tooltip,
-        ActiveTheme, Disableable, Icon, IconName, Sizable,
+        ActiveTheme, Disableable, Icon, IconName, Sizable, Size,
     },
     prelude::FluentBuilder as _,
     *,
@@ -56,6 +56,7 @@ use crate::{
 
 use super::{
     icon_button,
+    markdown::RenderCache,
     model_picker::{ModelPicker, PickerState},
     new_session::DraftOptions,
     palette::Palette,
@@ -156,8 +157,12 @@ impl Render for PluginDragPreview {
     }
 }
 
+const PLUGIN_BLOCK_CACHE_CAPACITY: usize = 256;
+const RETAINED_WIDGETS_PER_KIND: usize = 128;
+type PluginBlock = (String, String, Option<tether_plugins::RichBlockOutput>);
+
 struct PluginCard {
-    blocks: HashMap<u64, (String, String, Option<tether_plugins::RichBlockOutput>)>,
+    blocks: RenderCache<u64, PluginBlock>,
     startup_enabled: bool,
     snapshot: Arc<PluginSnapshot>,
     widgets: BTreeMap<Surface, PluginWidgets>,
@@ -178,6 +183,22 @@ struct PluginWidgets {
     model_pickers: HashMap<SharedString, PluginModelPicker>,
     switches: HashMap<SharedString, (String, bool, bool)>,
     checkboxes: HashMap<SharedString, (String, bool, bool)>,
+    spinners: HashMap<SharedString, (PluginSpinner, Entity<PluginSpinner>)>,
+    rendered_widgets: HashSet<SharedString>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PluginSpinner {
+    size: Size,
+    color: Option<Hsla>,
+}
+
+impl Render for PluginSpinner {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Spinner::new()
+            .with_size(self.size)
+            .when_some(self.color, Spinner::color)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -915,14 +936,18 @@ slots = ["right_panel"]
         let surface = Surface::Block(key);
         if card
             .blocks
-            .get(&key)
+            .get_mut(&key)
             .is_none_or(|(lang, source, _)| lang != language || source != code)
         {
             let worker = self.plugins.worker.as_ref()?;
             let (id, lang, code) = (plugin.clone(), language.to_owned(), code.to_owned());
             let receive = worker.render_rich_block(id.clone(), lang.clone(), code.clone());
-            card.blocks.insert(key, (lang.clone(), code.clone(), None));
-            card.widgets.remove(&surface);
+            for (evicted, _) in card
+                .blocks
+                .insert(key, (lang.clone(), code.clone(), None), 0)
+            {
+                card.widgets.remove(&Surface::Block(evicted));
+            }
             cx.spawn(async move |view, cx| {
                 if let Ok(Ok(output)) = receive.await {
                     let _ = view.update(cx, |view, cx| {
@@ -943,7 +968,7 @@ slots = ["right_panel"]
             .detach();
             return None;
         }
-        let output = card.blocks.get(&key)?.2.as_ref()?;
+        let output = card.blocks.get_mut(&key)?.2.as_ref()?;
         let tree = PluginRenderer {
             plugin,
             slot: surface,
@@ -1148,7 +1173,7 @@ impl PluginsState {
                 Entry::Vacant(entry) => {
                     entry.insert(PluginCard {
                         startup_enabled: snapshot.enabled,
-                        blocks: HashMap::new(),
+                        blocks: RenderCache::new(PLUGIN_BLOCK_CACHE_CAPACITY, usize::MAX),
                         snapshot,
                         widgets: BTreeMap::new(),
                         popover_triggers: self.popover_triggers.clone(),
@@ -1259,7 +1284,33 @@ struct PluginRenderer<'a, 'cx> {
 impl PluginRenderer<'_, '_> {
     fn root(&mut self, node: &UiNode) -> AnyElement {
         self.widgets.rendered_inputs.clear();
-        self.node(node, "root".into(), false)
+        self.widgets.rendered_widgets.clear();
+        let tree = self.node(node, "root".into(), false);
+        let rendered = &self.widgets.rendered_widgets;
+        // 保留临时隐藏的字段（例如折叠区或标签页），并在动态列表积累旧键时回收。
+        // 当前树中的控件一直保留，包括大列表中的文本编辑状态。
+        macro_rules! prune {
+            ($($field:ident),+ $(,)?) => {
+                $(if self.widgets.$field.len() > RETAINED_WIDGETS_PER_KIND {
+                    self.widgets.$field.retain(|key, _| rendered.contains(key));
+                })+
+            };
+        }
+        prune!(
+            inputs,
+            tabs,
+            expanded,
+            scrolls,
+            textareas,
+            selects,
+            model_pickers,
+            switches,
+            checkboxes
+        );
+        self.widgets
+            .spinners
+            .retain(|key, _| rendered.contains(key));
+        tree
     }
 
     fn node(&mut self, node: &UiNode, path: SharedString, stretch_height: bool) -> AnyElement {
@@ -1277,6 +1328,21 @@ impl PluginRenderer<'_, '_> {
         } else {
             path
         };
+        if matches!(
+            node,
+            UiNode::Input { .. }
+                | UiNode::Textarea { .. }
+                | UiNode::Tabs { .. }
+                | UiNode::Collapsible { .. }
+                | UiNode::Scroll { .. }
+                | UiNode::Select { .. }
+                | UiNode::ModelPicker { .. }
+                | UiNode::Switch { .. }
+                | UiNode::Checkbox { .. }
+                | UiNode::Spinner { .. }
+        ) {
+            self.widgets.rendered_widgets.insert(path.clone());
+        }
         match node {
             UiNode::Box { .. } => self.render_box(node, path, stretch_height),
             UiNode::Row { .. } | UiNode::Column { .. } => {
@@ -2810,22 +2876,34 @@ impl PluginRenderer<'_, '_> {
             UiNode::Spinner {
                 label, tone, size, ..
             } => {
-                let mut spinner = Spinner::new();
-                if let Some(color) = tone_color(tone.as_deref(), self.cx) {
-                    spinner = spinner.color(color);
-                }
-                let spinner = match size.as_deref() {
-                    Some("xs") => spinner.xsmall(),
-                    Some("lg") => spinner.large(),
-                    Some("md") => spinner,
-                    _ => spinner.small(),
+                let settings = PluginSpinner {
+                    color: tone_color(tone.as_deref(), self.cx),
+                    size: match size.as_deref() {
+                        Some("xs") => Size::XSmall,
+                        Some("lg") => Size::Large,
+                        Some("md") => Size::Medium,
+                        _ => Size::Small,
+                    },
                 };
+                // GPUI 将下一帧通知交给当前 View。标签和其他插件节点留在父视图。
+                let (current, spinner) = self
+                    .widgets
+                    .spinners
+                    .entry(path.clone())
+                    .or_insert_with(|| (settings, self.cx.new(|_| settings)));
+                if *current != settings {
+                    *current = settings;
+                    spinner.update(self.cx, |view, cx| {
+                        *view = settings;
+                        cx.notify();
+                    });
+                }
                 h_flex()
                     .id(path)
                     .debug_selector(|| "plugin-node:spinner".into())
                     .items_center()
                     .gap_1p5()
-                    .child(spinner)
+                    .child(spinner.clone())
                     .children(label.as_ref().map(|text| {
                         Label::new(text.clone())
                             .text_xs()

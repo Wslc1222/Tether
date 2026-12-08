@@ -27,25 +27,40 @@
         }
     }
 
-    let scheduled = false;
-    function schedule() {
-        if (scheduled) return;
-        scheduled = true;
+    let timer = null;
+    let syncPending = false;
+    function sync(force = false) {
+        if ((document.hidden && !force) || syncPending) return;
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+        syncPending = true;
         queueMicrotask(() => {
-            scheduled = false;
-            apply();
+            syncPending = false;
+            if (!document.hidden || force) apply();
         });
+    }
+
+    function schedule() {
+        if (document.hidden || syncPending || timer !== null) return;
+        timer = setTimeout(() => {
+            timer = null;
+            sync();
+        }, 80);
     }
 
     new MutationObserver(schedule).observe(document, {
         childList: true,
+        characterData: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["style"],
+        attributeFilter: ["style", "class"],
     });
-    for (const event of ["resize", "popstate", "hashchange"]) {
-        window.addEventListener(event, schedule);
+    const onChange = () => sync();
+    for (const event of ["popstate", "hashchange"]) {
+        window.addEventListener(event, onChange);
     }
-    document.addEventListener("visibilitychange", schedule);
-    schedule();
+    // WKWebView 从零尺寸预加载恢复时，resize 可能先于页面可见性更新。
+    window.addEventListener("resize", () => sync(true));
+    document.addEventListener("visibilitychange", onChange);
+    sync();
 })();

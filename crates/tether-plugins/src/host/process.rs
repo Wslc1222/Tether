@@ -252,14 +252,17 @@ async fn read_stdout(stdout: ChildStdout, ctx: ProcessContext) -> io::Result<()>
                     .log("error", "插件 NDJSON 行超过 162 MiB");
             }
             discarding = !line.ends_with(b"\n");
+            line = Vec::new();
             continue;
         }
         if !line.ends_with(b"\n") {
             return Ok(());
         }
         let frame = serde_json::from_slice::<RpcFrame>(&line);
-        if count > MAX_LINE_BYTES {
+        if line.capacity() > 256 * 1024 {
             line = Vec::new();
+        }
+        if count > MAX_LINE_BYTES {
             let method = match &frame {
                 Ok(RpcFrame::Request { method, .. } | RpcFrame::Event { event: method, .. }) => {
                     method.as_str()

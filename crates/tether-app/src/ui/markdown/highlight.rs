@@ -1,14 +1,56 @@
-use std::ops::Range;
+use std::{
+    cell::RefCell,
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
+};
 
-use gpui_kit::HighlightStyle;
+use gpui_kit::{HighlightStyle, Hsla, SharedString};
 
-use super::Palette;
+use super::{Palette, RenderCache};
+
+type Highlights = Vec<(Range<usize>, HighlightStyle)>;
+type CachedHighlights = (SharedString, SharedString, [Hsla; 5], Highlights);
+const MAX_HIGHLIGHT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) fn highlight_code(
     language: &str,
     code: &str,
     palette: &Palette,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
+    thread_local! {
+        static CACHE: RefCell<RenderCache<u64, CachedHighlights>> =
+            RefCell::new(RenderCache::new(192, MAX_HIGHLIGHT_CACHE_BYTES));
+    }
+    let colors = [
+        palette.syntax_comment,
+        palette.syntax_string,
+        palette.syntax_constant,
+        palette.syntax_keyword,
+        palette.syntax_function,
+    ];
+    let mut hasher = DefaultHasher::new();
+    (language, code).hash(&mut hasher);
+    let key = hasher.finish();
+    CACHE.with_borrow_mut(|cache| {
+        if let Some((lang, source, cached_colors, highlights)) = cache.get_mut(&key) {
+            if lang.as_ref() == language && source.as_ref() == code && *cached_colors == colors {
+                return highlights.clone();
+            }
+        }
+        let highlights = scan_code(language, code, palette);
+        let bytes = language.len() + code.len() + std::mem::size_of_val(highlights.as_slice());
+        if bytes <= MAX_HIGHLIGHT_CACHE_BYTES {
+            cache.insert(
+                key,
+                (language.into(), code.into(), colors, highlights.clone()),
+                bytes,
+            );
+        }
+        highlights
+    })
+}
+
+fn scan_code(language: &str, code: &str, palette: &Palette) -> Highlights {
     let language = language.trim().to_ascii_lowercase();
     let (line_comment, block_comments, keywords, constants) = match language.as_str() {
         "rust" | "rs" => (

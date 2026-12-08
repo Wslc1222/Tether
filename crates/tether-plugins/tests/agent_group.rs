@@ -367,6 +367,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             }
         });
         host.start_plugin(PLUGIN).await.unwrap();
+        host.set_slot_visible(PLUGIN, RightPanel, true).unwrap();
 
         let fixture = Self {
             host,

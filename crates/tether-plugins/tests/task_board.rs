@@ -138,7 +138,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     let mut changes = host.subscribe();
     host.start_plugin(TASK_BOARD).await.unwrap();
     wait_for_change(&mut changes, |c| {
-        *c == PluginChange::Render(PluginSlot::MainView)
+        *c == PluginChange::Render(PluginSlot::LeftSidebar)
     })
     .await;
 
@@ -211,7 +211,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         .get_for(ToolTarget::Brains, "task-board.update_task")
         .unwrap();
     wait_for_change(&mut changes, |c| {
-        *c == PluginChange::Render(PluginSlot::MainView)
+        *c == PluginChange::Render(PluginSlot::LeftSidebar)
     })
     .await;
     assert_eq!(
@@ -226,7 +226,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         .await
         .unwrap();
         wait_for_change(&mut changes, |c| {
-            *c == PluginChange::Render(PluginSlot::MainView)
+            *c == PluginChange::Render(PluginSlot::LeftSidebar)
         })
         .await;
         assert_eq!(
@@ -234,13 +234,6 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
             1
         );
     }
-    let snap = host.snapshot(TASK_BOARD).unwrap();
-    let main_json = serde_json::to_value(&snap.views[&PluginSlot::MainView]).unwrap();
-    assert!(main_json
-        .to_string()
-        .contains("重构 OAuth 回调超时重试与状态清理"));
-    assert!(main_json.to_string().contains("修复登录状态机"));
-
     // 3. 验证实时会话状态更新只展示徽标、不擅自修改任务所在列
     for status in [
         SessionStatus::Running,
@@ -252,7 +245,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         updated_session.status = status;
         host.push_runtime_event(RuntimeEvent::SessionUpserted(updated_session));
         wait_for_change(&mut changes, |c| {
-            *c == PluginChange::Render(PluginSlot::MainView)
+            *c == PluginChange::Render(PluginSlot::LeftSidebar)
         })
         .await;
         assert_eq!(
@@ -261,10 +254,26 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         );
     }
 
+    assert!(!host
+        .snapshot(TASK_BOARD)
+        .unwrap()
+        .views
+        .contains_key(&PluginSlot::MainView));
     host.set_slot_visible(TASK_BOARD, PluginSlot::MainView, true)
         .unwrap();
     wait_for_change(&mut changes, |c| *c == PluginChange::Badge).await;
     assert!(host.snapshot(TASK_BOARD).unwrap().rail_badge.is_none());
+
+    wait_for_change(&mut changes, |c| {
+        *c == PluginChange::Render(PluginSlot::MainView)
+    })
+    .await;
+    let snap = host.snapshot(TASK_BOARD).unwrap();
+    let main_json = serde_json::to_value(&snap.views[&PluginSlot::MainView]).unwrap();
+    assert!(main_json
+        .to_string()
+        .contains("重构 OAuth 回调超时重试与状态清理"));
+    assert!(main_json.to_string().contains("修复登录状态机"));
 
     let get = runtime
         .brain_tools
@@ -530,7 +539,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     let mut changes2 = host2.subscribe();
     host2.start_plugin(TASK_BOARD).await.unwrap();
     wait_for_change(&mut changes2, |c| {
-        *c == PluginChange::Render(PluginSlot::MainView)
+        *c == PluginChange::Render(PluginSlot::LeftSidebar)
     })
     .await;
     assert_eq!(
@@ -555,7 +564,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         .unwrap();
     assert_eq!(cleared.structured.unwrap()["removed_count"], 1);
     wait_for_change(&mut changes2, |c| {
-        *c == PluginChange::Render(PluginSlot::MainView)
+        *c == PluginChange::Render(PluginSlot::LeftSidebar)
     })
     .await;
     assert!(host2.snapshot(TASK_BOARD).unwrap().rail_badge.is_none());
@@ -575,7 +584,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         .unwrap()
         .to_owned();
     wait_for_change(&mut changes2, |c| {
-        *c == PluginChange::Render(PluginSlot::MainView)
+        *c == PluginChange::Render(PluginSlot::LeftSidebar)
     })
     .await;
     assert_eq!(
@@ -600,7 +609,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     .unwrap();
     assert_eq!(deleted.structured.unwrap()["deleted"], true);
     wait_for_change(&mut changes2, |c| {
-        *c == PluginChange::Render(PluginSlot::MainView)
+        *c == PluginChange::Render(PluginSlot::LeftSidebar)
     })
     .await;
     assert!(host2.snapshot(TASK_BOARD).unwrap().rail_badge.is_none());
@@ -761,6 +770,7 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
     let frames = run_task_board(
         &[
             init.clone(),
+            json!({"event":"ui.slot_state","params":{"slot":"main_view","visible":true}}),
             drop("a", "in_progress", Some("c")),
             drop("d", "in_progress", None),
             drop("d", "in_progress", Some("b")),
@@ -914,11 +924,10 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
         assert!(deleted["action_id"].is_null());
     }
 
-    assert_eq!(rail_badge_counts(&frames), [0, 1, 2, 2, 2, 3, 3, 3, 3, 3]);
+    assert_eq!(rail_badge_counts(&frames), [0; 11]);
     let mut persisted: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
     let new_task_id = &persisted["tasks"][0]["id"];
-    assert_eq!(persisted["unread_task_ids"], json!(["a", "d", new_task_id]));
-    assert_eq!(persisted["unread_count"], 3);
+    assert_eq!(persisted["unread_count"], 0);
     persisted["unread_task_ids"] = json!(["a", "d", "a", new_task_id, "missing-task", 42, {}]);
     fs::write(&store_path, persisted.to_string()).unwrap();
     let restarted = run_task_board(
@@ -931,6 +940,7 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
         &validator,
     );
     let restored_board = roots(&restarted, "main_view").next().unwrap();
+    assert_eq!(roots(&restarted, "main_view").count(), 1);
     assert_eq!(
         lane_task_ids(restored_board, "in_progress"),
         ["d", "a", "c", "b"]
@@ -1018,6 +1028,10 @@ fn task_board_unread_tracks_active_session_changes_and_removes_cleared_tasks() {
             0, // 会话删除可单独标记未读，清理已完成任务后移除该标记。
         ]
     );
+    let visible_views: Vec<_> = roots(&frames, "main_view").collect();
+    assert_eq!(visible_views.len(), 2);
+    assert!(objects(visible_views[0]).any(|node| node["label"] == "会话已删除"));
+    assert!(roots(&frames, "left_sidebar").count() > visible_views.len());
     let persisted: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
     assert_eq!(persisted["unread_task_ids"], json!([]));
     let tasks = persisted["tasks"].as_array().unwrap();

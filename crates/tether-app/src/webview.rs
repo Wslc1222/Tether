@@ -1032,14 +1032,28 @@ fn build_presentation_script(
         mark(hidden, panel);
     }
 
-    let scheduled = false;
-    function schedule() {
-        if (scheduled) return;
-        scheduled = true;
+    let timer = null;
+    let syncPending = false;
+    let lastRoute = location.pathname;
+    function sync(force = false) {
+        if ((document.hidden && !force) || syncPending) return;
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+        syncPending = true;
         queueMicrotask(() => {
-            scheduled = false;
+            syncPending = false;
+            if (document.hidden && !force) return;
+            lastRoute = location.pathname;
             apply();
         });
+    }
+
+    function schedule() {
+        if (document.hidden || syncPending || timer !== null) return;
+        timer = setTimeout(() => {
+            timer = null;
+            sync();
+        }, 80);
     }
 
     window.__tetherPagePresentation = {"#;
@@ -1051,20 +1065,26 @@ fn build_presentation_script(
     let finish = r#"
         setEnabled(v, entry = expectedUrl) {
             enabled = v === true && entry === expectedUrl;
-            schedule();
+            sync(true);
         }
     };
     new MutationObserver(schedule).observe(document, {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["role", "aria-hidden"]
+        attributeFilter: ["role", "aria-hidden", "class", "style"]
     });
-    window.addEventListener("popstate", schedule);
-    window.addEventListener("hashchange", schedule);
-    document.addEventListener("visibilitychange", schedule);
-    window.setInterval(schedule, 1000);
-    schedule();
+    const onChange = () => sync();
+    window.addEventListener("popstate", onChange);
+    window.addEventListener("hashchange", onChange);
+    window.addEventListener("resize", onChange);
+    document.addEventListener("visibilitychange", onChange);
+    // pushState 可能不伴随 DOM 变更或 popstate，只在路由确实变化时扫描。
+    window.setInterval(() => {
+        if (location.pathname !== lastRoute) sync();
+    }, 1000);
+    // 首次注入和显式切换允许预加载网页同步一次，后台 DOM 变更仍暂停扫描。
+    sync(true);
 })"#;
     format!("{setup}{diagnostic_property}{finish}({expected_url}, {rule}, {enabled});")
 }
@@ -1824,8 +1844,17 @@ pub(crate) mod tests {
             evaluate_editor_script(view, "appendBubble('  对方的新消息  ', 'left')"),
             "  对方的新消息  "
         );
-        let event =
-            wait_on_main_run_loop("隐藏网页的新消息通知", || receive.try_recv().ok());
+        let mut next_probe = Instant::now() + Duration::from_secs(2);
+        let event = wait_on_main_run_loop("隐藏网页的新消息通知", || {
+            let event = receive.try_recv().ok();
+            if event.is_none() && Instant::now() >= next_probe {
+                // CLI 测试宿主的隐藏 WebContent 可能受 App Nap 影响。
+                // 只探测页面响应，观察器仍自行采样并通过原生桥发出通知。
+                evaluate_editor_script(view, "document.readyState");
+                next_probe = Instant::now() + Duration::from_secs(2);
+            }
+            event
+        });
         assert!(view.isHidden());
         assert_eq!(event.brain_id, "im-test");
         assert_eq!(event.title, None);
@@ -2039,7 +2068,9 @@ pub(crate) mod tests {
                 const tasks = [];
                 const events = {{}};
                 const window = {{addEventListener(name, callback) {{ events[name] = callback; }}}};
-                function queueMicrotask(callback) {{ tasks.push(callback); }}
+                function setTimeout(callback, delay) {{ tasks.push({{callback, delay}}); return tasks.at(-1); }}
+                function clearTimeout(task) {{ tasks.splice(tasks.indexOf(task), 1); }}
+                function queueMicrotask(callback) {{ setTimeout(callback, 0); }}
                 let mutate, observers = 0, sheets = 0;
                 class MutationObserver {{
                     constructor(callback) {{ mutate = callback; }}
@@ -2071,7 +2102,7 @@ pub(crate) mod tests {
                 const getComputedStyle = element => element;
                 function flush() {{
                     if (tasks.length !== 1) throw new Error('预期合并为一次扫描');
-                    tasks.shift()();
+                    while (tasks.length) tasks.shift().callback();
                     return elements.filter(element => element.marked).length;
                 }}
                 {WEBKIT_ANCHOR_FIX}
@@ -2086,7 +2117,12 @@ pub(crate) mod tests {
                 const afterResize = flush();
                 target.anchorName = 'none';
                 resized.textContent = '名称';
+                document.hidden = true;
                 mutate();
+                events.visibilitychange();
+                if (tasks.length !== 0) throw new Error("隐藏网页不应排队扫描");
+                document.hidden = false;
+                events.visibilitychange();
                 const cleaned = flush();
                 return {{initial, stable, afterResize, cleaned, observers, sheets}};
             }}
@@ -2129,9 +2165,14 @@ pub(crate) mod tests {
                 }}
             }}
             const location = {{origin, pathname: "/dots/home"}};
-            const window = {{addEventListener() {{}}, setInterval() {{}}}};
+            const events = {{}};
+            let pollRoute;
+            const window = {{addEventListener(name, callback) {{ events[name] = callback; }},
+                setInterval(callback) {{ pollRoute = callback; }}}};
             const microtasks = [];
-            function queueMicrotask(callback) {{ microtasks.push(callback); }}
+            function setTimeout(callback, delay) {{ microtasks.push({{callback, delay}}); return microtasks.at(-1); }}
+            function clearTimeout(task) {{ microtasks.splice(microtasks.indexOf(task), 1); }}
+            function queueMicrotask(callback) {{ setTimeout(callback, 0); }}
             let mutate, options;
             class MutationObserver {{
                 constructor(callback) {{ mutate = callback; }}
@@ -2159,19 +2200,19 @@ pub(crate) mod tests {
             }});
             const matches = new Map([["aside", [panel]], ["main", [element()]],
                 ["nav", [element()]], [".overlay", [overlay]]]);
-            let dialog = null, dialogLocation, stylesheet;
+            let dialog = null, dialogLocation, stylesheet, scans = 0;
             const document = {{
                 head: null,
                 documentElement: {{append(style) {{ style.isConnected = true; stylesheet = style; }}}},
                 createElement() {{ return {{isConnected: false}}; }},
-                querySelectorAll(selector) {{ return matches.get(selector) ?? []; }},
+                querySelectorAll(selector) {{ scans++; return matches.get(selector) ?? []; }},
                 querySelector(selector) {{ return dialog === selector ? {{}} : null; }},
-                addEventListener() {{}}
+                addEventListener: window.addEventListener
             }};
             function getComputedStyle() {{ return {{position: "absolute", pointerEvents: "none"}}; }}
             function flush() {{
                 if (microtasks.length !== 1) throw new Error("页面变更应合并为一次微任务");
-                microtasks.shift()();
+                while (microtasks.length) microtasks.shift().callback();
                 return panel.markers.has("data-tether-page-hidden");
             }}
             function update(pathname, currentOrigin = origin) {{
@@ -2202,10 +2243,25 @@ pub(crate) mod tests {
             const childDialog = update("/dots/home");
             dialog = null;
             const recovered = update("/dots/home");
+            const beforeIdle = scans;
+            pollRoute();
+            pollRoute();
+            if (microtasks.length !== 0 || scans !== beforeIdle) throw new Error("空闲时不应重扫");
+            document.hidden = true;
+            location.pathname = "/login";
+            mutate();
+            pollRoute();
+            if (microtasks.length !== 0 || scans !== beforeIdle) throw new Error("隐藏网页不应重扫");
+            document.hidden = false;
+            events.visibilitychange();
+            const afterVisibility = flush();
+            location.pathname = "/dots/home";
+            pollRoute();
+            const routeWithoutMutation = flush();
             {disable}
             const disabled = flush();
             JSON.stringify({{initial, routes, crossOrigin, duplicate, portal, ancestorDialog,
-                childDialog, recovered, disabled,
+                childDialog, recovered, disabled, afterVisibility, routeWithoutMutation,
                 attributes: options.attributeFilter, css: stylesheet.textContent,
                 restored: parent.markers.size === 0 && overlay.markers.size === 0}});
             "#
@@ -2223,15 +2279,17 @@ pub(crate) mod tests {
             "ancestorDialog",
             "childDialog",
             "disabled",
+            "afterVisibility",
         ] {
             assert_eq!(json[check], false, "{check}");
         }
         assert_eq!(json["portal"], true);
         assert_eq!(json["recovered"], true);
+        assert_eq!(json["routeWithoutMutation"], true);
         assert_eq!(json["restored"], true);
         assert_eq!(
             json["attributes"],
-            serde_json::json!(["role", "aria-hidden"])
+            serde_json::json!(["role", "aria-hidden", "class", "style"])
         );
         let css = json["css"].as_str().unwrap();
         assert!(css.contains("--app-shell-navigation-rail-width: 0px !important;"));
@@ -2547,21 +2605,25 @@ pub(crate) mod tests {
                 return selector === ".reply" ? [reply] : [];
             }}}};
             const getComputedStyle = () => ({{visibility: "visible", opacity: "1"}});
-            let mutations, timer;
-            let intervals = 0;
+            let mutations;
+            const timers = new Set();
             class MutationObserver {{
                 constructor(callback) {{ mutations = callback; }}
                 observe() {{}}
             }}
-            const setInterval = (callback) => {{ timer = callback; intervals++; }};
+            const setTimeout = (callback) => {{ timers.add(callback); return callback; }};
+            const clearTimeout = (callback) => timers.delete(callback);
             {script}
             {script}
+            const initialTimers = timers.size;
             function tick(at, generating = busy, shown = true) {{
                 time = at;
                 busy = generating;
                 visible = shown;
-                mutations();
-                timer();
+                mutations([]);
+                const [callback] = timers;
+                timers.delete(callback);
+                callback();
             }}
             tick(1000);
             tick(1250, false);
@@ -2589,14 +2651,14 @@ pub(crate) mod tests {
             tick(14750, true);
             tick(16000, false);
             tick(19000);
-            JSON.stringify({{early, beforeIdle, posts, intervals}})
+            JSON.stringify({{early, beforeIdle, posts, initialTimers}})
         "#
         );
         let result = evaluate_test_script(&NSString::from_str(&source));
         assert_eq!(
             result,
             serde_json::json!({
-                "early": 0, "beforeIdle": 0, "intervals": 1,
+                "early": 0, "beforeIdle": 0, "initialTimers": 1,
                 "posts": [{"kind": "turn_completed", "title": null, "body": "已完成 这轮回复"}],
             })
         );
@@ -2604,15 +2666,23 @@ pub(crate) mod tests {
 
     fn run_im_observer_test(scenario: &str) -> serde_json::Value {
         let fixture = r#"
-            const posts = [], timeouts = [], listeners = new Map();
+            const posts = [], listeners = new Map(), scanTimes = [], delays = [];
             const location = {origin: "https://example.com", href: "https://example.com/chat/1"};
             const tetherNotify = {postMessage: (json) => posts.push(JSON.parse(json))};
             const window = {webkit: {messageHandlers: {tetherNotify}}};
-            let time = 0, generating = false, sample, mutations;
+            let time = 0, generating = false, timer, mutations;
             const performance = {now: () => time};
             const getComputedStyle = (element) => ({visibility: "visible", opacity: "1", ...element.style});
-            const setInterval = (callback) => { sample = callback; };
-            const setTimeout = (callback, delay) => { timeouts.push({callback, delay}); };
+            const setTimeout = (callback, delay) => {
+                if (timer) throw new Error("观察器应共用单个定时器");
+                delays.push(delay);
+                timer = {callback, at: time + delay};
+                return timer;
+            };
+            const clearTimeout = (handle) => {
+                if (timer !== handle) throw new Error("预期取消唯一的待执行定时器");
+                timer = null;
+            };
             class MutationObserver {
                 constructor(callback) { mutations = callback; }
                 observe(options, config) {
@@ -2667,19 +2737,32 @@ pub(crate) mod tests {
             const stop = new Element("button");
             const document = {
                 documentElement: root,
-                querySelectorAll: (selector) => selector.includes(".generating")
-                    ? (generating ? [stop] : []) : root.querySelectorAll(selector),
+                hidden: true,
+                querySelectorAll: (selector) => {
+                    if (!selector.includes(".generating")) return root.querySelectorAll(selector);
+                    scanTimes.push(time);
+                    return generating ? [stop] : [];
+                },
                 addEventListener: (name, callback) => listeners.set(name, callback),
             };
-            function tick(at) { time = at; sample(); }
-            function mount(at, element, parent = main, before = false) {
+            function tick(at) {
+                if (at < time) throw new Error("时钟不能倒退");
+                while (timer?.at <= at) {
+                    time = timer.at;
+                    const {callback} = timer;
+                    timer = null;
+                    callback();
+                }
                 time = at;
+            }
+            function mount(at, element, parent = main, before = false) {
+                tick(at);
                 parent.add(element, before);
                 mutations([{type: "childList", target: parent, addedNodes: [element]}]);
                 return element;
             }
             function edit(at, element, text) {
-                time = at;
+                tick(at);
                 const node = element.childNodes[0];
                 node.nodeValue = text;
                 mutations([{type: "characterData", target: node}]);
@@ -2715,6 +2798,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn observer_batches_dom_changes_and_backs_off_when_idle() {
+        let result = run_im_observer_test(
+            r#"
+            main.add(bubble("历史气泡"));
+            tick(2500);
+            tick(4000);
+            mount(4100, bubble("第一条"));
+            const next = mount(4160, bubble("第二条的空壳"));
+            edit(4200, next, "第二条");
+            tick(4249);
+            const beforeBatch = scanTimes.slice();
+            tick(4250);
+            const afterBatch = scanTimes.slice();
+            tick(5250);
+            const delayAfterSettling = delays.at(-1);
+            tick(6749);
+            const beforeIdlePoll = scanTimes.at(-1);
+            tick(6750);
+            JSON.stringify({beforeBatch, afterBatch, posts, delayAfterSettling,
+                beforeIdlePoll, idlePoll: scanTimes.at(-1), warmupDelay: delays[0]});
+            "#,
+        );
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "beforeBatch": [2500, 4000], "afterBatch": [2500, 4000, 4250],
+                "warmupDelay": 250, "delayAfterSettling": 1500,
+                "beforeIdlePoll": 5250, "idlePoll": 6750,
+                "posts": [
+                    {"kind": "turn_completed", "title": null, "body": "第一条"},
+                    {"kind": "turn_completed", "title": null, "body": "第二条"}
+                ]
+            })
+        );
+    }
+
+    #[test]
     fn observer_notifies_stable_semantic_im_replies_after_warmup() {
         let result = run_im_observer_test(
             r#"
@@ -2731,10 +2851,9 @@ pub(crate) mod tests {
             mount(7200, outgoing);
             mount(7300, bubble("存在语义选择器时不使用几何兜底"));
             mount(7500, reply);
-            tick(8499);
+            tick(8599);
             const beforeStable = posts.length;
-            time = 8550;
-            timeouts[0].callback();
+            tick(8650);
             mount(9000, assistant("旧路由尚未稳定的回复"));
             location.href = "https://example.com/chat/2";
             tick(9500);
@@ -2742,31 +2861,30 @@ pub(crate) mod tests {
             main.add(assistant("新路由的历史"));
             tick(12000);
             tick(13000);
-            JSON.stringify({beforeStable, posts, delay: timeouts[0].delay});
+            JSON.stringify({beforeStable, posts});
             "#,
         );
         assert_eq!(
             result,
             serde_json::json!({
-                "beforeStable": 0, "delay": 1050,
+                "beforeStable": 0,
                 "posts": [{"kind": "turn_completed", "title": null, "body": "五秒后 收到回复"}]
             })
         );
     }
 
     #[test]
-    fn observer_baselines_history_when_the_message_container_mounts_after_warmup() {
+    fn observer_notifies_reply_50ms_after_hidden_message_container_mounts() {
         let result = run_im_observer_test(
             r#"
             root.childNodes = [];
             main.parentElement = null;
             tick(3000);
             main.add(assistant("冷启动历史"));
-            mount(4000, main, root);
-            tick(5000);
+            mount(4100, main, root);
             const afterHistory = posts.length;
-            mount(5250, assistant("对方的新消息"));
-            tick(6250);
+            mount(4150, assistant("对方的新消息"));
+            tick(7000);
             JSON.stringify({afterHistory, posts});
             "#,
         );
@@ -2812,11 +2930,11 @@ pub(crate) mod tests {
             mount(6000, bubble("对方的第二条"), list);
             tick(6799);
             const beforeStable = posts.length;
-            tick(6800);
+            tick(6950);
             const afterFirst = posts.length;
-            tick(7000);
+            tick(7150);
             mount(15000, bubble("点击按钮发送"), list);
-            tick(16000);
+            tick(16150);
             JSON.stringify({ignored, beforeStable, afterFirst, posts});
             "#,
         );
@@ -2839,20 +2957,21 @@ pub(crate) mod tests {
             r#"
             tick(2500);
             generating = true;
+            mutations([]);
             tick(3000);
             const reply = mount(3300, assistant("流式"));
             tick(4400);
             edit(4500, reply, "流式回复");
             generating = false;
             tick(4600);
-            tick(6099);
+            tick(5999);
             const beforeIdle = posts.length;
-            tick(6100);
+            tick(6300);
             tick(8000);
             const afterTurn = posts.length;
             // 文本相同的独立新气泡仍应各自通知。
             mount(8500, assistant("流式回复"));
-            tick(9500);
+            tick(9650);
             JSON.stringify({beforeIdle, afterTurn, posts});
             "#,
         );

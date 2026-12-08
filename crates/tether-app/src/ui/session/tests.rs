@@ -2642,11 +2642,11 @@ fn timeline_discloses_brain_prompts_and_mixed_process_items_independently(cx: &m
     visual.update(|window, cx| {
         let view = window.root::<TetherWindow>().unwrap().unwrap();
         let expanded = &view.read(cx).expanded_events;
-        assert!(expanded.contains("prompt:long"));
-        assert!(expanded.contains("process-group:thought-a"));
-        assert!(expanded.contains("thought-a"));
-        assert!(expanded.contains("step-a"));
-        assert!(!expanded.contains("thought-b"));
+        assert!(expanded.contains_key("prompt:long"));
+        assert!(expanded.contains_key("process-group:thought-a"));
+        assert!(expanded.contains_key("thought-a"));
+        assert!(expanded.contains_key("step-a"));
+        assert!(!expanded.contains_key("thought-b"));
     });
     redraw(&mut visual);
     let group = visual.debug_bounds("process-group:thought-a").unwrap();
@@ -3193,7 +3193,8 @@ fn first_open_stays_at_latest_through_multiple_layouts_without_runtime_events(
             .update(&mut visual, |view, window, _| {
                 let key = "prompt:long-one-0-prompt";
                 if expanded {
-                    view.expanded_events.insert(key.to_owned());
+                    view.expanded_events
+                        .insert(key.to_owned(), view.composer_id().unwrap().to_owned());
                 } else {
                     view.expanded_events.remove(key);
                 }
@@ -3815,4 +3816,231 @@ fn test_format_copyable_session_id() {
     assert_eq!(super::format_copyable_session_id("codex", "12345"), "codex:12345");
     assert_eq!(super::format_copyable_session_id("agy", "abcde"), "agy:abcde");
     assert_eq!(super::format_copyable_session_id("", "native-123"), "native-123");
+}
+
+#[gpui_kit::test]
+fn deleted_sessions_and_removed_workspaces_only_clear_their_ui_state(cx: &mut TestAppContext) {
+    let runtime = minimap_test_runtime(&[("deleted", 1), ("orphaned", 1)]);
+    let (started, _) = std::sync::mpsc::channel();
+    runtime.register_runner(Arc::new(TestRunner(started)));
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), tether_core::AccessMode::ReadOnly)
+        .unwrap();
+    let kept = runtime
+        .create_session(
+            &workspace.id,
+            "test-runner",
+            SessionOrigin::Local,
+            "保留",
+            None,
+            None,
+        )
+        .unwrap();
+    let feed = runtime.subscribe();
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime.clone());
+        view.state.select(&runtime, &kept.id).unwrap();
+        for id in ["deleted", "orphaned", &kept.id] {
+            view.draft(id, window, cx);
+            view.draft_images.insert(id.into(), Vec::new());
+            view.expanded_events
+                .insert(format!("event-{id}"), id.into());
+        }
+        view
+    });
+    runtime.delete_session("deleted").unwrap();
+    window
+        .update(cx, |view, window, cx| {
+            view.sync_events(feed.try_iter(), window, cx);
+            assert!(!view.drafts.contains_key("deleted"));
+            assert!(!view.draft_images.contains_key("deleted"));
+            assert!(!view.expanded_events.contains_key("event-deleted"));
+            assert!(view.drafts.contains_key("orphaned"));
+        })
+        .unwrap();
+    let removed = runtime
+        .get_session("orphaned")
+        .unwrap()
+        .unwrap()
+        .workspace_id;
+    runtime.remove_workspace(&removed).unwrap();
+    window
+        .update(cx, |view, window, cx| {
+            view.sync_events(feed.try_iter(), window, cx);
+            assert!(!view.drafts.contains_key("orphaned"));
+            assert!(!view.draft_images.contains_key("orphaned"));
+            assert!(!view.expanded_events.contains_key("event-orphaned"));
+            assert!(view.drafts.contains_key(&kept.id));
+            assert!(view.draft_images.contains_key(&kept.id));
+            assert!(view
+                .expanded_events
+                .contains_key(&format!("event-{}", kept.id)));
+        })
+        .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn window_with_animated_attachments(
+    cx: &mut TestAppContext,
+    fixture: &std::path::Path,
+    count: usize,
+) -> (
+    gpui_kit::WindowHandle<TetherWindow>,
+    Vec<crate::attachments::ThumbnailKey>,
+) {
+    use crate::attachments::{tests::animated_gif, ThumbnailKey, ThumbnailSize, MAX_IMAGES};
+
+    let gif = animated_gif();
+    let keys: Vec<_> = (0..count)
+        .map(|index| {
+            let path = fixture.join(format!("{index}.gif"));
+            std::fs::write(&path, &gif).unwrap();
+            ThumbnailKey {
+                path,
+                size: ThumbnailSize::Chat,
+            }
+        })
+        .collect();
+    let runtime = minimap_test_runtime(&[("attachments", 0)]);
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(1000.), px(720.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        for (turn, images) in keys.chunks(MAX_IMAGES).enumerate() {
+            view.state
+                .apply_event(
+                    &runtime,
+                    RuntimeEvent::SessionEventAppended(SessionEvent {
+                        id: format!("animation-prompt-{turn}"),
+                        session_id: "attachments".into(),
+                        request_id: Some(format!("request-{turn}")),
+                        timestamp_ms: turn as i64,
+                        kind: SessionEventKind::Prompt {
+                            sender: "你".into(),
+                            text: String::new(),
+                            images: images
+                                .iter()
+                                .map(|key| ImageAttachment {
+                                    path: key.path.clone(),
+                                    mime_type: "image/gif".into(),
+                                    name: None,
+                                })
+                                .collect(),
+                        },
+                    }),
+                    true,
+                )
+                .unwrap();
+        }
+        view.runtime = Some(runtime);
+        view.draft("attachments", window, cx);
+        view
+    });
+    (handle, keys)
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn all_six_animated_attachments_become_ready_and_keep_visible_textures(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let (handle, keys) = window_with_animated_attachments(cx, fixture.path(), 6);
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    for _ in 0..5 {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+    }
+    let cached = |visual: &mut VisualTestContext| {
+        handle
+            .update(visual, |view, window, _| {
+                let cache = view.thumbnails.borrow();
+                keys.iter()
+                    .map(|key| {
+                        assert!(cache.is_visible(key));
+                        let animation = cache.image(key).expect("每张可见动图都应完成加载");
+                        assert_eq!(animation.images.len(), 25);
+                        assert!(animation
+                            .images
+                            .iter()
+                            .any(|frame| window.has_image_atlas_entry(frame)));
+                        animation
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+    };
+    let first = cached(&mut visual);
+    for _ in 0..3 {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        let current = cached(&mut visual);
+        assert!(first
+            .iter()
+            .zip(current)
+            .all(|(initial, current)| Arc::ptr_eq(initial, &current)));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn leaving_command_releases_visible_thumbnails_into_the_offscreen_lru(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    // 八张动图的解码数据超过 32 MiB，离屏时会实际触发淘汰。
+    let (handle, keys) = window_with_animated_attachments(cx, fixture.path(), 8);
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    for target in [View::Settings, View::Plugins] {
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.show_view(View::Command, window, cx);
+            })
+            .unwrap();
+        for _ in 0..(keys.len().div_ceil(2) + 2) {
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            visual.run_until_parked();
+        }
+        let displayed = handle
+            .update(&mut visual, |view, window, _| {
+                let cache = view.thumbnails.borrow();
+                keys.iter()
+                    .map(|key| {
+                        assert!(cache.is_visible(key));
+                        let thumbnail = cache.image(key).unwrap();
+                        assert!(thumbnail
+                            .images
+                            .iter()
+                            .any(|frame| window.has_image_atlas_entry(frame)));
+                        thumbnail
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.show_view(target.clone(), window, cx);
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, window, _| {
+                let cache = view.thumbnails.borrow();
+                let mut evicted = 0;
+                for (key, thumbnail) in keys.iter().zip(&displayed) {
+                    assert!(!cache.is_visible(key), "{target:?} 仍保留可见标记");
+                    if cache.image(key).is_none() {
+                        evicted += 1;
+                        assert!(thumbnail
+                            .images
+                            .iter()
+                            .all(|frame| !window.has_image_atlas_entry(frame)));
+                    }
+                }
+                assert!(evicted > 0, "{target:?} 没有淘汰超出预算的缩略图");
+            })
+            .unwrap();
+    }
 }

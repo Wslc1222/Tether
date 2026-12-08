@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{
@@ -41,7 +41,7 @@ use tether_core::{
 };
 
 use crate::{
-    attachments::{self, AttachmentSource, MAX_IMAGES},
+    attachments::{self, AttachmentSource, ThumbnailKey, ThumbnailSize, MAX_IMAGES},
     icons::AppIcon,
     state::origin_label,
     terminal,
@@ -1305,7 +1305,7 @@ impl TetherWindow {
             self.expand_session_workspace(&workspace_id);
         }
         if unread {
-            self.record_session_reading_anchor(id, ReadingAnchor::Latest);
+            self.record_session_reading_anchor(id, ReadingAnchor::Latest, cx);
         }
         if switched || unread {
             self.session_viewports.remove(id);
@@ -1396,15 +1396,20 @@ impl TetherWindow {
             && all_events
                 .last()
                 .is_none_or(|event| matches!(event.kind, SessionEventKind::Prompt { .. }));
-        let starts = session_turn_starts(all_events);
+        let mut minimap_cache = self.turn_minimap.borrow_mut();
+        let (starts, minimap_items) = minimap_cache.update(
+            id,
+            all_events,
+            row.and_then(|row| row.take_timeline_change()),
+        );
         let total_turns = starts.len();
         let show_minimap = total_turns >= 2;
         let (visible_turns, target_turn, tail_padding) = viewport
             .as_ref()
             .map_or((visible_turns, None, px(0.)), |viewport| {
-                viewport.prepare(all_events, &starts, visible_turns)
+                viewport.prepare(all_events, starts, visible_turns)
             });
-        let (events, earlier_turns) = recent_session_events(all_events, &starts, visible_turns);
+        let (events, earlier_turns) = recent_session_events(all_events, starts, visible_turns);
         let mut turn_starts = starts[earlier_turns..].iter().copied().peekable();
         let first_event = all_events.len() - events.len();
         let mut turn_children = Vec::new();
@@ -1588,11 +1593,21 @@ impl TetherWindow {
                         .rounded(px(8.))
                         .overflow_hidden()
                         .bg(palette.inset_bg)
-                        .child(
-                            img(image.path.clone())
-                                .size_full()
-                                .object_fit(ObjectFit::Cover),
-                        )
+                        .child({
+                            let key = ThumbnailKey {
+                                path: image.path.clone(),
+                                size: ThumbnailSize::Composer,
+                            };
+                            let fallback = self.thumbnails.borrow().failed(&key).then(|| {
+                                h_flex()
+                                    .size_full()
+                                    .justify_center()
+                                    .text_color(palette.text_secondary)
+                                    .child(Icon::new(AppIcon::Image).size(px(16.)))
+                                    .into_any_element()
+                            });
+                            self.attachment_thumbnail(key, fallback, cx)
+                        })
                         .child(
                             div().absolute().top(px(2.)).right(px(2.)).child(
                                 icon_button(("remove-image", index), AppIcon::Close, "移除图片")
@@ -1733,11 +1748,10 @@ impl TetherWindow {
                             .child(timeline_content),
                     )
                     .children(minimap.map(|viewport| {
-                        let turns = minimap::turn_minimap_items(all_events, &starts, earlier_turns)
-                            .into_iter()
-                            .zip(starts.iter().map(|&start| all_events[start].id.as_str()))
-                            .collect();
-                        viewport.rail(id, turns, palette, window, cx)
+                        let turns = minimap_items
+                            .iter()
+                            .zip(starts.iter().map(|&start| all_events[start].id.as_str()));
+                        viewport.rail(id, turns, earlier_turns, palette, window, cx)
                     })),
             )
             .child(
@@ -2370,7 +2384,7 @@ impl TetherWindow {
             })
             .when(!local, |el| {
                 let key = format!("prompt:{id}");
-                let expanded = self.expanded_events.contains(&key);
+                let expanded = self.expanded_events.contains_key(&key);
                 let excerpt = collapsed_prompt_excerpt(text);
                 let plugin = sender.strip_prefix("plugin:");
                 let source = match plugin {
@@ -2463,7 +2477,7 @@ impl TetherWindow {
                         images
                             .iter()
                             .enumerate()
-                            .map(|(index, image)| Self::prompt_image(index, image, palette)),
+                            .map(|(index, image)| self.prompt_image(index, image, palette, cx)),
                     ),
                 )
             });
@@ -2503,7 +2517,106 @@ impl TetherWindow {
         }
     }
 
-    fn prompt_image(index: usize, image: &ImageAttachment, palette: Palette) -> AnyElement {
+    fn attachment_thumbnail(
+        &self,
+        key: ThumbnailKey,
+        fallback: Option<AnyElement>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let cache = self.thumbnails.clone();
+        let view = cx.weak_entity();
+        div()
+            .relative()
+            .when(
+                fallback.is_none() || key.size == ThumbnailSize::Composer,
+                |image| image.size_full().bg(Palette::current(cx).inset_bg),
+            )
+            .children(fallback)
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        if !window.content_mask().bounds.intersects(&bounds) {
+                            return None;
+                        }
+                        let mut thumbnails = cache.borrow_mut();
+                        if thumbnails.request(&key, Instant::now()) {
+                            let renderer = cx.svg_renderer();
+                            let source = key.clone();
+                            let load = cx.background_executor().spawn(async move {
+                                attachments::load_thumbnail(&source, renderer)
+                            });
+                            let key = key.clone();
+                            let cache = cache.clone();
+                            let view = view.clone();
+                            window
+                                .spawn(cx, async move |cx| {
+                                    let image = load.await;
+                                    let failed = image.is_none();
+                                    let _ = cx.update(|window, cx| {
+                                        let mut cache = cache.borrow_mut();
+                                        for image in
+                                            cache.insert(key.clone(), image, Instant::now())
+                                        {
+                                            image.drop_from_window(window);
+                                        }
+                                        if cache.is_visible(&key) {
+                                            if let Some(view) = view.upgrade() {
+                                                cx.notify(view.entity_id());
+                                            }
+                                        }
+                                    });
+                                    if failed {
+                                        cx.background_executor()
+                                            .timer(attachments::THUMBNAIL_RETRY)
+                                            .await;
+                                        let _ = cx.update(|_, cx| {
+                                            if cache.borrow().is_visible(&key) {
+                                                if let Some(view) = view.upgrade() {
+                                                    cx.notify(view.entity_id());
+                                                }
+                                            }
+                                        });
+                                    }
+                                })
+                                .detach();
+                        }
+                        thumbnails.image(&key)
+                    },
+                    |bounds, image, window, cx| {
+                        if let Some(image) = image {
+                            let animated = image.animated()
+                                && window.is_window_active()
+                                && !cx.reduce_motion();
+                            let (frame, index) = image.frame(animated);
+                            let fitted = ObjectFit::Cover.get_bounds(bounds, frame.size(index));
+                            let _ = window.paint_image(
+                                bounds,
+                                fitted,
+                                Corners::all(px(8.)),
+                                frame,
+                                index,
+                                false,
+                            );
+                            if animated {
+                                window.request_animation_frame();
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+    }
+
+    fn prompt_image(
+        &self,
+        index: usize,
+        image: &ImageAttachment,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let path = image.path.clone();
         let name: SharedString = image
             .name
@@ -2514,42 +2627,43 @@ impl TetherWindow {
             })
             .unwrap_or_else(|| "图片".into())
             .into();
-        let unavailable = {
-            let name = name.clone();
-            move || {
-                h_flex()
-                    .max_w(px(190.))
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(6.))
-                    .bg(palette.inset_bg)
-                    .text_color(palette.text_secondary)
-                    .text_sm()
-                    .child(Icon::new(AppIcon::Image).size(px(14.)).flex_shrink_0())
-                    .child(div().min_w_0().truncate().child(name.clone()))
-                    .into_any_element()
-            }
+        let key = ThumbnailKey {
+            path: path.clone(),
+            size: ThumbnailSize::Chat,
         };
-        if !path.is_file() {
-            return unavailable();
-        }
+        let failed = self.thumbnails.borrow().failed(&key);
+        let fallback = failed.then(|| {
+            h_flex()
+                .max_w(px(190.))
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .bg(palette.inset_bg)
+                .text_color(palette.text_secondary)
+                .text_sm()
+                .child(Icon::new(AppIcon::Image).size(px(14.)).flex_shrink_0())
+                .child(div().min_w_0().truncate().child(name.clone()))
+                .into_any_element()
+        });
+        let (width, height) = key.size.pixels();
         Button::new(("prompt-image", index))
             .ghost()
             .p_0()
-            .w(px(120.))
-            .h(px(90.))
+            .when_else(
+                failed,
+                |button| button.h_auto(),
+                |button| button.w(px(width as f32 / 2.)).h(px(height as f32 / 2.)),
+            )
             .rounded(px(8.))
             .overflow_hidden()
             .accessibility_label(format!("打开图片 {name}"))
-            .child(
-                img(path.clone())
-                    .size_full()
-                    .rounded(px(8.))
-                    .object_fit(ObjectFit::Cover)
-                    .with_fallback(unavailable),
-            )
-            .on_click(move |_, _, cx| cx.open_with_system(&path))
+            .child(self.attachment_thumbnail(key, fallback, cx))
+            .on_click(move |_, _, cx| {
+                if path.is_file() {
+                    cx.open_with_system(&path);
+                }
+            })
             .into_any_element()
     }
 
@@ -2563,7 +2677,7 @@ impl TetherWindow {
     ) -> Stateful<Div> {
         let palette = Palette::current(cx);
         let key = format!("process-group:{}", run.events[0].id);
-        let expanded = self.expanded_events.contains(&key);
+        let expanded = self.expanded_events.contains_key(&key);
         let total = run.events.len();
         let (icon, title, running) = process_group_header(&run, live, at_tail);
         let (status, status_color) = if running {
@@ -2701,8 +2815,12 @@ impl TetherWindow {
     }
 
     fn toggle_event(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.expanded_events.remove(id) {
-            self.expanded_events.insert(id.to_owned());
+        let Some(session) = self.state.active() else {
+            return;
+        };
+        if self.expanded_events.remove(id).is_none() {
+            self.expanded_events
+                .insert(id.to_owned(), session.session.id.clone());
         }
         cx.notify();
     }
@@ -2715,7 +2833,7 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) -> Div {
         let palette = Palette::current(cx);
-        let expanded = self.expanded_events.contains(id);
+        let expanded = self.expanded_events.contains_key(id);
         let has_detail = !disclosure.detail.trim().is_empty();
         let progress = transition(
             SharedString::from(format!("disclosure/{id}")),

@@ -382,6 +382,8 @@ for line in sys.stdin:
             topics=["sessions"]
         elif p["action_id"]=="subscribe_controls":
             topics=["sessions","controls"]
+        elif p["action_id"]=="subscribe_usage":
+            topics=["usage"]
         else:
             topics=["*"]
         assert call("events.subscribe",topics=topics)["topics"]==sorted(topics)
@@ -402,13 +404,25 @@ for line in sys.stdin:
     );
     fs::write(&manifest,fs::read_to_string(&manifest).unwrap()+"\nactivation='on_demand'\nrich_blocks=['trace']\n[[brains]]\nid='web'\ndisplay_name='网页'\n").unwrap();
     let bridge = Arc::new(TestBridge::default());
-    let runtime = runtime();
+    let runtime = Arc::new(
+        TetherRuntime::with_default_runners(SqliteStore::open_in_memory().unwrap()).unwrap(),
+    );
     let workspace = runtime
         .add_workspace(temp.path(), tether_core::AccessMode::ReadOnly)
         .unwrap();
     let group = runtime.create_workspace_group("分组").unwrap();
     runtime
         .move_workspace(&workspace.id, Some(&group.id), None)
+        .unwrap();
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            "codex",
+            tether_core::SessionOrigin::Local,
+            "会话",
+            None,
+            None,
+        )
         .unwrap();
     let host = PluginHost::discover_in_with_settings_and_bridge(
         runtime,
@@ -423,10 +437,11 @@ for line in sys.stdin:
     assert_eq!(*bridge.0.lock().unwrap(), [("panel".into(), "web".into())]);
     assert!(host.snapshot("panel").unwrap().pid.is_none());
     let mut changes = host.subscribe();
-    for (action, wildcard, controls) in [
-        ("open", false, false),
-        ("subscribe_controls", false, true),
-        ("subscribe_all", true, true),
+    for (action, wildcard, controls, sessions) in [
+        ("open", false, false, true),
+        ("subscribe_controls", false, true, true),
+        ("subscribe_usage", false, false, false),
+        ("subscribe_all", true, true, true),
     ] {
         host.dispatch_action_from("panel", action, json!(null), "slot", None)
             .await
@@ -445,10 +460,9 @@ for line in sys.stdin:
         assert!(
             matches!(&snap.views[&PluginSlot::SettingsSection],UiNode::Text{value,..} if value=="新")
         );
-        let sid = "s".to_string();
-        let session:tether_core::Session=serde_json::from_value(json!({"id":"s","workspace_id":"w","runner_id":"demo","title":"会话","status":"idle","origin":{"type":"local"},"created_at_ms":0,"updated_at_ms":0,"unread":false,"has_brain_prompt":false})).unwrap();
+        let sid = session.id.clone();
         for event in [
-            RuntimeEvent::SessionUpserted(session),
+            RuntimeEvent::SessionUpserted(session.clone()),
             RuntimeEvent::SessionEventAppended(session_event()),
             RuntimeEvent::UsageUpdated {
                 session_id: sid.clone(),
@@ -494,11 +508,21 @@ for line in sys.stdin:
         let UiNode::LogList { entries, .. } = block.node else {
             panic!("缺少事件记录")
         };
-        let mut expected = vec!["core.session_updated"];
+        let mut expected = Vec::new();
+        if sessions {
+            expected.push("core.session_updated");
+        }
+        if !sessions {
+            expected.push("core.usage_updated");
+        }
+        if wildcard {
+            expected.extend(["core.session_event", "core.usage_updated"]);
+        }
+        if sessions {
+            expected.push("core.session_updated");
+        }
         if wildcard {
             expected.extend([
-                "core.session_event",
-                "core.usage_updated",
                 "core.runners_updated",
                 "core.account_updated",
                 "core.workspace_changed",
@@ -513,9 +537,10 @@ for line in sys.stdin:
                 "core.permission_mode_updated",
             ]);
         }
+        if sessions {
+            expected.extend(["core.request_persistence_failed", "core.session_deleted"]);
+        }
         expected.extend([
-            "core.request_persistence_failed",
-            "core.session_deleted",
             "ui.slot_state:settings_section:True",
             "ui.slot_state:settings_section:False",
         ]);

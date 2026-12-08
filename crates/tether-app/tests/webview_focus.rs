@@ -89,6 +89,10 @@ fn main() {
                 embed_webview::tests::embedded_html_evicts_least_recent_offscreen_webview_and_keeps_height,
             ),
             (
+                "embedded_html_releases_idle_view_and_rebuilds_it",
+                embed_webview::tests::embedded_html_releases_idle_view_and_rebuilds_it,
+            ),
+            (
                 "plugin_webview_loads_local_resources_with_csp",
                 plugin_webview::tests::plugin_webview_loads_local_resources_with_csp,
             ),

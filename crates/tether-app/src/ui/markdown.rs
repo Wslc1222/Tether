@@ -1,5 +1,6 @@
 use std::{
-    borrow::Cow,
+    borrow::{Borrow, Cow},
+    cell::RefCell,
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
@@ -35,6 +36,96 @@ mod rich_block;
 
 use highlight::highlight_code;
 use rich_block::{RichBlockInput, RichBlockRegistry};
+
+// 渲染缓存的命中路径只做哈希查找。达到上限时才查找最久未使用的项。
+pub(super) struct RenderCache<K, V> {
+    entries: HashMap<K, (V, usize, u64)>,
+    capacity: usize,
+    byte_limit: usize,
+    bytes: usize,
+    clock: u64,
+}
+
+impl<K: Eq + Hash + Clone, V> RenderCache<K, V> {
+    pub(super) fn new(capacity: usize, byte_limit: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity,
+            byte_limit,
+            bytes: 0,
+            clock: 0,
+        }
+    }
+
+    pub(super) fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let (value, _, used) = self.entries.get_mut(key)?;
+        self.clock += 1;
+        *used = self.clock;
+        Some(value)
+    }
+
+    pub(super) fn insert(&mut self, key: K, value: V, bytes: usize) -> Vec<(K, V)> {
+        let mut evicted = Vec::new();
+        if let Some((value, size, _)) = self.entries.remove(&key) {
+            self.bytes -= size;
+            evicted.push((key.clone(), value));
+        }
+        if self.capacity == 0 || bytes > self.byte_limit {
+            return evicted;
+        }
+        while self.entries.len() >= self.capacity || self.bytes > self.byte_limit - bytes {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, used))| used)
+                .map(|(key, _)| key.clone())
+                .expect("超出缓存容量时至少有一个条目");
+            let (value, size, _) = self.entries.remove(&oldest).unwrap();
+            self.bytes -= size;
+            evicted.push((oldest, value));
+        }
+        self.clock += 1;
+        self.entries.insert(key, (value, bytes, self.clock));
+        self.bytes += bytes;
+        evicted
+    }
+}
+
+type PreparedMarkdown = (SharedString, Arc<HashMap<String, Link>>);
+
+fn prepare_markdown(source: &str) -> PreparedMarkdown {
+    thread_local! {
+        static CACHE: RefCell<RenderCache<SharedString, PreparedMarkdown>> =
+            RefCell::new(RenderCache::new(256, 8 * 1024 * 1024));
+    }
+    CACHE.with_borrow_mut(|cache| {
+        if let Some(prepared) = cache.get_mut(source) {
+            return prepared.clone();
+        }
+        let original = SharedString::from(source);
+        let normalized = match normalize_embeds(source) {
+            Cow::Borrowed(_) => original.clone(),
+            Cow::Owned(text) => text.into(),
+        };
+        let references = Arc::new(reference_links(source));
+        // 引用标签、URL 与标题都从原文提取，也计入预算。
+        let bytes = source.len()
+            + normalized.len()
+            + references
+                .iter()
+                .map(|(label, link)| {
+                    label.len() + link.url.len() + link.title.as_deref().map_or(0, str::len)
+                })
+                .sum::<usize>();
+        let prepared = (normalized, references);
+        cache.insert(original, prepared.clone(), bytes);
+        prepared
+    })
+}
 
 #[derive(Clone)]
 struct CodeBlock {
@@ -419,7 +510,7 @@ impl TetherWindow {
         let wide_style = style.clone().with_table(scrollable_table);
         let wide_open_link = open_link.clone();
         // gpui-kit 0.10 的 TextView 会把引用标签留在 title，绘制时可能丢失解析出的 URL。
-        let references = Arc::new(reference_links(text));
+        let (normalized, references) = prepare_markdown(text);
         let resolve_link = move |link: &Link, _: &App| {
             Some(if link.url.is_empty() {
                 link.title
@@ -489,7 +580,7 @@ impl TetherWindow {
             .line_height(px(21.))
             .text_color(palette.text_body)
             .child(
-                TextView::markdown(message_id, normalize_embeds(text).into_owned())
+                TextView::markdown(message_id, normalized)
                     .style(style)
                     .markdown_extensions(extensions)
                     .link(resolve_link)
@@ -775,3 +866,32 @@ impl TetherWindow {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod render_cache_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn cache_promotes_hits_and_evicts_by_count_and_bytes() {
+        let mut cache = RenderCache::new(2, 6);
+        cache.insert("a", 1, 2);
+        cache.insert("b", 2, 3);
+        assert_eq!(cache.get_mut("a"), Some(&mut 1));
+        assert_eq!(cache.insert("c", 3, 2), vec![("b", 2)]);
+        assert_eq!(cache.insert("d", 4, 5), vec![("a", 1), ("c", 3)]);
+        assert!(cache.insert("large", 5, 7).is_empty());
+        assert!(cache.get_mut("large").is_none());
+        assert_eq!(cache.get_mut("d"), Some(&mut 4));
+    }
+
+    #[::core::prelude::v1::test]
+    fn prepared_markdown_reuses_references_and_normalized_source() {
+        let text = "[参考][ref]\n\n[ref]: https://example.com\n\n<agent-embed src=\"file:///test.html\"></agent-embed>";
+        let (first, links) = prepare_markdown(text);
+        let (again, same_links) = prepare_markdown(text);
+        assert!(Arc::ptr_eq(&links, &same_links));
+        assert_eq!(first.as_ptr(), again.as_ptr());
+        assert!(first.contains("~~~agent-embed"));
+        assert_eq!(links["ref"].url.as_ref(), "https://example.com");
+    }
+}

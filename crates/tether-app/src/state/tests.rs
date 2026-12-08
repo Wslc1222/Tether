@@ -613,7 +613,11 @@ fn history_snapshot_and_queued_events_do_not_duplicate_output() {
 
     state.select(&runtime, &session.id).unwrap();
     for event in feed.try_iter() {
-        assert!(!state.apply_event(&runtime, event, true).unwrap());
+        let appended = matches!(event, RuntimeEvent::SessionEventAppended(_));
+        let changed = state.apply_event(&runtime, event, true).unwrap();
+        if appended {
+            assert!(!changed);
+        }
     }
     assert_eq!(state.active().unwrap().events().len(), 2);
     assert!(
@@ -903,4 +907,188 @@ fn plugin_registered_session_keeps_native_id_after_metadata_update() {
     let active = &state.active().unwrap().session;
     assert_eq!(active.title, "更新后的标题");
     assert_eq!(active.external_session_id.as_deref(), Some("native-thread"));
+}
+
+#[test]
+fn timeline_lru_evicts_old_idle_history_and_restores_it_from_sqlite() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let workspace = Workspace {
+        id: "lru-work".into(),
+        name: "历史".into(),
+        path: std::env::temp_dir(),
+        access_mode: AccessMode::ReadOnly,
+        default_runner: None,
+        group_id: None,
+        sort_order: 0,
+    };
+    store.create_workspace(&workspace).unwrap();
+    for index in 0..RECENT_TIMELINES + 5 {
+        let id = format!("lru-{index}");
+        store
+            .create_session(&Session {
+                id: id.clone(),
+                workspace_id: workspace.id.clone(),
+                title: id.clone(),
+                runner_id: "test".into(),
+                origin: SessionOrigin::Local,
+                has_brain_prompt: false,
+                status: SessionStatus::Idle,
+                external_session_id: None,
+                model: None,
+                thinking_level: None,
+                service_tier: None,
+                permission_mode: None,
+                unread: false,
+                created_at_ms: index as i64,
+                updated_at_ms: index as i64,
+                last_attention_at_ms: None,
+            })
+            .unwrap();
+        store
+            .append_event(&SessionEvent {
+                id: format!("{id}-reply"),
+                session_id: id,
+                request_id: None,
+                timestamp_ms: index as i64,
+                kind: SessionEventKind::AssistantDelta {
+                    text: format!("历史 {index}"),
+                },
+            })
+            .unwrap();
+    }
+    let runtime = TetherRuntime::new(store).unwrap();
+    let mut state = ConsoleState::load(&runtime).unwrap();
+    state.select(&runtime, "lru-0").unwrap();
+    state.active_mut().unwrap().session.status = SessionStatus::Running;
+    state.select(&runtime, "lru-1").unwrap();
+    state.active_mut().unwrap().pending_approval = Some(PendingApproval {
+        approval_id: "approval".into(),
+        session_id: "lru-1".into(),
+        request_id: "request".into(),
+        title: "待确认".into(),
+        detail: None,
+        options: Vec::new(),
+    });
+    for index in 2..RECENT_TIMELINES + 5 {
+        state.select(&runtime, &format!("lru-{index}")).unwrap();
+    }
+    let find = |state: &ConsoleState, index| {
+        state
+            .sessions
+            .iter()
+            .position(|row| row.session.id == format!("lru-{index}"))
+            .unwrap()
+    };
+    assert_eq!(
+        state
+            .sessions
+            .iter()
+            .filter(|row| row.timeline.is_some())
+            .count(),
+        RECENT_TIMELINES + 3
+    );
+    assert!(state.sessions[find(&state, 0)].timeline.is_some());
+    assert!(state.sessions[find(&state, 1)].timeline.is_some());
+    assert!(state.sessions[find(&state, 2)].timeline.is_none());
+    let old = find(&state, 2);
+    state.sessions[old].session.unread = true;
+    assert!(state.select(&runtime, "lru-2").unwrap());
+    assert_eq!(state.active().unwrap().events()[0].id, "lru-2-reply");
+    assert!(state.sessions[find(&state, 3)].timeline.is_none());
+}
+
+#[test]
+fn snapshot_boundary_discards_overlap_and_live_deltas_keep_only_the_last_id() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let (started, running) = mpsc::channel();
+    let runtime = TetherRuntime::new(store).unwrap();
+    runtime.register_runner(Arc::new(TestRunner(started)));
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(dir.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            "test",
+            SessionOrigin::Local,
+            "历史",
+            None,
+            None,
+        )
+        .unwrap();
+    let feed = runtime.subscribe();
+    runtime.send_prompt(&session.id, "你", "正文").unwrap();
+    let (_, release) = running.recv_timeout(WAIT).unwrap();
+    let mut state = ConsoleState::load(&runtime).unwrap();
+    let snapshot: Vec<_> = feed
+        .try_iter()
+        .filter_map(|event| match event {
+            RuntimeEvent::SessionEventAppended(event) => Some(event),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snapshot.len(), 2);
+    let timeline = state.active_mut().unwrap().timeline.as_mut().unwrap();
+    for event in snapshot {
+        assert!(timeline.snapshot_contains(&runtime, &event).unwrap());
+    }
+    assert!(timeline.snapshot_tail.is_none());
+    let mut chunk = timeline.events.last().unwrap().clone();
+    for index in 0..10_000 {
+        chunk.id = format!("chunk-{index}");
+        chunk.kind = SessionEventKind::AssistantDelta { text: ".".into() };
+        assert!(timeline.append(chunk.clone()));
+        assert!(!timeline.append(chunk.clone()));
+    }
+    assert_eq!(timeline.events.len(), 2);
+    assert_eq!(timeline.last_live_id.as_deref(), Some("chunk-9999"));
+    assert!(
+        matches!(&timeline.events[1].kind, SessionEventKind::AssistantDelta { text } if text == &format!("正文{}", ".".repeat(10_000)))
+    );
+    release.send(()).unwrap();
+}
+
+#[test]
+fn hidden_live_deltas_only_invalidate_for_the_first_unread_change() {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let (started, _) = mpsc::channel();
+    runtime.register_runner(Arc::new(TestRunner(started)));
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(dir.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            "test",
+            SessionOrigin::Local,
+            "后台流",
+            None,
+            None,
+        )
+        .unwrap();
+    let mut state = ConsoleState::load(&runtime).unwrap();
+    for (index, expected) in [true, false, false].into_iter().enumerate() {
+        let event = RuntimeEvent::SessionEventAppended(SessionEvent {
+            id: format!("delta-{index}"),
+            session_id: session.id.clone(),
+            request_id: Some("request".into()),
+            timestamp_ms: index as i64,
+            kind: SessionEventKind::AssistantDelta {
+                text: index.to_string(),
+            },
+        });
+        assert_eq!(
+            state
+                .apply_window_event(&runtime, event, false, true)
+                .unwrap(),
+            expected
+        );
+    }
+    let row = state.active().unwrap();
+    assert!(row.session.unread);
+    assert!(
+        matches!(&row.events()[0].kind, SessionEventKind::AssistantDelta { text } if text == "012")
+    );
 }

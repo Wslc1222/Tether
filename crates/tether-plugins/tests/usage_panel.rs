@@ -68,8 +68,16 @@ impl Panel {
     }
 
     async fn view(&mut self, title: &str) -> (Vec<StatusItem>, Value) {
-        let items = self.receive("ui.set_status_items").await;
-        let items = serde_json::from_value(items["items"].clone()).unwrap();
+        let items = self.items().await;
+        (items, self.root(title).await)
+    }
+
+    async fn items(&mut self) -> Vec<StatusItem> {
+        let params = self.receive("ui.set_status_items").await;
+        serde_json::from_value(params["items"].clone()).unwrap()
+    }
+
+    async fn root(&mut self, title: &str) -> Value {
         let params = self.receive("ui.render").await;
         assert_eq!(params["slot"], json!(PluginSlot::Popover));
         let root: UiNode = serde_json::from_value(params["root"].clone()).unwrap();
@@ -90,7 +98,7 @@ impl Panel {
             assert_eq!(button["size"], "xs");
         }
         assert!(nodes(&root, "scroll").is_empty());
-        (items, root)
+        root
     }
 
     async fn action(&mut self, id: &str, target: Option<&str>) {
@@ -184,6 +192,7 @@ async fn capsules_open_switch_and_close_paginated_popover() {
         ]}]),
     )
     .await;
+    panel.visibility(true).await;
     let (items, root) = panel.view("上下文 · 1/4").await;
     assert_eq!(
         nodes(&root, "progress")[0]["value_label"],
@@ -208,18 +217,18 @@ async fn capsules_open_switch_and_close_paginated_popover() {
     }
 
     panel.action("open_panel", Some("cache")).await;
-    panel.view("缓存 · 2/4").await;
+    panel.root("缓存 · 2/4").await;
     panel.popover(true).await;
-    panel.visibility(true).await;
     panel.action("open_panel", Some("perf")).await;
-    panel.view("性能 · 3/4").await;
+    panel.root("性能 · 3/4").await;
     panel.popover(true).await;
     panel.action("open_panel", Some("perf")).await;
     panel.popover(false).await;
     panel.visibility(false).await;
     panel.action("open_panel", Some("perf")).await;
-    panel.view("性能 · 3/4").await;
     panel.popover(true).await;
+    panel.visibility(true).await;
+    panel.root("性能 · 3/4").await;
 
     panel
         .send(
@@ -250,7 +259,7 @@ async fn capsules_open_switch_and_close_paginated_popover() {
         ("page_prev", "额度 · 测试执行器 · 4/4"),
     ] {
         panel.action(action, None).await;
-        panel.view(page).await;
+        panel.root(page).await;
     }
     panel.finish().await;
 }
@@ -262,6 +271,7 @@ async fn legacy_cache_counts_are_normalized_on_context_and_cache_pages() {
         "session_total": {"input_tokens": 216892, "cached_input_tokens": 2360262,
             "output_tokens": 28383, "reasoning_tokens": 12921, "total_tokens": 2605537},
     }}]), json!([]), json!([])).await;
+    panel.visibility(true).await;
     let (items, root) = panel.view("上下文 · 1/4").await;
     assert_eq!(items[0].label, "缓存 95%");
     assert_eq!(
@@ -271,7 +281,7 @@ async fn legacy_cache_counts_are_normalized_on_context_and_cache_pages() {
     assert_eq!(nodes(&root, "stat")[1]["value"], "932.2k / 8.2k");
     assert_eq!(row(&root, "累计输入"), "2.6M");
     panel.action("page_next", None).await;
-    let (_, root) = panel.view("缓存 · 2/4").await;
+    let root = panel.root("缓存 · 2/4").await;
     assert_eq!(row(&root, "本轮未命中"), "50.2k");
     assert_eq!(row(&root, "累计总输入"), "2.6M");
     assert_eq!(nodes(&root, "stat")[1]["value"], "92%");
@@ -293,7 +303,7 @@ async fn legacy_cache_counts_are_normalized_on_context_and_cache_pages() {
     assert_eq!(row(&root, "本轮未命中"), "62k");
     assert_eq!(row(&root, "本轮缓存写入"), "2k");
     panel.action("page_prev", None).await;
-    let (_, root) = panel.view("上下文 · 1/4").await;
+    let root = panel.root("上下文 · 1/4").await;
     assert_eq!(nodes(&root, "stat")[1]["value"], "102k / 5k");
     panel.finish().await;
 }
@@ -306,9 +316,10 @@ async fn performance_page_displays_durations_rates_reasoning_and_missing_values(
             "generation_ms": 1070, "tool_and_wait_ms": 430, "startup_ms": 200,
             "output_tps": 48.2, "tool_calls": 2, "output_tokens": 200, "reasoning_tokens": 40},
     }}]), json!([]), json!([])).await;
+    panel.visibility(true).await;
     panel.view("上下文 · 1/4").await;
     panel.action("open_panel", Some("perf")).await;
-    let (_, root) = panel.view("性能 · 3/4").await;
+    let root = panel.root("性能 · 3/4").await;
     panel.popover(true).await;
     let stats = nodes(&root, "stat");
     assert_eq!(stats[0]["label"], "TTFT 首响");
@@ -414,12 +425,12 @@ async fn quota_pages_group_runners_split_windows_and_refresh_the_visible_runner(
             ]},
         ]),
     ).await;
+    panel.visibility(true).await;
     let (items, _) = panel.view("上下文 · 1/7").await;
     assert_eq!(items[0].label, "Gemini · 5 小时 5%");
     panel.action("open_panel", Some("quota")).await;
-    panel.view("额度 · Antigravity (2/2) · 5/7").await;
+    panel.root("额度 · Antigravity (2/2) · 5/7").await;
     panel.popover(true).await;
-    panel.visibility(true).await;
     panel.action("page_prev", None).await;
     for (index, (page, expected, plan)) in [
         (
@@ -445,7 +456,7 @@ async fn quota_pages_group_runners_split_windows_and_refresh_the_visible_runner(
         if index > 0 {
             panel.action("page_next", None).await;
         }
-        let (_, root) = panel.view(page).await;
+        let root = panel.root(page).await;
         let progress = nodes(&root, "progress");
         assert_eq!(
             progress
@@ -478,16 +489,24 @@ async fn quota_pages_group_runners_split_windows_and_refresh_the_visible_runner(
         "已请求刷新额度"
     );
     panel.action("open_panel", Some("quota")).await;
-    panel.view("额度 · Antigravity (2/2) · 5/7").await;
+    panel.root("额度 · Antigravity (2/2) · 5/7").await;
     panel.popover(true).await;
     panel.action("page_prev", None).await;
-    panel.view("额度 · Antigravity (1/2) · 4/7").await;
+    panel.root("额度 · Antigravity (1/2) · 4/7").await;
     panel.action("open_panel", Some("quota")).await;
-    panel.view("额度 · Antigravity (2/2) · 5/7").await;
+    panel.root("额度 · Antigravity (2/2) · 5/7").await;
     panel.popover(true).await;
     panel.action("open_panel", Some("quota")).await;
     panel.popover(false).await;
     panel.visibility(false).await;
+    panel
+        .send(
+            "core.session_updated",
+            json!({"session": {"id": "background", "usage": {
+                "context": {"used_tokens": 10, "window_tokens": 10}
+            }}}),
+        )
+        .await;
     panel
         .send(
             "core.session_updated",
@@ -496,10 +515,11 @@ async fn quota_pages_group_runners_split_windows_and_refresh_the_visible_runner(
             }}),
         )
         .await;
-    let (items, _) = panel.view("额度 · Antigravity (2/2) · 5/7").await;
+    let items = panel.items().await;
     assert_eq!(items[0].label, "Claude / GPT · 5 小时 0%");
     panel.action("open_panel", Some("quota")).await;
-    panel.view("额度 · Antigravity (1/2) · 4/7").await;
     panel.popover(true).await;
+    panel.visibility(true).await;
+    panel.root("额度 · Antigravity (1/2) · 4/7").await;
     panel.finish().await;
 }

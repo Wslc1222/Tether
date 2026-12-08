@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, HashSet};
+use std::{cell::Cell, collections::BTreeMap};
 
 use tether_core::{
     is_brain_prompt_sender, ImageAttachment, PendingApproval, PendingUserQuestion, QueuedPrompt,
     RunnerBrand, RunnerInfo, RuntimeError, RuntimeEvent, Session, SessionEvent, SessionEventKind,
-    SessionOrigin, SessionStatus, TetherRuntime, Workspace, WorkspaceGroup,
+    SessionOrigin, SessionStatus, StoreError, TetherRuntime, Workspace, WorkspaceGroup,
 };
 
 use crate::icons::register_runner_icon;
@@ -11,18 +11,59 @@ use crate::icons::register_runner_icon;
 #[cfg(test)]
 mod tests;
 
+const RECENT_TIMELINES: usize = 8;
+
 #[derive(Default)]
 struct Timeline {
     events: Vec<SessionEvent>,
-    seen: HashSet<String>,
+    last_live_id: Option<String>,
+    snapshot_tail: Option<String>,
+    replaying_snapshot: bool,
+    dirty_from: Cell<Option<usize>>,
 }
 
 impl Timeline {
     fn append(&mut self, event: SessionEvent) -> bool {
-        // 首次查看时，数据库快照可能已经包含了队列中尚未处理的事件。
-        if !self.seen.insert(event.id.clone()) {
+        if self.last_live_id.as_ref() == Some(&event.id) {
             return false;
         }
+        self.last_live_id = Some(event.id.clone());
+        self.merge(event);
+        true
+    }
+
+    fn snapshot_contains(
+        &mut self,
+        runtime: &TetherRuntime,
+        event: &SessionEvent,
+    ) -> Result<bool, RuntimeError> {
+        let Some(tail) = &self.snapshot_tail else {
+            return Ok(false);
+        };
+        if tail == &event.id {
+            self.last_live_id = self.snapshot_tail.take();
+            return Ok(true);
+        }
+        if self.replaying_snapshot {
+            return Ok(true);
+        }
+        // 内核在同一把存储锁内按 SQLite 顺序写入并广播。首次收到的
+        // 会话事件要么在快照里，要么紧跟其尾部，无需保留所有分片 ID。
+        match runtime.list_session_events_page(&event.session_id, Some(&event.id), 1) {
+            Ok(previous) if previous.events.last().is_none_or(|event| &event.id != tail) => {
+                self.replaying_snapshot = true;
+                Ok(true)
+            }
+            Ok(_) | Err(RuntimeError::Storage(StoreError::SessionEventCursorNotFound { .. })) => {
+                self.snapshot_tail = None;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn merge(&mut self, event: SessionEvent) {
+        let len = self.events.len();
         if let Some(last) = self
             .events
             .last_mut()
@@ -38,7 +79,8 @@ impl Timeline {
                     SessionEventKind::ThoughtDelta { text: delta },
                 ) => {
                     text.push_str(delta);
-                    return true;
+                    self.mark_dirty(len - 1);
+                    return;
                 }
                 _ => {}
             }
@@ -55,23 +97,33 @@ impl Timeline {
             let pending = self
                 .events
                 .iter_mut()
+                .enumerate()
                 .rev()
-                .filter(|row| row.request_id.as_ref() == Some(request_id))
-                .find_map(|row| match &mut row.kind {
+                .filter(|(_, row)| row.request_id.as_ref() == Some(request_id))
+                .find_map(|(index, row)| match &mut row.kind {
                     SessionEventKind::ToolCall {
                         tool_name: name,
                         summary: result,
                         ok: pending @ None,
-                    } if name == tool_name && result == summary => Some(pending),
+                    } if name == tool_name && result == summary => Some((index, pending)),
                     _ => None,
                 });
-            if let Some(pending) = pending {
+            if let Some((index, pending)) = pending {
                 *pending = Some(*ok);
-                return true;
+                self.mark_dirty(index);
+                return;
             }
         }
         self.events.push(event);
-        true
+        self.mark_dirty(len);
+    }
+
+    fn mark_dirty(&self, index: usize) {
+        self.dirty_from.set(Some(
+            self.dirty_from
+                .get()
+                .map_or(index, |first| first.min(index)),
+        ));
     }
 }
 
@@ -83,6 +135,7 @@ pub(crate) struct SessionTimeline {
     pub(crate) stopping: bool,
     pub(crate) save_error: Option<String>,
     timeline: Option<Timeline>,
+    last_visit: u64,
 }
 
 impl SessionTimeline {
@@ -95,6 +148,7 @@ impl SessionTimeline {
             stopping: false,
             save_error: None,
             timeline: None,
+            last_visit: 0,
         }
     }
 
@@ -102,6 +156,9 @@ impl SessionTimeline {
         self.timeline
             .as_ref()
             .map_or(&[], |timeline| &timeline.events)
+    }
+    pub(crate) fn take_timeline_change(&self) -> Option<usize> {
+        self.timeline.as_ref()?.dirty_from.take()
     }
 }
 
@@ -114,6 +171,7 @@ pub(crate) struct ConsoleState {
     pub(crate) runner_brands: BTreeMap<String, RunnerBrand>,
     pub(crate) detecting: bool,
     selected_session: Option<String>,
+    visit: u64,
 }
 
 impl ConsoleState {
@@ -172,13 +230,17 @@ impl ConsoleState {
 
     pub(crate) fn clear_selection(&mut self) {
         self.selected_session = None;
+        self.trim_timelines();
     }
 
     pub(crate) fn select_created(&mut self, session: Session) {
         self.selected_session = Some(session.id.clone());
         let mut row = SessionTimeline::new(session);
         row.timeline = Some(Timeline::default());
+        self.visit += 1;
+        row.last_visit = self.visit;
         self.sessions.insert(0, row);
+        self.trim_timelines();
     }
 
     /// 加载并选中会话，返回选中前的未读状态。
@@ -207,6 +269,7 @@ impl ConsoleState {
                 SessionTimeline {
                     queued: runtime.list_queued_prompts(id),
                     pending_question: runtime.pending_question(id),
+                    pending_approval: runtime.pending_approval(id),
                     ..SessionTimeline::new(session)
                 },
             );
@@ -215,13 +278,41 @@ impl ConsoleState {
         let row = &mut self.sessions[index];
         if row.timeline.is_none() {
             let mut timeline = Timeline::default();
-            for event in runtime.list_session_events(id)? {
-                timeline.append(event);
+            let events = runtime.list_session_events(id)?;
+            timeline.snapshot_tail = events.last().map(|event| event.id.clone());
+            for event in events {
+                timeline.merge(event);
             }
             row.timeline = Some(timeline);
         }
         self.selected_session = Some(id.into());
-        Ok(std::mem::take(&mut row.session.unread))
+        self.visit += 1;
+        row.last_visit = self.visit;
+        let unread = std::mem::take(&mut row.session.unread);
+        self.trim_timelines();
+        Ok(unread)
+    }
+
+    fn trim_timelines(&mut self) {
+        let mut recent: Vec<_> = self
+            .sessions
+            .iter_mut()
+            .filter(|row| {
+                row.timeline.is_some()
+                    && self.selected_session.as_ref() != Some(&row.session.id)
+                    && row.session.status != SessionStatus::Running
+                    && row.pending_question.is_none()
+                    && row.pending_approval.is_none()
+            })
+            .collect();
+        if recent.len() > RECENT_TIMELINES {
+            recent.select_nth_unstable_by_key(RECENT_TIMELINES, |row| {
+                std::cmp::Reverse(row.last_visit)
+            });
+            for row in &mut recent[RECENT_TIMELINES..] {
+                row.timeline = None;
+            }
+        }
     }
 
     pub(crate) fn upsert_session(&mut self, mut session: Session) {
@@ -267,12 +358,23 @@ impl ConsoleState {
         Ok(true)
     }
 
-    /// 应用运行时事件。返回值表示当前可见的时间线是否有新内容。
+    #[cfg(test)]
     pub(crate) fn apply_event(
         &mut self,
         runtime: &TetherRuntime,
         event: RuntimeEvent,
         conversation_visible: bool,
+    ) -> Result<bool, RuntimeError> {
+        self.apply_window_event(runtime, event, conversation_visible, true)
+    }
+
+    /// 应用运行时事件。返回值表示界面使用的状态是否发生变化。
+    pub(crate) fn apply_window_event(
+        &mut self,
+        runtime: &TetherRuntime,
+        event: RuntimeEvent,
+        conversation_visible: bool,
+        app_active: bool,
     ) -> Result<bool, RuntimeError> {
         match event {
             RuntimeEvent::PermissionModeUpdated { .. } => {}
@@ -285,6 +387,7 @@ impl ConsoleState {
                 }
                 self.runners = runners;
                 self.detecting = false;
+                return Ok(true);
             }
             RuntimeEvent::WorkspaceChanged => {
                 self.workspaces = runtime.list_workspaces()?;
@@ -297,6 +400,7 @@ impl ConsoleState {
                 if self.active().is_none() {
                     self.selected_session = None;
                 }
+                return Ok(true);
             }
             RuntimeEvent::SessionUpserted(session) => {
                 if self
@@ -304,14 +408,42 @@ impl ConsoleState {
                     .iter()
                     .any(|workspace| workspace.id == session.workspace_id)
                 {
+                    let changed = self
+                        .sessions
+                        .iter()
+                        .find(|row| row.session.id == session.id)
+                        .is_none_or(|row| {
+                            let old = &row.session;
+                            old.title != session.title
+                                || old.workspace_id != session.workspace_id
+                                || old.runner_id != session.runner_id
+                                || old.origin != session.origin
+                                || (!old.has_brain_prompt && session.has_brain_prompt)
+                                || old.status != session.status
+                                || old.external_session_id != session.external_session_id
+                                || old.model != session.model
+                                || old.thinking_level != session.thinking_level
+                                || old.service_tier != session.service_tier
+                                || old.permission_mode != session.permission_mode
+                                || old.updated_at_ms < session.updated_at_ms
+                                || old.last_attention_at_ms < session.last_attention_at_ms
+                                || (row.stopping && session.status != SessionStatus::Running)
+                        });
+                    let ended = session.status != SessionStatus::Running;
                     self.upsert_session(session);
+                    if changed && ended {
+                        self.trim_timelines();
+                    }
+                    return Ok(changed);
                 }
             }
             RuntimeEvent::SessionDeleted(id) => {
+                let count = self.sessions.len();
                 self.sessions.retain(|row| row.session.id != id);
                 if self.selected_session.as_deref() == Some(&id) {
                     self.clear_selection();
                 }
+                return Ok(count != self.sessions.len());
             }
             RuntimeEvent::QueueUpdated { session_id, queued } => {
                 if let Some(row) = self
@@ -319,7 +451,11 @@ impl ConsoleState {
                     .iter_mut()
                     .find(|row| row.session.id == session_id)
                 {
+                    let changed = row.queued != queued;
                     row.queued = queued;
+                    return Ok(changed
+                        && conversation_visible
+                        && self.selected_session.as_deref() == Some(&session_id));
                 }
             }
             RuntimeEvent::QueueStartFailed { .. }
@@ -336,8 +472,15 @@ impl ConsoleState {
                     .iter_mut()
                     .find(|row| row.session.id == session_id)
                 {
-                    row.session.unread |= question.is_some() && !visible;
+                    let unread = row.session.unread;
+                    row.session.unread |= question.is_some() && !(visible && app_active);
+                    let changed = row.pending_question != question || row.session.unread != unread;
+                    let cleared = question.is_none();
                     row.pending_question = question;
+                    if changed && cleared {
+                        self.trim_timelines();
+                    }
+                    return Ok(changed);
                 }
             }
             RuntimeEvent::ApprovalUpdated {
@@ -351,8 +494,15 @@ impl ConsoleState {
                     .iter_mut()
                     .find(|row| row.session.id == session_id)
                 {
-                    row.session.unread |= approval.is_some() && !visible;
+                    let unread = row.session.unread;
+                    row.session.unread |= approval.is_some() && !(visible && app_active);
+                    let changed = row.pending_approval != approval || row.session.unread != unread;
+                    let cleared = approval.is_none();
                     row.pending_approval = approval;
+                    if changed && cleared {
+                        self.trim_timelines();
+                    }
+                    return Ok(changed);
                 }
             }
             RuntimeEvent::SessionEventAppended(event) => {
@@ -363,34 +513,36 @@ impl ConsoleState {
                     .iter_mut()
                     .find(|row| row.session.id == event.session_id)
                 {
-                    let timestamp = event.timestamp_ms;
-                    let terminal = matches!(
+                    if let Some(timeline) = &mut row.timeline {
+                        if timeline.snapshot_contains(runtime, &event)?
+                            || timeline.last_live_id.as_ref() == Some(&event.id)
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    let unread = row.session.unread;
+                    let updated_at = row.session.updated_at_ms;
+                    let brain_prompt = row.session.has_brain_prompt;
+                    if let SessionEventKind::Prompt { sender, .. } = &event.kind {
+                        row.session.has_brain_prompt |= is_brain_prompt_sender(sender);
+                        row.save_error = None;
+                    }
+                    if matches!(
                         event.kind,
                         SessionEventKind::Completed { .. }
                             | SessionEventKind::Failed { .. }
                             | SessionEventKind::Cancelled
-                    );
-                    let is_prompt = if let SessionEventKind::Prompt { sender, .. } = &event.kind {
-                        row.session.has_brain_prompt |= is_brain_prompt_sender(sender);
-                        true
-                    } else {
-                        false
-                    };
-                    if row
-                        .timeline
-                        .as_mut()
-                        .is_some_and(|timeline| !timeline.append(event))
-                    {
-                        return Ok(false);
+                    ) {
+                        row.session.updated_at_ms = updated_at.max(event.timestamp_ms);
                     }
-                    if terminal {
-                        row.session.updated_at_ms = row.session.updated_at_ms.max(timestamp);
+                    row.session.unread = !(visible && app_active);
+                    if let Some(timeline) = &mut row.timeline {
+                        timeline.append(event);
                     }
-                    row.session.unread = !visible;
-                    if is_prompt {
-                        row.save_error = None;
-                    }
-                    return Ok(visible);
+                    return Ok(visible
+                        || row.session.unread != unread
+                        || row.session.updated_at_ms != updated_at
+                        || row.session.has_brain_prompt != brain_prompt);
                 }
             }
             RuntimeEvent::RequestPersistenceFailed {
@@ -406,10 +558,11 @@ impl ConsoleState {
                     .find(|row| row.session.id == session_id)
                 {
                     row.session.status = SessionStatus::Failed;
-                    row.session.unread = !visible;
+                    row.session.unread = !(visible && app_active);
                     row.stopping = false;
                     row.save_error = Some(message);
-                    return Ok(visible);
+                    self.trim_timelines();
+                    return Ok(true);
                 }
             }
         }

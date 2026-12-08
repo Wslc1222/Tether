@@ -25,20 +25,23 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use tether_core::{
-    brain_tools::{BrainAuditEvent, BrainResource, ResourceContent, ToolContent, ToolReply, ToolTarget},
-    RuntimeError, RuntimeEvent, Session, SessionChangesPage, SessionEvent, SessionEventKind,
-    SessionOrigin, SessionStatus, TetherRuntime,
+    brain_tools::{
+        BrainAuditEvent, BrainResource, ResourceContent, ToolContent, ToolReply, ToolTarget,
+    },
+    RunnerInfo, RuntimeError, RuntimeEvent, Session, SessionChangesPage, SessionEvent,
+    SessionEventKind, SessionOrigin, SessionStatus, TetherRuntime,
 };
 use tokio::{
     net::TcpListener,
-    sync::broadcast,
-    task::{AbortHandle, JoinHandle},
+    sync::{broadcast, mpsc},
+    task::{AbortHandle, JoinError, JoinHandle},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -46,6 +49,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) mod tests;
 
 const RECENT_REQUESTS: usize = 128;
+const RUNNER_CACHE_TTL: Duration = Duration::from_secs(15);
 type ToolResult = Result<CallToolResult, ErrorData>;
 type EventCallback = Arc<dyn Fn(&SessionEvent) -> Result<(), BrainError> + Send + Sync>;
 
@@ -117,7 +121,7 @@ pub struct McpServer {
     address: SocketAddr,
     stop: CancellationToken,
     http: JoinHandle<io::Result<()>>,
-    events: JoinHandle<()>,
+    events: JoinHandle<Result<(), JoinError>>,
 }
 
 impl McpServer {
@@ -143,6 +147,7 @@ impl McpServer {
             target: options.target,
             notifications: options.notifications,
             recent: Mutex::default(),
+            runner_cache_expires_at: Mutex::new(Instant::now() + RUNNER_CACHE_TTL),
         });
         let handlers = state.clone();
         let service = StreamableHttpService::new(
@@ -165,11 +170,8 @@ impl McpServer {
                 authorize_and_observe,
             ),
         );
-        let receiver = state.runtime.subscribe();
-        let events_stop = stop.clone();
-        let events = tokio::task::spawn_blocking(move || {
-            state.forward_events(receiver, &events_stop, options.on_event.as_ref());
-        });
+        let receiver = RuntimeEventRelay::subscribe(&state.runtime).map_err(http_error)?;
+        let events = tokio::spawn(state.forward_events(receiver, stop.clone(), options.on_event));
         let http_stop = stop.clone();
         let http = tokio::spawn(async move {
             axum::serve(listener, router)
@@ -204,6 +206,7 @@ impl McpServer {
         };
         (&mut self.events)
             .await
+            .and_then(|result| result)
             .map_err(|_| BrainError::NotifyFailed("会话事件订阅异常退出".into()))?;
         result
     }
@@ -281,6 +284,103 @@ impl RequestUpdate {
             error,
         })
     }
+
+    fn belongs_to(
+        &self,
+        session: &Session,
+        brain_id: &str,
+        timeline: impl FnOnce() -> Result<(Session, Vec<SessionEvent>), RuntimeError>,
+    ) -> bool {
+        matches!(&session.origin, SessionOrigin::Brain { brain_id: origin } if origin == brain_id)
+            || (session.has_brain_prompt
+                && timeline().is_ok_and(|(_, events)| {
+                    events.iter().any(|event| {
+                        event.request_id.as_deref() == Some(self.request_id.as_str())
+                            && matches!(&event.kind, SessionEventKind::Prompt { sender, .. } if sender == brain_id)
+                    })
+                }))
+    }
+}
+
+#[derive(Clone)]
+struct RequestCompletion {
+    update: RequestUpdate,
+    event: Option<SessionEvent>,
+}
+
+// 内核的同步订阅随运行时关闭。每个运行时共用一个阻塞接收线程，
+// 各 MCP 服务用可独立取消的异步订阅接收终态。
+struct RuntimeEventRelay {
+    runtime: Weak<TetherRuntime>,
+    subscribers: Mutex<Vec<mpsc::UnboundedSender<RequestCompletion>>>,
+}
+
+impl RuntimeEventRelay {
+    fn subscribe(
+        runtime: &Arc<TetherRuntime>,
+    ) -> io::Result<mpsc::UnboundedReceiver<RequestCompletion>> {
+        static RELAYS: Mutex<Vec<Weak<RuntimeEventRelay>>> = Mutex::new(Vec::new());
+
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut relays = RELAYS.lock().unwrap();
+        relays.retain(|relay| relay.strong_count() > 0);
+        let runtime_ref = Arc::downgrade(runtime);
+        if let Some(relay) = relays
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|relay| relay.runtime.ptr_eq(&runtime_ref))
+        {
+            let mut subscribers = relay.subscribers.lock().unwrap();
+            subscribers.retain(|subscriber| !subscriber.is_closed());
+            subscribers.push(sender);
+            return Ok(receiver);
+        }
+
+        let relay = Arc::new(Self {
+            runtime: runtime_ref,
+            subscribers: Mutex::new(vec![sender]),
+        });
+        let relay_ref = Arc::downgrade(&relay);
+        let events = runtime.subscribe();
+        thread::Builder::new()
+            .name("tether-mcp-events".into())
+            .spawn(move || {
+                for change in events {
+                    let completion = match change {
+                        RuntimeEvent::SessionEventAppended(event) => {
+                            let Some(update) = RequestUpdate::from_event(&event) else {
+                                continue;
+                            };
+                            RequestCompletion {
+                                update,
+                                event: Some(event),
+                            }
+                        }
+                        RuntimeEvent::RequestPersistenceFailed {
+                            session_id,
+                            request_id,
+                            message,
+                        } => RequestCompletion {
+                            update: RequestUpdate {
+                                session_id,
+                                request_id,
+                                status: SessionStatus::Failed,
+                                error: Some(message),
+                            },
+                            event: None,
+                        },
+                        _ => continue,
+                    };
+                    relay
+                        .subscribers
+                        .lock()
+                        .unwrap()
+                        .retain(|subscriber| subscriber.send(completion.clone()).is_ok());
+                }
+            })?;
+        relays.push(relay_ref);
+        Ok(receiver)
+    }
 }
 
 struct McpState {
@@ -289,67 +389,58 @@ struct McpState {
     target: ToolTarget,
     notifications: McpNotifications,
     recent: Mutex<VecDeque<RequestUpdate>>,
+    // 内核缓存不带时间戳，服务启动时给已有探测结果一个复用窗口。
+    runner_cache_expires_at: Mutex<Instant>,
 }
 
 impl McpState {
-    fn forward_events(
-        &self,
-        receiver: mpsc::Receiver<RuntimeEvent>,
-        stop: &CancellationToken,
-        on_event: Option<&EventCallback>,
-    ) {
-        while !stop.is_cancelled() {
-            let change = match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(change) => change,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+    fn detect_runners(&self) -> Vec<RunnerInfo> {
+        let runners = self.runtime.detect_runners();
+        *self.runner_cache_expires_at.lock().unwrap() = Instant::now() + RUNNER_CACHE_TTL;
+        runners
+    }
+
+    async fn forward_events(
+        self: Arc<Self>,
+        mut receiver: mpsc::UnboundedReceiver<RequestCompletion>,
+        stop: CancellationToken,
+        on_event: Option<EventCallback>,
+    ) -> Result<(), JoinError> {
+        loop {
+            let RequestCompletion { update, event } = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(()),
+                completion = receiver.recv() => match completion {
+                    Some(completion) => completion,
+                    None => return Ok(()),
+                },
             };
-            let (update, event) = match change {
-                RuntimeEvent::SessionEventAppended(event) => {
-                    let Some(update) = RequestUpdate::from_event(&event) else {
-                        continue;
-                    };
-                    (update, Some(event))
+            let state = self.clone();
+            let on_event = on_event.clone();
+            tokio::task::spawn_blocking(move || {
+                let Ok(Some(session)) = state.runtime.get_session(&update.session_id) else {
+                    return;
+                };
+                if !update.belongs_to(&session, &state.brain_id, || {
+                    state.runtime.session_timeline(&update.session_id)
+                }) {
+                    return;
                 }
-                RuntimeEvent::RequestPersistenceFailed {
-                    session_id,
-                    request_id,
-                    message,
-                } => (
-                    RequestUpdate {
-                        session_id,
-                        request_id,
-                        status: SessionStatus::Failed,
-                        error: Some(message),
-                    },
-                    None,
-                ),
-                _ => continue,
-            };
-            let Ok((session, events)) = self.runtime.session_timeline(&update.session_id) else {
-                continue;
-            };
-            if !matches!(session.origin, SessionOrigin::Brain { brain_id } if brain_id == self.brain_id)
-                && !events.iter().any(|event| {
-                    event.request_id.as_deref() == Some(update.request_id.as_str())
-                        && matches!(&event.kind, SessionEventKind::Prompt { sender, .. } if sender == &self.brain_id)
-                })
-            {
-                continue;
-            }
-            {
-                let mut recent = self.recent.lock().unwrap();
-                if recent.len() == RECENT_REQUESTS {
-                    recent.pop_front();
+                {
+                    let mut recent = state.recent.lock().unwrap();
+                    if recent.len() == RECENT_REQUESTS {
+                        recent.pop_front();
+                    }
+                    recent.push_back(update.clone());
                 }
-                recent.push_back(update.clone());
-            }
-            if let (Some(event), Some(callback)) = (event, on_event) {
-                if callback(&event).is_ok() {
-                    continue;
+                if let (Some(event), Some(callback)) = (event, on_event) {
+                    if callback(&event).is_ok() {
+                        return;
+                    }
                 }
-            }
-            let _ = self.notifications.0.send(update);
+                let _ = state.notifications.0.send(update);
+            })
+            .await?;
         }
     }
 }
@@ -377,6 +468,7 @@ impl TetherMcp {
             target,
             notifications: McpNotifications::default(),
             recent: Mutex::default(),
+            runner_cache_expires_at: Mutex::new(Instant::now() + RUNNER_CACHE_TTL),
         }))
     }
 
@@ -637,7 +729,7 @@ impl TetherMcp {
     async fn list_runners(&self) -> ToolResult {
         self.with_runtime(|state| {
             Ok(CallToolResult::structured(
-                json!({ "runners": state.runtime.detect_runners() }),
+                json!({ "runners": state.detect_runners() }),
             ))
         })
         .await
@@ -687,21 +779,21 @@ impl TetherMcp {
                 .into_iter()
                 .find(|workspace| workspace.id == args.workspace_id)
                 .ok_or_else(|| runtime_error(RuntimeError::WorkspaceNotFound(args.workspace_id)))?;
-            let detected = runtime.detect_runners();
-            let available = |id: &str| {
-                detected
-                    .iter()
-                    .find(|runner| runner.id == id && runner.available)
+            let select_runner = |runners: Vec<RunnerInfo>| {
+                let mut available = runners.into_iter().filter(|runner| runner.available);
+                match args.runner_id.as_deref() {
+                    Some(id) => available.find(|runner| runner.id == id),
+                    None => available.min_by_key(|runner| {
+                        workspace.default_runner.as_deref() != Some(runner.id.as_str())
+                    }),
+                }
             };
-            let runner = match args.runner_id.as_deref() {
-                Some(id) => available(id),
-                None => workspace
-                    .default_runner
-                    .as_deref()
-                    .and_then(available)
-                    .or_else(|| detected.iter().find(|runner| runner.available)),
-            }
-            .ok_or_else(|| ErrorData::invalid_params("没有可用的指定执行器或默认执行器", None))?;
+            let cache_is_fresh = Instant::now() < *state.runner_cache_expires_at.lock().unwrap();
+            let runner = cache_is_fresh
+                .then(|| select_runner(runtime.runners()))
+                .flatten()
+                .or_else(|| select_runner(state.detect_runners()))
+                .ok_or_else(|| ErrorData::invalid_params("没有可用的指定执行器或默认执行器", None))?;
             let title = args
                 .title
                 .filter(|title| !title.trim().is_empty())

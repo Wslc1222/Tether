@@ -3,11 +3,13 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
     rc::{Rc, Weak},
     sync::LazyLock,
+    time::Duration,
 };
 
-use block2::DynBlock;
+use block2::{DynBlock, RcBlock};
 use gpui_kit::{canvas, point, px, Bounds, IntoElement, Pixels, SharedString, Styled, Window};
 use objc2::{
     define_class, msg_send, rc::Retained, runtime::ProtocolObject, DefinedClass, MainThreadMarker,
@@ -19,7 +21,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSObject, NSObjectNSKeyValueCoding, NSObjectProtocol, NSPoint, NSRect,
-    NSSize, NSString, NSURL,
+    NSSize, NSString, NSTimer, NSURL,
 };
 use objc2_web_kit::{
     WKContentWorld, WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
@@ -39,6 +41,7 @@ use crate::{
 
 const INITIAL_HEIGHT: f32 = 280.;
 const MAX_CACHED_VIEWS: usize = 4;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const HEIGHT_HANDLER: &str = "tetherEmbedHeight";
 const LINK_HANDLER: &str = "tetherEmbedLink";
 const CSP: &str = concat!(
@@ -445,6 +448,15 @@ impl EmbedWebView {
 
 impl Drop for EmbedWebView {
     fn drop(&mut self) {
+        // SAFETY: 视图及其配置只在 AppKit 主线程访问。
+        unsafe {
+            self.view.setNavigationDelegate(None);
+            self.view.setUIDelegate(None);
+            self.view.stopLoading();
+            let controller = self.view.configuration().userContentController();
+            controller.removeAllScriptMessageHandlers();
+            controller.removeAllUserScripts();
+        }
         self.view.removeFromSuperview();
     }
 }
@@ -454,7 +466,9 @@ pub(crate) struct EmbedSlot(Rc<RefCell<EmbedSlotState>>);
 
 struct EmbedSlotState {
     html: Option<SharedString>,
+    last_document: Option<u64>,
     web: Option<Rc<EmbedWebView>>,
+    idle: Option<Retained<NSTimer>>,
     last_height: Cell<f32>,
 }
 
@@ -462,16 +476,55 @@ impl Default for EmbedSlotState {
     fn default() -> Self {
         Self {
             html: None,
+            last_document: None,
             web: None,
+            idle: None,
             last_height: Cell::new(INITIAL_HEIGHT),
         }
+    }
+}
+
+impl EmbedSlotState {
+    fn matches(&self, html: &str) -> bool {
+        if let Some(current) = &self.html {
+            return current.as_ref() == html;
+        }
+        self.last_document == Some(Self::document_id(html))
+    }
+
+    fn document_id(html: &str) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        html.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn cancel_idle(&mut self) {
+        if let Some(timer) = self.idle.take() {
+            timer.invalidate();
+        }
+    }
+
+    fn release_view(&mut self) {
+        self.cancel_idle();
+        if let Some(web) = self.web.take() {
+            self.last_height.set(web.view.ivars().metrics.get().height);
+        }
+        if let Some(html) = self.html.take() {
+            self.last_document = Some(Self::document_id(&html));
+        }
+    }
+}
+
+impl Drop for EmbedSlotState {
+    fn drop(&mut self) {
+        self.cancel_idle();
     }
 }
 
 impl EmbedSlot {
     fn height(&self, html: &str) -> f32 {
         let slot = self.0.borrow();
-        if slot.html.as_deref() != Some(html) {
+        if !slot.matches(html) {
             return INITIAL_HEIGHT;
         }
         if let Some(web) = &slot.web {
@@ -502,6 +555,7 @@ impl EmbedSlot {
                 let mut host = host.borrow_mut();
                 if host.occluded {
                     window.paint_quad(gpui_kit::fill(bounds, palette.inset_bg));
+                    return;
                 }
                 if host.clip.is_none() {
                     let Some(gpui_view) = gpui_native_view(window) else {
@@ -537,6 +591,7 @@ pub(crate) struct EmbedWebViewHost {
     // 从最久未使用到最近使用，弱引用让 GPUI 自行管理卡片状态的生命周期。
     cached_slots: Vec<Weak<RefCell<EmbedSlotState>>>,
     max_cached_views: usize,
+    idle_timeout: Duration,
     popups: HashMap<usize, Popup>,
 }
 
@@ -557,6 +612,7 @@ impl EmbedWebViewHost {
             data_store: None,
             cached_slots: Vec::new(),
             max_cached_views,
+            idle_timeout: IDLE_TIMEOUT,
             popups: HashMap::new(),
         }
     }
@@ -575,10 +631,9 @@ impl EmbedWebViewHost {
         resized: impl FnOnce() -> Option<Box<dyn Fn()>>,
     ) -> Option<Rc<EmbedWebView>> {
         let mut state = slot.0.borrow_mut();
-        if state.html.as_ref() != Some(&html) {
-            state.web = None;
+        if !state.matches(&html) {
+            state.release_view();
             state.last_height.set(INITIAL_HEIGHT);
-            state.html = Some(html.clone());
         }
         if state.web.is_none() {
             let gpui = self.clip.as_ref()?.0.clone();
@@ -592,6 +647,7 @@ impl EmbedWebViewHost {
                 self.data_store(mtm),
                 mtm,
             )));
+            state.html = Some(html);
         }
         self.cached_slots
             .retain(|cached| cached.as_ptr() != Rc::as_ptr(&slot.0));
@@ -670,8 +726,7 @@ impl EmbedWebViewHost {
     fn finish_views(&mut self, restore_focus: impl FnOnce()) {
         let mut restore_focus = Some(restore_focus);
         for web in self.shown.drain(..) {
-            let active = web.active.get();
-            if active && !self.occluded {
+            if web.active.get() {
                 continue;
             }
             if web
@@ -685,39 +740,55 @@ impl EmbedWebViewHost {
                     restore();
                 }
             }
-            if !active {
-                web.view.setHidden(true);
-            }
+            web.view.setHidden(true);
         }
         std::mem::swap(&mut self.shown, &mut self.painting);
         if let Some((_, clip)) = &self.clip {
-            let hide = self.occluded || self.shown.is_empty();
+            let hide = self.shown.is_empty();
             if clip.isHidden() != hide {
                 clip.setHidden(hide);
             }
         }
-        self.cached_slots.retain(|slot| slot.strong_count() > 0);
+        self.cached_slots.retain(|cached| {
+            cached
+                .upgrade()
+                .is_some_and(|slot| slot.borrow().web.is_some())
+        });
         let mut excess = self
             .cached_slots
             .len()
             .saturating_sub(self.max_cached_views);
-        self.cached_slots.retain(|slot| {
-            if excess == 0 {
-                return true;
-            }
-            let Some(slot) = slot.upgrade() else {
+        self.cached_slots.retain(|cached| {
+            let Some(slot) = cached.upgrade() else {
                 return false;
             };
             let mut slot = slot.borrow_mut();
-            if let Some(web) = &slot.web {
-                if web.active.get() {
-                    return true;
-                }
-                slot.last_height.set(web.view.ivars().metrics.get().height);
-                slot.web = None;
+            let Some(web) = &slot.web else {
+                return false;
+            };
+            if web.active.get() {
+                slot.cancel_idle();
+            } else if excess > 0 {
+                slot.release_view();
                 excess -= 1;
+                return false;
+            } else if slot.idle.is_none() {
+                let weak = cached.clone();
+                let callback = RcBlock::new(move |_: std::ptr::NonNull<NSTimer>| {
+                    if let Some(slot) = weak.upgrade() {
+                        slot.borrow_mut().release_view();
+                    }
+                });
+                // SAFETY: 定时器、回调和 slot 均由主线程管理。
+                slot.idle = Some(unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+                        self.idle_timeout.as_secs_f64(),
+                        false,
+                        &callback,
+                    )
+                });
             }
-            false
+            true
         });
     }
 
@@ -795,6 +866,9 @@ impl EmbedWebViewHost {
 
 impl Drop for EmbedWebViewHost {
     fn drop(&mut self) {
+        for slot in self.cached_slots.iter().filter_map(Weak::upgrade) {
+            slot.borrow_mut().release_view();
+        }
         if let Some((_, clip)) = &self.clip {
             clip.removeFromSuperview();
         }
@@ -974,15 +1048,12 @@ pub(crate) mod tests {
         host.attach(gpui.clone());
         let clip = host.clip.as_ref().unwrap().1.clone();
         let palette = Palette::new(false);
-        let web = Rc::new(EmbedWebView::new(
-            "<title>浮层测试</title>",
-            palette,
-            Some(gpui.clone()),
-            None,
-            INITIAL_HEIGHT,
-            host.data_store(mtm),
-            mtm,
-        ));
+        let slot = EmbedSlot::default();
+        let web = host
+            .card_view(&slot, "<title>浮层测试</title>".into(), palette, || {
+                None
+            })
+            .unwrap();
         let view = Rc::downgrade(&web);
         let native = Retained::as_ptr(&web.view);
         let viewport = Bounds::new(point(px(14.), px(30.)), size(px(290.), px(140.)));
@@ -990,7 +1061,9 @@ pub(crate) mod tests {
         let paint = |host: &mut EmbedWebViewHost, web: &Rc<EmbedWebView>, occluded| {
             host.begin_frame(occluded);
             host.set_viewport(viewport);
-            host.show(web, bounds, viewport, palette);
+            if !occluded {
+                host.show(web, bounds, viewport, palette);
+            }
             host.finish_views(|| assert!(window.makeFirstResponder(Some(&gpui))));
         };
         paint(&mut host, &web, false);
@@ -1006,7 +1079,7 @@ pub(crate) mod tests {
         assert!(clip.isHidden());
         assert_eq!(window.firstResponder().as_deref(), Some(&**gpui));
         let web = view.upgrade().expect("遮挡时宿主应保留 WebView");
-        assert!(!web.view.isHidden());
+        assert!(web.view.isHiddenOrHasHiddenAncestor());
         assert!(web.view.isDescendantOf(&clip));
         assert_eq!(Retained::as_ptr(&web.view), native);
 
@@ -1086,6 +1159,71 @@ pub(crate) mod tests {
         paint(&mut host, &[&first, &second]);
         assert!(recent.upgrade().is_some());
         assert!(visible.upgrade().is_none());
+        window.close();
+    }
+
+    #[allow(dead_code)] // 由 webview_focus 在主线程调用。
+    pub(crate) fn embedded_html_releases_idle_view_and_rebuilds_it() {
+        let mtm = MainThreadMarker::new().unwrap();
+        let window = native_test_window(mtm);
+        let mut host = EmbedWebViewHost::default();
+        host.idle_timeout = Duration::from_millis(100);
+        host.attach(window.contentView().unwrap());
+        let slot = EmbedSlot::default();
+        let html = SharedString::from("<main>闲置回收后重新显示</main>");
+        let palette = Palette::new(false);
+        let viewport = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(500.)));
+        let paint = |host: &mut EmbedWebViewHost, occluded| {
+            host.begin_frame(occluded);
+            host.set_viewport(viewport);
+            if !occluded {
+                let web = host
+                    .card_view(&slot, html.clone(), palette, || None)
+                    .unwrap();
+                host.show(&web, viewport, viewport, palette);
+            }
+            host.finish_views(|| panic!("卡片未取得焦点"));
+        };
+        paint(&mut host, false);
+        let (old, native, controller, delegate) = {
+            let state = slot.0.borrow();
+            let web = state.web.as_ref().unwrap();
+            let controller = unsafe { web.view.configuration().userContentController() };
+            assert_eq!(unsafe { controller.userScripts() }.count(), 2);
+            (
+                Rc::downgrade(web),
+                web.view.clone(),
+                controller,
+                objc2::rc::Weak::new(&*web.delegate),
+            )
+        };
+
+        paint(&mut host, true);
+        assert!(slot.0.borrow().idle.is_some());
+        paint(&mut host, false);
+        assert!(slot.0.borrow().idle.is_none());
+        assert!(old.upgrade().is_some());
+
+        paint(&mut host, true);
+        wait_on_main_run_loop("遮挡的 WebView 闲置释放", || {
+            (old.upgrade().is_none()).then_some(())
+        });
+        assert!(slot.0.borrow().html.is_none());
+        assert!(unsafe { native.navigationDelegate() }.is_none());
+        assert!(unsafe { native.UIDelegate() }.is_none());
+        assert!(unsafe { native.superview() }.is_none());
+        assert_eq!(unsafe { controller.userScripts() }.count(), 0);
+        wait_on_main_run_loop("脚本消息处理器释放委托", || {
+            delegate.load().is_none().then_some(())
+        });
+
+        paint(&mut host, false);
+        let state = slot.0.borrow();
+        let rebuilt = state.web.as_ref().unwrap();
+        assert!(!std::ptr::eq(&*rebuilt.view, &*native));
+        assert_eq!(state.html.as_ref(), Some(&html));
+        assert!(!rebuilt.view.isHiddenOrHasHiddenAncestor());
+        drop(state);
         window.close();
     }
 

@@ -235,7 +235,9 @@ class Store:
             path = str(directory / "groups.db")
         self.connection = sqlite3.connect(path)
         self.connection.row_factory = sqlite3.Row
+        self.connection.execute("PRAGMA busy_timeout = 5000")
         self.connection.execute("PRAGMA journal_mode = WAL")
+        self.connection.execute("PRAGMA synchronous = NORMAL")
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.executescript(SCHEMA)
         for table, column, column_type in (
@@ -271,8 +273,11 @@ class Store:
             column["name"] == "alias"
             for column in self.connection.execute("PRAGMA table_info(group_members)")
         )
+        self._refresh_session_bindings()
+        self._message_deltas: dict[int, list[str]] = {}
 
     def close(self) -> None:
+        self.flush_message_deltas()
         self.connection.close()
         if self._temporary_data is not None:
             self._temporary_data.cleanup()
@@ -398,6 +403,7 @@ class Store:
                        last_seen_msg_id = ? WHERE group_id = ?""",
                     (separator, group_id),
                 )
+        self._refresh_session_bindings()
         return {"message": self.get_message(separator), "topic_start_msg_id": separator,
                 "reset_sessions": reset_sessions}
 
@@ -537,12 +543,19 @@ class Store:
     def get_member(self, member_id: str) -> dict[str, Any] | None:
         return self._one("SELECT * FROM group_members WHERE id = ?", (member_id,))
 
+    def _refresh_session_bindings(self) -> None:
+        # 优先匹配独立成员，保留旧数据库跨表重复绑定时的查询顺序。
+        self.session_bindings = {
+            sid: (member_id, slot) for sid, member_id, slot in self.connection.execute(
+                """SELECT session_id, member_id, slot_index FROM member_instances WHERE session_id IS NOT NULL
+                   UNION ALL
+                   SELECT session_id, id, NULL FROM group_members WHERE session_id IS NOT NULL""",
+            )
+        }
+
     def member_for_session(self, session_id: str) -> dict[str, Any] | None:
-        member = self._one("SELECT * FROM group_members WHERE session_id = ?", (session_id,))
-        if member is not None:
-            return member
-        instance = self.get_instance_by_session(session_id)
-        return execution_member(self.get_member(instance["member_id"]), instance) if instance else None
+        binding = self.session_bindings.get(session_id)
+        return self.get_execution(*binding) if binding is not None else None
 
     def list_member_instances(self, group_id=None, *, member_id=None) -> list[dict[str, Any]]:
         if member_id is not None:
@@ -581,6 +594,8 @@ class Store:
             changes.update(prompt_seeded=False, identity_prompt_hash=None, delegated_thinking_level=None)
         with self.connection:
             self._update("member_instances", instance_id, changes, set(EXECUTION_FIELDS))
+        if "session_id" in changes:
+            self._refresh_session_bindings()
         return self._one("SELECT * FROM member_instances WHERE id = ?", (instance_id,))
 
     def update_execution(self, member: dict, **changes: Any) -> dict[str, Any]:
@@ -593,6 +608,7 @@ class Store:
             self.connection.execute(
                 "DELETE FROM member_instances WHERE member_id = ? AND slot_index > ?", (member_id, above_slot),
             )
+        self._refresh_session_bindings()
 
     def list_members(self, group_id: str) -> list[dict[str, Any]]:
         return self._many(
@@ -665,6 +681,8 @@ class Store:
                 self._set_lead(member["group_id"], member_id if lead else None)
             if lead_changed or changed & {"display_name", "sort_order"}:
                 self._invalidate_roster(member["group_id"])
+        if multi_config_changed or changed & {"session_id", "max_concurrency"}:
+            self._refresh_session_bindings()
         return self.get_member(member_id)
 
     def remove_member(self, member_id: str) -> dict[str, Any]:
@@ -674,6 +692,7 @@ class Store:
         with self.connection:
             self.connection.execute("DELETE FROM group_members WHERE id = ?", (member_id,))
             self._invalidate_roster(member["group_id"])
+        self._refresh_session_bindings()
         return member
 
     def reset_member_session(
@@ -693,6 +712,7 @@ class Store:
             self._update(table, row_id, dict(session_id=None, prompt_seeded=False,
                          identity_prompt_hash=None, delegated_thinking_level=None,
                          last_seen_msg_id=summary_until_msg_id), set(EXECUTION_FIELDS))
+        self._refresh_session_bindings()
         return self.get_execution(member_id, instance_slot)
 
     def reset_instance_session(self, member_id: str, slot_index: int, summary: str, summary_until_msg_id: int):
@@ -796,7 +816,31 @@ class Store:
         return self.get_message(result.lastrowid)
 
     def get_message(self, msg_id: int) -> dict[str, Any] | None:
-        return self._one("SELECT * FROM group_messages WHERE id = ?", (msg_id,))
+        message = self._one("SELECT * FROM group_messages WHERE id = ?", (msg_id,))
+        return self._message_with_deltas(message) if message is not None else None
+
+    def _message_with_deltas(self, message: dict[str, Any]) -> dict[str, Any]:
+        if deltas := self._message_deltas.get(message["id"]):
+            message["content"] += "".join(deltas)
+        return message
+
+    def append_message_delta(self, msg_id: int, text: str) -> None:
+        self._message_deltas.setdefault(msg_id, []).append(text)
+
+    def flush_message_deltas(self, msg_id: int | None = None) -> None:
+        if not self._message_deltas or (msg_id is not None and msg_id not in self._message_deltas):
+            return
+        pending = self._message_deltas if msg_id is None else {msg_id: self._message_deltas[msg_id]}
+        with self.connection:
+            ts = now_ms()
+            self.connection.executemany(
+                "UPDATE group_messages SET content = content || ?, updated_at_ms = ? WHERE id = ?",
+                (("".join(deltas), ts, message_id) for message_id, deltas in pending.items()),
+            )
+        if msg_id is None:
+            self._message_deltas.clear()
+        else:
+            del self._message_deltas[msg_id]
 
     def session_in_previous_topic(self, group_id: str, session_id: str, topic_start: int) -> bool:
         return topic_start > 0 and self._one(
@@ -807,7 +851,7 @@ class Store:
     def list_messages(
         self, group_id: str, after_id: int = 0, before_id: int | None = None,
         limit: int | None = None, latest: bool = False, sender_name: str | None = None,
-        include_streaming: bool = True,
+        include_streaming: bool = True, *, message_filter: tuple[str, tuple] | None = None,
     ) -> list[dict[str, Any]]:
         sql = "SELECT * FROM group_messages WHERE group_id = ? AND id > ?"
         params: list[Any] = [group_id, after_id]
@@ -819,22 +863,26 @@ class Store:
         if sender_name is not None and sender_name.strip():
             sql += " AND sender_name = ? COLLATE NOCASE"
             params.append(sender_name.strip())
+        if message_filter is not None:
+            predicate, values = message_filter
+            sql += f" AND ({predicate})"
+            params.extend(values)
         sql += " ORDER BY id DESC" if latest else " ORDER BY id"
         if limit is not None:
             sql += " LIMIT ?"
             params.append(limit)
-        messages = self._many(sql, tuple(params))
+        messages = [self._message_with_deltas(message) for message in self._many(sql, tuple(params))]
         return messages[::-1] if latest else messages
 
     def list_streaming_messages(
-        self, group_id: str, *, after_id: int = 0,
+        self, group_id: str, *, after_id: int = 0, message_filter: tuple[str, tuple] | None = None,
     ) -> list[dict[str, Any]]:
-        return self._many(
-            """SELECT * FROM group_messages
-               WHERE group_id = ? AND id > ? AND status = 'streaming'
-               ORDER BY id ASC""",
-            (group_id, after_id),
-        )
+        predicate = "status = 'streaming'"
+        values = ()
+        if message_filter is not None:
+            extra, values = message_filter
+            predicate += f" AND ({extra})"
+        return self.list_messages(group_id, after_id=after_id, message_filter=(predicate, values))
 
     def latest_track_messages(
         self, group_id: str, *, after_id: int = 0,
@@ -895,7 +943,7 @@ class Store:
 
     def count_messages(
         self, group_id: str, *, after_id: int = 0, before_id: int | None = None,
-        include_system: bool = True,
+        include_system: bool = True, message_filter: tuple[str, tuple] | None = None,
     ) -> int:
         sql = "SELECT count(*) FROM group_messages WHERE group_id = ? AND id > ?"
         params: list[Any] = [group_id, after_id]
@@ -904,6 +952,10 @@ class Store:
             params.append(before_id)
         if not include_system:
             sql += " AND sender_type != 'system'"
+        if message_filter is not None:
+            predicate, values = message_filter
+            sql += f" AND ({predicate})"
+            params.extend(values)
         return self.connection.execute(sql, tuple(params)).fetchone()[0]
 
     def list_old_topics(

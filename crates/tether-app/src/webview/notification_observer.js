@@ -164,7 +164,6 @@
     let lastSeenElement = null;
     let lastNotifiedText = null;
     let lastSubmitted = null;
-    let settleScheduled = false;
     const pendingIncoming = new Map();
 
     const advance = (element) => {
@@ -203,7 +202,7 @@
     document.addEventListener?.("keydown", rememberSubmission, {capture: true, passive: true});
     document.addEventListener?.("click", rememberSubmission, {capture: true, passive: true});
 
-    function sample(records = []) {
+    function sample(records) {
         const now = performance.now();
         if (route !== location.href) {
             route = location.href;
@@ -218,7 +217,7 @@
             lastSubmitted = null;
             pendingIncoming.clear();
         }
-        if (now < readyAt) return;
+        if (now < readyAt) return false;
         if (lastSubmitted && now - lastSubmitted.at >= 10000) lastSubmitted = null;
 
         const busy = Array.from(document.querySelectorAll(busySelector)).some(visible);
@@ -324,21 +323,46 @@
             }
         }
 
-        if (pendingIncoming.size && !settleScheduled && typeof setTimeout === "function") {
-            settleScheduled = true;
-            setTimeout(() => {
-                settleScheduled = false;
-                sample();
-            }, 1050);
-        }
+        return busy;
     }
 
-    // 定时检查覆盖无 DOM 变动的 SPA 导航和防抖计时，变更观察器捕捉较短的状态变化。
-    new MutationObserver(sample).observe(document.documentElement, {
+    // 共用一个定时器，DOM 变更可以提前唤醒空闲轮询，并保留几何兜底需要的原始记录。
+    let timer = null;
+    let scheduledAt = Infinity;
+    let records = [];
+    function runSample() {
+        const batch = records;
+        records = [];
+        const busy = sample(batch);
+        const now = performance.now();
+        schedule(busy || armed || pendingIncoming.size > 0 || now < readyAt ? 250 : 1500);
+    }
+
+    function schedule(delay) {
+        const at = performance.now() + delay;
+        if (at >= scheduledAt) return;
+        if (timer !== null) clearTimeout(timer);
+        scheduledAt = at;
+        timer = setTimeout(() => {
+            timer = null;
+            scheduledAt = Infinity;
+            runSample();
+        }, delay);
+    }
+
+    new MutationObserver((batch) => {
+        for (const record of batch) records.push(record);
+        // 容器刚挂载时立即区分首屏历史与下一次变更送来的新消息。
+        if (!initialized || route !== location.href) runSample();
+        else schedule(150);
+    }).observe(document.documentElement, {
         subtree: true,
         childList: true,
         characterData: true,
         attributes: true,
     });
-    setInterval(sample, 250);
+    const wake = () => schedule(0);
+    window.addEventListener?.("popstate", wake);
+    window.addEventListener?.("hashchange", wake);
+    schedule(250);
 })

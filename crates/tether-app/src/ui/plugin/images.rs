@@ -1,6 +1,12 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Map;
-use std::path::PathBuf;
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tether_plugins::ui::{ImageRadius, PromptImage};
 
 use super::{
@@ -14,6 +20,110 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
+
+use crate::ui::markdown::RenderCache;
+
+const INLINE_IMAGE_CACHE_BYTES: usize = 24 * 1024 * 1024;
+const INLINE_IMAGE_CACHE_CAPACITY: usize = 128;
+
+struct CachedInlineImage {
+    format: ImageFormat,
+    encoded: SharedString,
+    image: Option<Arc<Image>>,
+    bytes: usize,
+    used: u64,
+}
+
+struct PluginImageCache {
+    inline: HashMap<u64, CachedInlineImage>,
+    bytes: usize,
+    clock: u64,
+    paths: RenderCache<PathBuf, (Instant, bool)>,
+}
+
+impl Global for PluginImageCache {}
+
+impl Default for PluginImageCache {
+    fn default() -> Self {
+        Self {
+            inline: HashMap::new(),
+            bytes: 0,
+            clock: 0,
+            paths: RenderCache::new(256, usize::MAX),
+        }
+    }
+}
+
+fn inline_image(
+    mime: &str,
+    encoded: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<(u64, Arc<Image>)> {
+    let format = ImageFormat::from_mime_type(mime)?;
+    let mut hasher = DefaultHasher::new();
+    (format, encoded).hash(&mut hasher);
+    let key = hasher.finish();
+    let cache = cx.default_global::<PluginImageCache>();
+    cache.clock += 1;
+    let used = cache.clock;
+    if let Some(entry) = cache.inline.get_mut(&key) {
+        if entry.format == format && entry.encoded.as_ref() == encoded {
+            entry.used = used;
+            return entry.image.clone().map(|image| (key, image));
+        }
+    }
+    let image = STANDARD
+        .decode(encoded)
+        .ok()
+        .map(|bytes| Arc::new(Image::from_bytes(format, bytes)));
+    let bytes = (encoded.len() + image.as_ref().map_or(0, |image| image.bytes.len()))
+        .min(INLINE_IMAGE_CACHE_BYTES);
+    let replaced = cache.inline.insert(
+        key,
+        CachedInlineImage {
+            format,
+            encoded: encoded.into(),
+            image: image.clone(),
+            bytes,
+            used,
+        },
+    );
+    cache.bytes = cache.bytes + bytes - replaced.map_or(0, |entry| entry.bytes);
+    trim_inline_images(window, cx);
+    image.map(|image| (key, image))
+}
+
+fn trim_inline_images(window: &mut Window, cx: &mut App) {
+    let cache = cx.default_global::<PluginImageCache>();
+    let mut evicted = Vec::new();
+    while cache.inline.len() > INLINE_IMAGE_CACHE_CAPACITY || cache.bytes > INLINE_IMAGE_CACHE_BYTES
+    {
+        let Some((&oldest, _)) = cache
+            .inline
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .image
+                    .as_ref()
+                    .is_none_or(|image| Arc::strong_count(image) == 1)
+            })
+            .min_by_key(|(_, entry)| entry.used)
+        else {
+            // 在用图片可暂时超出预算，节点释放引用后再收缩。
+            break;
+        };
+        let entry = cache.inline.remove(&oldest).unwrap();
+        cache.bytes -= entry.bytes;
+        evicted.extend(entry.image);
+    }
+    for image in evicted {
+        if let Some(rendered) = image.clone().get_render_image(window, cx) {
+            cx.drop_image(rendered, Some(window));
+        }
+        image.remove_asset(cx);
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct TextareaTarget {
@@ -290,7 +400,7 @@ impl TetherWindow {
 }
 
 impl PluginRenderer<'_, '_> {
-    pub(super) fn render_image(&self, node: &UiNode, id: SharedString) -> AnyElement {
+    pub(super) fn render_image(&mut self, node: &UiNode, id: SharedString) -> AnyElement {
         let UiNode::Image {
             path,
             data_url,
@@ -321,19 +431,34 @@ impl PluginRenderer<'_, '_> {
             })
             .unwrap_or_else(|| "图片".into())
             .into();
-        let source = path
-            .as_ref()
-            .filter(|path| path.is_file())
-            .cloned()
-            .map(ImageSource::from)
-            .or_else(|| {
-                let (mime, encoded) = inline?;
-                let format = ImageFormat::from_mime_type(mime)?;
-                let bytes = STANDARD.decode(encoded).ok()?;
-                Some(ImageSource::from(std::sync::Arc::new(Image::from_bytes(
-                    format, bytes,
-                ))))
-            });
+        let path = path.filter(|path| {
+            let now = Instant::now();
+            let cache = &mut self.cx.default_global::<PluginImageCache>().paths;
+            if let Some((checked, exists)) = cache.get_mut::<Path>(path) {
+                if now.duration_since(*checked) < Duration::from_secs(1) {
+                    return *exists;
+                }
+            }
+            let exists = path.is_file();
+            cache.insert(path.clone(), (now, exists), 0);
+            exists
+        });
+        let source = path.clone().map(ImageSource::from).or_else(|| {
+            let (mime, encoded) = inline?;
+            let (key, image) = inline_image(mime, encoded, self.window, self.cx)?;
+            // GPUI 的 Img 元素可在每帧结束后释放。由仍挂载的状态持有引用，
+            // 避免下一帧先渲染的新图片淘汰稍后才会绘制的旧图片。
+            self.window
+                .use_keyed_state(("plugin-inline-image", key), self.cx, |window, cx| {
+                    cx.on_release_in(window, |image: &mut Option<Arc<Image>>, window, cx| {
+                        image.take();
+                        trim_inline_images(window, cx);
+                    })
+                    .detach();
+                    Some(image.clone())
+                });
+            Some(ImageSource::from(image))
+        });
         let palette = Palette::current(self.cx);
         let radius = match radius {
             Some(ImageRadius::Pixels(value)) => px(value.max(0.)),
@@ -358,7 +483,7 @@ impl PluginRenderer<'_, '_> {
             .when_some(*max_height, |el, limit| el.max_h(px(limit.max(0.))))
             .rounded(radius)
             .overflow_hidden()
-            .when_some(path.filter(|path| path.is_file()), |el, path| {
+            .when_some(path, |el, path| {
                 let tip = name.clone();
                 el.cursor_pointer()
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -403,4 +528,50 @@ fn image_placeholder(name: SharedString, palette: Palette) -> Div {
                 .text_xs()
                 .text_color(palette.text_secondary),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{inline_image, trim_inline_images, Arc, PluginImageCache, STANDARD};
+    use base64::Engine as _;
+    use gpui_kit::{px, size, App, Context, Empty, IntoElement, Render, TestAppContext, Window};
+
+    struct ImageHost;
+
+    impl Render for ImageHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            Empty
+        }
+    }
+
+    #[gpui_kit::test]
+    fn inline_images_survive_cache_pressure_until_their_references_are_released(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.open_window(size(px(100.), px(100.)), |_, _| ImageHost);
+        window
+            .update(cx, |_, window, cx| {
+                let cx: &mut App = cx;
+                let (key, first) = inline_image("image/png", "YQ==", window, cx).unwrap();
+                let retained: Vec<_> = (0..128_u8)
+                    .map(|byte| {
+                        inline_image("image/png", &STANDARD.encode([byte, 0]), window, cx)
+                            .unwrap()
+                            .1
+                    })
+                    .collect();
+                let (_, recent) = inline_image("image/png", "YQ==", window, cx).unwrap();
+                assert!(Arc::ptr_eq(&first, &recent));
+                assert_eq!(cx.global::<PluginImageCache>().inline.len(), 129);
+
+                drop(first);
+                drop(recent);
+                trim_inline_images(window, cx);
+                let cache = cx.global::<PluginImageCache>();
+                assert_eq!(cache.inline.len(), 128);
+                assert!(!cache.inline.contains_key(&key));
+                assert_eq!(retained.len(), 128);
+            })
+            .unwrap();
+    }
 }

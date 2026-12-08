@@ -5,7 +5,10 @@ use crate::{
 };
 use reqwest::{Client, RequestBuilder};
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
 use tether_core::{
     AccessMode, AgentRunner, ImageAttachment, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
     RunnerRequest, SqliteStore, Workspace,
@@ -387,6 +390,64 @@ fn test_session(id: &str, workspace_id: &str) -> Session {
 }
 
 #[test]
+fn terminal_notification_skips_timeline_for_local_and_owned_sessions() {
+    let mut session = test_session("session", "workspace");
+    let update = RequestUpdate {
+        session_id: session.id.clone(),
+        request_id: "request".into(),
+        status: SessionStatus::Completed,
+        error: None,
+    };
+    assert!(!update.belongs_to(&session, "dot", || panic!("读取了纯本地会话时间线")));
+
+    session.has_brain_prompt = true;
+    session.origin = SessionOrigin::Brain {
+        brain_id: "dot".into(),
+    };
+    assert!(update.belongs_to(&session, "dot", || panic!("读取了本大脑会话时间线")));
+
+    session.origin = SessionOrigin::Local;
+    for (sender, request, expected) in [
+        ("dot", "request", true),
+        ("dot", "past-request", false),
+        ("grok", "request", false),
+    ] {
+        assert_eq!(
+            update.belongs_to(&session, "dot", || {
+                Ok((
+                    session.clone(),
+                    vec![SessionEvent {
+                        id: "prompt".into(),
+                        session_id: session.id.clone(),
+                        request_id: Some(request.into()),
+                        timestamp_ms: 0,
+                        kind: SessionEventKind::Prompt {
+                            sender: sender.into(),
+                            text: "继续".into(),
+                            images: Vec::new(),
+                        },
+                    }],
+                ))
+            }),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn idle_server_can_shut_down_with_runtime_alive() {
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let server = McpServer::start(runtime.clone(), McpServerOptions::new("dot", 0))
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, server.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(runtime.list_sessions().unwrap().is_empty());
+}
+
+#[test]
 fn session_list_filters_only_for_nonempty_workspace_ids() {
     let sessions = vec![
         test_session("newest", "primary"),
@@ -731,6 +792,7 @@ async fn terminal_notification(response: &mut reqwest::Response) -> Value {
 
 struct MockRunner {
     id: &'static str,
+    available: AtomicBool,
     started: async_mpsc::UnboundedSender<MockCall>,
 }
 
@@ -749,7 +811,7 @@ impl AgentRunner for MockRunner {
             id: self.id().into(),
             display_name: self.id().into(),
             binary_path: None,
-            available: true,
+            available: self.available.load(Ordering::Relaxed),
             detected_models: vec!["mock-model".into(), "fixed-model".into()],
             thinking_levels: vec!["high".into()],
             default_model: Some("mock-model".into()),
@@ -827,6 +889,131 @@ impl AgentRunner for MockRunner {
 }
 
 #[tokio::test]
+async fn start_session_reuses_runner_cache_until_requested_runner_is_missing() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let (started, mut calls) = async_mpsc::unbounded_channel();
+    runtime.register_runner(Arc::new(MockRunner {
+        id: "first",
+        available: AtomicBool::new(true),
+        started: started.clone(),
+    }));
+    let handler = TetherMcp::new(runtime.clone(), "dot");
+    let events = runtime.subscribe();
+
+    for (runner_id, expected_runner, should_detect) in [
+        (None, "first", true),
+        (None, "first", false),
+        (Some("first"), "first", false),
+        (Some("second"), "second", true),
+    ] {
+        if expected_runner == "second" {
+            runtime.register_runner(Arc::new(MockRunner {
+                id: "second",
+                available: AtomicBool::new(true),
+                started: started.clone(),
+            }));
+        }
+        let accepted = handler
+            .start_session(Parameters(StartSession {
+                workspace_id: workspace.id.clone(),
+                runner_id: runner_id.map(str::to_owned),
+                prompt: "开始".into(),
+                title: None,
+                model: None,
+                thinking_level: None,
+                service_tier: None,
+            }))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        let session = runtime
+            .get_session(accepted["session_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.runner_id, expected_runner);
+        let probes = events
+            .try_iter()
+            .filter(|event| matches!(event, RuntimeEvent::RunnerListUpdated(_)))
+            .count();
+        assert_eq!(probes, usize::from(should_detect));
+        let call = tokio::time::timeout(WAIT, calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        call.finish.send(true).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn start_session_redetects_unavailable_runners_and_expired_successes() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let (started, mut calls) = async_mpsc::unbounded_channel();
+    let runner = Arc::new(MockRunner {
+        id: "synthetic",
+        available: AtomicBool::new(false),
+        started,
+    });
+    runtime.register_runner(runner.clone());
+    runtime
+        .update_workspace_default_runner(&workspace.id, Some("synthetic"))
+        .unwrap();
+    let handler = TetherMcp::new(runtime.clone(), "dot");
+    handler.list_runners().await.unwrap();
+    assert!(!runtime.runners()[0].available);
+
+    for (runner_id, available, expire_cache) in [
+        (Some("synthetic"), true, false),
+        (None, false, true),
+        (None, true, false),
+    ] {
+        {
+            let mut expires_at = handler.state.runner_cache_expires_at.lock().unwrap();
+            assert!(Instant::now() < *expires_at);
+            if expire_cache {
+                *expires_at = Instant::now();
+            }
+        }
+        assert_ne!(runtime.runners()[0].available, available);
+        runner.available.store(available, Ordering::Relaxed);
+        let result = handler
+            .start_session(Parameters(StartSession {
+                workspace_id: workspace.id.clone(),
+                runner_id: runner_id.map(str::to_owned),
+                prompt: "开始".into(),
+                title: None,
+                model: None,
+                thinking_level: None,
+                service_tier: None,
+            }))
+            .await;
+        assert_eq!(runtime.runners()[0].available, available);
+        if available {
+            let accepted = result.unwrap().structured_content.unwrap();
+            let call = tokio::time::timeout(WAIT, calls.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(accepted["session_id"], call.request.session_id);
+            call.finish.send(true).unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err().message,
+                "没有可用的指定执行器或默认执行器"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn start_session_prefills_defaults_only_when_compatible_with_the_selected_model() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
@@ -837,6 +1024,7 @@ async fn start_session_prefills_defaults_only_when_compatible_with_the_selected_
     let (started, mut calls) = async_mpsc::unbounded_channel();
     runtime.register_runner(Arc::new(MockRunner {
         id: "synthetic",
+        available: AtomicBool::new(true),
         started,
     }));
     let handler = TetherMcp::new(runtime.clone(), "synthetic-brain");
@@ -913,6 +1101,7 @@ async fn list_session_changes_returns_paginated_deltas_and_tombstones() {
     let (started, _calls) = async_mpsc::unbounded_channel();
     runtime.register_runner(Arc::new(MockRunner {
         id: "synthetic",
+        available: AtomicBool::new(true),
         started,
     }));
     let handler = TetherMcp::new(runtime.clone(), "synthetic-brain");
@@ -1030,6 +1219,7 @@ async fn streamable_http_runs_a_brain_session_and_local_user_resumes_it() {
     for id in ["first", "preferred"] {
         runtime.register_runner(Arc::new(MockRunner {
             id,
+            available: AtomicBool::new(true),
             started: started.clone(),
         }));
     }
@@ -1357,6 +1547,7 @@ async fn grok_requires_bearer_and_creates_a_shared_session_over_loopback() {
     let (started, mut calls) = async_mpsc::unbounded_channel();
     runtime.register_runner(Arc::new(MockRunner {
         id: "synthetic",
+        available: AtomicBool::new(true),
         started,
     }));
     let events = runtime.subscribe();
@@ -1449,10 +1640,16 @@ async fn grok_requires_bearer_and_creates_a_shared_session_over_loopback() {
 
     manager.disconnect("grok").await.unwrap();
     assert_eq!(status.borrow().state, BrainConnectionState::Disconnected);
-    assert!(client
+    // 原客户端仍可能复用尚未察觉关闭的 HTTP 连接。
+    client
         .initialization()
         .send()
         .await
-        .unwrap_err()
-        .is_connect());
+        .expect_err("断开后原客户端不应收到 HTTP 响应");
+    let error = TestClient::new(local.into(), Some(TOKEN))
+        .initialization()
+        .send()
+        .await
+        .expect_err("断开后监听端口不应接受新连接");
+    assert!(error.is_connect(), "新客户端应在建立连接时失败：{error:?}");
 }

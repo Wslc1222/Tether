@@ -78,6 +78,7 @@ pub(super) fn running_dot(color: Hsla, cx: &App) -> AnyElement {
     if cx.reduce_motion() {
         dot.into_any_element()
     } else {
+        // GPUI 会把子 View 的帧失效向上传播到窗口根节点。保留同步时钟与原有渲染路径。
         dot.with_animation(
             "running-dot",
             Animation::new(Duration::from_millis(1800))

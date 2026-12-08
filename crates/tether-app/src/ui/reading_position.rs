@@ -54,6 +54,21 @@ fn deserialize(value: &str) -> SessionReadingAnchors {
     serde_json::from_str(value).unwrap_or_default()
 }
 
+impl super::TetherWindow {
+    pub(super) fn schedule_reading_anchor_write(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(350));
+        self.reading_anchor_write = Some(cx.spawn(async move |view, cx| {
+            delay.await;
+            let _ = view.update(cx, |view, _| {
+                save(&view.session_reading_anchors);
+                view.reading_anchor_write = None;
+            });
+        }));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

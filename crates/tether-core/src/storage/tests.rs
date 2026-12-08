@@ -127,7 +127,7 @@ fn deleting_session_cascades_to_its_events_only() {
 }
 
 #[test]
-fn derives_brain_prompt_from_session_origin_and_stored_prompts() {
+fn updates_brain_prompt_when_appending_a_brain_prompt() {
     let store = SqliteStore::open_in_memory().unwrap();
     store.create_workspace(&workspace("work")).unwrap();
     store.create_session(&session("brain", "work")).unwrap();
@@ -160,12 +160,24 @@ fn derives_brain_prompt_from_session_origin_and_stored_prompts() {
             assert!(sessions[0].has_brain_prompt);
             assert_eq!(sessions[1].has_brain_prompt, has_brain_prompt);
             assert_eq!(sessions[1].origin, SessionOrigin::Local);
+            let page = store.list_session_changes(0, 10, filter).unwrap();
+            assert_eq!(
+                page.changes[1].session.as_ref().unwrap().has_brain_prompt,
+                has_brain_prompt
+            );
         }
     };
     assert_flags(false);
-    for (i, sender) in ["你", "本地", "\tLoCaL\n", "\u{3000}USER ", ""]
-        .into_iter()
-        .enumerate()
+    for (i, sender) in [
+        "你",
+        "本地",
+        "\tLoCaL\n",
+        "\u{3000}USER ",
+        "",
+        "plugin:notes",
+    ]
+    .into_iter()
+    .enumerate()
     {
         store
             .append_event(&SessionEvent {
@@ -179,17 +191,66 @@ fn derives_brain_prompt_from_session_origin_and_stored_prompts() {
             .unwrap();
     }
     assert_flags(false);
-    store
-        .append_event(&SessionEvent {
-            kind: SessionEventKind::Prompt {
-                sender: "brain-x".into(),
-                text: "检查进度".into(),
-                images: Vec::new(),
-            },
-            ..event("remote-prompt", &local.id, 12)
-        })
-        .unwrap();
+    let mut prompt = SessionEvent {
+        kind: SessionEventKind::Prompt {
+            sender: "brain-x".into(),
+            text: "检查进度".into(),
+            images: Vec::new(),
+        },
+        ..event("local-0", &local.id, 12)
+    };
+    assert!(store.append_event(&prompt).is_err());
+    assert_flags(false);
+    prompt.id = "remote-prompt".into();
+    store.append_event(&prompt).unwrap();
     assert_flags(true);
+}
+
+#[test]
+fn migrates_legacy_brain_prompt_flags_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy-prompts.db");
+    {
+        let db = Connection::open(&path).unwrap();
+        let legacy = SCHEMA.replace(",\n    has_brain_prompt INTEGER NOT NULL DEFAULT 0", "");
+        db.execute_batch(&legacy).unwrap();
+        db.execute_batch(
+            "INSERT INTO workspaces (id, name, path, access_mode)
+             VALUES ('work', '工作区', '/work', 'read_only');
+             INSERT INTO sessions
+                (id, title, workspace_id, runner_id, origin, status, unread, created_at_ms, updated_at_ms)
+             VALUES ('remote', '远程提问', 'work', 'agy', '{\"type\":\"local\"}', 'completed', 0, 10, 12),
+                    ('local', '本地提问', 'work', 'agy', '{\"type\":\"local\"}', 'completed', 0, 10, 12);",
+        )
+        .unwrap();
+        for (i, (session_id, sender)) in [
+            ("local", "\t\u{3000}UsEr\u{00a0}"),
+            ("local", "\u{2003}\u{202f}"),
+            ("local", "plugin:notes"),
+            ("remote", "远程大脑"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let kind = serde_json::json!({"type": "prompt", "sender": sender, "text": "继续"});
+            db.execute(
+                "INSERT INTO session_events (id, session_id, timestamp_ms, kind)
+                 VALUES (?1, ?2, 11, ?3)",
+                params![format!("prompt-{i}"), session_id, kind.to_string()],
+            )
+            .unwrap();
+        }
+    }
+
+    for _ in 0..2 {
+        let store = SqliteStore::open(&path).unwrap();
+        let sessions = store.list_sessions(None).unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].id, "local");
+        assert!(!sessions[0].has_brain_prompt);
+        assert_eq!(sessions[1].id, "remote");
+        assert!(sessions[1].has_brain_prompt);
+    }
 }
 
 #[test]

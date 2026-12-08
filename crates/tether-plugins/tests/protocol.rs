@@ -280,6 +280,12 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         use std::io::Write;
         let mut stdin = child.stdin.take().unwrap();
         writeln!(stdin, "{}", serde_json::to_string(&init).unwrap()).unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"event":"ui.slot_state","params":{"slot":"popover","visible":true}})
+        )
+        .unwrap();
     }
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());

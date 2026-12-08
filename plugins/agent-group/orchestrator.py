@@ -20,6 +20,7 @@ DELIVERY_MODES = ("queue", "steer")
 WATCHDOG_WAKEUP_LIMIT = 2
 AUTO_RETURN_LIMIT = 20
 DISPATCH_TIMEOUT = 20
+STREAM_FLUSH_INTERVAL = 0.5
 TURN_OPTION_FIELDS = ("thinking_level", "service_tier")
 STATUS_LABELS = {"running": "运行中", "queued": "排队中", "waiting": "等待中"}
 CODE_SPANS = re.compile(
@@ -262,6 +263,7 @@ class Orchestrator:
         self._seen_ahead: dict[str, set[int]] = {}
         self._controls_since_init: dict[str, set[str]] = {}
         self._pending_option_sync: dict[str, dict[str, str | None]] = {}
+        self.next_stream_flush_at: float | None = None
 
     def initialize(self) -> None:
         for session_id in self.store.session_tags().keys() - self.app.sessions.keys():
@@ -1458,6 +1460,8 @@ class Orchestrator:
     def _finish(self, turn: Turn, status: str, hint: str | None = None, *, pump: bool = True) -> None:
         if not self._owns_turn(turn):
             return
+        if turn.message_id is not None:
+            self.store.flush_message_deltas(turn.message_id)
         if turn.cancelled:
             status, hint = "cancelled", None
         if self.turns.get(turn.key) is turn:
@@ -2025,11 +2029,10 @@ class Orchestrator:
             if expired is not None and expired.session_id == session_id:
                 self._cancel_expired_prompt(expired, request_id, from_prompt=True)
                 return
-        member = self.store.member_for_session(session_id)
-        if member is None:
+        binding = self.store.session_bindings.get(session_id)
+        if binding is None:
             return
-        key = execution_key(member["id"], member.get("instance_slot"))
-        turn = self.turns.get(key)
+        turn = self.turns.get(execution_key(*binding))
         if event_type == "prompt":
             original_request = self._observed_requests.get(session_id)
             self._observed_requests[session_id] = request_id
@@ -2040,6 +2043,7 @@ class Orchestrator:
                 # 实时插话的新 prompt 属于原请求，之后的输出仍写入原回复。
                 self.follow_ups.pop(submitted.sender)
                 if not submitted.cancelled:
+                    member = self.store.get_execution(*binding)
                     self._record_delivery(submitted, member, into=turn)
                     if submitted.dispatch is not None and submitted.dispatch.awaiting_host:
                         submitted.dispatch.resolve("steered")
@@ -2064,7 +2068,8 @@ class Orchestrator:
             self._terminal_sessions.add(session_id)
             if self._observed_requests.get(session_id) == request_id:
                 self._observed_requests.pop(session_id)
-        if turn is None or turn.cancelled or not turn.started or turn.request_id != request_id:
+        if (turn is None or turn.session_id != session_id or turn.cancelled
+                or not turn.started or turn.request_id != request_id):
             return
 
         if event_type in ("thought_delta", "assistant_delta", "tool_call", "usage_updated"):
@@ -2073,10 +2078,13 @@ class Orchestrator:
             if turn.message_id is None:
                 turn.summary_text += kind["text"]
             else:
-                message = self.store.get_message(turn.message_id)
-                self.store.update_message(turn.message_id, content=message["content"] + kind["text"])
+                self.store.append_message_delta(turn.message_id, kind["text"])
+                if self.next_stream_flush_at is None:
+                    self.next_stream_flush_at = turn.last_activity_at + STREAM_FLUSH_INTERVAL
                 self.app.message_changed(turn.group_id, turn.message_id)
         elif event_type == "tool_call":
+            if turn.message_id is not None:
+                self.store.flush_message_deltas(turn.message_id)
             turn.running_tools = max(0, turn.running_tools + (1 if kind.get("ok") is None else -1))
             tool_name = " ".join(kind["tool_name"].split())[:60]
             if tool_name and turn.message_id is not None:

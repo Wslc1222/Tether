@@ -19,8 +19,10 @@ mod workspace;
 mod tests;
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     env, io, iter,
+    rc::Rc,
     sync::{mpsc, Arc},
     thread,
     time::Duration,
@@ -70,8 +72,9 @@ use self::{
     plugin::{plugin_icon, PluginsState, RightPanelTrigger},
     reading_position::{ReadingAnchor, SessionReadingAnchors},
     session::{
-        minimap::SessionViewport, question::SessionQuestionDraft, SessionSortMode,
-        WorkspaceSessionOrder,
+        minimap::{SessionViewport, TurnMinimap},
+        question::SessionQuestionDraft,
+        SessionSortMode, WorkspaceSessionOrder,
     },
     settings::SettingsSection,
     toast::{Toast, ToastKind},
@@ -318,9 +321,12 @@ pub(crate) struct TetherWindow {
     slash_composer: slash_composer::SlashComposer,
     draft_images: HashMap<String, Vec<ImageAttachment>>,
     question_drafts: HashMap<String, SessionQuestionDraft>,
-    expanded_events: HashSet<String>,
+    expanded_events: HashMap<String, String>,
+    turn_minimap: RefCell<TurnMinimap>,
+    thumbnails: Rc<RefCell<crate::attachments::ThumbnailCache>>,
     session_viewports: HashMap<String, SessionViewport>,
     session_reading_anchors: SessionReadingAnchors,
+    reading_anchor_write: Option<Task<()>>,
     timeline_focus: FocusHandle,
     _plugin_overlay_escape: Subscription,
     plugin_panel_open: bool,
@@ -375,6 +381,13 @@ impl TetherWindow {
         (view.collapsed_workspaces, view.collapsed_workspace_groups) =
             view.sidebar_collapse_preferences.load();
         view.session_reading_anchors = reading_position::load();
+        cx.on_app_quit(|view, _| {
+            if view.reading_anchor_write.take().is_some() {
+                reading_position::save(&view.session_reading_anchors);
+            }
+            async {}
+        })
+        .detach();
         view.notifications = notifications;
         view.notifications.ensure_delegate();
         view.notifications.request_authorization_if_enabled();
@@ -446,7 +459,7 @@ impl TetherWindow {
     fn restore_startup_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.state.active().map(|row| row.session.id.clone()) {
             if self.view == View::Command {
-                self.open_unread_session();
+                self.open_unread_session(cx);
             }
             self.draft(&id, window, cx);
         } else if self.view == View::Command {
@@ -550,7 +563,7 @@ impl TetherWindow {
                 gpui_kit::base::apply_system_reduce_motion(cx);
                 #[cfg(any(target_os = "macos", test))]
                 view.clear_active_brain_web_unread(window, cx);
-                if view.conversation_visible() && view.open_unread_session() {
+                if view.conversation_visible() && view.open_unread_session(cx) {
                     cx.notify();
                 }
             }
@@ -605,9 +618,12 @@ impl TetherWindow {
             slash_composer: slash_composer::SlashComposer::default(),
             draft_images: HashMap::new(),
             question_drafts: HashMap::new(),
-            expanded_events: HashSet::new(),
+            expanded_events: HashMap::new(),
+            turn_minimap: RefCell::default(),
+            thumbnails: Rc::default(),
             session_viewports: HashMap::new(),
             session_reading_anchors: SessionReadingAnchors::new(),
+            reading_anchor_write: None,
             timeline_focus: cx.focus_handle(),
             _plugin_overlay_escape: plugin_overlay_escape,
             plugin_panel_open,
@@ -678,6 +694,7 @@ impl TetherWindow {
         let mut order_changed = false;
         let mut permission_mode_changed = false;
         let mut replacement_candidates = None;
+        let mut ui_changed = false;
         for event in events {
             if matches!(event, RuntimeEvent::PermissionModeUpdated { .. }) {
                 permission_mode_changed = true;
@@ -694,6 +711,7 @@ impl TetherWindow {
                     replacement_candidates =
                         Some(self.session_replacement_candidates(&row.session));
                 }
+                self.expanded_events.retain(|_, session| session != id);
                 self.drafts.remove(id);
                 self.draft_images.remove(id);
                 self.question_drafts.remove(id);
@@ -702,6 +720,7 @@ impl TetherWindow {
                 reading_anchors_changed |= self.session_reading_anchors.remove(id).is_some();
                 if self.open_session_menu.as_ref() == Some(id) {
                     self.open_session_menu = None;
+                    ui_changed = true;
                     Self::restore_session_menu_focus(window, cx);
                 }
                 self.workspace_session_order.retain(|_, order| {
@@ -819,11 +838,14 @@ impl TetherWindow {
                 }
                 _ => None,
             };
-            if let Err(error) =
-                self.state
-                    .apply_event(&runtime, event, conversation_visible && app_active)
+            match self
+                .state
+                .apply_window_event(&runtime, event, conversation_visible, app_active)
             {
-                self.toast(ToastKind::Warning, format!("更新工作区失败：{error}"), cx);
+                Ok(changed) => ui_changed |= changed,
+                Err(error) => {
+                    self.toast(ToastKind::Warning, format!("更新工作区失败：{error}"), cx)
+                }
             }
             if let Some(message) = visible_failure {
                 self.toast(ToastKind::Warning, message, cx);
@@ -834,15 +856,18 @@ impl TetherWindow {
             let mode = runtime.permission_mode();
             if self.permission_mode != mode {
                 self.apply_permission_mode(mode);
+                ui_changed = true;
             }
         }
         // 未读状态主要由桌面维护。应用即使在重新打开该会话前退出，也应跳到最新。
-        for row in self.state.sessions.iter().filter(|row| row.session.unread) {
-            if let Some(anchor @ ReadingAnchor::Turn(_)) =
-                self.session_reading_anchors.get_mut(&row.session.id)
-            {
-                *anchor = ReadingAnchor::Latest;
-                reading_anchors_changed = true;
+        if ui_changed {
+            for row in self.state.sessions.iter().filter(|row| row.session.unread) {
+                if let Some(anchor @ ReadingAnchor::Turn(_)) =
+                    self.session_reading_anchors.get_mut(&row.session.id)
+                {
+                    *anchor = ReadingAnchor::Latest;
+                    reading_anchors_changed = true;
+                }
             }
         }
         if runners_changed {
@@ -925,6 +950,8 @@ impl TetherWindow {
             self.session_reading_anchors
                 .retain(|id, _| session_exists(id));
             reading_anchors_changed |= anchor_count != self.session_reading_anchors.len();
+            self.expanded_events
+                .retain(|_, session| session_exists(session));
             self.drafts.retain(|id, _| draft_exists(id));
             self.draft_images.retain(|id, _| draft_exists(id));
             self.question_drafts.retain(|id, _| session_exists(id));
@@ -956,9 +983,11 @@ impl TetherWindow {
             self.persist_session_order();
         }
         if reading_anchors_changed {
-            reading_position::save(&self.session_reading_anchors);
+            self.schedule_reading_anchor_write(cx);
         }
-        cx.notify();
+        if ui_changed || order_changed {
+            cx.notify();
+        }
     }
 
     fn detect_runners(&mut self, cx: &mut Context<Self>) {
@@ -1113,7 +1142,7 @@ impl TetherWindow {
         self.set_view(view.clone(), window, cx);
         if view == View::Command {
             if let Some(id) = self.state.active().map(|row| row.session.id.clone()) {
-                self.open_unread_session();
+                self.open_unread_session(cx);
                 if returning {
                     self.session_viewports.remove(&id);
                 }
@@ -1128,21 +1157,26 @@ impl TetherWindow {
         }
     }
 
-    fn open_unread_session(&mut self) -> bool {
+    fn open_unread_session(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(row) = self.state.active_mut().filter(|row| row.session.unread) else {
             return false;
         };
         row.session.unread = false;
         let id = row.session.id.clone();
         self.session_viewports.remove(&id);
-        self.record_session_reading_anchor(&id, ReadingAnchor::Latest);
+        self.record_session_reading_anchor(&id, ReadingAnchor::Latest, cx);
         true
     }
 
-    fn record_session_reading_anchor(&mut self, id: &str, anchor: ReadingAnchor) {
+    fn record_session_reading_anchor(
+        &mut self,
+        id: &str,
+        anchor: ReadingAnchor,
+        cx: &mut Context<Self>,
+    ) {
         if self.session_reading_anchors.get(id) != Some(&anchor) {
             self.session_reading_anchors.insert(id.to_owned(), anchor);
-            reading_position::save(&self.session_reading_anchors);
+            self.schedule_reading_anchor_write(cx);
         }
     }
 
@@ -1786,7 +1820,24 @@ impl Render for TetherWindow {
             )
             .absolute()
         });
-        root
+        root.child({
+            let cache = self.thumbnails.clone();
+            // 即使本帧没有会话视图，也要结算上一帧的可见缩略图。
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, cx| {
+                    let evicted = cache.borrow_mut().finish_frame();
+                    if !evicted.is_empty() {
+                        window.defer(cx, move |window, _| {
+                            for image in evicted {
+                                image.drop_from_window(window);
+                            }
+                        });
+                    }
+                },
+            )
+            .absolute()
+        })
     }
 }
 

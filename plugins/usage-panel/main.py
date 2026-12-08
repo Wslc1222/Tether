@@ -314,12 +314,20 @@ class UsagePanel:
             self.accounts = {item["runner_id"]: item for item in snapshot.get("accounts", [])}
             self.settings = params["settings"]
         elif event == "app.changed":
-            self.active_session_id = params["app"].get("active_session_id")
+            session_id = params["app"].get("active_session_id")
+            if session_id == self.active_session_id:
+                return
+            self.active_session_id = session_id
         elif event == "core.session_updated":
             session = params["session"]
             self.sessions[session["id"]] = session
+            if session["id"] != self.active_session_id:
+                return
         elif event == "core.session_deleted":
-            self.sessions.pop(params.get("session_id"), None)
+            session_id = params["session_id"]
+            self.sessions.pop(session_id, None)
+            if session_id != self.active_session_id:
+                return
         elif event == "core.runners_updated":
             self.runners = {item["id"]: item for item in params["runners"]}
         elif event == "core.account_updated":
@@ -328,8 +336,10 @@ class UsagePanel:
         elif event == "settings.updated":
             self.settings = params["settings"]
         elif event == "ui.slot_state":
-            if params["slot"] == "popover":
+            if params["slot"] == "popover" and params["visible"] != self.popover_visible:
                 self.popover_visible = params["visible"]
+                if self.popover_visible:
+                    self.render_popover()
             return
         elif event == "ui.action":
             action = params["action_id"]
@@ -354,13 +364,17 @@ class UsagePanel:
                     notify("ui.set_popover", open=False, action_id=SUMMARY)
                     return
                 self.page = target
-                self.render()
+                if self.popover_visible:
+                    self.render_popover()
                 notify("ui.set_popover", open=True, action_id=SUMMARY)
                 return
             if action in ("page_prev", "page_next"):
                 pages = list(self.pages(session))
                 step = -1 if action == "page_prev" else 1
                 self.page = pages[(pages.index(self.page) + step) % len(pages)]
+                if self.popover_visible:
+                    self.render_popover()
+                return
             elif action == REFRESH:
                 runner_id = self.page[1] or session.get("runner_id")
                 runner_ids = [runner_id] if runner_id else [
@@ -373,11 +387,13 @@ class UsagePanel:
                     notify("core.refresh_account", runner_id=runner_id)
                 notify("app.toast", message="已请求刷新额度", tone="info")
                 return
-            elif action != SUMMARY:
+            else:
                 return
         else:
             return
         self.render()
+        if self.popover_visible:
+            self.render_popover()
 
     def pages(self, session):
         pages = {(panel, None, 0): (title, []) for panel, title in SESSION_PANELS.items()}
@@ -452,6 +468,10 @@ class UsagePanel:
                      tooltip, panel="quota")
         notify("ui.set_status_items", items=items)
 
+    def render_popover(self):
+        session = self.sessions.get(self.active_session_id) or {}
+        usage = session.get("usage") or {}
+        warn = self.settings.get("warn_context_percent", 80)
         pages = self.pages(session)
         group, runner_id, _ = self.page
         if self.page not in pages:

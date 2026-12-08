@@ -126,21 +126,41 @@ pub fn proxy_environment(
 
 /// 读取系统代理与显式环境变量，供即将启动的子进程使用。
 pub fn child_proxy_environment() -> BTreeMap<String, String> {
-    #[cfg(target_os = "macos")]
-    let system = std::process::Command::new("/usr/sbin/scutil")
-        .arg("--proxy")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| parse_scutil_proxy(&String::from_utf8_lossy(&output.stdout)))
-        .unwrap_or_default();
-    #[cfg(not(target_os = "macos"))]
-    let system = SystemProxy::default();
     let inherited = PROXY_KEYS
         .into_iter()
         .filter_map(|key| env::var(key).ok().map(|value| (key.into(), value)))
         .collect();
-    proxy_environment(&system, &inherited)
+    #[cfg(target_os = "macos")]
+    {
+        use std::{
+            process::Command,
+            sync::Mutex,
+            time::{Duration, Instant},
+        };
+
+        const SYSTEM_PROXY_TTL: Duration = Duration::from_secs(5);
+        static SYSTEM_PROXY: Mutex<Option<(Instant, SystemProxy)>> = Mutex::new(None);
+
+        let mut cached = SYSTEM_PROXY.lock().unwrap();
+        if cached
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= SYSTEM_PROXY_TTL)
+        {
+            *cached = Command::new("/usr/sbin/scutil")
+                .arg("--proxy")
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .map(|output| {
+                    let system = parse_scutil_proxy(&String::from_utf8_lossy(&output.stdout));
+                    (Instant::now(), system)
+                });
+        }
+        if let Some((_, system)) = cached.as_ref() {
+            return proxy_environment(system, &inherited);
+        }
+    }
+    proxy_environment(&SystemProxy::default(), &inherited)
 }
 
 #[cfg(test)]

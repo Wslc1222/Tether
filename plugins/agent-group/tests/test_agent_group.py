@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import mcp
 import ui
 from main import DEFAULT_SETTINGS, AgentGroupPlugin
-from orchestrator import Orchestrator, extract_directed_content, parse_mention_levels, parse_mentions
+from orchestrator import Orchestrator, Turn, extract_directed_content, parse_mention_levels, parse_mentions
 from prompts import build_identity_prompt, build_prompt, build_summary_prompt
 from store import SCHEMA, Store
 
@@ -577,6 +577,28 @@ class OrchestrationTests(unittest.TestCase):
         self.event(turn.session_id, turn.request_id, "assistant_delta", text=content)
         self.event(turn.session_id, turn.request_id, "completed", summary="完成")
         return self.store.get_message(turn.message_id)
+
+    def test_session_binding_cache_tracks_instances_and_ignores_ordinary_deltas(self):
+        member = self.member("开发")
+        member_id, sid = member["id"], member["session_id"]
+        self.assertEqual(self.store.session_bindings.get(sid), (member_id, None))
+        self.store.update_member(member_id, max_concurrency=2)
+        self.assertEqual(self.store.session_bindings.get(sid), (member_id, 1))
+        instance = self.store.get_or_create_instance(member_id, 2)
+        self.store.update_instance(instance["id"], session_id="second")
+        self.assertEqual(self.store.session_bindings.get("second"), (member_id, 2))
+        self.store.update_instance(instance["id"], session_id="rebound")
+        self.assertNotIn("second", self.store.session_bindings)
+        self.assertEqual(self.store.session_bindings["rebound"], (member_id, 2))
+        self.store.update_member(member_id, max_concurrency=1)
+        self.assertNotIn("rebound", self.store.session_bindings)
+        self.assertEqual(self.store.session_bindings.get(sid), (member_id, None))
+        self.store.remove_member(member_id)
+        queries = []
+        self.store.connection.set_trace_callback(queries.append)
+        for session_id in (sid, "second", "ordinary"):
+            self.event(session_id, "request", "assistant_delta", text="普通会话")
+        self.assertEqual(queries, [])
 
     def test_mentions_ignore_code_and_identifier_substrings(self):
         names = ["Lead", "Lead_2", "审查", "foo-bar", "agy 规划者"]
@@ -2387,6 +2409,7 @@ class ProtocolTests(unittest.TestCase):
             },
         }}
         self.plugin.handle_frame(self.initial_frame)
+        self.slot_visible("right_panel", True)
         self.addCleanup(self.plugin.store.close)
         initialization = self.frames()
         self.reply(next(frame for frame in initialization if frame["method"] == "brains.list"),
@@ -2412,6 +2435,9 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.handle_frame({"event": "ui.action", "params": {
             "action_id": action_id, "source": "slot", "slot": slot, "payload": payload,
         }})
+
+    def slot_visible(self, slot, visible):
+        self.plugin.handle_frame({"event": "ui.slot_state", "params": {"slot": slot, "visible": visible}})
 
     def click(self, root, action_id, *, slot="main_view", **payload):
         node = find_ui(root, action_id=action_id)
@@ -3519,6 +3545,135 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn("最新内容", json.dumps(patch, ensure_ascii=False))
         self.assertNotIn("中间内容", json.dumps(patch, ensure_ascii=False))
 
+    def test_stream_deltas_render_before_batch_commit_and_flush_at_boundaries(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        member = store.add_member(group_id, "开发", "runner", is_lead=True)
+        member_id = member["id"]
+        store.update_member(member_id, session_id="group-session")
+        self.plugin.select_group(group_id)
+        trigger = store.append_message(group_id, "user", "你", "请检查")
+        message = store.append_message(group_id, "member", "开发", sender_id=member_id,
+                                       session_id="group-session", status="streaming")
+        msg_id = message["id"]
+        turn = Turn(member_id, group_id, "group-session", request_id="request", started=True,
+                    message_id=msg_id, trigger_id=trigger["id"])
+        self.plugin.orchestrator.turns[turn.key] = turn
+        self.render()
+
+        def event(event_type, **fields):
+            self.plugin.handle_frame({"event": "core.session_event", "params": {"event": {
+                "session_id": turn.session_id, "request_id": turn.request_id,
+                "kind": {"type": event_type, **fields},
+            }}})
+
+        with closing(sqlite3.connect(Path(self.directory.name) / "groups.db")) as disk:
+            def persisted():
+                return disk.execute("SELECT content, status FROM group_messages WHERE id = ?", (msg_id,)).fetchone()
+
+            for text in ("第", "一批"):
+                event("assistant_delta", text=text)
+            self.assertEqual(persisted(), ("", "streaming"))
+            self.plugin.flush_render()
+            patch_frame, = self.frames()
+            self.assertEqual(patch_frame["method"], "ui.render_patch")
+            self.assertIn("第一批", json.dumps(patch_frame, ensure_ascii=False))
+            self.reply(patch_frame, {})
+            self.assertAlmostEqual(self.plugin.wait_seconds(), 0.5)
+            self.now += 0.51
+            self.plugin.poll_watchdog()
+            self.assertEqual(persisted(), ("第一批", "streaming"))
+            event("assistant_delta", text="工具前")
+            event("tool_call", tool_name="读取")
+            self.assertEqual(persisted(), ("第一批工具前", "streaming"))
+            event("assistant_delta", text="失败前")
+            event("failed", message="合成失败")
+            self.assertEqual(persisted(), ("第一批工具前失败前", "failed"))
+            final = store.append_message(group_id, "member", "开发", status="streaming")
+            store.append_message_delta(final["id"], "退出前")
+            self.assertFalse(self.plugin.handle_frame({"event": "host.shutdown", "params": {}}))
+            self.assertEqual(disk.execute("SELECT content FROM group_messages WHERE id = ?", (final["id"],)).fetchone(),
+                             ("退出前",))
+
+    def test_hidden_slots_skip_build_and_restore_current_stream_on_reopen(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        self.plugin.select_group(group_id)
+        self.render()
+        for slot in ("main_view", "right_panel"):
+            self.slot_visible(slot, False)
+        message = store.append_message(group_id, "member", "开发", status="streaming")
+        store.append_message_delta(message["id"], "隐藏期间新增")
+        self.plugin.group_changed(group_id)
+        with patch.object(ui, "build_main_view") as main, patch.object(ui, "build_right_panel") as panel:
+            self.assertEqual(set(self.render()), {"left_sidebar"})
+            main.assert_not_called()
+            panel.assert_not_called()
+        self.plugin.next_patch_at = self.now + 0.12
+        self.slot_visible("main_view", True)
+        roots = self.render()
+        self.assertIn("隐藏期间新增", json.dumps(roots["main_view"], ensure_ascii=False))
+        self.assertNotIn("right_panel", roots)
+        self.slot_visible("right_panel", True)
+        self.assertEqual(set(self.render()), {"right_panel"})
+
+    def test_reopening_pinned_stream_renders_each_delta_once_with_or_without_member_filter(self):
+        store = self.plugin.store
+        for filter_member in (False, True):
+            with self.subTest(filter_member=filter_member):
+                group_id = store.create_group(f"研发 {filter_member}", "ws")["id"]
+                member = store.add_member(group_id, "开发", "runner")
+                reply = store.append_message(group_id, "member", "开发", "已落盘：",
+                                             sender_id=member["id"], status="streaming")
+                self.plugin.select_group(group_id)
+                main = self.render()["main_view"]
+                if filter_member:
+                    chip = find_ui(main, key=f"filter-member-{member['id']}")
+                    self.click(chip, "filter_member")
+                    main = self.render()["main_view"]
+                card_key = f"msg-{reply['id']}"
+                self.assertEqual(find_ui(main, key=card_key + "-body")["content"], "已落盘：")
+                self.slot_visible("main_view", False)
+                for index in range(12):
+                    store.append_message(group_id, "user", "你", f"补充 {index}", mentions=["开发"])
+                for text in ("内存", "增量"):
+                    store.append_message_delta(reply["id"], text)
+
+                self.slot_visible("main_view", True)
+                main = self.render()["main_view"]
+                cards = list(walk_ui(find_ui(main, key="chat-flow")))
+                keys = [card.get("key") for card in cards]
+                self.assertEqual(keys.count(card_key), 1)
+                self.assertLess(keys.index("pinned-streaming-banner"), keys.index(card_key))
+                self.assertEqual(find_ui(main, key=card_key + "-body")["content"], "已落盘：内存增量")
+
+    def test_timed_stream_flush_retries_when_another_connection_holds_a_write_lock(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        reply = store.append_message(group_id, "member", "开发", "已有", status="streaming")
+        msg_id = reply["id"]
+        store.append_message_delta(msg_id, "第一段")
+        self.plugin.orchestrator.next_stream_flush_at = self.now
+        store.connection.execute("PRAGMA busy_timeout = 0")
+
+        with closing(sqlite3.connect(Path(self.directory.name) / "groups.db")) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            self.plugin.poll_watchdog()
+            self.assertAlmostEqual(self.plugin.wait_seconds(), 0.5)
+            self.assertEqual(store.get_message(msg_id)["content"], "已有第一段")
+            store.append_message_delta(msg_id, "第二段")
+            writer.rollback()
+
+            self.plugin.poll_watchdog()
+            self.assertEqual(writer.execute("SELECT content FROM group_messages WHERE id = ?", (msg_id,)).fetchone(),
+                             ("已有",))
+            self.now += 0.5
+            self.plugin.poll_watchdog()
+            self.assertEqual(writer.execute("SELECT content FROM group_messages WHERE id = ?", (msg_id,)).fetchone(),
+                             ("已有第一段第二段",))
+            self.assertEqual(store.get_message(msg_id)["content"], "已有第一段第二段")
+            self.assertIsNone(self.plugin.wait_seconds())
+
     def test_mcp_pages_reads_and_matches_caller_before_routing(self):
         group_id = self.plugin.store.create_group("研发", "ws")["id"]
         self.plugin.store.add_member(group_id, "审查", "runner")
@@ -3661,7 +3816,10 @@ class ProtocolTests(unittest.TestCase):
     def test_watchdog_polling_and_render_patch_share_monotonic_deadlines(self):
         current = 100.0
         self.plugin.clock = lambda: current
-        self.plugin.next_watchdog_at = 115.0
+        self.plugin.poll_watchdog()
+        self.assertIsNone(self.plugin.wait_seconds())
+        self.plugin.orchestrator.turns["member"] = Turn("member", "group", "session", started=True)
+        self.plugin.poll_watchdog()
         self.plugin.next_patch_at = 101.0
         self.plugin.patch_ids = {99}
         self.assertAlmostEqual(self.plugin.wait_seconds(), 1.0)
@@ -3673,6 +3831,9 @@ class ProtocolTests(unittest.TestCase):
             self.plugin.poll_watchdog()
             check.assert_called_once()
         self.assertAlmostEqual(self.plugin.wait_seconds(), 15.0)
+        self.plugin.orchestrator.turns.clear()
+        self.plugin.poll_watchdog()
+        self.assertIsNone(self.plugin.wait_seconds())
 
     def test_new_topic_dialog_resets_composer_and_mcp_pages_from_separator(self):
         store = self.plugin.store
@@ -4486,6 +4647,7 @@ class ProtocolTests(unittest.TestCase):
         for frame in frames:
             self.reply(frame, {})
         self.plugin.select_group(group_id)
+        self.slot_visible("main_view", True)
         main = self.render()["main_view"]
         card = next(node for node in walk_ui(main) if node.get("key") == f"msg-{message['id']}")
         self.assertIn("original-model", json.dumps(card, ensure_ascii=False))
@@ -4505,4 +4667,4 @@ class ProtocolTests(unittest.TestCase):
         frames = [json.loads(line) for line in started.stdout.splitlines()]
         self.assertEqual(started.stderr, "")
         self.assertEqual({frame["params"]["slot"] for frame in frames if frame.get("method") == "ui.render"},
-                         {"left_sidebar", "main_view", "right_panel"})
+                         {"left_sidebar", "main_view"})

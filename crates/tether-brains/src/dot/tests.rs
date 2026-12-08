@@ -146,6 +146,26 @@ async fn connects_at_first_successful_poll_without_mcp_traffic_and_retries() {
     })
     .await;
 
+    fs::remove_file(root.join("poll")).unwrap();
+    assert!(tokio::time::timeout(
+        PROBE_INTERVAL + Duration::from_secs(1),
+        status.wait_for(|status| status.state == BrainConnectionState::LocalReady),
+    )
+    .await
+    .is_err());
+    tokio::time::timeout(
+        CONNECTED_PROBE_INTERVAL,
+        status.wait_for(|status| status.state == BrainConnectionState::LocalReady),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    fs::write(root.join("poll"), "").unwrap();
+    wait_status(&mut status, |status| {
+        status.state == BrainConnectionState::Connected
+    })
+    .await;
+
     let exit = Instant::now();
     fs::write(root.join("exit-1"), "").unwrap();
     wait_status(&mut status, |status| {

@@ -373,6 +373,7 @@ class TaskBoardPlugin:
         }
         self.active_workspace_id: str | None = None
         self.main_view_visible = False
+        self.main_view_dirty = True
 
         self.view_mode: str = "kanban"
         self.view_mode_override: bool = False
@@ -1669,15 +1670,25 @@ class TaskBoardPlugin:
     def render_all(self) -> None:
         self._render_rail_badge()
         self.notify("ui.render", slot="left_sidebar", root=self.build_left_sidebar())
+        self.main_view_dirty = True
+        if self.main_view_visible:
+            self._render_main_view()
+
+    def _render_main_view(self) -> None:
         self.notify("ui.render", slot="main_view", root=self.build_main_view())
+        self.main_view_dirty = False
 
     def _set_main_view_visible(self, visible: bool) -> None:
         became_visible = visible and not self.main_view_visible
         self.main_view_visible = visible
+        if not visible:
+            self.main_view_dirty = True
         if visible and (became_visible or self.store.unread_count):
             if self.store.unread_count:
                 self.store.save(clear_unread=True)
             self._render_rail_badge()
+        if became_visible and self.main_view_dirty:
+            self._render_main_view()
 
     def _update_app_state(self, app_state: dict[str, Any]) -> None:
         self.active_workspace_id = app_state.get("active_workspace_id")
@@ -1717,7 +1728,6 @@ class TaskBoardPlugin:
             self.settings.update(params.get("settings") or {})
             if not self.view_mode_override and self.settings.get("default_view") in ("kanban", "list"):
                 self.view_mode = self.settings["default_view"]
-            self._update_app_state(params.get("app") or {})
             snapshot = params.get("snapshot") or {}
             self.sessions = {item["id"]: item for item in snapshot.get("sessions", []) if "id" in item}
             self.workspaces = {
@@ -1725,6 +1735,7 @@ class TaskBoardPlugin:
             }
             self.register_mcp()
             self.render_all()
+            self._update_app_state(params.get("app") or {})
             return True
 
         if event == "app.changed":

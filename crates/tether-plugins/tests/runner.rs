@@ -267,6 +267,8 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
         ..Default::default()
     });
     host.start_plugin("usage-panel").await.unwrap();
+    host.set_slot_visible("usage-panel", tether_plugins::PluginSlot::Popover, true)
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             changes.recv().await.unwrap();

@@ -22,6 +22,7 @@ use tether_core::{SessionEvent, TetherRuntime};
 use tokio::{
     process::Command,
     sync::{watch, Mutex},
+    time::{sleep_until, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -124,6 +125,7 @@ static DOT_FIELDS: LazyLock<[BrainConfigField; 5]> = LazyLock::new(|| {
 const MAX_RETRIES: u32 = 5;
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 const PROBE_INTERVAL: Duration = Duration::from_secs(2);
+const CONNECTED_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 
 pub struct DotBrainAdapter {
     runtime: Arc<TetherRuntime>,
@@ -375,38 +377,52 @@ impl Tunnel {
             Err(error) => return Some(format!("无法启动 tunnel-client（{error}）")),
         };
         let pid = child.pid();
-        let mut interval = tokio::time::interval(PROBE_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut next_probe = Instant::now();
         let failure = loop {
-            tokio::select! {
+            let (started_at, health) = tokio::select! {
                 biased;
                 _ = stop.cancelled() => break None,
                 exit = child.wait() => break Some(match exit {
                     Ok(exit) => format!("tunnel-client 已退出（{exit}）"),
                     Err(error) => format!("无法等待 tunnel-client 退出（{error}）"),
                 }),
-                _ = interval.tick() => {
-                    let health = tokio::select! {
-                        biased;
-                        _ = stop.cancelled() => break None,
-                        health = probe_health(&self.binary, &self.health_path, pid) => health,
-                    };
-                    let (state, detail) = match health {
-                        Some((health, address)) if health.result == "ok"
-                            && health.control_plane_poll.is_some_and(|poll| poll.ok) => (
-                            BrainConnectionState::Connected,
-                            format!("已连接控制面 · 隧道面板 http://{address}/ui"),
-                        ),
-                        Some((health, _)) if health.healthz.is_some_and(|check| check.ok)
-                            && health.readyz.is_some_and(|check| check.ok) => (
-                            BrainConnectionState::LocalReady,
-                            "等待 OpenAI 控制面成功轮询".into(),
-                        ),
-                        _ => (BrainConnectionState::LocalReady, "等待 tunnel-client 就绪".into()),
-                    };
-                    set_status(status, state, Some(detail));
+                result = async {
+                    sleep_until(next_probe).await;
+                    let started_at = Instant::now();
+                    (started_at, probe_health(&self.binary, &self.health_path, pid).await)
+                } => result,
+            };
+            let (state, detail) = match health {
+                Some((health, address))
+                    if health.result == "ok"
+                        && health.control_plane_poll.is_some_and(|poll| poll.ok) =>
+                {
+                    (
+                        BrainConnectionState::Connected,
+                        format!("已连接控制面 · 隧道面板 http://{address}/ui"),
+                    )
                 }
-            }
+                Some((health, _))
+                    if health.healthz.is_some_and(|check| check.ok)
+                        && health.readyz.is_some_and(|check| check.ok) =>
+                {
+                    (
+                        BrainConnectionState::LocalReady,
+                        "等待 OpenAI 控制面成功轮询".into(),
+                    )
+                }
+                _ => (
+                    BrainConnectionState::LocalReady,
+                    "等待 tunnel-client 就绪".into(),
+                ),
+            };
+            next_probe = started_at
+                + if state == BrainConnectionState::Connected {
+                    CONNECTED_PROBE_INTERVAL
+                } else {
+                    PROBE_INTERVAL
+                };
+            set_status(status, state, Some(detail));
         };
         let _ = child.cleanup().await;
         failure

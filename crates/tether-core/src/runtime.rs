@@ -1343,14 +1343,14 @@ impl TetherRuntime {
         let started_at = Instant::now();
         self.record_event(
             &mut state.store,
-            session,
+            &session_id,
             &request_id,
             SessionEventKind::Prompt {
                 sender,
                 text,
                 images,
             },
-            Some(SessionStatus::Running),
+            Some((session, SessionStatus::Running)),
             None,
         )?;
         let baseline = control
@@ -1542,10 +1542,10 @@ impl TetherRuntime {
         let result = state.session(&session_id).and_then(|session| {
             self.record_event(
                 &mut state.store,
-                session,
+                &session_id,
                 &request_id,
                 kind,
-                Some(status),
+                Some((session, status)),
                 usage.as_ref(),
             )
         });
@@ -1705,6 +1705,22 @@ impl TetherRuntime {
                 self.remove_approval(store, active, session_id, &approval_id)?;
                 return Ok(());
             }
+            RunnerEvent::Progress(
+                kind @ (SessionEventKind::ThoughtDelta { .. }
+                | SessionEventKind::AssistantDelta { .. }
+                | SessionEventKind::ToolCall { .. }),
+            ) => {
+                let active = state.active.get_mut(session_id).unwrap();
+                active.observe_progress(&kind, active.elapsed_ms());
+                return self.record_event(
+                    &mut state.store,
+                    session_id,
+                    request_id,
+                    kind,
+                    None,
+                    None,
+                );
+            }
             event => event,
         };
         let mut session = state.session(session_id)?;
@@ -1715,14 +1731,14 @@ impl TetherRuntime {
                 session.has_brain_prompt |= mark_brain;
                 return self.record_event(
                     &mut state.store,
-                    session,
+                    session_id,
                     request_id,
                     SessionEventKind::Prompt {
                         sender: steer.sender,
                         text: steer.prompt,
                         images: steer.images,
                     },
-                    mark_brain.then_some(SessionStatus::Running),
+                    mark_brain.then_some((session, SessionStatus::Running)),
                     None,
                 );
             }
@@ -1750,15 +1766,6 @@ impl TetherRuntime {
                 session.model = model.or(session.model);
                 session.thinking_level = thinking_level.or(session.thinking_level);
                 session.service_tier = service_tier.or(session.service_tier);
-            }
-            RunnerEvent::Progress(
-                kind @ (SessionEventKind::ThoughtDelta { .. }
-                | SessionEventKind::AssistantDelta { .. }
-                | SessionEventKind::ToolCall { .. }),
-            ) => {
-                let active = state.active.get_mut(session_id).unwrap();
-                active.observe_progress(&kind, active.elapsed_ms());
-                return self.record_event(&mut state.store, session, request_id, kind, None, None);
             }
             _ => return Err(RuntimeError::InvalidRunnerEvent),
         }
@@ -1842,21 +1849,21 @@ impl TetherRuntime {
     fn record_event(
         &self,
         store: &mut SqliteStore,
-        mut session: Session,
+        session_id: &str,
         request_id: &str,
         kind: SessionEventKind,
-        status: Option<SessionStatus>,
+        session_update: Option<(Session, SessionStatus)>,
         usage: Option<&SessionUsage>,
     ) -> Result<(), RuntimeError> {
         let timestamp_ms = now_ms();
         let event = SessionEvent {
             id: Uuid::new_v4().to_string(),
-            session_id: session.id.clone(),
+            session_id: session_id.into(),
             request_id: Some(request_id.into()),
             timestamp_ms,
             kind,
         };
-        if let Some(status) = status {
+        let session = if let Some((mut session, status)) = session_update {
             if matches!(
                 status,
                 SessionStatus::Completed | SessionStatus::Failed | SessionStatus::Cancelled
@@ -1869,13 +1876,15 @@ impl TetherRuntime {
             }
             session.status = status;
             store.record_event(&session, &event, usage)?;
+            Some(session)
         } else {
             store.append_event(&event)?;
-        }
+            None
+        };
         self.inner
             .bus
             .publish(RuntimeEvent::SessionEventAppended(event));
-        if status.is_some() {
+        if let Some(session) = session {
             self.inner
                 .bus
                 .publish(RuntimeEvent::SessionUpserted(session));

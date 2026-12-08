@@ -630,13 +630,29 @@ impl PluginHost {
         );
     }
 
+    fn has_topic_subscriber(&self, topic: &str) -> bool {
+        (self.webviews.events.receiver_count() > 0
+            && self
+                .webviews
+                .active
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|active| subscribes_any(&active.topics, &[topic])))
+            || self.plugins.read().unwrap().values().any(|plugin| {
+                let data = plugin.view.data.lock().unwrap();
+                data.rpc.as_ref().is_some_and(|rpc| rpc.is_alive())
+                    && subscribes_any(&data.topics, &[topic])
+            })
+    }
+
     fn broadcast_topic(&self, topics: &[&str], event: &str, params: impl Fn() -> Value) {
         let serialized = OnceCell::new();
         let payload = || serialized.get_or_init(&params).clone();
         self.webviews.notify(None, topics, event, payload);
         for plugin in self.plugins.read().unwrap().values() {
             let data = plugin.view.data.lock().unwrap();
-            if let Some(rpc) = &data.rpc {
+            if let Some(rpc) = data.rpc.as_ref().filter(|rpc| rpc.is_alive()) {
                 if subscribes_any(&data.topics, topics) {
                     rpc.try_notify(event, payload());
                 }
@@ -657,6 +673,9 @@ impl PluginHost {
     pub fn push_runtime_event(&self, event: RuntimeEvent) {
         match event {
             RuntimeEvent::SessionUpserted(session) => {
+                if !self.has_topic_subscriber("sessions") {
+                    return;
+                }
                 let usage = self.runtime.session_usage(&session.id);
                 self.push_session_updated(PluginSessionSummary::new(session, usage));
             }
@@ -673,6 +692,9 @@ impl PluginHost {
                     "core.usage_updated",
                     || json!({ "session_id": session_id, "usage": usage }),
                 );
+                if !self.has_topic_subscriber("sessions") {
+                    return;
+                }
                 if let Ok(Some(session)) = self.runtime.get_session(&session_id) {
                     self.push_session_updated(PluginSessionSummary::new(session, Some(usage)));
                 }
@@ -680,6 +702,9 @@ impl PluginHost {
             RuntimeEvent::AccountUpdated(account) => self.push_account_updated(account),
             RuntimeEvent::RunnerListUpdated(runners) => self.push_runners_updated(runners),
             RuntimeEvent::WorkspaceChanged => {
+                if !self.has_topic_subscriber("workspaces") {
+                    return;
+                }
                 let workspaces = self.runtime.list_workspaces().unwrap_or_default();
                 let workspace_groups = self.runtime.list_workspace_groups().unwrap_or_default();
                 self.broadcast_topic(
@@ -1060,6 +1085,11 @@ impl Plugin {
         data.snapshot.turn_annotations.clear();
         data.snapshot.rail_badge = None;
         data.snapshot.header_badges.clear();
+        for (&slot, &visible) in &data.slot_visibility {
+            if visible && manifest.slots.contains(&slot) {
+                rpc.try_notify("ui.slot_state", json!({ "slot": slot, "visible": true }));
+            }
+        }
         drop(data);
         let _ = self.view.events.send(PluginHostEvent {
             plugin_id: plugin_id.into(),

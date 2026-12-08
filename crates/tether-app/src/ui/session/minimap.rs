@@ -12,7 +12,7 @@ use gpui_kit::{
 use tether_core::{is_brain_prompt_sender, SessionEvent, SessionEventKind};
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{summary_line, Palette, TetherWindow, HOVER};
+use super::{session_turn_starts, summary_line, Palette, TetherWindow, HOVER};
 use crate::ui::reading_position::ReadingAnchor;
 
 const PREVIEW_LENGTH: usize = 48;
@@ -109,6 +109,53 @@ pub(super) fn turn_minimap_items(
             }
         })
         .collect()
+}
+
+#[derive(Default)]
+pub(in crate::ui) struct TurnMinimap {
+    session_id: String,
+    starts: Vec<usize>,
+    items: Vec<TurnMinimapItem>,
+}
+
+impl TurnMinimap {
+    pub(super) fn update(
+        &mut self,
+        session_id: &str,
+        events: &[SessionEvent],
+        changed_from: Option<usize>,
+    ) -> (&[usize], &[TurnMinimapItem]) {
+        let first_turn = if self.session_id != session_id {
+            self.session_id = session_id.to_owned();
+            self.starts.clear();
+            self.items.clear();
+            Some(0)
+        } else {
+            changed_from.map(|index| {
+                self.starts
+                    .partition_point(|&start| start <= index)
+                    .saturating_sub(1)
+            })
+        };
+        if let Some(first_turn) = first_turn {
+            let first_event = self.starts.get(first_turn).copied().unwrap_or(0);
+            self.starts.truncate(first_turn);
+            self.items.truncate(first_turn);
+            let tail = &events[first_event..];
+            let starts = session_turn_starts(tail);
+            self.items.extend(
+                turn_minimap_items(tail, &starts, 0)
+                    .into_iter()
+                    .map(|mut item| {
+                        item.index += first_turn;
+                        item
+                    }),
+            );
+            self.starts
+                .extend(starts.into_iter().map(|start| start + first_event));
+        }
+        (&self.starts, &self.items)
+    }
 }
 
 pub(super) fn active_turn_index(
@@ -316,7 +363,7 @@ impl SessionViewport {
                     if let Some(anchor) = anchor
                         .filter(|_| view.state.active().is_some_and(|row| !row.session.unread))
                     {
-                        view.record_session_reading_anchor(&session_id, anchor);
+                        view.record_session_reading_anchor(&session_id, anchor, cx);
                     }
                     if geometry_changed {
                         let mut layout = viewport.layout.borrow_mut();
@@ -340,10 +387,11 @@ impl SessionViewport {
         })
     }
 
-    pub(super) fn rail(
+    pub(super) fn rail<'a>(
         &self,
         session_id: &str,
-        items: Vec<(TurnMinimapItem, &str)>,
+        items: impl ExactSizeIterator<Item = (&'a TurnMinimapItem, &'a str)>,
+        earlier_turns: usize,
         palette: Palette,
         window: &mut Window,
         cx: &mut Context<TetherWindow>,
@@ -364,11 +412,12 @@ impl SessionViewport {
             .overflow_y_scroll()
             .track_scroll(&self.rail_scroll)
             .occlude()
-            .children(items.into_iter().map(|(item, turn_id)| {
+            .children(items.map(|(item, turn_id)| {
                 let turn_id = turn_id.to_owned();
                 let index = item.index;
+                let loaded = index >= earlier_turns;
                 let is_active = active == Some(index);
-                let color = match (is_active, item.from_brain, item.loaded) {
+                let color = match (is_active, item.from_brain, loaded) {
                     (true, true, _) => palette.brain_accent,
                     (true, false, _) => palette.text_primary.opacity(0.88),
                     (false, _, true) => palette.text_secondary.opacity(0.36),
@@ -390,7 +439,7 @@ impl SessionViewport {
                 } else {
                     "你"
                 };
-                let hint = if item.loaded {
+                let hint = if loaded {
                     ""
                 } else {
                     "（点击加载并跳转）"
@@ -431,7 +480,7 @@ impl SessionViewport {
                         let Some(viewport) = view.session_viewports.get(session_id.as_ref()) else {
                             return;
                         };
-                        if !item.loaded {
+                        if !loaded {
                             let limit = view
                                 .session_turn_limits
                                 .entry(session_id.to_string())
@@ -447,7 +496,7 @@ impl SessionViewport {
                         };
                         viewport.layout.borrow_mut().active = Some(index);
                         viewport.rail_scroll.scroll_to_item(index);
-                        view.record_session_reading_anchor(session_id.as_ref(), anchor);
+                        view.record_session_reading_anchor(session_id.as_ref(), anchor, cx);
                         cx.notify();
                     }));
                 div()
@@ -469,6 +518,53 @@ impl SessionViewport {
 #[cfg(test)]
 mod tests {
     use super::{px, ReadingAnchor, ScrollIntent, SessionEvent, SessionEventKind, SessionViewport};
+
+    #[test]
+    fn cached_turns_refresh_the_changed_tail_and_reset_on_session_switch() {
+        let event = |id: &str, request: &str, kind| SessionEvent {
+            id: id.into(),
+            session_id: "session".into(),
+            request_id: Some(request.into()),
+            timestamp_ms: 0,
+            kind,
+        };
+        let mut events = vec![
+            event("old", "a", SessionEventKind::Cancelled),
+            event(
+                "prompt",
+                "b",
+                SessionEventKind::Prompt {
+                    sender: "你".into(),
+                    text: "第二轮".into(),
+                    images: Vec::new(),
+                },
+            ),
+            event(
+                "reply",
+                "b",
+                SessionEventKind::AssistantDelta { text: "短".into() },
+            ),
+        ];
+        let mut cache = super::TurnMinimap::default();
+        let (starts, items) = cache.update("session", &events, None);
+        assert_eq!(starts, [0, 1]);
+        assert!(!items[1].substantial);
+        let old_preview = items[0].preview.as_ptr();
+        let (_, items) = cache.update("session", &events, None);
+        assert_eq!(items[0].preview.as_ptr(), old_preview);
+
+        events[2].kind = SessionEventKind::AssistantDelta {
+            text: "长".repeat(160),
+        };
+        let (starts, items) = cache.update("session", &events, Some(2));
+        assert_eq!(starts, [0, 1]);
+        assert!(items[1].substantial);
+        assert_eq!(items[0].preview.as_ptr(), old_preview);
+
+        let (starts, items) = cache.update("other", &events[..1], None);
+        assert_eq!(starts, [0]);
+        assert_eq!(items.len(), 1);
+    }
 
     #[test]
     fn aligning_an_older_turn_keeps_its_page_without_scroll_range() {
