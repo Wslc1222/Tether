@@ -1,5 +1,7 @@
 """群聊的 GPUI 声明式界面，由 Tether 宿主渲染。"""
 
+import math
+import time
 from collections import Counter
 from datetime import datetime
 
@@ -7,6 +9,8 @@ from store import execution_key, execution_name, same_member_selection
 from zlib import crc32
 
 
+MISSING = "未提供"
+GENERIC_LIMIT_LABELS = {"主要额度", "次要额度", "额度窗口"}
 COMPOSER_KEY = "composer_input"
 IDENTITY_TONES = ("info", "accent", "success", "brain")
 PERMISSION_PRESENTATION = {
@@ -627,6 +631,7 @@ def build_main_view(
     executions=None, can_start_topic=False, old_topics=(), earlier_topics_count=0, topic_separator=None,
     view_mode="all", member_filter=None, hidden_replies=0, activity=(), pinned_streaming=(), queue_items=(),
     recipient_name=None, reply_target=False, recipient_busy=False, follow_up_mode="steer",
+    popover_visible=False,
 ):
     root = {"kind": "column", "key": "main-root", "grow": True, "gap": "none"}
     if group is None:
@@ -664,6 +669,9 @@ def build_main_view(
     header_right = [_button(
         "新话题", "new_topic", payload=group_payload, icon="rotate-cw", tone="ghost", size="xs",
         disabled=not can_start_topic,
+    ), _button(
+        "额度面板", "toggle_quota_popover", icon="gauge", size="xs", popover_trigger=True,
+        tone="secondary" if popover_visible else "ghost",
     )]
     if active or active_count:
         overview.append({"kind": "dot", "tone": "info", "size": 6})
@@ -891,6 +899,129 @@ def build_main_view(
         children.extend([_build_filter_bar(group_payload, members, activity, view_mode, member_filter), {"kind": "divider"}])
     children.extend([chat_scroll, composer_dock])
     return {**root, "children": children}
+
+
+def _compact(tokens):
+    if tokens is None:
+        return MISSING
+    for divisor, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "k")):
+        if tokens >= divisor:
+            return f"{tokens / divisor:.1f}".rstrip("0").rstrip(".") + suffix
+    return str(tokens)
+
+
+def _quota_risk(percent):
+    if percent is None:
+        return "muted"
+    if percent >= 95:
+        return "danger"
+    return "warning" if percent > 80 else "info"
+
+
+def _progress(label, value, percent, tone):
+    if percent is None:
+        return {
+            "kind": "key_value",
+            "items": [{"key": label, "value": value, "tone": tone}],
+        }
+    return {
+        "kind": "progress",
+        "label": label,
+        "value": max(0, min(1, percent / 100)),
+        "value_label": value,
+        "tone": tone,
+    }
+
+
+def _duration(minutes):
+    days, remainder = divmod(minutes, 24 * 60)
+    hours, minutes = divmod(remainder, 60)
+    return " ".join(
+        f"{value} {unit}"
+        for value, unit in ((days, "天"), (hours, "小时"), (minutes, "分"))
+        if value
+    ) or "0 分"
+
+
+def _limit_label(limit):
+    minutes = limit.get("window_minutes")
+    label = (limit.get("label") or "").strip()
+    if " · " in label:
+        group, suffix = label.split(" · ", 1)
+        if suffix in GENERIC_LIMIT_LABELS and minutes:
+            return f"{group} · {_duration(minutes)}"
+        return label
+    return _duration(minutes) if minutes else label or "额度窗口"
+
+
+def _limit_value(limit):
+    if limit.get("reached"):
+        return "已触顶"
+    percent = limit.get("used_percent")
+    if percent is not None:
+        return f"{percent:.0f}%"
+    used, total = limit.get("used"), limit.get("limit")
+    if used is not None or total is not None:
+        value = f"{_compact(used)} / {_compact(total)}"
+        return f"{value} {limit['unit']}" if limit.get("unit") else value
+    return MISSING
+
+
+def _quota_panel(account, limits):
+    state = account.get("state")
+    if state != "ok":
+        status = {
+            "unsupported": MISSING,
+            "signed_out": "未登录",
+            "error": account.get("message") or "获取额度失败",
+        }.get(state, "尚未获取")
+        return [_text(status, "caption", "warning" if state == "error" else "muted", max_lines=1)]
+
+    plan_label = (account.get("plan") or {}).get("label")
+    items = [{"kind": "key_value", "items": [{"key": "套餐", "value": plan_label}]}] if plan_label else []
+    if not limits:
+        return [*items, _text(f"额度{MISSING}", "caption", "muted", max_lines=1)]
+    now = time.time() * 1000
+    for limit in limits:
+        percent = limit.get("used_percent")
+        resets = limit.get("resets_at_ms")
+        if resets is None:
+            reset_label = f"重置时间{MISSING}"
+            if percent == 0 and not limit.get("reached"):
+                reset_label = "尚未使用（未开始计时）"
+        elif resets > now:
+            reset_label = f"{_duration(math.ceil((resets - now) / 60_000))}后重置"
+        else:
+            reset_label = "已到重置时间"
+        items.append({
+            "kind": "column", "gap": "xs", "children": [
+                _progress(_limit_label(limit), _limit_value(limit), percent,
+                         "danger" if limit.get("reached") else _quota_risk(percent)),
+                _text(reset_label, "caption", "muted", max_lines=1),
+            ],
+        })
+    return items
+
+
+def build_quota_popover(title, position, total, account, limits):
+    header = {
+        "kind": "box", "direction": "row", "align": "center", "gap": "xs",
+        "children": [
+            {"kind": "box", "direction": "row", "width": 48, "children": [
+                _button("‹", "quota_page_prev", tone="ghost", size="xs", tooltip="上一页"),
+            ]},
+            {"kind": "box", "grow": True, "children": [
+                _text(f"{title} · {position}/{total}", "caption", align="center", max_lines=1),
+            ]},
+            {"kind": "box", "direction": "row", "justify": "end", "gap": "none", "width": 48, "children": [
+                _button("刷新额度", "refresh_quota", icon="refresh-cw", tone="ghost", size="xs"),
+                _button("›", "quota_page_next", tone="ghost", size="xs", tooltip="下一页"),
+            ]},
+        ],
+    }
+    content = (_quota_panel(account, limits) if account is not None
+               else [_text("暂无执行器", "caption", "muted", max_lines=1)])
+    return {"kind": "box", "min_height": 168, "gap": "xs", "children": [header, *content]}
 
 
 def _workspace_options(workspaces):

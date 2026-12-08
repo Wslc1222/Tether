@@ -2402,7 +2402,8 @@ class ProtocolTests(unittest.TestCase):
             "settings": {"context_warn_percent": 70.0},
             "app": {"active_view": "plugin:agent-group"},
             "snapshot": {
-                "sessions": [], "accounts": [], "workspaces": [{"id": "ws", "name": "工作区"}],
+                "sessions": [], "accounts": [{"runner_id": "runner", "state": "signed_out"}],
+                "workspaces": [{"id": "ws", "name": "工作区"}],
                 "runners": [{"id": "runner", "display_name": "执行器", "available": True,
                              "detected_models": ["model"], "thinking_levels": ["high"],
                              "service_tiers": SPEED_TIERS, "default_service_tier": "default"}],
@@ -2458,6 +2459,104 @@ class ProtocolTests(unittest.TestCase):
             elif frame.get("method") == "ui.set_badge":
                 self.reply(frame, {})
         return roots
+
+    def test_quota_button_tracks_host_popover_visibility(self):
+        group = self.plugin.store.create_group("协作组", "ws")
+        self.plugin.select_group(group["id"])
+        header = find_ui(self.render()["main_view"], key="group-header")
+        buttons = header["children"][1]["children"]
+        self.assertEqual(buttons[0]["action_id"], "new_topic")
+        self.assertEqual(buttons[1], {
+            "kind": "button", "action_id": "toggle_quota_popover", "label": "额度面板",
+            "icon": "gauge", "icon_only": True, "size": "xs", "tooltip": "额度面板",
+            "popover_trigger": True, "tone": "ghost",
+        })
+        self.action("toggle_quota_popover")
+        self.assertEqual(self.frames(), [{
+            "event": "ui.set_popover", "params": {"open": True, "action_id": "quota_summary"},
+        }])
+
+        self.slot_visible("popover", True)
+        roots = self.render()
+        self.assertEqual(find_ui(roots["main_view"], action_id="toggle_quota_popover")["tone"], "secondary")
+        self.assertEqual(roots["popover"]["min_height"], 168)
+        self.plugin.handle_frame({"event": "ui.action", "params": {
+            "action_id": "quota_summary", "source": "header_action", "slot": "popover",
+        }})
+        self.assertIn("popover", self.render())
+
+        self.action("toggle_quota_popover")
+        self.assertEqual(self.frames(), [{
+            "event": "ui.set_popover", "params": {"open": False, "action_id": "quota_summary"},
+        }])
+        self.slot_visible("popover", False)
+        roots = self.render()
+        self.assertNotIn("popover", roots)
+        self.assertEqual(find_ui(roots["main_view"], action_id="toggle_quota_popover")["tone"], "ghost")
+
+    def test_quota_pages_prioritize_group_runners_and_refresh_current_page(self):
+        first = self.plugin.store.create_group("协作组", "ws")
+        second = self.plugin.store.create_group("其他群", "ws")
+        self.plugin.store.add_member(first["id"], "规划者", "planner")
+        self.plugin.store.add_member(first["id"], "第二位规划者", "planner")
+        self.plugin.store.add_member(first["id"], "执行者", "runner")
+        self.plugin.store.add_member(second["id"], "执行者", "runner")
+        self.plugin.select_group(first["id"])
+        self.plugin.handle_frame({"event": "core.runners_updated", "params": {"runners": [
+            {"id": "idle", "display_name": "备用", "available": True},
+            {"id": "runner", "display_name": "执行器", "available": True},
+            {"id": "planner", "display_name": "规划器", "available": True},
+        ]}})
+        self.plugin.handle_frame({"event": "core.account_updated", "params": {"account": {
+            "runner_id": "planner", "state": "ok", "plan": {"label": "Pro"},
+            "limits": [{"window_minutes": minutes, "used_percent": percent}
+                       for minutes, percent in ((60, 0), (120, 81), (180, 95))],
+        }}})
+        self.plugin.handle_frame({"event": "core.account_updated", "params": {"account": {
+            "runner_id": "account-only", "state": "unsupported",
+        }}})
+        self.slot_visible("popover", True)
+        root = self.render()["popover"]
+        self.assertTrue(find_ui(root, value="额度 · 规划器 (1/2) · 1/5"))
+        self.assertEqual(find_ui(root, kind="progress", label="1 小时")["tone"], "info")
+        self.assertEqual(find_ui(root, kind="progress", label="2 小时")["tone"], "warning")
+        self.assertTrue(find_ui(root, value="尚未使用（未开始计时）"))
+        self.assertEqual(sum(node["kind"] == "progress" for node in walk_ui(root)), 2)
+        self.action("quota_page_next", slot="popover")
+        root = self.render()["popover"]
+        self.assertTrue(find_ui(root, value="额度 · 规划器 (2/2) · 2/5"))
+        self.assertEqual(find_ui(root, kind="progress", label="3 小时")["tone"], "danger")
+        self.action("refresh_quota", slot="popover")
+        self.assertEqual(self.frames(), [
+            {"event": "core.refresh_account", "params": {"runner_id": "planner"}},
+            {"event": "app.toast", "params": {"message": "已请求刷新额度", "tone": "info"}},
+        ])
+        for title in ("执行器 · 3/5", "备用 · 4/5", "account-only · 5/5", "规划器 (1/2) · 1/5"):
+            self.action("quota_page_next", slot="popover")
+            self.assertTrue(find_ui(self.render()["popover"], value=f"额度 · {title}"))
+        self.action("quota_page_prev", slot="popover")
+        self.assertTrue(find_ui(self.render()["popover"], value="额度 · account-only · 5/5"))
+        self.action("select_group", slot="left_sidebar", group_id=second["id"])
+        self.assertTrue(find_ui(self.render()["popover"], value="额度 · 执行器 · 1/5"))
+
+    def test_quota_popover_renders_account_status_updates(self):
+        self.slot_visible("popover", True)
+        self.assertTrue(find_ui(self.render()["popover"], value="未登录"))
+        for state, message, label, tone in [
+            ("unknown", None, "尚未获取", "muted"),
+            ("unsupported", None, "未提供", "muted"),
+            ("signed_out", None, "未登录", "muted"),
+            ("error", None, "获取额度失败", "warning"),
+            ("error", "服务暂不可用", "服务暂不可用", "warning"),
+            ("ok", None, "额度未提供", "muted"),
+        ]:
+            with self.subTest(state=state, message=message):
+                self.plugin.handle_frame({"event": "core.account_updated", "params": {"account": {
+                    "runner_id": "runner", "state": state, "message": message,
+                }}})
+                roots = self.render()
+                self.assertEqual(set(roots), {"popover"})
+                self.assertEqual(find_ui(roots["popover"], value=label)["tone"], tone)
 
     def mcp_call(self, tool, caller="brain", **arguments):
         self.plugin.handle_frame({"id": "mcp-reply", "method": "mcp.call_tool", "params": {

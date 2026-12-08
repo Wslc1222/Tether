@@ -43,6 +43,9 @@ class AgentGroupPlugin:
         self.sessions = {}
         self.workspaces = {}
         self.runners = {}
+        self.accounts = {}
+        self.popover_visible = False
+        self.quota_page = (None, 0)
         self.brains = {}
         self.active_workspace_id = None
         self.visible = False
@@ -114,6 +117,7 @@ class AgentGroupPlugin:
         self.sessions = {item["id"]: item for item in snapshot["sessions"]}
         self.workspaces = {item["id"]: item for item in snapshot["workspaces"]}
         self.runners = {item["id"]: item for item in snapshot["runners"]}
+        self.accounts = {item["runner_id"]: item for item in snapshot.get("accounts", [])}
         self.orchestrator = Orchestrator(self)
         groups = self.store.list_groups()
         self.group_id = groups[0]["id"] if groups else None
@@ -195,6 +199,8 @@ class AgentGroupPlugin:
     def select_group(self, group_id):
         if group_id != self.group_id:
             self.group_id = group_id
+            self.quota_page = (None, 0)
+            self.dirty_slots.add("popover")
             self.panel_tab = "members"
             self.panel_member_form = None
             self.panel_group_settings = {}
@@ -444,6 +450,7 @@ class AgentGroupPlugin:
                 topic_separator=topic_separator, hidden_replies=hidden_replies,
                 view_mode=self.view_mode, member_filter=self.member_filter, activity=activity, queue_items=queue_items,
                 pinned_streaming=[self.display_message(message) for message in pinned_streaming],
+                popover_visible=self.popover_visible,
             )
         elif main_visible:
             self.displayed.clear()
@@ -501,6 +508,18 @@ class AgentGroupPlugin:
                 self.patch_ids.clear()
                 self.composer_actions_dirty = False
             self.render_views(sidebar)
+        if self.popover_visible and "popover" in self.dirty_slots:
+            pages = self.quota_pages()
+            runner_id, _ = self.quota_page
+            title, limits = pages[self.quota_page]
+            self.send_render("ui.render", {
+                "slot": "popover",
+                "root": ui.build_quota_popover(
+                    title, list(pages).index(self.quota_page) + 1, len(pages),
+                    self.accounts.get(runner_id, {}) if runner_id is not None else None, limits,
+                ),
+            })
+            self.dirty_slots.remove("popover")
         if self.render_requests or not self.visible:
             return
         if self.composer_actions_dirty:
@@ -543,6 +562,31 @@ class AgentGroupPlugin:
             if self.orchestrator.next_stream_flush_at is not None:
                 deadlines.append(self.orchestrator.next_stream_flush_at)
         return max(0.0, min(deadlines) - self.clock()) if deadlines else None
+
+    def quota_pages(self):
+        members = self.store.list_members(self.group_id) if self.group_id else []
+        runner_ids = dict.fromkeys([
+            *(member["runner_id"] for member in members), *self.runners, *self.accounts,
+        ])
+        pages = {}
+        for runner_id in runner_ids:
+            account = self.accounts.get(runner_id, {})
+            limits = (account.get("limits") or []) if account.get("state") == "ok" else []
+            page_size = 2 if (account.get("plan") or {}).get("label") else 3
+            count = max(1, (len(limits) + page_size - 1) // page_size)
+            name = self.runners.get(runner_id, {}).get("display_name") or runner_id
+            for index in range(count):
+                title = f"额度 · {name}"
+                if count > 1:
+                    title += f" ({index + 1}/{count})"
+                start = index * page_size
+                pages[runner_id, index] = (title, limits[start:start + page_size])
+        if not pages:
+            pages[None, 0] = ("额度", [])
+        if self.quota_page not in pages:
+            first_runner_page = (self.quota_page[0], 0)
+            self.quota_page = first_runner_page if first_runner_page in pages else next(iter(pages))
+        return pages
 
     def poll_watchdog(self):
         now = self.clock()
@@ -733,6 +777,8 @@ class AgentGroupPlugin:
                 self.orchestrator.member_changed(member_id, group_id)
             else:
                 self.store.add_member(group_id, **changes)
+            if group_id == self.group_id:
+                self.dirty_slots.add("popover")
             if self.panel_member_form is form:
                 self.panel_member_form = None
             self.sync_session_tags()
@@ -803,7 +849,28 @@ class AgentGroupPlugin:
         action = params["action_id"]
         slot = params.get("slot")
         payload = params.get("payload") or {}
-        if action == "new_group":
+        if action == "toggle_quota_popover":
+            self.notify("ui.set_popover", open=not self.popover_visible, action_id="quota_summary")
+        elif action == "quota_summary":
+            self.dirty_slots.add("popover")
+        elif action in ("quota_page_prev", "quota_page_next"):
+            pages = list(self.quota_pages())
+            step = -1 if action == "quota_page_prev" else 1
+            self.quota_page = pages[(pages.index(self.quota_page) + step) % len(pages)]
+            self.dirty_slots.add("popover")
+        elif action == "refresh_quota":
+            self.quota_pages()
+            runner_id, _ = self.quota_page
+            runner_ids = [runner_id] if runner_id else [
+                runner_id for runner_id, runner in self.runners.items() if runner.get("available")
+            ]
+            if runner_ids:
+                for runner_id in runner_ids:
+                    self.notify("core.refresh_account", runner_id=runner_id)
+                self.toast("已请求刷新额度")
+            else:
+                self.toast("暂无可刷新额度的执行器", "warning")
+        elif action == "new_group":
             self.new_group()
         elif action in ("select_group", "open_group"):
             group = self.store.get_group(payload["group_id"])
@@ -950,6 +1017,8 @@ class AgentGroupPlugin:
                             ):
                                 raise ValueError("该成员已移除，或仍有会话在运行或等待处理")
                             self.store.remove_member(member["id"])
+                            if group_id == self.group_id:
+                                self.dirty_slots.add("popover")
                             self.orchestrator.member_changed(member["id"], group_id)
                             self.sync_session_tags()
                             self.group_changed(group_id)
@@ -1176,6 +1245,9 @@ class AgentGroupPlugin:
                     if self.right_panel_visible != params["visible"]:
                         self.right_panel_visible = params["visible"]
                         self.dirty_slots.add("right_panel")
+                elif params["slot"] == "popover" and self.popover_visible != params["visible"]:
+                    self.popover_visible = params["visible"]
+                    self.dirty_slots.update(("main_view", "popover"))
                 elif params["slot"] == "modal" and not params["visible"]:
                     self.modal_open = False
                     self.modal_template_form = None
@@ -1189,7 +1261,12 @@ class AgentGroupPlugin:
                 self.group_changed()
             elif event == "core.runners_updated":
                 self.runners = {item["id"]: item for item in params["runners"]}
+                self.dirty_slots.add("popover")
                 self.group_changed()
+            elif event == "core.account_updated":
+                account = params["account"]
+                self.accounts[account["runner_id"]] = account
+                self.dirty_slots.add("popover")
             elif event and event.startswith("core."):
                 if event == "core.session_updated":
                     session = params["session"]
