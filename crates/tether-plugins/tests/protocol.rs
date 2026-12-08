@@ -496,24 +496,10 @@ fn frame_schema_validates_right_panel_control() {
             "{params}"
         );
     }
-
-    for mut node in [
-        json!({"kind":"button", "label":"成员与设置", "action_id":"open"}),
-        json!({"kind":"box", "children":[], "action_id":"open"}),
-    ] {
-        for value in [json!(true), json!(false), json!(null), json!("true")] {
-            node["right_panel_trigger"] = value.clone();
-            let frame =
-                json!({"id":1,"method":"ui.render","params":{"slot":"main_view","root":node}});
-            let parsed = serde_json::from_value::<UiNode>(node.clone());
-            assert_eq!(frames.is_valid(&frame), value.is_boolean(), "{frame}");
-            assert_eq!(parsed.is_ok(), value.is_boolean(), "{node}");
-        }
-    }
 }
 
 #[test]
-fn frame_schema_validates_popover_control_and_status_triggers() {
+fn frame_schema_validates_popover_control_and_overlay_triggers() {
     use tether_plugins::{ui::SetPopoverParams, StatusItem};
 
     let schema = serde_json::from_str(include_str!(
@@ -521,6 +507,36 @@ fn frame_schema_validates_popover_control_and_status_triggers() {
     ))
     .unwrap();
     let frames = jsonschema::draft202012::new(&schema).unwrap();
+    for trigger in ["right_panel_trigger", "popover_trigger"] {
+        for mut node in [
+            json!({"kind":"button", "label":"成员与设置", "action_id":"open"}),
+            json!({"kind":"box", "children":[], "action_id":"open"}),
+        ] {
+            for value in [
+                None,
+                Some(json!(true)),
+                Some(json!(false)),
+                Some(json!(null)),
+                Some(json!("true")),
+            ] {
+                if let Some(value) = &value {
+                    node[trigger] = value.clone();
+                }
+                let valid = value.as_ref().is_none_or(Value::is_boolean);
+                let frame =
+                    json!({"id":1,"method":"ui.render","params":{"slot":"main_view","root":node}});
+                let parsed = serde_json::from_value::<UiNode>(node.clone());
+                assert_eq!(frames.is_valid(&frame), valid, "{frame}");
+                assert_eq!(parsed.is_ok(), valid, "{node}");
+                if let Ok(parsed) = parsed {
+                    assert_eq!(
+                        serde_json::to_value(parsed).unwrap().get(trigger),
+                        value.as_ref().filter(|value| **value == true)
+                    );
+                }
+            }
+        }
+    }
     for (params, valid) in [
         (json!({"open": true}), true),
         (json!({"open": false, "action_id": "summary"}), true),
@@ -896,35 +912,56 @@ fn manifest_and_frame_schemas_agree_on_wave_one_fields() {
     let mut manifest = json!({
         "protocol_version":3,"id":"wave-one","name":"波次一","version":"1",
         "entry":"python3 main.py","slots":["main_view","right_panel"],
-        "entries":{"rail":{"target":"main_view","icon":"blocks","label":"波次一"}}
+        "entries":{
+            "rail":{"target":"main_view","icon":"blocks","label":"波次一"},
+            "header_actions":[{"id":"summary","mode":"popover","icon":"blocks","label":"摘要"}]
+        }
     });
-    for (scope, expected) in [
-        (Value::Null, vec![RightPanelScope::OwnMainView]),
-        (json!([]), vec![RightPanelScope::OwnMainView]),
+    for (slots, rail, default) in [
         (
-            json!(["command", "all"]),
-            vec![RightPanelScope::Command, RightPanelScope::All],
+            json!(["main_view", "right_panel", "popover"]),
+            "main_view",
+            RightPanelScope::OwnMainView,
+        ),
+        (
+            json!(["right_panel", "popover"]),
+            "right_panel",
+            RightPanelScope::Command,
         ),
     ] {
-        manifest["right_panel_scope"] = scope;
+        manifest["slots"] = slots;
+        manifest["entries"]["rail"]["target"] = json!(rail);
         manifests.validate(&manifest).unwrap();
         let parsed: PluginManifest = serde_json::from_value(manifest.clone()).unwrap();
-        assert_eq!(parsed.effective_right_panel_scopes(), expected);
+        assert_eq!(parsed.effective_right_panel_scopes(), [default]);
+        assert_eq!(parsed.effective_popover_scopes(), [default]);
+
+        for (field, scopes) in [
+            (
+                "right_panel_scope",
+                PluginManifest::effective_right_panel_scopes as fn(&PluginManifest) -> _,
+            ),
+            ("popover_scope", PluginManifest::effective_popover_scopes),
+        ] {
+            for (scope, expected) in [
+                (Value::Null, vec![default]),
+                (json!([]), vec![default]),
+                (
+                    json!(["command", "all"]),
+                    vec![RightPanelScope::Command, RightPanelScope::All],
+                ),
+            ] {
+                manifest[field] = scope;
+                manifests.validate(&manifest).unwrap();
+                let parsed: PluginManifest = serde_json::from_value(manifest.clone()).unwrap();
+                assert_eq!(scopes(&parsed), expected);
+            }
+            manifest[field] = json!(["settings"]);
+            assert!(!manifests.is_valid(&manifest));
+            assert!(serde_json::from_value::<PluginManifest>(manifest.clone()).is_err());
+            manifest.as_object_mut().unwrap().remove(field);
+        }
     }
-    manifest["slots"] = json!(["right_panel"]);
-    manifest["entries"]["rail"]["target"] = json!("right_panel");
-    manifest
-        .as_object_mut()
-        .unwrap()
-        .remove("right_panel_scope");
-    let parsed: PluginManifest = serde_json::from_value(manifest.clone()).unwrap();
-    assert_eq!(
-        parsed.effective_right_panel_scopes(),
-        [RightPanelScope::Command]
-    );
-    manifest["right_panel_scope"] = json!(["settings"]);
-    assert!(!manifests.is_valid(&manifest));
-    assert!(serde_json::from_value::<PluginManifest>(manifest).is_err());
 
     let schema: Value = serde_json::from_str(include_str!(
         "../../../schemas/plugin-protocol-v3.schema.json"

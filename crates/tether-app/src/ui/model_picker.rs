@@ -20,7 +20,7 @@ use crate::{
 use super::{
     new_session::DraftOptions,
     palette::Palette,
-    plugin::{OverlayTriggers, RightPanelTrigger},
+    plugin::{OverlayTrigger, OverlayTriggers},
     TetherWindow,
 };
 
@@ -925,7 +925,7 @@ impl PickerController {
                         ))
                         .into_any_element();
                 for trigger in triggers.into_iter().flatten() {
-                    popup = RightPanelTrigger::wrap(popup, &trigger);
+                    popup = OverlayTrigger::wrap(popup, &trigger);
                 }
                 let mut overlay = deferred(
                     anchored()

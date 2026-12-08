@@ -227,6 +227,8 @@ pub enum UiNode {
         payload: Option<Value>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         right_panel_trigger: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        popover_trigger: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height: Option<f32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -597,6 +599,8 @@ pub enum UiNode {
         include_input_keys: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         right_panel_trigger: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        popover_trigger: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         icon_only: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -83,6 +83,7 @@ impl TetherWindow {
         let workspace = self.plugin_markdown_workspace();
         let palette = Palette::current(cx);
         let right_panel_triggers = &self.plugins.right_panel_triggers;
+        let popover_triggers = &self.plugins.popover_triggers;
         let mut groups = self
             .plugins
             .cards
@@ -95,6 +96,7 @@ impl TetherWindow {
                     workspace.as_deref(),
                     &self.state,
                     right_panel_triggers,
+                    popover_triggers,
                     window,
                     cx,
                 );

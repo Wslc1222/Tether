@@ -38,6 +38,8 @@ pub struct PluginManifest {
     pub slots: Vec<PluginSlot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub right_panel_scope: Option<Vec<RightPanelScope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popover_scope: Option<Vec<RightPanelScope>>,
     #[serde(default)]
     pub entries: PluginEntries,
     #[serde(default)]
@@ -57,10 +59,17 @@ pub struct PluginManifest {
 
 impl PluginManifest {
     pub fn effective_right_panel_scopes(&self) -> Vec<RightPanelScope> {
-        self.right_panel_scope
-            .as_ref()
+        self.effective_scopes(self.right_panel_scope.as_deref())
+    }
+
+    pub fn effective_popover_scopes(&self) -> Vec<RightPanelScope> {
+        self.effective_scopes(self.popover_scope.as_deref())
+    }
+
+    fn effective_scopes(&self, scopes: Option<&[RightPanelScope]>) -> Vec<RightPanelScope> {
+        scopes
             .filter(|scopes| !scopes.is_empty())
-            .cloned()
+            .map(<[RightPanelScope]>::to_vec)
             .unwrap_or_else(|| {
                 vec![if self.slots.contains(&PluginSlot::MainView) {
                     RightPanelScope::OwnMainView

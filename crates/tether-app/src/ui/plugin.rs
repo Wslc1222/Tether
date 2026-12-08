@@ -83,14 +83,15 @@ pub(super) struct PluginsState {
     error: Option<SharedString>,
     pending: Option<PluginOperation>,
     pub(super) popover: Option<PluginPopoverState>,
-    last_popover: Option<(String, String)>,
-    popover_user_dismissed: bool,
+    last_popover: HashMap<View, (String, String)>,
+    popover_dismissed_views: HashSet<View>,
+    popover_was_dockable: Option<bool>,
     pub(super) popover_triggers: OverlayTriggers,
     completion_escape_installed: bool,
 }
 
 pub(super) struct PluginPopoverState {
-    plugin_id: String,
+    pub(super) plugin_id: String,
     action_id: String,
     pub(super) docked: bool,
 }
@@ -166,7 +167,6 @@ struct PluginCard {
     startup_enabled: bool,
     snapshot: Arc<PluginSnapshot>,
     widgets: BTreeMap<Surface, PluginWidgets>,
-    popover_triggers: OverlayTriggers,
     logs_open: bool,
     settings: settings::PluginSettingsForm,
 }
@@ -834,6 +834,7 @@ slots = ["right_panel"]
                 workspace.as_deref(),
                 &self.state,
                 &self.plugins.right_panel_triggers,
+                &self.plugins.popover_triggers,
                 window,
                 cx,
             )
@@ -976,13 +977,13 @@ slots = ["right_panel"]
             markdown_workspace: workspace.as_deref(),
             console: &self.state,
             right_panel_triggers: &self.plugins.right_panel_triggers,
+            popover_triggers: &self.plugins.popover_triggers,
             widgets: card.widgets.entry(surface).or_default(),
             window,
             surface_background: Palette::current(cx).canvas_bg,
             cx,
             primary_foreground: None,
             stretch_width: true,
-            popover_triggers: None,
         }
         .root(&output.node);
         Some((
@@ -1062,12 +1063,14 @@ impl PluginCard {
                 .is_some_and(|entry| entry.effective_main_layout() == MainLayout::Fixed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_slot(
         &mut self,
         slot: PluginSlot,
         markdown_workspace: Option<&std::path::Path>,
         console: &ConsoleState,
         right_panel_triggers: &OverlayTriggers,
+        popover_triggers: &OverlayTriggers,
         window: &mut Window,
         cx: &mut Context<TetherWindow>,
     ) -> Option<AnyElement> {
@@ -1084,6 +1087,7 @@ impl PluginCard {
                 markdown_workspace,
                 console,
                 right_panel_triggers,
+                popover_triggers,
                 widgets: self.widgets.entry(Surface::Slot(slot)).or_default(),
                 window,
                 surface_background: match slot {
@@ -1096,7 +1100,6 @@ impl PluginCard {
                 cx,
                 primary_foreground: None,
                 stretch_width: true,
-                popover_triggers: (slot == PluginSlot::Popover).then_some(&self.popover_triggers),
             }
             .root(root),
         )
@@ -1110,16 +1113,26 @@ impl PluginsState {
                 let manifest = &card.snapshot.manifest;
                 card.startup_enabled
                     && manifest.slots.contains(&PluginSlot::RightPanel)
-                    && manifest.effective_right_panel_scopes().into_iter().any(
-                        |scope| match scope {
-                            RightPanelScope::OwnMainView => {
-                                matches!(view, View::Plugin(id) if id == plugin)
-                            }
-                            RightPanelScope::Command => *view == View::Command,
-                            RightPanelScope::All => true,
-                        },
-                    )
+                    && Self::scope_matches(plugin, view, manifest.effective_right_panel_scopes())
             })
+    }
+
+    pub(super) fn popover_allowed(&self, plugin: &str, view: &View) -> bool {
+        *view != View::BrainWeb
+            && self.cards.get(plugin).is_some_and(|card| {
+                let manifest = &card.snapshot.manifest;
+                card.popover_available()
+                    && manifest.slots.contains(&PluginSlot::Popover)
+                    && Self::scope_matches(plugin, view, manifest.effective_popover_scopes())
+            })
+    }
+
+    fn scope_matches(plugin: &str, view: &View, scopes: Vec<RightPanelScope>) -> bool {
+        scopes.into_iter().any(|scope| match scope {
+            RightPanelScope::OwnMainView => matches!(view, View::Plugin(id) if id == plugin),
+            RightPanelScope::Command => *view == View::Command,
+            RightPanelScope::All => true,
+        })
     }
 
     pub(super) fn right_panel_target(&self, view: &View) -> Option<&str> {
@@ -1176,7 +1189,6 @@ impl PluginsState {
                         blocks: RenderCache::new(PLUGIN_BLOCK_CACHE_CAPACITY, usize::MAX),
                         snapshot,
                         widgets: BTreeMap::new(),
-                        popover_triggers: self.popover_triggers.clone(),
                         logs_open: false,
                         settings: settings::PluginSettingsForm::default(),
                     });
@@ -1191,12 +1203,12 @@ impl PluginsState {
 }
 
 /// 记录触发控件的可见范围，沿用子元素的布局。
-pub(super) struct RightPanelTrigger {
+pub(super) struct OverlayTrigger {
     child: AnyElement,
     triggers: OverlayTriggers,
 }
 
-impl RightPanelTrigger {
+impl OverlayTrigger {
     pub(super) fn wrap(child: AnyElement, triggers: &OverlayTriggers) -> AnyElement {
         Self {
             child,
@@ -1206,7 +1218,7 @@ impl RightPanelTrigger {
     }
 }
 
-impl IntoElement for RightPanelTrigger {
+impl IntoElement for OverlayTrigger {
     type Element = Self;
 
     fn into_element(self) -> Self::Element {
@@ -1214,7 +1226,7 @@ impl IntoElement for RightPanelTrigger {
     }
 }
 
-impl Element for RightPanelTrigger {
+impl Element for OverlayTrigger {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
@@ -1272,13 +1284,13 @@ struct PluginRenderer<'a, 'cx> {
     markdown_workspace: Option<&'a std::path::Path>,
     console: &'a ConsoleState,
     right_panel_triggers: &'a OverlayTriggers,
+    popover_triggers: &'a OverlayTriggers,
     widgets: &'a mut PluginWidgets,
     window: &'a mut Window,
     cx: &'a mut Context<'cx, TetherWindow>,
     primary_foreground: Option<Hsla>,
     surface_background: Hsla,
     stretch_width: bool,
-    popover_triggers: Option<&'a OverlayTriggers>,
 }
 
 impl PluginRenderer<'_, '_> {
@@ -1628,6 +1640,7 @@ impl PluginRenderer<'_, '_> {
             action_id,
             payload,
             right_panel_trigger,
+            popover_trigger,
             ..
         } = node
         else {
@@ -1766,15 +1779,19 @@ impl PluginRenderer<'_, '_> {
                     );
                 }));
         }
-        let container = self
+        let mut container = self
             .container_interactions(container, node)
             .children(rendered)
             .into_any_element();
-        if action_id.is_some() && *right_panel_trigger {
-            RightPanelTrigger::wrap(container, self.right_panel_triggers)
-        } else {
-            container
+        if action_id.is_some() {
+            if *right_panel_trigger {
+                container = OverlayTrigger::wrap(container, self.right_panel_triggers);
+            }
+            if *popover_trigger {
+                container = OverlayTrigger::wrap(container, self.popover_triggers);
+            }
         }
+        container
     }
 
     #[inline(never)]
@@ -2528,7 +2545,8 @@ impl PluginRenderer<'_, '_> {
             menu.popup(
                 self.window,
                 self.cx,
-                self.popover_triggers.cloned(),
+                (self.slot == Surface::Slot(PluginSlot::Popover))
+                    .then(|| self.popover_triggers.clone()),
                 dispatch.clone(),
             )
         };
@@ -3164,6 +3182,7 @@ impl PluginRenderer<'_, '_> {
                 size,
                 full_width,
                 right_panel_trigger,
+                popover_trigger,
                 ..
             } => {
                 let slot = self.slot;
@@ -3217,7 +3236,7 @@ impl PluginRenderer<'_, '_> {
                 if let Some(icon) = icon {
                     button = button.icon(Icon::new(icon).size(px(13.)));
                 }
-                let button = button
+                let mut button = button
                     .when(!icon_only, |button| {
                         if tone.as_deref() == Some("primary") {
                             button.label(label.clone())
@@ -3284,11 +3303,15 @@ impl PluginRenderer<'_, '_> {
                         );
                     }))
                     .into_any_element();
-                if *right_panel_trigger && !disabled {
-                    RightPanelTrigger::wrap(button, self.right_panel_triggers)
-                } else {
-                    button
+                if !disabled {
+                    if *right_panel_trigger {
+                        button = OverlayTrigger::wrap(button, self.right_panel_triggers);
+                    }
+                    if *popover_trigger {
+                        button = OverlayTrigger::wrap(button, self.popover_triggers);
+                    }
                 }
+                button
             }
             UiNode::Checkbox {
                 label,
@@ -3637,7 +3660,8 @@ impl PluginRenderer<'_, '_> {
             composer: None,
             right_panel_triggers: (surface == Surface::Slot(PluginSlot::RightPanel))
                 .then_some(self.right_panel_triggers),
-            popover_triggers: self.popover_triggers,
+            popover_triggers: (surface == Surface::Slot(PluginSlot::Popover))
+                .then_some(self.popover_triggers),
         }
         .render(
             move |view, selection, cx| {

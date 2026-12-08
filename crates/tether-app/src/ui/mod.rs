@@ -69,7 +69,7 @@ use self::{
     motion::quiet_button,
     new_session::{DraftOptions, SessionDraft},
     palette::Palette,
-    plugin::{plugin_icon, PluginsState, RightPanelTrigger},
+    plugin::{plugin_icon, OverlayTrigger, PluginsState},
     reading_position::{ReadingAnchor, SessionReadingAnchors},
     session::{
         minimap::{SessionViewport, TurnMinimap},
@@ -147,7 +147,7 @@ impl BuiltInRailView {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum View {
     Command,
     BrainWeb,
@@ -1073,13 +1073,10 @@ impl TetherWindow {
         if view == View::BrainWeb && self.view != View::BrainWeb {
             _window.blur(cx);
         }
-        if view == View::BrainWeb
-            || (view != self.view
-                && self
-                    .plugins
-                    .popover
-                    .as_ref()
-                    .is_some_and(|popover| !popover.docked))
+        if view != self.view
+            && self.plugins.popover.as_ref().is_some_and(|popover| {
+                !popover.docked || !self.plugins.popover_allowed(&popover.plugin_id, &view)
+            })
         {
             self.close_plugin_popover(cx);
         }
@@ -1120,7 +1117,12 @@ impl TetherWindow {
     }
 
     fn popover_can_dock(&self, window: &Window, width: Pixels) -> bool {
-        window.viewport_size().width - self.left_chrome_width() - (width + px(12.)) >= px(640.)
+        window.viewport_size().width
+            >= Self::popover_docking_threshold(self.left_chrome_width(), width)
+    }
+
+    fn popover_docking_threshold(left_chrome: Pixels, width: Pixels) -> Pixels {
+        left_chrome + width + px(12. + 640.)
     }
 
     fn effective_right_panel_mode(&self, window: &Window) -> RightPanelMode {
@@ -1351,7 +1353,7 @@ impl TetherWindow {
             )
             .into_any_element();
             let button = if panel {
-                RightPanelTrigger::wrap(button, &self.plugins.right_panel_triggers)
+                OverlayTrigger::wrap(button, &self.plugins.right_panel_triggers)
             } else {
                 button
             };

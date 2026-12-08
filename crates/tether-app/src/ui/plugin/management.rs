@@ -13,7 +13,7 @@ use tether_plugins::{PluginDiscoveryIssue, PluginSlot, PluginState};
 
 use crate::{icons::AppIcon, plugin_worker::PluginOperation};
 
-use super::{plugin_icon, render_logs, PluginCard, RightPanelTrigger, TetherWindow};
+use super::{plugin_icon, render_logs, OverlayTrigger, PluginCard, TetherWindow};
 use crate::ui::{
     details, palette::Palette, pill, settings_card, status_dot, toast::ToastKind, READING_WIDTH,
 };
@@ -50,7 +50,7 @@ impl TetherWindow {
                     .disabled(self.plugins.scan == 0 || pending.is_some())
                     .on_click(cx.listener(|view, _, _, cx| view.choose_plugin_archive(cx))),
             )
-            .child(RightPanelTrigger::wrap(
+            .child(OverlayTrigger::wrap(
                 Button::new("preview-plugin-panel")
                     .outline()
                     .small()

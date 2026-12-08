@@ -17,7 +17,7 @@ use tether_plugins::{
 use super::{icon_button, tone_color, PluginCard, PluginPopoverState, PluginsState, TetherWindow};
 use crate::{
     icons::AppIcon,
-    ui::{palette::Palette, CHROME_TOP, READING_WIDTH},
+    ui::{palette::Palette, View, CHROME_TOP, RAIL_WIDTH, READING_WIDTH, SIDEBAR_WIDTH},
 };
 #[cfg(target_os = "macos")]
 use crate::{
@@ -34,11 +34,13 @@ pub(in crate::ui) fn plugin_icon(name: &str) -> Option<AppIcon> {
     })
 }
 
+const DEFAULT_POPOVER_WIDTH: f32 = 288.;
+
 impl PluginCard {
     fn popover_width(&self) -> Pixels {
         px(match self.snapshot.manifest.popover_size {
             PopoverSize::Sm => 260.,
-            PopoverSize::Md => 288.,
+            PopoverSize::Md => DEFAULT_POPOVER_WIDTH,
             PopoverSize::Lg => 340.,
         })
     }
@@ -50,10 +52,13 @@ impl PluginCard {
 }
 
 impl PluginsState {
-    fn popover_actions(&self) -> impl Iterator<Item = (&String, &HeaderActionSpec)> {
+    fn popover_actions<'a>(
+        &'a self,
+        view: &'a View,
+    ) -> impl Iterator<Item = (&'a String, &'a HeaderActionSpec)> {
         self.cards
             .iter()
-            .filter(|(_, card)| card.popover_available())
+            .filter(move |(plugin, _)| self.popover_allowed(plugin, view))
             .flat_map(|(plugin, card)| {
                 card.snapshot
                     .manifest
@@ -110,11 +115,15 @@ impl TetherWindow {
             .filter(|card| card.popover_available())
             .flat_map(|card| {
                 let plugin = &card.snapshot.manifest.id;
+                let popover_allowed = self.plugins.popover_allowed(plugin, &View::Command);
                 card.snapshot
                     .manifest
                     .entries
                     .header_actions
                     .iter()
+                    .filter(move |action| {
+                        action.mode != HeaderActionMode::Popover || popover_allowed
+                    })
                     .map(move |action| {
                         let plugin = plugin.clone();
                         let id = action.id.clone();
@@ -323,17 +332,15 @@ impl TetherWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(card) = self
-            .plugins
-            .cards
-            .get(plugin)
-            .filter(|card| self.view != View::BrainWeb && card.popover_available())
-        else {
+        if !self.plugins.popover_allowed(plugin, &self.view) {
             return false;
-        };
-        let docked = self.popover_can_dock(window, card.popover_width());
+        }
+        let docked = self.popover_can_dock(window, self.plugins.cards[plugin].popover_width());
         self.set_plugin_panel_open(false, cx);
-        self.plugins.popover_user_dismissed = false;
+        self.plugins.popover_dismissed_views.remove(&self.view);
+        self.plugins
+            .last_popover
+            .insert(self.view.clone(), (plugin.into(), action_id.into()));
         if self
             .plugins
             .popover
@@ -342,7 +349,6 @@ impl TetherWindow {
         {
             return true;
         }
-        self.plugins.last_popover = Some((plugin.into(), action_id.into()));
         self.plugins.popover = Some(PluginPopoverState {
             plugin_id: plugin.into(),
             action_id: action_id.into(),
@@ -355,7 +361,9 @@ impl TetherWindow {
 
     pub(super) fn dismiss_plugin_popover(&mut self, cx: &mut Context<Self>) -> bool {
         if self.close_plugin_popover(cx) {
-            self.plugins.popover_user_dismissed = true;
+            self.plugins
+                .popover_dismissed_views
+                .insert(self.view.clone());
             return true;
         }
         false
@@ -393,6 +401,7 @@ impl TetherWindow {
             workspace.as_deref(),
             &self.state,
             &self.plugins.right_panel_triggers,
+            &self.plugins.popover_triggers,
             window,
             cx,
         );
@@ -510,31 +519,51 @@ impl TetherWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.plugins.popover.is_some()
-            || self.plugins.popover_user_dismissed
-            || self.view == View::BrainWeb
+        let viewport_width = window.viewport_size().width;
+        let left_chrome = self.left_chrome_width();
+        let cards = &self.plugins.cards;
+        let can_dock = |plugin: &String| {
+            viewport_width
+                >= Self::popover_docking_threshold(left_chrome, cards[plugin].popover_width())
+        };
+        let dockable = {
+            let mut actions = self.plugins.popover_actions(&self.view).peekable();
+            if actions.peek().is_some() {
+                actions.any(|(plugin, _)| can_dock(plugin))
+            } else {
+                viewport_width
+                    >= Self::popover_docking_threshold(
+                        px(RAIL_WIDTH + SIDEBAR_WIDTH),
+                        px(DEFAULT_POPOVER_WIDTH),
+                    )
+            }
+        };
+        if self.plugins.popover_was_dockable.replace(dockable) == Some(false) && dockable {
+            self.plugins.popover_dismissed_views.clear();
+        }
+        if !dockable
+            || self.plugins.popover.is_some()
+            || self.plugins.popover_dismissed_views.contains(&self.view)
             || panel_visible
             || self.plugins.dialog.is_some()
             || self.plugins.modal.is_some()
         {
             return;
         }
-        let can_dock = |plugin: &String| {
-            self.popover_can_dock(window, self.plugins.cards[plugin].popover_width())
-        };
-        let preferred = self.plugins.last_popover.as_ref().and_then(|(plugin, id)| {
+
+        let dockable_actions = || {
             self.plugins
-                .popover_actions()
-                .find(|(owner, action)| *owner == plugin && &action.id == id)
-        });
-        let Some((plugin, action)) = preferred.or_else(|| {
-            self.plugins
-                .popover_actions()
-                .find(|(plugin, _)| can_dock(plugin))
-        }) else {
-            return;
+                .popover_actions(&self.view)
+                .filter(|(plugin, _)| can_dock(plugin))
         };
-        if can_dock(plugin) {
+        let preferred = self
+            .plugins
+            .last_popover
+            .get(&self.view)
+            .and_then(|(plugin, id)| {
+                dockable_actions().find(|(owner, action)| *owner == plugin && &action.id == id)
+            });
+        if let Some((plugin, action)) = preferred.or_else(|| dockable_actions().next()) {
             let (plugin, action) = (plugin.clone(), action.id.clone());
             self.activate_plugin_header_action(&plugin, &action, true, window, cx);
         }
@@ -557,7 +586,7 @@ impl TetherWindow {
         self.plugins.popover.as_mut()?.docked = docked;
         self.set_overlay_open("plugin-popover", !docked, cx);
 
-        let actions: Vec<_> = self.plugins.popover_actions().collect();
+        let actions: Vec<_> = self.plugins.popover_actions(&self.view).collect();
         let Some(index) = actions
             .iter()
             .position(|(owner, action)| **owner == plugin && action.id == action_id)
@@ -608,6 +637,7 @@ impl TetherWindow {
             workspace.as_deref(),
             &self.state,
             &self.plugins.right_panel_triggers,
+            &self.plugins.popover_triggers,
             window,
             cx,
         );
@@ -704,7 +734,6 @@ impl TetherWindow {
     }
 }
 
-use crate::ui::{View, SIDEBAR_WIDTH};
 use gpui_kit::prelude::FluentBuilder as _;
 use tether_plugins::{BadgeState, RailEntrySpec, SidebarMode};
 
@@ -876,6 +905,7 @@ impl TetherWindow {
                     workspace.as_deref(),
                     &self.state,
                     &self.plugins.right_panel_triggers,
+                    &self.plugins.popover_triggers,
                     window,
                     cx,
                 )

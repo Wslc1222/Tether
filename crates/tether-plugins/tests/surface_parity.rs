@@ -403,7 +403,12 @@ fn workspace_and_native_interaction_contracts_are_synced() {
             "{field} 缺少协议 Schema"
         );
     }
-    for field in ["file_handlers", "supports_commands", "commands"] {
+    for field in [
+        "file_handlers",
+        "supports_commands",
+        "commands",
+        "popover_scope",
+    ] {
         assert!(MANIFEST_SCHEMA_SRC.contains(&format!("\"{field}\"")));
         assert!(PLUGIN_CONTRACT_DOC.contains(field));
     }

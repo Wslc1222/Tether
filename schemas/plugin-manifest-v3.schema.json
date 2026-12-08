@@ -27,6 +27,11 @@
     "description": {"type": "string"},
     "icon": {"type": "string"},
     "popover_size": {"enum": ["sm", "md", "lg"], "description": "浮卡宽度分别为 260、288 和 340px。"},
+    "popover_scope": {
+      "type": ["array", "null"],
+      "items": {"enum": ["own_main_view", "command", "all"]},
+      "description": "浮卡可显示的视图，任一项匹配即可，大脑网页始终排除。省略、null 或空数组时，有 main_view 槽位默认 own_main_view，否则默认 command。"
+    },
     "right_panel_scope": {
       "type": ["array", "null"],
       "items": {"enum": ["own_main_view", "command", "all"]},

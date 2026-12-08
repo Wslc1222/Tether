@@ -1053,6 +1053,11 @@ label = "归档"
         } else {
             ""
         };
+        let scope = if id == "first" {
+            r#"popover_scope = ["all"]"#
+        } else {
+            ""
+        };
         fs::write(
             plugin.join("plugin.toml"),
             format!(
@@ -1064,6 +1069,7 @@ version = "1"
 entry = "python3 main.py"
 activation = "{activation}"
 slots = {slots}
+{scope}
 [entries]
 composer_footer = {composer_footer}
 [[entries.header_actions]]
@@ -1152,12 +1158,10 @@ for line in sys.stdin:
     let composer = visual.debug_bounds("composer").unwrap();
     click(&mut visual, "close-plugin-popover");
     closed(&mut visual);
-    resize(&mut visual, threshold - px(1.));
-    resize(&mut visual, threshold);
-    closed(&mut visual);
-
     let initial_composer = visual.debug_bounds("composer").unwrap();
-    click(&mut visual, first);
+    resize(&mut visual, threshold - px(1.));
+    closed(&mut visual);
+    resize(&mut visual, threshold);
     wait_for_plugin_text(&mut visual, "activity / header_action / popover / 2");
     assert_eq!(
         visual
@@ -1356,6 +1360,206 @@ for line in sys.stdin:
         })
         .unwrap();
     closed(&mut visual);
+}
+
+#[gpui_kit::test]
+fn popover_scope_remembers_each_view_and_slot_triggers_toggle_overlays(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    for (id, slots, rail) in [
+        ("command-card", r#"["popover"]"#, ""),
+        (
+            "plugin-card",
+            r#"["main_view", "popover"]"#,
+            r#"
+[entries.rail]
+icon = "blocks"
+label = "插件主视图"
+target = "main_view"
+sidebar_mode = "none"
+"#,
+        ),
+    ] {
+        let plugin = directory.path().join(id);
+        fs::create_dir(&plugin).unwrap();
+        fs::write(
+            plugin.join("plugin.toml"),
+            format!(
+                r#"
+protocol_version = 3
+id = "{id}"
+name = "{id}"
+version = "1"
+entry = "python3 main.py"
+slots = {slots}
+{rail}
+[[entries.header_actions]]
+id = "summary"
+mode = "popover"
+icon = "blocks"
+label = "摘要"
+
+[[entries.header_actions]]
+id = "detail"
+mode = "popover"
+icon = "file"
+label = "详情"
+"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            plugin.join("main.py"),
+            r#"
+import json, sys
+
+def send(frame):
+    print(json.dumps(frame), flush=True)
+
+def render(slot, root):
+    send({"event":"ui.render", "params":{"slot":slot, "root":root}})
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    event = frame.get("event")
+    params = frame.get("params", {})
+    if event == "host.init" and params["plugin_id"] == "plugin-card":
+        render("main_view", {"kind":"column", "children":[
+            {"kind":"button", "label":"浮卡按钮", "action_id":"button", "popover_trigger":True},
+            {"kind":"box", "width":120, "action_id":"box", "popover_trigger":True,
+             "children":[{"kind":"text", "value":"浮卡容器"}]},
+        ]})
+    elif event == "ui.action":
+        action = params["action_id"]
+        if action in ("button", "box"):
+            send({"id":action, "method":"app.get_state", "params":{}})
+        else:
+            render("popover", {"kind":"text", "value":action})
+    elif frame.get("id") in ("button", "box"):
+        source = frame["id"]
+        opened = frame["result"]["popover"] is None
+        send({"id":f"{source}:{opened}", "method":"ui.set_popover", "params":{"open":opened}})
+    elif frame.get("id", "").endswith((":True", ":False")) and frame["ok"]:
+        render("popover", {"kind":"text", "value":frame["id"]})
+    elif event == "host.shutdown":
+        break
+"#,
+        )
+        .unwrap();
+    }
+    let threshold = px(crate::ui::RAIL_WIDTH + crate::ui::SIDEBAR_WIDTH + 288. + 12. + 640.);
+    let handle = start_panel_fixture(cx, directory.path(), View::Command, threshold);
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "summary");
+    let navigate = |visual: &mut VisualTestContext, destination| {
+        handle
+            .update(visual, |view, window, cx| {
+                view.set_view(destination, window, cx)
+            })
+            .unwrap();
+        draw(visual);
+    };
+    let resize = |visual: &mut VisualTestContext, width| {
+        visual.simulate_resize(size(width, px(600.)));
+        draw(visual);
+    };
+    let set_popover = |visual: &mut VisualTestContext, plugin, action_id| {
+        plugin_call(
+            handle,
+            visual,
+            plugin,
+            "ui.set_popover",
+            json!({"open":true,"action_id":action_id}),
+        )
+        .try_recv()
+        .unwrap()
+    };
+    let active = |visual: &mut VisualTestContext| {
+        handle
+            .read_with(visual, |view, _| {
+                view.plugins.popover.as_ref().map(|popover| {
+                    (
+                        popover.plugin_id.clone(),
+                        popover.action_id.clone(),
+                        popover.docked,
+                    )
+                })
+            })
+            .unwrap()
+    };
+    let assert_active = |visual: &mut VisualTestContext, plugin: &str, action: &str, docked| {
+        assert_eq!(active(visual), Some((plugin.into(), action.into(), docked)));
+    };
+    let own_view = || View::Plugin("plugin-card".into());
+
+    assert!(visual
+        .debug_bounds("plugin-header-action:plugin-card:summary")
+        .is_none());
+    assert_eq!(
+        set_popover(&mut visual, "plugin-card", "summary")
+            .unwrap_err()
+            .code,
+        "unavailable"
+    );
+    click(&mut visual, "plugin-header-action:command-card:detail");
+    navigate(&mut visual, own_view());
+    wait_for_plugin_text(&mut visual, "浮卡按钮");
+    assert_active(&mut visual, "plugin-card", "summary", true);
+    assert_eq!(
+        set_popover(&mut visual, "command-card", "detail")
+            .unwrap_err()
+            .code,
+        "unavailable"
+    );
+    click(&mut visual, "plugin-popover-next");
+    assert_active(&mut visual, "plugin-card", "detail", true);
+    navigate(&mut visual, View::Command);
+    assert_active(&mut visual, "command-card", "detail", true);
+    navigate(&mut visual, own_view());
+    assert_active(&mut visual, "plugin-card", "detail", true);
+    click(&mut visual, "close-plugin-popover");
+    draw(&mut visual);
+    assert_eq!(active(&mut visual), None);
+    navigate(&mut visual, View::Command);
+    assert_active(&mut visual, "command-card", "detail", true);
+    navigate(&mut visual, own_view());
+    assert_eq!(active(&mut visual), None);
+
+    navigate(&mut visual, View::Settings);
+    resize(&mut visual, threshold - px(1.));
+    resize(&mut visual, threshold);
+    assert_eq!(active(&mut visual), None);
+    navigate(&mut visual, own_view());
+    assert_active(&mut visual, "plugin-card", "detail", true);
+
+    resize(&mut visual, px(900.));
+    assert_eq!(active(&mut visual), None);
+    for (label, action) in [("浮卡按钮", "button"), ("浮卡容器", "box")] {
+        let position = visual.update(|window, _| {
+            texts(window)
+                .into_iter()
+                .find(|text| text.visible() && text.text() == label)
+                .unwrap()
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(position, Default::default());
+        wait_for_plugin_text(&mut visual, &format!("{action}:True"));
+        assert_active(&mut visual, "plugin-card", "summary", false);
+        assert!(!visual
+            .debug_bounds("plugin-popover")
+            .unwrap()
+            .contains(&position));
+        visual.simulate_mouse_down(position, MouseButton::Left, Default::default());
+        assert_active(&mut visual, "plugin-card", "summary", false);
+        visual.simulate_mouse_up(position, MouseButton::Left, Default::default());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while active(&mut visual).is_some() {
+            visual.run_until_parked();
+            draw(&mut visual);
+            assert!(Instant::now() < deadline, "{label} 未关闭浮卡");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 #[gpui_kit::test]

@@ -1789,6 +1789,7 @@
             "action_id": {"type": ["string", "null"]},
             "payload": {},
             "right_panel_trigger": {"type": "boolean"},
+            "popover_trigger": {"type": "boolean", "default": false},
             "key": {"type": ["string", "null"]}
           },
           "additionalProperties": false,
@@ -2147,6 +2148,7 @@
             "full_width": {"type": ["boolean", "null"]},
             "include_input_keys": {"type": ["array", "null"], "items": {"type": "string"}},
             "right_panel_trigger": {"type": "boolean"},
+            "popover_trigger": {"type": "boolean", "default": false},
             "key": {"type": ["string", "null"]}
           },
           "additionalProperties": false,
