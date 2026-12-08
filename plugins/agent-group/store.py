@@ -17,6 +17,8 @@ JSON_COLUMNS = {
     "mentions": "mentions_json",
     "images": "images_json",
     "pending_queue": "pending_queue_json",
+    "lead_delivered": "lead_delivered_json",
+    "return_results": "return_results_json",
 }
 IMAGE_EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -35,7 +37,7 @@ MEMBER_FIELDS = MEMBER_CONFIG_FIELDS | {
 MESSAGE_FIELDS = {
     "content", "mentions", "relay_run_id", "request_id", "session_id", "status", "tool_hint", "thinking_level",
 }
-RUN_FIELDS = {"pending_queue", "status", "watchdog_wakeups"}
+RUN_FIELDS = {"pending_queue", "status", "watchdog_wakeups", "auto_returns", "lead_delivered", "return_results"}
 OPEN_RUNS = ("active", "paused_by_control")
 
 SCHEMA = """
@@ -136,6 +138,9 @@ CREATE TABLE IF NOT EXISTS relay_runs (
     mode TEXT NOT NULL CHECK(mode IN ('targeted', 'round_robin')),
     pending_queue_json TEXT NOT NULL DEFAULT '[]',
     watchdog_wakeups INTEGER NOT NULL DEFAULT 0,
+    auto_returns INTEGER NOT NULL DEFAULT 0,
+    lead_delivered_json TEXT NOT NULL DEFAULT '[]',
+    return_results_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL CHECK(status IN (
         'active', 'paused_by_control', 'completed', 'stopped'
     )),
@@ -245,6 +250,9 @@ class Store:
             ("member_templates", "service_tier", "TEXT"),
             ("groups", "topic_start_msg_id", "INTEGER NOT NULL DEFAULT 0"),
             ("relay_runs", "watchdog_wakeups", "INTEGER NOT NULL DEFAULT 0"),
+            ("relay_runs", "auto_returns", "INTEGER NOT NULL DEFAULT 0"),
+            ("relay_runs", "lead_delivered_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("relay_runs", "return_results_json", "TEXT NOT NULL DEFAULT '[]'"),
         ):
             if not any(row["name"] == column for row in self.connection.execute(f"PRAGMA table_info({table})")):
                 self.connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
@@ -978,6 +986,18 @@ class Store:
                ORDER BY id""",
             (group_id, relay_run_id, after_id, member_id, instance_slot),
         )
+
+    def unread_run_messages(self, run: dict, lead_id: str) -> list[dict[str, Any]]:
+        delivered = set(run["lead_delivered"])
+        return [
+            message for message in self._many(
+                """SELECT * FROM group_messages WHERE group_id = ? AND relay_run_id = ?
+                   AND status = 'completed' AND NOT (sender_type = 'member' AND sender_id IS ?)
+                   ORDER BY id""",
+                (run["group_id"], run["id"], lead_id),
+            )
+            if message["id"] not in delivered
+        ]
 
     def context_messages(self, group_id: str, member_id: str, after_id: int) -> list[dict[str, Any]]:
         return self._many(

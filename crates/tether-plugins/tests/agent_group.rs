@@ -1038,6 +1038,141 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
 }
 
 #[tokio::test]
+async fn parallel_replies_return_to_lead_across_multiple_waves_without_warning_cards() {
+    let mut group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    group.click_from("edit_member", RightPanel, None).await;
+    group
+        .wait_view(RightPanel, |view| keyed(view, "mf_is_lead").is_some())
+        .await;
+    group
+        .host
+        .dispatch_action_from(
+            PLUGIN,
+            "mf_is_lead",
+            json!({"checked": true}),
+            "slot",
+            Some(RightPanel),
+        )
+        .await
+        .unwrap();
+    group
+        .click_from(
+            "save_member",
+            RightPanel,
+            Some(json!({"mf_display_name": "成员 A", "mf_role_prompt": "协调发布"})),
+        )
+        .await;
+    group
+        .wait_view(RightPanel, |view| {
+            keyed(view, "panel-member-form").is_none()
+        })
+        .await;
+
+    group.click_from("add_member", RightPanel, None).await;
+    group.pick_model(ALT_RUNNER, "alt-model", "low", None).await;
+    group
+        .click_from(
+            "save_member",
+            RightPanel,
+            Some(json!({"mf_display_name": "成员 C", "mf_role_prompt": "核对变更"})),
+        )
+        .await;
+    group
+        .wait_view(RightPanel, |view| {
+            has_text(view, "成员 C") && keyed(view, "panel-member-form").is_none()
+        })
+        .await;
+
+    group.send("请分轮核对发布").await;
+    let mut lead = group.next_turn("成员 A").await;
+    let lead_session = lead.request.session_id.clone();
+    let mut previous_replies = Vec::new();
+    for (wave, (dispatch, left_reply, right_reply)) in [
+        (
+            "@成员 B 核对构建\n@成员 C 核对文档",
+            "构建结果完整",
+            "文档结果完整",
+        ),
+        (
+            "@成员 B 核对权限\n@成员 C 核对配置",
+            "权限已复核",
+            "配置已复核",
+        ),
+        (
+            "@成员 B 核对测试\n@成员 C 核对版本",
+            "测试均通过",
+            "版本已确认",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        lead.delta(dispatch);
+        lead.complete();
+        let first = group.next_turn("成员 B").await;
+        let second = group.next_turn("成员 C").await;
+        assert_ne!(first.request.session_id, second.request.session_id);
+        let (left, right) = if first.request.prompt.contains("[成员 A] @成员 B") {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert!(left.request.prompt.contains("[成员 A] @成员 B"));
+        assert!(right.request.prompt.contains("[成员 A] @成员 C"));
+        right.delta(right_reply);
+        right.complete();
+        group.wait_main(|view| has_text(view, right_reply)).await;
+        group.no_turn().await;
+        left.delta(left_reply);
+        left.complete();
+
+        lead = group.next_turn("成员 A").await;
+        assert_eq!(lead.request.session_id, lead_session);
+        assert!(lead.request.prompt.contains("[接力汇回]"));
+        for (name, reply) in [("成员 B", left_reply), ("成员 C", right_reply)] {
+            assert_eq!(
+                lead.request
+                    .prompt
+                    .matches(&format!("[{name}] {reply}"))
+                    .count(),
+                1
+            );
+        }
+        for reply in &previous_replies {
+            assert!(!lead.request.prompt.contains(reply));
+        }
+        previous_replies.extend([left_reply, right_reply]);
+        let state = group.group_state(&group_id).await;
+        let run = &state["relay_runs"][0];
+        assert_eq!(run["auto_returns"], json!(wave + 1));
+        assert_eq!(run["watchdog_wakeups"], 0);
+    }
+
+    lead.delta("三轮核对全部结束");
+    lead.complete();
+    let all = group
+        .wait_main(|view| {
+            has_text(view, "三轮核对全部结束") && action(view, "stop_group").is_none()
+        })
+        .await;
+    assert!(!has_text(&all, "群聊看门狗"));
+    group
+        .click_node(keyed(&all, "view-main").unwrap(), MainView, None)
+        .await;
+    let main = group
+        .wait_main(|view| {
+            keyed(view, "view-main").is_some_and(|button| button["tone"] == "secondary")
+                && has_text(view, "三轮核对全部结束")
+        })
+        .await;
+    assert!(!has_text(&main, "群聊看门狗"));
+    assert_eq!(group.group_state(&group_id).await["relay_runs"], json!([]));
+    group.no_turn().await;
+    group.finish().await;
+}
+
+#[tokio::test]
 async fn round_robin_streams_with_keyed_patches_and_waits_for_approval() {
     let mut group = AgentGroup::start().await;
     let group_id = group.create_group().await;

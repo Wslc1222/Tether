@@ -78,14 +78,19 @@ def build_identity_prompt(
         attrs = f"（{'；'.join(details)}）" if details else ""
         roster.append(f"- **@{name}**{attrs}")
     sections.append("\n\n".join(part for part in ("#### 成员", "\n".join(roster)) if part))
-    sections.append(
-        "#### 规则\n\n"
-        "- 直接回复群聊；交接用 `@显示名[档位]`（对方仅见 `@对方` 之后内容）。\n"
-        "- 省略档位时使用成员的最大思考程度，指定档位时不可超过该上限。\n"
+    rules = ["- 直接回复群聊；交接用 `@显示名[档位]`（对方仅见 `@对方` 之后内容）。"]
+    if group.get("lead_member_id"):
+        rules.append(
+            "- 非 Lead 成员完成自动接力任务后，若无需交接给特定成员，直接汇报即可。"
+            "本轮分派的任务全部完成后，系统会自动汇回 Lead，无需各自提前点名 Lead。"
+        )
+    rules.extend([
+        "- 省略档位时使用成员的最大思考程度，指定档位时不可超过该上限。",
         '- 忙碌成员的追问默认排队。需要插话时调用 `post_group_message` 并传 `delivery_mode="steer"`，'
-        "停止单个成员或槽位用 `stop_member`。\n"
-        "- 查群历史用 `mcp-cli -c \"$TETHER_MCP_CONFIG\"`（`tether`）。"
-    )
+        "停止单个成员或槽位用 `stop_member`。",
+        "- 查群历史用 `mcp-cli -c \"$TETHER_MCP_CONFIG\"`（`tether`）。",
+    ])
+    sections.append("#### 规则\n\n" + "\n".join(rules))
     return "\n\n".join(sections)
 
 

@@ -238,6 +238,9 @@ class StoreTests(unittest.TestCase):
     def test_legacy_db_can_recover_paused_runs_and_insert_new_records(self):
         legacy_schema = (
             SCHEMA.replace("    summary TEXT", "    max_hops INTEGER NOT NULL CHECK(max_hops BETWEEN 1 AND 10),\n    summary TEXT")
+            .replace("    auto_returns INTEGER NOT NULL DEFAULT 0,\n", "")
+            .replace("    lead_delivered_json TEXT NOT NULL DEFAULT '[]',\n", "")
+            .replace("    return_results_json TEXT NOT NULL DEFAULT '[]',\n", "")
             .replace("    display_name TEXT NOT NULL COLLATE NOCASE,", "    alias TEXT NOT NULL COLLATE NOCASE,\n    display_name TEXT NOT NULL,")
             .replace("    UNIQUE(group_id, display_name)", "    UNIQUE(group_id, alias)")
             .replace("    pending_queue_json", """    hops_used INTEGER NOT NULL DEFAULT 0,
@@ -273,6 +276,12 @@ class StoreTests(unittest.TestCase):
                 self.assertNotIn("max_hops", store.get_group("old"))
                 self.assertEqual(store.get_message(1)["content"], "旧消息")
                 self.assertEqual([run["status"] for run in store.list_runs("old")], ["stopped", "stopped"])
+                old_run = store.get_run("cap")
+                self.assertEqual((old_run["auto_returns"], old_run["lead_delivered"], old_run["return_results"]), (0, [], []))
+                store.update_run("cap", lead_delivered=[1], return_results=[1])
+                with closing(Store(directory)) as reopened:
+                    old_run = reopened.get_run("cap")
+                    self.assertEqual((old_run["lead_delivered"], old_run["return_results"]), ([1], [1]))
                 group = store.create_group("新群聊", "workspace")
                 legacy_member = store.add_member(group["id"], "规划者", "runner")
                 self.assertEqual(legacy_member["display_name"], "规划者")
@@ -411,7 +420,8 @@ class StoreTests(unittest.TestCase):
 
 class PromptTests(unittest.TestCase):
     def test_first_prompt_has_markdown_sections_then_verbatim_context(self):
-        group = {"id": "grp-1", "name": "协作组", "description": "项目简介", "summary": "旧的交接"}
+        group = {"id": "grp-1", "name": "协作组", "description": "项目简介", "summary": "旧的交接",
+                 "lead_member_id": "reviewer"}
         member = {
             "display_name": "审查", "role_prompt": "复核改动", "is_lead": True,
             "permission_mode": "read_only",
@@ -432,6 +442,8 @@ class PromptTests(unittest.TestCase):
             "- **@审查**（Lead）\n\n"
             "#### 规则\n\n"
             "- 直接回复群聊；交接用 `@显示名[档位]`（对方仅见 `@对方` 之后内容）。\n"
+            "- 非 Lead 成员完成自动接力任务后，若无需交接给特定成员，直接汇报即可。"
+            "本轮分派的任务全部完成后，系统会自动汇回 Lead，无需各自提前点名 Lead。\n"
             "- 省略档位时使用成员的最大思考程度，指定档位时不可超过该上限。\n"
             '- 忙碌成员的追问默认排队。需要插话时调用 `post_group_message` 并传 `delivery_mode="steer"`，'
             "停止单个成员或槽位用 `stop_member`。\n"
@@ -441,6 +453,9 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(build_prompt(messages, identity), f"{identity}\n\n---\n\n{incremental}")
         self.assertEqual(build_prompt(messages), incremental)
         self.assertEqual(build_prompt([], identity), identity)
+        no_lead = build_identity_prompt({**group, "lead_member_id": None}, {**member, "is_lead": False}, [])
+        self.assertNotIn("自动汇回 Lead", no_lead)
+        self.assertIn("直接回复群聊", no_lead)
         quoted = build_prompt([
             {"sender_name": "执行者", "content": "打包完成", "quoted": True},
             {"sender_name": "你", "content": "@审查 帮我覆盖安装"},
@@ -531,6 +546,7 @@ class OrchestrationTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.host = RelayHost(self.store)
         self.relay = Orchestrator(self.host)
+        self.host.orchestrator = self.relay
         self.group = self.store.create_group("研究组", "workspace")
         self.group_id = self.group["id"]
 
@@ -634,6 +650,10 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(self.finish(review, "验证完成")["thinking_level"], "medium")
         self.assertNotIn("thinking_level", self.accept(plain))
         self.assertIsNone(self.finish(plain, "已记录")["thinking_level"])
+        prompt = self.accept(lead)["prompt"]
+        self.assertIn("[接力汇回]", prompt)
+        self.assertIn("[Codex 执行者] 已完成", prompt)
+        self.finish(lead, "汇总完成")
         self.assertEqual(self.store.get_run(run_id)["status"], "completed")
 
     def test_round_robin_delegation_survives_direct_replies_until_next_delegation(self):
@@ -1206,7 +1226,7 @@ class OrchestrationTests(unittest.TestCase):
             "@codex执行者 请保留示例代码：\n```text\n@审查员 示例行\n```\n然后跑测试。",
         )
 
-        # 端到端编排验证：规划者与用户的分析不灌给执行者；二次找规划者也不自动灌中间执行者汇报
+        # 定向派单只发送被点名的分段，任务结束后自动汇回规划者。
         planner = self.member("agy 规划者", lead=True)
         worker = self.member("codex执行者", session=False)
         self.relay.post_message(self.group_id, "先分析一下三个图标怎么改")
@@ -1228,7 +1248,9 @@ class OrchestrationTests(unittest.TestCase):
         self.assertNotIn("[引用", worker_prompt)
         self.assertNotIn("所有 7 个左栏入口零重复", worker_prompt)
         worker_reply = self.finish(worker, "新版已打包：dist/Tether.app")
-        self.assertIn("自动接力结束", self.accept(planner)["prompt"])
+        return_prompt = self.accept(planner)["prompt"]
+        self.assertIn("[接力汇回]", return_prompt)
+        self.assertIn(worker_reply["content"], return_prompt)
         self.finish(planner, "接力已结束")
 
         # 二次直接找规划者（未引用），不会把中间执行者的整段汇报灌过去
@@ -1538,22 +1560,478 @@ class OrchestrationTests(unittest.TestCase):
                 else:
                     self.assertIn(reason, self.host.notices[-1])
 
-    def test_watchdog_silent_relay_respects_other_jobs_and_reports_empty_reply(self):
+    def test_auto_return_waits_for_parallel_jobs_and_empty_reply_still_warns(self):
         lead, first, last = self.member("Lead", lead=True), self.member("甲"), self.member("乙")
-        self.relay.post_message(self.group_id, "请分派")
+        run_id = self.relay.post_message(self.group_id, "请分派")["relay_run_id"]
         self.accept(lead)
         self.finish(lead, "@甲 处理第一项\n@乙 处理第二项")
         self.accept(first)
         self.accept(last)
-        self.finish(first, "第一项完成")
+        first_reply = "第一项完成\n补充第一项细节"
+        last_reply = "第二项完成\n补充第二项细节"
+        self.finish(last, last_reply)
+        self.assertEqual(self.host.requests, [])
         self.assertEqual(self.watchdog_messages(), [])
-        self.finish(last, "第二项完成")
-        self.assertIn("未点名下一位成员", self.accept(lead)["prompt"])
+        self.finish(first, first_reply)
+        prompt = self.accept(lead)["prompt"]
+        self.assertIn(f"[甲] {first_reply}", prompt)
+        self.assertIn(f"[乙] {last_reply}", prompt)
+        self.assertIn("[接力汇回]", prompt)
+        run = self.store.get_run(run_id)
+        self.assertEqual((run["watchdog_wakeups"], run["auto_returns"]), (0, 1))
+        self.assertEqual(self.watchdog_messages(), [])
         self.finish(lead, "两项已结束")
-        self.relay.post_message(self.group_id, "@甲 核对")
+        direct_run = self.relay.post_message(self.group_id, "@甲 核对")["relay_run_id"]
         self.accept(first)
         self.finish(first, "")
         self.assertIn("回复为空", self.accept(lead)["prompt"])
+        self.assertIn("回复为空", self.watchdog_messages()[-1]["content"])
+        run = self.store.get_run(direct_run)
+        self.assertEqual((run["watchdog_wakeups"], run["auto_returns"]), (1, 0))
+
+    def test_auto_return_delivers_only_new_replies_across_four_waves(self):
+        lead, worker = self.member("Lead", lead=True), self.member("执行者")
+        run_id = self.relay.post_message(self.group_id, "请分四轮核对")["relay_run_id"]
+        self.accept(lead)
+        old_replies = []
+        for wave in range(1, 5):
+            self.finish(lead, f"@执行者 开始第 {wave} 轮")
+            self.accept(worker)
+            reply = f"第 {wave} 轮核对结果"
+            self.finish(worker, reply)
+            prompt = self.accept(lead)["prompt"]
+            self.assertEqual(prompt.count(reply), 1)
+            for old in old_replies:
+                self.assertNotIn(old, prompt)
+            old_replies.append(reply)
+        self.finish(lead, "四轮核对已结束")
+        run = self.store.get_run(run_id)
+        self.assertEqual((run["status"], run["watchdog_wakeups"], run["auto_returns"]), ("completed", 0, 4))
+        self.assertEqual(self.watchdog_messages(), [])
+
+    def test_auto_return_combines_slot_replies_and_attachments(self):
+        self.host.runners = {"runner": {"supports_images": True}}
+        lead = self.member("Lead", lead=True)
+        worker = self.store.add_member(self.group_id, "执行者", "runner", max_concurrency=2)
+        for slot in (1, 2):
+            instance = self.store.get_or_create_instance(worker["id"], slot)
+            self.store.update_instance(instance["id"], session_id=f"槽位{slot}")
+        post = self.relay.post_message(self.group_id, "请核对截图", images=[PNG])
+        self.accept(lead)
+        self.finish(lead, "@执行者-1 核对内容\n@执行者-2 核对排版")
+        for slot in (1, 2):
+            self.assertEqual(len(self.accept(worker, slot)["images"]), 1)
+        self.finish(worker, "内容核对完成", slot=1)
+        result = mcp.call_tool(self.host, {
+            "tool_name": "post_group_message",
+            "caller": "槽位2",
+            "arguments": {
+                "group_id": self.group_id,
+                "reply_to_msg_id": post["id"], "images": [{**PNG, "filename": "标注.png"}],
+            },
+        })
+        self.assertEqual(self.host.requests, [])
+        self.finish(worker, "", slot=2)
+        annotated = result["structured_content"]["message"]
+        handoff = self.accept(lead)
+        self.assertIn("[执行者-1] 内容核对完成", handoff["prompt"])
+        self.assertIn("[执行者-2] [图片: 标注.png]", handoff["prompt"])
+        self.assertCountEqual(
+            [(image["name"], image["path"]) for image in handoff["images"]],
+            [(image["filename"], image["path"]) for message in (post, annotated) for image in message["images"]],
+        )
+
+    def test_auto_return_queues_for_busy_lead_without_skipping_earlier_replies(self):
+        lead, first, last = self.member("Lead", lead=True), self.member("甲"), self.member("乙")
+        self.relay.post_message(self.group_id, "请分派")
+        self.accept(lead)
+        self.finish(lead, "@甲 核对构建\n@乙 核对文档")
+        self.accept(first)
+        self.accept(last)
+        self.finish(first, "构建核对完成")
+        self.relay.post_message(self.group_id, "@Lead 回答另一个问题")
+        self.accept(lead)
+        self.finish(last, "文档核对完成")
+
+        params, queued = self.host.take("core.submit_follow_up")
+        self.assertEqual(params["mode"], "queue")
+        self.assertIn("[甲] 构建核对完成", params["prompt"])
+        self.assertIn("[乙] 文档核对完成", params["prompt"])
+        self.assertNotIn("另一个问题", params["prompt"])
+        queued(True, {"outcome": "queued", "queued_id": "return"}, None)
+        self.finish(lead, "已回答另一问题")
+        self.event(lead["session_id"], "return", "prompt", sender=params["sender"])
+        self.finish(lead, "@甲 核对测试")
+        self.accept(first)
+        self.finish(first, "测试核对完成")
+        prompt = self.accept(lead)["prompt"]
+        self.assertIn("[甲] 测试核对完成", prompt)
+        self.assertNotIn("构建核对完成", prompt)
+        self.assertNotIn("文档核对完成", prompt)
+        self.assertEqual(self.watchdog_messages(), [])
+
+    def test_auto_return_preserves_completed_work_after_member_stop_but_not_run_stop(self):
+        lead, first, last = self.member("Lead", lead=True), self.member("甲"), self.member("乙")
+        for stop_run in (False, True):
+            with self.subTest(stop_run=stop_run):
+                run_id = self.relay.post_message(self.group_id, "请分派")["relay_run_id"]
+                self.accept(lead)
+                self.finish(lead, "@甲 核对构建\n@乙 核对文档")
+                self.accept(first)
+                self.accept(last)
+                completed = self.finish(first, "构建核对完成")
+                active = self.relay.turns[last["id"]]
+                if stop_run:
+                    result = mcp.call_tool(self.host, {
+                        "tool_name": "stop_group_relay", "caller": "brain",
+                        "arguments": {"group_id": self.group_id, "run_id": run_id},
+                    })
+                    self.assertEqual(result["structured_content"]["stopped"], 1)
+                else:
+                    self.relay.stop_member(self.group_id, last["id"])
+                cancel, _ = self.host.take("core.cancel_request")
+                self.assertEqual(cancel["request_id"], active.request_id)
+                self.assertEqual(self.store.get_message(active.message_id)["status"], "cancelled")
+                if not stop_run:
+                    self.assertIn("[甲] 构建核对完成", self.accept(lead)["prompt"])
+                    self.finish(lead, "汇总已完成的成果")
+                run = self.store.get_run(run_id)
+                self.assertEqual(run["status"], "stopped" if stop_run else "completed")
+                self.assertEqual(run["auto_returns"], 0 if stop_run else 1)
+                self.assertEqual(completed["id"] in run["lead_delivered"], not stop_run)
+                self.assertEqual(self.host.requests, [])
+        self.assertEqual(self.watchdog_messages(), [])
+
+    def test_auto_return_waits_for_watchdog_lead_to_finish(self):
+        lead, failed, worker = self.member("Lead", lead=True), self.member("甲"), self.member("乙")
+        run_id = self.relay.post_message(self.group_id, "请分派")["relay_run_id"]
+        self.accept(lead)
+        self.finish(lead, "@甲 核对构建\n@乙 核对文档")
+        self.accept(failed)
+        self.accept(worker)
+        active = self.relay.turns[failed["id"]]
+        self.event(active.session_id, active.request_id, "failed", message="构建检查失败")
+        prompt = self.accept(lead)["prompt"]
+        self.assertIn("构建检查失败", prompt)
+        self.assertNotIn("[接力汇回]", prompt)
+        self.finish(worker, "文档核对完成")
+        self.assertEqual(self.host.requests, [])
+        self.finish(lead, "记录失败原因")
+        prompt = self.accept(lead)["prompt"]
+        self.assertIn("[接力汇回]", prompt)
+        self.assertIn("[乙] 文档核对完成", prompt)
+        self.assertNotIn("构建检查失败", prompt)
+        self.finish(lead, "汇报结果")
+        run = self.store.get_run(run_id)
+        self.assertEqual((run["status"], run["watchdog_wakeups"], run["auto_returns"]), ("completed", 1, 1))
+
+    def test_cancelling_auto_return_does_not_redispatch_it(self):
+        lead, worker = self.member("Lead", lead=True), self.member("执行者")
+        sid = lead["session_id"]
+        for stage in ("pending", "queued", "running"):
+            with self.subTest(stage=stage):
+                run_id = self.relay.post_message(self.group_id, "请分派")["relay_run_id"]
+                self.accept(lead)
+                self.finish(lead, "@执行者 核对内容")
+                self.accept(worker)
+                if stage == "pending":
+                    self.relay.handle_event("core.queue_updated", {
+                        "session_id": sid, "queued": [{"id": "external", "sender": "external"}],
+                    })
+                elif stage == "queued":
+                    self.host.sessions[sid]["status"] = "running"
+                    self.relay.handle_event("core.session_updated", {"session": self.host.sessions[sid]})
+                reply = self.finish(worker, "核对完成")
+
+                if stage == "pending":
+                    entry, = self.store.get_run(run_id)["pending_queue"]
+                    self.assertTrue(entry["auto_return"])
+                    self.assertTrue(self.relay.cancel_queued(self.group_id, entry["id"]))
+                    self.relay.handle_event("core.queue_updated", {"session_id": sid, "queued": []})
+                elif stage == "queued":
+                    _, accepted = self.host.take("core.submit_follow_up")
+                    accepted(True, {"outcome": "queued", "queued_id": "return"}, None)
+                    turn = self.relay.turns[lead["id"]]
+                    self.assertTrue(self.relay.cancel_queued(self.group_id, turn.entry_id))
+                    cancel, removed = self.host.take("core.remove_queued")
+                    self.assertEqual(cancel["queued_id"], "return")
+                    removed(True, {"removed": True}, None)
+                    self.host.sessions[sid]["status"] = "idle"
+                    self.relay.handle_event("core.session_updated", {"session": self.host.sessions[sid]})
+                else:
+                    self.assertIn("[接力汇回]", self.accept(lead)["prompt"])
+                    turn = self.relay.turns[lead["id"]]
+                    self.relay.stop_member(self.group_id, lead["id"])
+                    cancel, _ = self.host.take("core.cancel_request")
+                    self.assertEqual(cancel["request_id"], turn.request_id)
+
+                run = self.store.get_run(run_id)
+                self.assertEqual((run["status"], run["auto_returns"], run["pending_queue"]), ("completed", 1, []))
+                self.assertEqual(reply["id"] in run["lead_delivered"], stage == "running")
+                self.assertEqual(self.host.requests, [])
+        self.assertEqual(self.watchdog_messages(), [])
+
+    def test_auto_return_includes_replies_before_an_explicit_lead_handoff(self):
+        lead = self.member("Lead", lead=True)
+        first, middle, last = self.member("甲"), self.member("乙"), self.member("丙")
+        run_id = self.relay.post_message(self.group_id, "请分派")["relay_run_id"]
+        self.accept(lead)
+        self.finish(lead, "@甲 核对构建\n@乙 核对文档\n@丙 核对权限")
+        for worker in (first, middle, last):
+            self.accept(worker)
+        explicit = self.finish(middle, "@Lead 乙的结果已确认")
+        prompt = self.accept(lead)["prompt"]
+        self.assertIn("乙的结果已确认", prompt)
+        self.assertNotIn("[接力汇回]", prompt)
+        self.finish(lead, "已收到文档结果")
+        earlier = self.finish(first, "甲的构建结果")
+        self.assertLess(earlier["id"], explicit["id"])
+        self.assertGreaterEqual(self.store.get_member(lead["id"])["last_seen_msg_id"], explicit["id"])
+        self.assertEqual(self.host.requests, [])
+        latest = self.finish(last, "丙的权限结果")
+        prompt = self.accept(lead)["prompt"]
+        self.assertIn("[甲] 甲的构建结果", prompt)
+        self.assertIn("[丙] 丙的权限结果", prompt)
+        self.assertNotIn("乙的结果已确认", prompt)
+        delivered = set(self.store.get_run(run_id)["lead_delivered"])
+        self.assertTrue(delivered.issuperset({earlier["id"], explicit["id"], latest["id"]}))
+        self.finish(lead, "汇总全部结果")
+        self.assertEqual(self.store.get_run(run_id)["status"], "completed")
+        self.assertEqual(self.host.requests, [])
+
+    def test_explicit_handoff_chain_closes_without_auto_returning_old_delegation(self):
+        lead, first, second = self.member("Lead", lead=True), self.member("甲"), self.member("乙")
+        run_id = self.relay.post_message(self.group_id, "请分派")["relay_run_id"]
+        self.accept(lead)
+        self.finish(lead, "@甲 核对构建")
+        self.accept(first)
+        self.finish(first, "@乙 请接手并直接向 Lead 汇报")
+        self.accept(second)
+        self.finish(second, "@Lead 构建核对完成")
+        prompt = self.accept(lead)["prompt"]
+        self.assertIn("构建核对完成", prompt)
+        self.assertNotIn("[接力汇回]", prompt)
+        self.finish(lead, "已完成汇总，任务结束")
+
+        run = self.store.get_run(run_id)
+        self.assertEqual((run["status"], run["auto_returns"], run["return_results"]), ("completed", 0, []))
+        self.assertEqual(self.host.requests, [])
+        self.assertEqual(self.watchdog_messages(), [])
+
+    def test_handoff_after_mcp_posts_does_not_return_progress_or_confirmation(self):
+        for index, (progress, mcp_handoff) in enumerate(((False, True), (True, True), (True, False)), 1):
+            with self.subTest(progress=progress, mcp_handoff=mcp_handoff):
+                self.group_id = self.store.create_group("接力复验", "workspace")["id"]
+                lead = self.member(f"Lead-{index}", lead=True)
+                first, second = self.member(f"甲-{index}"), self.member(f"乙-{index}")
+                run_id = self.relay.post_message(self.group_id, "请分派")["relay_run_id"]
+                self.accept(lead)
+                self.finish(lead, f"@甲-{index} 核对构建")
+                self.accept(first)
+
+                def post(content):
+                    return mcp.call_tool(self.host, {
+                        "tool_name": "post_group_message",
+                        "caller": first["session_id"],
+                        "arguments": {"group_id": self.group_id, "content": content},
+                    })["structured_content"]["message"]
+
+                if progress:
+                    report = post("阶段同步")
+                    self.assertEqual(self.store.get_run(run_id)["return_results"], [report["id"]])
+                if mcp_handoff:
+                    post(f"@乙-{index} 请接手")
+                    self.assertEqual(self.store.get_run(run_id)["return_results"], [])
+                    if progress:
+                        post("交接后补充说明")
+                    self.finish(first, "已转交给乙")
+                else:
+                    self.finish(first, f"@乙-{index} 请接手")
+
+                self.accept(second)
+                self.finish(second, f"@Lead-{index} 构建核对完成")
+                prompt = self.accept(lead)["prompt"]
+                self.assertIn("构建核对完成", prompt)
+                self.assertNotIn("[接力汇回]", prompt)
+                self.finish(lead, "已完成汇总，任务结束")
+                run = self.store.get_run(run_id)
+                self.assertEqual((run["status"], run["auto_returns"], run["return_results"]), ("completed", 0, []))
+                self.assertEqual(self.host.requests, [])
+                self.assertEqual(self.watchdog_messages(), [])
+
+    def test_auto_return_keeps_terminal_results_next_to_an_explicit_handoff_chain(self):
+        lead = self.member("Lead", lead=True)
+        first, parallel, successor = self.member("甲"), self.member("乙"), self.member("丙")
+        run_id = self.relay.post_message(self.group_id, "请分派")["relay_run_id"]
+        self.accept(lead)
+        self.finish(lead, "@甲 核对构建\n@乙 核对文档")
+        self.accept(first)
+        self.accept(parallel)
+        self.finish(first, "@丙 请接手构建")
+        self.accept(successor)
+        terminal = self.finish(parallel, "文档核对完成")
+        self.finish(successor, "@Lead 构建核对完成")
+        self.assertIn("构建核对完成", self.accept(lead)["prompt"])
+        self.assertEqual(self.store.get_run(run_id)["return_results"], [terminal["id"]])
+        self.finish(lead, "已收到构建结果")
+
+        prompt = self.accept(lead)["prompt"]
+        self.assertIn("[接力汇回]", prompt)
+        self.assertIn("[乙] 文档核对完成", prompt)
+        self.assertNotIn("构建核对完成", prompt)
+        self.finish(lead, "已汇总构建与文档结果")
+        run = self.store.get_run(run_id)
+        self.assertEqual((run["status"], run["auto_returns"]), ("completed", 1))
+        self.assertEqual(self.host.requests, [])
+        self.assertEqual(self.watchdog_messages(), [])
+
+    def test_auto_return_remembers_deliveries_across_lead_slots(self):
+        self.host.runners = {"runner": {"supports_images": True}}
+        lead = self.store.add_member(self.group_id, "Lead", "runner", max_concurrency=2, is_lead=True)
+        worker = self.member("执行者")
+        for slot in (1, 2):
+            instance = self.store.get_or_create_instance(lead["id"], slot)
+            self.store.update_instance(instance["id"], session_id=f"lead-{slot}")
+            self.host.sessions[f"lead-{slot}"] = {"id": f"lead-{slot}", "status": "idle"}
+        post = self.relay.post_message(self.group_id, "@Lead-1 请根据原始截图分派核对", images=[PNG])
+        run_id = post["relay_run_id"]
+        original = self.accept(lead, slot=1)
+        self.finish(lead, "@执行者 核对构建", slot=1)
+        self.accept(worker)
+        first = self.finish(worker, "第一波构建结果")
+        first_return = self.accept(lead, slot=1)
+        self.assertIn("第一波构建结果", first_return["prompt"])
+        self.assertNotIn("请根据原始截图分派核对", first_return["prompt"])
+        self.finish(lead, "@执行者 核对文档", slot=1)
+        self.accept(worker)
+        self.host.sessions["lead-1"]["status"] = "running"
+        second = self.finish(worker, "第二波文档结果")
+        switched = self.accept(lead, slot=2)
+        prompt = switched["prompt"]
+        self.assertIn("第二波文档结果", prompt)
+        self.assertNotIn("第一波构建结果", prompt)
+        baseline = "[引用 你] @Lead-1 请根据原始截图分派核对"
+        self.assertIn(baseline, prompt)
+        self.assertLess(prompt.index(baseline), prompt.index("第二波文档结果"))
+        self.assertEqual(switched["images"], original["images"])
+        self.assertTrue({first["id"], second["id"]} <= set(self.store.get_run(run_id)["lead_delivered"]))
+        self.finish(lead, "@执行者 核对权限", slot=2)
+        self.accept(worker)
+        self.finish(worker, "第三波权限结果")
+        repeated_slot = self.accept(lead, slot=2)["prompt"]
+        self.assertIn("第三波权限结果", repeated_slot)
+        self.assertNotIn("请根据原始截图分派核对", repeated_slot)
+        self.assertNotIn("第二波文档结果", repeated_slot)
+        self.finish(lead, "三波结果已汇总", slot=2)
+        self.assertEqual(self.store.get_run(run_id)["auto_returns"], 3)
+
+    def test_auto_return_excludes_cross_run_steer_and_quote_images_in_either_finish_order(self):
+        self.host.runners = {"runner": {"supports_images": True}}
+        lead, first, second = self.member("Lead", lead=True), self.member("甲"), self.member("乙")
+        for finish_order in ((first, second), (second, first)):
+            with self.subTest(last=finish_order[-1]["display_name"]):
+                run_id = self.relay.post_message(self.group_id, "请分派")["relay_run_id"]
+                self.accept(lead)
+                self.finish(lead, "@甲 核对构建\n@乙 核对文档")
+                self.accept(first)
+                self.accept(second)
+                foreign = self.relay.post_message(
+                    self.group_id, "@甲 插话补图", images=[{**PNG, "filename": "插话.png"}], delivery_mode="steer",
+                )
+                params, accepted = self.host.take("core.submit_follow_up")
+                self.assertEqual([image["name"] for image in params["images"]], ["插话.png"])
+                active = self.relay.turns[first["id"]]
+                self.event(active.session_id, active.request_id, "prompt", sender=params["sender"])
+                accepted(True, {"outcome": "steered", "request_id": active.request_id}, None)
+                self.assertIn(foreign["id"], active.image_sources)
+                own = self.relay.post_message(
+                    self.group_id, "本轮标注", "member", second["id"], reply_to_msg_id=foreign["id"],
+                    images=[{**PNG, "filename": "本轮.png"}],
+                )
+                self.assertNotEqual(foreign["relay_run_id"], run_id)
+                self.assertEqual(own["relay_run_id"], run_id)
+                for worker in finish_order:
+                    self.finish(worker, f"{worker['display_name']}的核对结果")
+                handoff = self.accept(lead)
+                self.assertIn("甲的核对结果", handoff["prompt"])
+                self.assertIn("乙的核对结果", handoff["prompt"])
+                self.assertNotIn("插话.png", handoff["prompt"])
+                self.assertEqual(
+                    [(image["name"], image["path"]) for image in handoff["images"]],
+                    [("本轮.png", own["images"][0]["path"])],
+                )
+                self.finish(lead, "汇总结束")
+
+    def test_auto_return_does_not_spend_failure_empty_or_timeout_budget(self):
+        lead, worker = self.member("Lead", lead=True), self.member("执行者")
+        run_id = self.relay.post_message(self.group_id, "请分派")["relay_run_id"]
+        self.accept(lead)
+        for reason in ("", "失败回执", "回复为空", "模型长时间没有进展", ""):
+            self.finish(lead, "@执行者 执行下一项")
+            self.accept(worker)
+            if reason == "失败回执":
+                turn = self.relay.turns[worker["id"]]
+                self.event(turn.session_id, turn.request_id, "failed", message=reason)
+            elif reason == "回复为空":
+                self.finish(worker, "")
+            elif reason:
+                self.host.now += self.host.settings["watchdog_idle_seconds"]
+                self.relay.check_watchdog()
+                self.assertIn(reason, self.watchdog_messages()[-1]["content"])
+                self.assertIn("已自动唤醒 Lead 两次", self.watchdog_messages()[-1]["content"])
+                self.assertEqual(self.host.requests, [])
+                self.finish(worker, "超时后完成")
+                self.assertIn("[接力汇回]", self.accept(lead)["prompt"])
+                continue
+            else:
+                self.finish(worker, "任务已完成")
+            prompt = self.accept(lead)["prompt"]
+            self.assertIn(reason or "[接力汇回]", prompt)
+        run = self.store.get_run(run_id)
+        self.assertEqual((run["watchdog_wakeups"], run["auto_returns"]), (2, 3))
+        self.assertEqual(len(self.watchdog_messages()), 3)
+
+    def test_auto_return_limit_completes_run_without_spending_watchdog_budget(self):
+        lead, worker = self.member("Lead", lead=True), self.member("执行者")
+        run_id = self.relay.post_message(self.group_id, "请分派")["relay_run_id"]
+        self.accept(lead)
+        for wave in range(21):
+            self.finish(lead, "@执行者 执行下一项")
+            self.accept(worker)
+            self.finish(worker, "任务已完成")
+            if wave < 20:
+                self.accept(lead)
+        run = self.store.get_run(run_id)
+        self.assertEqual((run["status"], run["watchdog_wakeups"], run["auto_returns"]), ("completed", 0, 20))
+        warning, = self.watchdog_messages()
+        self.assertEqual(warning["sender_name"], "群聊看门狗")
+        self.assertEqual(
+            warning["content"], "本次接力自动汇回 Lead 已达上限（20 次），本次自动接力已结束，请手动处理。",
+        )
+        self.assertEqual(self.host.requests, [])
+
+    def test_auto_return_ignores_direct_user_mentions_plain_broadcasts_and_groups_without_lead(self):
+        lead, worker = self.member("Lead", lead=True), self.member("执行者")
+        direct_run = self.relay.post_message(self.group_id, "@执行者 核对")["relay_run_id"]
+        self.accept(worker)
+        self.finish(worker, "核对完成")
+        broadcast = self.relay.post_message(self.group_id, "@all 各自汇报")["relay_run_id"]
+        self.accept(lead)
+        self.finish(lead, "已核对")
+        self.accept(worker)
+        self.finish(worker, "已复核")
+        self.store.update_member(lead["id"], is_lead=False)
+        automatic_run = self.relay.post_message(self.group_id, "@Lead 请分派")["relay_run_id"]
+        self.accept(lead)
+        self.finish(lead, "@执行者 再次核对")
+        self.accept(worker)
+        self.finish(worker, "再次核对完成")
+        for run_id in (direct_run, broadcast, automatic_run):
+            run = self.store.get_run(run_id)
+            self.assertEqual((run["status"], run["watchdog_wakeups"], run["auto_returns"]), ("completed", 0, 0))
+        self.assertEqual(self.watchdog_messages(), [])
+        self.assertEqual(self.host.requests, [])
+        self.assertEqual(self.host.notices, [])
 
     def test_watchdog_uses_two_thresholds_and_rearms_after_activity(self):
         model, tool = self.member("模型"), self.member("工具")
@@ -1752,6 +2230,10 @@ class OrchestrationTests(unittest.TestCase):
         self.relay.post_message(self.group_id, "群内汇报已完成", sender_type="member", sender_id=next_member["id"])
         active = self.relay.turns[next_member["id"]]
         self.event(active.session_id, active.request_id, "completed")
+        prompt = self.accept(lead)["prompt"]
+        self.assertIn("[接力汇回]", prompt)
+        self.assertIn("[核对] 群内汇报已完成", prompt)
+        self.finish(lead, "汇总完成")
         self.assertEqual(self.watchdog_messages(), [])
         self.assertEqual(self.store.get_run(intro["relay_run_id"])["status"], "completed")
 

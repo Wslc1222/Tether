@@ -18,6 +18,7 @@ from ui import clamp_thinking_level, member_default_service_tier, member_max_thi
 HUMAN_SENDERS = {"user", "brain"}
 DELIVERY_MODES = ("queue", "steer")
 WATCHDOG_WAKEUP_LIMIT = 2
+AUTO_RETURN_LIMIT = 20
 DISPATCH_TIMEOUT = 20
 TURN_OPTION_FIELDS = ("thinking_level", "service_tier")
 STATUS_LABELS = {"running": "运行中", "queued": "排队中", "waiting": "等待中"}
@@ -187,8 +188,10 @@ class Turn:
     thinking_level: str | None = None
     maximum_thinking_level: str | None = None
     automatic: bool = False
+    auto_return: bool = False
     next_cursor: int = 0
     delivered: tuple[int, ...] = ()
+    lead_deliveries: dict[str, list[int]] = field(default_factory=dict)
     image_sources: tuple[int, ...] = ()
     summary_until: int = 0
     summary_text: str = ""
@@ -213,6 +216,8 @@ class Turn:
     effective_thinking_level: str | None = None
     effective_service_tier: str | None = None
     posted_to_group: bool = False
+    delegated_via_post: bool = False
+    posted_return_ids: list[int] = field(default_factory=list)
 
     @property
     def key(self) -> str:
@@ -483,6 +488,14 @@ class Orchestrator:
         )
         if turn is not None and turn.started and not turn.cancelled:
             turn.posted_to_group = True
+            if targets:
+                turn.delegated_via_post = True
+                if run and run["status"] in OPEN_RUNS:
+                    self._discard_posted_returns(turn, run)
+            elif (turn.automatic and not turn.delegated_via_post and not member["is_lead"]
+                  and run and run["status"] in OPEN_RUNS):
+                self.store.update_run(run["id"], return_results=[*run["return_results"], message["id"]])
+                turn.posted_return_ids.append(message["id"])
         pending = self._pending_entries(
             by_id, targets, message["id"], automatic=sender_type == "member", image_sources=image_sources,
             delivery_mode=delivery_mode,
@@ -788,6 +801,14 @@ class Orchestrator:
             entries.append(entry)
         return entries
 
+    def _discard_posted_returns(self, turn: Turn, run: dict) -> None:
+        if turn.posted_return_ids:
+            posted_ids = set(turn.posted_return_ids)
+            self.store.update_run(run["id"], return_results=[
+                msg_id for msg_id in run["return_results"] if msg_id not in posted_ids
+            ])
+            turn.posted_return_ids.clear()
+
     def _enqueue_automatic(self, run: dict, entries: list[dict]) -> list[dict]:
         pending = run["pending_queue"]
         # 保留原排位，使用最新一次分派的档位。
@@ -842,6 +863,9 @@ class Orchestrator:
 
                 pending = run["pending_queue"]
                 if not pending:
+                    if not jobs and (returning := self._return_to_lead(group, run)) is not None:
+                        run = returning
+                        continue
                     status = "active" if jobs else "completed"
                     if run["status"] != status:
                         self.store.update_run(run["id"], status=status)
@@ -891,7 +915,8 @@ class Orchestrator:
                         if active and ((not active.started and not active.queued) or active.cancelled or active.trigger_id is None):
                             continue
                         if active and not candidate.get("watchdog") and (
-                            run["mode"] == "round_robin" or active.trigger_id == candidate["msg_id"]
+                            run["mode"] == "round_robin"
+                            or (not candidate.get("auto_return") and active.trigger_id == candidate["msg_id"])
                         ):
                             continue
                         if any(turn.session_id == session_id and not turn.queued for turn in self.follow_ups.values()):
@@ -942,6 +967,7 @@ class Orchestrator:
         turn = Turn(
             member["id"], group["id"], member["session_id"], run_id,
             thinking_level=thinking, maximum_thinking_level=maximum, automatic=automatic, instance_slot=slot,
+            auto_return=entry.get("auto_return", False),
             entry_id=entry.get("id") or uuid4().hex, trigger_id=trigger_id,
             delivery_mode=entry.get("delivery_mode", "queue"), dispatch=dispatch,
         )
@@ -1051,13 +1077,18 @@ class Orchestrator:
         seen_ahead = self._seen_ahead.get(turn.key, set())
         trigger_id = trigger["id"]
         run = self.store.get_run(turn.run_id) if turn.run_id else None
-        is_round_robin = (
-            run is not None and run["mode"] == "round_robin"
-            and (turn.instance_slot is None or directed is None)
-        )
-
         messages: list[dict[str, Any]] = []
-        if is_round_robin:
+        if turn.auto_return and run is not None:
+            messages = self.store.unread_run_messages(run, member["id"])
+            baseline_id = run["trigger_msg_id"]
+            if cursor < baseline_id and baseline_id not in seen_ahead:
+                baseline = self.store.get_message(baseline_id)
+                messages = [
+                    {**baseline, "quoted": True},
+                    *(message for message in messages if message["id"] != baseline_id),
+                ]
+            turn.next_cursor = cursor
+        elif run is not None and run["mode"] == "round_robin" and (turn.instance_slot is None or directed is None):
             context = self.store.run_context_messages(group["id"], turn.run_id, member["id"], cursor, turn.instance_slot)
             messages = [message for message in context if message["id"] not in seen_ahead]
             if trigger is not None and all(message["id"] != trigger["id"] for message in messages):
@@ -1070,7 +1101,6 @@ class Orchestrator:
             turn.next_cursor = max(cursor, self.store.context_watermark(
                 group["id"], member["id"], newest, turn.instance_slot,
             ))
-            turn.delivered = tuple(message["id"] for message in messages if message["id"] > turn.next_cursor)
         else:
             if trigger is not None:
                 if trigger["sender_type"] in HUMAN_SENDERS and trigger.get("reply_to_msg_id") is not None:
@@ -1079,18 +1109,26 @@ class Orchestrator:
                         messages.append({**ref, "quoted": True})
                 messages.append({**trigger, "content": directed} if directed is not None else trigger)
             turn.next_cursor = max(cursor, trigger_id)
-            turn.delivered = ()
 
-        # 保留定向正文的原有范围，只从引用和上一棒实际收到的消息补图。
+        turn.delivered = tuple(message["id"] for message in messages if message["id"] > turn.next_cursor)
+        if member["is_lead"]:
+            for message in messages:
+                if message["relay_run_id"] and message["status"] == "completed":
+                    turn.lead_deliveries.setdefault(message["relay_run_id"], []).append(message["id"])
+
+        # 汇回只补同一接力中引用的图片，定向接力仍沿用上一棒收到的图片。
         included_ids = {message["id"] for message in messages}
         references = (
             message["reply_to_msg_id"] for message in messages
             if message["reply_to_msg_id"] is not None and not message.get("quoted")
         )
-        for message_id in dict.fromkeys([*references, *inherited_sources]):
+        image_sources = (*references, *inherited_sources) if not turn.auto_return else references
+        for message_id in dict.fromkeys(image_sources):
             if message_id not in included_ids:
                 source = self.store.get_message(message_id)
-                if source is not None and source["images"]:
+                if source is not None and source["images"] and (
+                    not turn.auto_return or source["relay_run_id"] == turn.run_id
+                ):
                     messages.append({**source, "content": "", "quoted": True})
         turn.image_sources = tuple(message["id"] for message in messages if message["images"])
 
@@ -1105,7 +1143,10 @@ class Orchestrator:
             state = self.member_state(execution, live=True)["status"]
             if state != "idle":
                 activity.append(f"{execution_name(execution, slot)}：{STATUS_LABELS[state]}")
-        prompt = build_prompt(messages, turn.identity_prompt, f"[当前运行状态] {'；'.join(activity)}" if activity else "")
+        notices = [f"[当前运行状态] {'；'.join(activity)}"] if activity else []
+        if turn.auto_return:
+            notices.append("[接力汇回] 本轮分派的成员任务已全部结束，请结合以上回复决定继续派单或向用户汇报。")
+        prompt = build_prompt(messages, turn.identity_prompt, "\n\n".join(notices))
         self._submit(turn, prompt, member, messages, busy=busy)
 
     def _flush_pending_option_sync(self, session_id: str | None) -> None:
@@ -1396,6 +1437,12 @@ class Orchestrator:
                 changes["prompt_seeded"] = True
                 changes["identity_prompt_hash"] = sha256(turn.identity_prompt.encode()).hexdigest()
             self.store.update_execution(member, **changes)
+            if member["is_lead"]:
+                for run_id, message_ids in turn.lead_deliveries.items():
+                    run = self.store.get_run(run_id)
+                    delivered = set(run["lead_delivered"])
+                    if not delivered.issuperset(message_ids):
+                        self.store.update_run(run_id, lead_delivered=sorted(delivered.union(message_ids)))
             ahead = self._seen_ahead.get(turn.key, set()).union(turn.delivered)
             ahead = {msg_id for msg_id in ahead if msg_id > cursor}
             if ahead:
@@ -1436,12 +1483,12 @@ class Orchestrator:
             if member:
                 self._ensure_reply(turn, member)
             message = self.store.get_message(turn.message_id)
-            mentions = {}
-            run = self.store.get_run(turn.run_id)
+            mentions, targets = {}, []
             if status == "completed" and message is not None:
                 members = self.store.list_members(turn.group_id)
                 mentions, targets = self._targets(message["content"], members, "member", member)
-                if targets and run is not None and run["status"] in OPEN_RUNS:
+                if targets and (run := self.store.get_run(turn.run_id)) and run["status"] in OPEN_RUNS:
+                    self._discard_posted_returns(turn, run)
                     self._enqueue_automatic(run, self._pending_entries(
                         {item["id"]: item for item in members}, targets, message["id"], automatic=True,
                         image_sources=turn.image_sources,
@@ -1457,14 +1504,13 @@ class Orchestrator:
                 self.app.received(turn.group_id)
             if status == "failed":
                 self._watchdog(turn, hint or "成员会话运行失败")
-            elif (status == "completed" and not turn.posted_to_group and member and not member["is_lead"]
-                  and run and run["status"] in OPEN_RUNS):
-                if message is not None and not message["content"].strip():
+            elif (status == "completed" and message is not None and member and not member["is_lead"]
+                  and not targets and (run := self.store.get_run(turn.run_id)) and run["status"] in OPEN_RUNS):
+                if message["content"].strip():
+                    if turn.automatic and not turn.delegated_via_post:
+                        self.store.update_run(run["id"], return_results=[*run["return_results"], message["id"]])
+                elif not turn.posted_to_group:
                     self._watchdog(turn, "成员完成轮次，但回复为空")
-                elif turn.automatic and not mentions and not run["pending_queue"] and not any(
-                    other.run_id == run["id"] and not other.cancelled for other in self._all_turns()
-                ):
-                    self._watchdog(turn, "自动接力结束时未点名下一位成员")
         if (turn.dispatch is not None and turn.dispatch.awaiting_host and not turn.started
                 and not turn.submitting_follow_up and status in ("failed", "cancelled")):
             turn.dispatch.resolve(None, hint or "分派已取消")
@@ -1473,6 +1519,34 @@ class Orchestrator:
             self._pump(turn.group_id)
         self._flush_pending_option_sync(turn.session_id)
         self.app.group_changed(turn.group_id)
+
+    def _return_to_lead(self, group: dict, run: dict) -> dict | None:
+        unread_results = set(run["return_results"]).difference(run["lead_delivered"])
+        if not unread_results:
+            return None
+        lead = self.store.get_member(group["lead_member_id"])
+        if lead is None:
+            return None
+        trigger_id = max(unread_results)
+        if run["auto_returns"] >= AUTO_RETURN_LIMIT:
+            self.store.append_message(
+                group["id"], "system", "群聊看门狗",
+                f"本次接力自动汇回 Lead 已达上限（{AUTO_RETURN_LIMIT} 次），本次自动接力已结束，请手动处理。",
+                relay_run_id=run["id"], reply_to_msg_id=trigger_id,
+            )
+            self.app.received(group["id"])
+            self.app.group_changed(group["id"])
+            return None
+
+        target = {"member_id": lead["id"]}
+        if lead["max_concurrency"] > 1:
+            target["excluded_slots"] = []
+        entry, = self._pending_entries({lead["id"]: lead}, [target], trigger_id, automatic=True)
+        entry["auto_return"] = True
+        # 入队时消费触发结果，实际交付另行记录。取消汇回后不会用同一批结果重复入队。
+        return self.store.update_run(
+            run["id"], pending_queue=[entry], auto_returns=run["auto_returns"] + 1, return_results=[],
+        )
 
     def _watchdog(self, turn: Turn, reason: str) -> None:
         run = self.store.get_run(turn.run_id)
