@@ -14,9 +14,10 @@ use tether_core::{
 };
 use tether_plugins::{
     settings::{MemorySecretStore, PluginSettingsStore},
+    ui::SetPopoverParams,
     BridgeFuture, DialogSpec, HostBridge, MainLayout, ModalSize, PluginAppState, PluginHost,
     PluginSlot,
-    PluginSlot::{LeftSidebar, MainView, Modal, RightPanel},
+    PluginSlot::{LeftSidebar, MainHeader, MainView, Modal, Popover, RightPanel},
     PluginState, RightPanelScope, RpcFrame, SetModalParams, SetRightPanelParams, UiNode,
 };
 use tokio::{
@@ -67,6 +68,18 @@ impl HostBridge for AppBridge {
                     .unwrap();
                 self.panel_calls.lock().unwrap().push(params);
                 self.panel_changed.notify_one();
+                json!({})
+            }
+            "ui.set_popover" => {
+                let params: SetPopoverParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.action_id.as_deref(), Some("quota_summary"));
+                self.host
+                    .get()
+                    .unwrap()
+                    .upgrade()
+                    .unwrap()
+                    .set_slot_visible(plugin_id, Popover, params.open)
+                    .unwrap();
                 json!({})
             }
             "ui.set_modal" => {
@@ -367,6 +380,8 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             }
         });
         host.start_plugin(PLUGIN).await.unwrap();
+        host.set_slot_visible(PLUGIN, MainView, true).unwrap();
+        host.set_slot_visible(PLUGIN, MainHeader, true).unwrap();
         host.set_slot_visible(PLUGIN, RightPanel, true).unwrap();
 
         let fixture = Self {
@@ -407,6 +422,13 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
 
     async fn wait_main(&self, predicate: impl Fn(&Value) -> bool) -> Value {
         self.wait_view(MainView, predicate).await
+    }
+
+    async fn wait_main_stopped(&self, predicate: impl Fn(&Value) -> bool) -> Value {
+        let view = self.wait_main(predicate).await;
+        self.wait_view(MainHeader, |header| action(header, "stop_group").is_none())
+            .await;
+        view
     }
 
     async fn wait_view(&self, slot: PluginSlot, predicate: impl Fn(&Value) -> bool) -> Value {
@@ -836,6 +858,13 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
                 .is_some()
             );
         }
+        let initial_header = frames
+            .iter()
+            .find(|frame| {
+                frame["method"] == "ui.render" && frame["params"]["slot"] == "main_header"
+            })
+            .unwrap();
+        assert!(has_text(&initial_header["params"]["root"], "智能体群聊"));
         let initial_panel = frames
             .iter()
             .find(|frame| {
@@ -879,18 +908,58 @@ fn has_text(root: &Value, text: &str) -> bool {
 }
 
 #[tokio::test]
+async fn empty_main_header_can_toggle_quota_popover() {
+    let group = AgentGroup::start().await;
+    let header = group
+        .wait_view(MainHeader, |header| has_text(header, "智能体群聊"))
+        .await;
+    assert!(action(&header, "new_topic").is_none());
+    assert_eq!(
+        action(&header, "toggle_quota_popover").unwrap()["popover_trigger"],
+        true
+    );
+    group
+        .click_from("toggle_quota_popover", MainHeader, None)
+        .await;
+    group
+        .wait_view(Popover, |view| view["min_height"] == 168.0)
+        .await;
+    group
+        .wait_view(MainHeader, |header| {
+            action(header, "toggle_quota_popover")
+                .is_some_and(|button| button["tone"] == "secondary")
+        })
+        .await;
+    group
+        .click_from("toggle_quota_popover", MainHeader, None)
+        .await;
+    group
+        .wait_view(MainHeader, |header| {
+            action(header, "toggle_quota_popover").is_some_and(|button| button["tone"] == "ghost")
+        })
+        .await;
+    group.finish_with_dialogs(0).await;
+}
+
+#[tokio::test]
 async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     let mut group = AgentGroup::start().await;
     let group_id = group.create_group().await;
 
     let view = group.wait_main(|view| action(view, "send").is_some()).await;
-    let header = keyed(&view, "group-header").unwrap();
+    assert!(keyed(&view, "group-header").is_none());
+    let header = group
+        .wait_view(MainHeader, |header| {
+            action(header, "toggle_right_panel").is_some()
+        })
+        .await;
+    assert_eq!(header["key"], "group-header");
     assert_eq!(header["direction"], "row");
-    assert_eq!(header["height"], 40.0);
+    assert!(header.get("height").is_none());
     assert_eq!(header["padding_x"], "md");
     assert_eq!(header["padding_y"], "none");
     assert_eq!(header["wrap"], false);
-    let overview = action(header, "toggle_right_panel").unwrap();
+    let overview = action(&header, "toggle_right_panel").unwrap();
     assert_eq!(overview["right_panel_trigger"], true);
     assert_eq!(overview["padding_x"], "sm");
     assert_eq!(overview["padding_y"], "xs");
@@ -902,9 +971,13 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         assert!(avatar["tone"].is_string());
     }
     assert_eq!(keyed(&view, "chat-flow").unwrap()["max_width"], 720.0);
-    group.click("toggle_right_panel").await;
+    group
+        .click_from("toggle_right_panel", MainHeader, None)
+        .await;
     group.expect_panel_calls(&[true, false]).await;
-    group.click("toggle_right_panel").await;
+    group
+        .click_from("toggle_right_panel", MainHeader, None)
+        .await;
     group.expect_panel_calls(&[true, false, true]).await;
 
     let panel = group.select_panel("switch_panel_tab", "settings").await;
@@ -1024,13 +1097,11 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     let b = group.next_turn("成员 B").await;
     assert_eq!(b.request.prompt, "[成员 A] @成员 B 确认最终版本");
     group
-        .wait_main(|view| {
-            has_text(view, "@成员 B 确认最终版本") && action(view, "stop_group").is_some()
-        })
+        .wait_main(|view| has_text(view, "@成员 B 确认最终版本"))
         .await;
-    group.click("stop_group").await;
+    group.click_from("stop_group", MainHeader, None).await;
     group
-        .wait_main(|view| action(view, "stop_group").is_none())
+        .wait_view(MainHeader, |view| action(view, "stop_group").is_none())
         .await;
     let stopped = group.group_state(&group_id).await;
     assert_eq!(stopped["relay_runs"], json!([]));
@@ -1153,9 +1224,7 @@ async fn parallel_replies_return_to_lead_across_multiple_waves_without_warning_c
     lead.delta("三轮核对全部结束");
     lead.complete();
     let all = group
-        .wait_main(|view| {
-            has_text(view, "三轮核对全部结束") && action(view, "stop_group").is_none()
-        })
+        .wait_main_stopped(|view| has_text(view, "三轮核对全部结束"))
         .await;
     assert!(!has_text(&all, "群聊看门狗"));
     group
@@ -1181,7 +1250,7 @@ async fn round_robin_streams_with_keyed_patches_and_waits_for_approval() {
     let a = group.next_turn("成员 A").await;
     let a_session = a.request.session_id.clone();
     group
-        .wait_main(|view| {
+        .wait_view(MainHeader, |view| {
             keyed(view, "member-overview").is_some_and(|overview| {
                 find_node(overview, &|node| node["kind"] == "dot").is_some()
             })
@@ -1262,7 +1331,7 @@ async fn round_robin_streams_with_keyed_patches_and_waits_for_approval() {
     b.delta("评审结束");
     b.complete();
     group
-        .wait_main(|view| has_text(view, "评审结束") && action(view, "stop_group").is_none())
+        .wait_main_stopped(|view| has_text(view, "评审结束"))
         .await;
 
     group.send("@all 请汇报本轮进展").await;
@@ -1278,7 +1347,7 @@ async fn round_robin_streams_with_keyed_patches_and_waits_for_approval() {
     b.delta("依次发言结束");
     b.complete();
     group
-        .wait_main(|view| has_text(view, "依次发言结束") && action(view, "stop_group").is_none())
+        .wait_main_stopped(|view| has_text(view, "依次发言结束"))
         .await;
     group.finish().await;
 }
@@ -1311,7 +1380,7 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
     executor.delta("深度审核完成");
     executor.complete();
     group
-        .wait_main(|view| action(view, "stop_group").is_none() && has_text(view, "深度审核完成"))
+        .wait_main_stopped(|view| has_text(view, "深度审核完成"))
         .await;
 
     let history = group
@@ -1358,9 +1427,7 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
     planner.delta("以默认档位复核完毕");
     planner.complete();
     group
-        .wait_main(|view| {
-            action(view, "stop_group").is_none() && has_text(view, "以默认档位复核完毕")
-        })
+        .wait_main_stopped(|view| has_text(view, "以默认档位复核完毕"))
         .await;
 
     group.send("@成员 A 检查默认档位").await;
@@ -1380,9 +1447,7 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
     executor.delta("以原默认档位完成");
     executor.complete();
     group
-        .wait_main(|view| {
-            action(view, "stop_group").is_none() && has_text(view, "以原默认档位完成")
-        })
+        .wait_main_stopped(|view| has_text(view, "以原默认档位完成"))
         .await;
 
     group.click_from("edit_member", RightPanel, None).await;
@@ -1427,7 +1492,7 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
     executor.delta("名册已更新");
     executor.complete();
     group
-        .wait_main(|view| action(view, "stop_group").is_none() && has_text(view, "名册已更新"))
+        .wait_main_stopped(|view| has_text(view, "名册已更新"))
         .await;
     group.finish().await;
 }
@@ -1462,7 +1527,7 @@ async fn direct_follow_up_inherits_the_latest_delegation_for_the_same_session() 
     executor.delta("初审完成");
     executor.complete();
     group
-        .wait_main(|view| has_text(view, "初审完成") && action(view, "stop_group").is_none())
+        .wait_main_stopped(|view| has_text(view, "初审完成"))
         .await;
     assert_eq!(
         group.group_state(&group_id).await["members"][0]["delegated_thinking_level"],
@@ -1475,7 +1540,7 @@ async fn direct_follow_up_inherits_the_latest_delegation_for_the_same_session() 
     follow_up.delta("已补充细节");
     follow_up.complete();
     group
-        .wait_main(|view| has_text(view, "已补充细节") && action(view, "stop_group").is_none())
+        .wait_main_stopped(|view| has_text(view, "已补充细节"))
         .await;
 
     group.send("@成员 B 再分派一次").await;
@@ -1487,7 +1552,7 @@ async fn direct_follow_up_inherits_the_latest_delegation_for_the_same_session() 
     executor.delta("复审完成");
     executor.complete();
     group
-        .wait_main(|view| has_text(view, "复审完成") && action(view, "stop_group").is_none())
+        .wait_main_stopped(|view| has_text(view, "复审完成"))
         .await;
     assert_eq!(
         group.group_state(&group_id).await["members"][0]["delegated_thinking_level"],
@@ -1530,7 +1595,7 @@ async fn round_robin_bare_delegation_replaces_an_earlier_thinking_override() {
     worker.delta("复核完毕");
     worker.complete();
     group
-        .wait_main(|view| has_text(view, "复核完毕") && action(view, "stop_group").is_none())
+        .wait_main_stopped(|view| has_text(view, "复核完毕"))
         .await;
     assert_eq!(
         group.group_state(&group_id).await["members"][2]["delegated_thinking_level"],
@@ -1591,7 +1656,7 @@ async fn mcp_steer_restarts_a_busy_member_and_preserves_its_queue() {
         )
         .await;
     group
-        .wait_main(|view| has_text(view, "排队工作完成") && action(view, "stop_group").is_none())
+        .wait_main_stopped(|view| has_text(view, "排队工作完成"))
         .await;
     let history = group
         .tool(
@@ -2188,7 +2253,12 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
             chip["payload"]
         );
     }
-    let stop_all = action(keyed(&view, "group-header").unwrap(), "stop_group").unwrap();
+    let header = group
+        .wait_view(MainHeader, |header| {
+            action(header, "stop_group").is_some_and(|button| button["label"] == "全部停止")
+        })
+        .await;
+    let stop_all = action(&header, "stop_group").unwrap();
     assert_eq!(stop_all["label"], "全部停止");
     assert_eq!(stop_all["icon"], "square");
     assert_eq!(stop_all["icon_only"], false);
@@ -2280,7 +2350,7 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
     let old_session = old.request.session_id.clone();
     old.delta("旧话题历史回复");
     group
-        .wait_main(|view| has_text(view, "旧话题历史回复") && action(view, "new_topic").is_some())
+        .wait_main(|view| has_text(view, "旧话题历史回复"))
         .await;
     group
         .bridge
@@ -2288,23 +2358,26 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
         .lock()
         .unwrap()
         .push_back(("开启新话题？（将停止当前回复）", json!({})));
-    group.click("new_topic").await;
+    group.click_from("new_topic", MainHeader, None).await;
     let view = group
-        .wait_main(|view| {
+        .wait_main_stopped(|view| {
             find_node(view, &|node| {
                 node["kind"] == "badge" && node["label"] == "开启新话题"
             })
             .is_some()
-                && action(view, "stop_group").is_none()
         })
         .await;
     assert!(!has_text(&view, "旧话题历史回复"));
     assert!(action(&view, "open_session").is_none());
     assert!(action(&view, "toggle_topic").is_some());
-    assert!(find_node(&view, &|node| {
-        node["action_id"] == "new_topic" && node["disabled"] == true
-    })
-    .is_some());
+    group
+        .wait_view(MainHeader, |header| {
+            find_node(header, &|node| {
+                node["action_id"] == "new_topic" && node["disabled"] == true
+            })
+            .is_some()
+        })
+        .await;
     group.click("toggle_topic").await;
     let expanded = group
         .wait_main(|view| has_text(view, "旧话题历史回复"))
@@ -2339,7 +2412,7 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
     fresh.delta("新话题回复");
     fresh.complete();
     group
-        .wait_main(|view| has_text(view, "新话题回复") && action(view, "stop_group").is_none())
+        .wait_main_stopped(|view| has_text(view, "新话题回复"))
         .await;
     let page = group
         .tool(
@@ -2411,7 +2484,7 @@ async fn member_permissions_reach_runner_and_templates_use_the_modal_slot() {
     first.delta("权限已核对");
     first.complete();
     group
-        .wait_main(|view| has_text(view, "权限已核对") && action(view, "stop_group").is_none())
+        .wait_main_stopped(|view| has_text(view, "权限已核对"))
         .await;
 
     group
@@ -2499,7 +2572,7 @@ async fn member_permissions_reach_runner_and_templates_use_the_modal_slot() {
         .contains("本次只读，不修改工作区文件。"));
     second.complete();
     group
-        .wait_main(|view| action(view, "stop_group").is_none())
+        .wait_view(MainHeader, |view| action(view, "stop_group").is_none())
         .await;
     group.finish_with_dialogs(2).await;
 }

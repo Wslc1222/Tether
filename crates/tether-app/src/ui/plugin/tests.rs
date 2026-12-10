@@ -1369,13 +1369,38 @@ fn popover_scope_remembers_each_view_and_slot_triggers_toggle_overlays(cx: &mut 
         ("command-card", r#"["popover"]"#, ""),
         (
             "plugin-card",
-            r#"["main_view", "popover"]"#,
+            r#"["main_view", "main_header", "popover", "right_panel"]"#,
             r#"
 [entries.rail]
 icon = "blocks"
 label = "插件主视图"
 target = "main_view"
 sidebar_mode = "none"
+main_layout = "fixed"
+hide_host_header = true
+"#,
+        ),
+        (
+            "default-header",
+            r#"["main_view", "popover"]"#,
+            r#"
+[entries.rail]
+icon = "blocks"
+label = "默认顶栏"
+target = "main_view"
+sidebar_mode = "none"
+"#,
+        ),
+        (
+            "hidden-header",
+            r#"["main_view", "popover"]"#,
+            r#"
+[entries.rail]
+icon = "blocks"
+label = "隐藏顶栏"
+target = "main_view"
+sidebar_mode = "none"
+hide_host_header = true
 "#,
         ),
     ] {
@@ -1418,20 +1443,33 @@ def send(frame):
 def render(slot, root):
     send({"event":"ui.render", "params":{"slot":slot, "root":root}})
 
+panel_visible = False
 for line in sys.stdin:
     frame = json.loads(line)
     event = frame.get("event")
     params = frame.get("params", {})
-    if event == "host.init" and params["plugin_id"] == "plugin-card":
-        render("main_view", {"kind":"column", "children":[
-            {"kind":"button", "label":"浮卡按钮", "action_id":"button", "popover_trigger":True},
+    if event == "ui.slot_state" and params["slot"] == "main_header" and params["visible"]:
+        render("main_header", {"kind":"box", "direction":"row", "align":"center", "justify":"end", "padding_x":"sm", "children":[
+            {"kind":"button", "label":"额度面板", "tooltip":"额度面板", "action_id":"button",
+             "icon":"gauge", "icon_only":True, "size":"xs", "tone":"ghost", "popover_trigger":True},
             {"kind":"box", "width":120, "action_id":"box", "popover_trigger":True,
              "children":[{"kind":"text", "value":"浮卡容器"}]},
+            {"kind":"button", "label":"普通操作", "tooltip":"执行普通动作", "action_id":"ordinary"},
+            {"kind":"button", "label":"成员面板", "action_id":"panel", "right_panel_trigger":True},
         ]})
+    elif event == "ui.slot_state" and params["slot"] == "right_panel":
+        panel_visible = params["visible"]
+        if panel_visible:
+            render("right_panel", {"kind":"text", "value":"成员面板已打开"})
     elif event == "ui.action":
         action = params["action_id"]
         if action in ("button", "box"):
-            send({"id":action, "method":"app.get_state", "params":{}})
+            if params["slot"] == "main_header":
+                send({"id":action, "method":"app.get_state", "params":{}})
+        elif action == "panel" and params["slot"] == "main_header":
+            send({"id":"panel", "method":"ui.set_right_panel", "params":{"open":not panel_visible}})
+        elif action == "ordinary" and params["slot"] == "main_header":
+            render("main_view", {"kind":"text", "value":"普通顶栏动作已触发"})
         else:
             render("popover", {"kind":"text", "value":action})
     elif frame.get("id") in ("button", "box"):
@@ -1502,8 +1540,26 @@ for line in sys.stdin:
     );
     click(&mut visual, "plugin-header-action:command-card:detail");
     navigate(&mut visual, own_view());
-    wait_for_plugin_text(&mut visual, "浮卡按钮");
+    wait_for_plugin_text(&mut visual, "浮卡容器");
     assert_active(&mut visual, "plugin-card", "summary", true);
+    let assert_dock_alignment = |visual: &mut VisualTestContext, has_header| {
+        let dock = visual.debug_bounds("plugin-popover").unwrap();
+        assert_eq!(dock.top(), px(crate::ui::CHROME_TOP + 6.));
+        let header = visual.debug_bounds("plugin-main-header");
+        if has_header {
+            let header = header.unwrap();
+            assert_eq!(header.size.height, px(crate::ui::CHROME_TOP));
+            assert_eq!(dock.top(), header.bottom() + px(6.));
+            assert_eq!(header.right(), threshold);
+            assert_eq!(dock.right() + px(12.), header.right());
+            let main = visual.debug_bounds("plugin-main-view").unwrap();
+            assert!(main.right() <= dock.left());
+            assert_eq!(header.left(), main.left());
+        } else {
+            assert!(header.is_none());
+        }
+    };
+    assert_dock_alignment(&mut visual, true);
     assert_eq!(
         set_popover(&mut visual, "command-card", "detail")
             .unwrap_err()
@@ -1531,18 +1587,140 @@ for line in sys.stdin:
     navigate(&mut visual, own_view());
     assert_active(&mut visual, "plugin-card", "detail", true);
 
-    resize(&mut visual, px(900.));
-    assert_eq!(active(&mut visual), None);
-    for (label, action) in [("浮卡按钮", "button"), ("浮卡容器", "box")] {
-        let position = visual.update(|window, _| {
+    for (plugin, has_header) in [("default-header", true), ("hidden-header", false)] {
+        navigate(&mut visual, View::Plugin(plugin.into()));
+        assert_active(&mut visual, plugin, "summary", true);
+        assert_dock_alignment(&mut visual, has_header);
+    }
+    navigate(&mut visual, own_view());
+    let button_bounds = |visual: &mut VisualTestContext, label| {
+        visual.update(|window, _| {
             texts(window)
                 .into_iter()
+                .rev()
                 .find(|text| text.visible() && text.text() == label)
                 .unwrap()
                 .bounds()
-                .center()
-        });
+        })
+    };
+    let wait_for_popover = |visual: &mut VisualTestContext, docked: Option<bool>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while active(visual).map(|(_, _, docked)| docked) != docked {
+            visual.run_until_parked();
+            draw(visual);
+            assert!(Instant::now() < deadline, "浮卡未切换到 {docked:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let wait_for_panel = |visual: &mut VisualTestContext, open, mode| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            visual.run_until_parked();
+            draw(visual);
+            let state = plugin_call(handle, visual, "plugin-card", "app.get_state", json!({}))
+                .try_recv()
+                .unwrap()
+                .unwrap();
+            let panel = &state["right_panel"];
+            if panel["open"] == open {
+                if open {
+                    assert_eq!(panel["mode"], mode);
+                }
+                break;
+            }
+            assert!(Instant::now() < deadline, "成员面板未切换到 {open}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let panel_trigger = |visual: &mut VisualTestContext| {
+        handle
+            .read_with(visual, |view, _| {
+                view.plugins.right_panel_triggers.borrow()[0]
+            })
+            .unwrap()
+    };
+    let quota_trigger = |visual: &mut VisualTestContext| {
+        handle
+            .read_with(visual, |view, _| view.plugins.popover_triggers.borrow()[0])
+            .unwrap()
+    };
+    let quota = quota_trigger(&mut visual).center();
+    if active(&mut visual).is_some() {
+        visual.simulate_click(quota, Default::default());
+        wait_for_popover(&mut visual, None);
+    }
+    visual.simulate_click(quota, Default::default());
+    wait_for_popover(&mut visual, Some(true));
+    assert_active(&mut visual, "plugin-card", "summary", true);
+    for (width, mode) in [(threshold, "docked"), (px(900.), "overlay")] {
+        resize(&mut visual, width);
+        let trigger = panel_trigger(&mut visual);
+        visual.simulate_click(trigger.center(), Default::default());
+        wait_for_panel(&mut visual, true, mode);
+        assert_eq!(active(&mut visual), None);
+        let panel = visual.debug_bounds("plugin-right-panel").unwrap();
+        let inset_trigger = panel_trigger(&mut visual);
+        assert!(trigger.right() > panel.left());
+        assert!(inset_trigger.right() <= panel.left());
+        assert_eq!(
+            visual.debug_bounds("plugin-main-header").unwrap().right(),
+            panel.left()
+        );
+        visual.simulate_click(inset_trigger.center(), Default::default());
+        wait_for_panel(&mut visual, false, mode);
+        assert_eq!(active(&mut visual), None);
+    }
+
+    let outside_window = point(px(-1.), px(-1.));
+    for opens_popover in [true, false] {
+        let trigger = panel_trigger(&mut visual);
+        visual.simulate_click(trigger.center(), Default::default());
+        wait_for_panel(&mut visual, true, "overlay");
+        let panel = visual.debug_bounds("plugin-right-panel").unwrap();
+        let button_bounds = |visual: &mut VisualTestContext| {
+            if opens_popover {
+                quota_trigger(visual)
+            } else {
+                button_bounds(visual, "普通操作")
+            }
+        };
+        let button = button_bounds(&mut visual);
+        assert!(button.right() <= panel.left());
+        // macOS 的窗口激活可以在实际点击前后投递窗口之外的鼠标事件。
+        visual.simulate_click(outside_window, Default::default());
+        draw(&mut visual);
+        assert_eq!(visual.debug_bounds("plugin-right-panel"), Some(panel));
+        assert_eq!(button_bounds(&mut visual), button);
+        visual.simulate_mouse_down(button.center(), MouseButton::Left, Default::default());
+        draw(&mut visual);
+        assert_eq!(visual.debug_bounds("plugin-right-panel"), Some(panel));
+        assert_eq!(button_bounds(&mut visual), button);
+        visual.simulate_mouse_up(button.center(), MouseButton::Left, Default::default());
+        wait_for_panel(&mut visual, false, "overlay");
+        if opens_popover {
+            wait_for_popover(&mut visual, Some(false));
+            draw(&mut visual);
+            visual.simulate_click(outside_window, Default::default());
+            draw(&mut visual);
+            assert_active(&mut visual, "plugin-card", "summary", false);
+            click(&mut visual, "close-plugin-popover");
+            wait_for_popover(&mut visual, None);
+        } else {
+            wait_for_plugin_text(&mut visual, "普通顶栏动作已触发");
+        }
+    }
+    let trigger = panel_trigger(&mut visual);
+    visual.simulate_click(trigger.center(), Default::default());
+    wait_for_panel(&mut visual, true, "overlay");
+    visual.simulate_click(point(px(400.), px(100.)), Default::default());
+    wait_for_panel(&mut visual, false, "overlay");
+    assert_eq!(active(&mut visual), None);
+    for (position, action) in [
+        (quota_trigger(&mut visual).center(), "button"),
+        (button_bounds(&mut visual, "浮卡容器").center(), "box"),
+    ] {
         visual.simulate_click(position, Default::default());
+        wait_for_popover(&mut visual, Some(false));
         wait_for_plugin_text(&mut visual, &format!("{action}:True"));
         assert_active(&mut visual, "plugin-card", "summary", false);
         assert!(!visual
@@ -1552,13 +1730,7 @@ for line in sys.stdin:
         visual.simulate_mouse_down(position, MouseButton::Left, Default::default());
         assert_active(&mut visual, "plugin-card", "summary", false);
         visual.simulate_mouse_up(position, MouseButton::Left, Default::default());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while active(&mut visual).is_some() {
-            visual.run_until_parked();
-            draw(&mut visual);
-            assert!(Instant::now() < deadline, "{label} 未关闭浮卡");
-            thread::sleep(Duration::from_millis(5));
-        }
+        wait_for_popover(&mut visual, None);
     }
 }
 

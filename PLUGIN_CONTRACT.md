@@ -188,7 +188,9 @@ entry = "dist/index.html"
 
 ## GPUI 视图与微型入口
 
-六个槽位是 `left_sidebar`、`main_view`、`popover`、`right_panel`、`settings_section` 和 `modal`。`entries.rail.target` 指向主区或右侧面板。`sidebar_mode` 可取 `plugin`、`sessions`、`none`，缺省时有 `left_sidebar` 槽位即使用插件侧栏，否则使用会话列表。`main_layout` 和 `hide_host_header` 仅在 `target = "main_view"` 时允许配置。默认布局 `scroll` 由宿主提供外层滚动，`fixed` 让主内容铺满视口并由内部 `scroll` 节点管理滚动。`hide_host_header = true` 隐藏宿主的插件标题栏，配合 `fixed` 时同时移除外层内边距。省略或设为 `false` 时保留宿主标题栏和原有内边距。`menus.session` 和 `menus.message` 可声明上下文菜单。
+七个槽位是 `left_sidebar`、`main_view`、`main_header`、`popover`、`right_panel`、`settings_section` 和 `modal`。`entries.rail.target` 指向主区或右侧面板。`sidebar_mode` 可取 `plugin`、`sessions`、`none`，缺省时有 `left_sidebar` 槽位即使用插件侧栏，否则使用会话列表。`main_layout` 和 `hide_host_header` 仅在 `target = "main_view"` 时允许配置。默认布局 `scroll` 由宿主提供外层滚动，`fixed` 让主内容铺满视口并由内部 `scroll` 节点管理滚动。`hide_host_header = true` 隐藏宿主的插件标题栏，配合 `fixed` 时同时移除外层内边距。省略或设为 `false` 时保留原有内边距，并在未声明 `main_header` 时显示宿主标题栏。`menus.session` 和 `menus.message` 可声明上下文菜单。
+
+`main_header` 需要同时声明 `main_view` 和 `entries.rail.target = "main_view"`。该槽位随插件自己的主视图显示和隐藏，并接收对应的 `ui.slot_state`。宿主在主列顶部提供 40px 高、带底部分割线的通栏，内容由 `ui.render` 或 `ui.render_patch` 管理。槽位内容应能放入通栏高度，声明式内容可自行设置水平内边距。首帧到达前显示插件标题，混合 WebView 的紧凑提示在顶栏右侧显示。顶栏内的 `popover_trigger` 和 `right_panel_trigger` 参与宿主点击判定，动作以 `slot: "main_header"` 派发。该槽位可与 `hide_host_header = true` 和 `main_layout = "fixed"` 一起使用，主内容区的外层内边距仍由这两个字段控制。纯前端 WebView 插件继续只声明 `main_view`，混合 WebView 插件可通过子进程渲染 `main_header`。
 
 右侧面板贴齐窗口右缘，宽 280px，和窗口等高。扣除左侧导航、当前可见的次级侧栏和右侧面板后，主区至少剩 640px 时自动使用 `docked`，其余宽度使用 `overlay`。覆盖模式可通过点击面板、关联菜单和触发区之外的位置或按 Escape 收起。
 
@@ -198,7 +200,7 @@ entry = "dist/index.html"
 
 打开或切换右侧面板的 `button` 和可点击 `box` 可声明 `right_panel_trigger: true`（默认 `false`）。宿主将该控件视为关联触发区，点击时保留右侧面板的当前状态，并照常向插件发出 `ui.action`。插件可在处理动作时调用 `ui.set_right_panel`。禁用的按钮和省略 `action_id` 的 `box` 按普通外部区域处理。
 
-右上角 `popover` 的 `sm`、`md`、`lg` 宽度分别为 260、288、340px。扣除左侧导航栏、可见的次级侧栏、卡片及右侧 12px 留白后，主区至少有 640px 时，卡片停靠在顶栏下方并给会话和输入框预留空间。停靠态在窗口缩至阈值以下时关闭，点击外部或按 Escape 时保留。空间不足时打开浮卡会悬浮在右上角，可点击外部或按 Escape 关闭。触发区和槽位内的下拉控件可继续交互。拉宽到阈值时，悬浮卡片自动停靠。卡片随内容定高且支持滚动。停靠态和悬浮态的高度上限分别为 560px 和 480px，随视口高度进一步收窄。
+右上角 `popover` 的 `sm`、`md`、`lg` 宽度分别为 260、288、340px。扣除左侧导航栏、可见的次级侧栏、卡片及右侧 12px 留白后，主区至少有 640px 时，卡片停靠在主内容区右侧，与主内容共享顶栏下方的宽度。指挥台顶栏、插件主顶栏、默认插件标题栏和独立 WebView 提示条均横跨主列，卡片顶部距离顶栏底部 6px。停靠与悬浮两种模式的卡片顶部均位于窗口内容区的 46px 处，隐藏顶栏的插件视图、插件管理页和设置页同样使用该位置。停靠态在窗口缩至阈值以下时关闭，点击外部或按 Escape 时保留。空间不足时打开浮卡会悬浮在右上角，可点击外部或按 Escape 关闭。触发区和槽位内的下拉控件可继续交互。拉宽到阈值时，悬浮卡片自动停靠。卡片随内容定高且支持滚动。停靠态和悬浮态的高度上限分别为 560px 和 480px，随视口高度进一步收窄。
 
 清单可设 `popover_scope = ["own_main_view", "command"]`，匹配规则和默认值与 `right_panel_scope` 一致。有 `main_view` 槽位的插件默认只在自己的主视图显示浮卡，其余插件默认只在会话指挥台显示。会话指挥台顶栏仅显示作用域允许的浮卡动作。大脑网页始终排除。
 

@@ -2356,7 +2356,7 @@
       "properties": {"payload": {}},
       "required": ["payload"]
     },
-    "Slot": {"enum": ["left_sidebar", "main_view", "popover", "right_panel", "settings_section", "modal"]},
+    "Slot": {"enum": ["left_sidebar", "main_view", "main_header", "popover", "right_panel", "settings_section", "modal"]},
     "ListItem": {
       "type": "object",
       "properties": {

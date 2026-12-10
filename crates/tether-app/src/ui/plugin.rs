@@ -1095,7 +1095,7 @@ impl PluginCard {
                         palette.surface_bg
                     }
                     PluginSlot::LeftSidebar | PluginSlot::RightPanel => palette.sidebar_bg,
-                    PluginSlot::MainView => palette.canvas_bg,
+                    PluginSlot::MainView | PluginSlot::MainHeader => palette.canvas_bg,
                 },
                 cx,
                 primary_foreground: None,

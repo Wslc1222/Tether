@@ -454,6 +454,18 @@ pub(crate) fn read_manifest(
     if slots.len() != manifest.slots.len() {
         return Err(ManifestError::Invalid("slots 不能重复"));
     }
+    if slots.contains(&PluginSlot::MainHeader)
+        && (!slots.contains(&PluginSlot::MainView)
+            || !manifest
+                .entries
+                .rail
+                .as_ref()
+                .is_some_and(|rail| rail.target == RailTarget::MainView))
+    {
+        return Err(ManifestError::Invalid(
+            "main_header 需要 main_view 槽位和指向 main_view 的 entries.rail",
+        ));
+    }
 
     if let Some(rail) = &manifest.entries.rail {
         if rail.icon.trim().is_empty() || rail.label.trim().is_empty() {

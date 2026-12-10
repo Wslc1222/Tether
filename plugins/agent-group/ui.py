@@ -624,14 +624,61 @@ def build_composer_actions(group, recipient_busy, follow_up_mode):
     ], key="composer-actions", justify="between", gap="xs", wrap=False)
 
 
+def build_main_header(
+    group, members=(), *, workspace_name="", active=False, active_count=0,
+    can_start_topic=False, popover_visible=False,
+):
+    root = {
+        "kind": "box", "key": "group-header", "direction": "row", "align": "center",
+        "justify": "between", "padding_x": "md", "padding_y": "none", "gap": "sm", "wrap": False,
+    }
+    quota_button = _button(
+        "额度面板", "toggle_quota_popover", icon="gauge", size="xs", popover_trigger=True,
+        tone="secondary" if popover_visible else "ghost",
+    )
+    if group is None:
+        return {**root, "children": [_text("智能体群聊", "title"), quota_button]}
+
+    group_payload = {"group_id": group["id"]}
+    overview = []
+    if members:
+        overview.append(_row([
+            {"kind": "avatar", "name": member["display_name"], "size": "xs", "tone": _member_tone(member),
+             **({"overlap": True} if index else {})}
+            for index, member in enumerate(members[:3])
+        ], gap="none", wrap=False))
+    overview.append(_text(f"{len(members)} 成员", "caption", "muted", truncate=True))
+    header_left = _row([
+        _text(group["name"], "title", truncate=True),
+        {"kind": "badge", "label": workspace_name or "工作区已移除",
+         "tone": "muted", "icon": "folder-closed"},
+    ], grow=True, wrap=False)
+    header_right = [_button(
+        "新话题", "new_topic", payload=group_payload, icon="rotate-cw", tone="ghost", size="xs",
+        disabled=not can_start_topic,
+    ), quota_button]
+    if active or active_count:
+        overview.append({"kind": "dot", "tone": "info", "size": 6})
+        header_right.append(_button(
+            "全部停止" if active_count >= 2 else "停止", "stop_group", payload=group_payload,
+            icon="square", icon_only=active_count < 2, tone="danger", size="xs",
+        ))
+    header_right.append({
+        "kind": "box", "key": "member-overview", "direction": "row",
+        "align": "center", "gap": "xs", "surface": "inset", "radius": "full", "padding_x": "sm", "padding_y": "xs",
+        "action_id": "toggle_right_panel", "payload": group_payload, "right_panel_trigger": True,
+        "children": overview,
+    })
+    return {**root, "children": [header_left, _row(header_right, gap="xs", wrap=False)]}
+
+
 def build_main_view(
-    group, members=(), messages=(), *, workspace_name="", member_states=None,
-    controls=(), composer_revision=0, reply_to=None, active=False,
+    group, members=(), messages=(), *, member_states=None,
+    controls=(), composer_revision=0, reply_to=None,
     referenced_messages=None, expanded_messages=(), earlier_count=0, has_later=False, active_control_index=0,
-    executions=None, can_start_topic=False, old_topics=(), earlier_topics_count=0, topic_separator=None,
+    executions=None, old_topics=(), earlier_topics_count=0, topic_separator=None,
     view_mode="all", member_filter=None, hidden_replies=0, activity=(), pinned_streaming=(), queue_items=(),
     recipient_name=None, reply_target=False, recipient_busy=False, follow_up_mode="steer",
-    popover_visible=False,
 ):
     root = {"kind": "column", "key": "main-root", "grow": True, "gap": "none"}
     if group is None:
@@ -652,44 +699,6 @@ def build_main_view(
     member_states = member_states or {}
     members_by_id = {member["id"]: member for member in members}
     executions = members if executions is None else executions
-    active_count = sum(status in {"running", "waiting"} for _, _, status, _, _ in activity)
-    overview = []
-    if members:
-        overview.append(_row([
-            {"kind": "avatar", "name": member["display_name"], "size": "xs", "tone": _member_tone(member),
-             **({"overlap": True} if index else {})}
-            for index, member in enumerate(members[:3])
-        ], gap="none", wrap=False))
-    overview.append(_text(f"{len(members)} 成员", "caption", "muted", truncate=True))
-    header_left = _row([
-        _text(group["name"], "title", truncate=True),
-        {"kind": "badge", "label": workspace_name or "工作区已移除",
-         "tone": "muted", "icon": "folder-closed"},
-    ], grow=True, wrap=False)
-    header_right = [_button(
-        "新话题", "new_topic", payload=group_payload, icon="rotate-cw", tone="ghost", size="xs",
-        disabled=not can_start_topic,
-    ), _button(
-        "额度面板", "toggle_quota_popover", icon="gauge", size="xs", popover_trigger=True,
-        tone="secondary" if popover_visible else "ghost",
-    )]
-    if active or active_count:
-        overview.append({"kind": "dot", "tone": "info", "size": 6})
-        header_right.append(_button(
-            "全部停止" if active_count >= 2 else "停止", "stop_group", payload=group_payload,
-            icon="square", icon_only=active_count < 2, tone="danger", size="xs",
-        ))
-    header_right.append({
-        "kind": "box", "key": "member-overview", "direction": "row",
-        "align": "center", "gap": "xs", "surface": "inset", "radius": "full", "padding_x": "sm", "padding_y": "xs",
-        "action_id": "toggle_right_panel", "payload": group_payload, "right_panel_trigger": True,
-        "children": overview,
-    })
-    header = {
-        "kind": "box", "key": "group-header", "direction": "row", "align": "center",
-        "justify": "between", "height": 40, "padding_x": "md", "padding_y": "none", "gap": "sm", "wrap": False,
-        "children": [header_left, _row(header_right, gap="xs", wrap=False)],
-    }
 
     references = referenced_messages or {}
     today = datetime.now().date()
@@ -894,7 +903,7 @@ def build_main_view(
             "gap": "sm", "children": composer_stack,
         }],
     }
-    children = [header, {"kind": "divider"}]
+    children = []
     if members:
         children.extend([_build_filter_bar(group_payload, members, activity, view_mode, member_filter), {"kind": "divider"}])
     children.extend([chat_scroll, composer_dock])

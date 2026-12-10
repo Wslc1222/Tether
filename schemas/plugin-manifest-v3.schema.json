@@ -210,7 +210,12 @@
       }
     },
     {
-      "if": {"required": ["webview"]},
+      "if": {
+        "anyOf": [
+          {"required": ["webview"]},
+          {"required": ["slots"], "properties": {"slots": {"contains": {"const": "main_header"}}}}
+        ]
+      },
       "then": {
         "required": ["slots", "entries"],
         "properties": {
@@ -295,7 +300,7 @@
       "required": ["name", "description", "source"],
       "additionalProperties": false
     },
-    "Slot": {"enum": ["left_sidebar", "main_view", "popover", "right_panel", "settings_section", "modal"]},
+    "Slot": {"enum": ["left_sidebar", "main_view", "main_header", "popover", "right_panel", "settings_section", "modal"]},
     "HeaderAction": {
       "type": "object",
       "properties": {

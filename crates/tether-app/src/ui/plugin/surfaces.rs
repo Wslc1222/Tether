@@ -661,16 +661,18 @@ impl TetherWindow {
             .bg(palette.surface_bg)
             .when(docked, |card| card.shadow_sm())
             .when(!docked, |card| {
+                let viewport = Bounds::new(Point::default(), viewport);
                 card.absolute()
                     .top(top)
                     .right(px(12.))
                     .shadow_lg()
                     .occlude()
                     .on_mouse_down_out(cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                        if !triggers
-                            .borrow()
-                            .iter()
-                            .any(|bounds| bounds.contains(&event.position))
+                        if viewport.contains(&event.position)
+                            && !triggers
+                                .borrow()
+                                .iter()
+                                .any(|bounds| bounds.contains(&event.position))
                             && !view.plugin_slot_menu_open(PluginSlot::Popover, &plugin)
                         {
                             view.dismiss_plugin_popover(cx);
@@ -790,6 +792,80 @@ impl super::PluginsState {
 }
 
 impl TetherWindow {
+    pub(in crate::ui) fn plugin_main_header(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let workspace = self.plugin_markdown_workspace();
+        let card = self.plugins.cards.get_mut(id)?;
+        let manifest = &card.snapshot.manifest;
+        let has_main_header = manifest.slots.contains(&PluginSlot::MainHeader);
+        let hide_header = manifest
+            .entries
+            .rail
+            .as_ref()
+            .is_some_and(|entry| entry.hides_host_header());
+        let webview = manifest.webview.is_some();
+        let title = manifest.name.clone();
+        let content = has_main_header
+            .then(|| {
+                card.render_slot(
+                    PluginSlot::MainHeader,
+                    workspace.as_deref(),
+                    &self.state,
+                    &self.plugins.right_panel_triggers,
+                    &self.plugins.popover_triggers,
+                    window,
+                    cx,
+                )
+            })
+            .flatten();
+        let toast = webview
+            .then(|| self.toast_element(true, window, cx))
+            .flatten();
+        let palette = Palette::current(cx);
+        let header = h_flex()
+            .h(px(CHROME_TOP))
+            .items_center()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(palette.hairline);
+        if has_main_header || !hide_header {
+            Some(
+                header
+                    .debug_selector(|| "plugin-main-header".into())
+                    .when(toast.is_some(), |el| el.gap_3())
+                    .when(content.is_none() || toast.is_some(), |el| el.pr_4())
+                    .child(match content {
+                        Some(content) => v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .max_h_full()
+                            .overflow_hidden()
+                            .child(content),
+                        None => v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .pl_4()
+                            .child(Label::new(title).truncate().text_sm().font_medium()),
+                    })
+                    .children(
+                        toast.map(|toast| toast.debug_selector(|| "plugin-header-toast".into())),
+                    ),
+            )
+        } else {
+            toast.map(|toast| {
+                header
+                    .debug_selector(|| "plugin-toast-strip".into())
+                    .px_4()
+                    .justify_end()
+                    .child(toast)
+            })
+        }
+    }
+
     pub(in crate::ui) fn plugin_surface(
         &mut self,
         id: &str,
@@ -801,10 +877,6 @@ impl TetherWindow {
         let palette = Palette::current(cx);
         let sidebar = slot == PluginSlot::LeftSidebar;
         let card = self.plugins.cards.get_mut(id);
-        let title = card
-            .as_ref()
-            .map(|c| c.snapshot.manifest.name.clone())
-            .unwrap_or_default();
         let webview = slot == PluginSlot::MainView
             && card
                 .as_ref()
@@ -929,14 +1001,6 @@ impl TetherWindow {
             .when(fixed, |el| el.overflow_hidden())
             .when(!fixed, |el| el.overflow_y_scroll())
             .children(content);
-        let toast = webview
-            .then(|| self.toast_element(true, window, cx))
-            .flatten();
-        let (header_toast, standalone_toast) = if hide_header {
-            (None, toast)
-        } else {
-            (toast, None)
-        };
         v_flex()
             .debug_selector(move || {
                 if sidebar {
@@ -956,43 +1020,6 @@ impl TetherWindow {
                     .child(div().h(px(CHROME_TOP)).flex_shrink_0())
             })
             .when(!sidebar, |el| el.flex_1().min_w_0())
-            .when(!sidebar && !hide_header, |el| {
-                el.child(
-                    h_flex()
-                        .debug_selector(|| "plugin-main-header".into())
-                        .h(px(CHROME_TOP))
-                        .items_center()
-                        .gap_3()
-                        .px_4()
-                        .flex_shrink_0()
-                        .border_b_1()
-                        .border_color(palette.hairline)
-                        .child(
-                            Label::new(title)
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .font_medium(),
-                        )
-                        .children(
-                            header_toast
-                                .map(|toast| toast.debug_selector(|| "plugin-header-toast".into())),
-                        ),
-                )
-            })
-            .children(standalone_toast.map(|toast| {
-                h_flex()
-                    .debug_selector(|| "plugin-toast-strip".into())
-                    .h(px(CHROME_TOP))
-                    .px_4()
-                    .items_center()
-                    .justify_end()
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(palette.hairline)
-                    .child(toast)
-            }))
             .child(content)
     }
 
@@ -1023,11 +1050,13 @@ impl TetherWindow {
                         .modal
                         .as_ref()
                         .is_some_and(|modal| &modal.plugin_id == id),
-                    PluginSlot::MainView | PluginSlot::LeftSidebar => {
+                    PluginSlot::MainView | PluginSlot::MainHeader => {
                         matches!(&self.view, View::Plugin(selected) if selected == id)
-                            && (slot == PluginSlot::MainView
-                                || (!self.show_sessions_in_sidebar
-                                    && self.plugins.sidebar_mode(id) == SidebarMode::Plugin))
+                    }
+                    PluginSlot::LeftSidebar => {
+                        matches!(&self.view, View::Plugin(selected) if selected == id)
+                            && !self.show_sessions_in_sidebar
+                            && self.plugins.sidebar_mode(id) == SidebarMode::Plugin
                     }
                 };
                 if show {

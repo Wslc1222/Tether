@@ -2463,7 +2463,7 @@ class ProtocolTests(unittest.TestCase):
     def test_quota_button_tracks_host_popover_visibility(self):
         group = self.plugin.store.create_group("协作组", "ws")
         self.plugin.select_group(group["id"])
-        header = find_ui(self.render()["main_view"], key="group-header")
+        header = self.render()["main_header"]
         buttons = header["children"][1]["children"]
         self.assertEqual(buttons[0]["action_id"], "new_topic")
         self.assertEqual(buttons[1], {
@@ -2471,28 +2471,40 @@ class ProtocolTests(unittest.TestCase):
             "icon": "gauge", "icon_only": True, "size": "xs", "tooltip": "额度面板",
             "popover_trigger": True, "tone": "ghost",
         })
-        self.action("toggle_quota_popover")
+        self.action("toggle_quota_popover", slot="main_header")
         self.assertEqual(self.frames(), [{
             "event": "ui.set_popover", "params": {"open": True, "action_id": "quota_summary"},
         }])
 
         self.slot_visible("popover", True)
         roots = self.render()
-        self.assertEqual(find_ui(roots["main_view"], action_id="toggle_quota_popover")["tone"], "secondary")
+        self.assertNotIn("main_view", roots)
+        self.assertEqual(find_ui(roots["main_header"], action_id="toggle_quota_popover")["tone"], "secondary")
         self.assertEqual(roots["popover"]["min_height"], 168)
         self.plugin.handle_frame({"event": "ui.action", "params": {
             "action_id": "quota_summary", "source": "header_action", "slot": "popover",
         }})
         self.assertIn("popover", self.render())
 
-        self.action("toggle_quota_popover")
+        self.action("toggle_quota_popover", slot="main_header")
         self.assertEqual(self.frames(), [{
             "event": "ui.set_popover", "params": {"open": False, "action_id": "quota_summary"},
         }])
         self.slot_visible("popover", False)
         roots = self.render()
         self.assertNotIn("popover", roots)
-        self.assertEqual(find_ui(roots["main_view"], action_id="toggle_quota_popover")["tone"], "ghost")
+        self.assertEqual(find_ui(roots["main_header"], action_id="toggle_quota_popover")["tone"], "ghost")
+
+    def test_main_header_refreshes_after_clearing_selected_group(self):
+        group = self.plugin.store.create_group("研发", "ws")
+        self.plugin.select_group(group["id"])
+        self.assertEqual(find_ui(self.render()["main_header"], value="研发")["style"], "title")
+        self.plugin.select_group(None)
+        roots = self.render()
+        self.assertEqual(find_ui(roots["main_header"], value="智能体群聊")["style"], "title")
+        self.assertEqual([node["action_id"] for node in walk_ui(roots["main_header"]) if "action_id" in node],
+                         ["toggle_quota_popover"])
+        self.assertEqual(find_ui(roots["main_view"], value="还没有群聊")["style"], "title")
 
     def test_quota_pages_prioritize_group_runners_and_refresh_current_page(self):
         first = self.plugin.store.create_group("协作组", "ws")
@@ -3040,15 +3052,15 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.select_group(group_id)
         self.plugin.handle_frame({"event": "ui.slot_state", "params": {"slot": "right_panel", "visible": True}})
         roots = self.render()
-        header = find_ui(roots["main_view"], key="group-header")
+        header = roots["main_header"]
         triggers = [node for node in walk_ui(header) if node.get("right_panel_trigger")]
         self.assertEqual([node["action_id"] for node in triggers], ["toggle_right_panel"])
-        self.click(roots["main_view"], "toggle_right_panel")
+        self.click(roots["main_header"], "toggle_right_panel", slot="main_header")
         request, = self.frames()
         self.assertEqual((request["method"], request["params"]), ("ui.set_right_panel", {"open": False}))
         self.reply(request, {})
         self.plugin.handle_frame({"event": "ui.slot_state", "params": {"slot": "right_panel", "visible": False}})
-        self.click(roots["main_view"], "toggle_right_panel")
+        self.click(header, "toggle_right_panel", slot="main_header")
         request, = self.frames()
         self.assertEqual((request["method"], request["params"]), ("ui.set_right_panel", {"open": True}))
         self.reply(request, {})
@@ -3146,10 +3158,11 @@ class ProtocolTests(unittest.TestCase):
         store.add_member(group_id, "架构师", "runner", is_lead=True)
         store.add_member(group_id, "开发", "runner")
         self.plugin.select_group(group_id)
-        main = self.render()["main_view"]
+        roots = self.render()
+        main, header = roots["main_view"], roots["main_header"]
         self.assertEqual((main["key"], main["kind"], main["grow"], main["gap"]),
                          ("main-root", "column", True, "none"))
-        header, divider, filters, filter_divider, scroll, dock = main["children"]
+        filters, filter_divider, scroll, dock = main["children"]
         self.assertEqual((filters["key"], filter_divider["kind"]), ("chat-filter-bar", "divider"))
         self.assertEqual(find_ui(filters, key="view-all")["tone"], "secondary")
         self.assertEqual(find_ui(filters, key="view-main")["tone"], "ghost")
@@ -3157,12 +3170,11 @@ class ProtocolTests(unittest.TestCase):
             node.get("key") in {"track-rail", "track-focus-bar", "concurrent-runners"}
             or node.get("action_id") == "toggle_track_rail" for node in walk_ui(main)
         ))
-        self.assertEqual((header["key"], header["direction"], header["height"]), ("group-header", "row", 40))
+        self.assertEqual((header["key"], header["direction"]), ("group-header", "row"))
         self.assertEqual((header["padding_x"], header["padding_y"]), ("md", "none"))
-        self.assertFalse({"padding", "min_height"} & header.keys())
+        self.assertFalse({"padding", "height", "min_height"} & header.keys())
         overview = find_ui(header, key="member-overview")
         self.assertEqual((overview["padding_x"], overview["padding_y"]), ("sm", "xs"))
-        self.assertEqual(divider["kind"], "divider")
         self.assertEqual(find_ui(header, value="研发")["style"], "title")
         self.assertEqual(find_ui(header, label="工作区")["icon"], "folder-closed")
         overview = find_ui(header, action_id="toggle_right_panel")
@@ -3332,8 +3344,8 @@ class ProtocolTests(unittest.TestCase):
             },
         }})
 
-        main = self.render()["main_view"]
-        header = find_ui(main, key="group-header")
+        roots = self.render()
+        main, header = roots["main_view"], roots["main_header"]
         stop_group = find_ui(header, action_id="stop_group")
         self.assertEqual((stop_group["label"], stop_group["icon"], stop_group["icon_only"]),
                          ("全部停止", "square", False))
@@ -3360,8 +3372,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(set(relay.turns), {b})
         self.assertEqual([entry["member_id"] for entry in store.get_run(serial)["pending_queue"]], [b, c])
         self.assertEqual(store.get_run(queued_a)["pending_queue"], [])
-        main = self.render()["main_view"]
-        self.assertEqual(find_ui(find_ui(main, key="group-header"), action_id="stop_group")["label"], "停止")
+        roots = self.render()
+        main = roots["main_view"]
+        self.assertEqual(find_ui(roots["main_header"], action_id="stop_group")["label"], "停止")
         stops = [node for node in walk_ui(main) if node.get("action_id") == "stop_member"]
         self.assertEqual([node["payload"] for node in stops], [{"group_id": group_id, "member_id": b}])
 
@@ -3386,9 +3399,9 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.handle_frame({"event": "core.session_updated", "params": {
             "session": {"id": "session-a", "status": "running"},
         }})
-        main = self.render()["main_view"]
-        self.assertEqual(find_ui(main, action_id="stop_group")["label"], "全部停止")
-        self.click(main, "stop_group")
+        header = self.render()["main_header"]
+        self.assertEqual(find_ui(header, action_id="stop_group")["label"], "全部停止")
+        self.click(header, "stop_group", slot="main_header")
         self.assertEqual([(frame["method"], frame["params"]) for frame in self.frames()], [
             ("core.cancel_request", {"request_id": "serial-c"}),
             ("core.cancel_session", {"session_id": "session-a"}),
@@ -3699,7 +3712,7 @@ class ProtocolTests(unittest.TestCase):
         group_id = store.create_group("研发", "ws")["id"]
         self.plugin.select_group(group_id)
         self.render()
-        for slot in ("main_view", "right_panel"):
+        for slot in ("main_header", "main_view", "right_panel"):
             self.slot_visible(slot, False)
         message = store.append_message(group_id, "member", "开发", status="streaming")
         store.append_message_delta(message["id"], "隐藏期间新增")
@@ -3939,7 +3952,7 @@ class ProtocolTests(unittest.TestCase):
         group_id = store.create_group("研发", "ws")["id"]
         member = store.add_member(group_id, "审查", "runner", max_concurrency=2)
         self.plugin.select_group(group_id)
-        self.assertTrue(find_ui(self.render()["main_view"], action_id="new_topic")["disabled"])
+        self.assertTrue(find_ui(self.render()["main_header"], action_id="new_topic")["disabled"])
         instance = store.get_or_create_instance(member["id"], 2)
         store.update_instance(instance["id"], session_id="审查会话")
         posted, _ = self.mcp_call("post_group_message", caller="审查会话", group_id=group_id, content="原话题回复")
@@ -3952,9 +3965,9 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.reply_to_msg_id = message["id"]
         self.plugin.before_id = message["id"]
         self.plugin.control_index = 3
-        view = self.render()["main_view"]
-        composer = find_ui(view, key=ui.COMPOSER_KEY)
-        self.click(view, "new_topic")
+        roots = self.render()
+        composer = find_ui(roots["main_view"], key=ui.COMPOSER_KEY)
+        self.click(roots["main_header"], "new_topic", slot="main_header")
         dialog, = self.frames()
         self.assertEqual(dialog["method"], "ui.show_dialog")
         self.assertEqual(dialog["params"], {"title": "开启新话题？", "submit_label": "开启", "fields": []})
@@ -3966,7 +3979,7 @@ class ProtocolTests(unittest.TestCase):
         roots = self.render()
         new_composer = find_ui(roots["main_view"], key=ui.COMPOSER_KEY)
         self.assertEqual((new_composer["value"], new_composer["revision"]), ("", composer["revision"] + 1))
-        self.assertTrue(find_ui(roots["main_view"], action_id="new_topic")["disabled"])
+        self.assertTrue(find_ui(roots["main_header"], action_id="new_topic")["disabled"])
         self.assertEqual(find_ui(roots["main_view"], label="开启新话题")["kind"], "badge")
         self.assertFalse(any(node.get("action_id") == "open_session" for node in walk_ui(roots["main_view"])))
         self.assertNotIn("原话题回复", json.dumps(roots["main_view"], ensure_ascii=False))
@@ -4024,7 +4037,7 @@ class ProtocolTests(unittest.TestCase):
         self.reply(prompt, {"request_id": "开发轮次"})
         active_message_id = relay.turns[member["id"]].message_id
 
-        self.click(self.render()["main_view"], "new_topic")
+        self.click(self.render()["main_header"], "new_topic", slot="main_header")
         dialog, = self.frames()
         self.assertEqual(dialog["method"], "ui.show_dialog")
         self.assertEqual(dialog["params"], {
@@ -4766,4 +4779,4 @@ class ProtocolTests(unittest.TestCase):
         frames = [json.loads(line) for line in started.stdout.splitlines()]
         self.assertEqual(started.stderr, "")
         self.assertEqual({frame["params"]["slot"] for frame in frames if frame.get("method") == "ui.render"},
-                         {"left_sidebar", "main_view"})
+                         {"left_sidebar", "main_header", "main_view"})

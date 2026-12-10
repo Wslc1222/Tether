@@ -1601,29 +1601,48 @@ impl Render for TetherWindow {
             show_panel && self.effective_right_panel_mode(window) == RightPanelMode::Overlay;
         self.set_overlay_open("plugin-right-panel", overlay_panel, cx);
         let panel = show_panel.then(|| self.plugin_panel(window, cx));
-        let (docked_popover, overlay_popover) = match self.plugin_popover(window, cx) {
-            Some((true, card)) => (Some(card.mt(px(6.)).mr(px(12.)).mb(px(12.))), None),
+        let popover = self.plugin_popover(window, cx);
+        let header = match &self.view {
+            View::Command => Some(self.header(cx)),
+            View::Plugin(id) => self.plugin_main_header(&id.clone(), window, cx),
+            _ => None,
+        };
+        let header_inset = overlay_panel && header.is_some();
+        let header = header
+            .map(|header| header.when(header_inset, |header| header.mr(px(PLUGIN_PANEL_WIDTH))));
+        let popover_margin_top = px(if header.is_some() {
+            6.
+        } else {
+            CHROME_TOP + 6.
+        });
+        let (docked_popover, overlay_popover) = match popover {
+            Some((true, card)) => (
+                Some(card.mt(popover_margin_top).mr(px(12.)).mb(px(12.))),
+                None,
+            ),
             Some((false, card)) => (None, Some(deferred(card))),
             None => (None, None),
         };
         self.sync_plugin_visibility(show_panel);
         let palette = Palette::current(cx);
-        let command_header_inset = overlay_panel && self.view == View::Command;
         let (docked_panel, overlay_panel) = match panel {
             Some(panel) if overlay_panel => {
-                let dismiss = |view: &mut Self, position: Point<Pixels>, cx: &mut Context<Self>| {
-                    if !view.open_overlays.contains("plugin-modal")
-                        && !view.right_panel_menu_open()
-                        && !view
-                            .plugins
-                            .right_panel_triggers
-                            .borrow()
-                            .iter()
-                            .any(|bounds| bounds.contains(&position))
-                    {
-                        view.set_plugin_panel_open(false, cx);
-                    }
-                };
+                let viewport = Bounds::new(Point::default(), window.viewport_size());
+                let dismiss =
+                    move |view: &mut Self, position: Point<Pixels>, cx: &mut Context<Self>| {
+                        if viewport.contains(&position)
+                            && !view.open_overlays.contains("plugin-modal")
+                            && !view.right_panel_menu_open()
+                            && !view
+                                .plugins
+                                .right_panel_triggers
+                                .borrow()
+                                .iter()
+                                .any(|bounds| bounds.contains(&position))
+                        {
+                            view.set_plugin_panel_open(false, cx);
+                        }
+                    };
                 (
                     None,
                     Some(deferred(
@@ -1637,7 +1656,7 @@ impl Render for TetherWindow {
                             .on_mouse_down_out(cx.listener(
                                 move |view, event: &MouseDownEvent, _, cx| {
                                     // 顶栏控件在点击完成前保持原位。
-                                    if !command_header_inset
+                                    if !header_inset
                                         || event.button != MouseButton::Left
                                         || event.position.y >= px(CHROME_TOP)
                                     {
@@ -1645,7 +1664,7 @@ impl Render for TetherWindow {
                                     }
                                 },
                             ))
-                            .when(command_header_inset, |panel| {
+                            .when(header_inset, |panel| {
                                 panel.on_mouse_up_out(
                                     MouseButton::Left,
                                     cx.listener(move |view, event: &MouseUpEvent, _, cx| {
@@ -1722,7 +1741,6 @@ impl Render for TetherWindow {
             }
         };
 
-        let panel_width = px(if show_panel { PLUGIN_PANEL_WIDTH } else { 0. });
         let modal = self.plugin_modal(window, cx);
         if self
             .model_picker
@@ -1775,12 +1793,7 @@ impl Render for TetherWindow {
                     .min_w_0()
                     .min_h_0()
                     .relative()
-                    .when(self.view == View::Command, |this| {
-                        this.child(
-                            self.header(cx)
-                                .when(command_header_inset, |header| header.mr(panel_width)),
-                        )
-                    })
+                    .children(header)
                     .child(
                         h_flex()
                             .items_start()

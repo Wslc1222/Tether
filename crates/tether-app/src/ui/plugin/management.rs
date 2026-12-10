@@ -295,6 +295,7 @@ impl TetherWindow {
                         let label = match slot {
                             PluginSlot::LeftSidebar => "左侧栏",
                             PluginSlot::MainView => "主视图",
+                            PluginSlot::MainHeader => "主顶栏",
                             PluginSlot::Popover => "浮卡",
                             PluginSlot::RightPanel => "右侧面板",
                             PluginSlot::SettingsSection => "设置",

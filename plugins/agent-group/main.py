@@ -79,7 +79,7 @@ class AgentGroupPlugin:
         self.member_filter = None
         self.expanded_messages = set()
         self.needs_render = False
-        self.dirty_slots = {"main_view", "right_panel"}
+        self.dirty_slots = {"main_view", "main_header", "right_panel"}
         self.render_requests = 0
         self.patch_ids = set()
         self.next_patch_at = 0.0
@@ -140,7 +140,7 @@ class AgentGroupPlugin:
     def group_changed(self, group_id=None):
         # 侧栏也反映未读和后台接力状态。
         self.needs_render = True
-        self.dirty_slots.update(("main_view", "right_panel"))
+        self.dirty_slots.update(("main_view", "main_header", "right_panel"))
 
     def message_changed(self, group_id, message_id):
         if self.visible and group_id == self.group_id and message_id in self.displayed:
@@ -178,7 +178,7 @@ class AgentGroupPlugin:
         if visible and self.group_id:
             self.store.mark_read(self.group_id)
             self.group_changed()
-        self.dirty_slots.add("main_view")
+        self.dirty_slots.update(("main_view", "main_header"))
         if not visible:
             self.patch_ids.clear()
             self.displayed.clear()
@@ -270,12 +270,12 @@ class AgentGroupPlugin:
 
     def render_views(self, sidebar):
         main_visible = self.visible and "main_view" in self.dirty_slots
+        header_visible = self.visible and "main_header" in self.dirty_slots
         panel_visible = self.right_panel_visible and "right_panel" in self.dirty_slots
-        if sidebar or main_visible:
-            groups = self.store.list_groups()
+        if sidebar or header_visible:
             active_ids = {run["group_id"] for run in self.store.list_runs(statuses=OPEN_RUNS)}
             active_ids.update(turn.group_id for turn in self.orchestrator.turns.values() if not turn.cancelled)
-        group = self.store.get_group(self.group_id) if self.group_id and (main_visible or panel_visible) else None
+        group = self.store.get_group(self.group_id) if self.group_id and (main_visible or header_visible or panel_visible) else None
         members, executions, member_states = [], [], {}
         if group:
             members = self.store.list_members(self.group_id)
@@ -436,21 +436,18 @@ class AgentGroupPlugin:
             self.control_index %= len(controls) or 1
             main = ui.build_main_view(
                 group, members, [self.display_message(message) for message in messages],
-                workspace_name=self.workspaces.get(group["workspace_id"], {}).get("name", ""),
                 member_states=member_states,
                 controls=controls, active_control_index=self.control_index,
                 composer_revision=self.composer_revision, reply_to=reply_to,
                 recipient_name=execution_name(recipient, recipient_slot) if recipient else None,
                 reply_target=reply_target, recipient_busy=self.composer_busy, follow_up_mode=self.settings["follow_up_mode"],
-                active=self.group_id in active_ids,
                 referenced_messages=references, expanded_messages=self.expanded_messages,
                 earlier_count=earlier_count, has_later=self.before_id is not None,
-                executions=executions, can_start_topic=bool(members) and self.store.topic_has_content(group),
+                executions=executions,
                 old_topics=old_topics, earlier_topics_count=earlier_topics_count,
                 topic_separator=topic_separator, hidden_replies=hidden_replies,
                 view_mode=self.view_mode, member_filter=self.member_filter, activity=activity, queue_items=queue_items,
                 pinned_streaming=[self.display_message(message) for message in pinned_streaming],
-                popover_visible=self.popover_visible,
             )
         elif main_visible:
             self.displayed.clear()
@@ -458,6 +455,7 @@ class AgentGroupPlugin:
 
         templates = self.store.list_member_templates() if sidebar or panel_visible or self.modal_open else []
         if sidebar:
+            groups = self.store.list_groups()
             badge = {"target": "rail", "count": 0, "dot": False}
             if self.settings["show_rail_badge"]:
                 badge["count"] = sum(group["unread_count"] for group in groups)
@@ -465,6 +463,20 @@ class AgentGroupPlugin:
             self.send_render("ui.set_badge", badge)
             root = ui.build_left_sidebar(groups, self.workspaces, self.group_id, active_ids, len(templates))
             self.send_render("ui.render", {"slot": "left_sidebar", "root": root})
+        if header_visible:
+            root = ui.build_main_header(
+                group, members,
+                workspace_name=self.workspaces.get(group["workspace_id"], {}).get("name", "") if group else "",
+                active=self.group_id in active_ids,
+                active_count=sum(
+                    state["status"] in {"running", "waiting"} and state["status_hint"] != "排队中"
+                    for state in member_states.values()
+                ),
+                can_start_topic=bool(members) and self.store.topic_has_content(group),
+                popover_visible=self.popover_visible,
+            )
+            self.send_render("ui.render", {"slot": "main_header", "root": root})
+            self.dirty_slots.remove("main_header")
         if main_visible:
             self.send_render("ui.render", {"slot": "main_view", "root": main})
             self.dirty_slots.remove("main_view")
@@ -500,8 +512,9 @@ class AgentGroupPlugin:
         if self.render_requests:
             return
         refresh_main = self.visible and "main_view" in self.dirty_slots
+        refresh_header = self.visible and "main_header" in self.dirty_slots
         refresh_panel = self.right_panel_visible and "right_panel" in self.dirty_slots
-        if self.needs_render or refresh_main or refresh_panel:
+        if self.needs_render or refresh_main or refresh_header or refresh_panel:
             sidebar = self.needs_render
             self.needs_render = False
             if refresh_main:
@@ -1239,7 +1252,7 @@ class AgentGroupPlugin:
             elif event == "app.changed":
                 self.update_app(params["app"])
             elif event == "ui.slot_state":
-                if params["slot"] == "main_view":
+                if params["slot"] in ("main_view", "main_header"):
                     self.set_visible(params["visible"])
                 elif params["slot"] == "right_panel":
                     if self.right_panel_visible != params["visible"]:
@@ -1247,7 +1260,7 @@ class AgentGroupPlugin:
                         self.dirty_slots.add("right_panel")
                 elif params["slot"] == "popover" and self.popover_visible != params["visible"]:
                     self.popover_visible = params["visible"]
-                    self.dirty_slots.update(("main_view", "popover"))
+                    self.dirty_slots.update(("main_header", "popover"))
                 elif params["slot"] == "modal" and not params["visible"]:
                     self.modal_open = False
                     self.modal_template_form = None

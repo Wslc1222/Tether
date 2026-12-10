@@ -417,7 +417,10 @@ fn workspace_and_native_interaction_contracts_are_synced() {
 #[test]
 fn plugin_slots_are_synced_in_both_schemas_and_contract() {
     let slots = extract_ui_enum_variants(UI_SRC, "PluginSlot");
-    for source in [MANIFEST_SCHEMA_SRC, PROTOCOL_SCHEMA_SRC] {
+    for (name, source) in [
+        ("plugin-manifest-v3", MANIFEST_SCHEMA_SRC),
+        ("plugin-protocol-v3", PROTOCOL_SCHEMA_SRC),
+    ] {
         let schema: serde_json::Value = serde_json::from_str(source).unwrap();
         let declared: BTreeSet<_> = schema["$defs"]["Slot"]["enum"]
             .as_array()
@@ -425,9 +428,12 @@ fn plugin_slots_are_synced_in_both_schemas_and_contract() {
             .iter()
             .map(|slot| slot.as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(slots, declared);
+        assert_eq!(slots, declared, "{name} 的 Slot 枚举必须与 PluginSlot 一致");
     }
     for slot in slots {
-        assert!(PLUGIN_CONTRACT_DOC.contains(&format!("`{slot}`")));
+        assert!(
+            PLUGIN_CONTRACT_DOC.contains(&format!("`{slot}`")),
+            "PLUGIN_CONTRACT.md 缺少 {slot} 槽位说明"
+        );
     }
 }

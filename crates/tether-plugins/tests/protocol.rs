@@ -391,6 +391,124 @@ fn manifest_schema_only_allows_hide_host_header_for_main_view() {
 }
 
 #[test]
+fn main_header_manifest_requires_main_view_rail_and_allows_hybrid_webview() {
+    use std::{fs, sync::Arc};
+    use tether_core::{SqliteStore, TetherRuntime};
+    use tether_plugins::{
+        settings::{MemorySecretStore, PluginSettingsStore},
+        PluginHost, PluginSlot,
+    };
+
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-manifest-v3.schema.json"
+    ))
+    .unwrap();
+    let manifests = jsonschema::draft202012::new(&schema).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("header");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(plugin.join("index.html"), "<title>顶栏</title>").unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let base = json!({
+        "protocol_version":3, "id":"header", "name":"顶栏", "version":"1",
+        "entry":"python3 main.py", "slots":["main_view", "main_header"],
+        "entries":{"rail":{"icon":"list","label":"顶栏","target":"main_view",
+            "main_layout":"fixed","hide_host_header":true}}
+    });
+    let mut missing_view = base.clone();
+    missing_view["slots"] = json!(["main_header"]);
+    let mut missing_rail = base.clone();
+    missing_rail.as_object_mut().unwrap().remove("entries");
+    let mut wrong_target = base.clone();
+    wrong_target["slots"] = json!(["main_view", "main_header", "right_panel"]);
+    wrong_target["entries"]["rail"] = json!({"icon":"list","label":"顶栏","target":"right_panel"});
+    let mut hybrid = base.clone();
+    hybrid["webview"] = json!({"entry":"index.html"});
+    let mut frontend = hybrid.clone();
+    frontend.as_object_mut().unwrap().remove("entry");
+    let mut frontend_main_only = frontend.clone();
+    frontend_main_only["slots"] = json!(["main_view"]);
+    for (manifest, valid) in [
+        (base, true),
+        (missing_view, false),
+        (missing_rail, false),
+        (wrong_target, false),
+        (hybrid, true),
+        (frontend, false),
+        (frontend_main_only, true),
+    ] {
+        assert_eq!(manifests.is_valid(&manifest), valid, "{manifest}");
+        fs::write(
+            plugin.join("plugin.toml"),
+            toml::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        let host = PluginHost::discover_in_with_settings(
+            runtime.clone(),
+            [dir.path()],
+            PluginSettingsStore::new(
+                dir.path().join("settings.json"),
+                Arc::new(MemorySecretStore::default()),
+            ),
+        );
+        assert_eq!(host.discovery_issues().is_empty(), valid, "{manifest}");
+        if valid {
+            assert_eq!(
+                host.snapshot("header")
+                    .unwrap()
+                    .manifest
+                    .slots
+                    .contains(&PluginSlot::MainHeader),
+                manifest["slots"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("main_header"))
+            );
+        }
+    }
+}
+
+#[test]
+fn main_header_frames_accept_render_patch_visibility_and_actions() {
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let frames = jsonschema::draft202012::new(&schema).unwrap();
+    let node = json!({"kind":"button","key":"quota","label":"额度","action_id":"quota",
+        "popover_trigger":true});
+    for frame in [
+        RpcFrame::request(
+            "render",
+            "ui.render",
+            json!({"slot":"main_header","root":node}),
+        ),
+        RpcFrame::request(
+            "patch",
+            "ui.render_patch",
+            json!({
+                "slot":"main_header","key":"quota","node":node
+            }),
+        ),
+        RpcFrame::event(
+            "ui.slot_state",
+            json!({"slot":"main_header","visible":true}),
+        ),
+        RpcFrame::event(
+            "ui.action",
+            json!({
+                "slot":"main_header","source":"slot","action_id":"quota","payload":null
+            }),
+        ),
+    ] {
+        let mut wire = serde_json::to_value(frame).unwrap();
+        frames.validate(&wire).unwrap();
+        wire["params"]["slot"] = json!("main_toolbar");
+        assert!(!frames.is_valid(&wire));
+    }
+}
+
+#[test]
 fn frame_schema_validates_modal_control_and_slot_operations() {
     let schema: Value = serde_json::from_str(include_str!(
         "../../../schemas/plugin-protocol-v3.schema.json"

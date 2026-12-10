@@ -8,6 +8,7 @@ use serde_json::Value;
 pub enum PluginSlot {
     LeftSidebar,
     MainView,
+    MainHeader,
     Popover,
     RightPanel,
     SettingsSection,
