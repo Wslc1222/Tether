@@ -1,5 +1,7 @@
 """Tether 群聊插件的 NDJSON 入口。"""
 
+from __future__ import annotations
+
 import json
 import queue
 import sqlite3
