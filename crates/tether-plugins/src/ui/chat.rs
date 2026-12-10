@@ -1,0 +1,380 @@
+use super::{CompletionTrigger, UiNode};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tether_core::UserQuestion;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatComposer {
+    pub input_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub value: String,
+    pub action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_on_enter: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emit_on_change: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completions: Option<Vec<CompletionTrigger>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_images: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<ChatReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<ChatQueue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_control_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_control_action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_control_payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer: Option<Box<UiNode>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<ChatControl>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leading_actions: Vec<UiNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trailing_actions: Vec<UiNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatReply {
+    pub label: String,
+    pub cancel_action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_payload: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatQueue {
+    pub title: String,
+    pub items: Vec<ChatQueueItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<ChatAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatQueueItem {
+    pub id: String,
+    pub preview: String,
+    #[serde(default)]
+    pub image_count: u32,
+    pub remove_action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<ChatAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_payload: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatAction {
+    pub label: String,
+    pub action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatApprovalOption {
+    pub id: String,
+    pub label: String,
+    pub allow: bool,
+    pub action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatControl {
+    Approval {
+        id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        options: Vec<ChatApprovalOption>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_actions: Vec<UiNode>,
+    },
+    Question {
+        id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        questions: Vec<UserQuestion>,
+        submit_action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submit_payload: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_action_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_payload: Option<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_actions: Vec<UiNode>,
+    },
+}
+
+impl ChatControl {
+    pub(super) fn extra_actions(&self) -> &[UiNode] {
+        match self {
+            Self::Approval { extra_actions, .. } | Self::Question { extra_actions, .. } => {
+                extra_actions
+            }
+        }
+    }
+
+    pub(super) fn extra_actions_mut(&mut self) -> &mut Vec<UiNode> {
+        match self {
+            Self::Approval { extra_actions, .. } | Self::Question { extra_actions, .. } => {
+                extra_actions
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatMessage {
+    pub role: ChatMessageRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<ChatMessageAppearance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<ChatMessageSender>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<ChatMessageQuote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_format: Option<ChatContentFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_groups: Option<Vec<ChatProcessGroup>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_turn: Option<ChatSessionTurnRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_tone: Option<Tone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ChatMessageImage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<UiNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<UiNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatMessageSender {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_tone: Option<Tone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub badges: Vec<ChatMessageBadge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatMessageBadge {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<Tone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dot: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatMessageQuote {
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatMessageImage {
+    pub path: std::path::PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatSessionTurnRef {
+    pub session_id: String,
+    pub request_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatProcessGroup {
+    pub id: String,
+    pub items: Vec<ChatProcessItem>,
+    #[serde(default)]
+    pub live: bool,
+    #[serde(default)]
+    pub at_tail: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatMessageRole {
+    User,
+    Assistant,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatMessageAppearance {
+    Plain,
+    Compact,
+    Danger,
+    Warning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatContentFormat {
+    Plain,
+    Markdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tone {
+    Muted,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    Info,
+    Brain,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatProcessItem {
+    Thought {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        text: String,
+    },
+    ToolCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        tool_name: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ok: Option<bool>,
+    },
+}
+
+impl Tone {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Muted => "muted",
+            Self::Accent => "accent",
+            Self::Success => "success",
+            Self::Warning => "warning",
+            Self::Danger => "danger",
+            Self::Info => "info",
+            Self::Brain => "brain",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatTimeline {
+    /// 宿主按指针判断整页是否被替换，子节点 patch 保留此标识。
+    #[serde(skip)]
+    pub page_identity: std::sync::Arc<()>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stick_to_bottom: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<ChatTimelinePresentation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub header: Vec<UiNode>,
+    pub items: Vec<UiNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub footer: Vec<UiNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_state: Option<Box<UiNode>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub minimap: Vec<ChatMinimapItem>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatTimelinePresentation {
+    #[default]
+    Structured,
+    Terminal,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatMinimapItem {
+    pub id: String,
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substantial: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_jump_unloaded_action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_jump_unloaded_payload: Option<Value>,
+}

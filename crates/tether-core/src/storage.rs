@@ -711,6 +711,18 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub(crate) fn latest_request_id(&self, session_id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT request_id FROM session_events
+                 WHERE session_id = ?1 AND request_id IS NOT NULL AND request_id <> ''
+                 ORDER BY sequence DESC LIMIT 1",
+            )?
+            .query_row([session_id], |row| row.get(0))
+            .optional()?)
+    }
+
     pub fn list_session_events(&self, session_id: &str) -> Result<Vec<SessionEvent>, StoreError> {
         let mut query = self.db.prepare(
             "SELECT id, session_id, request_id, timestamp_ms, kind

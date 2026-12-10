@@ -1986,6 +1986,26 @@ fn update_session_and_create_with_external_id_work_for_general_callers() {
         )
         .unwrap();
     assert_eq!(session.external_session_id.as_deref(), Some("native-ext-1"));
+    assert!(!session.unread);
+    let events = runtime.subscribe();
+    runtime
+        .update_session(
+            &session.id,
+            SessionUpdate {
+                unread: Some(false),
+                ..SessionUpdate::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        RuntimeEvent::SessionUpserted(updated) if updated.id == session.id && !updated.unread
+    ));
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        RuntimeEvent::SessionUnreadUpdated { session_id, unread: false }
+            if session_id == session.id
+    ));
     let updated = runtime
         .update_session(
             &session.id,
@@ -1993,9 +2013,8 @@ fn update_session_and_create_with_external_id_work_for_general_callers() {
                 title: Some("新标题".into()),
                 model: Some(Some("m2".into())),
                 thinking_level: Some(Some("high".into())),
-                service_tier: None,
-                permission_mode: None,
                 unread: Some(true),
+                ..SessionUpdate::default()
             },
         )
         .unwrap();
@@ -2003,6 +2022,96 @@ fn update_session_and_create_with_external_id_work_for_general_callers() {
     assert_eq!(updated.model.as_deref(), Some("m2"));
     assert_eq!(updated.thinking_level.as_deref(), Some("high"));
     assert!(updated.unread);
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        RuntimeEvent::SessionUpserted(updated) if updated.id == session.id && updated.unread
+    ));
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        RuntimeEvent::SessionUnreadUpdated { session_id, unread: true }
+            if session_id == session.id
+    ));
+}
+
+#[test]
+fn delayed_unread_clear_cannot_affect_an_independent_queued_turn() {
+    let (runtime, calls) = runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(directory.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let set_unread = || {
+        runtime
+            .update_session(
+                &session.id,
+                SessionUpdate {
+                    unread: Some(true),
+                    ..SessionUpdate::default()
+                },
+            )
+            .unwrap();
+    };
+    let request_a = runtime.send_prompt(&session.id, "你", "群聊轮次").unwrap();
+    let first = calls.recv_timeout(WAIT).unwrap();
+    let clear_a = |title: &str| {
+        runtime
+            .update_session(
+                &session.id,
+                SessionUpdate {
+                    title: Some(title.into()),
+                    unread: Some(false),
+                    unread_request_id: Some(request_a.clone()),
+                    ..SessionUpdate::default()
+                },
+            )
+            .unwrap()
+    };
+
+    set_unread();
+    let matching = runtime.subscribe();
+    assert!(!clear_a("匹配当前轮次").unread);
+    next_event(&matching, |event| {
+        matches!(event, RuntimeEvent::SessionUnreadUpdated { session_id, unread: false }
+                  if session_id == &session.id)
+    });
+    assert!(matches!(
+        runtime
+            .submit_follow_up(
+                &session.id,
+                "你",
+                "指挥台独立轮次",
+                vec![],
+                FollowUpMode::Queue
+            )
+            .unwrap(),
+        FollowUpOutcome::Queued { .. }
+    ));
+    first.finish.send(Finish::Success).unwrap();
+    let second = calls.recv_timeout(WAIT).unwrap();
+    assert_ne!(second.request.request_id, request_a);
+    assert_eq!(second.request.prompt, "指挥台独立轮次");
+    set_unread();
+
+    for (status, title) in [
+        (SessionStatus::Running, "运行中"),
+        (SessionStatus::Completed, "已完成"),
+    ] {
+        let stale = runtime.subscribe();
+        let updated = clear_a(title);
+        assert_eq!(updated.status, status);
+        assert_eq!(updated.title, title);
+        assert!(updated.unread);
+        assert!(runtime.get_session(&session.id).unwrap().unwrap().unread);
+        assert!(!stale
+            .try_iter()
+            .any(|event| matches!(event, RuntimeEvent::SessionUnreadUpdated { .. })));
+
+        if status == SessionStatus::Running {
+            second.finish.send(Finish::Success).unwrap();
+            wait_status(&stale, &session.id, SessionStatus::Completed);
+        }
+    }
 }
 
 #[test]

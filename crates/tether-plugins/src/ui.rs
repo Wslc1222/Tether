@@ -3,6 +3,14 @@ use crate::manifest::SettingFieldSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod chat;
+pub use chat::{
+    ChatAction, ChatApprovalOption, ChatComposer, ChatContentFormat, ChatControl, ChatMessage,
+    ChatMessageAppearance, ChatMessageBadge, ChatMessageImage, ChatMessageQuote, ChatMessageRole,
+    ChatMessageSender, ChatMinimapItem, ChatProcessGroup, ChatProcessItem, ChatQueue,
+    ChatQueueItem, ChatReply, ChatSessionTurnRef, ChatTimeline, ChatTimelinePresentation, Tone,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginSlot {
@@ -410,6 +418,8 @@ pub enum UiNode {
         align: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_lines: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selectable: Option<bool>,
     },
     Badge {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -660,6 +670,9 @@ pub enum UiNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allow_images: Option<bool>,
     },
+    ChatComposer(ChatComposer),
+    ChatMessage(Box<ChatMessage>),
+    ChatTimeline(Box<ChatTimeline>),
     Select {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
@@ -717,6 +730,9 @@ pub enum UiNode {
 impl UiNode {
     pub fn key(&self) -> Option<&str> {
         match self {
+            Self::ChatComposer(composer) => composer.key.as_deref(),
+            Self::ChatMessage(message) => message.key.as_deref(),
+            Self::ChatTimeline(timeline) => timeline.key.as_deref(),
             Self::Box { key, .. }
             | Self::Row { key, .. }
             | Self::Column { key, .. }
@@ -758,12 +774,9 @@ impl UiNode {
         }
     }
 
-    /// 按 key 在树中定位并局部替换节点，返回是否命中。
-    pub fn patch_by_key(&mut self, target_key: &str, replacement: UiNode) -> bool {
-        if self.key() == Some(target_key) {
-            *self = replacement;
-            return true;
-        }
+    /// 遍历整棵声明树，包括暂未显示的标签页、折叠内容及控制卡插槽。
+    pub fn visit(&self, visitor: &mut impl FnMut(&UiNode)) {
+        visitor(self);
         match self {
             Self::Box { children, .. }
             | Self::Row { children, .. }
@@ -774,37 +787,58 @@ impl UiNode {
             | Self::Card { children, .. }
             | Self::Section { children, .. } => {
                 for child in children {
-                    if child.key() == Some(target_key) {
-                        *child = replacement;
-                        return true;
-                    }
-                    if child.contains_key(target_key) {
-                        return child.patch_by_key(target_key, replacement);
-                    }
+                    child.visit(visitor);
                 }
-                false
             }
             Self::Tabs { tabs, .. } => {
-                for tab in tabs {
-                    for child in &mut tab.children {
-                        if child.key() == Some(target_key) {
-                            *child = replacement;
-                            return true;
-                        }
-                        if child.contains_key(target_key) {
-                            return child.patch_by_key(target_key, replacement);
-                        }
-                    }
+                for child in tabs.iter().flat_map(|tab| &tab.children) {
+                    child.visit(visitor);
                 }
-                false
             }
-            _ => false,
+            Self::ChatTimeline(timeline) => {
+                for child in timeline
+                    .header
+                    .iter()
+                    .chain(&timeline.items)
+                    .chain(&timeline.footer)
+                    .chain(timeline.empty_state.as_deref())
+                {
+                    child.visit(visitor);
+                }
+            }
+            Self::ChatMessage(message) => {
+                for child in message.actions.iter().chain(&message.tags) {
+                    child.visit(visitor);
+                }
+            }
+            Self::ChatComposer(composer) => {
+                for child in composer
+                    .controls
+                    .iter()
+                    .flat_map(ChatControl::extra_actions)
+                    .chain(&composer.leading_actions)
+                    .chain(&composer.trailing_actions)
+                    .chain(composer.footer.as_deref())
+                {
+                    child.visit(visitor);
+                }
+            }
+            _ => {}
         }
     }
 
-    fn contains_key(&self, target_key: &str) -> bool {
+    /// 按 key 在树中定位并局部替换节点，返回是否命中。
+    pub fn patch_by_key(&mut self, target_key: &str, replacement: UiNode) -> bool {
+        let Some(node) = self.find_by_key_mut(target_key) else {
+            return false;
+        };
+        *node = replacement;
+        true
+    }
+
+    fn find_by_key_mut(&mut self, target_key: &str) -> Option<&mut UiNode> {
         if self.key() == Some(target_key) {
-            return true;
+            return Some(self);
         }
         match self {
             Self::Box { children, .. }
@@ -814,15 +848,34 @@ impl UiNode {
             | Self::Scroll { children, .. }
             | Self::Collapsible { children, .. }
             | Self::Card { children, .. }
-            | Self::Section { children, .. } => {
-                children.iter().any(|child| child.contains_key(target_key))
-            }
-            Self::Tabs { tabs, .. } => tabs.iter().any(|tab| {
-                tab.children
-                    .iter()
-                    .any(|child| child.contains_key(target_key))
-            }),
-            _ => false,
+            | Self::Section { children, .. } => children
+                .iter_mut()
+                .find_map(|node| node.find_by_key_mut(target_key)),
+            Self::Tabs { tabs, .. } => tabs
+                .iter_mut()
+                .flat_map(|tab| &mut tab.children)
+                .find_map(|node| node.find_by_key_mut(target_key)),
+            Self::ChatTimeline(timeline) => timeline
+                .header
+                .iter_mut()
+                .chain(&mut timeline.items)
+                .chain(&mut timeline.footer)
+                .chain(timeline.empty_state.as_deref_mut())
+                .find_map(|child| child.find_by_key_mut(target_key)),
+            Self::ChatMessage(message) => message
+                .actions
+                .iter_mut()
+                .chain(&mut message.tags)
+                .find_map(|node| node.find_by_key_mut(target_key)),
+            Self::ChatComposer(composer) => composer
+                .controls
+                .iter_mut()
+                .flat_map(ChatControl::extra_actions_mut)
+                .chain(&mut composer.leading_actions)
+                .chain(&mut composer.trailing_actions)
+                .chain(composer.footer.as_deref_mut())
+                .find_map(|node| node.find_by_key_mut(target_key)),
+            _ => None,
         }
     }
 }

@@ -12,8 +12,6 @@ use crate::{
     ui::{ConsoleState, TetherWindow, View},
 };
 
-use super::QuestionSelection;
-
 fn question(id: &str, multi_select: bool) -> UserQuestion {
     UserQuestion {
         id: id.into(),
@@ -33,61 +31,6 @@ fn question(id: &str, multi_select: bool) -> UserQuestion {
     }
 }
 
-#[test]
-fn single_choice_requires_a_repeat_on_the_current_selection() {
-    let mut draft = QuestionSelection::default();
-    assert!(!draft.click_preset("甲", false, false));
-    assert_eq!(draft.selected, ["甲"]);
-    assert!(draft.click_preset("甲", false, true));
-    assert!(!draft.click_preset("乙", false, true));
-    assert_eq!(draft.selected, ["乙"]);
-    assert!(draft.click_preset("乙", false, true));
-}
-
-#[test]
-fn repeat_requires_every_question_to_be_answered() {
-    let mut first = QuestionSelection::default();
-    let mut second = QuestionSelection::default();
-    assert!(!first.click_preset("甲", false, false));
-    assert!(!first.click_preset("甲", false, second.answered("")));
-    assert_eq!(first.selected, ["甲"]);
-    assert!(!second.click_preset("乙", false, false));
-    assert!(first.click_preset("甲", false, second.answered("")));
-}
-
-#[test]
-fn multi_choice_only_toggles_and_custom_answers_preserve_the_selected_values() {
-    let mut multi = QuestionSelection::default();
-    assert!(!multi.click_preset("甲", true, false));
-    assert!(!multi.click_preset("乙", true, true));
-    assert!(!multi.click_preset("甲", true, true));
-    multi.select_custom(true);
-    assert!(multi.custom_selected);
-    assert_eq!(
-        multi.answer("multi", "补充"),
-        UserQuestionAnswer {
-            id: "multi".into(),
-            selected: vec!["乙".into()],
-            custom_text: Some("补充".into()),
-        },
-    );
-
-    let mut single = QuestionSelection::default();
-    single.click_preset("甲", false, false);
-    single.select_custom(false);
-    assert!(single.custom_selected);
-    assert!(!single.answered(" \n "));
-    assert!(single.answered(" 自定义 "));
-    assert_eq!(
-        single.answer("single", " 自定义 "),
-        UserQuestionAnswer {
-            id: "single".into(),
-            selected: Vec::new(),
-            custom_text: Some(" 自定义 ".into()),
-        },
-    );
-}
-
 fn open_question(fixture: &QuestionFixture, cx: &mut TestAppContext) -> WindowHandle<TetherWindow> {
     cx.update(gpui_kit::init);
     cx.open_window(size(px(820.), px(540.)), |window, cx| {
@@ -105,7 +48,27 @@ fn draw(visual: &mut VisualTestContext) {
 
 fn click(visual: &mut VisualTestContext, selector: &'static str) {
     draw(visual);
-    let bounds = visual.debug_bounds(selector).unwrap();
+    let mut bounds = visual.debug_bounds(selector).unwrap();
+    if selector.starts_with("question-option:") {
+        let body = visual.debug_bounds("question-scroll").unwrap();
+        let delta = if bounds.top() < body.top() {
+            body.top() - bounds.top() + px(2.)
+        } else {
+            (body.bottom() - bounds.bottom() - px(2.)).min(px(0.))
+        };
+        if delta != px(0.) {
+            visual.simulate_event(ScrollEvent {
+                position: body.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), delta)),
+                modifiers: Default::default(),
+                touch_phase: TouchPhase::Moved,
+                source: Default::default(),
+            });
+            draw(visual);
+            bounds = visual.debug_bounds(selector).unwrap();
+        }
+        assert!(body.contains(&bounds.center()), "{selector} 应滚入问答区");
+    }
     visual.simulate_click(bounds.center(), Default::default());
     draw(visual);
 }
@@ -185,8 +148,10 @@ fn card_accepts_multi_choice_and_masked_freeform_with_enter(cx: &mut TestAppCont
     assert!(visual.debug_bounds("question-input:1").is_some());
     handle
         .update(&mut visual, |view, _, cx| {
-            assert!(view.question_drafts[&fixture.session.id].questions[1]
-                .custom_input
+            assert!(view.question_drafts[&fixture.session.id]
+                .draft
+                .read(cx)
+                .custom_input(1)
                 .read(cx)
                 .presentation()
                 .is_masked());

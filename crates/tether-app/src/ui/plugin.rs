@@ -1,15 +1,18 @@
+mod composer;
 mod images;
 mod management;
+mod message;
 mod rpc;
 mod settings;
 mod surfaces;
+mod timeline;
 pub(super) use surfaces::{append_plugin_menu, plugin_icon};
 
 #[cfg(test)]
 mod tests;
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::{btree_map::Entry, BTreeMap, HashMap, HashSet},
     io,
     ops::Range,
@@ -18,7 +21,7 @@ use std::{
 };
 
 use gpui_kit::{
-    base::{self, h_flex, v_flex, LogicalStyledExt, StyledExt},
+    base::{self, h_flex, v_flex, LogicalStyledExt, SelectableText, StyledExt, TestTextExt},
     component::{
         alert::Alert,
         avatar::Avatar,
@@ -177,8 +180,11 @@ struct PluginWidgets {
     rendered_inputs: HashMap<SharedString, PluginInputKind>,
     tabs: HashMap<SharedString, String>,
     expanded: HashMap<SharedString, bool>,
-    scrolls: HashMap<SharedString, PluginScroll>,
+    scrolls: HashMap<SharedString, crate::ui::chat::timeline::ChatViewport>,
+    timeline_views: HashMap<SharedString, timeline::TimelineCache>,
     textareas: HashMap<SharedString, PluginTextarea>,
+    questions: HashMap<(String, String), composer::PluginQuestion>,
+    message_disclosures: HashMap<SharedString, Rc<RefCell<HashSet<String>>>>,
     selects: HashMap<SharedString, SelectChoice>,
     model_pickers: HashMap<SharedString, PluginModelPicker>,
     switches: HashMap<SharedString, (String, bool, bool)>,
@@ -207,13 +213,6 @@ enum PluginInputKind {
     Textarea,
 }
 
-#[derive(Default)]
-struct PluginScroll {
-    handle: ScrollHandle,
-    laid_out_offset: Rc<Cell<Option<Pixels>>>,
-    browsing_history: bool,
-}
-
 struct PluginTextarea {
     rows: usize,
     max_rows: usize,
@@ -228,11 +227,12 @@ struct PluginTextarea {
     state: Entity<TextareaState>,
     completions: Option<PluginTextareaCompletions>,
     _subscription: Subscription,
+    _focus_observers: [Subscription; 2],
 }
 
 struct PluginTextareaCompletions {
     menu: Rc<RefCell<PluginCompletionMenu>>,
-    _observers: [Subscription; 3],
+    _observer: Subscription,
 }
 
 #[derive(Default)]
@@ -833,6 +833,7 @@ slots = ["right_panel"]
                 PluginSlot::RightPanel,
                 workspace.as_deref(),
                 &self.state,
+                &self.thumbnails,
                 &self.plugins.right_panel_triggers,
                 &self.plugins.popover_triggers,
                 window,
@@ -975,6 +976,7 @@ slots = ["right_panel"]
             slot: surface,
             fixed_main: false,
             markdown_workspace: workspace.as_deref(),
+            thumbnails: &self.thumbnails,
             console: &self.state,
             right_panel_triggers: &self.plugins.right_panel_triggers,
             popover_triggers: &self.plugins.popover_triggers,
@@ -1069,6 +1071,7 @@ impl PluginCard {
         slot: PluginSlot,
         markdown_workspace: Option<&std::path::Path>,
         console: &ConsoleState,
+        thumbnails: &Rc<RefCell<attachments::ThumbnailCache>>,
         right_panel_triggers: &OverlayTriggers,
         popover_triggers: &OverlayTriggers,
         window: &mut Window,
@@ -1085,6 +1088,7 @@ impl PluginCard {
                 slot: Surface::Slot(slot),
                 fixed_main: self.fixed_main(slot),
                 markdown_workspace,
+                thumbnails,
                 console,
                 right_panel_triggers,
                 popover_triggers,
@@ -1282,6 +1286,7 @@ struct PluginRenderer<'a, 'cx> {
     slot: Surface,
     fixed_main: bool,
     markdown_workspace: Option<&'a std::path::Path>,
+    thumbnails: &'a Rc<RefCell<attachments::ThumbnailCache>>,
     console: &'a ConsoleState,
     right_panel_triggers: &'a OverlayTriggers,
     popover_triggers: &'a OverlayTriggers,
@@ -1296,9 +1301,16 @@ struct PluginRenderer<'a, 'cx> {
 impl PluginRenderer<'_, '_> {
     fn root(&mut self, node: &UiNode) -> AnyElement {
         self.widgets.rendered_inputs.clear();
+        self.widgets.retain_questions(node, self.cx);
         self.widgets.rendered_widgets.clear();
         let tree = self.node(node, "root".into(), false);
         let rendered = &self.widgets.rendered_widgets;
+        self.widgets
+            .message_disclosures
+            .retain(|key, _| rendered.contains(key));
+        self.widgets
+            .timeline_views
+            .retain(|key, _| rendered.contains(key));
         // 保留临时隐藏的字段（例如折叠区或标签页），并在动态列表积累旧键时回收。
         // 当前树中的控件一直保留，包括大列表中的文本编辑状态。
         macro_rules! prune {
@@ -1352,6 +1364,8 @@ impl PluginRenderer<'_, '_> {
                 | UiNode::Switch { .. }
                 | UiNode::Checkbox { .. }
                 | UiNode::Spinner { .. }
+                | UiNode::ChatMessage(_)
+                | UiNode::ChatTimeline(_)
         ) {
             self.widgets.rendered_widgets.insert(path.clone());
         }
@@ -1367,6 +1381,9 @@ impl PluginRenderer<'_, '_> {
             UiNode::Scroll { .. } => self.render_scroll(node, path),
             UiNode::Collapsible { .. } => self.render_collapsible(node, path),
             UiNode::Textarea { .. } => self.render_textarea(node, path),
+            UiNode::ChatComposer(composer) => self.render_chat_composer(node, composer, path),
+            UiNode::ChatMessage(message) => self.render_chat_message(message, path),
+            UiNode::ChatTimeline(timeline) => self.render_chat_timeline(timeline, path),
             UiNode::Image { .. } => self.render_image(node, path),
             UiNode::Tabs {
                 tabs, active_tab, ..
@@ -2161,27 +2178,13 @@ impl PluginRenderer<'_, '_> {
         let horizontal = direction.as_deref() == Some("horizontal");
         let mut layout = if horizontal { h_flex() } else { v_flex() };
         let handle = if !horizontal && *stick_to_bottom == Some(true) {
-            let scroll = self.widgets.scrolls.entry(path.clone()).or_default();
-            if let Some(previous) = scroll.laid_out_offset.get() {
-                let max = scroll.handle.max_offset().y;
-                let offset = scroll.handle.offset().y.clamp(-max, px(0.));
-                if offset == -max || (offset < previous && max + offset <= px(24.)) {
-                    scroll.browsing_history = false;
-                } else if offset > previous {
-                    // 连续的小幅上滑也要能离开底部。
-                    scroll.browsing_history = true;
-                }
-            }
-            if !scroll.browsing_history {
-                // GPUI 在预绘制时按新内容高度应用贴底请求。
-                scroll.handle.scroll_to_bottom();
-            }
-            let handle = scroll.handle.clone();
-            let laid_out_offset = scroll.laid_out_offset.clone();
-            layout = layout.on_children_prepainted(move |_, _, _| {
-                laid_out_offset.set(Some(handle.offset().y));
+            let viewport = self.widgets.scrolls.entry(path.clone()).or_insert_with(|| {
+                crate::ui::chat::timeline::ChatViewport::new(
+                    super::reading_position::ReadingAnchor::Latest,
+                )
             });
-            Some(scroll.handle.clone())
+            layout = viewport.follow_scroll(layout);
+            Some(viewport.timeline_scroll.clone())
         } else {
             self.widgets.scrolls.remove(&path);
             None
@@ -2282,21 +2285,39 @@ impl PluginRenderer<'_, '_> {
 
     #[inline(never)]
     fn render_textarea(&mut self, node: &UiNode, path: SharedString) -> AnyElement {
-        let UiNode::Textarea {
+        let (label, borderless) = match node {
+            UiNode::Textarea {
+                label, borderless, ..
+            } => (label.as_ref(), *borderless == Some(true)),
+            UiNode::ChatComposer(_) => (None, true),
+            _ => unreachable!(),
+        };
+        let (UiNode::Textarea {
             value,
             action_id,
             placeholder,
-            label,
             rows,
             max_rows,
             submit_on_enter,
             emit_on_change,
             allow_images,
             revision,
-            borderless,
             completions,
             ..
-        } = node
+        }
+        | UiNode::ChatComposer(tether_plugins::ui::ChatComposer {
+            value,
+            action_id,
+            placeholder,
+            rows,
+            max_rows,
+            submit_on_enter,
+            emit_on_change,
+            allow_images,
+            revision,
+            completions,
+            ..
+        })) = node
         else {
             unreachable!()
         };
@@ -2394,7 +2415,13 @@ impl PluginRenderer<'_, '_> {
                         }
                     },
                 );
+                let focus = state.read(self.cx).focus_handle(self.cx);
                 PluginTextarea {
+                    _focus_observers: [
+                        self.cx
+                            .on_focus(&focus, self.window, |_, _, cx| cx.notify()),
+                        self.cx.on_blur(&focus, self.window, |_, _, cx| cx.notify()),
+                    ],
                     rows,
                     max_rows,
                     placeholder: placeholder.to_owned(),
@@ -2446,11 +2473,13 @@ impl PluginRenderer<'_, '_> {
             input.declared.clone_from(value);
         }
         input.revision = *revision;
-        let textarea = Textarea::new(&input.state)
-            .w_full()
-            .when(*borderless == Some(true), |el| {
-                el.appearance(false).bordered(false)
-            });
+        let textarea = if matches!(node, UiNode::ChatComposer(_)) {
+            super::chat::composer::editor(&input.state)
+        } else {
+            Textarea::new(&input.state)
+                .w_full()
+                .when(borderless, |el| el.appearance(false).bordered(false))
+        };
         let field = v_flex()
             .id(path.clone())
             .debug_selector(|| "plugin-node:textarea".into())
@@ -2462,7 +2491,7 @@ impl PluginRenderer<'_, '_> {
                     }
                 })
             })
-            .children(label.clone().map(Label::new))
+            .children(label.cloned().map(Label::new))
             .when(allow_images, |field| {
                 let target = images::TextareaTarget::new(self.plugin, self.slot, path, input);
                 let focus = input.state.read(self.cx).focus_handle(self.cx);
@@ -2510,18 +2539,12 @@ impl PluginRenderer<'_, '_> {
             return field.child(textarea).into_any_element();
         };
         let completions = input.completions.get_or_insert_with(|| {
-            let focus = input.state.read(self.cx).focus_handle(self.cx);
             self.cx.defer_in(self.window, |view, window, cx| {
                 view.install_completion_escape(window.window_handle().window_id(), cx);
             });
             PluginTextareaCompletions {
                 menu: Rc::default(),
-                _observers: [
-                    self.cx
-                        .on_focus(&focus, self.window, |_, _, cx| cx.notify()),
-                    self.cx.on_blur(&focus, self.window, |_, _, cx| cx.notify()),
-                    self.cx.observe(&input.state, |_, _, cx| cx.notify()),
-                ],
+                _observer: self.cx.observe(&input.state, |_, _, cx| cx.notify()),
             }
         });
         let dispatch = {
@@ -2619,26 +2642,26 @@ impl PluginRenderer<'_, '_> {
                 truncate,
                 max_lines,
                 align,
+                selectable,
                 ..
             } => {
-                let text = Label::new(value.clone())
-                    .id(path)
-                    .min_w_0()
-                    .max_w_full()
-                    // Stretch the text leaf to the label's resolved width so GPUI
-                    // can measure the ellipsis after the surrounding row shrinks.
-                    .when(*truncate == Some(true) && max_lines.is_none(), |text| {
-                        text.flex().flex_col().truncate()
-                    })
-                    .when(align.as_deref() == Some("center"), |text| {
-                        text.text_center()
-                    })
-                    .when(align.as_deref() == Some("right"), |text| text.text_right())
-                    .when_some(
-                        tone_color(tone.as_deref(), self.cx).or(self.primary_foreground),
-                        |text, color| text.text_color(color),
-                    );
-                let (text, line_height) = match style.as_deref() {
+                let mut text = StyleRefinement::default().min_w_0().max_w_full();
+                // Stretch the text leaf to the label's resolved width so GPUI
+                // can measure the ellipsis after the surrounding row shrinks.
+                if *truncate == Some(true) && max_lines.is_none() {
+                    text = text.flex().flex_col().truncate();
+                }
+                text = match align.as_deref() {
+                    Some("center") => text.text_center(),
+                    Some("right") => text.text_right(),
+                    _ => text,
+                };
+                if let Some(color) =
+                    tone_color(tone.as_deref(), self.cx).or(self.primary_foreground)
+                {
+                    text = text.text_color(color);
+                }
+                let (mut style, line_height) = match style.as_deref() {
                     Some("heading") => (text.text_size(px(18.)).font_semibold(), 24.),
                     Some("title") => (text.text_base().font_semibold(), 24.),
                     Some("label") => (text.text_sm().font_medium(), 20.),
@@ -2649,14 +2672,38 @@ impl PluginRenderer<'_, '_> {
                     ),
                     _ => (text.text_sm(), 20.),
                 };
-                text.when_some(*max_lines, |text, lines| {
+                if let Some(lines) = *max_lines {
                     let lines = lines.max(1);
-                    text.whitespace_normal()
+                    style = style
+                        .whitespace_normal()
                         .line_height(px(line_height))
                         .max_h(px(f32::from(lines) * line_height))
-                        .line_clamp(usize::from(lines))
-                })
-                .into_any_element()
+                        .line_clamp(usize::from(lines));
+                }
+                if *selectable == Some(true) {
+                    // 点击文字时接过输入框的焦点，让复制动作沿当前槽位的焦点树派发。
+                    div()
+                        .id(path)
+                        .focusable()
+                        .when(!value.is_empty(), |text| {
+                            text.role(Role::Label).aria_value(value.clone())
+                        })
+                        .line_height(rems(1.25))
+                        .text_color(theme.foreground)
+                        .when(base::LayoutDirection::global(self.cx).is_rtl(), |text| {
+                            text.text_start(self.cx)
+                        })
+                        .refine_style(&style)
+                        .when(max_lines.is_some(), |text| text.text_ellipsis())
+                        .child(SelectableText::new("selectable-text", value.clone()))
+                        .test_text(value.clone())
+                        .into_any_element()
+                } else {
+                    Label::new(value.clone())
+                        .id(path)
+                        .refine_style(&style)
+                        .into_any_element()
+                }
             }
             UiNode::Badge {
                 label,
@@ -3158,6 +3205,8 @@ impl PluginRenderer<'_, '_> {
                 self.markdown_workspace,
                 self.cx,
             )
+            .id(path)
+            .focusable()
             .into_any_element(),
             _ => unreachable!(),
         }
@@ -3936,7 +3985,7 @@ fn apply_flex_alignment(
     }
 }
 
-fn tone_color(tone: Option<&str>, cx: &App) -> Option<Hsla> {
+pub(in crate::ui) fn tone_color(tone: Option<&str>, cx: &App) -> Option<Hsla> {
     let palette = Palette::current(cx);
     match tone {
         Some("accent") => Some(palette.accent),

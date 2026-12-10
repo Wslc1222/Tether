@@ -6,6 +6,8 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
 
 import mcp
 import ui
@@ -19,7 +21,8 @@ from store import (
 PATCH_INTERVAL = 0.120
 WATCHDOG_INTERVAL = 15
 PAGE_SIZE = 10
-OLD_TOPICS_PAGE_SIZE = 5
+RECENT_MAIN_PAGES = 32
+TOPICS_PAGE_SIZE = 5
 # 宿主按 2 MiB 读取 NDJSON 行，为视图节点和 RPC 字段预留空间。
 PAGE_CONTENT_BYTES = 2 * 1024 * 1024 - 128 * 1024
 DEFAULT_SETTINGS = {
@@ -29,6 +32,31 @@ DEFAULT_SETTINGS = {
     "watchdog_idle_seconds": 180,
     "watchdog_tool_seconds": 600,
 }
+
+
+@dataclass
+class MainPage:
+    before_id: int | None
+    current_limit: int
+    byte_capped: bool
+    oldest_displayed: int | None
+    view_mode: str
+    member_filter: tuple[str, int | None] | None
+    reading_revision: int
+
+
+@dataclass
+class HistoryView:
+    mode: str = "topics"
+    query: str = ""
+    sender: str = "all"
+    topic_limit: int = TOPICS_PAGE_SIZE
+    search_offset: int = 0
+    topic_id: int | None = None
+    anchor_id: int | None = None
+    before_id: int | None = None
+    after_id: int | None = None
+    expanded_messages: set[int] = field(default_factory=set)
 
 
 class AgentGroupPlugin:
@@ -41,6 +69,8 @@ class AgentGroupPlugin:
         self.store = None
         self.settings = DEFAULT_SETTINGS.copy()
         self.sessions = {}
+        self.dirty_unread_sessions: dict[str, dict[str, str | None]] = {}
+        self.unread_clears = {}
         self.workspaces = {}
         self.runners = {}
         self.accounts = {}
@@ -54,7 +84,9 @@ class AgentGroupPlugin:
         self.panel_member_form = None
         self.panel_group_settings = {}
         self.panel_revision = 0
-        self.modal_open = False
+        self.modal_kind = None
+        self.history = None
+        self.history_revision = 0
         self.modal_template_form = None
         self.modal_revision = 0
         self.group_id = None
@@ -64,16 +96,13 @@ class AgentGroupPlugin:
         self.composer_draft = ""
         self.composer_busy = False
         self.composer_actions_dirty = False
+        self.main_pages: OrderedDict[tuple[str, int], MainPage] = OrderedDict()
+        self.reading_revision = 0
+        self.next_reading_revision = 0
         self.before_id = None
         self.current_limit = PAGE_SIZE
         self.current_byte_capped = False
         self.oldest_displayed = None
-        self.old_topics_limit = OLD_TOPICS_PAGE_SIZE
-        self.expanded_topics = set()
-        self.topic_limits = {}
-        self.topic_before_ids = {}
-        self.topic_oldest = {}
-        self.topic_byte_capped = set()
         self.displayed = set()
         self.view_mode = "all"
         self.member_filter = None
@@ -121,6 +150,14 @@ class AgentGroupPlugin:
         self.orchestrator = Orchestrator(self)
         groups = self.store.list_groups()
         self.group_id = groups[0]["id"] if groups else None
+        for group in groups:
+            group_id = group["id"]
+            pending = {
+                sid: None for sid in self.store.active_group_session_ids(group_id)
+                if self.sessions.get(sid, {}).get("unread")
+            }
+            if pending:
+                self.dirty_unread_sessions[group_id] = pending
         self.update_app(params.get("app", {}))
 
         def on_brains(ok, result, _error):
@@ -151,6 +188,51 @@ class AgentGroupPlugin:
             self.store.add_unread(group_id)
         self.group_changed(group_id)
 
+    def track_session_unread(self, group_id, session_id, request_id, *, read_if_visible):
+        if session_id not in self.sessions:
+            return
+        self.unread_clears.pop(session_id, None)
+        self.dirty_unread_sessions.setdefault(group_id, {})[session_id] = request_id
+        if read_if_visible:
+            self.clear_session_unread(group_id, session_id, only_visible=True)
+
+    def forget_session_unread(self, session_id):
+        self.unread_clears.pop(session_id, None)
+        for group_id, pending in list(self.dirty_unread_sessions.items()):
+            pending.pop(session_id, None)
+            if not pending:
+                self.dirty_unread_sessions.pop(group_id)
+
+    def clear_session_unread(self, group_id, session_id=None, *, only_visible=False):
+        if only_visible and not (self.visible and self.group_id == group_id):
+            return
+        pending = self.dirty_unread_sessions.get(group_id)
+        if not pending:
+            return
+        active = self.store.active_group_session_ids(group_id) & self.sessions.keys()
+        for sid in pending.keys() - active:
+            pending.pop(sid)
+        targets = sorted(pending) if session_id is None else pending.keys() & {session_id}
+        for sid in targets:
+            request_id = pending.pop(sid)
+            clear = object()
+            self.unread_clears[sid] = clear
+
+            def cleared(ok, _result, _error, sid=sid, request_id=request_id, clear=clear):
+                # 后续轮次、会话解绑或更新的追踪记录会使旧回执失效。
+                if self.unread_clears.get(sid) is clear:
+                    self.unread_clears.pop(sid)
+                    if not ok:
+                        self.dirty_unread_sessions.setdefault(group_id, {})[sid] = request_id
+
+            params = {"session_id": sid, "unread": False}
+            if request_id is not None:
+                params["unread_request_id"] = request_id
+            self.rpc("core.update_session", params, cleared)
+
+        if not pending:
+            self.dirty_unread_sessions.pop(group_id)
+
     def sync_session_tags(self):
         tags = [{
             "session_id": session_id,
@@ -177,6 +259,7 @@ class AgentGroupPlugin:
         self.visible = visible
         if visible and self.group_id:
             self.store.mark_read(self.group_id)
+            self.clear_session_unread(self.group_id)
             self.group_changed()
         self.dirty_slots.update(("main_view", "main_header"))
         if not visible:
@@ -184,20 +267,35 @@ class AgentGroupPlugin:
             self.displayed.clear()
             self.composer_actions_dirty = False
 
-    def _reset_history_view(self):
+    def _reset_main_page(self, *, new_context=False):
         self.before_id = None
         self.current_limit = PAGE_SIZE
         self.current_byte_capped = False
         self.oldest_displayed = None
-        self.old_topics_limit = OLD_TOPICS_PAGE_SIZE
-        self.expanded_topics.clear()
-        self.topic_limits.clear()
-        self.topic_before_ids.clear()
-        self.topic_oldest.clear()
-        self.topic_byte_capped.clear()
+        if new_context:
+            self.reading_revision = 0
+        else:
+            self.next_reading_revision += 1
+            self.reading_revision = self.next_reading_revision
 
     def select_group(self, group_id):
         if group_id != self.group_id:
+            previous = self.store.get_group(self.group_id) if self.group_id else None
+            if previous:
+                key = (previous["id"], previous["topic_start_msg_id"])
+                self.main_pages[key] = MainPage(
+                    self.before_id, self.current_limit, self.current_byte_capped,
+                    self.oldest_displayed, self.view_mode, self.member_filter, self.reading_revision,
+                )
+                self.main_pages.move_to_end(key)
+            group = self.store.get_group(group_id) if group_id else None
+            page = self.main_pages.pop((group_id, group["topic_start_msg_id"]), None) if group else None
+            while len(self.main_pages) > RECENT_MAIN_PAGES:
+                self.main_pages.popitem(last=False)
+            self.history_revision += 1
+            if self.modal_kind is not None:
+                self.reset_modal()
+                self.rpc("ui.set_modal", {"open": False})
             self.group_id = group_id
             self.quota_page = (None, 0)
             self.dirty_slots.add("popover")
@@ -207,13 +305,23 @@ class AgentGroupPlugin:
             self.panel_revision += 1
             self.control_index = 0
             self.reply_to_msg_id = None
-            self.view_mode = "all"
-            self.member_filter = None
-            self._reset_history_view()
+            if page:
+                self.before_id = page.before_id
+                self.current_limit = page.current_limit
+                self.current_byte_capped = page.byte_capped
+                self.oldest_displayed = page.oldest_displayed
+                self.view_mode = page.view_mode
+                self.member_filter = page.member_filter
+                self.reading_revision = page.reading_revision
+            else:
+                self.view_mode = "all"
+                self.member_filter = None
+                self._reset_main_page(new_context=True)
             self.composer_revision += 1
             self.composer_draft = ""
         if group_id:
             self.store.mark_read(group_id)
+            self.clear_session_unread(group_id)
         self.group_changed()
 
     def _slice_page(self, page, *, remaining_bytes=PAGE_CONTENT_BYTES, allow_empty=False):
@@ -295,6 +403,7 @@ class AgentGroupPlugin:
                 )):
                     self.view_mode = "all"
                     self.member_filter = None
+                    self._reset_main_page()
 
             message_filter = None
             hidden_replies = 0
@@ -341,6 +450,15 @@ class AgentGroupPlugin:
                 limit=self.current_limit, remaining_bytes=remaining, message_filter=message_filter,
             )
             self.oldest_displayed = messages[0]["id"] if messages else None
+            earlier_message = None
+            if earlier_count:
+                previous = self.store.list_messages(
+                    self.group_id, after_id=topic_start, before_id=self.oldest_displayed or self.before_id,
+                    limit=1, latest=True, message_filter=message_filter,
+                )
+                if previous:
+                    earlier_message = previous[0]
+
             pinned_streaming = []
             if self.before_id is None:
                 page_ids = {message["id"] for message in messages}
@@ -352,45 +470,7 @@ class AgentGroupPlugin:
                     remaining_bytes=remaining, allow_empty=True,
                 )
 
-            old_topics = []
-            earlier_topics_count = 0
-            if not self.member_filter:
-                raw_old_topics, earlier_topics_count = self.store.list_old_topics(
-                    self.group_id, topic_start, limit=self.old_topics_limit,
-                )
-                self.expanded_topics &= {topic["id"] for topic in raw_old_topics}
-                self.topic_oldest.clear()
-                self.topic_byte_capped.clear()
-                for topic in reversed(raw_old_topics):
-                    topic_id = topic["id"]
-                    if topic_id not in self.expanded_topics:
-                        old_topics.append(topic)
-                        continue
-                    topic_msgs, topic_earlier, topic_capped, remaining = self._slice_messages(
-                        self.group_id, after_id=topic["after_id"],
-                        before_id=self.topic_before_ids.get(topic_id, topic["before_id"]),
-                        limit=self.topic_limits.get(topic_id, PAGE_SIZE),
-                        remaining_bytes=remaining, allow_empty=True, message_filter=message_filter,
-                    )
-                    if topic_msgs:
-                        self.topic_oldest[topic_id] = topic_msgs[0]["id"]
-                    if topic_capped:
-                        self.topic_byte_capped.add(topic_id)
-                    old_topics.append({
-                        **topic,
-                        "expanded": True,
-                        "messages": [self.display_message(message) for message in topic_msgs],
-                        "earlier_count": topic_earlier,
-                        "has_later": topic_id in self.topic_before_ids,
-                        "byte_capped": topic_capped,
-                    })
-                old_topics.reverse()
-
-            visible = {
-                message["id"]: message
-                for section in (messages, pinned_streaming, *(topic.get("messages", ()) for topic in old_topics))
-                for message in section
-            }
+            visible = {message["id"]: message for message in (*messages, *pinned_streaming)}
             self.displayed = set(visible)
             references = {
                 reply_id: visible.get(reply_id) or self.store.get_message(reply_id)
@@ -443,9 +523,9 @@ class AgentGroupPlugin:
                 reply_target=reply_target, recipient_busy=self.composer_busy, follow_up_mode=self.settings["follow_up_mode"],
                 referenced_messages=references, expanded_messages=self.expanded_messages,
                 earlier_count=earlier_count, has_later=self.before_id is not None,
+                reading_revision=self.reading_revision,
                 executions=executions,
-                old_topics=old_topics, earlier_topics_count=earlier_topics_count,
-                topic_separator=topic_separator, hidden_replies=hidden_replies,
+                topic_separator=topic_separator, earlier_message=earlier_message, hidden_replies=hidden_replies,
                 view_mode=self.view_mode, member_filter=self.member_filter, activity=activity, queue_items=queue_items,
                 pinned_streaming=[self.display_message(message) for message in pinned_streaming],
             )
@@ -453,7 +533,7 @@ class AgentGroupPlugin:
             self.displayed.clear()
             main = ui.build_main_view(None)
 
-        templates = self.store.list_member_templates() if sidebar or panel_visible or self.modal_open else []
+        templates = self.store.list_member_templates() if sidebar or panel_visible or self.modal_kind == "templates" else []
         if sidebar:
             groups = self.store.list_groups()
             badge = {"target": "rail", "count": 0, "dot": False}
@@ -488,12 +568,71 @@ class AgentGroupPlugin:
                 token_total=self.orchestrator.group_token_total(self.group_id) if group else None,
                 context_warn_percent=self.settings["context_warn_percent"],
                 executions=executions, templates=templates,
+                topic_count=len(self.store.topic_ranges(group)) if group and self.panel_tab == "settings" else 0,
             )
             self.send_render("ui.render", {"slot": "right_panel", "root": panel})
             self.dirty_slots.remove("right_panel")
-        if sidebar and self.modal_open:
+        if sidebar and self.modal_kind == "templates":
             modal = ui.build_templates_modal(templates, self.runners, self.modal_template_form, self.modal_revision)
             self.send_render("ui.render", {"slot": "modal", "root": modal})
+        elif self.modal_kind == "history" and (sidebar or "modal" in self.dirty_slots):
+            self.render_history()
+
+    def render_history(self):
+        self.dirty_slots.discard("modal")
+        history = self.history
+        group_id = self.group_id
+        topics = self.store.topic_ranges(self.store.get_group(group_id))
+        topic = next((topic for topic in topics if topic["id"] == history.topic_id), None)
+        if topic is None:
+            sender_type = {"user": "user", "members": "member"}.get(history.sender)
+            sender_name = None
+            if history.sender.startswith("name:"):
+                sender_type, sender_name = "member", history.sender[5:]
+            if history.mode == "topics":
+                entries = [self.store.topic_summary(group_id, entry) for entry in reversed(topics[-history.topic_limit:])]
+                total = len(topics)
+            else:
+                matches, total = self.store.search_messages(
+                    group_id, history.query, sender_type=sender_type, sender_name=sender_name,
+                    limit=PAGE_SIZE, offset=history.search_offset,
+                )
+                entries = matches[::-1]
+            root = ui.build_history_list(
+                group_id, history, self.history_revision, self.store.history_member_names(group_id), entries, total,
+                has_more_results=history.search_offset + len(entries) < total,
+            )
+        else:
+            lo, hi = topic["after_id"], topic["before_id"]
+            if history.anchor_id is not None:
+                anchor = self.store.get_message(history.anchor_id)
+                older = self.store.list_messages(group_id, lo, anchor["id"], limit=4, latest=True)
+                newer = self.store.list_messages(group_id, anchor["id"], hi, limit=4)
+                # 保证命中消息始终保留，并优先保留紧邻的前后文。
+                _, _, budget = self._slice_page([anchor])
+                older, _, older_budget = self._slice_page(older, remaining_bytes=budget // 2, allow_empty=True)
+                newer_budget = budget - (budget // 2 - older_budget)
+                newer, _, _ = self._slice_page(newer[::-1], remaining_bytes=newer_budget, allow_empty=True)
+                messages = [*older, anchor, *reversed(newer)]
+            elif history.after_id is not None:
+                newer = self.store.list_messages(group_id, history.after_id, hi, limit=PAGE_SIZE)
+                page, _, _ = self._slice_page(newer[::-1])
+                messages = page[::-1]
+            else:
+                page = self.store.list_messages(group_id, lo, history.before_id or hi, limit=PAGE_SIZE, latest=True)
+                messages, _, _ = self._slice_page(page)
+            earlier = self.store.count_messages(group_id, after_id=lo, before_id=messages[0]["id"]) if messages else 0
+            later = self.store.count_messages(group_id, after_id=messages[-1]["id"], before_id=hi) if messages else 0
+            references = {
+                reply_id: self.store.get_message(reply_id)
+                for reply_id in {message["reply_to_msg_id"] for message in messages} - {None}
+            }
+            root = ui.build_history_topic(
+                group_id, topic, [self.display_message(message) for message in messages],
+                self.store.list_members(group_id), references, history.expanded_messages,
+                earlier=earlier, later=later, anchor_id=history.anchor_id,
+            )
+        self.send_render("ui.render", {"slot": "modal", "root": root})
 
     def send_render(self, method, params):
         self.render_requests += 1
@@ -514,7 +653,8 @@ class AgentGroupPlugin:
         refresh_main = self.visible and "main_view" in self.dirty_slots
         refresh_header = self.visible and "main_header" in self.dirty_slots
         refresh_panel = self.right_panel_visible and "right_panel" in self.dirty_slots
-        if self.needs_render or refresh_main or refresh_header or refresh_panel:
+        if (self.needs_render or refresh_main or refresh_header or refresh_panel
+                or (self.modal_kind == "history" and "modal" in self.dirty_slots)):
             sidebar = self.needs_render
             self.needs_render = False
             if refresh_main:
@@ -541,7 +681,7 @@ class AgentGroupPlugin:
             if group is not None:
                 self.send_render("ui.render_patch", {
                     "slot": "main_view", "key": "composer-actions",
-                    "node": ui.build_composer_actions(group, self.composer_busy, self.settings["follow_up_mode"]),
+                    "node": ui.build_composer_send_actions(group, self.composer_busy, self.settings["follow_up_mode"]),
                 })
         if self.patch_ids and self.clock() >= self.next_patch_at:
             self.next_patch_at = self.clock() + PATCH_INTERVAL
@@ -652,7 +792,7 @@ class AgentGroupPlugin:
             if self.member_filter:
                 self.view_mode = "all"
                 self.member_filter = None
-            self._reset_history_view()
+            self._reset_main_page(new_context=True)
 
     def new_group(self):
         if not self.workspaces:
@@ -711,16 +851,28 @@ class AgentGroupPlugin:
         self.panel_member_form = member.copy() if member is not None else self.blank_member_form()
         self.panel_revision += 1
 
-    def open_templates_modal(self):
-        self.modal_open = True
+    def reset_modal(self):
+        if self.modal_kind == "history":
+            self.history_revision += 1
+        self.modal_kind = None
+        self.modal_template_form = None
+        self.history = None
+        self.dirty_slots.discard("modal")
+
+    def open_modal(self, kind, title, size):
+        self.modal_kind = kind
 
         def opened(ok, _result, error):
-            if not ok:
-                self.modal_open = False
-                self.modal_template_form = None
-                self.toast(error.get("message", "无法打开成员模版"), "warning")
+            if not ok and self.modal_kind == kind:
+                self.reset_modal()
+                self.toast(error.get("message", f"无法打开{title}"), "warning")
 
-        self.rpc("ui.set_modal", {"open": True, "title": "成员模版", "size": "md"}, opened)
+        self.rpc("ui.set_modal", {"open": True, "title": title, "size": size}, opened)
+
+    def open_templates_modal(self):
+        if self.modal_kind == "history":
+            self.reset_modal()
+        self.open_modal("templates", "成员模版", "md")
 
     def open_template_form(self, *, template=None, member=None):
         if template is not None:
@@ -858,6 +1010,59 @@ class AgentGroupPlugin:
 
         self.rpc("app.navigate", {"view": "command", "session_id": session_id}, opened)
 
+    def handle_history_action(self, action, payload):
+        history = self.history
+        group_id = self.group_id
+        if action in (f"history_query_{self.history_revision}", "history_search"):
+            history.query = payload.get("inputs", {}).get("history-query", payload.get("value", "")).strip()
+            history.mode = "search"
+            history.search_offset = 0
+        elif action == "history_clear":
+            self.history = HistoryView(topic_limit=history.topic_limit)
+            self.history_revision += 1
+        elif action == "history_sender":
+            history.sender = payload["value"]
+            history.mode = "search"
+            history.search_offset = 0
+        elif action == "history_mode":
+            history.mode = payload["value"]
+        elif action == "history_more_topics":
+            history.topic_limit += TOPICS_PAGE_SIZE
+        elif action == "history_next_results":
+            history.search_offset += PAGE_SIZE
+        elif action == "history_prev_results":
+            history.search_offset = max(0, history.search_offset - PAGE_SIZE)
+        elif action == "history_open_topic":
+            anchor_id = payload.get("msg_id")
+            if anchor_id is not None:
+                anchor = self.store.get_message(anchor_id)
+                if anchor is None or anchor["group_id"] != group_id:
+                    return
+            history.topic_id = payload["topic_id"]
+            history.anchor_id = anchor_id
+            history.before_id = history.after_id = None
+        elif action in ("history_earlier", "history_later"):
+            history.anchor_id = None
+            history.before_id = payload["cursor"] if action == "history_earlier" else None
+            history.after_id = payload["cursor"] if action == "history_later" else None
+        elif action == "history_back":
+            history.topic_id = None
+        elif action == "toggle_message":
+            message = self.store.get_message(payload["msg_id"])
+            if message and message["group_id"] == group_id:
+                history.expanded_messages.symmetric_difference_update((message["id"],))
+        elif action == "reply":
+            message = self.store.get_message(payload["msg_id"])
+            if message and message["group_id"] == group_id:
+                self.reply_to_msg_id = message["id"]
+                self.reset_modal()
+                self.rpc("ui.set_modal", {"open": False})
+                self.group_changed(group_id)
+            return
+        else:
+            return
+        self.dirty_slots.add("modal")
+
     def handle_action(self, params):
         action = params["action_id"]
         slot = params.get("slot")
@@ -893,6 +1098,9 @@ class AgentGroupPlugin:
                     self.rpc("app.navigate", {"view": "plugin:agent-group"})
         elif action == "open_session":
             self.open_session(payload["session_id"])
+        elif slot == "modal" and self.modal_kind == "history":
+            if payload.get("group_id", self.group_id) == self.group_id:
+                self.handle_history_action(action, payload)
         elif action == "respond_approval":
             self.orchestrator.respond_approval(payload["session_id"], payload["approval_id"], payload.get("option_id"))
         elif action == "answer_question":
@@ -905,7 +1113,7 @@ class AgentGroupPlugin:
             self.switch_panel_tab(payload["value"])
             self.group_changed()
         elif action.startswith("mf_"):
-            if slot == "modal" and self.modal_open:
+            if slot == "modal" and self.modal_kind == "templates":
                 form = self.modal_template_form
             elif slot == "right_panel" and payload.get("group_id", self.group_id) == self.group_id:
                 form = self.panel_member_form
@@ -937,7 +1145,7 @@ class AgentGroupPlugin:
             else:
                 return
             self.group_changed()
-        elif slot == "modal" and self.modal_open and action in (
+        elif slot == "modal" and self.modal_kind == "templates" and action in (
             "add_member_template", "edit_member_template", "delete_member_template",
             "cancel_template_form", "save_member_template",
         ):
@@ -1054,6 +1262,14 @@ class AgentGroupPlugin:
                 form.update({key: template[key] for key in MEMBER_CONFIG_FIELDS}, display_name=template["name"])
                 form.pop("multi_limit", None)
                 self.panel_revision += 1
+            elif action == "open_history" and slot == "right_panel" and self.panel_tab == "settings":
+                group = self.store.get_group(group_id)
+                self.modal_template_form = None
+                self.history = HistoryView()
+                self.history_revision += 1
+                self.open_modal("history", f"聊天记录 · {group['name']}", "lg")
+                self.dirty_slots.add("modal")
+                return
             elif action == "gs_workspace" and self.panel_tab == "settings":
                 self.panel_group_settings["workspace_id"] = payload["value"]
             elif action == "save_group_settings" and self.panel_tab == "settings":
@@ -1069,6 +1285,7 @@ class AgentGroupPlugin:
 
                 def archive(_values):
                     self.store.update_group(group_id, archived=True)
+                    self.dirty_unread_sessions.pop(group_id, None)
                     self.orchestrator.stop(group_id)
                     self.sync_session_tags()
                     if self.group_id == group_id:
@@ -1112,17 +1329,14 @@ class AgentGroupPlugin:
                 self.reply_to_msg_id = None
                 self.composer_revision += 1
                 self.composer_draft = ""
-                if self.before_id is not None:
-                    self.before_id = None
-                    self.current_limit = PAGE_SIZE
+                self._reset_main_page()
             elif action == "set_view_mode":
                 mode = payload["mode"]
                 if mode == self.view_mode or mode not in {"all", "main"}:
                     return
                 self.view_mode = mode
                 self.member_filter = None
-                self.before_id = None
-                self.current_limit = PAGE_SIZE
+                self._reset_main_page()
             elif action == "filter_member":
                 member = self.store.get_member(payload["member_id"])
                 slot_index = payload.get("instance_slot")
@@ -1136,8 +1350,7 @@ class AgentGroupPlugin:
                 target = (member["id"], slot_index)
                 self.member_filter = None if self.member_filter == target else target
                 self.view_mode = "member" if self.member_filter else "all"
-                self.before_id = None
-                self.current_limit = PAGE_SIZE
+                self._reset_main_page()
             elif action == "toggle_message":
                 message_id = payload["msg_id"]
                 if message_id in self.displayed:
@@ -1148,41 +1361,14 @@ class AgentGroupPlugin:
                     self.reply_to_msg_id = quoted["id"]
             elif action == "cancel_reply":
                 self.reply_to_msg_id = None
-            elif action == "toggle_topic":
-                topic_id = payload.get("topic_id")
-                if isinstance(topic_id, int):
-                    if topic_id in self.expanded_topics:
-                        self.expanded_topics.remove(topic_id)
-                        self.topic_limits.pop(topic_id, None)
-                        self.topic_before_ids.pop(topic_id, None)
-                        self.topic_oldest.pop(topic_id, None)
-                        self.topic_byte_capped.discard(topic_id)
-                    else:
-                        self.expanded_topics.add(topic_id)
-                        self.topic_limits.setdefault(topic_id, PAGE_SIZE)
-            elif action == "load_earlier_topics":
-                self.old_topics_limit += OLD_TOPICS_PAGE_SIZE
             elif action == "load_earlier":
-                topic_id = payload.get("topic_id")
-                if isinstance(topic_id, int):
-                    if topic_id in self.topic_byte_capped and topic_id in self.topic_oldest:
-                        self.topic_before_ids[topic_id] = self.topic_oldest[topic_id]
-                        self.topic_limits[topic_id] = PAGE_SIZE
-                    else:
-                        self.topic_limits[topic_id] = self.topic_limits.get(topic_id, PAGE_SIZE) + PAGE_SIZE
-                elif self.current_byte_capped and self.oldest_displayed is not None:
+                if self.current_byte_capped and self.oldest_displayed is not None:
                     self.before_id = self.oldest_displayed
                     self.current_limit = PAGE_SIZE
                 else:
                     self.current_limit += PAGE_SIZE
             elif action == "load_latest":
-                topic_id = payload.get("topic_id")
-                if isinstance(topic_id, int):
-                    self.topic_before_ids.pop(topic_id, None)
-                    self.topic_limits[topic_id] = PAGE_SIZE
-                else:
-                    self.before_id = None
-                    self.current_limit = PAGE_SIZE
+                self._reset_main_page()
             elif action == "stop_group":
                 active_sessions = [
                     member["session_id"] for member in self.orchestrator.group_executions(group_id)
@@ -1262,8 +1448,7 @@ class AgentGroupPlugin:
                     self.popover_visible = params["visible"]
                     self.dirty_slots.update(("main_header", "popover"))
                 elif params["slot"] == "modal" and not params["visible"]:
-                    self.modal_open = False
-                    self.modal_template_form = None
+                    self.reset_modal()
             elif event == "ui.action":
                 try:
                     self.handle_action(params)
@@ -1285,7 +1470,9 @@ class AgentGroupPlugin:
                     session = params["session"]
                     self.sessions[session["id"]] = session
                 elif event == "core.session_deleted":
-                    self.sessions.pop(params["session_id"], None)
+                    sid = params["session_id"]
+                    self.sessions.pop(sid, None)
+                    self.forget_session_unread(sid)
                 self.orchestrator.handle_event(event, params)
         return True
 

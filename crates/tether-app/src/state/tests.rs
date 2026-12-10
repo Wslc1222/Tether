@@ -969,8 +969,18 @@ fn timeline_lru_evicts_old_idle_history_and_restores_it_from_sqlite() {
         detail: None,
         options: Vec::new(),
     });
+    let referenced = state
+        .sessions
+        .iter_mut()
+        .find(|row| row.session.id == "lru-3")
+        .unwrap();
+    referenced.session.unread = true;
+    state.prepare_referenced_timelines(&runtime, BTreeSet::from(["lru-3".into()]));
+    assert_eq!(state.active().unwrap().session.id, "lru-1");
     for index in 2..RECENT_TIMELINES + 5 {
-        state.select(&runtime, &format!("lru-{index}")).unwrap();
+        if index != 3 {
+            state.select(&runtime, &format!("lru-{index}")).unwrap();
+        }
     }
     let find = |state: &ConsoleState, index| {
         state
@@ -985,7 +995,7 @@ fn timeline_lru_evicts_old_idle_history_and_restores_it_from_sqlite() {
             .iter()
             .filter(|row| row.timeline.is_some())
             .count(),
-        RECENT_TIMELINES + 3
+        RECENT_TIMELINES + 4
     );
     assert!(state.sessions[find(&state, 0)].timeline.is_some());
     assert!(state.sessions[find(&state, 1)].timeline.is_some());
@@ -994,7 +1004,11 @@ fn timeline_lru_evicts_old_idle_history_and_restores_it_from_sqlite() {
     state.sessions[old].session.unread = true;
     assert!(state.select(&runtime, "lru-2").unwrap());
     assert_eq!(state.active().unwrap().events()[0].id, "lru-2-reply");
-    assert!(state.sessions[find(&state, 3)].timeline.is_none());
+    let referenced = find(&state, 3);
+    assert_eq!(state.sessions[referenced].events()[0].id, "lru-3-reply");
+    assert!(state.sessions[referenced].session.unread);
+    state.prepare_referenced_timelines(&runtime, BTreeSet::new());
+    assert!(state.sessions[referenced].timeline.is_none());
 }
 
 #[test]
@@ -1091,4 +1105,91 @@ fn hidden_live_deltas_only_invalidate_for_the_first_unread_change() {
     assert!(
         matches!(&row.events()[0].kind, SessionEventKind::AssistantDelta { text } if text == "012")
     );
+}
+
+#[test]
+fn explicit_unread_update_clears_only_the_target_background_session() {
+    let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let (started, _) = mpsc::channel();
+    runtime.register_runner(Arc::new(TestRunner(started)));
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(dir.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let [target, other] = ["待清除", "继续未读"].map(|title| {
+        runtime
+            .create_session(
+                &workspace.id,
+                "test",
+                SessionOrigin::Local,
+                title,
+                None,
+                None,
+            )
+            .unwrap()
+    });
+    let mut state = ConsoleState::load(&runtime).unwrap();
+    let unread = |state: &ConsoleState, id: &str| {
+        state
+            .sessions
+            .iter()
+            .find(|row| row.session.id == id)
+            .unwrap()
+            .session
+            .unread
+    };
+    for session in [&target, &other] {
+        assert!(state
+            .apply_window_event(
+                &runtime,
+                RuntimeEvent::SessionEventAppended(SessionEvent {
+                    id: format!("delta-{}", session.id),
+                    session_id: session.id.clone(),
+                    request_id: Some("request".into()),
+                    timestamp_ms: 1,
+                    kind: SessionEventKind::AssistantDelta {
+                        text: "后台回复".into()
+                    },
+                }),
+                false,
+                true,
+            )
+            .unwrap());
+        let mut completed = session.clone();
+        completed.status = SessionStatus::Completed;
+        assert!(!completed.unread);
+        state
+            .apply_window_event(
+                &runtime,
+                RuntimeEvent::SessionUpserted(completed),
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(unread(&state, &session.id));
+    }
+
+    let events = runtime.subscribe();
+    runtime
+        .update_session(
+            &target.id,
+            tether_core::SessionUpdate {
+                unread: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state
+        .apply_window_event(&runtime, events.try_recv().unwrap(), false, true)
+        .unwrap();
+    assert!(unread(&state, &target.id));
+    let event = events.try_recv().unwrap();
+    assert!(state
+        .apply_window_event(&runtime, event.clone(), false, true)
+        .unwrap());
+    assert!(!unread(&state, &target.id));
+    assert!(unread(&state, &other.id));
+    assert!(!state
+        .apply_window_event(&runtime, event, false, true)
+        .unwrap());
 }

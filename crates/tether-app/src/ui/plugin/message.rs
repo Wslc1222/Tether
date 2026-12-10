@@ -1,0 +1,199 @@
+use std::{path::Path, rc::Rc};
+
+use gpui_kit::{component::Icon, *};
+use tether_core::{SessionEventKind, SessionStatus};
+use tether_plugins::ui::{ChatMessage, ChatMessageAppearance, Tone};
+
+use crate::ui::chat::{
+    message::{image_thumbnail, sender_header, Message},
+    process::{self, DisclosureState},
+};
+
+use super::{plugin_icon, tone_color, Palette, PluginRenderer};
+
+impl PluginRenderer<'_, '_> {
+    pub(super) fn render_chat_message(
+        &mut self,
+        node: &ChatMessage,
+        path: SharedString,
+    ) -> AnyElement {
+        let action_nodes = |nodes: &[tether_plugins::UiNode], slot: &str, renderer: &mut Self| {
+            nodes
+                .iter()
+                .enumerate()
+                .map(|(index, child)| {
+                    renderer.node(child, format!("{path}/{slot}/{index}").into(), false)
+                })
+                .collect()
+        };
+        let actions = action_nodes(&node.actions, "actions", self);
+        let tags = action_nodes(&node.tags, "tags", self);
+        let row = node.source_turn.as_ref().and_then(|source| {
+            self.console
+                .sessions
+                .iter()
+                .find(|row| row.session.id == source.session_id)
+        });
+        let workspace = row
+            .and_then(|row| {
+                self.console
+                    .workspaces
+                    .iter()
+                    .find(|workspace| workspace.id == row.session.workspace_id)
+            })
+            .map(|workspace| workspace.path.as_path())
+            .or_else(|| {
+                node.source_turn
+                    .is_none()
+                    .then_some(self.markdown_workspace)
+                    .flatten()
+            });
+
+        let scope = format!("plugin/{}/{:?}/{path}/", self.plugin, self.slot);
+        let mut message = Message::new(&scope, node.role);
+        message.appearance = node.appearance.unwrap_or(ChatMessageAppearance::Plain);
+        message.workspace = workspace;
+        message.content = node.content.as_deref();
+        message.format = node.content_format;
+        message.collapsed = node.collapsed.unwrap_or(false);
+        message.collapsed_preview = node.collapsed_preview.as_deref();
+        message.directions = &node.directions;
+        message.quote = node.reply_to.as_ref().map(|quote| quote.label.as_str());
+        message.status = node
+            .status_detail
+            .as_deref()
+            .map(|text| (text, node.status_tone.unwrap_or(Tone::Muted)));
+        message.timestamp = node.timestamp.as_deref();
+        message.copy_text = node.copy_text.as_deref();
+        message.actions = actions;
+        message.tags = tags;
+        if let Some(sender) = &node.sender {
+            let tone = tone_color(sender.avatar_tone.map(Tone::as_str), self.cx);
+            let icon = sender
+                .icon
+                .as_deref()
+                .and_then(plugin_icon)
+                .map(|icon| Icon::new(icon).size(px(13.)).into_any_element());
+            message.header = Some(
+                sender_header(
+                    &sender.name,
+                    tone,
+                    icon,
+                    sender.subtitle.as_deref(),
+                    sender.model.as_deref(),
+                    &sender.badges,
+                    self.cx,
+                )
+                .into_any_element(),
+            );
+            message.accent = tone;
+        }
+
+        if !message.collapsed {
+            let palette = Palette::current(self.cx);
+            message.images = node
+                .images
+                .iter()
+                .enumerate()
+                .map(|(index, image)| {
+                    let base = if image.path.is_absolute() {
+                        None
+                    } else {
+                        workspace
+                    };
+                    let owned = base.map(|base| base.join(&image.path));
+                    let path = owned.as_deref().unwrap_or_else(|| Path::new(&image.path));
+                    image_thumbnail(
+                        self.thumbnails,
+                        index,
+                        path,
+                        image.alt.as_deref(),
+                        palette,
+                        self.cx,
+                    )
+                })
+                .collect();
+
+            if let Some(files) = &node.changed_files {
+                message.changed_files = files;
+            } else if let Some((source, row)) = node.source_turn.as_ref().zip(row) {
+                message.changed_files = row
+                    .events()
+                    .iter()
+                    .rev()
+                    .filter(|event| event.request_id.as_deref() == Some(source.request_id.as_str()))
+                    .find_map(|event| match &event.kind {
+                        SessionEventKind::Completed { changed_files, .. } => {
+                            Some(changed_files.as_slice())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+            }
+
+            let opened = self
+                .widgets
+                .message_disclosures
+                .entry(path.clone())
+                .or_default()
+                .clone();
+            let expanded = |key: &str| opened.borrow().contains(key);
+            let toggle = opened.clone();
+            let view = self.cx.weak_entity();
+            let state = DisclosureState {
+                scope: &scope,
+                expanded: &expanded,
+                toggle: Rc::new(move |key, cx| {
+                    let mut expanded = toggle.borrow_mut();
+                    if !expanded.remove(key) {
+                        expanded.insert(key.to_owned());
+                    }
+                    if let Some(view) = view.upgrade() {
+                        cx.notify(view.entity_id());
+                    }
+                }),
+            };
+            if let Some(groups) = &node.process_groups {
+                message.processes = groups
+                    .iter()
+                    .filter_map(|group| {
+                        process::render_explicit(group, &state, self.window, self.cx)
+                    })
+                    .map(IntoElement::into_any_element)
+                    .collect();
+            } else if let Some((source, row)) = node.source_turn.as_ref().zip(row) {
+                let events = row.events();
+                let request = Some(source.request_id.as_str());
+                let live = row.session.status == SessionStatus::Running
+                    && events.last().and_then(|event| event.request_id.as_deref()) == request;
+                let mut remaining = events;
+                while let Some((event, rest)) = remaining.split_first() {
+                    if event.request_id.as_deref() == request {
+                        if let Some(run) = process::process_run(remaining) {
+                            remaining = &remaining[run.events.len()..];
+                            message.processes.push(
+                                process::render_events(
+                                    run,
+                                    live,
+                                    remaining.is_empty(),
+                                    &state,
+                                    self.window,
+                                    self.cx,
+                                )
+                                .into_any_element(),
+                            );
+                            continue;
+                        }
+                    }
+                    remaining = rest;
+                }
+            }
+        }
+
+        div()
+            .id(path)
+            .debug_selector(|| "plugin-node:chat-message".into())
+            .child(message.render(self.cx))
+            .into_any_element()
+    }
+}

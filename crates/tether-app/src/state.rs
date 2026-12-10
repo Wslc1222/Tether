@@ -1,4 +1,7 @@
-use std::{cell::Cell, collections::BTreeMap};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use tether_core::{
     is_brain_prompt_sender, ImageAttachment, PendingApproval, PendingUserQuestion, QueuedPrompt,
@@ -138,6 +141,20 @@ pub(crate) struct SessionTimeline {
     last_visit: u64,
 }
 
+impl Timeline {
+    fn load(runtime: &TetherRuntime, session_id: &str) -> Result<Self, RuntimeError> {
+        let events = runtime.list_session_events(session_id)?;
+        let mut timeline = Self {
+            snapshot_tail: events.last().map(|event| event.id.clone()),
+            ..Self::default()
+        };
+        for event in events {
+            timeline.merge(event);
+        }
+        Ok(timeline)
+    }
+}
+
 impl SessionTimeline {
     fn new(session: Session) -> Self {
         Self {
@@ -171,6 +188,7 @@ pub(crate) struct ConsoleState {
     pub(crate) runner_brands: BTreeMap<String, RunnerBrand>,
     pub(crate) detecting: bool,
     selected_session: Option<String>,
+    referenced_sessions: BTreeSet<String>,
     visit: u64,
 }
 
@@ -277,13 +295,7 @@ impl ConsoleState {
         };
         let row = &mut self.sessions[index];
         if row.timeline.is_none() {
-            let mut timeline = Timeline::default();
-            let events = runtime.list_session_events(id)?;
-            timeline.snapshot_tail = events.last().map(|event| event.id.clone());
-            for event in events {
-                timeline.merge(event);
-            }
-            row.timeline = Some(timeline);
+            row.timeline = Some(Timeline::load(runtime, id)?);
         }
         self.selected_session = Some(id.into());
         self.visit += 1;
@@ -293,6 +305,34 @@ impl ConsoleState {
         Ok(unread)
     }
 
+    pub(crate) fn prepare_referenced_timelines(
+        &mut self,
+        runtime: &TetherRuntime,
+        mut sessions: BTreeSet<String>,
+    ) {
+        sessions.retain(|id| self.sessions.iter().any(|row| &row.session.id == id));
+        if self.referenced_sessions == sessions {
+            return;
+        }
+        for row in &mut self.sessions {
+            if sessions.contains(&row.session.id)
+                && !self.referenced_sessions.contains(&row.session.id)
+            {
+                if row.timeline.is_none() {
+                    row.timeline = Timeline::load(runtime, &row.session.id)
+                        .map_err(|error| {
+                            eprintln!("加载插件引用的会话 {} 失败：{error}", row.session.id)
+                        })
+                        .ok();
+                }
+                self.visit += 1;
+                row.last_visit = self.visit;
+            }
+        }
+        self.referenced_sessions = sessions;
+        self.trim_timelines();
+    }
+
     fn trim_timelines(&mut self) {
         let mut recent: Vec<_> = self
             .sessions
@@ -300,6 +340,7 @@ impl ConsoleState {
             .filter(|row| {
                 row.timeline.is_some()
                     && self.selected_session.as_ref() != Some(&row.session.id)
+                    && !self.referenced_sessions.contains(&row.session.id)
                     && row.session.status != SessionStatus::Running
                     && row.pending_question.is_none()
                     && row.pending_approval.is_none()
@@ -437,7 +478,18 @@ impl ConsoleState {
                     return Ok(changed);
                 }
             }
+            RuntimeEvent::SessionUnreadUpdated { session_id, unread } => {
+                if let Some(row) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|row| row.session.id == session_id && row.session.unread != unread)
+                {
+                    row.session.unread = unread;
+                    return Ok(true);
+                }
+            }
             RuntimeEvent::SessionDeleted(id) => {
+                self.referenced_sessions.remove(&id);
                 let count = self.sessions.len();
                 self.sessions.retain(|row| row.session.id != id);
                 if self.selected_session.as_deref() == Some(&id) {
@@ -536,10 +588,12 @@ impl ConsoleState {
                         row.session.updated_at_ms = updated_at.max(event.timestamp_ms);
                     }
                     row.session.unread = !(visible && app_active);
+                    let referenced = self.referenced_sessions.contains(&event.session_id);
                     if let Some(timeline) = &mut row.timeline {
                         timeline.append(event);
                     }
                     return Ok(visible
+                        || referenced
                         || row.session.unread != unread
                         || row.session.updated_at_ms != updated_at
                         || row.session.has_brain_prompt != brain_prompt);

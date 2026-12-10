@@ -8,24 +8,19 @@ mod tests;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use gpui_kit::{
-    assets::IconNamed,
     base::{
-        animation::cubic_bezier,
         h_flex,
         input::Paste,
-        motion::{transition, MotionReveal, Transition},
-        v_flex, ElementExt, SelectableText, StyledExt,
+        motion::{transition, Transition},
+        v_flex, ElementExt, StyledExt,
     },
     component::{
         button::{Button, ButtonCustomVariant, ButtonVariants},
-        input::{
-            Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState,
-        },
+        input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, TextareaState},
         label::Label,
         menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
         popover::Popover,
@@ -36,8 +31,8 @@ use gpui_kit::{
     *,
 };
 use tether_core::{
-    is_local_prompt_sender, FollowUpMode, FollowUpOutcome, ImageAttachment, QueuedPrompt,
-    RunnerInfo, Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus,
+    FollowUpMode, FollowUpOutcome, QueuedPrompt, RunnerInfo, Session, SessionEvent,
+    SessionEventKind, SessionOrigin, SessionStatus,
 };
 
 use crate::{
@@ -47,9 +42,14 @@ use crate::{
     terminal,
 };
 
-use self::minimap::SessionViewport;
-
 use super::{
+    chat::{
+        composer,
+        message::attachment_thumbnail,
+        minimap::{ChatMinimapEntry, Jump},
+        process::{self, process_run},
+        timeline::{timeline_content, ChatViewport, Timeline, TimelineItem, TimelineMeasure},
+    },
     icon_button,
     motion::{quiet_button, running_dot, HOVER},
     new_session::missing_composer_requirement,
@@ -58,14 +58,11 @@ use super::{
     slash_composer::SlashAction,
     status_dot,
     toast::ToastKind,
-    RightPanelMode, TetherWindow, View, CHROME_TOP, PLUGIN_PANEL_WIDTH, RAIL_WIDTH, READING_WIDTH,
-    SIDEBAR_WIDTH,
+    TetherWindow, View, CHROME_TOP, SIDEBAR_WIDTH,
 };
 
 const WORKSPACE_SESSION_PAGE: usize = 5;
 const SESSION_TURN_PAGE: usize = 5;
-const PROMPT_PREVIEW_LINES: usize = 4;
-const PROMPT_PREVIEW_CHARS: usize = 240;
 const TITLE_MARQUEE_INITIAL_PAUSE: f32 = 0.35;
 const TITLE_MARQUEE_END_PAUSE: f32 = 0.9;
 const TITLE_MARQUEE_SPEED: f32 = 36.;
@@ -1169,7 +1166,7 @@ impl TetherWindow {
         super::model_picker::runner_icon(&self.state, runner_id, size, cx)
     }
 
-    fn brain_badge_icon(size: Pixels, cx: &App) -> AnyElement {
+    pub(super) fn brain_badge_icon(size: Pixels, cx: &App) -> AnyElement {
         Icon::new(AppIcon::Brain)
             .size(size)
             .flex_shrink_0()
@@ -1331,7 +1328,7 @@ impl TetherWindow {
             self.session_viewports
                 .entry(id.clone())
                 .or_insert_with(|| {
-                    SessionViewport::new(
+                    ChatViewport::new(
                         self.session_reading_anchors
                             .get(id)
                             .cloned()
@@ -1343,11 +1340,6 @@ impl TetherWindow {
         let Some(id) = self.composer_id().filter(|_| self.runtime.is_some()) else {
             return self.empty_console(cx);
         };
-        let timeline_scroll = viewport
-            .as_ref()
-            .map_or_else(ScrollHandle::new, |viewport| {
-                viewport.timeline_scroll.clone()
-            });
         let row = self.state.active();
         let session = row.map(|row| &row.session);
         let runner = self.composer_runner(id);
@@ -1404,11 +1396,18 @@ impl TetherWindow {
         );
         let total_turns = starts.len();
         let show_minimap = total_turns >= 2;
-        let (visible_turns, target_turn, tail_padding) = viewport
-            .as_ref()
-            .map_or((visible_turns, None, px(0.)), |viewport| {
-                viewport.prepare(all_events, starts, visible_turns)
-            });
+        let (visible_turns, target_turn, tail_padding) =
+            viewport
+                .as_ref()
+                .map_or((visible_turns, None, px(0.)), |viewport| {
+                    viewport.prepare(
+                        starts
+                            .iter()
+                            .map(|&start| Some(all_events[start].id.as_str())),
+                        visible_turns,
+                        true,
+                    )
+                });
         let (events, earlier_turns) = recent_session_events(all_events, starts, visible_turns);
         let mut turn_starts = starts[earlier_turns..].iter().copied().peekable();
         let first_event = all_events.len() - events.len();
@@ -1417,15 +1416,25 @@ impl TetherWindow {
         let latest_request = events.last().and_then(|event| event.request_id.as_deref());
         let mut items = Vec::new();
         let message_menu = std::rc::Rc::new(self.plugin_menu_entries(true));
+        let expanded = |key: &str| self.expanded_events.contains_key(key);
+        let view = cx.weak_entity();
+        let disclosures = process::DisclosureState {
+            scope: "",
+            expanded: &expanded,
+            toggle: std::rc::Rc::new(move |key, cx| {
+                let _ = view.update(cx, |view, cx| view.toggle_event(key, cx));
+            }),
+        };
         let mut remaining = events;
         while let Some((event, rest)) = remaining.split_first() {
             let index = events.len() - remaining.len();
             if turn_starts.next_if_eq(&(first_event + index)).is_some() {
                 // 连续的思考与工具调用可能合并成一个时间线条目。
-                turn_children.push((
-                    event.id.clone(),
-                    items.len() + usize::from(earlier_turns > 0),
-                ));
+                turn_children.push(TimelineItem {
+                    id: event.id.clone(),
+                    index: earlier_turns + turn_children.len(),
+                    child: items.len() + usize::from(earlier_turns > 0),
+                });
             }
             if index == 0
                 || events[index - 1].request_id != event.request_id
@@ -1442,22 +1451,10 @@ impl TetherWindow {
             let item = if let Some(run) = process_run(remaining) {
                 remaining = &remaining[run.events.len()..];
                 let at_tail = remaining.is_empty();
-                if run.events.len() == 1 && run.thought_count == 1 {
-                    self.process_item(event, live, at_tail, false, window, cx)
-                } else {
-                    self.process_group(run, live, at_tail, window, cx)
-                }
+                process::render_events(run, live, at_tail, &disclosures, window, cx)
             } else {
                 remaining = rest;
-                self.event(
-                    event,
-                    EventPosition {
-                        first: index == 0,
-                        has_reply,
-                    },
-                    workspace,
-                    cx,
-                )
+                self.chat_event(event, index == 0, has_reply, workspace, cx)
             };
             let item = if let Some(request) = event.request_id.as_deref().filter(|request| {
                 remaining
@@ -1606,7 +1603,7 @@ impl TetherWindow {
                                     .child(Icon::new(AppIcon::Image).size(px(16.)))
                                     .into_any_element()
                             });
-                            self.attachment_thumbnail(key, fallback, cx)
+                            attachment_thumbnail(&self.thumbnails, key, fallback, cx)
                         })
                         .child(
                             div().absolute().top(px(2.)).right(px(2.)).child(
@@ -1629,90 +1626,133 @@ impl TetherWindow {
                         )
                 }))
         });
-        let timeline_content = v_flex()
-            .w_full()
-            .max_w(px(READING_WIDTH))
-            .mx_auto()
-            .when(earlier_turns > 0, |timeline| {
+        let header = (earlier_turns > 0)
+            .then(|| {
                 let session_id = id.to_owned();
-                timeline.child(
-                    Button::new("timeline-load-earlier")
-                        .ghost()
-                        .small()
-                        .self_center()
-                        .mb_3()
-                        .text_color(palette.text_secondary)
-                        .label(format!("加载更早的对话（剩余 {earlier_turns} 轮）"))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.session_turn_limits
-                                .insert(session_id.clone(), visible_turns + SESSION_TURN_PAGE);
-                            if let Some(viewport) = view.session_viewports.get(&session_id) {
-                                viewport.browse_history();
-                            }
-                            cx.notify();
-                        })),
-                )
+                Button::new("timeline-load-earlier")
+                    .ghost()
+                    .small()
+                    .self_center()
+                    .mb_3()
+                    .text_color(palette.text_secondary)
+                    .label(format!("加载更早的对话（剩余 {earlier_turns} 轮）"))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.session_turn_limits
+                            .insert(session_id.clone(), visible_turns + SESSION_TURN_PAGE);
+                        if let Some(viewport) = view.session_viewports.get(&session_id) {
+                            viewport.browse_history();
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
             })
-            .children(items)
-            .when(show_thinking, |timeline| {
-                timeline.child(
-                    h_flex()
-                        .debug_selector(|| "timeline-thinking".into())
-                        .mt_3()
-                        .items_center()
-                        .gap_2()
-                        .child(running_dot(palette.accent, cx))
-                        .child(
-                            Label::new("正在思考…")
-                                .text_sm()
-                                .text_color(palette.text_secondary),
-                        ),
-                )
+            .into_iter()
+            .collect();
+        let footer = show_thinking
+            .then(|| {
+                h_flex()
+                    .debug_selector(|| "timeline-thinking".into())
+                    .mt_3()
+                    .items_center()
+                    .gap_2()
+                    .child(running_dot(palette.accent, cx))
+                    .child(
+                        Label::new("正在思考…")
+                            .text_sm()
+                            .text_color(palette.text_secondary),
+                    )
+                    .into_any_element()
             })
-            .children(row.and_then(|row| row.save_error.as_ref()).map(|error| {
+            .into_iter()
+            .chain(row.and_then(|row| row.save_error.as_ref()).map(|error| {
                 Label::new(format!("保存结果失败：{error}"))
                     .mt_3()
                     .text_sm()
                     .text_color(cx.theme().danger)
+                    .into_any_element()
             }))
-            .child(div().pt_4().child(div().h(tail_padding)));
-        let timeline_content =
-            timeline_content.when_some(viewport.as_ref(), |timeline, viewport| {
-                viewport.measure_timeline(
-                    timeline,
-                    turn_children,
-                    earlier_turns..total_turns,
-                    target_turn,
-                    id,
-                    cx,
-                )
+            .collect();
+        let viewport = viewport.unwrap_or_else(|| ChatViewport::new(ReadingAnchor::Latest));
+        let content = timeline_content(header, items, footer, None, px(0.), tail_padding);
+        let content = viewport.measure(
+            content,
+            TimelineMeasure {
+                items: turn_children,
+                target: target_turn,
+                keep_position: false,
+                on_anchor: Some(std::rc::Rc::new({
+                    let id = id.to_owned();
+                    let view = cx.weak_entity();
+                    move |anchor, viewport, cx| {
+                        let _ = view.update(cx, |view, cx| {
+                            if view.composer_id() == Some(id.as_str())
+                                && view
+                                    .session_viewports
+                                    .get(&id)
+                                    .is_some_and(|current| current.same_viewport(viewport))
+                                && view.state.active().is_some_and(|row| !row.session.unread)
+                            {
+                                view.record_session_reading_anchor(&id, anchor, cx);
+                            }
+                        });
+                    }
+                })),
+            },
+            cx,
+        );
+        let rail = show_minimap.then(|| {
+            let turns = minimap_items
+                .iter()
+                .zip(starts)
+                .map(|(item, &start)| ChatMinimapEntry {
+                    id: &all_events[start].id,
+                    preview: &item.preview,
+                    source: Some(if item.from_brain {
+                        "大脑指令"
+                    } else {
+                        "你"
+                    }),
+                    accent: item.from_brain,
+                    loaded: item.index >= earlier_turns,
+                    can_load: true,
+                    substantial: item.substantial,
+                });
+            let session_id = id.to_owned();
+            let view = cx.weak_entity();
+            let jump: Jump = std::rc::Rc::new(move |index, turn_id, loaded, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    if view.composer_id() != Some(session_id.as_str()) {
+                        return;
+                    }
+                    let Some(viewport) = view.session_viewports.get(&session_id) else {
+                        return;
+                    };
+                    if !loaded {
+                        let limit = view
+                            .session_turn_limits
+                            .entry(session_id.clone())
+                            .or_default();
+                        *limit = (*limit).max(total_turns - index);
+                    }
+                    let anchor = viewport.jump(index, turn_id, index + 1 == total_turns);
+                    view.record_session_reading_anchor(&session_id, anchor, cx);
+                    cx.notify();
+                });
             });
-        let minimap = viewport.as_ref().filter(|_| show_minimap);
+            viewport.rail(id, turns, jump, window, cx)
+        });
+        let timeline = Timeline {
+            id: format!("timeline:{id}").into(),
+            selector: "timeline",
+            viewport,
+            focus: Some(self.timeline_focus.clone()),
+            content,
+            rail,
+            sync_embeds: true,
+        }
+        .render(cx);
         let view = cx.entity().downgrade();
         let toast = self.toast_element(false, window, cx);
-        let composer_gutter = if self.effective_right_panel_mode(window) == RightPanelMode::Docked
-            && self.plugin_panel_visible(window)
-        {
-            let main_width =
-                window.viewport_size().width - px(RAIL_WIDTH + SIDEBAR_WIDTH + PLUGIN_PANEL_WIDTH);
-            // 停靠后的窄主区优先给同一行的工作区和发送控件保留空间。
-            ((main_width - px(232.)) / 2.).clamp(px(10.), px(24.))
-        } else {
-            px(24.)
-        };
-        let timeline = v_flex().relative().flex_1().min_h_0();
-        #[cfg(target_os = "macos")]
-        let timeline = timeline.child({
-            let host = self.embed_webviews.clone();
-            let scroll = timeline_scroll.clone();
-            gpui_kit::canvas(
-                |_, _, _| (),
-                move |_, (), _, _| {
-                    host.borrow_mut().set_viewport(scroll.bounds());
-                },
-            )
-            .absolute()
-        });
         v_flex()
             .flex_1()
             .min_h_0()
@@ -1731,187 +1771,118 @@ impl TetherWindow {
                     );
                 }
             }))
+            .child(timeline)
             .child(
-                timeline
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("timeline:{id}")))
-                            .track_focus(&self.timeline_focus)
-                            .debug_selector(|| "timeline".into())
-                            .flex_1()
-                            .min_h_0()
-                            .px_6()
-                            .when(show_minimap, |timeline| timeline.pl(px(36.)))
-                            .pt_5()
-                            .overflow_y_scroll()
-                            .track_scroll(&timeline_scroll)
-                            .child(timeline_content),
-                    )
-                    .children(minimap.map(|viewport| {
-                        let turns = minimap_items
-                            .iter()
-                            .zip(starts.iter().map(|&start| all_events[start].id.as_str()));
-                        viewport.rail(id, turns, earlier_turns, palette, window, cx)
-                    })),
-            )
-            .child(
-                v_flex()
-                    .px(composer_gutter)
-                    .pb(px(28.))
-                    .flex_shrink_0()
-                    .max_h_full()
-                    .children(
-                        row.and_then(|row| row.pending_question.as_ref())
-                            .map(|question| self.question_card(question, palette, cx)),
-                    )
-                    .children(
-                        row.filter(|row| !row.queued.is_empty())
-                            .map(|row| Self::queued_prompts(id, &row.queued, running, palette, cx)),
-                    )
-                    .children(
-                        row.and_then(|row| row.pending_approval.as_ref())
-                            .map(|approval| self.approval_card(approval, palette, cx)),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .flex_shrink_0()
-                            .child(
-                                v_flex()
-                                    .debug_selector(|| "composer".into())
-                                    .w_full()
-                                    .max_w(px(READING_WIDTH))
-                                    .min_h(px(48.))
-                                    .mx_auto()
-                                    .pb(px(5.))
-                                    .rounded(px(13.))
-                                    .border_1()
-                                    .border_color(if focused {
-                                        palette.accent
-                                    } else {
-                                        palette.control_border
-                                    })
-                                    .bg(palette.surface_bg)
-                                    .when(!cx.theme().is_dark(), |el| el.shadow_sm())
-                                    .capture_action(cx.listener(
-                                        |view, action: &Enter, window, cx| {
-                                            if !action.secondary && !action.shift {
-                                                view.slash_action(SlashAction::Accept, window, cx);
-                                            }
-                                        },
-                                    ))
-                                    .capture_action(cx.listener(
-                                        |view, _: &IndentInline, window, cx| {
-                                            view.slash_action(SlashAction::Accept, window, cx);
-                                        },
-                                    ))
-                                    .capture_action(cx.listener(|view, _: &MoveUp, window, cx| {
-                                        view.slash_action(SlashAction::MoveUp, window, cx);
-                                    }))
-                                    .capture_action(cx.listener(
-                                        |view, _: &MoveDown, window, cx| {
-                                            view.slash_action(SlashAction::MoveDown, window, cx);
-                                        },
-                                    ))
-                                    .capture_action(cx.listener(|view, _: &Escape, window, cx| {
-                                        view.slash_action(SlashAction::Dismiss, window, cx);
-                                    }))
-                                    .on_action(|action: &Enter, _, cx| {
-                                        if !action.secondary && !action.shift {
-                                            // Textarea 已发出提交事件，消费按键以避免系统再插入换行。
+                composer::Dock {
+                    question: row
+                        .and_then(|row| row.pending_question.as_ref())
+                        .map(|question| self.question_card(question, palette, cx)),
+                    switcher: None,
+                    queue: row
+                        .filter(|row| !row.queued.is_empty())
+                        .map(|row| Self::queued_prompts(id, &row.queued, running, palette, cx)),
+                    approval: row
+                        .and_then(|row| row.pending_approval.as_ref())
+                        .map(|approval| self.approval_card(approval, palette, cx)),
+                    frame: div()
+                        .relative()
+                        .w_full()
+                        .flex_shrink_0()
+                        .child(
+                            composer::frame(focused, palette, cx)
+                                .capture_action(cx.listener(|view, action: &Enter, window, cx| {
+                                    if !action.secondary && !action.shift {
+                                        view.slash_action(SlashAction::Accept, window, cx);
+                                    }
+                                }))
+                                .capture_action(cx.listener(
+                                    |view, _: &IndentInline, window, cx| {
+                                        view.slash_action(SlashAction::Accept, window, cx);
+                                    },
+                                ))
+                                .capture_action(cx.listener(|view, _: &MoveUp, window, cx| {
+                                    view.slash_action(SlashAction::MoveUp, window, cx);
+                                }))
+                                .capture_action(cx.listener(|view, _: &MoveDown, window, cx| {
+                                    view.slash_action(SlashAction::MoveDown, window, cx);
+                                }))
+                                .capture_action(cx.listener(|view, _: &Escape, window, cx| {
+                                    view.slash_action(SlashAction::Dismiss, window, cx);
+                                }))
+                                .on_action(|action: &Enter, _, cx| {
+                                    if !action.secondary && !action.shift {
+                                        // Textarea 已发出提交事件，消费按键以避免系统再插入换行。
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .capture_action({
+                                    let session_id = id.to_owned();
+                                    move |_: &Paste, window, cx| {
+                                        let sources = attachments::from_clipboard(cx);
+                                        if !sources.is_empty()
+                                            && view
+                                                .update(cx, |view, cx| {
+                                                    view.import_images(
+                                                        session_id.clone(),
+                                                        sources,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })
+                                                .is_ok()
+                                        {
                                             cx.stop_propagation();
                                         }
-                                    })
-                                    .capture_action({
-                                        let session_id = id.to_owned();
-                                        move |_: &Paste, window, cx| {
-                                            let sources = attachments::from_clipboard(cx);
-                                            if !sources.is_empty()
-                                                && view
-                                                    .update(cx, |view, cx| {
-                                                        view.import_images(
-                                                            session_id.clone(),
-                                                            sources,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    })
-                                                    .is_ok()
-                                            {
-                                                cx.stop_propagation();
-                                            }
-                                        }
-                                    })
-                                    .children(thumbnails)
-                                    .child(
-                                        div()
-                                            .px(px(10.))
-                                            .pt(px(9.))
-                                            .pb(px(4.))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|view, _, window, cx| {
-                                                    view.focus_composer(window, cx);
-                                                }),
-                                            )
-                                            .child(
-                                                Textarea::new(input)
-                                                    .appearance(false)
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .aria_label("输入消息"),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .px(px(10.))
-                                            .child(
-                                                h_flex()
-                                                    .min_w_0()
-                                                    .gap_1()
-                                                    .child(attach.flex_shrink_0())
-                                                    .children(
-                                                        session
-                                                            .is_none()
-                                                            .then(|| {
-                                                                self.composer_workspace(id, cx)
-                                                            })
-                                                            .flatten(),
-                                                    ),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .min_w_0()
-                                                    .gap_1()
-                                                    .child(
-                                                        self.composer_options(
-                                                            id, session, runner, cx,
-                                                        ),
-                                                    )
-                                                    .children(extra_actions.into_iter().flatten())
-                                                    .child(send.flex_shrink_0().debug_selector(
-                                                        || "composer-action".into(),
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                            .children(self.slash_popup(window, cx)),
-                    )
-                    .children(self.composer_footer(cx))
-                    .relative()
-                    .children(toast.map(|toast| {
-                        div()
-                            .absolute()
-                            .right(px(21.))
-                            .bottom_full()
-                            .mb_6()
-                            .child(toast)
-                    })),
+                                    }
+                                })
+                                .children(thumbnails)
+                                .child(
+                                    composer::editor_field()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|view, _, window, cx| {
+                                                view.focus_composer(window, cx);
+                                            }),
+                                        )
+                                        .child(composer::editor(input)),
+                                )
+                                .child(composer::toolbar(
+                                    h_flex()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(attach.flex_shrink_0())
+                                        .children(
+                                            session
+                                                .is_none()
+                                                .then(|| self.composer_workspace(id, cx))
+                                                .flatten(),
+                                        ),
+                                    h_flex()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(self.composer_options(id, session, runner, cx))
+                                        .children(extra_actions.into_iter().flatten())
+                                        .child(
+                                            send.flex_shrink_0()
+                                                .debug_selector(|| "composer-action".into()),
+                                        ),
+                                )),
+                        )
+                        .children(self.slash_popup(window, cx)),
+                    footer: self.composer_footer(cx).map(IntoElement::into_any_element),
+                }
+                .render(
+                    SharedString::from(format!("composer-dock:{id}")),
+                    window.viewport_size().height,
+                )
+                .children(toast.map(|toast| {
+                    div()
+                        .absolute()
+                        .right(px(21.))
+                        .bottom_full()
+                        .mb_6()
+                        .child(toast)
+                })),
             )
     }
 
@@ -1923,101 +1894,56 @@ impl TetherWindow {
         cx: &Context<Self>,
     ) -> Div {
         let session_id = SharedString::from(session_id.to_owned());
-        v_flex()
-            .debug_selector(|| "composer-queue".into())
-            .flex_shrink_0()
-            .w_full()
-            .max_w(px(READING_WIDTH))
-            .mx_auto()
-            .mb_2()
-            .px(px(10.))
-            .py_1()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(palette.hairline)
-            .bg(palette.surface_bg)
-            .child(
-                h_flex()
-                    .h(px(24.))
-                    .justify_between()
-                    .child(
-                        Label::new("待发队列")
-                            .text_xs()
-                            .text_color(palette.text_secondary),
-                    )
-                    .children((!running).then(|| {
-                        let session_id = session_id.clone();
-                        Button::new("resume-queued-prompt")
-                            .ghost()
-                            .small()
-                            .h(px(22.))
-                            .label("发送下一条")
-                            .debug_selector(|| "resume-queued-prompt".into())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if let Some(runtime) = &view.runtime {
-                                    if let Err(error) = runtime.resume_queued_prompt(&session_id) {
-                                        view.toast(
-                                            ToastKind::Warning,
-                                            format!("待发消息发送失败：{error}"),
-                                            cx,
-                                        );
-                                    }
-                                }
-                            }))
-                    })),
+        let resume = (!running).then(|| {
+            let session_id = session_id.clone();
+            Button::new("resume-queued-prompt")
+                .ghost()
+                .small()
+                .h(px(22.))
+                .label("发送下一条")
+                .debug_selector(|| "resume-queued-prompt".into())
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if let Some(runtime) = &view.runtime {
+                        if let Err(error) = runtime.resume_queued_prompt(&session_id) {
+                            view.toast(
+                                ToastKind::Warning,
+                                format!("待发消息发送失败：{error}"),
+                                cx,
+                            );
+                        }
+                    }
+                }))
+        });
+        let rows = queued.iter().enumerate().map(|(index, prompt)| {
+            let summary = prompt
+                .text
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty());
+            let session_id = session_id.clone();
+            let queued_id = SharedString::from(prompt.id.clone());
+            let remove = composer::remove_queued_button(
+                &queued_id,
+                index,
+                format!("移除第 {} 条待发消息", index + 1),
             )
-            .child(
-                v_flex()
-                    .id("composer-queue-items")
-                    .max_h(px(96.))
-                    .overflow_y_scroll()
-                    .children(queued.iter().enumerate().map(|(index, prompt)| {
-                        let summary = prompt
-                            .text
-                            .lines()
-                            .map(str::trim)
-                            .find(|line| !line.is_empty());
-                        let session_id = session_id.clone();
-                        let queued_id = SharedString::from(prompt.id.clone());
-                        h_flex()
-                            .id(queued_id.clone())
-                            .h(px(24.))
-                            .gap_2()
-                            .child(
-                                Label::new(summary.unwrap_or("图片消息").to_owned())
-                                    .id("summary")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs(),
-                            )
-                            .children((!prompt.images.is_empty()).then(|| {
-                                Label::new(format!("{} 张图片", prompt.images.len()))
-                                    .id("image-count")
-                                    .text_xs()
-                                    .text_color(palette.text_secondary)
-                                    .flex_shrink_0()
-                            }))
-                            .child(
-                                icon_button(
-                                    SharedString::from(format!("remove-queued-prompt/{queued_id}")),
-                                    AppIcon::Close,
-                                    "移除待发消息",
-                                )
-                                .size(px(22.))
-                                .accessibility_label(format!("移除第 {} 条待发消息", index + 1))
-                                .debug_selector(move || format!("remove-queued-prompt:{index}"))
-                                .flex_shrink_0()
-                                .on_click(cx.listener(
-                                    move |view, _, _, _| {
-                                        if let Some(runtime) = &view.runtime {
-                                            runtime.remove_queued_prompt(&session_id, &queued_id);
-                                        }
-                                    },
-                                )),
-                            )
-                    })),
-            )
+            .on_click(cx.listener(move |view, _, _, _| {
+                if let Some(runtime) = &view.runtime {
+                    runtime.remove_queued_prompt(&session_id, &queued_id);
+                }
+            }));
+            composer::QueueRow {
+                id: &prompt.id,
+                target: None,
+                preview: summary.unwrap_or("图片消息"),
+                image_count: prompt.images.len() as u32,
+                paused_hint: None,
+                resume: None,
+                remove,
+            }
+            .render(palette)
+        });
+        composer::queue_bar("待发队列", resume, rows, palette)
     }
 
     pub(super) fn composer_runner(&self, id: &str) -> Option<&RunnerInfo> {
@@ -2193,10 +2119,21 @@ impl TetherWindow {
     }
 
     pub(super) fn open_terminal(&mut self, cx: &mut Context<Self>) {
-        let (Some(runtime), Some(row)) = (&self.runtime, self.state.active()) else {
+        let Some(id) = self.state.active().map(|row| row.session.id.clone()) else {
             return;
         };
-        let Some(command) = runtime.terminal_handoff_command(&row.session.id) else {
+        self.open_session_terminal(&id, cx);
+    }
+
+    pub(super) fn open_session_terminal(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        let Some(row) = self.state.sessions.iter().find(|row| row.session.id == id) else {
+            self.toast(ToastKind::Warning, "找不到终端对应的会话", cx);
+            return;
+        };
+        let Some(command) = runtime.terminal_handoff_command(id) else {
             let message = if row.session.external_session_id.is_some() {
                 "当前会话无法在系统终端接管"
             } else if row.session.status == SessionStatus::Running {
@@ -2220,601 +2157,7 @@ impl TetherWindow {
         .detach();
     }
 
-    fn event(
-        &self,
-        event: &SessionEvent,
-        position: EventPosition,
-        workspace: Option<&Path>,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let palette = Palette::current(cx);
-        let content = match &event.kind {
-            SessionEventKind::Prompt {
-                sender,
-                text,
-                images,
-            } => self
-                .prompt(&event.id, sender, text, images, workspace, cx)
-                .into_any_element(),
-            SessionEventKind::AssistantDelta { text } => {
-                Self::markdown(&event.id, text, workspace, cx)
-                    .when(!position.first, |el| el.mt(px(12.)))
-                    .into_any_element()
-            }
-            SessionEventKind::ThoughtDelta { .. } | SessionEventKind::ToolCall { .. } => {
-                unreachable!("思考与工具调用由过程组渲染")
-            }
-            SessionEventKind::Completed {
-                summary,
-                changed_files,
-            } => v_flex()
-                .when(!position.has_reply && !summary.trim().is_empty(), |el| {
-                    el.mt_3()
-                        .child(Self::markdown(&event.id, summary, workspace, cx))
-                })
-                .when(!changed_files.is_empty(), |el| {
-                    el.child(h_flex().mt(px(14.)).gap(px(8.)).flex_wrap().children(
-                        changed_files.iter().enumerate().map(|(index, path)| {
-                            let full = SharedString::from(path.clone());
-                            let context_path = full.clone();
-                            let click_path = full.clone();
-                            let click_workspace = workspace.map(PathBuf::from);
-                            let menu_workspace = click_workspace.clone();
-                            let name = Path::new(path)
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .unwrap_or(path);
-                            h_flex()
-                                .id(("changed-file", index))
-                                .debug_selector(|| format!("changed-file:{index}"))
-                                .gap_1p5()
-                                .max_w_full()
-                                .rounded(px(7.))
-                                .px(px(9.))
-                                .h(px(25.))
-                                .bg(palette.soft_bg)
-                                .cursor_pointer()
-                                .hover(|el| {
-                                    el.bg(palette.soft_bg.blend(palette.hover()))
-                                        .text_color(palette.text_primary)
-                                })
-                                .text_color(palette.text_secondary)
-                                .child(Icon::new(AppIcon::FileText).size(px(12.)))
-                                .child(
-                                    Label::new(name.to_owned())
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(11.))
-                                        .font_family(cx.theme().mono_font_family.clone()),
-                                )
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(full.clone()).build(window, cx)
-                                })
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    if let Some(path) = super::markdown::changed_file_target(
-                                        &click_path,
-                                        click_workspace.as_deref(),
-                                    ) {
-                                        view.open_conversation_file(path, None, cx);
-                                    } else {
-                                        view.toast(ToastKind::Warning, "找不到此文件", cx);
-                                    }
-                                }))
-                                .context_menu(move |menu, _, _| {
-                                    let path = super::markdown::changed_file_target(
-                                        &context_path,
-                                        menu_workspace.as_deref(),
-                                    );
-                                    menu.item(
-                                        PopupMenuItem::new("在 Finder 中显示")
-                                            .disabled(path.is_none())
-                                            .on_click(move |_, _, cx| {
-                                                if let Some(path) = &path {
-                                                    cx.reveal_path(path);
-                                                }
-                                            }),
-                                    )
-                                })
-                        }),
-                    ))
-                })
-                .into_any_element(),
-            SessionEventKind::Failed { message } => Label::new(format!("执行失败：{message}"))
-                .mt_3()
-                .text_sm()
-                .text_color(cx.theme().danger)
-                .into_any_element(),
-            SessionEventKind::Cancelled => Label::new("已停止")
-                .mt_3()
-                .text_sm()
-                .text_color(palette.text_secondary)
-                .into_any_element(),
-        };
-        div()
-            .id(SharedString::from(event.id.clone()))
-            .when(
-                matches!(event.kind, SessionEventKind::Prompt { .. }),
-                |el| {
-                    el.when(!position.first, |el| el.mt_4())
-                        .debug_selector(|| format!("turn-prompt:{}", event.id))
-                },
-            )
-            .child(content)
-    }
-
-    fn prompt(
-        &self,
-        id: &str,
-        sender: &str,
-        text: &str,
-        images: &[ImageAttachment],
-        workspace: Option<&Path>,
-        cx: &Context<Self>,
-    ) -> Div {
-        let palette = Palette::current(cx);
-        let local = is_local_prompt_sender(sender);
-        let has_text = !text.trim().is_empty();
-        let content = v_flex()
-            .min_w_0()
-            .gap_2()
-            .text_size(px(14.))
-            .line_height(px(19.))
-            .text_color(palette.text_body)
-            .when(local, |el| {
-                el.max_w(px(560.))
-                    .rounded(px(14.))
-                    .border_1()
-                    .border_color(palette.control_border)
-                    .bg(palette.soft_bg)
-                    .px(px(13.))
-                    .py(px(12.))
-                    .when(has_text, |el| {
-                        el.child(
-                            div()
-                                .debug_selector(|| "local-prompt-text".into())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|view, _, window, cx| {
-                                        view.timeline_focus.focus(window, cx);
-                                    }),
-                                )
-                                .child(SelectableText::new("local-prompt-text", text.to_owned())),
-                        )
-                    })
-            })
-            .when(!local, |el| {
-                let key = format!("prompt:{id}");
-                let expanded = self.expanded_events.contains_key(&key);
-                let excerpt = collapsed_prompt_excerpt(text);
-                let plugin = sender.strip_prefix("plugin:");
-                let source = match plugin {
-                    Some(id) => format!("插件 {id}"),
-                    None => self.bridge.display_name(sender).map_or_else(
-                        || {
-                            origin_label(&SessionOrigin::Brain {
-                                brain_id: sender.to_owned(),
-                            })
-                        },
-                        str::to_owned,
-                    ),
-                };
-                el.w_full()
-                    .relative()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(palette.hairline)
-                    .bg(palette.soft_bg)
-                    .pl_4()
-                    .pr_3()
-                    .py_3()
-                    .mb_4()
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(1.))
-                            .top(px(10.))
-                            .bottom(px(10.))
-                            .w(px(3.))
-                            .rounded_full()
-                            .bg(palette.brain_accent),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .min_h(px(24.))
-                            .when(plugin.is_none(), |row| {
-                                row.child(Self::brain_badge_icon(px(13.), cx))
-                            })
-                            .child(
-                                Label::new(source)
-                                    .text_size(px(12.))
-                                    .font_medium()
-                                    .min_w_0()
-                                    .truncate(),
-                            )
-                            .child(
-                                Label::new("指令")
-                                    .text_size(px(11.))
-                                    .text_color(palette.text_secondary)
-                                    .flex_shrink_0(),
-                            )
-                            .children(excerpt.map(|_| {
-                                Button::new("toggle-prompt")
-                                    .debug_selector(|| key.clone())
-                                    .ghost()
-                                    .ml_auto()
-                                    .h(px(24.))
-                                    .px_2()
-                                    .flex_shrink_0()
-                                    .toggled(expanded)
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_secondary)
-                                    .label(if expanded { "收起" } else { "展开全部" })
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.toggle_event(&key, cx);
-                                    }))
-                            })),
-                    )
-                    .when(has_text, |el| {
-                        if let Some(excerpt) = excerpt.filter(|_| !expanded) {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .line_clamp(PROMPT_PREVIEW_LINES)
-                                    .text_ellipsis()
-                                    .child(format!("{excerpt}…")),
-                            )
-                        } else {
-                            el.child(Self::markdown(id, text, workspace, cx))
-                        }
-                    })
-            })
-            .when(!images.is_empty(), |el| {
-                el.child(
-                    h_flex().flex_wrap().gap_2().children(
-                        images
-                            .iter()
-                            .enumerate()
-                            .map(|(index, image)| self.prompt_image(index, image, palette, cx)),
-                    ),
-                )
-            });
-        if local {
-            h_flex().w_full().justify_end().mb(px(6.)).child(
-                h_flex()
-                    .id("local-prompt")
-                    .group("local-prompt")
-                    .items_end()
-                    .min_w_0()
-                    .when(has_text, |row| {
-                        let text = text.to_owned();
-                        row.child(
-                            div()
-                                .id("local-prompt-actions")
-                                .flex_shrink_0()
-                                .mr_1()
-                                .invisible()
-                                .group_hover("local-prompt", |style| style.visible())
-                                .child(
-                                    icon_button("copy-local-prompt", AppIcon::Copy, "复制消息")
-                                        .size(px(22.))
-                                        .text_color(palette.text_secondary)
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                text.clone(),
-                                            ));
-                                            view.toast(ToastKind::Success, "已复制消息", cx);
-                                        })),
-                                ),
-                        )
-                    })
-                    .child(content),
-            )
-        } else {
-            content
-        }
-    }
-
-    fn attachment_thumbnail(
-        &self,
-        key: ThumbnailKey,
-        fallback: Option<AnyElement>,
-        cx: &Context<Self>,
-    ) -> Div {
-        let cache = self.thumbnails.clone();
-        let view = cx.weak_entity();
-        div()
-            .relative()
-            .when(
-                fallback.is_none() || key.size == ThumbnailSize::Composer,
-                |image| image.size_full().bg(Palette::current(cx).inset_bg),
-            )
-            .children(fallback)
-            .child(
-                canvas(
-                    move |bounds, window, cx| {
-                        if !window.content_mask().bounds.intersects(&bounds) {
-                            return None;
-                        }
-                        let mut thumbnails = cache.borrow_mut();
-                        if thumbnails.request(&key, Instant::now()) {
-                            let renderer = cx.svg_renderer();
-                            let source = key.clone();
-                            let load = cx.background_executor().spawn(async move {
-                                attachments::load_thumbnail(&source, renderer)
-                            });
-                            let key = key.clone();
-                            let cache = cache.clone();
-                            let view = view.clone();
-                            window
-                                .spawn(cx, async move |cx| {
-                                    let image = load.await;
-                                    let failed = image.is_none();
-                                    let _ = cx.update(|window, cx| {
-                                        let mut cache = cache.borrow_mut();
-                                        for image in
-                                            cache.insert(key.clone(), image, Instant::now())
-                                        {
-                                            image.drop_from_window(window);
-                                        }
-                                        if cache.is_visible(&key) {
-                                            if let Some(view) = view.upgrade() {
-                                                cx.notify(view.entity_id());
-                                            }
-                                        }
-                                    });
-                                    if failed {
-                                        cx.background_executor()
-                                            .timer(attachments::THUMBNAIL_RETRY)
-                                            .await;
-                                        let _ = cx.update(|_, cx| {
-                                            if cache.borrow().is_visible(&key) {
-                                                if let Some(view) = view.upgrade() {
-                                                    cx.notify(view.entity_id());
-                                                }
-                                            }
-                                        });
-                                    }
-                                })
-                                .detach();
-                        }
-                        thumbnails.image(&key)
-                    },
-                    |bounds, image, window, cx| {
-                        if let Some(image) = image {
-                            let animated = image.animated()
-                                && window.is_window_active()
-                                && !cx.reduce_motion();
-                            let (frame, index) = image.frame(animated);
-                            let fitted = ObjectFit::Cover.get_bounds(bounds, frame.size(index));
-                            let _ = window.paint_image(
-                                bounds,
-                                fitted,
-                                Corners::all(px(8.)),
-                                frame,
-                                index,
-                                false,
-                            );
-                            if animated {
-                                window.request_animation_frame();
-                            }
-                        }
-                    },
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            )
-    }
-
-    fn prompt_image(
-        &self,
-        index: usize,
-        image: &ImageAttachment,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let path = image.path.clone();
-        let name: SharedString = image
-            .name
-            .clone()
-            .or_else(|| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .unwrap_or_else(|| "图片".into())
-            .into();
-        let key = ThumbnailKey {
-            path: path.clone(),
-            size: ThumbnailSize::Chat,
-        };
-        let failed = self.thumbnails.borrow().failed(&key);
-        let fallback = failed.then(|| {
-            h_flex()
-                .max_w(px(190.))
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded(px(6.))
-                .bg(palette.inset_bg)
-                .text_color(palette.text_secondary)
-                .text_sm()
-                .child(Icon::new(AppIcon::Image).size(px(14.)).flex_shrink_0())
-                .child(div().min_w_0().truncate().child(name.clone()))
-                .into_any_element()
-        });
-        let (width, height) = key.size.pixels();
-        Button::new(("prompt-image", index))
-            .ghost()
-            .p_0()
-            .when_else(
-                failed,
-                |button| button.h_auto(),
-                |button| button.w(px(width as f32 / 2.)).h(px(height as f32 / 2.)),
-            )
-            .rounded(px(8.))
-            .overflow_hidden()
-            .accessibility_label(format!("打开图片 {name}"))
-            .child(self.attachment_thumbnail(key, fallback, cx))
-            .on_click(move |_, _, cx| {
-                if path.is_file() {
-                    cx.open_with_system(&path);
-                }
-            })
-            .into_any_element()
-    }
-
-    fn process_group(
-        &self,
-        run: ProcessRun<'_>,
-        live: bool,
-        at_tail: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let palette = Palette::current(cx);
-        let key = format!("process-group:{}", run.events[0].id);
-        let expanded = self.expanded_events.contains_key(&key);
-        let total = run.events.len();
-        let (icon, title, running) = process_group_header(&run, live, at_tail);
-        let (status, status_color) = if running {
-            ("执行中", palette.accent)
-        } else {
-            ("已完成", palette.status_ok)
-        };
-        let button =
-            Button::new("toggle-process-group")
-                .debug_selector(|| key.clone())
-                .w_full()
-                .h(px(27.))
-                .px(px(3.))
-                .rounded(px(4.))
-                .toggled(expanded)
-                .accessibility_label(format!("{title}，{status}"))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap(px(7.))
-                        .child(
-                            Icon::new(if expanded {
-                                AppIcon::ChevronDown
-                            } else {
-                                AppIcon::ChevronRight
-                            })
-                            .size(px(12.))
-                            .flex_shrink_0()
-                            .text_color(palette.text_secondary),
-                        )
-                        .child(Icon::new(icon).size(px(13.)).flex_shrink_0().text_color(
-                            if running {
-                                palette.accent
-                            } else {
-                                palette.text_secondary
-                            },
-                        ))
-                        .child(
-                            Label::new(title)
-                                .text_size(px(12.5))
-                                .min_w_0()
-                                .flex_1()
-                                .truncate(),
-                        )
-                        .child(
-                            Label::new(status)
-                                .text_size(px(11.))
-                                .flex_shrink_0()
-                                .text_color(status_color),
-                        ),
-                )
-                .on_click(cx.listener({
-                    let key = key.clone();
-                    move |view, _, _, cx| view.toggle_event(&key, cx)
-                }));
-        let button = quiet_button(
-            button,
-            SharedString::from(format!("disclosure-hover/{key}")),
-            (transparent_black(), palette.text_primary),
-            window,
-            cx,
-        );
-        v_flex()
-            .id(SharedString::from(key))
-            .child(button)
-            .when(expanded, |el| {
-                el.child(
-                    v_flex()
-                        .ml(px(20.))
-                        .my_1()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(palette.hairline)
-                        .bg(palette.soft_bg)
-                        .children(run.events.iter().enumerate().map(|(index, event)| {
-                            let last = index + 1 == total;
-                            self.process_item(event, live, last && at_tail, !last, window, cx)
-                        })),
-                )
-            })
-    }
-
-    fn process_item(
-        &self,
-        event: &SessionEvent,
-        live: bool,
-        at_tail: bool,
-        border: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let palette = Palette::current(cx);
-        let disclosure = match &event.kind {
-            SessionEventKind::ThoughtDelta { text } => Disclosure {
-                icon: AppIcon::Sparkles,
-                title: summary_line(text).unwrap_or("思考摘要"),
-                tool_name: None,
-                detail: text,
-                status: (
-                    if live && at_tail {
-                        "归纳中"
-                    } else {
-                        "已归纳"
-                    },
-                    palette.text_secondary,
-                ),
-                border,
-            },
-            SessionEventKind::ToolCall {
-                tool_name,
-                summary,
-                ok,
-            } => Disclosure {
-                icon: AppIcon::Wrench,
-                title: summary_line(summary)
-                    .filter(|line| line != tool_name)
-                    .unwrap_or_default(),
-                tool_name: Some(tool_name),
-                detail: summary,
-                status: match ok {
-                    Some(true) => ("已完成", palette.status_ok),
-                    Some(false) => ("失败", cx.theme().danger),
-                    None if live => ("执行中", palette.accent),
-                    None => ("已结束", palette.text_secondary),
-                },
-                border,
-            },
-            _ => unreachable!("过程条目仅包含思考或工具调用"),
-        };
-        div()
-            .id(SharedString::from(event.id.clone()))
-            .child(self.disclosure(&event.id, disclosure, window, cx))
-    }
-
-    fn toggle_event(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn toggle_event(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(session) = self.state.active() else {
             return;
         };
@@ -2824,242 +2167,6 @@ impl TetherWindow {
         }
         cx.notify();
     }
-
-    fn disclosure(
-        &self,
-        id: &str,
-        disclosure: Disclosure<'_>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let palette = Palette::current(cx);
-        let expanded = self.expanded_events.contains_key(id);
-        let has_detail = !disclosure.detail.trim().is_empty();
-        let progress = transition(
-            SharedString::from(format!("disclosure/{id}")),
-            if expanded { 1_f32 } else { 0. },
-            Transition::new(Duration::from_millis(160)).ease(cubic_bezier(0.2, 0.8, 0.2, 1.)),
-            window,
-            cx,
-        );
-        let title: SharedString = disclosure.title.to_owned().into();
-        let (status, status_color) = disclosure.status;
-        let label = match disclosure.tool_name {
-            Some(name) if !title.is_empty() => format!("{name}，{title}，{status}"),
-            Some(name) => format!("{name}，{status}"),
-            None => format!("{title}，{status}"),
-        };
-        let button = Button::new("disclosure")
-            .debug_selector(|| format!("disclosure:{id}"))
-            .w_full()
-            .h(px(27.))
-            .px(px(3.))
-            .rounded(px(4.))
-            .toggled(expanded)
-            .disabled(!has_detail)
-            .accessibility_label(label)
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(7.))
-                    .child(
-                        svg()
-                            .path(AppIcon::ChevronRight.path())
-                            .size(px(12.))
-                            .flex_shrink_0()
-                            .text_color(palette.text_secondary)
-                            .opacity(if has_detail { 1. } else { 0. })
-                            .with_transformation(Transformation::rotate(radians(
-                                std::f32::consts::FRAC_PI_2 * progress,
-                            ))),
-                    )
-                    .child(
-                        Icon::new(disclosure.icon)
-                            .size(px(13.))
-                            .text_color(palette.text_secondary),
-                    )
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap(px(7.))
-                            .text_size(px(12.5))
-                            .children(disclosure.tool_name.map(|name| {
-                                Label::new(name.to_owned())
-                                    .min_w_0()
-                                    .when(!title.is_empty(), |el| el.max_w(relative(0.5)))
-                                    .truncate()
-                                    .text_color(palette.tool_verb)
-                            }))
-                            .when(!title.is_empty(), |el| {
-                                el.child(
-                                    Label::new(title)
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .when(disclosure.tool_name.is_some(), |el| {
-                                            el.text_color(palette.text_secondary)
-                                        }),
-                                )
-                            }),
-                    )
-                    .child(
-                        Label::new(status)
-                            .text_size(px(11.))
-                            .flex_shrink_0()
-                            .text_color(status_color),
-                    ),
-            )
-            .on_click(cx.listener({
-                let id = id.to_owned();
-                move |view, _, _, cx| view.toggle_event(&id, cx)
-            }));
-        let button = quiet_button(
-            button,
-            SharedString::from(format!("disclosure-hover/{id}")),
-            (
-                transparent_black(),
-                palette
-                    .text_primary
-                    .blend(palette.text_secondary.opacity(0.20)),
-            ),
-            window,
-            cx,
-        );
-        v_flex()
-            .child(button)
-            .when(expanded || progress > 0., |el| {
-                el.child(MotionReveal::new(
-                    "details-reveal",
-                    progress,
-                    Label::new(disclosure.detail.to_owned())
-                        .w_full()
-                        .pl(px(34.))
-                        .pr_2()
-                        .pt_1()
-                        .pb_2()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .text_color(palette.text_secondary)
-                        .opacity(progress)
-                        .into_any_element(),
-                ))
-            })
-            .when(disclosure.border, |el| {
-                el.border_b_1().border_color(palette.hairline)
-            })
-    }
-}
-
-struct EventPosition {
-    first: bool,
-    has_reply: bool,
-}
-
-struct Disclosure<'a> {
-    icon: AppIcon,
-    title: &'a str,
-    tool_name: Option<&'a str>,
-    detail: &'a str,
-    status: (&'static str, Hsla),
-    border: bool,
-}
-
-struct ProcessRun<'a> {
-    events: &'a [SessionEvent],
-    thought_count: usize,
-    latest_running: Option<(&'a str, &'a str)>,
-}
-
-fn process_run(events: &[SessionEvent]) -> Option<ProcessRun<'_>> {
-    let request_id = events.first()?.request_id.as_ref();
-    let mut len = 0;
-    let mut thought_count = 0;
-    let mut latest_running = None;
-    for event in events {
-        if len > 0 && (request_id.is_none() || event.request_id.as_ref() != request_id) {
-            break;
-        }
-        match &event.kind {
-            SessionEventKind::ThoughtDelta { .. } => thought_count += 1,
-            SessionEventKind::ToolCall {
-                tool_name,
-                summary,
-                ok,
-            } => {
-                if ok.is_none() {
-                    latest_running = Some((tool_name.as_str(), summary.as_str()));
-                }
-            }
-            _ => break,
-        }
-        len += 1;
-    }
-    (len > 0).then_some(ProcessRun {
-        events: &events[..len],
-        thought_count,
-        latest_running,
-    })
-}
-
-fn process_group_header(
-    run: &ProcessRun<'_>,
-    live: bool,
-    at_tail: bool,
-) -> (AppIcon, String, bool) {
-    let step_title = |name: &str, summary: &str| {
-        summary_line(summary)
-            .filter(|line| *line != name)
-            .map_or_else(|| name.to_owned(), |line| format!("{name} {line}"))
-    };
-    if live {
-        if let Some((name, summary)) = run.latest_running {
-            return (
-                AppIcon::Wrench,
-                format!("正在执行 · {}", step_title(name, summary)),
-                true,
-            );
-        }
-        if let Some(SessionEventKind::ThoughtDelta { text }) = run
-            .events
-            .last()
-            .map(|event| &event.kind)
-            .filter(|_| at_tail)
-        {
-            let title = summary_line(text)
-                .map_or_else(|| "正在思考".into(), |line| format!("正在思考 · {line}"));
-            return (AppIcon::Sparkles, title, true);
-        }
-    }
-    let thought_count = run.thought_count;
-    let tool_count = run.events.len() - thought_count;
-    let (icon, title) = match run.events {
-        [SessionEvent {
-            kind: SessionEventKind::ToolCall {
-                tool_name, summary, ..
-            },
-            ..
-        }] => (AppIcon::Wrench, step_title(tool_name, summary)),
-        _ if tool_count == 0 => (AppIcon::Sparkles, format!("已归纳 {thought_count} 段思考")),
-        _ if thought_count == 0 => (AppIcon::Wrench, format!("已执行 {tool_count} 个步骤")),
-        _ => (AppIcon::Wrench, format!("已思考并执行 {tool_count} 个步骤")),
-    };
-    (icon, title, false)
-}
-
-fn collapsed_prompt_excerpt(text: &str) -> Option<&str> {
-    let text = text.trim_end();
-    let char_limit = text
-        .char_indices()
-        .nth(PROMPT_PREVIEW_CHARS)
-        .map_or(text.len(), |(index, _)| index);
-    let excerpt = &text[..char_limit];
-    let line_limit = excerpt
-        .match_indices('\n')
-        .nth(PROMPT_PREVIEW_LINES - 1)
-        .map_or(excerpt.len(), |(index, _)| index);
-    (line_limit < text.len()).then(|| excerpt[..line_limit].trim_end())
 }
 
 fn workspace_session_limit(limit: usize, selected_index: Option<usize>) -> usize {
@@ -3098,12 +2205,6 @@ fn recent_session_events<'a>(
     let earlier_turns = starts.len().saturating_sub(visible_turns);
     let start = starts.get(earlier_turns).copied().unwrap_or(events.len());
     (&events[start..], earlier_turns)
-}
-
-fn summary_line(text: &str) -> Option<&str> {
-    text.lines()
-        .map(|line| line.trim().trim_matches(['#', '*', '_', '`', ' ']))
-        .find(|line| !line.is_empty())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

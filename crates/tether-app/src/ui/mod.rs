@@ -1,6 +1,7 @@
 #[cfg(any(target_os = "macos", test))]
 mod brain_web;
 mod bridge;
+mod chat;
 mod markdown;
 mod model_picker;
 mod motion;
@@ -65,6 +66,7 @@ use crate::{
 
 use self::{
     bridge::BridgeState,
+    chat::timeline::ChatViewport,
     model_picker::{OpenModelPicker, PickerState},
     motion::quiet_button,
     new_session::{DraftOptions, SessionDraft},
@@ -72,9 +74,8 @@ use self::{
     plugin::{plugin_icon, OverlayTrigger, PluginsState},
     reading_position::{ReadingAnchor, SessionReadingAnchors},
     session::{
-        minimap::{SessionViewport, TurnMinimap},
-        question::SessionQuestionDraft,
-        SessionSortMode, WorkspaceSessionOrder,
+        minimap::TurnMinimap, question::SessionQuestionDraft, SessionSortMode,
+        WorkspaceSessionOrder,
     },
     settings::SettingsSection,
     toast::{Toast, ToastKind},
@@ -324,7 +325,7 @@ pub(crate) struct TetherWindow {
     expanded_events: HashMap<String, String>,
     turn_minimap: RefCell<TurnMinimap>,
     thumbnails: Rc<RefCell<crate::attachments::ThumbnailCache>>,
-    session_viewports: HashMap<String, SessionViewport>,
+    session_viewports: HashMap<String, ChatViewport>,
     session_reading_anchors: SessionReadingAnchors,
     reading_anchor_write: Option<Task<()>>,
     timeline_focus: FocusHandle,
@@ -1600,6 +1601,7 @@ impl Render for TetherWindow {
         let overlay_panel =
             show_panel && self.effective_right_panel_mode(window) == RightPanelMode::Overlay;
         self.set_overlay_open("plugin-right-panel", overlay_panel, cx);
+        self.sync_plugin_visibility(show_panel);
         let panel = show_panel.then(|| self.plugin_panel(window, cx));
         let popover = self.plugin_popover(window, cx);
         let header = match &self.view {
@@ -1623,7 +1625,6 @@ impl Render for TetherWindow {
             Some((false, card)) => (None, Some(deferred(card))),
             None => (None, None),
         };
-        self.sync_plugin_visibility(show_panel);
         let palette = Palette::current(cx);
         let (docked_panel, overlay_panel) = match panel {
             Some(panel) if overlay_panel => {

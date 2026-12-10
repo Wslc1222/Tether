@@ -733,16 +733,22 @@ class Store:
             )
         }
 
-    def group_session_ids(self, group_id: str) -> set[str]:
+    def active_group_session_ids(self, group_id: str) -> set[str]:
         return {
-            row["session_id"]
-            for row in self.connection.execute(
+            row["session_id"] for row in self.connection.execute(
                 """SELECT session_id FROM group_members WHERE group_id = ? AND session_id IS NOT NULL
                    UNION
-                   SELECT session_id FROM member_instances WHERE group_id = ? AND session_id IS NOT NULL
-                   UNION
-                   SELECT session_id FROM group_messages WHERE group_id = ? AND session_id IS NOT NULL""",
-                (group_id, group_id, group_id),
+                   SELECT session_id FROM member_instances WHERE group_id = ? AND session_id IS NOT NULL""",
+                (group_id, group_id),
+            )
+        }
+
+    def group_session_ids(self, group_id: str) -> set[str]:
+        return self.active_group_session_ids(group_id) | {
+            row["session_id"] for row in self.connection.execute(
+                """SELECT DISTINCT session_id FROM group_messages
+                   WHERE group_id = ? AND session_id IS NOT NULL""",
+                (group_id,),
             )
         }
 
@@ -958,74 +964,93 @@ class Store:
             params.extend(values)
         return self.connection.execute(sql, tuple(params)).fetchone()[0]
 
-    def list_old_topics(
-        self, group_id: str, topic_start_msg_id: int, *, limit: int | None = None,
-    ) -> tuple[list[dict[str, Any]], int]:
-        if topic_start_msg_id <= 0:
-            return [], 0
-        separators = self._many(
+    def topic_ranges(self, group: dict) -> list[dict[str, Any]]:
+        group_id = group["id"]
+        current_id = group["topic_start_msg_id"]
+        starts = self._many(
             """SELECT id, created_at_ms FROM group_messages
-               WHERE group_id = ? AND sender_type = 'system' AND id <= ?
-               ORDER BY id ASC""",
-            (group_id, topic_start_msg_id),
+               WHERE group_id = ? AND sender_type = 'system' AND sender_name = '系统' AND id <= ?
+               ORDER BY id""",
+            (group_id, current_id),
         )
-        if not separators:
-            return [], 0
-        first_id = separators[0]["id"]
-        has_initial = self._one(
-            """SELECT 1 FROM group_messages
-               WHERE group_id = ? AND id < ? AND sender_type != 'system' LIMIT 1""",
-            (group_id, first_id),
-        ) is not None
-        old_separators = [sep for sep in separators if sep["id"] < topic_start_msg_id]
-        raw: list[dict[str, Any]] = []
-        if has_initial:
-            raw.append({
-                "id": 0, "after_id": 0, "before_id": first_id,
-                "created_at_ms": None,
-            })
-        for idx, sep in enumerate(old_separators):
-            next_id = old_separators[idx + 1]["id"] if idx + 1 < len(old_separators) else topic_start_msg_id
-            raw.append({
-                "id": sep["id"], "after_id": sep["id"], "before_id": next_id,
-                "created_at_ms": sep["created_at_ms"],
-            })
-        for ordinal, topic in enumerate(raw, start=1):
-            topic["ordinal"] = ordinal
-        earlier_topics = max(0, len(raw) - limit) if limit is not None else 0
-        visible = raw[earlier_topics:]
-        for topic in visible:
-            row = self.connection.execute(
-                """SELECT count(*) AS message_count, max(created_at_ms) AS last_message_at_ms
-                   FROM group_messages
-                   WHERE group_id = ? AND id > ? AND id < ? AND sender_type != 'system'""",
-                (group_id, topic["after_id"], topic["before_id"]),
-            ).fetchone()
-            topic["message_count"] = row["message_count"]
-            topic["last_message_at_ms"] = row["last_message_at_ms"] or topic["created_at_ms"]
-        return visible, earlier_topics
+        if not starts or self.count_messages(group_id, before_id=starts[0]["id"], include_system=False):
+            starts.insert(0, {"id": 0, "created_at_ms": group["created_at_ms"]})
+        return [
+            {
+                **start,
+                "ordinal": index + 1,
+                "after_id": start["id"],
+                "before_id": starts[index + 1]["id"] if index + 1 < len(starts) else None,
+                "label": f"话题 {index + 1}" + (" · 当前话题" if start["id"] == current_id else ""),
+            }
+            for index, start in enumerate(starts)
+        ]
+
+    def topic_summary(self, group_id: str, topic: dict) -> dict[str, Any]:
+        before_id = topic["before_id"]
+        bounds = "group_id = ? AND id > ? AND sender_type != 'system'"
+        params = (group_id, topic["after_id"])
+        if before_id is not None:
+            bounds += " AND id < ?"
+            params += (before_id,)
+        stats = self.connection.execute(
+            f"""SELECT count(*), min(created_at_ms) FROM group_messages WHERE {bounds}""",
+            params,
+        ).fetchone()
+        first = self._one(
+            f"""SELECT * FROM group_messages WHERE {bounds}
+                AND (length(trim(content, char(9) || char(10) || char(13) || ' ')) > 0 OR images_json != '[]')
+                ORDER BY id LIMIT 1""",
+            params,
+        )
+        return {**topic, "message_count": stats[0], "date_ms": stats[1] or topic["created_at_ms"], "first": first}
+
+    def history_member_names(self, group_id: str) -> list[str]:
+        return [row[0] for row in self.connection.execute(
+            """SELECT DISTINCT sender_name FROM group_messages
+               WHERE group_id = ? AND sender_type = 'member' AND sender_name != ''
+               ORDER BY sender_name COLLATE NOCASE""",
+            (group_id,),
+        )]
 
     def search_messages(
-        self, group_id: str, query: str, *, sender_name: str | None = None, limit: int = 10,
+        self, group_id: str, query: str, *, sender_name: str | None = None,
+        sender_type: str | None = None, limit: int = 10, offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
-        terms = [term.casefold() for term in query.split() if term.strip()]
-        if not terms:
+        terms = query.casefold().split()
+        sender_name = sender_name.strip() if sender_name else None
+        if not terms and not (sender_type or sender_name):
             return [], 0
-        sql = "SELECT * FROM group_messages WHERE group_id = ? AND status = 'completed'"
+        group = self.get_group(group_id)
+        if group is None:
+            return [], 0
+        sql = """SELECT * FROM group_messages
+                 WHERE group_id = ? AND sender_type != 'system' AND status != 'streaming'"""
         params: list[Any] = [group_id]
-        if sender_name is not None and sender_name.strip():
+        if sender_name:
             sql += " AND sender_name = ? COLLATE NOCASE"
-            params.append(sender_name.strip())
+            params.append(sender_name)
+        if sender_type is not None:
+            sql += " AND sender_type = ?"
+            params.append(sender_type)
         sql += " ORDER BY id DESC"
+        topics = self.topic_ranges(group)
+        topic_index = len(topics) - 1
         matched: list[dict[str, Any]] = []
         total = 0
         for row in self.connection.execute(sql, tuple(params)):
             message = _record(row)
             haystack = f"{message['sender_name']}\n{message_text(message)}".casefold()
             if all(term in haystack for term in terms):
+                if offset <= total < offset + limit:
+                    while message["id"] <= topics[topic_index]["after_id"]:
+                        topic_index -= 1
+                    topic = topics[topic_index]
+                    matched.append({
+                        **message, "topic_id": topic["id"], "topic_ordinal": topic["ordinal"],
+                        "topic_label": topic["label"],
+                    })
                 total += 1
-                if len(matched) < limit:
-                    matched.append(message)
         matched.reverse()
         return matched, total
 

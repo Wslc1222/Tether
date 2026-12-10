@@ -14,10 +14,12 @@ use tether_plugins::{
     ActivationMode, HeaderActionMode, HeaderActionSpec, ModalSize, PluginSlot, PopoverSize,
 };
 
-use super::{icon_button, tone_color, PluginCard, PluginPopoverState, PluginsState, TetherWindow};
+use super::{
+    icon_button, tone_color, PluginCard, PluginPopoverState, PluginsState, Surface, TetherWindow,
+};
 use crate::{
     icons::AppIcon,
-    ui::{palette::Palette, View, CHROME_TOP, RAIL_WIDTH, READING_WIDTH, SIDEBAR_WIDTH},
+    ui::{palette::Palette, View, CHROME_TOP, RAIL_WIDTH, SIDEBAR_WIDTH},
 };
 #[cfg(target_os = "macos")]
 use crate::{
@@ -260,13 +262,9 @@ impl TetherWindow {
                 })
                 .collect();
         (!items.is_empty()).then(|| {
-            h_flex()
+            crate::ui::chat::composer::footer()
                 .id("composer-footer")
                 .debug_selector(|| "composer-footer".into())
-                .mt(px(5.))
-                .mx_auto()
-                .w_full()
-                .max_w(px(READING_WIDTH))
                 .gap_1p5()
                 .overflow_x_scroll()
                 .children(items)
@@ -400,6 +398,7 @@ impl TetherWindow {
             PluginSlot::Modal,
             workspace.as_deref(),
             &self.state,
+            &self.thumbnails,
             &self.plugins.right_panel_triggers,
             &self.plugins.popover_triggers,
             window,
@@ -636,6 +635,7 @@ impl TetherWindow {
             PluginSlot::Popover,
             workspace.as_deref(),
             &self.state,
+            &self.thumbnails,
             &self.plugins.right_panel_triggers,
             &self.plugins.popover_triggers,
             window,
@@ -815,6 +815,7 @@ impl TetherWindow {
                     PluginSlot::MainHeader,
                     workspace.as_deref(),
                     &self.state,
+                    &self.thumbnails,
                     &self.plugins.right_panel_triggers,
                     &self.plugins.popover_triggers,
                     window,
@@ -976,6 +977,7 @@ impl TetherWindow {
                     slot,
                     workspace.as_deref(),
                     &self.state,
+                    &self.thumbnails,
                     &self.plugins.right_panel_triggers,
                     &self.plugins.popover_triggers,
                     window,
@@ -1024,9 +1026,7 @@ impl TetherWindow {
     }
 
     pub(in crate::ui) fn sync_plugin_visibility(&mut self, panel: bool) {
-        let Some(worker) = &self.plugins.worker else {
-            return;
-        };
+        let worker = self.plugins.worker.as_ref();
         let mut visible = std::collections::BTreeSet::new();
         for (id, card) in self.plugins.cards.iter().filter(|(_, c)| c.rail_enabled()) {
             for &slot in &card.snapshot.manifest.slots {
@@ -1065,10 +1065,44 @@ impl TetherWindow {
             }
         }
         for (id, slot) in self.plugins.visible.difference(&visible) {
-            worker.set_visible(id, *slot, false);
+            if let Some(worker) = worker {
+                worker.set_visible(id, *slot, false);
+            }
+            if let Some(widgets) = self
+                .plugins
+                .cards
+                .get_mut(id)
+                .and_then(|card| card.widgets.get_mut(&Surface::Slot(*slot)))
+            {
+                widgets.questions.clear();
+                widgets.message_disclosures.clear();
+                widgets.timeline_views.clear();
+            }
         }
         for (id, slot) in visible.difference(&self.plugins.visible) {
-            worker.set_visible(id, *slot, true);
+            if let Some(worker) = worker {
+                worker.set_visible(id, *slot, true);
+            }
+        }
+        if let Some(runtime) = &self.runtime {
+            let mut sessions = std::collections::BTreeSet::new();
+            for (id, slot) in &visible {
+                if let Some(root) = self.plugins.cards[id].snapshot.views.get(slot) {
+                    root.visit(&mut |node| {
+                        if let tether_plugins::UiNode::ChatMessage(message) = node {
+                            if let Some(source) = &message.source_turn {
+                                if !message.collapsed.unwrap_or(false)
+                                    && (message.process_groups.is_none()
+                                        || message.changed_files.is_none())
+                                {
+                                    sessions.insert(source.session_id.clone());
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            self.state.prepare_referenced_timelines(runtime, sessions);
         }
         self.plugins.visible = visible;
     }

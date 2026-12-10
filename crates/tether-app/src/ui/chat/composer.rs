@@ -1,0 +1,326 @@
+use gpui_kit::{
+    base::{h_flex, v_flex, StyledExt},
+    component::{
+        button::{Button, ButtonVariants},
+        input::{Textarea, TextareaState},
+        label::Label,
+        ActiveTheme, Icon, Sizable,
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+
+use crate::icons::AppIcon;
+
+use super::super::{icon_button, Palette, CHROME_TOP, READING_WIDTH};
+
+mod question;
+pub(in crate::ui) use question::{question_card, QuestionCard, QuestionDraft};
+
+pub(in crate::ui) struct Dock {
+    pub question: Option<Stateful<Div>>,
+    pub switcher: Option<Div>,
+    pub queue: Option<Div>,
+    pub approval: Option<Stateful<Div>>,
+    pub frame: Div,
+    pub footer: Option<AnyElement>,
+}
+
+impl Dock {
+    pub fn render(self, id: impl Into<ElementId>, viewport_height: Pixels) -> Stateful<Div> {
+        v_flex()
+            .id(id)
+            .debug_selector(|| "composer-dock".into())
+            .relative()
+            .w_full()
+            .min_h_0()
+            // 固定输入区只使用视口的一部分，超额内容在控制卡区域滚动。
+            .max_h((viewport_height - px(CHROME_TOP)) * 0.75)
+            .flex_shrink_0()
+            .px(relative(0.03))
+            .pb(px(28.))
+            .when(
+                self.question.is_some()
+                    || self.switcher.is_some()
+                    || self.queue.is_some()
+                    || self.approval.is_some(),
+                |dock| {
+                    dock.child(
+                        v_flex()
+                            .id("composer-controls")
+                            .debug_selector(|| "composer-controls".into())
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .children(self.question)
+                            .children(self.switcher)
+                            .children(self.queue)
+                            .children(self.approval),
+                    )
+                },
+            )
+            .child(self.frame.flex_shrink_0())
+            .children(
+                self.footer
+                    .map(|footer| div().flex_shrink_0().child(footer)),
+            )
+    }
+}
+
+pub(in crate::ui) fn frame(focused: bool, palette: Palette, cx: &App) -> Div {
+    v_flex()
+        .debug_selector(|| "composer".into())
+        .w_full()
+        .max_w(px(READING_WIDTH))
+        .min_h(px(48.))
+        .mx_auto()
+        .pb(px(5.))
+        .rounded(px(13.))
+        .border_1()
+        .border_color(if focused {
+            palette.accent
+        } else {
+            palette.control_border
+        })
+        .bg(palette.surface_bg)
+        .when(!cx.theme().is_dark(), |el| el.shadow_sm())
+}
+
+pub(in crate::ui) fn editor(state: &Entity<TextareaState>) -> Textarea {
+    Textarea::new(state)
+        .appearance(false)
+        .w_full()
+        .min_w_0()
+        .aria_label("输入消息")
+}
+
+pub(in crate::ui) fn editor_field() -> Div {
+    div().min_w_0().px(px(10.)).pt(px(9.)).pb(px(4.))
+}
+
+pub(in crate::ui) fn toolbar(leading: impl IntoElement, trailing: impl IntoElement) -> Div {
+    h_flex()
+        .debug_selector(|| "composer-toolbar".into())
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px(px(10.))
+        .child(leading)
+        .child(trailing)
+}
+
+pub(in crate::ui) fn footer() -> Div {
+    h_flex()
+        .mt(px(5.))
+        .mx_auto()
+        .w_full()
+        .max_w(px(READING_WIDTH))
+}
+
+fn lane() -> Div {
+    v_flex().w_full().max_w(px(READING_WIDTH)).mx_auto().mb_2()
+}
+
+pub(in crate::ui) fn reply_bar(label: &str, cancel: Button, palette: Palette) -> Div {
+    h_flex()
+        .debug_selector(|| "composer-reply".into())
+        .gap_2()
+        .mx_2()
+        .mt_2()
+        .pl_2()
+        .pr_1()
+        .rounded(px(5.))
+        .bg(palette.soft_bg)
+        .child(
+            Label::new(label.to_owned())
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(palette.text_secondary),
+        )
+        .child(cancel.flex_shrink_0())
+}
+
+pub(in crate::ui) fn control_switch(remaining: usize, next: Button, palette: Palette) -> Div {
+    lane().child(
+        h_flex()
+            .debug_selector(|| "composer-next-control".into())
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(palette.hairline)
+            .bg(palette.surface_bg)
+            .child(
+                Label::new(format!("还有 {remaining} 项待处理"))
+                    .text_xs()
+                    .text_color(palette.text_secondary),
+            )
+            .child(next),
+    )
+}
+
+pub(in crate::ui) fn queue_bar(
+    title: &str,
+    resume: Option<Button>,
+    rows: impl IntoIterator<Item = Stateful<Div>>,
+    palette: Palette,
+) -> Div {
+    lane()
+        .debug_selector(|| "composer-queue".into())
+        .flex_shrink_0()
+        .px(px(10.))
+        .py_1()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(palette.hairline)
+        .bg(palette.surface_bg)
+        .child(
+            h_flex()
+                .h(px(24.))
+                .justify_between()
+                .child(
+                    Label::new(title.to_owned())
+                        .text_xs()
+                        .text_color(palette.text_secondary),
+                )
+                .children(resume),
+        )
+        .child(
+            v_flex()
+                .id("composer-queue-items")
+                .max_h(px(96.))
+                .overflow_y_scroll()
+                .children(rows),
+        )
+}
+
+pub(in crate::ui) struct QueueRow<'a> {
+    pub id: &'a str,
+    pub target: Option<&'a str>,
+    pub preview: &'a str,
+    pub image_count: u32,
+    pub paused_hint: Option<&'a str>,
+    pub resume: Option<Button>,
+    pub remove: Button,
+}
+
+impl QueueRow<'_> {
+    pub fn render(self, palette: Palette) -> Stateful<Div> {
+        h_flex()
+            .id(SharedString::from(self.id.to_owned()))
+            .h(px(24.))
+            .gap_2()
+            .children(self.target.map(|target| {
+                Label::new(target.to_owned())
+                    .text_xs()
+                    .max_w(px(140.))
+                    .truncate()
+                    .font_semibold()
+            }))
+            .child(
+                Label::new(self.preview.to_owned())
+                    .id("summary")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs(),
+            )
+            .children((self.image_count > 0).then(|| {
+                Label::new(format!("{} 张图片", self.image_count))
+                    .id("image-count")
+                    .text_xs()
+                    .text_color(palette.text_secondary)
+                    .flex_shrink_0()
+            }))
+            .children(self.paused_hint.map(|hint| {
+                Label::new(hint.to_owned())
+                    .text_xs()
+                    .text_color(palette.syntax_constant)
+                    .flex_shrink_0()
+            }))
+            .children(self.resume)
+            .child(self.remove.flex_shrink_0())
+    }
+}
+
+pub(in crate::ui) fn remove_queued_button(id: &str, index: usize, label: String) -> Button {
+    icon_button(
+        SharedString::from(format!("remove-queued-prompt/{id}")),
+        AppIcon::Close,
+        "移除待发消息",
+    )
+    .size(px(22.))
+    .accessibility_label(label)
+    .debug_selector(move || format!("remove-queued-prompt:{index}"))
+}
+
+pub(in crate::ui) fn approval_option(index: usize, label: String, allow: bool) -> Button {
+    let button = Button::new(("approval-option", index))
+        .debug_selector(move || format!("approval-option:{index}"))
+        .small()
+        .label(label);
+    if allow {
+        button.outline()
+    } else {
+        button.ghost()
+    }
+}
+
+pub(in crate::ui) fn approval_card(
+    id: SharedString,
+    title: &str,
+    actor: Option<&str>,
+    detail: Option<&str>,
+    actions: impl IntoIterator<Item = AnyElement>,
+    palette: Palette,
+    cx: &App,
+) -> Stateful<Div> {
+    lane()
+        .id(id)
+        .debug_selector(|| "composer-approval".into())
+        .flex_shrink_0()
+        .gap_2()
+        .p_3()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(palette.control_border)
+        .bg(palette.surface_bg)
+        .child(
+            h_flex()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    Icon::new(AppIcon::LockKeyhole)
+                        .size(px(14.))
+                        .text_color(palette.syntax_constant),
+                )
+                .children(actor.map(|actor| {
+                    Label::new(actor.to_owned())
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                }))
+                .child(Label::new(title.to_owned()).font_semibold().text_sm()),
+        )
+        .children(detail.map(|detail| {
+            div()
+                .id("approval-detail")
+                .debug_selector(|| "approval-detail".into())
+                .max_h(px(88.))
+                .overflow_y_scroll()
+                .rounded(px(5.))
+                .bg(palette.soft_bg)
+                .px_2()
+                .py_1()
+                .child(
+                    Label::new(detail.to_owned())
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(palette.text_body),
+                )
+        }))
+        .child(h_flex().flex_wrap().justify_end().gap_1().children(actions))
+}

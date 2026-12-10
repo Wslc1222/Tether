@@ -253,6 +253,8 @@ class Orchestrator:
         self._dispatch_deadlines: dict[int, tuple[float, list[Dispatch]]] = {}
         self._expired_prompts: dict[str, Turn] = {}
         self._observed_requests: dict[str, str] = {}
+        # 停止群聊轮次会先撤下 Turn，宿主随后仍会发送该请求的终态。
+        self._group_requests: dict[str, tuple[str, str]] = {}
         self._session_status_since: dict[str, float] = {}
         self._running_sessions = {sid for sid, session in app.sessions.items() if session.get("status") == "running"}
         self._terminal_sessions: set[str] = set()
@@ -421,7 +423,12 @@ class Orchestrator:
         for session_id in active_sessions:
             self.app.rpc("core.cancel_session", {"session_id": session_id})
 
+        bound_sessions = self.store.active_group_session_ids(group_id)
+        self.app.clear_session_unread(group_id, only_visible=True)
         result = self.store.start_new_topic(group_id)
+        for session_id in bound_sessions:
+            self._group_requests.pop(session_id, None)
+            self.app.forget_session_unread(session_id)
         for member in executions:
             self._seen_ahead.pop(execution_key(member["id"], member.get("instance_slot")), None)
             self.approvals.pop(member["session_id"], None)
@@ -1390,6 +1397,8 @@ class Orchestrator:
         turn.request_id = request_id
         turn.started = True
         turn.queued = False
+        self._group_requests[turn.session_id] = (turn.group_id, request_id)
+        self.app.track_session_unread(turn.group_id, turn.session_id, request_id, read_if_visible=False)
         self._paused_queues.discard(turn.session_id)
         session = self.app.sessions.get(turn.session_id, {})
         member = self.store.get_execution(turn.member_id, turn.instance_slot)
@@ -1676,7 +1685,7 @@ class Orchestrator:
                     "queued_id": turn.entry_id if turn else queue_id, "host_queued_id": queue_id,
                     "instance_slot": slot, "target": target, "trigger_msg_id": turn.trigger_id if turn else None,
                     "paused": self._queue_paused(session_id), "session_id": session_id,
-                    "host_text": host_item.get("text", ""), "host_has_images": host_item.get("has_images", False),
+                    "host_text": host_item.get("text", ""), "host_image_count": host_item.get("image_count", 0),
                 })
             for turn in turns:
                 if not turn.queued:
@@ -1851,6 +1860,15 @@ class Orchestrator:
             self._controls_since_init[kind].add(session_id)
         had_control = self._has_control(session_id)
         controls = self.approvals if kind == "approval" else self.questions
+        previous = controls.get(session_id)
+        if previous != control and (owner := self._group_requests.get(session_id)):
+            group_id, request_id = owner
+            handled = (
+                previous is not None and previous["request_id"] == request_id
+                and (control is None or previous[f"{kind}_id"] != control[f"{kind}_id"])
+            )
+            if handled or (control is not None and control["request_id"] == request_id):
+                self.app.track_session_unread(group_id, session_id, request_id, read_if_visible=handled)
         if control:
             controls[session_id] = control
         else:
@@ -1882,7 +1900,7 @@ class Orchestrator:
         previous_ids = {item["id"] for item in self.host_queues.get(session_id, ())}
         self.host_queues[session_id] = [{
             "id": item["id"], "sender": item["sender"],
-            "text": item.get("text", ""), "has_images": bool(item.get("images")),
+            "text": item.get("text", ""), "image_count": len(item.get("images") or ()),
             **{key: item[key] for key in TURN_OPTION_FIELDS if item.get(key) is not None},
         } for item in queued]
         if not queued:
@@ -1957,6 +1975,7 @@ class Orchestrator:
             self.usages.pop(session_id, None)
             self.host_queues.pop(session_id, None)
             self._observed_requests.pop(session_id, None)
+            self._group_requests.pop(session_id, None)
             self._paused_queues.discard(session_id)
             self._running_sessions.discard(session_id)
             self._terminal_sessions.discard(session_id)
@@ -1987,6 +2006,7 @@ class Orchestrator:
             member = self.store.member_for_session(session_id)
             if member is None:
                 return
+            self._read_group_result(session_id, request_id)
             active = self.turns.get(execution_key(member["id"], member.get("instance_slot")))
             if active is None or not active.started or active.request_id == request_id:
                 # 内核已经释放活跃请求，保存失败使原会话快照可能仍停留在 running。
@@ -2014,11 +2034,17 @@ class Orchestrator:
                     self._finish(turn, "failed", _error_hint(params, "会话队列启动失败"))
                     break
 
+    def _read_group_result(self, session_id: str, request_id: str) -> None:
+        if (owner := self._group_requests.get(session_id)) and owner[1] == request_id:
+            self._group_requests.pop(session_id)
+            self.app.track_session_unread(owner[0], session_id, request_id, read_if_visible=True)
+
     def _session_event(self, event: dict) -> None:
         session_id = event["session_id"]
         kind = event["kind"]
         event_type = kind["type"]
         request_id = event["request_id"]
+        terminal = event_type in ("completed", "failed", "cancelled")
         if request_id is None:
             return
         if event_type == "prompt":
@@ -2031,6 +2057,9 @@ class Orchestrator:
                 return
         binding = self.store.session_bindings.get(session_id)
         if binding is None:
+            if event_type == "prompt":
+                self._group_requests.pop(session_id, None)
+                self.app.forget_session_unread(session_id)
             return
         turn = self.turns.get(execution_key(*binding))
         if event_type == "prompt":
@@ -2038,6 +2067,16 @@ class Orchestrator:
             self._observed_requests[session_id] = request_id
             submitted = turn if turn is not None and turn.sender == sender else self.follow_ups.get(sender)
             if submitted is None or submitted.session_id != session_id:
+                owner = self._group_requests.get(session_id)
+                if turn is not None and turn.started and turn.session_id == session_id and turn.request_id == request_id:
+                    owner = (turn.group_id, request_id)
+                if owner is not None and owner[1] == request_id:
+                    # 指挥台原生插话可以沿用当前群聊轮次，后续输出仍归入群聊。
+                    self._group_requests[session_id] = owner
+                    self.app.track_session_unread(owner[0], session_id, request_id, read_if_visible=False)
+                else:
+                    self._group_requests.pop(session_id, None)
+                    self.app.forget_session_unread(session_id)
                 return
             if turn is not None and turn is not submitted and turn.started and turn.request_id == request_id:
                 # 实时插话的新 prompt 属于原请求，之后的输出仍写入原回复。
@@ -2045,6 +2084,8 @@ class Orchestrator:
                 if not submitted.cancelled:
                     member = self.store.get_execution(*binding)
                     self._record_delivery(submitted, member, into=turn)
+                    self._group_requests[session_id] = (turn.group_id, request_id)
+                    self.app.track_session_unread(turn.group_id, session_id, request_id, read_if_visible=False)
                     if submitted.dispatch is not None and submitted.dispatch.awaiting_host:
                         submitted.dispatch.resolve("steered")
                 self._pump(turn.group_id)
@@ -2064,7 +2105,8 @@ class Orchestrator:
                     submitted.dispatch.resolve(delivery)
                 self._pump(submitted.group_id)
             return
-        if event_type in ("completed", "failed", "cancelled"):
+        if terminal:
+            self._read_group_result(session_id, request_id)
             self._terminal_sessions.add(session_id)
             if self._observed_requests.get(session_id) == request_id:
                 self._observed_requests.pop(session_id)
@@ -2073,6 +2115,8 @@ class Orchestrator:
             return
 
         if event_type in ("thought_delta", "assistant_delta", "tool_call", "usage_updated"):
+            if self._group_requests.get(session_id) == (turn.group_id, request_id):
+                self.app.track_session_unread(turn.group_id, session_id, request_id, read_if_visible=False)
             self._record_activity(turn)
         if event_type == "assistant_delta":
             if turn.message_id is None:

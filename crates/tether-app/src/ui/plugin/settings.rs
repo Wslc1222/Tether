@@ -95,6 +95,7 @@ impl TetherWindow {
                     PluginSlot::SettingsSection,
                     workspace.as_deref(),
                     &self.state,
+                    &self.thumbnails,
                     right_panel_triggers,
                     popover_triggers,
                     window,

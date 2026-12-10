@@ -463,6 +463,10 @@ for line in sys.stdin:
         let sid = session.id.clone();
         for event in [
             RuntimeEvent::SessionUpserted(session.clone()),
+            RuntimeEvent::SessionUnreadUpdated {
+                session_id: sid.clone(),
+                unread: session.unread,
+            },
             RuntimeEvent::SessionEventAppended(session_event()),
             RuntimeEvent::UsageUpdated {
                 session_id: sid.clone(),

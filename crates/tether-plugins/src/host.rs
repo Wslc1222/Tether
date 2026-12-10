@@ -679,6 +679,8 @@ impl PluginHost {
                 let usage = self.runtime.session_usage(&session.id);
                 self.push_session_updated(PluginSessionSummary::new(session, usage));
             }
+            // SessionUpserted 已通过 core.session_updated 发布 unread。
+            RuntimeEvent::SessionUnreadUpdated { .. } => {}
             RuntimeEvent::SessionDeleted(session_id) => {
                 self.broadcast_topic(
                     &["sessions"],

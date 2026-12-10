@@ -1894,7 +1894,7 @@ for line in sys.stdin:
 }
 
 #[gpui_kit::test]
-fn textarea_completes_the_focused_token_without_submitting(cx: &mut TestAppContext) {
+fn chat_composer_completes_the_focused_token_without_submitting(cx: &mut TestAppContext) {
     use gpui_kit::{EntityInputHandler as _, Focusable as _};
 
     let directory = tempfile::tempdir().unwrap();
@@ -1921,7 +1921,7 @@ sidebar_mode = "none"
         {"kind":"box", "min_height":132, "children":[
             {"kind":"text", "key":"receipt", "value":"未提交"}
         ]},
-        {"kind":"textarea", "key":"draft", "action_id":"edit", "value":"前言 @APa",
+        {"kind":"chat_composer", "key":"composer", "input_key":"draft", "action_id":"edit", "value":"前言 @APa",
          "rows":3, "submit_on_enter":true, "emit_on_change":false,
          "completions":[{"trigger":"@", "items":[
              {"value":"alpha_file", "label":"源码"},
@@ -2759,7 +2759,7 @@ main_layout = "fixed"
             .update(visual, |view, _, _| {
                 let widgets = &view.plugins.cards["fixed-layout"].widgets;
                 widgets[&super::Surface::Slot(PluginSlot::MainView)].scrolls["key/items"]
-                    .handle
+                    .timeline_scroll
                     .clone()
             })
             .unwrap()
@@ -3344,6 +3344,170 @@ for line in sys.stdin:
 }
 
 #[gpui_kit::test]
+fn plugin_text_and_markdown_copy_after_focused_textarea(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        base::TextSelection, AppContext as _, Bounds, Focusable as _, WindowBounds, WindowOptions,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("selectable-ui");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "selectable-ui"
+name = "文本选区测试"
+version = "1"
+entry = "python3 main.py"
+slots = ["main_view", "modal"]
+[entries.rail]
+icon = "blocks"
+label = "文本选区测试"
+target = "main_view"
+sidebar_mode = "none"
+"#,
+    )
+    .unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let host = PluginHost::discover_in_with_settings(
+        runtime.clone(),
+        [dir.path()],
+        PluginSettingsStore::new(
+            dir.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    );
+    let mut snapshot = host.snapshot("selectable-ui").unwrap();
+    snapshot.state = PluginState::Running;
+    let cases = [
+        (PluginSlot::MainView, "**纯文本**", "主视图 Markdown"),
+        (PluginSlot::Modal, "**弹窗纯文本**", "弹窗 Markdown"),
+    ];
+    for (slot, plain, markdown) in cases {
+        snapshot.views.insert(
+            slot,
+            serde_json::from_value(json!({
+                "kind": "column", "children": [
+                    {"kind": "box", "fit_content": true, "max_width": 240, "padding": "sm",
+                        "children": [{"kind": "text", "value": plain, "selectable": true}]},
+                    {"kind": "markdown", "content": format!("**{markdown}**")},
+                    {"kind": "chat_message", "key": "copyable-message", "role": "user",
+                     "content": format!("{plain} 的用户消息")},
+                    {"kind": "textarea", "key": "draft", "value": "输入框草稿", "action_id": "draft"}
+                ]
+            }))
+            .unwrap(),
+        );
+    }
+    let catalog = PluginCatalog {
+        scan: 1,
+        plugins: BTreeMap::from([("selectable-ui".into(), Arc::new(snapshot))]),
+        ..Default::default()
+    };
+    let (handle, view) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(840.), px(600.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                cx.new(|cx| {
+                    let mut view = TetherWindow::loading(
+                        window,
+                        cx,
+                        View::Plugin("selectable-ui".into()),
+                        false,
+                    );
+                    view.state = ConsoleState::load(&runtime).unwrap();
+                    view.runtime = Some(runtime);
+                    view.sync_plugin_catalog(catalog, window, cx);
+                    view
+                })
+            },
+        )
+        .unwrap()
+    });
+    let mut visual = VisualTestContext::from_window(handle, cx);
+    draw(&mut visual);
+    let bubble = visual.debug_bounds("plugin-node:box").unwrap();
+    assert!(bubble.size.width > px(40.) && bubble.size.width < px(120.));
+
+    let (select_all, copy) = if cfg!(target_os = "macos") {
+        ("cmd-a", "cmd-c")
+    } else {
+        ("ctrl-a", "ctrl-c")
+    };
+    for (slot, plain, markdown) in cases {
+        if slot == PluginSlot::Modal {
+            let (reply, mut receive) = oneshot::channel();
+            visual.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.handle_plugin_call(
+                        AppCall {
+                            plugin: "selectable-ui".into(),
+                            method: "ui.set_modal".into(),
+                            params: json!({"open": true}),
+                            reply,
+                        },
+                        window,
+                        cx,
+                    );
+                })
+            });
+            receive.try_recv().unwrap().unwrap();
+            draw(&mut visual);
+        }
+        let user_text = format!("{plain} 的用户消息");
+        for expected in [plain, markdown, user_text.as_str()] {
+            let input_focus = visual.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    let input = &view.plugins.cards["selectable-ui"].widgets
+                        [&super::Surface::Slot(slot)]
+                        .textareas["key/draft"]
+                        .state;
+                    let focus = input.read(cx).focus_handle(cx);
+                    focus.focus(window, cx);
+                    focus
+                })
+            });
+            draw(&mut visual);
+            visual.simulate_keystrokes(select_all);
+            let bounds = visual.update(|window, _| {
+                texts(window)
+                    .into_iter()
+                    .find(|text| text.visible() && text.text() == expected)
+                    .unwrap()
+                    .bounds()
+            });
+            let from = point(bounds.left() + px(1.), bounds.center().y);
+            let to = point(bounds.right() + px(1.), from.y);
+            visual.simulate_mouse_down(from, MouseButton::Left, Default::default());
+            visual.simulate_mouse_move(to, MouseButton::Left, Default::default());
+            visual.simulate_mouse_up(to, MouseButton::Left, Default::default());
+            draw(&mut visual);
+            assert_eq!(visual.update(TextSelection::selected_text).trim(), expected);
+            visual.update(|window, cx| {
+                assert!(!input_focus.is_focused(window));
+                if let Some(modal) = &view.read(cx).plugins.modal {
+                    assert!(modal.focus.contains_focused(window, cx));
+                }
+            });
+            visual.simulate_keystrokes(copy);
+            assert_eq!(
+                visual.read_from_clipboard().unwrap().text().as_deref(),
+                Some(expected)
+            );
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn declarative_v3_extended_primitives_render_without_stack_overflow(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let plugin = dir.path().join("extended-ui");
@@ -3783,10 +3947,10 @@ hide_host_header = true
             {"kind":"box","action_id":"parent","children":[
                 {"kind":"badge","label":"筛选标签","action_id":"badge","payload":{"tag":4}}
             ]},
-            {"kind":"textarea","key":"draft","placeholder":"附件输入","value":"","action_id":"enter",
-             "rows":1,"submit_on_enter":true,"emit_on_change":false,"allow_images":true,"revision":1},
-            {"kind":"button","label":"发送附件","icon":"arrow-up","icon_only":true,
-             "action_id":"send","payload":{"existing":true},"include_input_keys":["draft"]},
+            {"kind":"chat_composer","key":"draft","input_key":"draft","placeholder":"附件输入","value":"","action_id":"enter",
+             "rows":1,"submit_on_enter":true,"emit_on_change":false,"allow_images":true,"revision":1,
+             "trailing_actions":[{"kind":"button","label":"发送附件","icon":"arrow-up","icon_only":true,
+                 "action_id":"send","payload":{"existing":true},"include_input_keys":["draft"]}]},
             {"kind":"button","label":"重置附件","action_id":"reset"},
             {"kind":"image","path":image,"alt":"示例图","width":44,"height":30,"radius":4}
         ]
@@ -4616,4 +4780,1073 @@ web_url = "https://example.invalid/"
             assert!(!view.plugin_webview_occluded());
         })
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn plugin_chat_composer_controls_and_trailing_patch_share_the_live_editor(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let plugin = directory.path().join("chat-kit-test");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+id = "chat-kit-test"
+name = "聊天底座测试"
+version = "1"
+protocol_version = 3
+entry = "python3 main.py"
+slots = ["main_view"]
+[entries.rail]
+target = "main_view"
+icon = "file"
+label = "聊天底座测试"
+sidebar_mode = "none"
+main_layout = "fixed"
+"#,
+    )
+    .unwrap();
+    let composer = json!({
+        "kind":"chat_composer", "key":"composer", "input_key":"draft",
+        "value":"", "action_id":"edit", "rows":1, "emit_on_change":false,
+        "reply_to":{"label":"回复上一条", "cancel_action_id":"cancel_reply", "cancel_payload":{"id":7}},
+        "queue":{"title":"待发队列", "resume":{"label":"发送下一条", "action_id":"resume"}, "items":[{
+            "id":"queued", "target":"执行者", "preview":"待发送消息", "image_count":2,
+            "remove_action_id":"remove", "remove_payload":{"id":"queued"}
+        }]},
+        "controls":[{
+            "kind":"approval", "id":"approval", "title":"允许写入？", "actor":"执行者", "detail":"release.md",
+            "options":[{"id":"allow", "label":"允许", "allow":true, "action_id":"approve", "payload":{"id":"allow"}}]
+        },{
+            "kind":"question", "id":"question", "title":"补充问题", "actor":"执行者",
+            "questions":[
+                {"id":"choices", "prompt":"请选择", "options":[{"value":"a", "label":"甲"},{"value":"b", "label":"乙"}],
+                 "multi_select":true},
+                {"id":"secret", "prompt":"请输入", "allow_custom":true, "secret":true}
+            ],
+            "submit_action_id":"answer", "submit_payload":{"question_id":"question", "answers":[]},
+            "skip_action_id":"skip", "skip_payload":{"question_id":"question"}
+        }],
+        "next_control_action_id":"next",
+        "trailing_actions":[{"kind":"row", "key":"composer-actions", "children":[
+            {"kind":"button", "label":"发送", "action_id":"send", "include_input_keys":["draft"]}
+        ]}],
+        "footer":{"kind":"text", "value":"底栏状态"}
+    });
+    fs::write(plugin.join("ui.json"), composer.to_string()).unwrap();
+    fs::write(
+        plugin.join("main.py"),
+        r#"
+import json, sys
+
+with open("ui.json") as source:
+    composer = json.load(source)
+
+def emit(method, **params):
+    print(json.dumps({"event":method,"params":{"slot":"main_view",**params}}), flush=True)
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    event = frame.get("event")
+    if event == "host.init":
+        emit("ui.render", root={"kind":"tabs", "key":"chat-tabs", "tabs":[
+            {"id":"chat","label":"对话","children":[composer]},
+            {"id":"other","label":"其他页","children":[{"kind":"text","value":"另一页内容"}]},
+        ]})
+    elif event == "ui.action":
+        action = frame["params"]
+        with open("actions.txt", "a") as log:
+            log.write(json.dumps(action) + "\n")
+        if action["action_id"] == "next":
+            composer["active_control_index"] = 1 - composer.get("active_control_index", 0)
+            emit("ui.render_patch", key="composer", node=composer)
+        elif action["action_id"] == "approve":
+            tools = composer["trailing_actions"][0]
+            tools["children"][0]["label"] = "发送草稿"
+            emit("ui.render_patch", key="composer-actions", node=tools)
+        elif action["action_id"] == "skip":
+            composer["controls"] = [{
+                "kind":"question","id":"empty","title":"空问答",
+                "questions":[],"submit_action_id":"unused","skip_action_id":"skip_empty",
+                "extra_actions":[{"kind":"button","label":"查看原会话","action_id":"open"}],
+            }]
+            emit("ui.render_patch", key="composer", node=composer)
+    elif event == "host.shutdown":
+        break
+"#,
+    )
+    .unwrap();
+
+    let handle = start_panel_fixture(
+        cx,
+        directory.path(),
+        View::Plugin("chat-kit-test".into()),
+        px(900.),
+    );
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "允许写入？");
+    for selector in [
+        "composer",
+        "composer-reply",
+        "composer-queue",
+        "approval-detail",
+    ] {
+        assert!(visual.debug_bounds(selector).is_some(), "缺少 {selector}");
+    }
+    let queue = visual.debug_bounds("composer-queue").unwrap();
+    let approval = visual.debug_bounds("composer-approval").unwrap();
+    assert!(queue.bottom() <= approval.top());
+
+    let click_label = |visual: &mut VisualTestContext, label: &str| {
+        draw(visual);
+        let bounds = visual.update(|window, _| {
+            snapshots(window)
+                .iter()
+                .find(|item| item.label() == Some(label))
+                .unwrap()
+                .bounds()
+        });
+        visual.simulate_click(bounds.center(), Default::default());
+    };
+    let field = |visual: &mut VisualTestContext| {
+        handle
+            .read_with(visual, |view, cx| {
+                let state = &view.plugins.cards["chat-kit-test"].widgets
+                    [&super::Surface::Slot(PluginSlot::MainView)]
+                    .textareas["key/draft"]
+                    .state;
+                (state.entity_id(), state.read(cx).value())
+            })
+            .unwrap()
+    };
+
+    click(&mut visual, "plugin-node:textarea");
+    visual.simulate_input("保留草稿");
+    let editor = field(&mut visual).0;
+    click(&mut visual, "approval-option:0");
+    wait_for_plugin_text(&mut visual, "发送草稿");
+    assert_eq!(field(&mut visual), (editor, "保留草稿".into()));
+    click_label(&mut visual, "发送草稿");
+    click_label(&mut visual, "取消引用");
+    click(&mut visual, "remove-queued-prompt:0");
+
+    click_label(&mut visual, "切换查看");
+    wait_for_plugin_text(&mut visual, "补充问题");
+    click(&mut visual, "question-option:0:0");
+    let body = visual.debug_bounds("question-scroll").unwrap();
+    let scroll_question = |visual: &mut VisualTestContext, delta| {
+        visual.simulate_event(ScrollEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+    };
+    scroll_question(&mut visual, -50.);
+    click(&mut visual, "question-option:0:1");
+    scroll_question(&mut visual, -400.);
+    click(&mut visual, "question-option:1:0");
+    draw(&mut visual);
+    assert!(visual.debug_bounds("question-input:1").is_some());
+    visual.simulate_input("密钥");
+    click_label(&mut visual, "其他页");
+    wait_for_plugin_text(&mut visual, "另一页内容");
+    click_label(&mut visual, "对话");
+    wait_for_plugin_text(&mut visual, "补充问题");
+    assert!(visual.debug_bounds("question-input:1").is_some());
+    click_label(&mut visual, "切换查看");
+    wait_for_plugin_text(&mut visual, "允许写入？");
+    click_label(&mut visual, "切换查看");
+    wait_for_plugin_text(&mut visual, "补充问题");
+    assert!(visual.debug_bounds("question-input:1").is_some());
+    click(&mut visual, "question-submit");
+    click(&mut visual, "question-dismiss");
+    wait_for_plugin_text(&mut visual, "空问答");
+    assert!(visual.debug_bounds("question-submit").is_none());
+    assert!(visual.debug_bounds("question-dismiss").is_some());
+    assert!(!handle
+        .read_with(&visual, |view, _| {
+            view.plugins.cards["chat-kit-test"].widgets[&super::Surface::Slot(PluginSlot::MainView)]
+                .questions
+                .contains_key(&("draft".into(), "question".into()))
+        })
+        .unwrap());
+    assert_eq!(field(&mut visual), (editor, "保留草稿".into()));
+
+    let action_log = plugin.join("actions.txt");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let actions: Vec<Value> = loop {
+        visual.run_until_parked();
+        let wire = fs::read_to_string(&action_log).unwrap_or_default();
+        if wire.lines().count() >= 9 {
+            break wire
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        }
+        assert!(Instant::now() < deadline, "缺少聊天操作：{wire}");
+        thread::sleep(Duration::from_millis(5));
+    };
+    let payload = |id| {
+        &actions
+            .iter()
+            .find(|action| action["action_id"] == id)
+            .unwrap()["payload"]
+    };
+    assert_eq!(payload("approve"), &json!({"id":"allow"}));
+    assert_eq!(payload("send"), &json!({"inputs":{"draft":"保留草稿"}}));
+    assert_eq!(payload("cancel_reply"), &json!({"id":7}));
+    assert_eq!(payload("remove"), &json!({"id":"queued"}));
+    assert_eq!(
+        payload("answer"),
+        &json!({
+            "question_id":"question",
+            "answers":[{"id":"choices","selected":["a","b"]},{"id":"secret","selected":[],"custom_text":"密钥"}]
+        })
+    );
+    assert_eq!(payload("skip"), &json!({"question_id":"question"}));
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.set_view(View::Command, window, cx)
+        })
+        .unwrap();
+    draw(&mut visual);
+    assert!(handle
+        .read_with(&visual, |view, _| {
+            view.plugins.cards["chat-kit-test"].widgets[&super::Surface::Slot(PluginSlot::MainView)]
+                .questions
+                .is_empty()
+        })
+        .unwrap());
+}
+
+#[gpui_kit::test]
+fn chat_composer_keeps_the_toolbar_and_timeline_visible_in_small_windows(cx: &mut TestAppContext) {
+    use gpui_kit::component::{Theme, ThemeMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("small-chat");
+    fs::create_dir(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("plugin.toml"),
+        r#"protocol_version = 3
+id = "small-chat"
+name = "群聊小窗测试"
+version = "1"
+entry = "python3 -c pass"
+slots = ["main_view", "left_sidebar"]
+[entries.rail]
+icon = "blocks"
+label = "小窗"
+target = "main_view"
+sidebar_mode = "plugin"
+main_layout = "fixed"
+hide_host_header = true
+"#,
+    )
+    .unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let host = PluginHost::discover_in_with_settings(
+        runtime,
+        [dir.path()],
+        PluginSettingsStore::new(
+            dir.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    );
+    let mut snapshot = host.snapshot("small-chat").unwrap();
+    snapshot.state = PluginState::Running;
+    let options: Vec<_> = (1..=6)
+        .map(|i| json!({"value":format!("option-{i}"),"label":format!("选项 {i}")}))
+        .collect();
+    cx.update(gpui_kit::init);
+    for (width, height, mode, queued) in [
+        (1040., 670., ThemeMode::Light, 1),
+        (1120., 720., ThemeMode::Dark, 3),
+    ] {
+        let rows: Vec<_> = (1..=queued)
+            .map(|i| json!({"id":format!("queued-{i}"),"preview":"排队内容","remove_action_id":"remove"}))
+            .collect();
+        snapshot.views.insert(
+            PluginSlot::MainView,
+            serde_json::from_value(json!({
+                "kind":"column","key":"root","grow":true,"gap":"none","children":[
+                    {"kind":"box","min_height":40,"children":[{"kind":"text","value":"群聊"}]},
+                    {"kind":"scroll","key":"chat_scroll","grow":true,"children":[
+                        {"kind":"text","value":"第一条可见消息"}
+                    ]},
+                    {"kind":"chat_composer","key":"composer","input_key":"draft","action_id":"send",
+                     "value":"草稿 1\n草稿 2\n草稿 3\n草稿 4\n草稿 5\n草稿 6",
+                     "rows":1,"max_rows":6,"allow_images":true,
+                     "controls":[
+                         {"kind":"question","id":"question","title":"两题待回答","questions":[
+                             {"id":"choice","prompt":"任选多项","multi_select":true,"options":options},
+                             {"id":"secret","prompt":"补充密钥","secret":true}
+                         ],"submit_action_id":"answer","skip_action_id":"skip"},
+                         {"kind":"approval","id":"approval","title":"待审批","options":[]}
+                     ],
+                     "next_control_action_id":"next",
+                     "queue":{"title":"待发送","items":rows},
+                     "leading_actions":[{"kind":"button","label":"添加图片","icon":"image","icon_only":true,
+                         "tone":"secondary","pick_images_for_key":"draft"}],
+                     "trailing_actions":[
+                         {"kind":"button","label":"排队","tone":"secondary","action_id":"queue"},
+                         {"kind":"button","label":"插话","tone":"primary","action_id":"steer"},
+                         {"kind":"button","label":"发送","tone":"primary","action_id":"send"}
+                     ],
+                     "footer":{"kind":"text","value":"底栏状态"}
+                    }
+                ]
+            }))
+            .unwrap(),
+        );
+        let catalog = PluginCatalog {
+            scan: 1,
+            plugins: BTreeMap::from([("small-chat".into(), Arc::new(snapshot.clone()))]),
+            ..Default::default()
+        };
+        let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
+            let mut view =
+                TetherWindow::loading(window, cx, View::Plugin("small-chat".into()), false);
+            Theme::change(mode, None, cx);
+            super::Palette::current(cx).apply(cx);
+            cx.set_reduce_motion(true);
+            view.sync_plugin_catalog(catalog, window, cx);
+            view
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        draw(&mut visual);
+        let timeline = visual.debug_bounds("plugin-node:scroll").unwrap();
+        let editor = visual.debug_bounds("plugin-node:textarea").unwrap();
+        let frame = visual.debug_bounds("composer").unwrap();
+        visual.update(|window, cx| {
+            let viewport = gpui_kit::Bounds::new(Default::default(), window.viewport_size());
+            let scale = window.scale_factor();
+            let quads = window.painted_quads();
+            for label in ["添加图片", "排队", "插话", "发送"] {
+                let button = snapshots(window)
+                    .into_iter()
+                    .find(|item| item.label() == Some(label))
+                    .unwrap();
+                let bounds = button.bounds();
+                assert!(button.visible(), "{width}×{height} 隐藏了 {label}");
+                assert_eq!(bounds.intersect(&viewport), bounds, "{label} 被窗口裁切");
+                assert_eq!(bounds.intersect(&frame), bounds, "{label} 超出输入框");
+                let painted = bounds.scale(scale);
+                assert!(
+                    quads.iter().any(|quad| {
+                        quad.bounds == painted
+                            && quad.content_mask.bounds.intersect(&painted) == painted
+                    }),
+                    "{label} 被祖先滚动区裁切"
+                );
+            }
+            if mode == ThemeMode::Dark {
+                let palette = super::Palette::current(cx);
+                let indicator =
+                    gpui_kit::Bounds::new(Default::default(), size(px(14.), px(14.))).scale(scale);
+                assert!(
+                    quads.iter().any(|quad| {
+                        quad.bounds.size == indicator.size
+                            && quad.border_color == palette.text_secondary
+                    }),
+                    "暗色问答应使用高对比度选项边框"
+                );
+            }
+            for label in ["第一条可见消息", "底栏状态"] {
+                assert!(texts(window)
+                    .iter()
+                    .any(|item| item.visible() && item.text() == label));
+            }
+        });
+        assert!(timeline.size.height >= px(100.), "消息流只剩 {timeline:?}");
+        assert!(editor.size.height >= px(110.), "六行草稿未展开：{editor:?}");
+        let body = visual.debug_bounds("question-scroll").unwrap();
+        visual.simulate_event(ScrollEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        click(&mut visual, "question-option:1:0");
+        draw(&mut visual);
+        let input = visual.debug_bounds("question-input:1").unwrap();
+        let body = visual.debug_bounds("question-scroll").unwrap();
+        let submit = visual.debug_bounds("question-submit").unwrap();
+        assert_eq!(
+            input.intersect(&body),
+            input,
+            "展开的输入框被问答滚动区裁切"
+        );
+        assert!(input.bottom() <= submit.top(), "输入框伸入问答提交栏");
+    }
+}
+
+#[gpui_kit::test]
+fn chat_message_shares_copy_disclosures_and_turn_projection_across_slots(cx: &mut TestAppContext) {
+    use tether_core::{
+        RuntimeEvent, Session, SessionEvent, SessionEventKind, SessionOrigin, SessionStatus,
+        Workspace,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let source_workspace = dir.path().join("source");
+    fs::create_dir(&source_workspace).unwrap();
+    fs::write(source_workspace.join("changed.txt"), "原会话工作区").unwrap();
+    let store = SqliteStore::open_in_memory().unwrap();
+    for (id, path) in [
+        ("source", source_workspace),
+        ("current", dir.path().to_owned()),
+    ] {
+        store
+            .create_workspace(&Workspace {
+                id: id.into(),
+                name: id.into(),
+                path,
+                access_mode: AccessMode::ReadOnly,
+                default_runner: None,
+                group_id: None,
+                sort_order: 0,
+            })
+            .unwrap();
+    }
+    for (id, timestamp, unread) in [("source", 1, true), ("current", 2, false)] {
+        store
+            .create_session(&Session {
+                id: id.into(),
+                workspace_id: id.into(),
+                runner_id: "fixture".into(),
+                title: id.into(),
+                origin: SessionOrigin::Local,
+                has_brain_prompt: false,
+                status: SessionStatus::Completed,
+                external_session_id: None,
+                model: None,
+                thinking_level: None,
+                service_tier: None,
+                permission_mode: None,
+                unread,
+                created_at_ms: timestamp,
+                updated_at_ms: timestamp,
+                last_attention_at_ms: None,
+            })
+            .unwrap();
+    }
+    let event = |id: &str, request: &str, kind| SessionEvent {
+        id: id.into(),
+        session_id: "source".into(),
+        request_id: Some(request.into()),
+        timestamp_ms: 3,
+        kind,
+    };
+    for entry in [
+        event(
+            "history-thought",
+            "history",
+            SessionEventKind::ThoughtDelta {
+                text: "历史思考\n完整历史详情".into(),
+            },
+        ),
+        event(
+            "history-tool",
+            "history",
+            SessionEventKind::ToolCall {
+                tool_name: "历史工具".into(),
+                summary: "历史工具详情".into(),
+                ok: Some(true),
+            },
+        ),
+        event(
+            "history-end",
+            "history",
+            SessionEventKind::Completed {
+                summary: String::new(),
+                changed_files: vec!["changed.txt".into()],
+            },
+        ),
+    ] {
+        store.append_event(&entry).unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(store).unwrap());
+    let plugin_dir = dir.path().join("message-test");
+    fs::create_dir(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "message-test"
+name = "消息测试"
+version = "1"
+entry = "python3 -c pass"
+slots = ["main_view", "modal"]
+[entries.rail]
+target = "main_view"
+icon = "file"
+label = "消息测试"
+sidebar_mode = "none"
+main_layout = "fixed"
+"#,
+    )
+    .unwrap();
+    let host = PluginHost::discover_in_with_settings(
+        runtime.clone(),
+        [dir.path()],
+        PluginSettingsStore::new(
+            dir.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    );
+    let mut snapshot = host.snapshot("message-test").unwrap();
+    snapshot.state = PluginState::Running;
+    let mut history = json!({
+        "kind":"chat_message","key":"history","role":"assistant","content":"历史正文",
+        "source_turn":{"session_id":"source","request_id":"history"},
+        "collapsed":true,"collapsed_preview":"折叠的历史摘要"
+    });
+    let mut live = json!({
+        "kind":"chat_message","key":"live","role":"assistant","content":"流式轮次正文",
+        "source_turn":{"session_id":"source","request_id":"live"},"collapsed":true,
+    });
+    let explicit = json!({
+        "kind":"chat_message","key":"explicit","role":"assistant","appearance":"compact",
+        "sender":{"name":"执行者","avatar_tone":"info","badges":[
+            {"label":"最高档","tone":"accent"},{"label":"已完成","tone":"success"}
+        ]},
+        "directions":["执行者 → 全体成员","执行者 ↩ 你"],
+        "collapsed":true,"collapsed_preview":"紧凑摘要","content":"展开后的正文",
+        "source_turn":{"session_id":"source","request_id":"history"},"changed_files":[],
+        "process_groups":[{"id":"manual","live":true,"at_tail":true,"items":[
+            {"kind":"thought","text":"显式思考"},
+            {"kind":"tool_call","id":"0","tool_name":"验证","summary":"显式工具详情","ok":null}
+        ]}],
+    });
+    let mut expanded = explicit.clone();
+    expanded["collapsed"] = json!(false);
+    expanded["changed_files"] = json!(["compact.rs"]);
+    let msg = |wire| serde_json::from_value::<tether_plugins::UiNode>(wire).unwrap();
+    snapshot.views.insert(PluginSlot::MainView, msg(json!({
+        "kind":"column","children":[
+            {"kind":"chat_message","key":"user","role":"user","content":"可选择的群聊输入","copy_text":"群聊原文"},
+            history,
+            live
+        ]
+    })));
+    snapshot.views.insert(PluginSlot::Modal, msg(explicit));
+    let catalog = PluginCatalog {
+        scan: 1,
+        plugins: BTreeMap::from([("message-test".into(), Arc::new(snapshot))]),
+        ..Default::default()
+    };
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(1060.), px(720.)), |window, cx| {
+        let mut view =
+            TetherWindow::loading(window, cx, View::Plugin("message-test".into()), false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        let source = view
+            .state
+            .sessions
+            .iter()
+            .find(|row| row.session.id == "source")
+            .unwrap();
+        assert!(source.events().is_empty());
+        assert!(source.session.unread);
+        view.runtime = Some(runtime.clone());
+        cx.set_reduce_motion(true);
+        view.sync_plugin_catalog(catalog, window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "折叠的历史摘要");
+    handle
+        .read_with(&visual, |view, _| {
+            let source = view
+                .state
+                .sessions
+                .iter()
+                .find(|row| row.session.id == "source")
+                .unwrap();
+            assert!(source.events().is_empty(), "折叠消息无需加载来源时间线");
+        })
+        .unwrap();
+    history["collapsed"] = json!(false);
+    live["collapsed"] = json!(false);
+    handle
+        .update(&mut visual, |view, _, cx| {
+            let snapshot =
+                Arc::make_mut(&mut view.plugins.cards.get_mut("message-test").unwrap().snapshot);
+            let root = snapshot.views.get_mut(&PluginSlot::MainView).unwrap();
+            assert!(root.patch_by_key("history", msg(history)));
+            assert!(root.patch_by_key("live", msg(live)));
+            cx.notify();
+        })
+        .unwrap();
+    wait_for_plugin_text(&mut visual, "历史正文");
+    handle
+        .read_with(&visual, |view, _| {
+            assert_eq!(view.state.active().unwrap().session.id, "current");
+            assert!(
+                view.state
+                    .sessions
+                    .iter()
+                    .find(|row| row.session.id == "source")
+                    .unwrap()
+                    .session
+                    .unread
+            );
+        })
+        .unwrap();
+
+    let message = visual.debug_bounds("local-prompt-text").unwrap();
+    visual.simulate_mouse_move(message.center(), None, Default::default());
+    draw(&mut visual);
+    let copy = visual.update(|window, _| {
+        snapshots(window)
+            .into_iter()
+            .find(|item| item.visible() && item.label() == Some("复制消息"))
+            .unwrap()
+            .bounds()
+    });
+    visual.simulate_click(copy.center(), Default::default());
+    assert_eq!(
+        visual.read_from_clipboard().unwrap().text().as_deref(),
+        Some("群聊原文")
+    );
+
+    click(&mut visual, "process-group:history-thought");
+    click(&mut visual, "disclosure:history-tool");
+    wait_for_plugin_text(&mut visual, "历史工具详情");
+    let changed_file = visual.debug_bounds("changed-file:0").unwrap();
+    visual.simulate_mouse_down(
+        changed_file.center(),
+        MouseButton::Right,
+        Default::default(),
+    );
+    visual.simulate_mouse_up(
+        changed_file.center(),
+        MouseButton::Right,
+        Default::default(),
+    );
+    visual.run_until_parked();
+    draw(&mut visual);
+    assert!(
+        visual.update(|window, _| snapshots(window).into_iter().any(|item| {
+            item.label() == Some("在 Finder 中显示") && item.disabled() != Some(true)
+        }))
+    );
+    visual.simulate_keystrokes("escape");
+
+    handle
+        .update(&mut visual, |view, window, cx| {
+            let mut source = view
+                .state
+                .sessions
+                .iter()
+                .find(|row| row.session.id == "source")
+                .unwrap()
+                .session
+                .clone();
+            source.status = SessionStatus::Running;
+            view.sync_events(
+                [
+                    RuntimeEvent::SessionUpserted(source),
+                    RuntimeEvent::SessionEventAppended(event(
+                        "live-thought",
+                        "live",
+                        SessionEventKind::ThoughtDelta {
+                            text: "实时思考".into(),
+                        },
+                    )),
+                    RuntimeEvent::SessionEventAppended(event(
+                        "live-tool",
+                        "live",
+                        SessionEventKind::ToolCall {
+                            tool_name: "实时工具".into(),
+                            summary: "运行中的步骤".into(),
+                            ok: None,
+                        },
+                    )),
+                ]
+                .into_iter(),
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    wait_for_plugin_text(&mut visual, "正在执行 · 实时工具 运行中的步骤");
+
+    let mut opened = plugin_call(
+        handle,
+        &mut visual,
+        "message-test",
+        "ui.set_modal",
+        json!({"open":true,"title":"历史消息"}),
+    );
+    visual.run_until_parked();
+    assert!(opened.try_recv().unwrap().is_ok());
+    wait_for_plugin_text(&mut visual, "紧凑摘要");
+    visual.update(|window, _| {
+        let labels = texts(window);
+        for pair in [["最高档", "已完成"], ["执行者 → 全体成员", "执行者 ↩ 你"]]
+        {
+            let [first, second] = pair.map(|name| {
+                labels
+                    .iter()
+                    .find(|entry| entry.visible() && entry.text() == name)
+                    .unwrap()
+            });
+            assert_ne!(
+                first.path(),
+                second.path(),
+                "消息标签应有独立的辅助功能标识"
+            );
+        }
+    });
+    assert!(!visual.update(|window, _| texts(window)
+        .iter()
+        .any(|item| item.visible() && item.text() == "展开后的正文")));
+    handle
+        .update(&mut visual, |view, _, cx| {
+            let snapshot =
+                Arc::make_mut(&mut view.plugins.cards.get_mut("message-test").unwrap().snapshot);
+            assert!(snapshot
+                .views
+                .get_mut(&PluginSlot::Modal)
+                .unwrap()
+                .patch_by_key("explicit", msg(expanded)));
+            cx.notify();
+        })
+        .unwrap();
+    wait_for_plugin_text(&mut visual, "展开后的正文");
+    visual.simulate_mouse_move(point(px(12.), px(60.)), None, Default::default());
+    for mode in [
+        gpui_kit::component::ThemeMode::Light,
+        gpui_kit::component::ThemeMode::Dark,
+    ] {
+        visual.update(|_, cx| {
+            gpui_kit::component::Theme::change(mode, None, cx);
+            super::Palette::current(cx).apply(cx);
+        });
+        draw(&mut visual);
+        visual.update(|window, cx| {
+            let palette = super::Palette::current(cx);
+            let scale = window.scale_factor();
+            let label = texts(window)
+                .into_iter()
+                .find(|item| item.visible() && item.text() == "compact.rs")
+                .unwrap();
+            let label_center = label.bounds().scale(scale).center();
+            let quads = window.painted_quads();
+            let pill = quads
+                .iter()
+                .find(|quad| {
+                    quad.bounds.contains(&label_center)
+                        && quad.bounds.size.height == size(px(0.), px(25.)).scale(scale).height
+                        && quad.background == palette.surface_bg.into()
+                })
+                .expect("紧凑卡中的文件药丸应有独立背景");
+            assert!(
+                quads.iter().any(|quad| {
+                    quad.bounds == pill.bounds && quad.border_color == palette.hairline
+                }),
+                "{mode:?} 紧凑卡中的文件药丸需要边框"
+            );
+        });
+    }
+    click(&mut visual, "process-group:manual");
+    assert!(visual.debug_bounds("disclosure:6:manual/index:0").is_some());
+    click(&mut visual, "disclosure:6:manual/id:0");
+    wait_for_plugin_text(&mut visual, "显式工具详情");
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.close_plugin_modal(window, cx);
+        })
+        .unwrap();
+    draw(&mut visual);
+    handle
+        .read_with(&visual, |view, _| {
+            assert!(view.plugins.cards["message-test"].widgets
+                [&super::Surface::Slot(PluginSlot::Modal)]
+                .message_disclosures
+                .is_empty());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn chat_timeline_preserves_browsing_and_jumps_across_plugin_pages(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("timeline-test");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "timeline-test"
+name = "聊天时间线测试"
+version = "1"
+entry = "python3 main.py"
+slots = ["main_view"]
+[entries.rail]
+target = "main_view"
+icon = "file"
+label = "时间线测试"
+sidebar_mode = "none"
+main_layout = "fixed"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("main.py"),
+        r#"
+import json, sys
+
+def item(key):
+    return {"kind":"box","key":key,"min_height":94,
+            "children":[{"kind":"chat_message","key":f"msg-{key}","role":"assistant","content":key}]}
+
+timeline = {
+    "kind":"chat_timeline","key":"feed","anchor_key":"topic-a",
+    "items":[item(str(i)) for i in range(10)],
+    "minimap":[{"id":"older","preview":"历史页","loaded":False,
+                "on_jump_unloaded_action_id":"load","on_jump_unloaded_payload":{"wanted":"older"}}]
+              + [{"id":str(i),"preview":f"条目 {i}"} for i in range(10)],
+    "header":[{"kind":"text","value":"页首"}],
+    "footer":[{"kind":"text","value":"页尾"}],
+}
+
+def emit(method, **params):
+    print(json.dumps({"event":method,"params":{"slot":"main_view",**params}}), flush=True)
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    event = frame.get("event")
+    if event == "host.init":
+        actions = [{"kind":"button","label":label,"action_id":action}
+                   for action,label in [("append","追加"),("prepend","前插"),("a","话题 A"),("b","话题 B"),("add_missing","准备缺失目标"),("late","迟到的页面")]]
+        emit("ui.render", root={"kind":"column","grow":True,"children":[
+            {"kind":"row","children":actions},
+            {"kind":"text","key":"receipt","value":"时间线已就绪"},timeline
+        ]})
+    elif event == "ui.action":
+        action = frame["params"]["action_id"]
+        if action == "append":
+            timeline["items"].append(item("new"))
+            timeline["minimap"].append({"id":"new","preview":"新消息"})
+        elif action == "prepend":
+            timeline["items"].insert(0,item("prepended"))
+            timeline["minimap"].insert(1,{"id":"prepended","preview":"前插消息"})
+        elif action == "load":
+            assert frame["params"]["payload"] == {"wanted":"older"}
+            timeline["items"].insert(0,item("older"))
+            timeline["minimap"][0]["loaded"] = True
+        elif action == "add_missing":
+            timeline["minimap"][:0] = [
+                {"id":"missing","preview":"已消失","loaded":False,"on_jump_unloaded_action_id":"missing"},
+                {"id":"late","preview":"仍未加载","loaded":False,"on_jump_unloaded_action_id":"unchanged"},
+            ]
+        elif action == "missing":
+            del timeline["minimap"][0]
+        elif action == "late":
+            timeline["items"].insert(0,item("late"))
+            timeline["minimap"][0]["loaded"] = True
+        shown = timeline if action != "b" else {
+            "kind":"chat_timeline","key":"feed","anchor_key":"topic-b",
+            "presentation":"terminal","terminal_session_id":"unknown",
+            "items":[],"empty_state":{"kind":"text","value":"另一话题暂无消息"},
+        }
+        emit("ui.render_patch", key="feed", node=shown)
+        emit("ui.render_patch", key="receipt", node={"kind":"text","key":"receipt","value":f"完成 {action}"})
+    elif event == "host.shutdown":
+        break
+"#,
+    ).unwrap();
+    let handle = start_panel_fixture(
+        cx,
+        dir.path(),
+        View::Plugin("timeline-test".into()),
+        px(920.),
+    );
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "时间线已就绪");
+    let handle_for = |visual: &mut VisualTestContext, anchor: &str| {
+        handle
+            .update(visual, |view, _, _| {
+                view.plugins
+                    .widgets_mut("timeline-test", super::Surface::Slot(PluginSlot::MainView))
+                    .unwrap()
+                    .timeline_views
+                    .get_mut("key/feed")
+                    .unwrap()
+                    .get_mut(anchor)
+                    .unwrap()
+                    .viewport
+                    .timeline_scroll
+                    .clone()
+            })
+            .unwrap()
+    };
+    let scroll = handle_for(&mut visual, "topic-a");
+    assert!(scroll.max_offset().y > px(300.));
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+    let bounds = visual.debug_bounds("plugin-node:chat-timeline").unwrap();
+    visual.simulate_event(ScrollEvent {
+        position: bounds.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(300.))),
+        modifiers: Default::default(),
+        touch_phase: TouchPhase::Moved,
+        source: Default::default(),
+    });
+    draw(&mut visual);
+    let browsing = scroll.offset().y;
+    assert!(browsing > -scroll.max_offset().y);
+    let click_action = |visual: &mut VisualTestContext, label: &str, action: &str| {
+        let position = visual.update(|window, _| {
+            snapshots(window)
+                .into_iter()
+                .find(|item| item.label() == Some(label) && item.visible())
+                .unwrap()
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(position, Default::default());
+        wait_for_plugin_text(visual, &format!("完成 {action}"));
+        draw(visual);
+        draw(visual);
+    };
+    click_action(&mut visual, "追加", "append");
+    assert_eq!(scroll.offset().y, browsing);
+    click_action(&mut visual, "前插", "prepend");
+    assert_eq!(scroll.offset().y, browsing - px(106.));
+    click(&mut visual, "turn-minimap:0");
+    wait_for_plugin_text(&mut visual, "完成 load");
+    draw(&mut visual);
+    draw(&mut visual);
+    let older = visual.update(|window, _| {
+        texts(window)
+            .into_iter()
+            .find(|item| item.visible() && item.text() == "older")
+            .unwrap()
+            .bounds()
+    });
+    assert!((older.top() - bounds.top()).abs() < px(24.));
+    assert!(visual.debug_bounds("turn-minimap-active").is_some());
+    click(&mut visual, "turn-minimap:4");
+    draw(&mut visual);
+    draw(&mut visual);
+    let reading = scroll.offset().y;
+    assert!(reading < px(-200.));
+    click_action(&mut visual, "话题 B", "b");
+    wait_for_plugin_text(&mut visual, "另一话题暂无消息");
+    assert_eq!(handle_for(&mut visual, "topic-b").offset().y, px(0.));
+    assert!(visual.debug_bounds("turn-minimap").is_none());
+    assert!(visual.update(|window, _| texts(window)
+        .into_iter()
+        .any(|item| item.visible() && item.text() == "当前显示结构化时间线")));
+    click_action(&mut visual, "话题 A", "a");
+    assert_eq!(scroll.offset().y, reading);
+    click_action(&mut visual, "准备缺失目标", "add_missing");
+    click(&mut visual, "turn-minimap:0");
+    wait_for_plugin_text(&mut visual, "完成 missing");
+    draw(&mut visual);
+    assert_eq!(scroll.offset().y, reading);
+    assert!(reading > -scroll.max_offset().y);
+    click(&mut visual, "turn-minimap:0");
+    wait_for_plugin_text(&mut visual, "完成 unchanged");
+    draw(&mut visual);
+    assert_eq!(scroll.offset().y, reading);
+    click_action(&mut visual, "迟到的页面", "late");
+    assert_eq!(scroll.offset().y, reading - px(106.));
+    assert!(scroll.offset().y > -scroll.max_offset().y);
+}
+
+#[gpui_kit::test]
+fn agent_group_restores_the_loaded_page_and_its_anchor_after_switching_groups(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/agent-group");
+    let plugin = dir.path().join("agent-group");
+    fs::create_dir(&plugin).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().extension().is_some_and(|ext| ext == "py")
+            || entry.file_name() == "plugin.toml"
+        {
+            fs::copy(entry.path(), plugin.join(entry.file_name())).unwrap();
+        }
+    }
+    let status = std::process::Command::new("python3")
+        .args([
+            "-B",
+            "-c",
+            r#"
+import sys
+from store import Store
+
+store = Store(sys.argv[1])
+a = store.create_group("验收群 A", "test")
+b = store.create_group("验收群 B", "test")
+store.append_message(b["id"], "user", "你", "B-01")
+for i in range(1, 34):
+    store.append_message(a["id"], "user", "你", f"A-{i:02}")
+"#,
+        ])
+        .arg(dir.path().join("plugin-data/agent-group"))
+        .current_dir(&plugin)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let handle = start_panel_fixture(
+        cx,
+        dir.path(),
+        View::Plugin("agent-group".into()),
+        px(1080.),
+    );
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "A-33");
+    for wanted in ["A-23", "A-13"] {
+        click(&mut visual, "turn-minimap:0");
+        wait_for_plugin_text(&mut visual, wanted);
+        draw(&mut visual);
+        draw(&mut visual);
+    }
+    let anchor_top = |visual: &mut VisualTestContext| {
+        let bounds = visual.debug_bounds("plugin-node:chat-timeline").unwrap();
+        visual.update(|window, _| {
+            texts(window)
+                .into_iter()
+                .find(|item| item.visible() && item.text() == "A-13")
+                .unwrap()
+                .bounds()
+                .top()
+                - bounds.top()
+        })
+    };
+    let before_switch = anchor_top(&mut visual);
+    assert!(before_switch.abs() <= px(28.));
+    let select = |visual: &mut VisualTestContext, group: &str| {
+        let position = visual.update(|window, _| {
+            texts(window)
+                .into_iter()
+                .find(|item| {
+                    item.visible() && item.text() == group && item.bounds().left() < px(270.)
+                })
+                .unwrap()
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(position, Default::default());
+    };
+    select(&mut visual, "验收群 B");
+    wait_for_plugin_text(&mut visual, "B-01");
+    assert!(visual.debug_bounds("turn-minimap").is_none());
+    select(&mut visual, "验收群 A");
+    wait_for_plugin_text(&mut visual, "A-13");
+    draw(&mut visual);
+    assert!((anchor_top(&mut visual) - before_switch).abs() <= px(1.));
 }

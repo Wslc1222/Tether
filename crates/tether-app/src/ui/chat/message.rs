@@ -1,0 +1,790 @@
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Instant,
+};
+
+use gpui_kit::{
+    base::{h_flex, v_flex, SelectableText, StyledExt, TestTextExt},
+    component::{
+        avatar::Avatar,
+        button::{Button, ButtonVariants},
+        label::Label,
+        menu::{ContextMenuExt, PopupMenuItem},
+        tooltip::Tooltip,
+        ActiveTheme, Icon, Sizable,
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+use tether_core::{is_local_prompt_sender, SessionEvent, SessionEventKind, SessionOrigin};
+use tether_plugins::ui::{
+    ChatContentFormat, ChatMessageAppearance, ChatMessageBadge, ChatMessageRole, Tone,
+};
+
+use crate::{
+    attachments::{self, ThumbnailCache, ThumbnailKey, ThumbnailSize},
+    icons::AppIcon,
+    state::origin_label,
+};
+
+use super::super::{icon_button, markdown::changed_file_target, Palette, TetherWindow, ToastKind};
+
+const PROMPT_PREVIEW_LINES: usize = 4;
+const PROMPT_PREVIEW_CHARS: usize = 240;
+
+pub(in crate::ui) struct Message<'a> {
+    pub id: &'a str,
+    pub role: ChatMessageRole,
+    pub appearance: ChatMessageAppearance,
+    pub header: Option<AnyElement>,
+    pub header_action: Option<Button>,
+    pub accent: Option<Hsla>,
+    pub directions: &'a [String],
+    pub quote: Option<&'a str>,
+    pub content: Option<&'a str>,
+    pub format: Option<ChatContentFormat>,
+    pub collapsed: bool,
+    pub collapsed_preview: Option<&'a str>,
+    pub preview_lines: usize,
+    pub images: Vec<AnyElement>,
+    pub processes: Vec<AnyElement>,
+    pub changed_files: &'a [String],
+    pub status: Option<(&'a str, Tone)>,
+    pub timestamp: Option<&'a str>,
+    pub copy_text: Option<&'a str>,
+    pub actions: Vec<AnyElement>,
+    pub tags: Vec<AnyElement>,
+    pub workspace: Option<&'a Path>,
+    pub text_focus: Option<FocusHandle>,
+}
+
+impl<'a> Message<'a> {
+    pub fn new(id: &'a str, role: ChatMessageRole) -> Self {
+        Self {
+            id,
+            role,
+            appearance: ChatMessageAppearance::Plain,
+            header: None,
+            header_action: None,
+            accent: None,
+            directions: &[],
+            quote: None,
+            content: None,
+            format: None,
+            collapsed: false,
+            collapsed_preview: None,
+            preview_lines: 3,
+            images: Vec::new(),
+            processes: Vec::new(),
+            changed_files: &[],
+            status: None,
+            timestamp: None,
+            copy_text: None,
+            actions: Vec::new(),
+            tags: Vec::new(),
+            workspace: None,
+            text_focus: None,
+        }
+    }
+
+    pub fn render(self, cx: &Context<TetherWindow>) -> Div {
+        let palette = Palette::current(cx);
+        let user_bubble =
+            self.role == ChatMessageRole::User && self.appearance == ChatMessageAppearance::Plain;
+        let system_separator = self.role == ChatMessageRole::System
+            && self.appearance == ChatMessageAppearance::Plain
+            && self.format.is_none()
+            && self.header.is_none()
+            && self.status.is_none()
+            && self.directions.is_empty()
+            && self.quote.is_none()
+            && self.images.is_empty()
+            && self.processes.is_empty()
+            && self.changed_files.is_empty()
+            && self.actions.is_empty()
+            && self.tags.is_empty()
+            && self.timestamp.is_none()
+            && !self.collapsed;
+        let compact = self.appearance == ChatMessageAppearance::Compact;
+        let alert = match self.appearance {
+            ChatMessageAppearance::Danger => Some(palette.status_error),
+            ChatMessageAppearance::Warning => Some(palette.status_warning),
+            _ => None,
+        };
+        if system_separator {
+            return h_flex()
+                .gap_2()
+                .child(div().flex_1().h(px(1.)).bg(palette.hairline))
+                .children(
+                    self.content.map(|text| {
+                        badge("system-message-label", text, palette.text_secondary, false)
+                    }),
+                )
+                .child(div().flex_1().h(px(1.)).bg(palette.hairline));
+        }
+
+        let body = if self.collapsed {
+            self.collapsed_preview.or(self.content).map(|preview| {
+                div()
+                    .id("message-preview")
+                    .focusable()
+                    .role(Role::Label)
+                    .aria_value(preview.to_owned())
+                    .w_full()
+                    .min_w_0()
+                    .line_clamp(self.preview_lines)
+                    .text_ellipsis()
+                    .child(SelectableText::new("message-preview", preview.to_owned()))
+                    .test_text(preview.to_owned())
+                    .into_any_element()
+            })
+        } else {
+            self.content
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| {
+                    let markdown = self
+                        .format
+                        .map_or(self.role == ChatMessageRole::Assistant, |format| {
+                            format == ChatContentFormat::Markdown
+                        });
+                    if markdown {
+                        TetherWindow::markdown(self.id, text, self.workspace, cx).into_any_element()
+                    } else {
+                        div()
+                            .id("message-plain-text")
+                            .when(self.text_focus.is_none(), |el| el.focusable())
+                            .role(Role::Label)
+                            .aria_value(text.to_owned())
+                            .when(user_bubble, |el| {
+                                el.debug_selector(|| "local-prompt-text".into())
+                            })
+                            .when_some(self.text_focus, |el, focus| {
+                                el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    focus.focus(window, cx)
+                                })
+                            })
+                            .child(SelectableText::new("local-prompt-text", text.to_owned()))
+                            .test_text(text.to_owned())
+                            .into_any_element()
+                    }
+                })
+        };
+        let content = v_flex()
+            .min_w_0()
+            .when(
+                user_bubble || compact || alert.is_some() || self.header.is_some(),
+                |el| el.gap_2(),
+            )
+            .when(user_bubble, |el| {
+                el.max_w(px(560.))
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(palette.control_border)
+                    .bg(palette.soft_bg)
+                    .px(px(13.))
+                    .py(px(12.))
+                    .text_size(px(14.))
+                    .line_height(px(19.))
+                    .text_color(palette.text_body)
+            })
+            .when(compact || alert.is_some(), |el| {
+                let stripe = alert.or(self.accent).unwrap_or(palette.text_secondary);
+                el.w_full()
+                    .relative()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(alert.map_or(palette.hairline, |tone| tone.opacity(0.40)))
+                    .bg(alert.map_or(palette.soft_bg, |tone| {
+                        palette.surface_bg.blend(tone.opacity(0.08))
+                    }))
+                    .pl_4()
+                    .pr_3()
+                    .py_3()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(1.))
+                            .top(px(10.))
+                            .bottom(px(10.))
+                            .w(px(3.))
+                            .rounded_full()
+                            .bg(stripe),
+                    )
+            })
+            .children(self.header.map(|sender| {
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .min_h(px(24.))
+                    .child(sender)
+                    .children(self.header_action)
+            }))
+            .children(
+                self.directions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, direction)| {
+                        Label::new(direction.clone())
+                            .id(("message-direction", index))
+                            .text_xs()
+                            .truncate()
+                            .text_color(palette.text_secondary)
+                    }),
+            )
+            .children(self.quote.map(|quote| {
+                div()
+                    .border_l_2()
+                    .border_color(palette.accent)
+                    .rounded(px(4.))
+                    .bg(if user_bubble {
+                        palette.surface_bg
+                    } else {
+                        palette.inset_bg
+                    })
+                    .px_2()
+                    .py_1()
+                    .child(
+                        Label::new(quote.to_owned())
+                            .text_xs()
+                            .truncate()
+                            .text_color(palette.text_secondary),
+                    )
+            }))
+            .when(!self.collapsed, |el| el.children(self.processes))
+            .children(body)
+            .when(
+                !self.images.is_empty()
+                    && (!self.collapsed || (compact && self.role == ChatMessageRole::User)),
+                |el| el.child(h_flex().flex_wrap().gap_2().children(self.images)),
+            )
+            .when(!self.collapsed && !self.changed_files.is_empty(), |el| {
+                el.child(changed_files(
+                    self.changed_files,
+                    self.workspace,
+                    compact,
+                    palette,
+                    cx,
+                ))
+            })
+            .children(self.status.map(|(text, tone)| {
+                Label::new(text.to_owned()).mt_3().text_sm().text_color(
+                    super::super::plugin::tone_color(Some(tone.as_str()), cx)
+                        .unwrap_or(palette.text_secondary),
+                )
+            }));
+        let footer = (!self.actions.is_empty() || self.timestamp.is_some()).then(|| {
+            h_flex()
+                .gap_2()
+                .w_full()
+                .when(user_bubble, |row| row.justify_end())
+                .when(!user_bubble, |row| row.justify_between())
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .min_w_0()
+                        .children(self.actions),
+                )
+                .children(self.timestamp.map(|time| {
+                    Label::new(time.to_owned())
+                        .text_xs()
+                        .flex_shrink_0()
+                        .text_color(palette.text_secondary)
+                }))
+        });
+        let tags =
+            (!self.tags.is_empty()).then(|| h_flex().flex_wrap().gap_1().children(self.tags));
+        if user_bubble {
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(
+                    h_flex().w_full().justify_end().mb(px(6.)).child(
+                        h_flex()
+                            .id("local-prompt")
+                            .group("local-prompt")
+                            .items_end()
+                            .min_w_0()
+                            .children(self.copy_text.filter(|text| !text.trim().is_empty()).map(
+                                |text| {
+                                    let text = text.to_owned();
+                                    div()
+                                        .id("local-prompt-actions")
+                                        .flex_shrink_0()
+                                        .mr_1()
+                                        .invisible()
+                                        .group_hover("local-prompt", |style| style.visible())
+                                        .child(
+                                            icon_button(
+                                                "copy-local-prompt",
+                                                AppIcon::Copy,
+                                                "复制消息",
+                                            )
+                                            .size(px(22.))
+                                            .text_color(palette.text_secondary)
+                                            .on_click(
+                                                cx.listener(move |view, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(text.clone()),
+                                                    );
+                                                    view.toast(
+                                                        ToastKind::Success,
+                                                        "已复制消息",
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                },
+                            ))
+                            .child(content),
+                    ),
+                )
+                .children(footer)
+                .children(tags)
+        } else {
+            content.children(footer).children(tags)
+        }
+    }
+}
+
+fn badge(id: impl Into<ElementId>, label: &str, color: Hsla, dot: bool) -> Div {
+    h_flex()
+        .gap_1()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(4.))
+        .bg(color.opacity(0.10))
+        .text_color(color)
+        .when(dot, |el| {
+            el.child(div().size(px(5.)).rounded_full().bg(color))
+        })
+        .child(Label::new(label.to_owned()).id(id).text_xs())
+}
+
+pub(in crate::ui) fn sender_header(
+    name: &str,
+    avatar: Option<Hsla>,
+    icon: Option<AnyElement>,
+    subtitle: Option<&str>,
+    model: Option<&str>,
+    badges: &[ChatMessageBadge],
+    cx: &App,
+) -> Div {
+    let palette = Palette::current(cx);
+    h_flex()
+        .gap_2()
+        .min_w_0()
+        .flex_1()
+        .children(avatar.map(|tone| {
+            Avatar::new()
+                .name(name.to_owned())
+                .xsmall()
+                .bg(tone.opacity(0.18))
+                .text_color(tone)
+        }))
+        .children(icon)
+        .child(
+            Label::new(name.to_owned())
+                .text_size(px(12.))
+                .font_medium()
+                .min_w_0()
+                .truncate(),
+        )
+        .children(subtitle.map(|subtitle| {
+            Label::new(subtitle.to_owned())
+                .text_xs()
+                .text_color(palette.text_secondary)
+        }))
+        .children(model.map(|model| {
+            Label::new(model.to_owned())
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_color(palette.text_secondary)
+        }))
+        .children(badges.iter().enumerate().map(|(index, item)| {
+            let color = super::super::plugin::tone_color(item.tone.map(Tone::as_str), cx)
+                .unwrap_or(palette.text_secondary);
+            badge(
+                ("message-badge", index),
+                &item.label,
+                color,
+                item.dot.unwrap_or(false),
+            )
+        }))
+}
+
+fn changed_files(
+    files: &[String],
+    workspace: Option<&Path>,
+    compact: bool,
+    palette: Palette,
+    cx: &Context<TetherWindow>,
+) -> Div {
+    let background = if compact {
+        palette.surface_bg
+    } else {
+        palette.soft_bg
+    };
+    h_flex()
+        .mt(px(14.))
+        .gap(px(8.))
+        .flex_wrap()
+        .children(files.iter().enumerate().map(|(index, path)| {
+            let full = SharedString::from(path.clone());
+            let context_path = full.clone();
+            let click_path = full.clone();
+            let click_workspace = workspace.map(PathBuf::from);
+            let menu_workspace = click_workspace.clone();
+            let enabled =
+                workspace.is_some() || Path::new(path).is_absolute() || path.starts_with("file:");
+            let name = Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(path);
+            let file = h_flex()
+                .id(("changed-file", index))
+                .debug_selector(|| format!("changed-file:{index}"))
+                .gap_1p5()
+                .max_w_full()
+                .rounded(px(7.))
+                .px(px(9.))
+                .h(px(25.))
+                .bg(background)
+                .when(compact, |el| el.border_1().border_color(palette.hairline))
+                .when(enabled, |el| el.cursor_pointer())
+                .when(!enabled, |el| el.opacity(0.6))
+                .hover(|el| {
+                    el.bg(background.blend(palette.hover()))
+                        .text_color(palette.text_primary)
+                })
+                .text_color(palette.text_secondary)
+                .child(Icon::new(AppIcon::FileText).size(px(12.)))
+                .child(
+                    Label::new(name.to_owned())
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.))
+                        .font_family(cx.theme().mono_font_family.clone()),
+                )
+                .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                .when(enabled, |file| {
+                    file.on_click(cx.listener(move |view, _, _, cx| {
+                        if let Some(path) =
+                            changed_file_target(&click_path, click_workspace.as_deref())
+                        {
+                            view.open_conversation_file(path, None, cx);
+                        } else {
+                            view.toast(ToastKind::Warning, "找不到此文件", cx);
+                        }
+                    }))
+                });
+            if enabled {
+                file.context_menu(move |menu, _, _| {
+                    let path = changed_file_target(&context_path, menu_workspace.as_deref());
+                    menu.item(
+                        PopupMenuItem::new("在 Finder 中显示")
+                            .disabled(path.is_none())
+                            .on_click(move |_, _, cx| {
+                                if let Some(path) = &path {
+                                    cx.reveal_path(path);
+                                }
+                            }),
+                    )
+                })
+                .into_any_element()
+            } else {
+                file.into_any_element()
+            }
+        }))
+}
+
+pub(in crate::ui) fn attachment_thumbnail(
+    cache: &Rc<RefCell<ThumbnailCache>>,
+    key: ThumbnailKey,
+    fallback: Option<AnyElement>,
+    cx: &Context<TetherWindow>,
+) -> Div {
+    let cache = cache.clone();
+    let view = cx.weak_entity();
+    div()
+        .relative()
+        .when(
+            fallback.is_none() || key.size == ThumbnailSize::Composer,
+            |image| image.size_full().bg(Palette::current(cx).inset_bg),
+        )
+        .children(fallback)
+        .child(
+            canvas(
+                move |bounds, window, cx| {
+                    if !window.content_mask().bounds.intersects(&bounds) {
+                        return None;
+                    }
+                    let mut thumbnails = cache.borrow_mut();
+                    if thumbnails.request(&key, Instant::now()) {
+                        let renderer = cx.svg_renderer();
+                        let source = key.clone();
+                        let load = cx
+                            .background_executor()
+                            .spawn(async move { attachments::load_thumbnail(&source, renderer) });
+                        let key = key.clone();
+                        let cache = cache.clone();
+                        let view = view.clone();
+                        window
+                            .spawn(cx, async move |cx| {
+                                let image = load.await;
+                                let failed = image.is_none();
+                                let _ = cx.update(|window, cx| {
+                                    let mut cache = cache.borrow_mut();
+                                    for image in cache.insert(key.clone(), image, Instant::now()) {
+                                        image.drop_from_window(window);
+                                    }
+                                    if cache.is_visible(&key) {
+                                        if let Some(view) = view.upgrade() {
+                                            cx.notify(view.entity_id());
+                                        }
+                                    }
+                                });
+                                if failed {
+                                    cx.background_executor()
+                                        .timer(attachments::THUMBNAIL_RETRY)
+                                        .await;
+                                    let _ = cx.update(|_, cx| {
+                                        if cache.borrow().is_visible(&key) {
+                                            if let Some(view) = view.upgrade() {
+                                                cx.notify(view.entity_id());
+                                            }
+                                        }
+                                    });
+                                }
+                            })
+                            .detach();
+                    }
+                    thumbnails.image(&key)
+                },
+                |bounds, image, window, cx| {
+                    if let Some(image) = image {
+                        let animated =
+                            image.animated() && window.is_window_active() && !cx.reduce_motion();
+                        let (frame, index) = image.frame(animated);
+                        let fitted = ObjectFit::Cover.get_bounds(bounds, frame.size(index));
+                        let _ = window.paint_image(
+                            bounds,
+                            fitted,
+                            Corners::all(px(8.)),
+                            frame,
+                            index,
+                            false,
+                        );
+                        if animated {
+                            window.request_animation_frame();
+                        }
+                    }
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+}
+
+pub(in crate::ui) fn image_thumbnail(
+    cache: &Rc<RefCell<ThumbnailCache>>,
+    index: usize,
+    path: &Path,
+    alt: Option<&str>,
+    palette: Palette,
+    cx: &Context<TetherWindow>,
+) -> AnyElement {
+    let path = path.to_owned();
+    let name: SharedString = alt
+        .map(str::to_owned)
+        .or_else(|| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "图片".into())
+        .into();
+    let key = ThumbnailKey {
+        path: path.clone(),
+        size: ThumbnailSize::Chat,
+    };
+    let failed = cache.borrow().failed(&key);
+    let fallback = failed.then(|| {
+        h_flex()
+            .max_w(px(190.))
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .bg(palette.inset_bg)
+            .text_color(palette.text_secondary)
+            .text_sm()
+            .child(Icon::new(AppIcon::Image).size(px(14.)).flex_shrink_0())
+            .child(div().min_w_0().truncate().child(name.clone()))
+            .into_any_element()
+    });
+    let (width, height) = key.size.pixels();
+    Button::new(("prompt-image", index))
+        .ghost()
+        .p_0()
+        .when_else(
+            failed,
+            |button| button.h_auto(),
+            |button| button.w(px(width as f32 / 2.)).h(px(height as f32 / 2.)),
+        )
+        .rounded(px(8.))
+        .overflow_hidden()
+        .accessibility_label(format!("打开图片 {name}"))
+        .child(attachment_thumbnail(cache, key, fallback, cx))
+        .on_click(move |_, _, cx| {
+            if path.is_file() {
+                cx.open_with_system(&path);
+            }
+        })
+        .into_any_element()
+}
+
+pub(in crate::ui) fn collapsed_prompt_excerpt(text: &str) -> Option<&str> {
+    let text = text.trim_end();
+    let char_limit = text
+        .char_indices()
+        .nth(PROMPT_PREVIEW_CHARS)
+        .map_or(text.len(), |(index, _)| index);
+    let excerpt = &text[..char_limit];
+    let line_limit = excerpt
+        .match_indices('\n')
+        .nth(PROMPT_PREVIEW_LINES - 1)
+        .map_or(excerpt.len(), |(index, _)| index);
+    (line_limit < text.len()).then(|| excerpt[..line_limit].trim_end())
+}
+
+impl TetherWindow {
+    pub(in crate::ui) fn chat_event(
+        &self,
+        event: &SessionEvent,
+        first: bool,
+        has_reply: bool,
+        workspace: Option<&Path>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = Palette::current(cx);
+        let mut message = Message::new(&event.id, ChatMessageRole::Assistant);
+        message.workspace = workspace;
+        let mut row = div().id(SharedString::from(event.id.clone()));
+        match &event.kind {
+            SessionEventKind::Prompt {
+                sender,
+                text,
+                images,
+            } => {
+                row = row
+                    .debug_selector(|| format!("turn-prompt:{}", event.id))
+                    .when(!first, |row| row.mt_4());
+                message.role = ChatMessageRole::User;
+                message.content = Some(text);
+                message.images = images
+                    .iter()
+                    .enumerate()
+                    .map(|(index, image)| {
+                        image_thumbnail(
+                            &self.thumbnails,
+                            index,
+                            &image.path,
+                            image.name.as_deref(),
+                            palette,
+                            cx,
+                        )
+                    })
+                    .collect();
+                if is_local_prompt_sender(sender) {
+                    message.copy_text = Some(text);
+                    message.text_focus = Some(self.timeline_focus.clone());
+                } else {
+                    let key = format!("prompt:{}", event.id);
+                    let expanded = self.expanded_events.contains_key(&key);
+                    let plugin = sender.strip_prefix("plugin:");
+                    let source = match plugin {
+                        Some(id) => format!("插件 {id}"),
+                        None => self.bridge.display_name(sender).map_or_else(
+                            || {
+                                origin_label(&SessionOrigin::Brain {
+                                    brain_id: sender.to_owned(),
+                                })
+                            },
+                            str::to_owned,
+                        ),
+                    };
+                    message.appearance = ChatMessageAppearance::Compact;
+                    message.accent = Some(palette.brain_accent);
+                    message.format = Some(ChatContentFormat::Markdown);
+                    message.header = Some(
+                        sender_header(
+                            &source,
+                            None,
+                            plugin
+                                .is_none()
+                                .then(|| Self::brain_badge_icon(px(13.), cx).into_any_element()),
+                            Some("指令"),
+                            None,
+                            &[],
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                    if let Some(excerpt) = collapsed_prompt_excerpt(text) {
+                        let preview = format!("{excerpt}…");
+                        message.collapsed = !expanded;
+                        message.collapsed_preview = Some(&preview);
+                        message.preview_lines = PROMPT_PREVIEW_LINES;
+                        message.header_action = Some(
+                            Button::new("toggle-prompt")
+                                .debug_selector(|| key.clone())
+                                .ghost()
+                                .ml_auto()
+                                .h(px(24.))
+                                .px_2()
+                                .flex_shrink_0()
+                                .toggled(expanded)
+                                .text_size(px(12.))
+                                .text_color(palette.text_secondary)
+                                .label(if expanded { "收起" } else { "展开全部" })
+                                .on_click(
+                                    cx.listener(move |view, _, _, cx| view.toggle_event(&key, cx)),
+                                ),
+                        );
+                        return row.child(message.render(cx).mb_4());
+                    }
+                    return row.child(message.render(cx).mb_4());
+                }
+            }
+            SessionEventKind::AssistantDelta { text } => {
+                message.content = Some(text);
+                row = row.when(!first, |row| row.mt(px(12.)));
+            }
+            SessionEventKind::Completed {
+                summary,
+                changed_files,
+            } => {
+                message.content = (!has_reply && !summary.trim().is_empty()).then_some(summary);
+                message.changed_files = changed_files;
+                row = row.when(message.content.is_some(), |row| row.mt_3());
+            }
+            SessionEventKind::Failed { message: error } => {
+                let detail = format!("执行失败：{error}");
+                message.status = Some((&detail, Tone::Danger));
+                return row.child(message.render(cx));
+            }
+            SessionEventKind::Cancelled => message.status = Some(("已停止", Tone::Muted)),
+            SessionEventKind::ThoughtDelta { .. } | SessionEventKind::ToolCall { .. } => {
+                unreachable!("思考与工具调用由过程组渲染")
+            }
+        }
+        row.child(message.render(cx))
+    }
+}

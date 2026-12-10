@@ -55,6 +55,8 @@ pub struct SessionUpdate {
     pub permission_mode: Option<Option<PermissionMode>>,
     #[serde(default)]
     pub unread: Option<bool>,
+    #[serde(default)]
+    pub unread_request_id: Option<String>,
 }
 
 fn deserialize_option_update<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -881,13 +883,33 @@ impl TetherRuntime {
         if let Some(permission_mode) = update.permission_mode {
             session.permission_mode = permission_mode;
         }
-        if let Some(unread) = update.unread {
+        let unread_update = match (
+            update.unread,
+            update.unread_request_id.as_deref().map(str::trim),
+        ) {
+            (unread, None) => unread,
+            (Some(unread), Some(expected)) if !expected.is_empty() => {
+                let matches = match state.active.get(session_id) {
+                    Some(active) => active.request_id == expected,
+                    None => state.store.latest_request_id(session_id)?.as_deref() == Some(expected),
+                };
+                matches.then_some(unread)
+            }
+            _ => None,
+        };
+        if let Some(unread) = unread_update {
             session.unread = unread;
         }
         state.store.update_session(&session)?;
         self.inner
             .bus
             .publish(RuntimeEvent::SessionUpserted(session.clone()));
+        if let Some(unread) = unread_update {
+            self.inner.bus.publish(RuntimeEvent::SessionUnreadUpdated {
+                session_id: session.id.clone(),
+                unread,
+            });
+        }
         Ok(session)
     }
 

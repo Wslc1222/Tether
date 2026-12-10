@@ -1,3 +1,5 @@
+use crate::ui::chat::message::collapsed_prompt_excerpt;
+use crate::ui::chat::timeline::active_turn_index;
 use std::{
     collections::HashSet,
     sync::{mpsc, Arc},
@@ -293,12 +295,10 @@ fn running_composer_supports_default_and_alternate_actions_and_removes_queue_ite
 }
 
 use super::{
-    collapsed_prompt_excerpt,
-    minimap::{active_turn_index, turn_minimap_items, TurnMinimapItem},
-    process_group_header, process_run, recent_session_events, session_indicator,
-    session_turn_starts, workspace_activity_indicator, workspace_session_limit, Palette,
-    ProcessRun, SessionEvent, SessionEventKind, SessionIndicator, TetherWindow, View,
-    SESSION_TURN_PAGE, WORKSPACE_SESSION_PAGE,
+    minimap::{turn_minimap_items, TurnMinimapItem},
+    process_run, recent_session_events, session_indicator, session_turn_starts,
+    workspace_activity_indicator, workspace_session_limit, Palette, SessionEvent, SessionEventKind,
+    SessionIndicator, TetherWindow, View, SESSION_TURN_PAGE, WORKSPACE_SESSION_PAGE,
 };
 use super::{
     parse_workspace_session_order, serialize_workspace_session_order, sort_workspace_sessions,
@@ -2383,12 +2383,13 @@ fn process_header_tracks_running_tool_and_tail_thought() {
             ok,
         })
     };
-    let assert_header = |run: &ProcessRun<'_>, live, at_tail, icon, title, running| {
-        let (actual_icon, actual_title, actual_running) = process_group_header(run, live, at_tail);
-        assert!(actual_icon == icon);
-        assert_eq!(actual_title, title);
-        assert_eq!(actual_running, running);
-    };
+    let assert_header =
+        |run: &crate::ui::chat::process::ProcessRun<'_>, live, at_tail, icon, title, running| {
+            let (actual_icon, actual_title, actual_running) = run.header(live, at_tail);
+            assert!(actual_icon == icon);
+            assert_eq!(actual_title, title);
+            assert_eq!(actual_running, running);
+        };
     let mut events = [
         thought("检查项目"),
         tool("读取", "README.md", None),
@@ -2686,7 +2687,7 @@ fn minimap_test_runtime(sessions: &[(&str, i64)]) -> Arc<TetherRuntime> {
                 title: id.into(),
                 workspace_id: workspace.id.clone(),
                 runner_id: "test-runner".into(),
-                has_brain_prompt: turns > 1 || id == "long-one",
+                has_brain_prompt: turns > 1 || matches!(id, "long-one" | "long-image"),
                 origin: SessionOrigin::Local,
                 status: SessionStatus::Completed,
                 external_session_id: None,
@@ -2701,12 +2702,12 @@ fn minimap_test_runtime(sessions: &[(&str, i64)]) -> Arc<TetherRuntime> {
             })
             .unwrap();
         for index in 0..turns {
-            let sender = if index == 0 && (turns > 1 || id == "long-one") {
+            let sender = if index == 0 && (turns > 1 || matches!(id, "long-one" | "long-image")) {
                 "test-brain"
             } else {
                 "你"
             };
-            let text = if id == "long-one" {
+            let text = if matches!(id, "long-one" | "long-image") {
                 "这是可展开的大脑指令。\n\n".repeat(12)
             } else if sender == "你" {
                 format!("第 {} 轮指令", index + 1)
@@ -2726,7 +2727,14 @@ fn minimap_test_runtime(sessions: &[(&str, i64)]) -> Arc<TetherRuntime> {
             let prompt = SessionEventKind::Prompt {
                 sender: sender.into(),
                 text,
-                images: Vec::new(),
+                images: (id == "long-image")
+                    .then(|| ImageAttachment {
+                        path: std::env::temp_dir().join("tether-collapsed-prompt-test.png"),
+                        name: Some("长指令附件.png".into()),
+                        mime_type: "image/png".into(),
+                    })
+                    .into_iter()
+                    .collect(),
             };
             let process = [
                 (
@@ -2763,6 +2771,30 @@ fn minimap_test_runtime(sessions: &[(&str, i64)]) -> Arc<TetherRuntime> {
     }
 
     Arc::new(TetherRuntime::new(store).unwrap())
+}
+
+#[gpui_kit::test]
+fn collapsed_external_prompt_keeps_its_attachment_visible(cx: &mut TestAppContext) {
+    let runtime = minimap_test_runtime(&[("long-image", 1)]);
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(900.), px(680.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.select_session("long-image", window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("prompt:long-image-0-prompt").is_some());
+    assert!(handle
+        .read_with(&visual, |view, _| view.expanded_events.is_empty())
+        .unwrap());
+    assert!(
+        visual.update(|window, _| snapshots(window).iter().any(|item| {
+            item.visible() && item.label() == Some("打开图片 长指令附件.png")
+        }))
+    );
 }
 
 #[gpui_kit::test]
@@ -3813,9 +3845,18 @@ fn sidebar_session_rows_render_single_status_dot_for_running_failed_and_complete
 
 #[test]
 fn test_format_copyable_session_id() {
-    assert_eq!(super::format_copyable_session_id("codex", "12345"), "codex:12345");
-    assert_eq!(super::format_copyable_session_id("agy", "abcde"), "agy:abcde");
-    assert_eq!(super::format_copyable_session_id("", "native-123"), "native-123");
+    assert_eq!(
+        super::format_copyable_session_id("codex", "12345"),
+        "codex:12345"
+    );
+    assert_eq!(
+        super::format_copyable_session_id("agy", "abcde"),
+        "agy:abcde"
+    );
+    assert_eq!(
+        super::format_copyable_session_id("", "native-123"),
+        "native-123"
+    );
 }
 
 #[gpui_kit::test]

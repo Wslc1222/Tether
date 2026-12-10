@@ -140,6 +140,11 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
             "core.set_permission_mode",
             json!({"mode":"full_access"}),
         ),
+        RpcFrame::request(
+            "clear-turn-unread",
+            "core.update_session",
+            json!({"session_id":"s","unread":false,"unread_request_id":"req-A"}),
+        ),
         RpcFrame::event(
             "core.permission_mode_updated",
             json!({"mode":"full_access"}),
@@ -314,6 +319,7 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         json!({"id":"turn","method":"core.send_prompt","params":{"session_id":"s","prompt":"开始","thinking_level":3}}),
         json!({"id":"turn","method":"core.send_prompt","params":{"session_id":"s","prompt":"开始","service_tier":3}}),
         json!({"id":"permission","method":"core.update_session","params":{"session_id":"s","permission_mode":""}}),
+        json!({"id":"unread","method":"core.update_session","params":{"session_id":"s","unread":false,"unread_request_id":42}}),
         json!({"event":"core.permission_mode_updated","params":{"mode":"workspace_write"}}),
         json!({"event":"ui.render","params":{"slot":"right_panel","root":{"kind":"model_picker","service_tier":"priority"}}}),
         json!({"id":"follow-up","method":"core.submit_follow_up","params":{"session_id":"s","prompt":"继续","thinking_level":false}}),
@@ -1131,5 +1137,224 @@ fn manifest_and_frame_schemas_agree_on_wave_one_fields() {
         json!({"inputs":{"draft":""},"input_images":{"draft":[image]}}),
     ] {
         action_examples.validate(&payload).unwrap();
+    }
+}
+
+#[test]
+fn chat_composer_round_trips_and_patches_all_action_slots() {
+    let mut wire = json!({
+        "kind": "chat_composer", "key": "composer", "input_key": "draft", "value": "草稿",
+        "action_id": "send", "rows": 1, "max_rows": 6, "submit_on_enter": true,
+        "emit_on_change": false, "revision": 7, "allow_images": true,
+        "completions": [{"trigger":"@","items":[{"value":"成员","label":"成员"}]}],
+        "reply_to": {"label":"引用消息", "cancel_action_id":"cancel", "cancel_payload":{"id":1}},
+        "queue": {"title":"待发送", "resume":{"label":"继续","action_id":"resume"}, "items":[{
+            "id":"queued", "target":"成员", "preview":"排队消息", "image_count":2,
+            "paused_hint":"已暂停", "resume":{"label":"继续","action_id":"resume","payload":{"id":"queued"}},
+            "remove_action_id":"remove", "remove_payload":{"id":"queued"}
+        }]},
+        "active_control_index": 1, "next_control_action_id":"next", "next_control_payload":{"index":0},
+        "controls": [{
+            "kind":"approval","id":"approval","title":"执行确认","actor":"成员","detail":"命令",
+            "options":[{"id":"allow","label":"允许","allow":true,"action_id":"respond","payload":{"id":"allow"}}],
+            "extra_actions":[{"kind":"button","key":"approval-extra","label":"查看"}]
+        },{
+            "kind":"question","id":"question","title":"补充信息","message":"请回答两题",
+            "questions":[
+                {"id":"env","prompt":"环境","options":[{"value":"dev","label":"开发"}],
+                 "multi_select":true,"allow_custom":true,"secret":false},
+                {"id":"token","prompt":"密钥","options":[],"multi_select":false,"allow_custom":true,"secret":true}
+            ],
+            "submit_action_id":"answer","submit_payload":{"id":"question"},
+            "skip_action_id":"skip","skip_payload":{"id":"question"},
+            "extra_actions":[{"kind":"button","key":"question-extra","label":"查看"}]
+        }],
+        "leading_actions":[{"kind":"button","key":"attach","label":"图片","pick_images_for_key":"draft"}],
+        "trailing_actions":[{"kind":"row","key":"composer-actions","children":[
+            {"kind":"button","label":"发送","action_id":"send","include_input_keys":["draft"]}
+        ]}],
+        "footer":{"kind":"text","key":"footer","value":"状态"}
+    });
+    let mut node: UiNode = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(node.key(), Some("composer"));
+    assert_eq!(serde_json::to_value(&node).unwrap(), wire);
+
+    for (pointer, key) in [
+        ("/controls/0/extra_actions/0", "approval-extra"),
+        ("/controls/1/extra_actions/0", "question-extra"),
+        ("/leading_actions/0", "attach"),
+        ("/trailing_actions/0", "composer-actions"),
+        ("/footer", "footer"),
+    ] {
+        let replacement = json!({"kind":"text","key":key,"value":"已更新"});
+        assert!(node.patch_by_key(key, serde_json::from_value(replacement.clone()).unwrap()));
+        *wire.pointer_mut(pointer).unwrap() = replacement;
+    }
+    assert_eq!(serde_json::to_value(&node).unwrap(), wire);
+
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let frame =
+        |root| json!({"id":"1","method":"ui.render","params":{"slot":"main_view","root":root}});
+    validator.validate(&frame(wire.clone())).unwrap();
+
+    let mut empty_question = wire.clone();
+    empty_question["controls"][1]["questions"] = json!([]);
+    empty_question["queue"]["items"][0]["image_count"] = json!(u32::MAX);
+    let empty: UiNode = serde_json::from_value(empty_question.clone()).unwrap();
+    assert_eq!(serde_json::to_value(empty).unwrap(), empty_question);
+    validator.validate(&frame(empty_question)).unwrap();
+
+    for count in [json!(-1), json!(u64::from(u32::MAX) + 1)] {
+        let mut out_of_range = wire.clone();
+        out_of_range["queue"]["items"][0]["image_count"] = count;
+        assert!(serde_json::from_value::<UiNode>(out_of_range.clone()).is_err());
+        assert!(!validator.is_valid(&frame(out_of_range)));
+    }
+    let mut invalid_slot = wire.clone();
+    invalid_slot["footer"]["kind"] = json!("unknown");
+    let mut missing_input_key = wire;
+    missing_input_key
+        .as_object_mut()
+        .unwrap()
+        .remove("input_key");
+    for invalid in [invalid_slot, missing_input_key] {
+        assert!(serde_json::from_value::<UiNode>(invalid.clone()).is_err());
+        assert!(!validator.is_valid(&frame(invalid)));
+    }
+}
+
+#[test]
+fn chat_message_preserves_turn_projection_and_patches_its_slots() {
+    let wire = json!({
+        "kind":"chat_message","key":"msg-12","role":"assistant","appearance":"compact",
+        "sender":{"name":"执行者","avatar_tone":"info","icon":"file","model":"模型",
+                  "badges":[{"label":"Lead","tone":"accent"}]},
+        "directions":["执行者 ↩ 你"],"reply_to":{"label":"请确认"},
+        "content":"## 回答","content_format":"markdown",
+        "images":[{"path":"/本地/图片.png","media_type":"image/png","alt":"截图"}],
+        "source_turn":{"session_id":"session","request_id":"request"},
+        "process_groups":[{"id":"group","live":true,"at_tail":true,"items":[
+            {"kind":"thought","text":"核对"},
+            {"kind":"tool_call","id":"read","tool_name":"读取","summary":"说明.md","ok":true}
+        ]}],
+        "changed_files":[],
+        "collapsed":true,"collapsed_preview":"回答","timestamp":"12:30",
+        "status_detail":"运行中","status_tone":"info",
+        "actions":[{"kind":"button","key":"reply","label":"引用","action_id":"reply"}],
+        "tags":[{"kind":"row","children":[{"kind":"badge","key":"tag","label":"协作"}]}]
+    });
+    let mut node: UiNode = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(node.key(), Some("msg-12"));
+    assert_eq!(serde_json::to_value(&node).unwrap(), wire);
+    let mut keys = Vec::new();
+    node.visit(&mut |node| keys.extend(node.key().map(str::to_owned)));
+    assert_eq!(keys, ["msg-12", "reply", "tag"]);
+    for key in ["reply", "tag"] {
+        let wire = json!({"kind":"text","key":key,"value":"已更新"});
+        assert!(node.patch_by_key(key, serde_json::from_value(wire).unwrap()));
+    }
+    let patched = serde_json::to_value(&node).unwrap();
+    assert_eq!(patched["actions"][0]["value"], "已更新");
+    assert_eq!(patched["tags"][0]["children"][0]["value"], "已更新");
+    let mut implicit = wire.clone();
+    implicit.as_object_mut().unwrap().remove("changed_files");
+    implicit.as_object_mut().unwrap().remove("process_groups");
+    let implicit: UiNode = serde_json::from_value(implicit.clone()).unwrap();
+    let UiNode::ChatMessage(implicit) = implicit else {
+        panic!("缺少 ChatMessage");
+    };
+    assert!(implicit.changed_files.is_none() && implicit.process_groups.is_none());
+
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let frame = |root| json!({"id":"1","method":"ui.render","params":{"slot":"modal","root":root}});
+    validator.validate(&frame(wire.clone())).unwrap();
+    validator.validate(&frame(patched)).unwrap();
+    for (field, value) in [
+        ("role", json!("operator")),
+        ("source_turn", json!({"session_id":"session"})),
+        ("actions", json!([{"kind":"unknown"}])),
+        ("padding", json!(10)),
+    ] {
+        let mut invalid = wire.clone();
+        invalid[field] = value;
+        assert!(serde_json::from_value::<UiNode>(invalid.clone()).is_err());
+        assert!(!validator.is_valid(&frame(invalid)));
+    }
+}
+
+#[test]
+fn chat_timeline_patches_each_slot_and_validates_presentation() {
+    let wire = json!({
+        "kind": "chat_timeline", "key": "timeline", "anchor_key": "group:1:topic",
+        "stick_to_bottom": false, "presentation": "terminal", "terminal_session_id": "session",
+        "header": [{"kind":"button","key":"more","label":"加载","action_id":"earlier"}],
+        "items": [{"kind":"chat_message","key":"msg-1","role":"user","content":"你好"}],
+        "footer": [{"kind":"text","key":"status","value":"正在思考"}],
+        "empty_state": {"kind":"text","key":"empty","value":"暂无消息"},
+        "minimap":[
+            {"id":"msg-0","preview":"更早","loaded":false,
+             "on_jump_unloaded_action_id":"earlier","on_jump_unloaded_payload":{"before":1}},
+            {"id":"msg-1","preview":"你好","loaded":true,"accent":true,"substantial":true}
+        ]
+    });
+    let mut node: UiNode = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(node.key(), Some("timeline"));
+    assert_eq!(serde_json::to_value(&node).unwrap(), wire);
+
+    let UiNode::ChatTimeline(timeline) = &node else {
+        panic!("缺少时间线");
+    };
+    let identity = timeline.page_identity.clone();
+    let mut keys = Vec::new();
+    node.visit(&mut |node| keys.extend(node.key().map(str::to_owned)));
+    assert_eq!(keys, ["timeline", "more", "msg-1", "status", "empty"]);
+    for key in ["more", "msg-1", "status", "empty"] {
+        let replacement = json!({"kind":"text","key":key,"value":"已更新"});
+        assert!(node.patch_by_key(key, serde_json::from_value(replacement).unwrap()));
+    }
+    let UiNode::ChatTimeline(timeline) = &node else {
+        panic!("缺少时间线");
+    };
+    assert!(std::sync::Arc::ptr_eq(&identity, &timeline.page_identity));
+    let mut replaced = node.clone();
+    assert!(replaced.patch_by_key("timeline", serde_json::from_value(wire.clone()).unwrap()));
+    let UiNode::ChatTimeline(timeline) = replaced else {
+        panic!("缺少替换后的时间线");
+    };
+    assert!(!std::sync::Arc::ptr_eq(&identity, &timeline.page_identity));
+    let updated = serde_json::to_value(node).unwrap();
+    assert_eq!(updated["header"][0]["value"], "已更新");
+    assert_eq!(updated["items"][0]["value"], "已更新");
+    assert_eq!(updated["footer"][0]["value"], "已更新");
+    assert_eq!(updated["empty_state"]["value"], "已更新");
+    assert_eq!(updated["minimap"], wire["minimap"]);
+
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let frame =
+        |root| json!({"id":"1","method":"ui.render","params":{"slot":"main_view","root":root}});
+    validator.validate(&frame(wire.clone())).unwrap();
+    validator.validate(&frame(updated)).unwrap();
+    for (field, invalid) in [
+        ("presentation", json!("raw_pty")),
+        ("items", json!([{"kind":"unknown"}])),
+        ("minimap", json!([{"preview":"缺少键"}])),
+        ("max_width", json!(720)),
+    ] {
+        let mut node = wire.clone();
+        node[field] = invalid;
+        assert!(serde_json::from_value::<UiNode>(node.clone()).is_err());
+        assert!(!validator.is_valid(&frame(node)));
     }
 }

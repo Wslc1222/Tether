@@ -84,9 +84,20 @@ impl HostBridge for AppBridge {
             }
             "ui.set_modal" => {
                 let params: SetModalParams = serde_json::from_value(params).unwrap();
-                assert!(params.open);
-                assert_eq!(params.title.as_deref(), Some("成员模版"));
-                assert_eq!(params.size, Some(ModalSize::Md));
+                if params.open {
+                    match params.size {
+                        Some(ModalSize::Md) => {
+                            assert_eq!(params.title.as_deref(), Some("成员模版"));
+                        }
+                        Some(ModalSize::Lg) => {
+                            assert_eq!(
+                                params.title.as_deref(),
+                                Some(format!("聊天记录 · {GROUP}").as_str())
+                            );
+                        }
+                        _ => panic!("未预期的弹窗尺寸"),
+                    }
+                }
                 self.host
                     .get()
                     .unwrap()
@@ -96,7 +107,7 @@ impl HostBridge for AppBridge {
                     .unwrap();
                 json!({})
             }
-            "app.toast" => json!({}),
+            "app.clipboard_write" | "app.toast" => json!({}),
             _ => panic!("未预期的桌面调用 {method}：{params}"),
         };
         Box::pin(async move { Ok(result) })
@@ -471,7 +482,10 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
                 let key = key.as_str().unwrap();
                 assert!(values[key].is_string());
                 let field = keyed(&view, key).unwrap();
-                assert!(matches!(field["kind"].as_str(), Some("input" | "textarea")));
+                assert!(matches!(
+                    field["kind"].as_str(),
+                    Some("input" | "textarea" | "chat_composer")
+                ));
             }
         }
         self.click_node(button, slot, inputs).await;
@@ -655,7 +669,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             .await;
             self.wait_main(|view| {
                 keyed(view, "composer_input").is_some_and(|composer| {
-                    composer["borderless"] == true
+                    composer["kind"] == "chat_composer"
                         && composer["completions"].as_array().is_some_and(|triggers| {
                             triggers.iter().any(|trigger| {
                                 trigger["trigger"] == "@"
@@ -882,10 +896,24 @@ fn find_node<'a>(root: &'a Value, predicate: &impl Fn(&Value) -> bool) -> Option
     if predicate(root) {
         return Some(root);
     }
-    root["children"]
-        .as_array()?
-        .iter()
-        .find_map(|child| find_node(child, predicate))
+    [
+        "children",
+        "leading_actions",
+        "trailing_actions",
+        "extra_actions",
+        "controls",
+        "actions",
+        "tags",
+        "header",
+        "items",
+        "footer",
+    ]
+    .into_iter()
+    .filter_map(|slot| root[slot].as_array())
+    .flatten()
+    .chain(root.get("footer").filter(|node| node.is_object()))
+    .chain(root.get("empty_state").filter(|node| node.is_object()))
+    .find_map(|child| find_node(child, predicate))
 }
 
 fn action<'a>(root: &'a Value, id: &str) -> Option<&'a Value> {
@@ -900,9 +928,21 @@ fn keyed<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
     find_node(root, &|node| node["key"] == key)
 }
 
+fn composer_queue(view: &Value) -> &[Value] {
+    keyed(view, "composer_input")
+        .and_then(|composer| composer["queue"]["items"].as_array())
+        .map_or(&[], Vec::as_slice)
+}
+
 fn has_text(root: &Value, text: &str) -> bool {
     find_node(root, &|node| {
-        node["value"] == text || node["content"] == text
+        node["value"] == text
+            || node["content"] == text
+            || node["status_detail"] == text
+            || node["sender"]["name"] == text
+            || node["directions"]
+                .as_array()
+                .is_some_and(|directions| directions.iter().any(|direction| direction == text))
     })
     .is_some()
 }
@@ -970,7 +1010,10 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         assert_eq!(avatar["overlap"] == true, index > 0);
         assert!(avatar["tone"].is_string());
     }
-    assert_eq!(keyed(&view, "chat-flow").unwrap()["max_width"], 720.0);
+    let timeline = keyed(&view, "chat_scroll").unwrap();
+    assert_eq!(timeline["kind"], "chat_timeline");
+    assert_eq!(timeline["anchor_key"], format!("group:{group_id}:0"));
+    assert!(timeline.get("max_width").is_none());
     group
         .click_from("toggle_right_panel", MainHeader, None)
         .await;
@@ -1004,7 +1047,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     assert_eq!(settings["group"]["description"], description);
 
     let composer = keyed(&view, "composer_input").unwrap();
-    assert_eq!(composer["kind"], "textarea");
+    assert_eq!(composer["kind"], "chat_composer");
     assert_eq!(composer["submit_on_enter"], true);
     let revision = composer["revision"].as_u64().unwrap();
 
@@ -1275,27 +1318,34 @@ async fn round_robin_streams_with_keyed_patches_and_waits_for_approval() {
         assert_eq!(patch["params"]["node"]["key"], patch["params"]["key"]);
         patch["params"]["key"].as_str().unwrap()
     };
+    let patch = frames
+        .iter()
+        .find(|frame| {
+            frame["method"] == "ui.render_patch"
+                && frame["params"]["node"]["content"] == "已读发布说明"
+        })
+        .unwrap();
+    let message = &patch["params"]["node"];
+    assert_eq!(message["kind"], "chat_message");
+    assert_eq!(
+        message["source_turn"],
+        json!({"session_id":a.request.session_id, "request_id":a.request.request_id})
+    );
+    assert!(message.get("process_groups").is_none());
+    assert!(message.get("changed_files").is_none());
     assert_eq!(patch_key("已读发布"), patch_key("已读发布说明"));
 
     let (reply, decision) = oneshot::channel();
     a.steps.send(RunnerStep::Approve(reply)).unwrap();
     let approval = group
-        .wait_main(|view| action(view, "respond_approval").is_some())
+        .wait_main(|view| find_node(view, &|node| node["kind"] == "approval").is_some())
         .await;
-    let dock = approval["children"].as_array().unwrap().last().unwrap();
-    assert_eq!(dock["key"], "composer-dock");
-    assert_eq!(dock["align"], "center");
-    let stack = &dock["children"][0];
-    assert_eq!(stack["max_width"], 720.0);
-    assert_eq!(stack["children"][0]["key"], "composer-banners");
-    assert_eq!(stack["children"][1]["key"], "composer-queue");
-    assert_eq!(stack["children"][2]["key"], "group-composer");
-    let card = keyed(&stack["children"][0], "approval-write-review").unwrap();
-    assert!(has_text(card, "确认写入发布说明"));
-    assert_eq!(
-        action(card, "respond_approval").unwrap()["label"],
-        "允许一次"
-    );
+    let composer = approval["children"].as_array().unwrap().last().unwrap();
+    assert_eq!(composer["kind"], "chat_composer");
+    assert!(composer["queue"]["items"].is_array());
+    let card = &composer["controls"][0];
+    assert_eq!(card["title"], "确认写入发布说明");
+    assert_eq!(card["options"][0]["label"], "允许一次");
     let pending = group
         .runtime
         .pending_approval(&a.request.session_id)
@@ -1312,13 +1362,13 @@ async fn round_robin_streams_with_keyed_patches_and_waits_for_approval() {
     );
     group.no_turn().await;
 
-    group.click("respond_approval").await;
+    group.click_node(&card["options"][0], MainView, None).await;
     assert_eq!(
         timeout(WAIT, decision).await.unwrap().unwrap(),
         ApprovalDecision::Selected("allow".into())
     );
     group
-        .wait_main(|view| action(view, "respond_approval").is_none())
+        .wait_main(|view| find_node(view, &|node| node["kind"] == "approval").is_none())
         .await;
     assert!(group.runtime.pending_approval(&a_session).is_none());
     let resumed = group.group_state(&group_id).await;
@@ -1401,10 +1451,9 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
     group
         .wait_main(|view| {
             keyed(view, &reply_key).is_some_and(|card| {
-                find_node(card, &|node| {
-                    node["kind"] == "badge" && node["label"] == "high"
-                })
-                .is_some()
+                card["sender"]["badges"]
+                    .as_array()
+                    .is_some_and(|badges| badges.iter().any(|badge| badge["label"] == "high"))
             })
         })
         .await;
@@ -1695,9 +1744,13 @@ async fn host_queue_removal_and_resume_update_the_group_composer() {
     }
     group
         .wait_main(|view| {
-            keyed(view, "composer-queue").is_some_and(|strip| {
-                has_text(strip, "@成员 A 从原会话移除") && has_text(strip, "@成员 A 恢复后继续")
-            })
+            let items = composer_queue(view);
+            items
+                .iter()
+                .any(|row| row["preview"] == "@成员 A 从原会话移除")
+                && items
+                    .iter()
+                    .any(|row| row["preview"] == "@成员 A 恢复后继续")
         })
         .await;
     let queued = group.runtime.list_queued_prompts(&session_id);
@@ -1707,29 +1760,35 @@ async fn host_queue_removal_and_resume_update_the_group_composer() {
         .remove_queued_prompt(&session_id, &queued[0].id));
     group
         .wait_main(|view| {
-            keyed(view, "composer-queue").is_some_and(|strip| {
-                !has_text(strip, "@成员 A 从原会话移除") && has_text(strip, "@成员 A 恢复后继续")
-            })
+            let items = composer_queue(view);
+            !items
+                .iter()
+                .any(|row| row["preview"] == "@成员 A 从原会话移除")
+                && items
+                    .iter()
+                    .any(|row| row["preview"] == "@成员 A 恢复后继续")
         })
         .await;
 
     active.steps.send(RunnerStep::Fail("模拟运行失败")).unwrap();
     let paused = group
         .wait_main(|view| {
-            keyed(view, "composer-queue").is_some_and(|strip| {
-                has_text(strip, "队列已暂停") && action(strip, "resume_queue").is_some()
+            composer_queue(view).iter().any(|row| {
+                row["paused_hint"] == "队列已暂停" && row["resume"]["action_id"] == "resume_queue"
             })
         })
         .await;
     group.no_turn().await;
-    group
-        .click_node(action(&paused, "resume_queue").unwrap(), MainView, None)
-        .await;
+    let resume = composer_queue(&paused)
+        .iter()
+        .find_map(|row| row.get("resume"))
+        .unwrap();
+    group.click_node(resume, MainView, None).await;
     let resumed = group.next_turn("成员 A").await;
     assert_eq!(resumed.request.session_id, session_id);
     assert!(resumed.request.prompt.contains("恢复后继续"));
     group
-        .wait_main(|view| keyed(view, "composer-queue").is_none())
+        .wait_main(|view| composer_queue(view).is_empty())
         .await;
     resumed.delta("已继续");
     resumed.complete();
@@ -1776,17 +1835,23 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
         .await;
     let queued = group
         .wait_main(|view| {
-            keyed(view, "composer-queue").is_some_and(|strip| {
-                has_text(strip, "成员 A") && has_text(strip, "@成员 A 稍后处理")
-            })
+            composer_queue(view)
+                .iter()
+                .any(|row| row["target"] == "成员 A" && row["preview"] == "@成员 A 稍后处理")
         })
         .await;
-    let queue = keyed(&queued, "composer-queue").unwrap();
-    let cancel = action(queue, "cancel_queued").unwrap();
-    assert!(cancel["payload"]["queued_id"].is_string());
-    group.click_node(cancel, MainView, None).await;
+    let row = &composer_queue(&queued)[0];
+    assert_eq!(row["remove_action_id"], "cancel_queued");
+    assert!(row["remove_payload"]["queued_id"].is_string());
     group
-        .wait_main(|view| keyed(view, "composer-queue").is_none())
+        .click_node(
+            &json!({"action_id": row["remove_action_id"], "payload": row["remove_payload"]}),
+            MainView,
+            None,
+        )
+        .await;
+    group
+        .wait_main(|view| composer_queue(view).is_empty())
         .await;
     group.no_turn().await;
 
@@ -1822,14 +1887,14 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
     let failure = group
         .wait_main(|view| {
             find_node(view, &|node| {
-                node["tone"] == "warning" && has_text(node, "群聊看门狗")
+                node["appearance"] == "warning" && has_text(node, "群聊看门狗")
             })
             .is_some()
         })
         .await;
     assert!(find_node(&failure, &|card| {
-        card["tone"] == "danger"
-            && card["border"] == true
+        card["appearance"] == "danger"
+            && card["status_tone"] == "danger"
             && has_text(card, REPORT)
             && has_text(card, &format!("执行出错: {}", ERROR.replace('\n', " ")))
     })
@@ -1882,10 +1947,16 @@ async fn mcp_tools_and_resources_are_callable_by_both_targets() {
                 json!({"group_id": group_id, "query": content, "limit": 5}),
             )
             .await;
-        assert!(searched["messages"]
+        let matched = searched["messages"]
             .as_array()
             .unwrap()
-            .contains(&posted["message"]));
+            .iter()
+            .find(|message| message["id"] == posted["message"]["id"])
+            .expect("检索结果包含刚发送的消息");
+        for (field, value) in posted["message"].as_object().unwrap() {
+            assert_eq!(&matched[field], value);
+        }
+        assert_eq!(matched["topic_ordinal"], 1);
 
         if target == ToolTarget::Runners {
             group.no_turn().await;
@@ -1986,17 +2057,13 @@ async fn composer_images_reach_the_lead_and_follow_handoffs_and_quotes() {
         .await;
 
     let view = group.wait_main(|view| action(view, "send").is_some()).await;
-    let composer = keyed(&view, "group-composer").unwrap();
-    assert_eq!(composer["surface"], "surface");
-    assert_eq!(composer["radius"], "lg");
-    assert_eq!(composer["border"], true);
-    let textarea = &composer["children"][0];
-    assert_eq!(textarea["key"], "composer_input");
-    assert_eq!(textarea["borderless"], true);
+    let textarea = keyed(&view, "composer_input").unwrap();
+    assert_eq!(textarea["kind"], "chat_composer");
+    assert_eq!(textarea["input_key"], "composer_input");
     assert_eq!(textarea["allow_images"], true);
     let revision = textarea["revision"].as_u64().unwrap();
-    let tools = keyed(composer, "composer-actions").unwrap();
-    let picker = &tools["children"][0];
+    let tools = keyed(textarea, "composer-actions").unwrap();
+    let picker = &textarea["leading_actions"][0];
     assert_eq!(picker["pick_images_for_key"], "composer_input");
     assert_eq!(picker["icon"], "image");
     assert!(picker.get("action_id").is_none());
@@ -2038,25 +2105,20 @@ async fn composer_images_reach_the_lead_and_follow_handoffs_and_quotes() {
         .wait_main(|view| {
             keyed(view, "composer_input").is_some_and(|field| field["revision"] == revision + 1)
                 && find_node(view, &|node| {
-                    node["kind"] == "image" && node["path"] == path
+                    node["kind"] == "chat_message" && node["images"][0]["path"] == path
                 })
                 .is_some()
         })
         .await;
-    let thumbnail = find_node(&view, &|node| node["kind"] == "image").unwrap();
-    assert_eq!(thumbnail["radius"], "md");
-    assert_eq!(thumbnail["max_width"], 220.0);
-    assert_eq!(thumbnail["max_height"], 160.0);
-    assert!(thumbnail.get("data_base64").is_none());
     let bubble = find_node(&view, &|node| {
-        node["kind"] == "box"
-            && node["surface"] == "inset"
-            && find_node(node, &|child| child["path"] == path).is_some()
+        node["kind"] == "chat_message" && node["images"][0]["path"] == path
     })
     .unwrap();
-    assert_eq!(bubble["border"], true);
-    assert_eq!(bubble["radius"], "lg");
-    assert_eq!(bubble["padding"], "sm");
+    assert_eq!(bubble["role"], "user");
+    assert_eq!(
+        bubble["images"][0],
+        json!({"path":path, "alt":"截图.png", "media_type":"image/png"})
+    );
     group
         .wait_view(LeftSidebar, |view| has_text(view, "你：[图片]"))
         .await;
@@ -2100,13 +2162,12 @@ async fn composer_images_reach_the_lead_and_follow_handoffs_and_quotes() {
         )
         .await
         .unwrap();
-    let quote = group
-        .wait_main(|view| keyed(view, "composer-reply").is_some())
+    group
+        .wait_main(|view| {
+            keyed(view, "composer_input")
+                .is_some_and(|composer| composer["reply_to"]["label"] == "回复：[图片]")
+        })
         .await;
-    assert!(has_text(
-        keyed(&quote, "composer-reply").unwrap(),
-        "回复：[图片]"
-    ));
     let mut second = png;
     second["filename"] = json!("补充.png");
     group
@@ -2137,9 +2198,12 @@ async fn composer_images_reach_the_lead_and_follow_handoffs_and_quotes() {
     let view = group
         .wait_main(|view| has_text(view, "@成员 A 比较两张图"))
         .await;
-    assert!(find_node(&view, &|node| node["kind"] == "image"
-        && node["alt"] == "补充.png")
-    .is_some());
+    assert!(
+        find_node(&view, &|node| node["images"].as_array().is_some_and(
+            |images| { images.iter().any(|image| image["alt"] == "补充.png") }
+        ))
+        .is_some()
+    );
     mixed.complete();
     group.finish().await;
 }
@@ -2270,8 +2334,10 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     slot1.steps.send(RunnerStep::Approve(reply)).unwrap();
     group
         .wait_main(|view| {
-            keyed(view, "approval-write-review")
-                .is_some_and(|card| has_text(card, "执行者-1 · 待审批"))
+            find_node(view, &|node| {
+                node["kind"] == "approval" && node["actor"] == "执行者-1"
+            })
+            .is_some()
         })
         .await;
     let panel = group
@@ -2300,7 +2366,8 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     group.click_node(stop, MainView, None).await;
     group
         .wait_main(|view| {
-            has_text(view, "已停止") && keyed(view, "approval-write-review").is_none()
+            has_text(view, "已停止")
+                && find_node(view, &|node| node["kind"] == "approval").is_none()
         })
         .await;
     assert_eq!(
@@ -2362,14 +2429,16 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
     let view = group
         .wait_main_stopped(|view| {
             find_node(view, &|node| {
-                node["kind"] == "badge" && node["label"] == "开启新话题"
+                node["role"] == "system" && node["content"] == "开启新话题"
             })
             .is_some()
         })
         .await;
     assert!(!has_text(&view, "旧话题历史回复"));
     assert!(action(&view, "open_session").is_none());
-    assert!(action(&view, "toggle_topic").is_some());
+    assert!(action(&view, "toggle_topic").is_none());
+    assert!(action(&view, "load_earlier_topics").is_none());
+    assert!(action(&view, "open_history").is_none());
     group
         .wait_view(MainHeader, |header| {
             find_node(header, &|node| {
@@ -2378,12 +2447,81 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
             .is_some()
         })
         .await;
-    group.click("toggle_topic").await;
+    group.select_panel("switch_panel_tab", "settings").await;
+    group.click_from("open_history", RightPanel, None).await;
+    let history = group
+        .wait_view(Modal, |view| keyed(view, "history-topic-0").is_some())
+        .await;
+    let history_input = keyed(&history, "history-query").unwrap()["action_id"].clone();
+    let old_topic = keyed(&history, "history-topic-0").unwrap();
+    assert!(has_text(old_topic, "话题 1"));
+    assert!(has_text(old_topic, "@成员 A 旧话题任务"));
+    group.click_node(old_topic, Modal, None).await;
     let expanded = group
-        .wait_main(|view| has_text(view, "旧话题历史回复"))
+        .wait_view(Modal, |view| has_text(view, "旧话题历史回复"))
         .await;
     let original = action(&expanded, "open_session").unwrap();
     assert_eq!(original["payload"]["session_id"], old_session);
+    let body = find_node(&expanded, &|node| {
+        node["role"] == "user" && node["content"] == "@成员 A 旧话题任务"
+    })
+    .unwrap();
+    assert_eq!(body["content_format"], "plain");
+    assert_eq!(body["copy_text"], "@成员 A 旧话题任务");
+    group.click_from("history_back", Modal, None).await;
+    group
+        .click_from(
+            "history_search",
+            Modal,
+            Some(json!({"history-query": "旧话题任务"})),
+        )
+        .await;
+    let results = group
+        .wait_view(Modal, |view| {
+            keyed(view, "history-mode").is_some_and(|node| node["selected"] == "search")
+                && action(view, "history_open_topic").is_some()
+        })
+        .await;
+    let result = action(&results, "history_open_topic").unwrap();
+    assert_eq!(result["payload"]["topic_id"], 0);
+    group.click_node(result, Modal, None).await;
+    group
+        .wait_view(Modal, |view| {
+            has_text(view, "搜索命中") && has_text(view, "旧话题历史回复")
+        })
+        .await;
+    group.click_from("history_back", Modal, None).await;
+    let filtered = group.select_in(Modal, "history_sender", "user").await;
+    assert_eq!(
+        keyed(&filtered, "history-mode").unwrap()["selected"],
+        "search"
+    );
+    group.click_from("history_clear", Modal, None).await;
+    let cleared = group
+        .wait_view(Modal, |view| keyed(view, "history-topic-0").is_some())
+        .await;
+    assert_eq!(
+        keyed(&cleared, "history-mode").unwrap()["selected"],
+        "topics"
+    );
+    assert_eq!(
+        keyed(&cleared, "history-sender").unwrap()["selected"],
+        "all"
+    );
+    let cleared_input = keyed(&cleared, "history-query").unwrap();
+    assert_eq!(cleared_input["value"], "");
+    assert_ne!(cleared_input["action_id"], history_input);
+    group.host.set_slot_visible(PLUGIN, Modal, false).unwrap();
+    group.click_from("open_history", RightPanel, None).await;
+    let reopened = group
+        .wait_view(Modal, |view| {
+            keyed(view, "history-query")
+                .is_some_and(|field| field["action_id"] != cleared_input["action_id"])
+        })
+        .await;
+    let reopened_input = keyed(&reopened, "history-query").unwrap();
+    assert_eq!(reopened_input["value"], "");
+    group.host.set_slot_visible(PLUGIN, Modal, false).unwrap();
     timeout(WAIT, async {
         while group
             .runtime
@@ -2409,11 +2547,20 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
     assert_ne!(fresh.request.session_id, old_session);
     assert!(fresh.request.prompt.contains("新话题任务"));
     assert!(!fresh.request.prompt.contains("旧话题"));
+    let fresh_session = fresh.request.session_id.clone();
+    let fresh_request = fresh.request.request_id.clone();
     fresh.delta("新话题回复");
     fresh.complete();
-    group
+    let current = group
         .wait_main_stopped(|view| has_text(view, "新话题回复"))
         .await;
+    assert!(!has_text(&current, "旧话题历史回复"));
+    let body = find_node(&current, &|node| {
+        node["role"] == "user" && node["content"] == "@成员 A 新话题任务"
+    })
+    .unwrap();
+    assert_eq!(body["content_format"], "plain");
+    assert_eq!(body["copy_text"], "@成员 A 新话题任务");
     let page = group
         .tool(
             ToolTarget::Brains,
@@ -2436,7 +2583,49 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
     assert_eq!(next["stopped_runs"], 0);
     assert_eq!(next["reset_sessions"], 1);
 
+    group.click_from("open_history", RightPanel, None).await;
+    let before_switch = group
+        .wait_view(Modal, |view| {
+            keyed(view, "history-query")
+                .is_some_and(|field| field["action_id"] != reopened_input["action_id"])
+        })
+        .await;
+    let before_switch_input = keyed(&before_switch, "history-query").unwrap();
+    group.bridge.dialog_replies.lock().unwrap().push_back((
+        "新建群聊",
+        json!({"name": GROUP, "workspace_id": group.workspace_id}),
+    ));
+    group.click_from("new_group", LeftSidebar, None).await;
+    group
+        .wait_view(RightPanel, |view| {
+            action(view, "add_member")
+                .is_some_and(|button| button["payload"]["group_id"] != group_id)
+        })
+        .await;
+    group.select_panel("switch_panel_tab", "settings").await;
+    group.click_from("open_history", RightPanel, None).await;
+    let switched = group
+        .wait_view(Modal, |view| {
+            keyed(view, "history-query")
+                .is_some_and(|field| field["action_id"] != before_switch_input["action_id"])
+        })
+        .await;
+    assert_eq!(keyed(&switched, "history-query").unwrap()["value"], "");
+    assert_eq!(
+        keyed(&switched, "history-mode").unwrap()["selected"],
+        "topics"
+    );
+
     let frames = group.wire_frames();
+    assert!(frames.iter().any(|frame| {
+        frame["method"] == "core.update_session"
+            && frame["params"]
+                == json!({
+                    "session_id": fresh_session,
+                    "unread": false,
+                    "unread_request_id": fresh_request,
+                })
+    }));
     let dialog = frames
         .iter()
         .find(|frame| {
@@ -2446,7 +2635,7 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
         .unwrap();
     assert_eq!(dialog["params"]["submit_label"], "停止并开启");
     assert_eq!(dialog["params"]["fields"], json!([]));
-    group.finish_with_dialogs(2).await;
+    group.finish_with_dialogs(3).await;
 }
 
 #[tokio::test]

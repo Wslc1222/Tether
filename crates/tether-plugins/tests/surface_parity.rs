@@ -350,6 +350,27 @@ fn ui_node_variants_are_synced_in_schema_and_contract() {
 }
 
 #[test]
+fn selectable_text_matches_the_v3_wire_schema() {
+    use serde_json::{json, Value};
+
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    for selectable in [None, Some(false), Some(true)] {
+        let mut node = json!({"kind": "text", "value": "可选文本"});
+        if let Some(selectable) = selectable {
+            node["selectable"] = json!(selectable);
+        }
+        let parsed: tether_plugins::UiNode = serde_json::from_value(node.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), node);
+        let frame = json!({
+            "id": "render", "method": "ui.render",
+            "params": {"slot": "main_view", "root": node}
+        });
+        assert!(validator.is_valid(&frame));
+    }
+}
+
+#[test]
 fn workspace_and_native_interaction_contracts_are_synced() {
     for (source, methods) in [
         (

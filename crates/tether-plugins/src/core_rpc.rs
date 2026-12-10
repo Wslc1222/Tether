@@ -597,7 +597,8 @@ mod tests {
     use super::dispatch_core;
     use serde_json::{json, Value};
     use tether_core::{
-        AccessMode, SessionEvent, SessionEventKind, SessionOrigin, SqliteStore, TetherRuntime,
+        AccessMode, RuntimeEvent, SessionEvent, SessionEventKind, SessionOrigin, SqliteStore,
+        TetherRuntime,
     };
 
     #[test]
@@ -645,6 +646,97 @@ mod tests {
             let updated = call("core.update_session", params).unwrap();
             assert_eq!(updated["permission_mode"], expected);
         }
+    }
+
+    #[test]
+    fn unread_rpc_is_scoped_to_the_latest_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tether.db");
+        let store = SqliteStore::open(&db).unwrap();
+        let runtime = TetherRuntime::with_default_runners(SqliteStore::open(&db).unwrap()).unwrap();
+        let workspace = runtime
+            .add_workspace(dir.path(), AccessMode::ReadOnly)
+            .unwrap();
+        let session = runtime
+            .create_session(
+                &workspace.id,
+                "agy",
+                SessionOrigin::Local,
+                "群聊",
+                None,
+                None,
+            )
+            .unwrap();
+        let call = |params| {
+            dispatch_core(
+                &runtime,
+                "test-plugin",
+                dir.path(),
+                "core.update_session",
+                params,
+            )
+        };
+        let append_completed = |request_id: &str, timestamp_ms| {
+            store
+                .append_event(&SessionEvent {
+                    id: format!("{request_id}-done"),
+                    session_id: session.id.clone(),
+                    request_id: Some(request_id.into()),
+                    timestamp_ms,
+                    kind: SessionEventKind::Completed {
+                        summary: "完成".into(),
+                        changed_files: vec![],
+                    },
+                })
+                .unwrap();
+        };
+        let set_unread = || {
+            call(json!({"session_id": session.id, "unread": true})).unwrap();
+        };
+        let clear_unread = |request_id: Value| {
+            call(json!({
+                "session_id": session.id, "unread": false, "unread_request_id": request_id,
+            }))
+            .unwrap()
+        };
+
+        append_completed("req-A", 2);
+        set_unread();
+        let events = runtime.subscribe();
+        assert_eq!(clear_unread(json!("req-A"))["unread"], false);
+        assert!(events.try_iter().any(|event| matches!(
+            event, RuntimeEvent::SessionUnreadUpdated { session_id, unread: false }
+                if session_id == session.id
+        )));
+
+        append_completed("req-B", 1);
+        store
+            .append_event(&SessionEvent {
+                id: "without-request".into(),
+                session_id: session.id.clone(),
+                request_id: None,
+                timestamp_ms: 3,
+                kind: SessionEventKind::AssistantDelta {
+                    text: "独立事件".into(),
+                },
+            })
+            .unwrap();
+        set_unread();
+        for stale_or_blank in ["req-A", "", " \t "] {
+            let events = runtime.subscribe();
+            assert_eq!(clear_unread(json!(stale_or_blank))["unread"], true);
+            assert!(!events
+                .try_iter()
+                .any(|event| matches!(event, RuntimeEvent::SessionUnreadUpdated { .. })));
+        }
+        let invalid = call(json!({
+            "session_id": session.id, "unread": false, "unread_request_id": 42,
+        }))
+        .unwrap_err();
+        assert_eq!(invalid.code, "invalid_params");
+        assert_eq!(clear_unread(json!("req-B"))["unread"], false);
+        set_unread();
+        assert_eq!(clear_unread(Value::Null)["unread"], false);
     }
 
     #[test]

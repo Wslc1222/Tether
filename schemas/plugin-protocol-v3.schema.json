@@ -686,7 +686,11 @@
                 "anyOf": [{"$ref": "#/$defs/PermissionMode"}, {"type": "null"}],
                 "description": "省略时保留现值，传 null 时恢复跟随全局默认权限。"
               },
-              "unread": {"type": ["null", "boolean"]}
+              "unread": {"type": ["null", "boolean"]},
+              "unread_request_id": {
+                "type": ["string", "null"],
+                "description": "仅在匹配会话当前或最近轮次时更新 unread。空白 ID 跳过未读更新，省略或传 null 时直接应用 unread。"
+              }
             },
             "required": ["session_id"]
           }
@@ -1898,6 +1902,7 @@
           "properties": {
             "kind": {"const": "text"},
             "max_lines": {"type": ["integer", "null"], "minimum": 0, "maximum": 255},
+            "selectable": {"type": ["boolean", "null"]},
             "value": {"type": "string"},
             "style": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
@@ -2304,8 +2309,303 @@
           },
           "additionalProperties": false,
           "required": ["kind", "value", "action_id"]
+        },
+        {"$ref": "#/$defs/ChatComposer"},
+        {"$ref": "#/$defs/ChatMessage"},
+        {"$ref": "#/$defs/ChatTimeline"}
+      ]
+    },
+    "ChatAction": {
+      "type": "object",
+      "properties": {
+        "label": {"type": "string"},
+        "action_id": {"type": "string"},
+        "payload": {}
+      },
+      "required": ["label", "action_id"],
+      "additionalProperties": false
+    },
+    "ChatReply": {
+      "type": "object",
+      "properties": {
+        "label": {"type": "string"},
+        "cancel_action_id": {"type": "string"},
+        "cancel_payload": {}
+      },
+      "required": ["label", "cancel_action_id"],
+      "additionalProperties": false
+    },
+    "ChatQueue": {
+      "type": "object",
+      "properties": {
+        "title": {"type": "string"},
+        "resume": {"anyOf": [{"$ref": "#/$defs/ChatAction"},{"type": "null"}]},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/ChatQueueItem"}}
+      },
+      "required": ["title", "items"],
+      "additionalProperties": false
+    },
+    "ChatQueueItem": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "target": {"type": ["string", "null"]},
+        "preview": {"type": "string"},
+        "image_count": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "paused_hint": {"type": ["string", "null"]},
+        "resume": {"anyOf": [{"$ref": "#/$defs/ChatAction"},{"type": "null"}]},
+        "remove_action_id": {"type": "string"},
+        "remove_payload": {}
+      },
+      "required": ["id", "preview", "remove_action_id"],
+      "additionalProperties": false
+    },
+    "ChatApprovalOption": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "label": {"type": "string"},
+        "allow": {"type": "boolean"},
+        "action_id": {"type": "string"},
+        "payload": {}
+      },
+      "required": ["id", "label", "allow", "action_id"],
+      "additionalProperties": false
+    },
+    "ChatQuestionOption": {
+      "type": "object",
+      "properties": {
+        "value": {"type": "string"},
+        "label": {"type": "string"},
+        "description": {"type": ["string", "null"]}
+      },
+      "required": ["value", "label"]
+    },
+    "ChatQuestion": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "header": {"type": ["string", "null"]},
+        "prompt": {"type": "string"},
+        "options": {"type": "array", "items": {"$ref": "#/$defs/ChatQuestionOption"}},
+        "multi_select": {"type": "boolean"},
+        "allow_custom": {"type": "boolean"},
+        "secret": {"type": "boolean"}
+      },
+      "required": ["id", "prompt"]
+    },
+    "ChatControl": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "approval"},
+            "id": {"type": "string"},
+            "title": {"type": "string"},
+            "actor": {"type": ["string", "null"]},
+            "extra_actions": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+            "detail": {"type": ["string", "null"]},
+            "options": {"type": "array", "items": {"$ref": "#/$defs/ChatApprovalOption"}}
+          },
+          "required": ["kind", "id", "title", "options"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "question"},
+            "id": {"type": "string"},
+            "title": {"type": "string"},
+            "actor": {"type": ["string", "null"]},
+            "extra_actions": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+            "message": {"type": ["string", "null"]},
+            "questions": {"type": "array", "items": {"$ref": "#/$defs/ChatQuestion"}},
+            "submit_action_id": {"type": "string"},
+            "submit_payload": {},
+            "skip_action_id": {"type": ["string", "null"]},
+            "skip_payload": {}
+          },
+          "required": ["kind", "id", "title", "questions", "submit_action_id"],
+          "additionalProperties": false
         }
       ]
+    },
+    "ChatComposer": {
+      "type": "object",
+      "properties": {
+        "kind": {"const": "chat_composer"},
+        "allow_images": {"type": ["boolean", "null"]},
+        "key": {"type": ["string", "null"]},
+        "value": {"type": "string"},
+        "action_id": {"type": "string"},
+        "placeholder": {"type": ["string", "null"]},
+        "rows": {"type": ["integer", "null"], "minimum": 0, "maximum": 255},
+        "max_rows": {"type": ["integer", "null"], "minimum": 0, "maximum": 255},
+        "submit_on_enter": {"type": ["boolean", "null"]},
+        "emit_on_change": {"type": ["boolean", "null"]},
+        "revision": {"type": ["integer", "null"], "minimum": 0, "maximum": 18446744073709551615},
+        "completions": {"type": ["array", "null"], "items": {"$ref": "#/$defs/CompletionTrigger"}},
+        "input_key": {"type": "string"},
+        "reply_to": {"anyOf": [{"$ref": "#/$defs/ChatReply"},{"type": "null"}]},
+        "queue": {"anyOf": [{"$ref": "#/$defs/ChatQueue"},{"type": "null"}]},
+        "controls": {"type": "array", "items": {"$ref": "#/$defs/ChatControl"}},
+        "active_control_index": {"type": ["integer", "null"], "minimum": 0},
+        "next_control_action_id": {"type": ["string", "null"]},
+        "next_control_payload": {},
+        "leading_actions": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+        "trailing_actions": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+        "footer": {"anyOf": [{"$ref": "#/$defs/UiNode"},{"type": "null"}]}
+      },
+      "required": ["kind", "input_key", "value", "action_id"],
+      "additionalProperties": false
+    },
+    "ChatMessageTone": {"type": "string", "enum": ["muted", "accent", "success", "warning", "danger", "info", "brain"]},
+    "ChatMessageSender": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string"},
+        "avatar_tone": {"anyOf": [{"$ref": "#/$defs/ChatMessageTone"}, {"type": "null"}]},
+        "icon": {"type": ["string", "null"]},
+        "subtitle": {"type": ["string", "null"]},
+        "model": {"type": ["string", "null"]},
+        "badges": {"type": "array", "items": {"$ref": "#/$defs/ChatMessageBadge"}}
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "ChatMessageBadge": {
+      "type": "object",
+      "properties": {
+        "label": {"type": "string"},
+        "tone": {"anyOf": [{"$ref": "#/$defs/ChatMessageTone"}, {"type": "null"}]},
+        "dot": {"type": ["boolean", "null"]}
+      },
+      "required": ["label"],
+      "additionalProperties": false
+    },
+    "ChatMessageQuote": {
+      "type": "object",
+      "properties": {
+        "label": {"type": "string"}
+      },
+      "required": ["label"],
+      "additionalProperties": false
+    },
+    "ChatMessageImage": {
+      "type": "object",
+      "properties": {
+        "path": {"type": "string"},
+        "media_type": {"type": ["string", "null"]},
+        "alt": {"type": ["string", "null"]}
+      },
+      "required": ["path"],
+      "additionalProperties": false
+    },
+    "ChatSessionTurnRef": {
+      "type": "object",
+      "properties": {
+        "session_id": {"type": "string"},
+        "request_id": {"type": "string"}
+      },
+      "required": ["session_id", "request_id"],
+      "additionalProperties": false
+    },
+    "ChatProcessGroup": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/ChatProcessItem"}},
+        "live": {"type": "boolean"},
+        "at_tail": {"type": "boolean"}
+      },
+      "required": ["id", "items"],
+      "additionalProperties": false
+    },
+    "ChatProcessItem": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "thought"},
+            "id": {"type": ["string", "null"]},
+            "text": {"type": "string"}
+          },
+          "required": ["kind", "text"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "tool_call"},
+            "id": {"type": ["string", "null"]},
+            "tool_name": {"type": "string"},
+            "summary": {"type": "string"},
+            "ok": {"type": ["boolean", "null"]}
+          },
+          "required": ["kind", "tool_name", "summary"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ChatMessage": {
+      "type": "object",
+      "properties": {
+        "kind": {"const": "chat_message"},
+        "key": {"type": ["string", "null"]},
+        "role": {"type": "string", "enum": ["user", "assistant", "system"]},
+        "appearance": {"anyOf": [{"type": "string", "enum": ["plain", "compact", "danger", "warning"]}, {"type": "null"}]},
+        "sender": {"anyOf": [{"$ref": "#/$defs/ChatMessageSender"}, {"type": "null"}]},
+        "directions": {"type": "array", "items": {"type": "string"}},
+        "reply_to": {"anyOf": [{"$ref": "#/$defs/ChatMessageQuote"}, {"type": "null"}]},
+        "content": {"type": ["string", "null"]},
+        "content_format": {"anyOf": [{"type": "string", "enum": ["plain", "markdown"]}, {"type": "null"}]},
+        "images": {"type": "array", "items": {"$ref": "#/$defs/ChatMessageImage"}},
+        "process_groups": {"anyOf": [{"type": "array", "items": {"$ref": "#/$defs/ChatProcessGroup"}}, {"type": "null"}]},
+        "changed_files": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]},
+        "source_turn": {"anyOf": [{"$ref": "#/$defs/ChatSessionTurnRef"}, {"type": "null"}]},
+        "collapsed": {"type": ["boolean", "null"]},
+        "collapsed_preview": {"type": ["string", "null"]},
+        "status_detail": {"type": ["string", "null"]},
+        "status_tone": {"anyOf": [{"$ref": "#/$defs/ChatMessageTone"}, {"type": "null"}]},
+        "timestamp": {"type": ["string", "null"]},
+        "copy_text": {"type": ["string", "null"]},
+        "actions": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+        "tags": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}}
+      },
+      "required": ["kind", "role"],
+      "additionalProperties": false
+    },
+    "ChatMinimapItem": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "preview": {"type": "string"},
+        "loaded": {"type": ["boolean", "null"]},
+        "accent": {"type": ["boolean", "null"]},
+        "substantial": {"type": ["boolean", "null"]},
+        "on_jump_unloaded_action_id": {"type": ["string", "null"]},
+        "on_jump_unloaded_payload": {}
+      },
+      "required": ["id", "preview"],
+      "additionalProperties": false
+    },
+    "ChatTimeline": {
+      "type": "object",
+      "properties": {
+        "kind": {"const": "chat_timeline"},
+        "key": {"type": ["string", "null"]},
+        "anchor_key": {"type": ["string", "null"]},
+        "stick_to_bottom": {"type": ["boolean", "null"]},
+        "presentation": {"enum": ["structured", "terminal", null]},
+        "terminal_session_id": {"type": ["string", "null"]},
+        "header": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+        "footer": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
+        "empty_state": {"anyOf": [{"$ref": "#/$defs/UiNode"}, {"type": "null"}]},
+        "minimap": {"type": "array", "items": {"$ref": "#/$defs/ChatMinimapItem"}}
+      },
+      "required": ["kind", "items"],
+      "additionalProperties": false
     },
     "CompletionTrigger": {
       "type": "object",

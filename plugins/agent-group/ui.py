@@ -158,231 +158,156 @@ def build_left_sidebar(groups, workspaces, selected_group_id, active_group_ids, 
 
 def build_message_card(message, member=None, reply_to=None, member_state=None, *, expanded=False):
     message_id = message["id"]
-    key = f"msg-{message_id}"
-    group_payload = {"group_id": message["group_id"]}
     sender_type = message["sender_type"]
+    card = {"kind": "chat_message", "key": f"msg-{message_id}"}
     if sender_type == "system":
+        card.update(role="system", content=_display_content(message))
         if message["sender_name"] == "群聊看门狗":
-            return {
-                "kind": "box", "key": key, "surface": "lane", "tone": "warning", "border": True,
-                "radius": "md", "padding_x": "sm", "padding_y": "xs", "gap": "xs",
-                "children": [
-                    _row([
-                        {"kind": "icon", "name": "circle-alert", "tone": "warning", "size": 14},
-                        _text("群聊看门狗", "label"),
-                    ], gap="xs"),
-                    _text(message["content"], "caption"),
-                ],
-            }
-        return _row([
-            {"kind": "box", "grow": True, "children": [{"kind": "divider"}]},
-            {"kind": "badge", "label": _display_content(message), "tone": "muted", "icon": "rotate-cw"},
-            {"kind": "box", "grow": True, "children": [{"kind": "divider"}]},
-        ], key=key, align="center", gap="sm", wrap=False)
+            card.update(appearance="warning", sender={"name": "群聊看门狗", "icon": "circle-alert"})
+        return card
 
-    created_at = datetime.fromtimestamp(message["created_at_ms"] / 1000)
-    timestamp = _text(created_at.strftime("%H:%M"), "caption", "muted", truncate=True)
+    group_payload = {"group_id": message["group_id"]}
+    content = message["content"]
+    sender = message["sender_name"] or ("大脑" if sender_type == "brain" else "成员")
+    card["content_format"] = "plain" if sender_type == "user" else "markdown"
+    card["images"] = [
+        {"path": image["path"], "media_type": image["media_type"], "alt": image.get("filename") or "图片"}
+        for image in message.get("images", ())
+    ]
+    timestamp = datetime.fromtimestamp(message["created_at_ms"] / 1000).strftime("%H:%M")
     reply_button = _button(
         "引用", "reply", payload={**group_payload, "msg_id": message_id}, icon="reply", tone="ghost", size="xs",
     )
-    body = []
     quoted_id = message["reply_to_msg_id"]
-    if quoted_id and sender_type in {"user", "brain"}:
-        quote = f"消息 #{quoted_id}"
-        if reply_to:
-            quote = _message_preview(reply_to)
-            if reply_to["sender_type"] != "user":
-                quote = f'{reply_to["sender_name"]} · {quote}'
-        body.append({
-            "kind": "box", "surface": "surface" if sender_type == "user" else "inset",
-            "accent_bar": True, "tone": "accent",
-            "fit_content": True, "max_width": 560,
-            "padding": "xs", "radius": "sm",
-            "children": [_text(quote, "caption", "muted", truncate=True)],
-        })
-
-    sender = message["sender_name"] or ("大脑" if sender_type == "brain" else "成员")
-    mentions = message["mentions"]
     directions = []
-    if mentions:
-        if "all" in mentions:
-            targets = "全体成员"
-        else:
-            targets = _preview("、".join(mentions[:3]) + ("…" if len(mentions) > 3 else ""), 66)
-        directions.append(_text(f"{sender} → {targets}", "caption", "muted", truncate=True))
+    if mentions := message["mentions"]:
+        targets = "全体成员" if "all" in mentions else _preview(
+            "、".join(mentions[:3]) + ("…" if len(mentions) > 3 else ""), 66,
+        )
+        directions.append(f"{sender} → {targets}")
     if quoted_id:
         origin = reply_to["sender_name"] if reply_to else f"消息 #{quoted_id}"
-        directions.append(_text(f"{sender} ↩ {origin}", "caption", "muted", truncate=True))
+        directions.append(f"{sender} ↩ {origin}")
+        quote = _message_preview(reply_to) if reply_to else f"消息 #{quoted_id}"
+        if reply_to and reply_to["sender_type"] != "user":
+            quote = f"{origin} · {quote}"
+        card["reply_to"] = {"label": quote}
     if directions:
-        body[:0] = directions
+        card["directions"] = directions
 
-    images = message.get("images", ())
-    thumbnails = _row([
-        {
-            "kind": "image", "key": f"{key}-image-{index}", "path": image["path"],
-            "media_type": image["media_type"], "alt": image.get("filename") or "图片",
-            "max_width": 220, "max_height": 160, "radius": "md",
-        }
-        for index, image in enumerate(images)
-    ], gap="xs", wrap=True) if images else None
     if sender_type == "user":
-        if message["content"]:
-            body.append(_text(message["content"], key=f"{key}-body"))
-        if thumbnails:
-            body.append(thumbnails)
-        return {
-            "kind": "column", "key": key, "gap": "xs", "children": [
-                _row([{
-                    "kind": "box", "surface": "inset", "border": True, "fit_content": True, "max_width": 520,
-                    "radius": "lg", "padding": "sm", "gap": "xs",
-                    "children": body,
-                }], justify="end", wrap=False),
-                _row([reply_button, timestamp], justify="end", gap="xs", wrap=False),
-            ],
-        }
+        card.update(role="user", content=content, actions=[reply_button], timestamp=timestamp)
+        if content.strip():
+            card["copy_text"] = content
+        return card
 
     member = member or {}
     member_state = member_state or {}
-    session_id = message.get("session_id", member.get("session_id"))
+    session_id = message.get("session_id")
     model = message.get("model")
     if not model and session_id == member.get("session_id"):
         model = member_state.get("model") or member.get("model")
-    metadata = [
-        {"kind": "avatar", "name": sender, "size": "xs", "tone": _member_tone(member, sender_type)},
-        _text(sender, "label", truncate=True),
-    ]
+    badges = []
     if sender_type == "brain":
-        metadata.append({"kind": "badge", "label": "大脑", "tone": "brain"})
+        badges.append({"label": "大脑", "tone": "brain"})
     elif member.get("is_lead"):
-        metadata.append({"kind": "badge", "label": "Lead", "tone": "accent"})
-    if model:
-        metadata.append(_text(model, "mono", "muted", truncate=True))
+        badges.append({"label": "Lead", "tone": "accent"})
     if sender_type == "member" and (thinking_level := message.get("thinking_level")):
-        metadata.append({"kind": "badge", "label": thinking_level, "tone": "muted"})
+        badges.append({"label": thinking_level, "tone": "muted"})
+    card.update(role="assistant", sender={
+        "name": sender, "avatar_tone": _member_tone(member, sender_type), "model": model, "badges": badges,
+    })
+    if session_id and (request_id := message.get("request_id")):
+        card["source_turn"] = {"session_id": session_id, "request_id": request_id}
 
     status = message["status"]
     tool_hint = message["tool_hint"]
-    content = message["content"]
     foldable = sender_type == "member" and not member.get("is_lead") and status == "completed" and (
         len(content) > 400 or len(content.splitlines()) > 10
     )
-    collapsed = foldable and not expanded
-    if status == "streaming":
-        waiting = member_state.get("status") == "waiting"
-        queued = tool_hint == "排队中" and not waiting
-        metadata.append({
-            "kind": "badge",
-            "label": (member_state.get("status_hint") or "待审批") if waiting else ("排队中" if queued else "生成中"),
-            "tone": "warning" if waiting else ("muted" if queued else "info"), "dot": True,
-        })
-        if tool_hint and not queued:
-            body.append(_text(f"› {_preview(tool_hint)}", "caption", "muted", truncate=True))
-    elif foldable:
-        metadata.append({"kind": "badge", "label": "已完成", "tone": "success"})
-    elif status == "failed":
-        metadata.append({"kind": "badge", "label": "失败", "tone": "danger"})
-
-    if collapsed:
+    if foldable:
+        badges.append({"label": "已完成", "tone": "success"})
+        card.update(appearance="compact", collapsed=not expanded)
+    if foldable and not expanded:
         lines = [line.strip() for line in content.splitlines() if line.strip()]
         preview = "\n".join(_preview(line, 100) for line in lines[:3])
         if len(lines) > 3 and not preview.endswith("…"):
             preview += "…"
-        body.append(_text(preview, "caption", key=f"{key}-preview", max_lines=3))
-    else:
-        if content:
-            body.append({"kind": "markdown", "key": f"{key}-body", "content": content})
-        if thumbnails:
-            body.append(thumbnails)
-    if status in {"failed", "cancelled"}:
-        body.append(_text(
-            (tool_hint or "回复失败") if status == "failed" else "已停止", "caption",
-            "muted" if status == "cancelled" else None,
-            key=f"{key}-status-detail",
-        ))
-    if status != "streaming":
-        actions = []
-        if foldable:
-            actions.append(_button(
-                "收起" if expanded else "展开全文", "toggle_message",
-                payload={**group_payload, "msg_id": message_id},
-                icon=None if expanded else "chevron-down", icon_only=False, tone="ghost", size="xs",
-            ))
-        actions.append(reply_button)
-        if session_id:
-            actions.append(_button(
-                "查看原会话", "open_session", payload={"session_id": session_id},
-                icon="external-link", tone="ghost", size="xs",
-            ))
-        body.append(_row([_row(actions, gap="xs"), timestamp], justify="between", gap="xs", wrap=False))
+        card["collapsed_preview"] = preview
+    elif content:
+        card["content"] = content
+    if status == "streaming":
+        waiting = member_state.get("status") == "waiting"
+        queued = tool_hint == "排队中" and not waiting
+        badges.append({
+            "label": (member_state.get("status_hint") or "待审批") if waiting else ("排队中" if queued else "生成中"),
+            "tone": "warning" if waiting else ("muted" if queued else "info"), "dot": True,
+        })
+        if tool_hint and not queued and "source_turn" not in card:
+            card["status_detail"] = f"› {_preview(tool_hint)}"
+        return card
+    if status == "failed":
+        badges.append({"label": "失败", "tone": "danger"})
+        card.update(appearance="danger", status_detail=tool_hint or "回复失败", status_tone="danger")
+    elif status == "cancelled":
+        card["status_detail"] = "已停止"
 
-    card = {"kind": "column", "key": key, "gap": "xs", "children": [_row(metadata, gap="xs"), *body]}
-    if status == "failed" or foldable:
-        card.update(
-            kind="box", surface="lane" if status == "failed" else "inset", border=status == "failed",
-            tone="danger" if status == "failed" else "muted", accent_bar=True,
-            padding_x="sm", padding_y="xs", radius="md",
-        )
+    actions = []
+    if foldable:
+        actions.append(_button(
+            "收起" if expanded else "展开全文", "toggle_message",
+            payload={**group_payload, "msg_id": message_id},
+            icon=None if expanded else "chevron-down", icon_only=False, tone="ghost", size="xs",
+        ))
+    actions.append(reply_button)
+    if session_id:
+        actions.append(_button(
+            "查看原会话", "open_session", payload={"session_id": session_id},
+            icon="external-link", tone="ghost", size="xs",
+        ))
+    card.update(actions=actions, timestamp=timestamp)
     return card
 
 
-def _control_banner(control, position):
+def _composer_control(control):
     member = control["member"]
-    name = execution_name(member, member.get("instance_slot"))
+    actor = execution_name(member, member.get("instance_slot"))
     approval = control["approval"]
     if approval:
         session_id = approval["session_id"]
-        key = f'approval-{approval["approval_id"]}'
-        buttons = [
-            _button(
-                option["label"], "respond_approval",
-                payload={"session_id": session_id, "approval_id": approval["approval_id"],
-                         "option_id": option["id"]},
-                tone="secondary" if option["allow"] else "ghost",
-                size="xs",
-            )
+        approval_id = approval["approval_id"]
+        payload = {"session_id": session_id, "approval_id": approval_id}
+        options = [
+            {**option, "action_id": "respond_approval", "payload": {**payload, "option_id": option["id"]}}
             for option in approval["options"]
         ]
-        if not any(not option["allow"] for option in approval["options"]):
-            buttons.append(_button(
-                "拒绝", "respond_approval",
-                payload={"session_id": session_id, "approval_id": approval["approval_id"],
-                         "option_id": None},
-                tone="ghost", size="xs",
-            ))
-        detail = approval.get("detail")
-        children = [_text(f"{name} · 待审批{position}", "label", "warning"), _text(approval["title"])]
-        if detail:
-            children.append(_text(_preview(detail, 200), "caption", "muted", truncate=True))
+        if all(option["allow"] for option in options):
+            options.append({
+                "id": "deny", "label": "拒绝", "allow": False,
+                "action_id": "respond_approval", "payload": {**payload, "option_id": None},
+            })
+        card = {
+            "kind": "approval", "id": f"approval-{session_id}-{approval_id}", "title": approval["title"],
+            "detail": approval.get("detail"), "options": options,
+        }
     else:
         question = control["question"]
-        questions = question["questions"]
-        single = questions[0] if len(questions) == 1 else None
         session_id = question["session_id"]
-        key = f'question-{question["question_id"]}'
-        buttons = []
-        if single and not single["multi_select"] and not single["secret"]:
-            buttons.extend(
-                _button(
-                    option["label"], "answer_question",
-                    payload={
-                        "session_id": session_id,
-                        "question_id": question["question_id"],
-                        "answers": [{"id": single["id"], "selected": [option["value"]]}],
-                    },
-                    tone="secondary", size="xs",
-                )
-                for option in single["options"]
-            )
-        prompt = single["prompt"] if single else question.get("message") or "有多项问题待回答"
-        children = [_text(f"{name} · 待回答{position}", "label", "warning"), _text(prompt)]
-    buttons.append(_button(
-        "查看原会话", "open_session", payload={"session_id": session_id},
-        icon="external-link", tone="ghost", size="xs",
-    ))
+        question_id = question["question_id"]
+        payload = {"session_id": session_id, "question_id": question_id}
+        card = {
+            "kind": "question", "id": f"question-{session_id}-{question_id}",
+            "title": "待回答" if question["questions"] else "待处理提问",
+            "message": question.get("message"), "questions": question["questions"],
+            "submit_action_id": "answer_question", "submit_payload": payload,
+            "skip_action_id": "answer_question", "skip_payload": payload,
+        }
     return {
-        "kind": "box", "key": key, "surface": "warning", "border": True, "tone": "warning",
-        "padding": "sm", "radius": "lg", "gap": "xs",
-        "children": [*children, _row(buttons, gap="xs")],
+        **card, "actor": actor,
+        "extra_actions": [_button(
+            "查看原会话", "open_session", payload={"session_id": session_id},
+            icon="external-link", tone="ghost", size="xs",
+        )],
     }
 
 
@@ -467,78 +392,115 @@ def _build_message_list(
     return cards
 
 
-def _build_old_topic(
-    topic, *, group_payload, members_by_id, references, member_states, expanded_messages, today,
-):
-    topic_id = topic["id"]
-    label = f"话题 {topic['ordinal']}"
-    date_label = _format_date_label(topic.get("last_message_at_ms"), today)
-    count_badge = {"kind": "badge", "label": f"{topic['message_count']} 条消息", "tone": "muted"}
-    topic_payload = {**group_payload, "topic_id": topic_id}
-    meta = [*([_text(date_label, "caption", "muted", truncate=True)] if date_label else []), count_badge]
-    if not topic.get("expanded"):
-        return {
-            "kind": "box", "key": f"topic-bar-{topic_id}", "direction": "row",
-            "align": "center", "justify": "between", "surface": "inset", "border": True,
-            "radius": "md", "padding": "sm", "gap": "sm", "wrap": False,
-            "action_id": "toggle_topic", "payload": topic_payload, "tooltip": f"展开{label}",
-            "children": [
-                _row([
-                    {"kind": "icon", "name": "chevron-right", "tone": "muted", "size": 14},
-                    _text(label, "label", "muted", truncate=True),
-                ], gap="xs", grow=True, wrap=False),
-                _row(meta, gap="xs", wrap=False),
-            ],
-        }
-
-    children = [
+def build_history_list(group_id, history, revision, member_names, entries, total, *, has_more_results):
+    payload = {"group_id": group_id}
+    search = _row([
+        {"kind": "input", "key": "history-query", "action_id": f"history_query_{revision}", "grow": True,
+         "label": "关键词", "placeholder": "搜索聊天记录", "value": history.query},
+        _button("搜索", "history_search", payload=payload, icon="search", icon_only=False,
+                include_input_keys=["history-query"], tone="primary", size="sm"),
+        *([_button("清空", "history_clear", payload=payload, icon="x", tone="ghost", size="sm")]
+          if history.query or history.sender != "all" else []),
+    ], wrap=False)
+    filters = _row([
         {
-            "kind": "box", "key": f"topic-bar-{topic_id}", "direction": "row",
-            "align": "center", "justify": "between", "padding": "xs", "gap": "sm", "wrap": False,
-            "action_id": "toggle_topic", "payload": topic_payload, "tooltip": f"收起{label}",
-            "children": [
-                _row([
-                    {"kind": "icon", "name": "chevron-down", "tone": "muted", "size": 14},
-                    _text(label, "label", truncate=True),
-                ], gap="xs", grow=True, wrap=False),
-                _row([*meta, _text("收起", "caption", "muted")], gap="xs", wrap=False),
+            "kind": "select", "key": "history-sender", "action_id": "history_sender",
+            "selected": history.sender, "placeholder": "全部发言人",
+            "options": [
+                {"value": "all", "label": "全部发言人"},
+                {"value": "user", "label": "我"},
+                {"value": "members", "label": "群成员"},
+                *({"value": f"name:{name}", "label": name} for name in member_names),
             ],
         },
-        {"kind": "divider"},
-    ]
-    topic_earlier = topic.get("earlier_count", 0)
-    if topic_earlier > 0:
-        children.append(_row([
-            _button(
-                f"加载更早的消息（剩余 {topic_earlier} 条）", "load_earlier",
-                key=f"load-earlier-{topic_id}", payload=topic_payload, tone="ghost", size="xs",
-            ),
-        ], key=f"load-earlier-row-{topic_id}", justify="center"))
-    topic_messages = topic.get("messages") or ()
-    if topic_messages:
-        children.extend(_build_message_list(
-            topic_messages,
-            members_by_id=members_by_id, references=references,
-            member_states=member_states, expanded_messages=expanded_messages,
-            today=today, key_prefix=f"topic-{topic_id}-",
+        {
+            "kind": "segmented", "key": "history-mode", "action_id": "history_mode", "selected": history.mode,
+            "options": [{"value": "topics", "label": "按话题"}, {"value": "search", "label": "搜消息"}],
+        },
+    ], justify="between", wrap=True)
+
+    cards = []
+    for entry in entries:
+        if history.mode == "topics":
+            topic_id = entry["id"]
+            row_payload = {**payload, "topic_id": topic_id}
+            title = entry["label"]
+            timestamp = entry["date_ms"]
+            detail = f"{entry['message_count']} 条消息"
+            preview = _message_preview(entry["first"], 160) if entry["first"] else "暂无消息"
+            key = f"history-topic-{topic_id}"
+        else:
+            row_payload = {**payload, "topic_id": entry["topic_id"], "msg_id": entry["id"]}
+            title = entry["sender_name"]
+            timestamp = entry["created_at_ms"]
+            detail = entry["topic_label"]
+            preview = _message_preview(entry, 160)
+            key = f"history-match-{entry['id']}"
+        date = datetime.fromtimestamp(timestamp / 1000)
+        date_label = date.strftime("%Y-%m-%d" if history.mode == "topics" else "%Y-%m-%d %H:%M")
+        cards.append({
+            "kind": "box", "key": key, "surface": "inset", "padding": "sm", "gap": "xs", "radius": "md",
+            "action_id": "history_open_topic", "payload": row_payload,
+            "children": [
+                _row([
+                    _text(title, "label"), _text(date_label, "caption", "muted"),
+                    {"kind": "badge", "label": detail, "tone": "muted"},
+                ], wrap=True),
+                _text(preview, "caption", max_lines=2),
+            ],
+        })
+    if not cards:
+        cards.append(_text(
+            "没有匹配的消息" if history.query or history.sender != "all" else "输入关键词或选择发言人",
+            "caption", "muted", align="center",
         ))
-    elif topic.get("byte_capped"):
-        children.append(_text(
-            "当前画面内容较多，请先收起其他展开的话题后再查看", "caption", "muted", align="center",
-        ))
-    else:
-        children.append(_text("该话题暂无消息", "caption", "muted", align="center"))
-    if topic.get("has_later"):
-        children.append(_row([
-            _button(
-                "返回该话题最新消息", "load_latest",
-                key=f"load-latest-{topic_id}", payload=topic_payload, tone="ghost", size="xs",
-            ),
-        ], key=f"load-latest-row-{topic_id}", justify="center"))
-    return {
-        "kind": "box", "key": f"topic-section-{topic_id}", "surface": "surface", "border": True,
-        "radius": "lg", "padding": "sm", "gap": "md", "children": children,
-    }
+    if history.mode == "topics" and len(entries) < total:
+        cards.append(_row([_button(
+            "加载更多话题", "history_more_topics", payload=payload, icon_only=False, tone="ghost",
+        )], justify="center"))
+    elif history.mode == "search" and (history.search_offset or has_more_results):
+        cards.append(_row([
+            _button("上一页", "history_prev_results", payload=payload, icon_only=False, tone="ghost",
+                    disabled=history.search_offset == 0),
+            _button("下一页", "history_next_results", payload=payload, icon_only=False, tone="ghost",
+                    disabled=not has_more_results),
+        ], justify="center"))
+    return {"kind": "column", "key": "history-modal", "gap": "sm", "children": [search, filters, *cards]}
+
+
+def build_history_topic(
+    group_id, topic, messages, members, references, expanded_messages, *, earlier, later, anchor_id,
+):
+    payload = {"group_id": group_id}
+    cards = [_row([
+        _button("返回列表", "history_back", payload=payload, icon="chevron-left", icon_only=False, tone="ghost"),
+        _text(topic["label"], "label"),
+    ], gap="sm")]
+    if earlier:
+        cards.append(_row([_button(
+            f"加载更早的消息（剩余 {earlier} 条）", "history_earlier",
+            payload={**payload, "cursor": messages[0]["id"]}, icon_only=False, tone="ghost",
+        )], justify="center"))
+    today = datetime.now().date()
+    for card in _build_message_list(
+        messages, members_by_id={member["id"]: member for member in members},
+        references=references, member_states={}, expanded_messages=expanded_messages, today=today,
+    ):
+        if anchor_id is not None and card.get("key") == f"msg-{anchor_id}":
+            cards.append({
+                "kind": "box", "surface": "lane", "tone": "accent", "accent_bar": True,
+                "padding": "sm", "radius": "md", "children": [_text("搜索命中", "caption"), card],
+            })
+        else:
+            cards.append(card)
+    if not messages:
+        cards.append(_text("这个话题还没有消息", "caption", "muted", align="center"))
+    if later:
+        cards.append(_row([_button(
+            f"查看更新的消息（剩余 {later} 条）", "history_later",
+            payload={**payload, "cursor": messages[-1]["id"]}, icon_only=False, tone="ghost",
+        )], justify="center"))
+    return {"kind": "column", "key": "history-topic-view", "gap": "sm", "children": cards}
 
 
 def _build_filter_bar(group_payload, members, activity, view_mode, member_filter):
@@ -597,7 +559,7 @@ def _build_filter_bar(group_payload, members, activity, view_mode, member_filter
     }
 
 
-def build_composer_actions(group, recipient_busy, follow_up_mode):
+def build_composer_send_actions(group, recipient_busy, follow_up_mode):
     send_payload = {"group_id": group["id"], "topic_start_msg_id": group["topic_start_msg_id"]}
     send_buttons = []
     if recipient_busy:
@@ -618,10 +580,7 @@ def build_composer_actions(group, recipient_busy, follow_up_mode):
             "发送", "send", key="composer-send", icon="arrow-up", payload=send_payload,
             tone="primary", size="sm", include_input_keys=[COMPOSER_KEY],
         ))
-    return _row([
-        _button("添加图片", icon="image", tone="ghost", size="xs", pick_images_for_key=COMPOSER_KEY),
-        _row(send_buttons, gap="xs", wrap=False),
-    ], key="composer-actions", justify="between", gap="xs", wrap=False)
+    return _row(send_buttons, key="composer-actions", gap="xs", wrap=False)
 
 
 def build_main_header(
@@ -676,7 +635,7 @@ def build_main_view(
     group, members=(), messages=(), *, member_states=None,
     controls=(), composer_revision=0, reply_to=None,
     referenced_messages=None, expanded_messages=(), earlier_count=0, has_later=False, active_control_index=0,
-    executions=None, old_topics=(), earlier_topics_count=0, topic_separator=None,
+    executions=None, topic_separator=None, earlier_message=None, reading_revision=0,
     view_mode="all", member_filter=None, hidden_replies=0, activity=(), pinned_streaming=(), queue_items=(),
     recipient_name=None, reply_target=False, recipient_busy=False, follow_up_mode="steer",
 ):
@@ -702,168 +661,133 @@ def build_main_view(
 
     references = referenced_messages or {}
     today = datetime.now().date()
-    message_cards = []
-    if earlier_topics_count > 0:
-        message_cards.append(_row([
-            _button(
-                f"加载更早的话题（剩余 {earlier_topics_count} 个）", "load_earlier_topics",
-                key="load-earlier-topics", payload=group_payload, tone="ghost", size="xs",
-            ),
-        ], key="load-earlier-topics-row", justify="center"))
-    for topic in old_topics:
-        message_cards.append(_build_old_topic(
-            topic,
-            group_payload=group_payload, members_by_id=members_by_id,
-            references=references, member_states=member_states,
-            expanded_messages=expanded_messages, today=today,
-        ))
+    timeline_header = []
+    timeline_footer = []
     if topic_separator is not None:
-        message_cards.append(build_message_card(topic_separator))
+        timeline_header.append(build_message_card(topic_separator))
     if earlier_count > 0:
-        message_cards.append(_row([
+        timeline_header.append(_row([
             _button(
                 f"加载更早的消息（剩余 {earlier_count} 条）", "load_earlier",
                 key="load-earlier", payload=group_payload, tone="ghost", size="xs",
             ),
         ], key="load-earlier-row", justify="center"))
-    message_cards.extend(_build_message_list(
+    message_cards = _build_message_list(
         messages,
         members_by_id=members_by_id, references=references,
         member_states=member_states, expanded_messages=expanded_messages, today=today,
         pinned_streaming=pinned_streaming,
-    ))
+    )
     if hidden_replies:
-        message_cards.append(_row([
+        timeline_footer.append(_row([
             _button(
                 f"已折叠 {hidden_replies} 条协作回执", "set_view_mode", key="show-collaborative-replies",
                 payload={**group_payload, "mode": "all"}, icon="chevron-down", icon_only=False, tone="ghost", size="xs",
             ),
         ], justify="center"))
     if has_later:
-        message_cards.append(_row([
+        timeline_footer.append(_row([
             _button(
                 "返回最新消息", "load_latest",
                 key="load-latest", payload=group_payload, tone="ghost", size="xs",
             ),
         ], key="load-latest-row", justify="center"))
-    empty = not message_cards
-    if empty:
+
+    anchor_key = f"group:{group['id']}:{group['topic_start_msg_id']}"
+    if reading_revision:
+        anchor_key += f":{reading_revision}"
+    timeline = {
+        "kind": "chat_timeline", "key": "chat_scroll",
+        "anchor_key": anchor_key,
+        "stick_to_bottom": not has_later,
+        "header": timeline_header, "items": message_cards, "footer": timeline_footer,
+    }
+    if not (message_cards or timeline_header or timeline_footer):
         title = "还没有消息"
         guidance = "发送消息，或 @成员 发起协作。" if members else "在右侧面板添加成员后，即可发起协作。"
         if member_filter:
             member_id, slot = member_filter
             title = f"{execution_name(members_by_id[member_id], slot)} 暂无本话题消息"
             guidance = None
-        message_cards.append({
+        timeline["empty_state"] = {
             "kind": "column", "key": "chat-empty", "align": "center", "gap": "sm",
             "children": [
                 _text(title, "title", align="center"),
                 *([_text(guidance, "caption", "muted", align="center")] if guidance else []),
             ],
-        })
-    chat_scroll = {
-        "kind": "scroll", "key": "chat_scroll", "grow": True, "stick_to_bottom": True,
-        "children": [{
-            "kind": "box", "key": "chat-lane", "align": "center", "padding": "md", "grow": empty,
-            "children": [{
-                "kind": "box", "key": "chat-flow", "max_width": 720, "gap": "md", "grow": empty,
-                **({"justify": "center"} if empty else {}),
-                "children": message_cards,
-            }],
-        }],
-    }
-
-    composer_stack = []
-    if controls:
-        control_count = len(controls)
-        active_control_index %= control_count
-        position = f" ({active_control_index + 1}/{control_count})" if control_count > 1 else ""
-        composer_stack.append({
-            "kind": "scroll", "key": "composer-banners", "max_height": 180,
-            "children": [_control_banner(controls[active_control_index], position)],
-        })
-        if control_count > 1:
-            next_control = controls[(active_control_index + 1) % control_count]
-            next_member = next_control["member"]
-            next_name = execution_name(next_member, next_member.get("instance_slot"))
-            composer_stack.append({
-                "kind": "box", "key": "controls-collapsed", "direction": "row", "align": "center",
-                "justify": "between", "surface": "warning", "border": True, "tone": "warning",
-                "radius": "md", "padding": "xs", "gap": "xs",
-                "children": [
-                    _text(f"还有 {control_count - 1} 项待处理：{next_name}", "caption", "warning", truncate=True),
-                    _button("切换查看", "next_control", payload=group_payload, icon="arrow-right", tone="ghost", size="xs"),
-                ],
-            })
-
-    if queue_items:
-        queued_rows = []
-        paused_sessions = set()
-        for item in queue_items:
-            queued_id, target = item["queued_id"], item["target"]
-            trigger = item["trigger"]
-            if trigger:
-                preview = _message_preview(trigger, 80)
-            else:
-                host_text = item.get("host_text", "")
-                if item.get("host_has_images"):
-                    host_text = f"[图片] {host_text}"
-                preview = _preview(host_text, 80) or "原会话中的消息"
-            actions = []
-            if item.get("paused") and item["session_id"] not in paused_sessions:
-                session_id = item["session_id"]
-                paused_sessions.add(session_id)
-                actions.extend([
-                    _text("队列已暂停", "caption", "warning"),
-                    _button(
-                        "继续排队", "resume_queue",
-                        payload={**group_payload, "session_id": session_id},
-                        tooltip=f"继续发送给 {target} 的排队消息", tone="secondary", size="xs",
-                    ),
-                ])
-            queued_rows.append(_row([
-                {"kind": "box", "direction": "row", "grow": True, "gap": "xs", "align": "center",
-                 "children": [_text(target, "label", truncate=True), _text(preview, "caption", "muted", truncate=True)]},
-                *actions,
-                _button(
-                    f"取消发给 {target} 的排队消息", "cancel_queued",
-                    payload={**group_payload, "queued_id": queued_id}, icon="close", tone="ghost", size="xs",
-                ),
-            ], key=f"queued-{queued_id}", justify="between", gap="xs", wrap=False))
-        composer_stack.append({
-            "kind": "box", "key": "composer-queue", "surface": "inset", "radius": "md",
-            "padding_x": "sm", "padding_y": "xs", "gap": "xs", "children": [
-                _text(f"{'待发送' if paused_sessions else '排队中'} · {len(queued_rows)}", "caption", "muted"),
-                {"kind": "scroll", "max_height": 108, "children": queued_rows},
-            ],
-        })
-
-    composer_children = []
-    if reply_to:
-        preview = _message_preview(reply_to)
-        label = (f"回复：{preview}" if reply_to["sender_type"] == "user"
-                 else f'回复 {reply_to["sender_name"]} · {preview}')
-        composer_children.append({
-            "kind": "box", "key": "composer-reply", "direction": "row", "align": "center",
-            "justify": "between", "surface": "inset", "accent_bar": True, "tone": "accent",
-            "radius": "sm", "padding": "xs", "gap": "xs",
-            "children": [
-                _text(label, "caption", "muted", truncate=True),
-                _button("取消引用", "cancel_reply", payload=group_payload,
-                        icon="close", tone="ghost", size="xs"),
-            ],
-        })
+        }
+    minimap = []
+    for loaded, message in [
+        *([(False, earlier_message)] if earlier_message else []),
+        *((True, message) for message in (*messages, *pinned_streaming)),
+    ]:
+        if message["sender_type"] == "system":
+            continue
+        member = members_by_id.get(message["sender_id"], {})
+        marker = {
+            "id": f'msg-{message["id"]}',
+            "preview": f'{message["sender_name"]}：{_message_preview(message, 48)}',
+            "accent": message["sender_type"] == "brain" or bool(member.get("is_lead")),
+            "substantial": len(message["content"]) >= 160 or bool(message.get("images")),
+        }
+        if not loaded:
+            marker.update(loaded=False, on_jump_unloaded_action_id="load_earlier",
+                          on_jump_unloaded_payload=group_payload)
+        minimap.append(marker)
+    if len(minimap) >= 2:
+        timeline["minimap"] = minimap
 
     placeholder = "输入消息或 @ 提及成员…" if members else "输入消息…"
     if recipient_name:
         verb = "回复" if reply_target else "发给"
         placeholder = f"{verb} {recipient_name}，输入 @ 提及成员…"
-    textarea = {
-        "kind": "textarea", "key": COMPOSER_KEY, "value": "",
+    composer = {
+        "kind": "chat_composer", "key": COMPOSER_KEY, "input_key": COMPOSER_KEY, "value": "",
         "action_id": f"send:{group['id']}:{group['topic_start_msg_id']}",
-        "placeholder": placeholder, "borderless": True, "rows": 1, "max_rows": 6,
+        "placeholder": placeholder, "rows": 1, "max_rows": 5,
         "submit_on_enter": True, "emit_on_change": True, "revision": composer_revision, "allow_images": True,
+        "leading_actions": [
+            _button("添加图片", icon="image", tone="ghost", size="xs", pick_images_for_key=COMPOSER_KEY),
+        ],
+        "trailing_actions": [build_composer_send_actions(group, recipient_busy, follow_up_mode)],
     }
+    if controls:
+        composer.update(
+            controls=[_composer_control(control) for control in controls],
+            active_control_index=active_control_index % len(controls),
+            next_control_action_id="next_control", next_control_payload=group_payload,
+        )
+    if queue_items:
+        items = []
+        paused_sessions = set()
+        for item in queue_items:
+            queued_id, target, trigger = item["queued_id"], item["target"], item["trigger"]
+            if trigger:
+                image_count = len(trigger.get("images") or ())
+                preview = _preview(_display_content(trigger), 80) or "图片消息"
+            else:
+                image_count = item.get("host_image_count", 0)
+                preview = _preview(item.get("host_text", ""), 80) or (
+                    "图片消息" if image_count else "原会话中的消息"
+                )
+            row = {
+                "id": queued_id, "target": target, "preview": preview, "image_count": image_count,
+                "remove_action_id": "cancel_queued", "remove_payload": {**group_payload, "queued_id": queued_id},
+            }
+            if item.get("paused") and item["session_id"] not in paused_sessions:
+                session_id = item["session_id"]
+                paused_sessions.add(session_id)
+                row.update(paused_hint="队列已暂停", resume={
+                    "label": "继续排队", "action_id": "resume_queue",
+                    "payload": {**group_payload, "session_id": session_id},
+                })
+            items.append(row)
+        composer["queue"] = {"title": f"{'待发送' if paused_sessions else '排队中'} · {len(items)}", "items": items}
+    if reply_to:
+        preview = _message_preview(reply_to)
+        label = (f"回复：{preview}" if reply_to["sender_type"] == "user"
+                 else f'回复 {reply_to["sender_name"]} · {preview}')
+        composer["reply_to"] = {"label": label, "cancel_action_id": "cancel_reply", "cancel_payload": group_payload}
     if members:
         items = []
         for member in members:
@@ -888,25 +812,12 @@ def build_main_view(
                     items.append({"value": name, "label": name, "tone": _member_tone(instance),
                                   "detail": state.get("status_hint") or "已有会话"})
         items.append({"value": "all", "label": "全体成员", "detail": f"依次通知 {len(members)} 位成员"})
-        textarea["completions"] = [{"trigger": "@", "title": "提及群成员", "items": items}]
+        composer["completions"] = [{"trigger": "@", "title": "提及群成员", "items": items}]
 
-    composer_children.extend([textarea, build_composer_actions(group, recipient_busy, follow_up_mode)])
-    composer_stack.append({
-        "kind": "box", "key": "group-composer", "surface": "surface", "border": True,
-        "radius": "lg", "padding": "sm", "gap": "xs", "children": composer_children,
-    })
-
-    composer_dock = {
-        "kind": "box", "key": "composer-dock", "align": "center", "padding": "sm",
-        "children": [{
-            "kind": "box", "key": "composer-stack", "max_width": 720,
-            "gap": "sm", "children": composer_stack,
-        }],
-    }
     children = []
     if members:
         children.extend([_build_filter_bar(group_payload, members, activity, view_mode, member_filter), {"kind": "divider"}])
-    children.extend([chat_scroll, composer_dock])
+    children.extend([timeline, composer])
     return {**root, "children": children}
 
 
@@ -1267,7 +1178,7 @@ def _build_member_form(group, form, runners, revision, saved=None, state=None, *
             "gap": "sm", "children": fields}
 
 
-def _build_group_settings(group, workspaces, draft, revision):
+def _build_group_settings(group, workspaces, draft, revision, topic_count):
     payload = {"group_id": group["id"]}
     workspace_id = group["workspace_id"]
     workspace_options = _workspace_options(workspaces)
@@ -1299,6 +1210,11 @@ def _build_group_settings(group, workspaces, draft, revision):
                     {"kind": "markdown", "key": "group-summary", "content": summary},
                 ],
             }] if summary else []),
+            _row([
+                _button("查看聊天记录", "open_history", payload=payload, icon="messages-square",
+                        icon_only=False, tone="secondary"),
+                _text(f"共 {topic_count} 个话题", "caption", "muted"),
+            ], justify="between", wrap=True),
             {"kind": "divider"},
             _row([
                 _button("归档此群", "archive_group", payload=payload, icon="folder-closed", tone="danger"),
@@ -1312,7 +1228,7 @@ def _build_group_settings(group, workspaces, draft, revision):
 def build_right_panel(
     group, members=(), *, workspaces=None, runners=None, member_states=None, tab="members",
     member_form=None, group_settings=None, revision=0, token_total=None, context_warn_percent=70, executions=(),
-    templates=(),
+    templates=(), topic_count=0,
 ):
     children = []
     panel = {"kind": "column", "key": "right-panel-root", "gap": "md", "children": children}
@@ -1337,7 +1253,7 @@ def build_right_panel(
         children.append(_text("先在左侧选择一个群聊", "caption", "muted", align="center"))
         return panel
     if tab == "settings":
-        children.append(_build_group_settings(group, workspaces or {}, group_settings or {}, revision))
+        children.append(_build_group_settings(group, workspaces or {}, group_settings or {}, revision, topic_count))
         return panel
     member_states = member_states or {}
     if member_form is not None:

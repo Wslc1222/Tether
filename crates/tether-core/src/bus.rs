@@ -9,6 +9,10 @@ use std::sync::{mpsc, Mutex};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeEvent {
     SessionUpserted(Session),
+    SessionUnreadUpdated {
+        session_id: String,
+        unread: bool,
+    },
     UsageUpdated {
         session_id: String,
         usage: crate::SessionUsage,
