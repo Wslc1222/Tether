@@ -2213,23 +2213,23 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual((run["watchdog_wakeups"], run["auto_returns"]), (2, 3))
         self.assertEqual(len(self.watchdog_messages()), 3)
 
-    def test_auto_return_limit_completes_run_without_spending_watchdog_budget(self):
+    def test_auto_return_continues_for_25_rounds_without_watchdog(self):
         lead, worker = self.member("Lead", lead=True), self.member("执行者")
         run_id = self.relay.post_message(self.group_id, "请分派")["relay_run_id"]
         self.accept(lead)
-        for wave in range(21):
-            self.finish(lead, "@执行者 执行下一项")
-            self.accept(worker)
-            self.finish(worker, "任务已完成")
-            if wave < 20:
-                self.accept(lead)
+        for wave in range(1, 26):
+            with self.subTest(wave=wave):
+                self.finish(lead, "@执行者 执行下一项")
+                self.accept(worker)
+                result = f"第 {wave} 轮任务已完成"
+                self.finish(worker, result)
+                prompt = self.accept(lead)["prompt"]
+                self.assertIn("[接力汇回]", prompt)
+                self.assertIn(result, prompt)
+        self.finish(lead, "25 轮结果已汇总")
         run = self.store.get_run(run_id)
-        self.assertEqual((run["status"], run["watchdog_wakeups"], run["auto_returns"]), ("completed", 0, 20))
-        warning, = self.watchdog_messages()
-        self.assertEqual(warning["sender_name"], "群聊看门狗")
-        self.assertEqual(
-            warning["content"], "本次接力自动汇回 Lead 已达上限（20 次），本次自动接力已结束，请手动处理。",
-        )
+        self.assertEqual((run["status"], run["watchdog_wakeups"], run["auto_returns"]), ("completed", 0, 25))
+        self.assertEqual(self.watchdog_messages(), [])
         self.assertEqual(self.host.requests, [])
 
     def test_auto_return_ignores_direct_user_mentions_plain_broadcasts_and_groups_without_lead(self):

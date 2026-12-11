@@ -17,7 +17,6 @@ from ui import clamp_thinking_level, member_default_service_tier, member_max_thi
 HUMAN_SENDERS = {"user", "brain"}
 DELIVERY_MODES = ("queue", "steer")
 WATCHDOG_WAKEUP_LIMIT = 2
-AUTO_RETURN_LIMIT = 20
 DISPATCH_TIMEOUT = 20
 STREAM_FLUSH_INTERVAL = 0.5
 TURN_OPTION_FIELDS = ("thinking_level", "service_tier")
@@ -1763,16 +1762,6 @@ class Orchestrator:
         if lead is None:
             return None
         trigger_id = max(unread_results)
-        if run["auto_returns"] >= AUTO_RETURN_LIMIT:
-            self.store.append_message(
-                group["id"], "system", "群聊看门狗",
-                f"本次接力自动汇回 Lead 已达上限（{AUTO_RETURN_LIMIT} 次），本次自动接力已结束，请手动处理。",
-                relay_run_id=run["id"], reply_to_msg_id=trigger_id,
-            )
-            self.app.received(group["id"], run["topic_id"])
-            self.app.group_changed(group["id"])
-            return None
-
         target = {"member_id": lead["id"]}
         if lead["max_concurrency"] > 1:
             target["excluded_slots"] = []
