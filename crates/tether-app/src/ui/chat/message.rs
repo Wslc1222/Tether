@@ -29,7 +29,12 @@ use crate::{
     state::origin_label,
 };
 
-use super::super::{icon_button, markdown::changed_file_target, Palette, TetherWindow, ToastKind};
+use super::super::{
+    icon_button,
+    markdown::changed_file_target,
+    palette::{tabular_numbers, RADIUS_CARD, RADIUS_CONTROL, RADIUS_DIALOG, RADIUS_MICRO},
+    Palette, TetherWindow, ToastKind,
+};
 
 const PROMPT_PREVIEW_LINES: usize = 4;
 const PROMPT_PREVIEW_CHARS: usize = 240;
@@ -179,9 +184,7 @@ impl<'a> Message<'a> {
             )
             .when(user_bubble, |el| {
                 el.max_w(px(560.))
-                    .rounded(px(14.))
-                    .border_1()
-                    .border_color(palette.control_border)
+                    .rounded(RADIUS_DIALOG)
                     .bg(palette.soft_bg)
                     .px(px(13.))
                     .py(px(12.))
@@ -190,28 +193,26 @@ impl<'a> Message<'a> {
                     .text_color(palette.text_body)
             })
             .when(compact || alert.is_some(), |el| {
-                let stripe = alert.or(self.accent).unwrap_or(palette.text_secondary);
+                let stripe = alert.or(self.accent);
                 el.w_full()
-                    .relative()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(alert.map_or(palette.hairline, |tone| tone.opacity(0.40)))
+                    .rounded(RADIUS_CARD)
                     .bg(alert.map_or(palette.soft_bg, |tone| {
-                        palette.surface_bg.blend(tone.opacity(0.08))
+                        palette.soft_bg.blend(tone.opacity(0.055))
                     }))
-                    .pl_4()
-                    .pr_3()
+                    .px_3()
                     .py_3()
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(1.))
-                            .top(px(10.))
-                            .bottom(px(10.))
-                            .w(px(3.))
-                            .rounded_full()
-                            .bg(stripe),
-                    )
+                    .when_some(stripe, |el, color| {
+                        el.relative().pl_4().child(
+                            div()
+                                .absolute()
+                                .left(px(5.))
+                                .top(px(10.))
+                                .bottom(px(10.))
+                                .w(px(2.))
+                                .rounded_full()
+                                .bg(color.opacity(0.68)),
+                        )
+                    })
             })
             .children(self.header.map(|sender| {
                 h_flex()
@@ -237,7 +238,7 @@ impl<'a> Message<'a> {
                 div()
                     .border_l_2()
                     .border_color(palette.accent)
-                    .rounded(px(4.))
+                    .rounded(RADIUS_MICRO)
                     .bg(if user_bubble {
                         palette.surface_bg
                     } else {
@@ -289,6 +290,7 @@ impl<'a> Message<'a> {
                 )
                 .children(self.timestamp.map(|time| {
                     Label::new(time.to_owned())
+                        .font_features(tabular_numbers())
                         .text_xs()
                         .flex_shrink_0()
                         .text_color(palette.text_secondary)
@@ -355,7 +357,7 @@ fn badge(id: impl Into<ElementId>, label: &str, color: Hsla, dot: bool) -> Div {
         .gap_1()
         .px_1p5()
         .py_0p5()
-        .rounded(px(4.))
+        .rounded(RADIUS_MICRO)
         .bg(color.opacity(0.10))
         .text_color(color)
         .when(dot, |el| {
@@ -451,7 +453,7 @@ fn changed_files(
                 .debug_selector(|| format!("changed-file:{index}"))
                 .gap_1p5()
                 .max_w_full()
-                .rounded(px(7.))
+                .rounded(RADIUS_CONTROL)
                 .px(px(9.))
                 .h(px(25.))
                 .bg(background)
@@ -564,13 +566,14 @@ pub(in crate::ui) fn attachment_thumbnail(
                             })
                             .detach();
                     }
-                    thumbnails.image(&key)
+                    let image = thumbnails.image(&key)?;
+                    let animated = image.animated()
+                        && window.is_window_active()
+                        && super::super::motion::LoopClock::register(window, cx);
+                    Some(image.frame(animated))
                 },
-                |bounds, image, window, cx| {
-                    if let Some(image) = image {
-                        let animated =
-                            image.animated() && window.is_window_active() && !cx.reduce_motion();
-                        let (frame, index) = image.frame(animated);
+                |bounds, frame, window, _| {
+                    if let Some((frame, index)) = frame {
                         let fitted = ObjectFit::Cover.get_bounds(bounds, frame.size(index));
                         let _ = window.paint_image(
                             bounds,
@@ -580,9 +583,6 @@ pub(in crate::ui) fn attachment_thumbnail(
                             index,
                             false,
                         );
-                        if animated {
-                            window.request_animation_frame();
-                        }
                     }
                 },
             )
@@ -621,7 +621,7 @@ pub(in crate::ui) fn image_thumbnail(
             .gap_2()
             .px_2()
             .py_1()
-            .rounded(px(6.))
+            .rounded(RADIUS_CONTROL)
             .bg(palette.inset_bg)
             .text_color(palette.text_secondary)
             .text_sm()
@@ -638,7 +638,7 @@ pub(in crate::ui) fn image_thumbnail(
             |button| button.h_auto(),
             |button| button.w(px(width as f32 / 2.)).h(px(height as f32 / 2.)),
         )
-        .rounded(px(8.))
+        .rounded(RADIUS_CARD)
         .overflow_hidden()
         .accessibility_label(format!("打开图片 {name}"))
         .child(attachment_thumbnail(cache, key, fallback, cx))

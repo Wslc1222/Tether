@@ -32,7 +32,10 @@ fn question(id: &str, multi_select: bool) -> UserQuestion {
 }
 
 fn open_question(fixture: &QuestionFixture, cx: &mut TestAppContext) -> WindowHandle<TetherWindow> {
-    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
     cx.open_window(size(px(820.), px(540.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, false);
         view.state = ConsoleState::load(&fixture.runtime).unwrap();

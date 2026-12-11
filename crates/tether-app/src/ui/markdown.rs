@@ -29,7 +29,12 @@ use url::{ParseError, Url};
 
 use crate::icons::AppIcon;
 
-use super::{icon_button, palette::Palette, toast::ToastKind, TetherWindow};
+use super::{
+    icon_button,
+    palette::{Palette, RADIUS_CONTROL},
+    toast::ToastKind,
+    TetherWindow,
+};
 
 mod highlight;
 mod rich_block;
@@ -459,10 +464,10 @@ impl TetherWindow {
             };
         let message_id = SharedString::from(message_id.to_owned());
         let table = StyleRefinement::default()
-            .rounded(px(8.))
+            .rounded(RADIUS_CONTROL)
             .bg(palette.canvas_bg);
         let style = TextViewStyle::from_theme(&gpui_kit::base::Theme::global(cx))
-            .with_foreground(palette.text_body)
+            .with_foreground(palette.md_strong)
             .with_link(palette.md_link)
             .with_border(palette.hairline)
             .with_paragraph_gap(rems(0.45))
@@ -478,6 +483,7 @@ impl TetherWindow {
                     .text_size(px(size))
                     .line_height(px(height))
                     .pb(px(gap))
+                    .font_semibold()
                     .text_color(palette.md_heading)
             })
             .with_inline_code_style(
@@ -488,7 +494,7 @@ impl TetherWindow {
                     .bg(palette.md_code_bg)
                     .px(px(6.))
                     .py(px(2.))
-                    .rounded(px(5.)),
+                    .rounded(RADIUS_CONTROL),
             )
             .with_table(table.clone())
             .with_table_head(
@@ -700,10 +706,10 @@ fn code_cards(
                 .id(("code-card", block_key))
                 .w_full()
                 .min_w_0()
-                .rounded(px(8.))
+                .rounded(RADIUS_CONTROL)
                 .border_1()
                 .border_color(palette.hairline)
-                .bg(palette.soft_bg)
+                .bg(palette.md_code_bg)
                 .child(
                     h_flex()
                         .h(px(28.))

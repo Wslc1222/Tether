@@ -531,7 +531,10 @@ impl TetherWindow {
                     ),
             );
 
-        let content = if let Some(page) = page {
+        let content = if self.plugin_webview_occluded() {
+            self.brain_web.hide(window, View::BrainWeb);
+            div().flex_1().min_h_0().into_any_element()
+        } else if let Some(page) = page {
             canvas(|_, _, _| (), move |bounds, (), _, _| page.show(bounds))
                 .flex_1()
                 .min_h_0()

@@ -21,7 +21,10 @@ use crate::{
 };
 
 use super::{
-    motion::quiet_button, palette::Palette, settings_card, status_dot, toast::ToastKind,
+    motion::quiet_button,
+    palette::{Palette, RADIUS_CONTROL},
+    settings_card, status_dot,
+    toast::ToastKind,
     TetherWindow, CHROME_TOP, READING_WIDTH,
 };
 
@@ -122,16 +125,18 @@ impl TetherWindow {
         let general = settings_card(palette)
             .child(
                 Label::new(SettingsSection::General.title())
-                    .text_size(px(18.))
+                    .text_size(px(20.))
                     .font_semibold(),
             )
             .child(self.follow_up_settings(window, cx))
+            .child(divider())
+            .child(self.motion_settings(window, cx))
             .child(divider())
             .child(self.notification_settings(window, cx));
         let runners = settings_card(palette)
             .child(
                 Label::new(SettingsSection::Runners.title())
-                    .text_size(px(18.))
+                    .text_size(px(20.))
                     .font_semibold(),
             )
             .child(self.permission_settings(window, cx))
@@ -143,7 +148,7 @@ impl TetherWindow {
             settings_card(palette)
                 .child(
                     Label::new(SettingsSection::Plugins.title())
-                        .text_size(px(18.))
+                        .text_size(px(20.))
                         .font_semibold(),
                 )
                 .child(
@@ -219,6 +224,7 @@ impl TetherWindow {
 
     fn permission_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
+        let slider = super::motion::SegmentSlider::new("permissions", true, window, cx);
         let segments = [
             (PermissionMode::CliDefault, "跟随 CLI 原生"),
             (PermissionMode::ReadOnly, "只读"),
@@ -228,13 +234,9 @@ impl TetherWindow {
         .map(|(mode, label)| {
             let selected = mode == self.permission_mode;
             let id = serialize_permission_mode(mode);
-            quiet_button(
+            segment_button(
                 Button::new(id)
-                    .small()
-                    .h(px(22.))
-                    .rounded(px(11.))
                     .label(label)
-                    .toggled(selected)
                     .accessibility_label(label)
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if let Some(runtime) = &view.runtime {
@@ -244,11 +246,9 @@ impl TetherWindow {
                         cx.notify();
                     })),
                 SharedString::from(format!("permission-mode-{id}")),
-                if selected {
-                    (palette.selection(), palette.accent)
-                } else {
-                    (transparent_black(), palette.text_primary)
-                },
+                selected,
+                &slider,
+                palette,
                 window,
                 cx,
             )
@@ -270,7 +270,7 @@ impl TetherWindow {
                     .justify_between()
                     .gap_2()
                     .child(Label::new("全局默认权限").text_sm().font_semibold())
-                    .child(segmented_control(palette, segments)),
+                    .child(segmented_control(palette, &slider, segments)),
             )
             .child(
                 Label::new(description)
@@ -487,6 +487,7 @@ impl TetherWindow {
 
     fn follow_up_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
+        let slider = super::motion::SegmentSlider::new("follow-up", true, window, cx);
         let segments = [
             (FollowUpMode::Steer, "插话", "follow-up-mode-steer"),
             (FollowUpMode::Queue, "排队", "follow-up-mode-queue"),
@@ -494,11 +495,7 @@ impl TetherWindow {
         .map(|(mode, label, selector)| {
             let selected = self.follow_up_mode == mode;
             let button = Button::new(label)
-                .small()
-                .h(px(22.))
-                .rounded(px(11.))
                 .label(label)
-                .toggled(selected)
                 .accessibility_label(format!("运行中发消息默认{label}"))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.follow_up_mode = mode;
@@ -512,18 +509,8 @@ impl TetherWindow {
                     }
                     cx.notify();
                 }));
-            quiet_button(
-                button,
-                selector,
-                if selected {
-                    (palette.selection(), palette.accent)
-                } else {
-                    (transparent_black(), palette.text_primary)
-                },
-                window,
-                cx,
-            )
-            .debug_selector(move || selector.into())
+            segment_button(button, selector, selected, &slider, palette, window, cx)
+                .debug_selector(move || selector.into())
         });
         h_flex()
             .items_center()
@@ -541,32 +528,92 @@ impl TetherWindow {
                             .text_color(palette.text_secondary),
                     ),
             )
-            .child(segmented_control(palette, segments).flex_shrink_0())
+            .child(segmented_control(palette, &slider, segments).flex_shrink_0())
+    }
+
+    pub(super) fn set_motion_mode(
+        &mut self,
+        mode: tether_plugins::PluginMotionMode,
+        cx: &mut Context<Self>,
+    ) {
+        super::motion::apply_preference(mode == tether_plugins::PluginMotionMode::Crisp, cx);
+        self.clear_closing_toast_if_reduced(cx);
+        #[cfg(target_os = "macos")]
+        if cx
+            .background_executor()
+            .scheduler_executor()
+            .scheduler()
+            .as_test()
+            .is_none()
+        {
+            // SAFETY: NSString 是 NSUserDefaults 支持的属性列表值。
+            unsafe {
+                super::NSUserDefaults::standardUserDefaults().setObject_forKey(
+                    Some(&super::NSString::from_str(mode.as_str())),
+                    &super::NSString::from_str(super::MOTION_MODE_KEY),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    fn motion_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let palette = Palette::current(cx);
+        let slider = super::motion::SegmentSlider::new("motion-mode", true, window, cx);
+        let segments = [(true, "清爽"), (false, "灵动")].map(|(reduced, label)| {
+            let mode = tether_plugins::PluginMotionMode::from_reduced(reduced);
+            let id = mode.as_str();
+            let selected = cx.reduce_motion() == reduced;
+            segment_button(
+                Button::new(id)
+                    .label(label)
+                    .accessibility_label(format!("动画效果：{label}"))
+                    .on_click(cx.listener(move |view, _, _, cx| view.set_motion_mode(mode, cx))),
+                SharedString::from(format!("motion-mode-{id}")),
+                selected,
+                &slider,
+                palette,
+                window,
+                cx,
+            )
+            .debug_selector(move || format!("motion-mode-{id}"))
+        });
+        h_flex()
+            .flex_wrap()
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(160.))
+                    .gap(px(3.))
+                    .child(Label::new("动画效果").text_sm().font_semibold())
+                    .child(
+                        Label::new("清爽会关闭界面与插件动效，灵动会启用过渡和状态动效。")
+                            .text_xs()
+                            .text_color(palette.text_secondary),
+                    ),
+            )
+            .child(segmented_control(palette, &slider, segments).flex_shrink_0())
     }
 
     fn notification_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
+        let slider = super::motion::SegmentSlider::new("notifications", true, window, cx);
         let segments = [(true, "开启"), (false, "关闭")].map(|(enabled, label)| {
             let selected = enabled == self.notifications.enabled();
             let button = Button::new(label)
-                .small()
-                .h(px(22.))
-                .rounded(px(11.))
                 .label(label)
-                .toggled(selected)
                 .accessibility_label(format!("{label}系统提醒"))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.notifications.set_enabled(enabled);
                     cx.notify();
                 }));
-            quiet_button(
+            segment_button(
                 button,
                 ("notification-mode", enabled as usize),
-                if selected {
-                    (palette.selection(), palette.accent)
-                } else {
-                    (transparent_black(), palette.text_primary)
-                },
+                selected,
+                &slider,
+                palette,
                 window,
                 cx,
             )
@@ -591,7 +638,7 @@ impl TetherWindow {
                 h_flex()
                     .gap_2()
                     .flex_shrink_0()
-                    .child(segmented_control(palette, segments))
+                    .child(segmented_control(palette, &slider, segments))
                     .child(
                         Button::new("test-system-notification")
                             .ghost()
@@ -643,15 +690,56 @@ pub(super) fn serialize_follow_up_mode(mode: FollowUpMode) -> &'static str {
     }
 }
 
-fn segmented_control(palette: Palette, buttons: impl IntoIterator<Item = Stateful<Div>>) -> Div {
-    h_flex()
-        .gap_0p5()
-        .p(px(1.))
-        .rounded_full()
-        .border_1()
-        .border_color(palette.control_border)
-        .bg(palette.canvas_bg)
+fn segmented_control(
+    palette: Palette,
+    slider: &super::motion::SegmentSlider,
+    buttons: impl IntoIterator<Item = Stateful<Div>>,
+) -> Div {
+    palette
+        .segmented_track(slider.track(h_flex(), palette))
+        .gap(px(2.))
         .children(buttons)
+}
+
+fn segment_button(
+    button: Button,
+    id: impl Into<ElementId>,
+    selected: bool,
+    slider: &super::motion::SegmentSlider,
+    palette: Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let static_selection = selected && !slider.paints_selection();
+    let button = quiet_button(
+        button
+            .small()
+            .h_6()
+            .rounded(RADIUS_CONTROL)
+            .toggled(selected)
+            .border_1()
+            .border_color(if static_selection {
+                palette.segment_border()
+            } else {
+                transparent_black()
+            }),
+        id,
+        if selected {
+            (
+                if static_selection {
+                    palette.surface_bg
+                } else {
+                    transparent_black()
+                },
+                palette.text_primary,
+            )
+        } else {
+            (transparent_black(), palette.text_secondary)
+        },
+        window,
+        cx,
+    );
+    slider.segment(button, selected)
 }
 
 fn display_path(path: &Path) -> String {

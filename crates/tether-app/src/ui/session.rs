@@ -53,7 +53,7 @@ use super::{
     icon_button,
     motion::{quiet_button, running_dot, HOVER},
     new_session::missing_composer_requirement,
-    palette::Palette,
+    palette::{tabular_numbers, Palette, RADIUS_CARD, RADIUS_CONTROL},
     reading_position::ReadingAnchor,
     slash_composer::SlashAction,
     status_dot,
@@ -239,7 +239,7 @@ impl Render for SessionDragPreview {
         div()
             .debug_selector(|| "session-drag-preview".into())
             .max_w(px(SIDEBAR_WIDTH - 28.))
-            .rounded(px(8.))
+            .rounded(RADIUS_CARD)
             .bg(palette.surface_bg)
             .border_1()
             .border_color(palette.control_border)
@@ -370,7 +370,7 @@ impl TetherWindow {
         let mut locate_index = None;
         for group in std::iter::once(None).chain(self.state.workspace_groups.iter().map(Some)) {
             let group_id = group.map(|group| group.id.as_str());
-            let indent = if group.is_some() { 10. } else { 0. };
+            let indent = if group.is_some() { 12. } else { 0. };
             if let Some(group) = group {
                 let collapsed = self.collapsed_workspace_groups.contains(&group.id);
                 rows.push(
@@ -432,7 +432,7 @@ impl TetherWindow {
                     }
                     rows.push(
                         div()
-                            .pl(px(indent + 10.))
+                            .pl(px(indent + 14.))
                             .pt(px(2.))
                             .child(self.session_row(
                                 session,
@@ -452,7 +452,7 @@ impl TetherWindow {
                     rows.push(
                         div()
                             .id(SharedString::from(format!("workspace-page:{id}")))
-                            .pl(px(indent + 14.))
+                            .pl(px(indent + 18.))
                             .pt(px(2.))
                             .child(
                                 Button::new("workspace-show-more")
@@ -463,6 +463,7 @@ impl TetherWindow {
                                     .child(
                                         Label::new(label)
                                             .text_size(px(11.5))
+                                            .font_features(tabular_numbers())
                                             .text_color(palette.text_secondary),
                                     )
                                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -507,8 +508,8 @@ impl TetherWindow {
                 h_flex()
                     .h(px(36.))
                     .justify_between()
-                    .px_4()
-                    .pr(px(11.))
+                    .pl_3()
+                    .pr_2()
                     .child(
                         h_flex()
                             .when(self.show_sessions_in_sidebar, |title| {
@@ -531,13 +532,14 @@ impl TetherWindow {
                     )
                     .child(
                         h_flex()
-                            .gap_1()
+                            .gap(px(2.))
                             .child(
                                 icon_button(
                                     "locate-active-session",
                                     AppIcon::LocateFixed,
                                     "定位当前会话",
                                 )
+                                .size(px(26.))
                                 .text_color(palette.text_secondary)
                                 .debug_selector(|| "locate-active-session".into())
                                 .disabled(selected_id.is_none())
@@ -554,6 +556,8 @@ impl TetherWindow {
                                     AppIcon::Folders,
                                     "新建工作区分组",
                                 )
+                                .ml_1()
+                                .size(px(26.))
                                 .text_color(palette.text_secondary)
                                 .debug_selector(|| "new-workspace-group".into())
                                 .disabled(self.runtime.is_none())
@@ -565,6 +569,7 @@ impl TetherWindow {
                             )
                             .child(
                                 icon_button("add-workspace", AppIcon::FolderPlus, "添加工作区")
+                                    .size(px(26.))
                                     .text_color(palette.text_secondary)
                                     .disabled(self.runtime.is_none())
                                     .on_click(cx.listener(|view, _, window, cx| {
@@ -573,7 +578,8 @@ impl TetherWindow {
                             )
                             .child(
                                 icon_button("new-session", AppIcon::Plus, "新建会话")
-                                    .text_color(palette.text_secondary)
+                                    .ml_1()
+                                    .primary()
                                     .disabled(
                                         self.state.workspaces.is_empty() || self.runtime.is_none(),
                                     )
@@ -619,7 +625,7 @@ impl TetherWindow {
             .child(
                 Button::new("session-sort")
                     .ghost()
-                    .size(px(28.))
+                    .size(px(26.))
                     .p_0()
                     .child(Icon::new(AppIcon::ArrowUpDown).size(px(15.)))
                     .accessibility_label("排序方式")
@@ -835,21 +841,23 @@ impl TetherWindow {
                 });
             })
             .child(match marquee {
-                Some((width, overflow)) => div()
-                    .debug_selector(|| format!("session-title-marquee:{id}"))
-                    .absolute()
-                    .top_0()
-                    .w(width + px(1.))
-                    .child(title)
-                    .with_animation(
-                        "title-marquee",
-                        Animation::new(Duration::from_secs_f32(title_marquee_duration(overflow)))
-                            .repeat(),
-                        move |title, progress| {
-                            title.left(px(title_marquee_offset(progress, overflow)))
+                Some((width, overflow)) => {
+                    let animated_id = id.clone();
+                    super::motion::looping(
+                        Some("title-marquee".into()),
+                        Duration::from_secs_f32(title_marquee_duration(overflow)),
+                        move |progress| {
+                            div()
+                                .debug_selector(|| format!("session-title-marquee:{animated_id}"))
+                                .absolute()
+                                .top_0()
+                                .w(width + px(1.))
+                                .left(px(title_marquee_offset(progress, overflow)))
+                                .child(title)
+                                .into_any_element()
                         },
                     )
-                    .into_any_element(),
+                }
                 None => title.w_full().truncate().into_any_element(),
             });
         let indicator = session_indicator(session, pending_question, pending_approval);
@@ -930,7 +938,7 @@ impl TetherWindow {
             .debug_selector(|| row_id.to_string())
             .cursor_pointer()
             .h(px(32.))
-            .rounded(px(7.))
+            .rounded(RADIUS_CONTROL)
             .bg(background)
             .border_1()
             .border_color(transparent_black())
@@ -985,6 +993,18 @@ impl TetherWindow {
                 }
             }))
             .child(select)
+            .when(selected, |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .left(px(1.))
+                        .top(px(9.))
+                        .bottom(px(9.))
+                        .w(px(2.))
+                        .rounded_full()
+                        .bg(palette.accent),
+                )
+            })
             .when(indicator_dot.is_some() || show_actions, |row| {
                 row.child(
                     h_flex()
@@ -1011,7 +1031,7 @@ impl TetherWindow {
                     .debug_selector(|| "session-locate-highlight".into())
                     .absolute()
                     .inset_0()
-                    .rounded(px(6.))
+                    .rounded(RADIUS_CONTROL)
                     .border_1()
                     .border_color(palette.accent)
                     .bg(palette.selection());
@@ -1209,7 +1229,7 @@ impl TetherWindow {
             .h(px(22.))
             .px_2()
             .gap(px(6.))
-            .rounded(px(6.))
+            .rounded(RADIUS_CONTROL)
             .bg(palette.soft_bg)
             .when(Self::has_brain_source(session), |row| {
                 row.child(Self::brain_badge_icon(px(13.5), cx)).child(
@@ -1587,7 +1607,7 @@ impl TetherWindow {
                     div()
                         .relative()
                         .size(px(56.))
-                        .rounded(px(8.))
+                        .rounded(RADIUS_CONTROL)
                         .overflow_hidden()
                         .bg(palette.inset_bg)
                         .child({
@@ -1656,11 +1676,14 @@ impl TetherWindow {
                     .items_center()
                     .gap_2()
                     .child(running_dot(palette.accent, cx))
-                    .child(
-                        Label::new("正在思考…")
+                    .child(super::motion::shimmer_text(
+                        "正在思考…".into(),
+                        StyleRefinement::default()
                             .text_sm()
                             .text_color(palette.text_secondary),
-                    )
+                        palette.text_secondary,
+                        cx,
+                    ))
                     .into_any_element()
             })
             .into_iter()
@@ -1789,91 +1812,96 @@ impl TetherWindow {
                         .w_full()
                         .flex_shrink_0()
                         .child(
-                            composer::frame(focused, palette, cx)
-                                .capture_action(cx.listener(|view, action: &Enter, window, cx| {
-                                    if !action.secondary && !action.shift {
-                                        view.slash_action(SlashAction::Accept, window, cx);
-                                    }
-                                }))
-                                .capture_action(cx.listener(
-                                    |view, _: &IndentInline, window, cx| {
-                                        view.slash_action(SlashAction::Accept, window, cx);
-                                    },
-                                ))
-                                .capture_action(cx.listener(|view, _: &MoveUp, window, cx| {
-                                    view.slash_action(SlashAction::MoveUp, window, cx);
-                                }))
-                                .capture_action(cx.listener(|view, _: &MoveDown, window, cx| {
-                                    view.slash_action(SlashAction::MoveDown, window, cx);
-                                }))
-                                .capture_action(cx.listener(|view, _: &Escape, window, cx| {
-                                    view.slash_action(SlashAction::Dismiss, window, cx);
-                                }))
-                                .on_action(|action: &Enter, _, cx| {
-                                    if !action.secondary && !action.shift {
-                                        // Textarea 已发出提交事件，消费按键以避免系统再插入换行。
+                            composer::frame(
+                                SharedString::from(format!("composer-border:{id}")),
+                                focused,
+                                palette,
+                                window,
+                                cx,
+                            )
+                            .capture_action(cx.listener(|view, action: &Enter, window, cx| {
+                                if !action.secondary && !action.shift {
+                                    view.slash_action(SlashAction::Accept, window, cx);
+                                }
+                            }))
+                            .capture_action(cx.listener(|view, _: &IndentInline, window, cx| {
+                                view.slash_action(SlashAction::Accept, window, cx);
+                            }))
+                            .capture_action(cx.listener(|view, _: &MoveUp, window, cx| {
+                                view.slash_action(SlashAction::MoveUp, window, cx);
+                            }))
+                            .capture_action(cx.listener(|view, _: &MoveDown, window, cx| {
+                                view.slash_action(SlashAction::MoveDown, window, cx);
+                            }))
+                            .capture_action(cx.listener(|view, _: &Escape, window, cx| {
+                                view.slash_action(SlashAction::Dismiss, window, cx);
+                            }))
+                            .on_action(|action: &Enter, _, cx| {
+                                if !action.secondary && !action.shift {
+                                    // Textarea 已发出提交事件，消费按键以避免系统再插入换行。
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .capture_action({
+                                let session_id = id.to_owned();
+                                move |_: &Paste, window, cx| {
+                                    let sources = attachments::from_clipboard(cx);
+                                    if !sources.is_empty()
+                                        && view
+                                            .update(cx, |view, cx| {
+                                                view.import_images(
+                                                    session_id.clone(),
+                                                    sources,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .is_ok()
+                                    {
                                         cx.stop_propagation();
                                     }
-                                })
-                                .capture_action({
-                                    let session_id = id.to_owned();
-                                    move |_: &Paste, window, cx| {
-                                        let sources = attachments::from_clipboard(cx);
-                                        if !sources.is_empty()
-                                            && view
-                                                .update(cx, |view, cx| {
-                                                    view.import_images(
-                                                        session_id.clone(),
-                                                        sources,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })
-                                                .is_ok()
-                                        {
-                                            cx.stop_propagation();
-                                        }
-                                    }
-                                })
-                                .children(thumbnails)
-                                .child(
-                                    composer::editor_field()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|view, _, window, cx| {
-                                                view.focus_composer(window, cx);
-                                            }),
-                                        )
-                                        .child(composer::editor(input)),
-                                )
-                                .child(composer::toolbar(
-                                    h_flex()
-                                        .min_w_0()
-                                        .gap_1()
-                                        .child(attach.flex_shrink_0())
-                                        .children(
-                                            session
-                                                .is_none()
-                                                .then(|| self.composer_workspace(id, cx))
-                                                .flatten(),
-                                        ),
-                                    h_flex()
-                                        .min_w_0()
-                                        .gap_1()
-                                        .child(self.composer_options(id, session, runner, cx))
-                                        .children(extra_actions.into_iter().flatten())
-                                        .child(
-                                            send.flex_shrink_0()
-                                                .debug_selector(|| "composer-action".into()),
-                                        ),
-                                )),
+                                }
+                            })
+                            .children(thumbnails)
+                            .child(
+                                composer::editor_field()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|view, _, window, cx| {
+                                            view.focus_composer(window, cx);
+                                        }),
+                                    )
+                                    .child(composer::editor(input)),
+                            )
+                            .child(composer::toolbar(
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(attach.flex_shrink_0())
+                                    .children(
+                                        session
+                                            .is_none()
+                                            .then(|| self.composer_workspace(id, cx))
+                                            .flatten(),
+                                    ),
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(self.composer_options(id, session, runner, window, cx))
+                                    .children(extra_actions.into_iter().flatten())
+                                    .child(
+                                        send.flex_shrink_0()
+                                            .debug_selector(|| "composer-action".into()),
+                                    ),
+                            )),
                         )
                         .children(self.slash_popup(window, cx)),
                     footer: self.composer_footer(cx).map(IntoElement::into_any_element),
                 }
                 .render(
                     SharedString::from(format!("composer-dock:{id}")),
-                    window.viewport_size().height,
+                    window,
+                    cx,
                 )
                 .children(toast.map(|toast| {
                     div()

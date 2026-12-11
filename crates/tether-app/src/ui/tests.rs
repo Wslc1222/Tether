@@ -333,7 +333,7 @@ fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAp
     assert_eq!(badge.size, size(px(8.), px(8.)));
     assert_eq!(badge.top() - item.top(), px(4.));
     assert_eq!(item.right() - badge.right(), px(4.));
-    for (mode, color) in [(ThemeMode::Light, 0xE5484D), (ThemeMode::Dark, 0xFF5C5C)] {
+    for (mode, color) in [(ThemeMode::Light, 0xA8262D), (ThemeMode::Dark, 0xFF8082)] {
         visual.update(|window, cx| {
             Theme::change(mode, None, cx);
             window.draw(cx).clear(cx);
@@ -517,6 +517,16 @@ fn settings_anchors_align_cards_and_permissions_sync_both_ways(cx: &mut TestAppC
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     let draw =
         |visual: &mut VisualTestContext| visual.update(|window, cx| window.draw(cx).clear(cx));
+    for (selector, reduced) in [("motion-mode-crisp", true), ("motion-mode-lively", false)] {
+        draw(&mut visual);
+        let target = visual.debug_bounds(selector).unwrap().center();
+        visual.simulate_click(target, Default::default());
+        handle
+            .read_with(&visual, |_, cx| {
+                assert_eq!(cx.reduce_motion(), reduced);
+            })
+            .unwrap();
+    }
     assert_eq!(runtime.permission_mode(), PermissionMode::ReadOnly);
     assert_eq!(
         handle

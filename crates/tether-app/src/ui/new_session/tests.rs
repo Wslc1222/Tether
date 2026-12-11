@@ -55,16 +55,28 @@ impl AgentRunner for TestRunner {
         _: Option<&str>,
     ) -> Vec<tether_core::RunnerSlashCommand> {
         [
-            ("code-review", "审查代码", "工作区", tether_core::RunnerSlashCommandKind::Skill),
-            ("compact", "压缩上下文", "内置", tether_core::RunnerSlashCommandKind::Command),
+            (
+                "code-review",
+                "审查代码",
+                "工作区",
+                tether_core::RunnerSlashCommandKind::Skill,
+            ),
+            (
+                "compact",
+                "压缩上下文",
+                "内置",
+                tether_core::RunnerSlashCommandKind::Command,
+            ),
         ]
         .into_iter()
-        .map(|(name, description, source, kind)| tether_core::RunnerSlashCommand {
-            name: name.into(),
-            description: description.into(),
-            source: source.into(),
-            kind,
-        })
+        .map(
+            |(name, description, source, kind)| tether_core::RunnerSlashCommand {
+                name: name.into(),
+                description: description.into(),
+                source: source.into(),
+                kind,
+            },
+        )
         .collect()
     }
 
@@ -102,6 +114,7 @@ pub(crate) fn add_test_speed_tiers(info: &mut RunnerInfo) {
 
 #[gpui_kit::test]
 fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let (sent, calls) = mpsc::channel();
     let runner = Arc::new(TestRunner(sent));
@@ -254,6 +267,7 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
 
 #[gpui_kit::test]
 fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let directory = tempfile::tempdir().unwrap();
     for name in ["一个名称很长的测试工作区", "另一个名称很长的测试工作区"]

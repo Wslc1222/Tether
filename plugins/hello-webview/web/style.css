@@ -1,13 +1,13 @@
 :root {
   color-scheme: light;
-  --local-bg: #f5f6f8;
-  --local-panel: #fff;
-  --local-text: #252833;
-  --local-muted: #565e6d;
-  --local-border: #d9dce5;
-  --local-control: #eff1f6;
-  --local-primary: #465ab0;
-  --local-on-primary: #fff;
+  --local-bg: #faf9f7;
+  --local-panel: #ffffff;
+  --local-text: #242424;
+  --local-muted: #595959;
+  --local-border: #dcdad6;
+  --local-control: #f1f0ee;
+  --local-primary: #235a96;
+  --local-on-primary: #ffffff;
   --local-success: #236045;
   --local-error: #a13649;
   --page: var(--tether-background, var(--background, var(--local-bg)));
@@ -20,18 +20,22 @@
   --on-primary: var(--tether-primary-foreground, var(--primary-foreground, var(--local-on-primary)));
   --success-color: var(--tether-success, var(--success, var(--local-success)));
   --error-color: var(--tether-error, var(--error, var(--local-error)));
+  --motion-fast: var(--tether-duration-fast, 110ms);
+  --motion-normal: var(--tether-duration-normal, 160ms);
+  --ease-enter: var(--tether-ease-enter, cubic-bezier(.2, .7, .3, 1));
+  --ease-move: var(--tether-ease-move, ease-out);
 }
 
 html.dark {
   color-scheme: dark;
-  --local-bg: #1c1d23;
-  --local-panel: #242630;
-  --local-text: #eef0f7;
-  --local-muted: #b2b9c9;
-  --local-border: #3b3e4b;
-  --local-control: #303341;
-  --local-primary: #9cadf0;
-  --local-on-primary: #182247;
+  --local-bg: #141414;
+  --local-panel: #222222;
+  --local-text: #f0f0f0;
+  --local-muted: #b8b8b8;
+  --local-border: #3c3c3c;
+  --local-control: #2c2c2c;
+  --local-primary: #73afe8;
+  --local-on-primary: #142233;
   --local-success: #8bd2ad;
   --local-error: #ff9bae;
 }
@@ -105,6 +109,8 @@ button {
   color: var(--text);
   font: inherit;
   cursor: pointer;
+  transition: border-color var(--motion-fast) var(--ease-move),
+    filter var(--motion-fast) var(--ease-move), opacity var(--motion-fast) var(--ease-move);
 }
 
 button.primary { color: var(--on-primary); background: var(--primary-color); border-color: transparent; }
@@ -115,6 +121,7 @@ main :focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2
 main a { color: var(--tether-link, var(--link, var(--primary-color))); text-underline-offset: .2em; }
 main ::selection { color: var(--on-primary); background: var(--primary-color); }
 .feedback, #events-empty { margin-top: 8px; font-size: 13px; }
+.feedback, .connection { transition: color var(--motion-normal) var(--ease-enter); }
 .feedback:empty { margin: 0; }
 main [data-tone="success"] { color: var(--success-color); }
 main [data-tone="error"] { color: var(--error-color); }
@@ -140,7 +147,9 @@ input { accent-color: var(--primary-color); }
   gap: 2px 8px;
   padding: 7px 0;
   border-top: 1px solid var(--line);
+  transition: background-color var(--motion-fast) var(--ease-move);
 }
+.event-log li:hover { background-color: var(--control); }
 .event-log time { color: var(--subtle); }
 .event-log span { grid-column: 2; }
 .event-log code { font-size: 12px; }
@@ -157,4 +166,26 @@ input { accent-color: var(--primary-color); }
 @media (max-width: 690px) {
   .actions-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
   section { padding-inline: 13px; }
+}
+
+html[data-motion="crisp"],
+html[data-motion="crisp"]::before,
+html[data-motion="crisp"]::after,
+html[data-motion="crisp"] *,
+html[data-motion="crisp"] *::before,
+html[data-motion="crisp"] *::after {
+  transition: none !important;
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-motion="lively"]),
+  html:not([data-motion="lively"])::before,
+  html:not([data-motion="lively"])::after,
+  html:not([data-motion="lively"]) *,
+  html:not([data-motion="lively"]) *::before,
+  html:not([data-motion="lively"]) *::after {
+    transition: none !important;
+    animation: none !important;
+  }
 }

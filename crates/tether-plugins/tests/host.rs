@@ -16,6 +16,77 @@ mod install;
 mod webview;
 
 #[tokio::test]
+async fn motion_events_reach_only_explicit_process_subscribers() {
+    let root = tempfile::tempdir().unwrap();
+    for (id, topic) in [("wildcard", "*"), ("motion-aware", "motion")] {
+        let path = write_plugin(
+            root.path(),
+            id,
+            r#"
+import json, sys
+with open("received.ndjson", "w", encoding="utf-8") as output:
+    for line in sys.stdin:
+        output.write(line)
+        output.flush()
+        if json.loads(line).get("event") == "host.shutdown":
+            break
+"#,
+        );
+        let source = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("{source}\nsubscribe = ['{topic}']\n")).unwrap();
+    }
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let host = PluginHost::discover_in(runtime, [root.path()]);
+    host.start_enabled_plugins().await;
+    for id in ["wildcard", "motion-aware"] {
+        assert_eq!(host.snapshot(id).unwrap().state, PluginState::Running);
+    }
+
+    host.push_motion_mode(tether_plugins::PluginMotionMode::Crisp);
+    host.push_app_state(tether_plugins::PluginAppState {
+        active_view: Some("settings".into()),
+        ..Default::default()
+    });
+    for (id, wants_motion) in [("wildcard", false), ("motion-aware", true)] {
+        let path = root.path().join(id).join("received.ndjson");
+        let frames = timeout(WAIT, async {
+            loop {
+                let content = fs::read_to_string(&path).unwrap_or_default();
+                let frames: Vec<serde_json::Value> = content
+                    .lines()
+                    .filter_map(|line| serde_json::from_str(line).ok())
+                    .collect();
+                if frames.iter().any(|frame| frame["event"] == "app.changed") {
+                    break frames;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let motion: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["event"] == "app.motion_changed")
+            .collect();
+        assert_eq!(motion.len(), usize::from(wants_motion), "{id}");
+        if let Some(event) = motion.first() {
+            assert_eq!(
+                event["params"],
+                json!({"motion_mode":"crisp","reduce_motion":true})
+            );
+        }
+        for frame in frames
+            .iter()
+            .filter(|frame| matches!(frame["event"].as_str(), Some("host.init" | "app.changed")))
+        {
+            assert!(frame["params"]["app"].get("motion_mode").is_none());
+            assert!(frame["params"]["app"].get("reduce_motion").is_none());
+        }
+    }
+    assert!(host.stop_all().await.is_empty());
+}
+
+#[tokio::test]
 async fn file_handlers_receive_local_files_on_demand_and_can_decline() {
     let root = tempfile::tempdir().unwrap();
     let manifest = write_plugin(

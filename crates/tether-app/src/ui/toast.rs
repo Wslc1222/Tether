@@ -13,7 +13,10 @@ use gpui_kit::{
 
 use crate::icons::AppIcon;
 
-use super::{palette::Palette, TetherWindow};
+use super::{
+    palette::{Palette, RADIUS_CARD},
+    TetherWindow,
+};
 
 const ENTER: Duration = Duration::from_millis(180);
 const EXIT: Duration = Duration::from_millis(200);
@@ -43,16 +46,15 @@ pub(super) struct Toast {
 
 impl Toast {
     fn sample(&self, now: Instant, reduced_motion: bool) -> (f32, Pixels, bool) {
+        if reduced_motion {
+            return (if self.closing.is_some() { 0. } else { 1. }, px(0.), false);
+        }
         let enter = now.saturating_duration_since(self.shown).as_secs_f32() / ENTER.as_secs_f32();
         let entered = ease_out_cubic(enter);
         let exit = self.closing.map_or(0., |closing| {
             (now.saturating_duration_since(closing).as_secs_f32() / EXIT.as_secs_f32()).min(1.)
         });
-        let motion = if reduced_motion {
-            0.
-        } else {
-            6. * (1. - entered)
-        };
+        let motion = 6. * (1. - entered);
         (
             entered * (1. - exit),
             px(motion),
@@ -62,13 +64,30 @@ impl Toast {
 }
 
 impl TetherWindow {
+    pub(super) fn clear_closing_toast_if_reduced(&mut self, cx: &App) {
+        if cx.reduce_motion()
+            && self
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.closing.is_some())
+        {
+            self.toast = None;
+            self.toast_timer.take();
+        }
+    }
+
     pub(super) fn toast(
         &mut self,
         kind: ToastKind,
         message: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        let timer = cx.background_executor().timer(ENTER + kind.hold());
+        let enter = if cx.reduce_motion() {
+            Duration::ZERO
+        } else {
+            ENTER
+        };
+        let timer = cx.background_executor().timer(enter + kind.hold());
         self.toast = Some(Toast {
             message: message.into(),
             kind,
@@ -86,6 +105,11 @@ impl TetherWindow {
         let Some(toast) = self.toast.as_mut().filter(|toast| toast.closing.is_none()) else {
             return;
         };
+        if cx.reduce_motion() {
+            self.toast = None;
+            cx.notify();
+            return;
+        }
         toast.closing = Some(cx.background_executor().now());
         let timer = cx.background_executor().timer(EXIT);
         self.toast_timer = Some(cx.spawn(async move |view, cx| {
@@ -146,7 +170,7 @@ impl TetherWindow {
                 .max_w_full()
                 .h(px(if compact { 28. } else { 38. }))
                 .flex_shrink_0()
-                .rounded(px(11.))
+                .rounded(RADIUS_CARD)
                 .border_1()
                 .border_color(palette.control_border)
                 .bg(palette.surface_bg)

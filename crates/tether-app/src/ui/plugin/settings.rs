@@ -157,7 +157,7 @@ impl TetherWindow {
         groups.peek()?;
         Some(
             settings_card(palette)
-                .child(Label::new("插件设置").text_size(px(18.)).font_semibold())
+                .child(Label::new("插件设置").text_size(px(20.)).font_semibold())
                 .children(groups),
         )
     }

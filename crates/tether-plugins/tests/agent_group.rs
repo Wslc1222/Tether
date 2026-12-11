@@ -1012,7 +1012,11 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     }
     let timeline = keyed(&view, "chat_scroll").unwrap();
     assert_eq!(timeline["kind"], "chat_timeline");
-    assert_eq!(timeline["anchor_key"], format!("group:{group_id}:0"));
+    let topic = group.group_state(&group_id).await["group"]["topic_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(timeline["anchor_key"], format!("group:{group_id}:{topic}"));
     assert!(timeline.get("max_width").is_none());
     group
         .click_from("toggle_right_panel", MainHeader, None)
@@ -1084,11 +1088,15 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         loop {
             let snapshot = group.host.snapshot(PLUGIN).unwrap();
             if let Some(tag) = snapshot.session_tags.get(&a_session) {
-                assert_eq!(tag.label, format!("{GROUP} · 成员 A"));
-                assert_eq!(tag.tooltip.as_deref(), Some("群聊：发布协作 · 成员 A"));
+                assert!(tag.label.starts_with(&format!("{GROUP} · ")));
+                assert!(tag.label.ends_with(" · 成员 A"));
+                assert_eq!(tag.tooltip, Some(format!("群聊：{}", tag.label)));
                 assert_eq!(tag.icon.as_deref(), Some("messages-square"));
                 assert_eq!(tag.action_id.as_deref(), Some("open_group"));
-                assert_eq!(tag.payload, Some(json!({"group_id": group_id})));
+                assert_eq!(
+                    tag.payload,
+                    Some(json!({"group_id": group_id, "topic_id": topic}))
+                );
                 assert_eq!(snapshot.session_tags.len(), 1);
                 break;
             }
@@ -1108,7 +1116,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         1
     );
     assert!(!b.request.prompt.contains("给用户看的选型对比表"));
-    assert!(!b.request.prompt.contains("仅同步旧背景"));
+    assert!(!b.request.prompt.contains(&old_context));
     b.delta("@成员 A 请复核变更");
     b.complete();
 
@@ -1126,7 +1134,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
             .count(),
         1
     );
-    for old in ["仅同步旧背景", "准备发布说明", "首次交接发布说明"] {
+    for old in [old_context.as_str(), "准备发布说明", "首次交接发布说明"] {
         assert!(!b.request.prompt.contains(old), "B 收到重复群消息：{old}");
     }
     b.delta("@成员 A 复核新增变更");
@@ -1451,9 +1459,9 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
     group
         .wait_main(|view| {
             keyed(view, &reply_key).is_some_and(|card| {
-                card["sender"]["badges"]
-                    .as_array()
-                    .is_some_and(|badges| badges.iter().any(|badge| badge["label"] == "high"))
+                card["sender"]["subtitle"]
+                    .as_str()
+                    .is_some_and(|subtitle| subtitle.split(" · ").any(|item| item == "high"))
             })
         })
         .await;
@@ -1753,8 +1761,17 @@ async fn host_queue_removal_and_resume_update_the_group_composer() {
                     .any(|row| row["preview"] == "@成员 A 恢复后继续")
         })
         .await;
-    let queued = group.runtime.list_queued_prompts(&session_id);
-    assert_eq!(queued.len(), 2);
+    let queued = timeout(WAIT, async {
+        loop {
+            let queued = group.runtime.list_queued_prompts(&session_id);
+            if queued.len() == 2 {
+                break queued;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("两条追问应进入内核队列");
     assert!(group
         .runtime
         .remove_queued_prompt(&session_id, &queued[0].id));
@@ -1899,7 +1916,7 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
             && has_text(card, &format!("执行出错: {}", ERROR.replace('\n', " ")))
     })
     .is_some());
-    assert!(find_node(&failure, &|node| node["label"] == "1 失败").is_some());
+    assert!(has_text(&failure, "· 1 失败"));
     assert!(find_node(&failure, &|node| node["label"] == "成员 B · 失败").is_some());
     group.finish().await;
 }
@@ -2050,7 +2067,7 @@ async fn composer_images_reach_the_lead_and_follow_handoffs_and_quotes() {
     group
         .wait_view(RightPanel, |panel| {
             find_node(panel, &|node| {
-                node["kind"] == "badge" && node["label"] == "Lead"
+                node["kind"] == "text" && node["value"] == "Lead"
             })
             .is_some()
         })
@@ -2071,7 +2088,10 @@ async fn composer_images_reach_the_lead_and_follow_handoffs_and_quotes() {
     assert_eq!(send["include_input_keys"], json!(["composer_input"]));
     assert_eq!(send["icon"], "arrow-up");
     assert_eq!(send["tone"], "primary");
-    assert_eq!(send["payload"]["topic_start_msg_id"], 0);
+    assert_eq!(
+        send["payload"]["topic_id"],
+        group.group_state(&group_id).await["group"]["topic_id"]
+    );
 
     let png = json!({
         "media_type": "image/png",
@@ -2254,8 +2274,7 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     let card_key = format!("panel-member-{member_id}");
     group
         .wait_view(RightPanel, |view| {
-            keyed(view, &card_key)
-                .is_some_and(|card| find_node(card, &|node| node["label"] == "×2").is_some())
+            keyed(view, &card_key).is_some_and(|card| has_text(card, "跟随全局 · 并发 ×2"))
         })
         .await;
     assert_eq!(
@@ -2300,13 +2319,14 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         })
         .await;
     let filters = keyed(&view, "chat-filter-bar").unwrap();
+    let topic_id = group.group_state(&group_id).await["group"]["topic_id"].clone();
     for (slot, session) in [(1, &first_session), (2, &second_session)] {
         let status = keyed(filters, &format!("member-status-{member_id}#{slot}")).unwrap();
         let chip = keyed(status, &format!("filter-member-{member_id}#{slot}")).unwrap();
         assert_eq!(chip["action_id"], "filter_member");
         assert_eq!(
             chip["payload"],
-            json!({"group_id": group_id, "member_id": member_id, "instance_slot": slot})
+            json!({"group_id": group_id, "topic_id": topic_id, "member_id": member_id, "instance_slot": slot})
         );
         assert_eq!(
             action(status, "open_session").unwrap()["payload"]["session_id"],
@@ -2319,11 +2339,11 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     }
     let header = group
         .wait_view(MainHeader, |header| {
-            action(header, "stop_group").is_some_and(|button| button["label"] == "全部停止")
+            action(header, "stop_group").is_some_and(|button| button["label"] == "停止话题")
         })
         .await;
     let stop_all = action(&header, "stop_group").unwrap();
-    assert_eq!(stop_all["label"], "全部停止");
+    assert_eq!(stop_all["label"], "停止话题");
     assert_eq!(stop_all["icon"], "square");
     assert_eq!(stop_all["icon_only"], false);
     for key in ["track-rail", "track-focus-bar", "concurrent-runners"] {
@@ -2409,9 +2429,10 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
 }
 
 #[tokio::test]
-async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic() {
+async fn parallel_topics_isolate_turns_and_archive_only_the_selected_topic() {
     let mut group = AgentGroup::start().await;
     let group_id = group.create_group().await;
+    let old_topic = group.group_state(&group_id).await["group"]["topic_id"].clone();
     group.send("@成员 A 旧话题任务").await;
     let old = group.next_turn("成员 A").await;
     let old_session = old.request.session_id.clone();
@@ -2419,128 +2440,24 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
     group
         .wait_main(|view| has_text(view, "旧话题历史回复"))
         .await;
-    group
-        .bridge
-        .dialog_replies
-        .lock()
-        .unwrap()
-        .push_back(("开启新话题？（将停止当前回复）", json!({})));
-    group.click_from("new_topic", MainHeader, None).await;
-    let view = group
-        .wait_main_stopped(|view| {
-            find_node(view, &|node| {
-                node["role"] == "system" && node["content"] == "开启新话题"
-            })
-            .is_some()
+
+    group.click("new_topic").await;
+    let parallel = group
+        .wait_main(|view| {
+            action(view, "send").is_some_and(|button| button["payload"]["topic_id"] != old_topic)
         })
         .await;
-    assert!(!has_text(&view, "旧话题历史回复"));
-    assert!(action(&view, "open_session").is_none());
-    assert!(action(&view, "toggle_topic").is_none());
-    assert!(action(&view, "load_earlier_topics").is_none());
-    assert!(action(&view, "open_history").is_none());
-    group
-        .wait_view(MainHeader, |header| {
-            find_node(header, &|node| {
-                node["action_id"] == "new_topic" && node["disabled"] == true
-            })
-            .is_some()
-        })
-        .await;
-    group.select_panel("switch_panel_tab", "settings").await;
-    group.click_from("open_history", RightPanel, None).await;
-    let history = group
-        .wait_view(Modal, |view| keyed(view, "history-topic-0").is_some())
-        .await;
-    let history_input = keyed(&history, "history-query").unwrap()["action_id"].clone();
-    let old_topic = keyed(&history, "history-topic-0").unwrap();
-    assert!(has_text(old_topic, "话题 1"));
-    assert!(has_text(old_topic, "@成员 A 旧话题任务"));
-    group.click_node(old_topic, Modal, None).await;
-    let expanded = group
-        .wait_view(Modal, |view| has_text(view, "旧话题历史回复"))
-        .await;
-    let original = action(&expanded, "open_session").unwrap();
-    assert_eq!(original["payload"]["session_id"], old_session);
-    let body = find_node(&expanded, &|node| {
-        node["role"] == "user" && node["content"] == "@成员 A 旧话题任务"
-    })
-    .unwrap();
-    assert_eq!(body["content_format"], "plain");
-    assert_eq!(body["copy_text"], "@成员 A 旧话题任务");
-    group.click_from("history_back", Modal, None).await;
-    group
-        .click_from(
-            "history_search",
-            Modal,
-            Some(json!({"history-query": "旧话题任务"})),
-        )
-        .await;
-    let results = group
-        .wait_view(Modal, |view| {
-            keyed(view, "history-mode").is_some_and(|node| node["selected"] == "search")
-                && action(view, "history_open_topic").is_some()
-        })
-        .await;
-    let result = action(&results, "history_open_topic").unwrap();
-    assert_eq!(result["payload"]["topic_id"], 0);
-    group.click_node(result, Modal, None).await;
-    group
-        .wait_view(Modal, |view| {
-            has_text(view, "搜索命中") && has_text(view, "旧话题历史回复")
-        })
-        .await;
-    group.click_from("history_back", Modal, None).await;
-    let filtered = group.select_in(Modal, "history_sender", "user").await;
+    let current_topic = action(&parallel, "send").unwrap()["payload"]["topic_id"].clone();
+    assert!(!has_text(&parallel, "旧话题历史回复"));
     assert_eq!(
-        keyed(&filtered, "history-mode").unwrap()["selected"],
-        "search"
-    );
-    group.click_from("history_clear", Modal, None).await;
-    let cleared = group
-        .wait_view(Modal, |view| keyed(view, "history-topic-0").is_some())
-        .await;
-    assert_eq!(
-        keyed(&cleared, "history-mode").unwrap()["selected"],
-        "topics"
-    );
-    assert_eq!(
-        keyed(&cleared, "history-sender").unwrap()["selected"],
-        "all"
-    );
-    let cleared_input = keyed(&cleared, "history-query").unwrap();
-    assert_eq!(cleared_input["value"], "");
-    assert_ne!(cleared_input["action_id"], history_input);
-    group.host.set_slot_visible(PLUGIN, Modal, false).unwrap();
-    group.click_from("open_history", RightPanel, None).await;
-    let reopened = group
-        .wait_view(Modal, |view| {
-            keyed(view, "history-query")
-                .is_some_and(|field| field["action_id"] != cleared_input["action_id"])
-        })
-        .await;
-    let reopened_input = keyed(&reopened, "history-query").unwrap();
-    assert_eq!(reopened_input["value"], "");
-    group.host.set_slot_visible(PLUGIN, Modal, false).unwrap();
-    timeout(WAIT, async {
-        while group
+        group
             .runtime
             .get_session(&old_session)
             .unwrap()
             .unwrap()
-            .status
-            != SessionStatus::Cancelled
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("开启话题应取消旧会话轮次");
-    let state = group.group_state(&group_id).await;
-    let separator = state["group"]["topic_start_msg_id"].clone();
-    assert_eq!(state["members"][0]["session_id"], Value::Null);
-    assert_eq!(state["members"][0]["last_seen_msg_id"], separator);
-    assert_eq!(state["relay_runs"], json!([]));
+            .status,
+        SessionStatus::Running
+    );
 
     group.send("@成员 A 新话题任务").await;
     let fresh = group.next_turn("成员 A").await;
@@ -2555,12 +2472,6 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
         .wait_main_stopped(|view| has_text(view, "新话题回复"))
         .await;
     assert!(!has_text(&current, "旧话题历史回复"));
-    let body = find_node(&current, &|node| {
-        node["role"] == "user" && node["content"] == "@成员 A 新话题任务"
-    })
-    .unwrap();
-    assert_eq!(body["content_format"], "plain");
-    assert_eq!(body["copy_text"], "@成员 A 新话题任务");
     let page = group
         .tool(
             ToolTarget::Brains,
@@ -2568,10 +2479,104 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
             json!({"group_id": group_id, "current_topic_only": true, "latest": true}),
         )
         .await;
-    assert_eq!(page["messages"][0]["id"], separator);
-    assert_eq!(page["messages"][0]["sender_type"], "system");
-    assert_eq!(page["messages"][0]["content"], "开启新话题");
-    assert_eq!(page["messages"][2]["content"], "新话题回复");
+    let messages = page["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["content"], "@成员 A 新话题任务");
+    assert_eq!(messages[1]["content"], "新话题回复");
+    assert_eq!(
+        group
+            .runtime
+            .get_session(&old_session)
+            .unwrap()
+            .unwrap()
+            .status,
+        SessionStatus::Running
+    );
+
+    let switch = find_node(&current, &|node| {
+        node["action_id"] == "select_topic" && node["payload"]["topic_id"] == old_topic
+    })
+    .unwrap();
+    group.click_node(switch, MainView, None).await;
+    group
+        .wait_main(|view| has_text(view, "旧话题历史回复"))
+        .await;
+    group
+        .bridge
+        .dialog_replies
+        .lock()
+        .unwrap()
+        .push_back(("停止此话题的任务并归档？", json!({})));
+    group.click("archive_topic").await;
+    timeout(WAIT, async {
+        while group
+            .runtime
+            .get_session(&old_session)
+            .unwrap()
+            .unwrap()
+            .status
+            != SessionStatus::Cancelled
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("归档应取消原话题的轮次");
+    let selected = group.wait_main(|view| has_text(view, "新话题回复")).await;
+    assert!(!has_text(&selected, "旧话题历史回复"));
+    assert_eq!(
+        group.group_state(&group_id).await["group"]["topic_id"],
+        current_topic
+    );
+
+    group.click_from("open_history", MainHeader, None).await;
+    let archived_key = format!("history-topic-{}", old_topic.as_str().unwrap());
+    let history = group
+        .wait_view(Modal, |view| keyed(view, &archived_key).is_some())
+        .await;
+    let archived = keyed(&history, &archived_key).unwrap();
+    assert!(has_text(archived, "已归档"));
+    assert!(has_text(archived, "@成员 A 旧话题任务"));
+    let archived_entry = action(archived, "history_open_topic").unwrap();
+    group.click_node(archived_entry, Modal, None).await;
+    let expanded = group
+        .wait_view(Modal, |view| has_text(view, "旧话题历史回复"))
+        .await;
+    assert_eq!(
+        action(&expanded, "open_session").unwrap()["payload"]["session_id"],
+        old_session
+    );
+    group.click_from("history_back", Modal, None).await;
+    group
+        .click_from(
+            "history_search",
+            Modal,
+            Some(json!({"history-query": "旧话题任务"})),
+        )
+        .await;
+    let results = group
+        .wait_view(Modal, |view| {
+            keyed(view, "history-mode").is_some_and(|node| node["selected"] == "search")
+                && action(view, "history_open_topic").is_some()
+        })
+        .await;
+    assert_eq!(
+        action(&results, "history_open_topic").unwrap()["payload"]["topic_id"],
+        old_topic
+    );
+
+    let archived_page = group
+        .tool(
+            ToolTarget::Brains,
+            "read_group_messages",
+            json!({"group_id": group_id, "topic_id": old_topic}),
+        )
+        .await;
+    assert!(archived_page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["content"] == "旧话题历史回复"));
     let next = group
         .tool(
             ToolTarget::Runners,
@@ -2579,42 +2584,9 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
             json!({"group_id": group_id}),
         )
         .await;
-    assert_eq!(next["message"]["content"], "开启新话题");
+    assert_ne!(next["topic_id"], current_topic);
     assert_eq!(next["stopped_runs"], 0);
-    assert_eq!(next["reset_sessions"], 1);
-
-    group.click_from("open_history", RightPanel, None).await;
-    let before_switch = group
-        .wait_view(Modal, |view| {
-            keyed(view, "history-query")
-                .is_some_and(|field| field["action_id"] != reopened_input["action_id"])
-        })
-        .await;
-    let before_switch_input = keyed(&before_switch, "history-query").unwrap();
-    group.bridge.dialog_replies.lock().unwrap().push_back((
-        "新建群聊",
-        json!({"name": GROUP, "workspace_id": group.workspace_id}),
-    ));
-    group.click_from("new_group", LeftSidebar, None).await;
-    group
-        .wait_view(RightPanel, |view| {
-            action(view, "add_member")
-                .is_some_and(|button| button["payload"]["group_id"] != group_id)
-        })
-        .await;
-    group.select_panel("switch_panel_tab", "settings").await;
-    group.click_from("open_history", RightPanel, None).await;
-    let switched = group
-        .wait_view(Modal, |view| {
-            keyed(view, "history-query")
-                .is_some_and(|field| field["action_id"] != before_switch_input["action_id"])
-        })
-        .await;
-    assert_eq!(keyed(&switched, "history-query").unwrap()["value"], "");
-    assert_eq!(
-        keyed(&switched, "history-mode").unwrap()["selected"],
-        "topics"
-    );
+    assert_eq!(next["reset_sessions"], 0);
 
     let frames = group.wire_frames();
     assert!(frames.iter().any(|frame| {
@@ -2630,12 +2602,11 @@ async fn new_topic_dialog_cancels_active_turns_and_mcp_reads_only_current_topic(
         .iter()
         .find(|frame| {
             frame["method"] == "ui.show_dialog"
-                && frame["params"]["title"] == "开启新话题？（将停止当前回复）"
+                && frame["params"]["title"] == "停止此话题的任务并归档？"
         })
         .unwrap();
-    assert_eq!(dialog["params"]["submit_label"], "停止并开启");
-    assert_eq!(dialog["params"]["fields"], json!([]));
-    group.finish_with_dialogs(3).await;
+    assert_eq!(dialog["params"]["submit_label"], "停止并归档");
+    group.finish_with_dialogs(2).await;
 }
 
 #[tokio::test]

@@ -45,6 +45,31 @@ pub enum PluginTheme {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginMotionMode {
+    Crisp,
+    #[default]
+    Lively,
+}
+
+impl PluginMotionMode {
+    pub fn from_reduced(reduce_motion: bool) -> Self {
+        if reduce_motion {
+            Self::Crisp
+        } else {
+            Self::Lively
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Crisp => "crisp",
+            Self::Lively => "lively",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginAppState {
     pub theme: PluginTheme,

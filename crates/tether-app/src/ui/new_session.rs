@@ -252,7 +252,12 @@ impl TetherWindow {
         let mut images = self.draft_images.remove(&draft_id).unwrap_or_default();
         self.drafts.remove(&draft_id);
         self.session_draft = None;
-        self.open_overlays.clear();
+        self.open_overlays.retain(|key| {
+            matches!(
+                key.as_str(),
+                "plugin-popover" | "plugin-dialog" | "plugin-right-panel" | "plugin-modal"
+            )
+        });
         self.open_session_menu = None;
         self.state.select_created(session);
         let result = self
@@ -281,7 +286,11 @@ impl TetherWindow {
             v_flex()
                 .gap_2()
                 .items_center()
-                .child(Label::new("无法启动本地运行时").text_lg().font_semibold())
+                .child(
+                    Label::new("无法启动本地运行时")
+                        .text_size(px(20.))
+                        .font_semibold(),
+                )
                 .child(
                     Label::new(error.clone())
                         .text_sm()
@@ -293,13 +302,17 @@ impl TetherWindow {
         } else if self.state.workspaces.is_empty() {
             v_flex()
                 .items_center()
-                .gap_3()
+                .gap_4()
                 .child(
                     Icon::new(AppIcon::FolderClosed)
                         .size(px(24.))
                         .text_color(theme.muted_foreground),
                 )
-                .child(Label::new("添加工作区以开始").text_lg().font_semibold())
+                .child(
+                    Label::new("添加工作区以开始")
+                        .text_size(px(20.))
+                        .font_semibold(),
+                )
                 .child(
                     h_flex()
                         .justify_center()
@@ -319,14 +332,14 @@ impl TetherWindow {
         } else {
             v_flex()
                 .items_center()
-                .gap_3()
+                .gap_4()
                 .child(
                     Label::new(if self.state.sessions.is_empty() {
                         "还没有会话"
                     } else {
                         "选择一个会话"
                     })
-                    .text_lg()
+                    .text_size(px(20.))
                     .font_semibold(),
                 )
                 .child(
@@ -407,7 +420,8 @@ impl TetherWindow {
         id: &str,
         session: Option<&Session>,
         runner: Option<&RunnerInfo>,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let selection = session
             .map(DraftOptions::from)
@@ -471,6 +485,7 @@ impl TetherWindow {
                     view.last_draft_options = Some(draft.options.clone());
                 }
             },
+            window,
             cx,
         )
     }

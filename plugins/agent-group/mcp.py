@@ -9,6 +9,15 @@ GROUPS_URI = "agent-group://groups"
 GROUP_URI_PREFIX = "agent-group://group/"
 MIME_TYPE = "application/json"
 GROUP_ID = {"type": "string", "minLength": 1, "description": "群聊 ID"}
+TOPIC_ID = {"type": "string", "minLength": 1, "description": "话题 ID"}
+TOPIC_TITLE = {"type": "string", "minLength": 1, "maxLength": 80, "description": "话题标题"}
+TOPIC_WRITES = {"post_group_message", "stop_member", "stop_group_relay"}
+HISTORY_TOOLS = {"read_group_messages", "search_group_messages"}
+TOPIC_TOOLS = TOPIC_WRITES | HISTORY_TOOLS | {"get_group"}
+ALL_TOPICS = {
+    "type": "boolean", "default": False,
+    "description": "读取全部话题，含已归档话题。与 topic_id 和 current_topic_only=true 互斥。",
+}
 STATUS_FIELDS = ("status", "status_hint", "running_seconds", "idle_seconds", "queued_count")
 
 
@@ -30,10 +39,10 @@ TOOLS = [
         "include_archived": {"type": "boolean", "default": False},
     }),
     _tool("get_group", "查看群聊配置、成员和接力状态。", {
-        "group_id": GROUP_ID,
+        "group_id": GROUP_ID, "topic_id": TOPIC_ID,
     }, ("group_id",)),
     _tool("read_group_messages", "按需读取群公共消息。支持 after_id 正向翻页、before_id 往前翻页、latest 读取最新几条，以及 sender_name 按发送者过滤。", {
-        "group_id": GROUP_ID,
+        "group_id": GROUP_ID, "topic_id": TOPIC_ID, "all_topics": ALL_TOPICS,
         "after_id": {"type": "integer", "minimum": 0, "default": 0},
         "before_id": {"type": "integer", "minimum": 1},
         "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
@@ -42,7 +51,7 @@ TOOLS = [
         "sender_name": {"type": "string", "minLength": 1},
     }, ("group_id",)),
     _tool("search_group_messages", "按关键词（空格分隔的多词 AND 匹配）和可选发送者检索群聊历史消息，按时间正序返回最新命中结果。", {
-        "group_id": GROUP_ID,
+        "group_id": GROUP_ID, "topic_id": TOPIC_ID, "all_topics": ALL_TOPICS,
         "query": {"type": "string", "minLength": 1, "description": "搜索关键词（不区分大小写，空格分隔多词需同时命中）"},
         "sender_name": {"type": "string", "minLength": 1, "description": "可选，仅搜索该发送者的消息"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
@@ -50,7 +59,7 @@ TOOLS = [
     _tool("post_group_message", "发送群公共消息。可用 @成员、@成员-槽位 或 @all 指定接力对象，"
           "并在点名后加 [档位] 指定本轮思考档位，实际档位不超过该成员的最大思考程度。"
           "返回各目标的分派结果。未轮到的任务返回群聊队列中的位置标识。", {
-        "group_id": GROUP_ID,
+        "group_id": GROUP_ID, "topic_id": TOPIC_ID,
         "content": {"type": "string", "description": "消息正文，可与图片一起发送"},
         "images": {
             "type": "array", "maxItems": 6,
@@ -71,17 +80,29 @@ TOOLS = [
         "delivery_mode": {"type": "string", "enum": ["queue", "steer"], "default": "queue",
                           "description": "成员忙碌时排队或插话"},
     }, ("group_id",)),
-    _tool("start_new_topic", "在原群聊中开启新话题，停止当前回复并让成员下次被点名时开启新会话。", {
+    _tool("start_new_topic", "在群聊中开启并行话题，其他话题继续运行。", {
         "group_id": GROUP_ID,
     }, ("group_id",)),
-    _tool("stop_group_relay", "停止群聊接力。省略 run_id 时停止该群全部接力。", {
-        "group_id": GROUP_ID,
+    _tool("stop_group_relay", "停止话题内的接力。省略 run_id 时停止该话题全部接力。", {
+        "group_id": GROUP_ID, "topic_id": TOPIC_ID,
         "run_id": {"type": "string", "minLength": 1},
     }, ("group_id",)),
     _tool("stop_member", "停止指定成员或槽位的当前轮次和排队项。", {
-        "group_id": GROUP_ID,
+        "group_id": GROUP_ID, "topic_id": TOPIC_ID,
         "member_name": {"type": "string", "minLength": 1, "description": "显示名或显示名-槽位"},
     }, ("group_id", "member_name")),
+    _tool("list_topics", "列出群聊中进行中和已归档的话题。", {
+        "group_id": GROUP_ID,
+    }, ("group_id",)),
+    _tool("create_topic", "创建并行话题，可指定标题。", {
+        "group_id": GROUP_ID, "title": TOPIC_TITLE,
+    }, ("group_id",)),
+    _tool("archive_topic", "停止并归档指定话题，保留历史和成员会话。", {
+        "group_id": GROUP_ID, "topic_id": TOPIC_ID,
+    }, ("group_id", "topic_id")),
+    _tool("reopen_topic", "恢复指定话题以继续协作。", {
+        "group_id": GROUP_ID, "topic_id": TOPIC_ID,
+    }, ("group_id", "topic_id")),
 ]
 TOOL_NAMES = {tool["name"] for tool in TOOLS}
 
@@ -127,6 +148,43 @@ def _live_status(orchestrator, execution):
     return {field: state[field] for field in STATUS_FIELDS}
 
 
+def _resolve_topic(store, group, tool, args, caller_topic, *, is_brain):
+    group_id = group["id"]
+    if tool in HISTORY_TOOLS and args.get("all_topics"):
+        if "topic_id" in args or args.get("current_topic_only"):
+            raise ValueError("all_topics=true 不能与 topic_id 或 current_topic_only=true 同时使用")
+        return None
+    if "topic_id" in args:
+        topic_id = args["topic_id"]
+        topic = store.get_topic(topic_id)
+        if topic is None or topic["group_id"] != group_id:
+            raise ValueError("未找到群聊话题")
+        return topic_id
+    if tool == "stop_group_relay" and (run_id := args.get("run_id")):
+        run = store.get_run(run_id)
+        if run is None or run["group_id"] != group_id:
+            raise KeyError("在群聊中未找到该接力")
+        return run["topic_id"]
+    if tool == "post_group_message" and (reply_id := args.get("reply_to_msg_id")) is not None:
+        message = store.get_message(reply_id)
+        if message is None or message["group_id"] != group_id:
+            raise ValueError("引用的消息不在当前群聊中")
+        return message["topic_id"]
+    active = store.list_topics(group_id, status="active")
+    if len(active) == 1 and tool == "read_group_messages" and not args.get("current_topic_only"):
+        return None
+    if caller_topic:
+        return caller_topic
+    if is_brain and tool not in TOPIC_WRITES:
+        if tool in HISTORY_TOOLS and not args.get("current_topic_only"):
+            return None
+        return group["active_topic_id"]
+    if len(active) > 1:
+        hint = "，或传入 all_topics=true 读取全群历史" if tool in HISTORY_TOOLS else "（可通过 list_topics 查询）"
+        raise ValueError(f"当前群聊存在多个并行话题，请显式传入 topic_id{hint}")
+    return group["active_topic_id"]
+
+
 def call_tool(app, params, reply=None):
     tool = params["tool_name"]
     if tool not in TOOL_NAMES:
@@ -140,12 +198,36 @@ def call_tool(app, params, reply=None):
         if group is None:
             raise KeyError("未找到群聊")
         group_id = group["id"]
-        if tool == "get_group":
+        caller = params.get("caller")
+        is_brain = caller in app.brains and caller not in app.runners
+        member = store.member_for_session(caller)
+        caller_topic = member["topic_id"] if member and member["group_id"] == group_id else None
+        topic_id = group["topic_id"]
+        if tool in TOPIC_TOOLS or tool in {"archive_topic", "reopen_topic"}:
+            topic_id = _resolve_topic(store, group, tool, args, caller_topic, is_brain=is_brain)
+        if topic_id and topic_id != group["topic_id"]:
+            group = store.get_group(group_id, topic_id)
+        if tool == "list_topics":
+            result = {"topics": store.list_topics(group_id), "active_topic_id": group["active_topic_id"]}
+        elif tool in {"create_topic", "start_new_topic"}:
+            result = app.orchestrator.start_new_topic(group_id, args.get("title"))
+            if app.group_id == group_id:
+                app.select_group(group_id, result["topic_id"])
+        elif tool in {"archive_topic", "reopen_topic"}:
+            if tool == "archive_topic":
+                topic = app.orchestrator.archive_topic(group_id, topic_id)
+            else:
+                topic = store.reopen_topic(group_id, topic_id)
+            if app.group_id == group_id:
+                app.select_group(group_id)
+            app.group_changed(group_id)
+            result = {"topic": topic, "active_topic_id": store.get_group(group_id)["active_topic_id"]}
+        elif tool == "get_group":
             instances = {}
-            for instance in store.list_member_instances(group_id):
+            for instance in store.list_member_instances(group_id, topic_id=topic_id):
                 instances.setdefault(instance["member_id"], []).append(instance)
             members = []
-            for member in store.list_members(group_id):
+            for member in store.list_members(group_id, topic_id=topic_id):
                 member_id = member["id"]
                 if member["max_concurrency"] == 1:
                     members.append({**member, **_live_status(app.orchestrator, member)})
@@ -156,7 +238,7 @@ def call_tool(app, params, reply=None):
                 ]
                 priority = {"idle": 0, "queued": 1, "running": 2, "waiting": 3}
                 state = max(slots, key=lambda item: priority[item["status"]], default={"status": "idle", "status_hint": None})
-                queued_count = len(app.orchestrator.queued_for_member(group_id, member_id))
+                queued_count = len(app.orchestrator.queued_for_member(group_id, member_id, topic_id=topic_id))
                 status, hint = state["status"], state["status_hint"]
                 if queued_count and status == "idle":
                     status, hint = "queued", "排队中"
@@ -170,7 +252,8 @@ def call_tool(app, params, reply=None):
             result = {
                 "group": group,
                 "members": members,
-                "relay_runs": store.list_runs(group_id, OPEN_RUNS),
+                "topic": store.get_topic(topic_id),
+                "relay_runs": store.list_runs(group_id, OPEN_RUNS, topic_id=topic_id),
             }
         elif tool == "read_group_messages":
             cursor = int(args.get("after_id", 0))
@@ -182,7 +265,8 @@ def call_tool(app, params, reply=None):
             sender_name = args.get("sender_name")
             page = store.list_messages(
                 group_id,
-                after_id=max(cursor, group["topic_start_msg_id"] - 1) if args.get("current_topic_only") else cursor,
+                after_id=cursor,
+                topic_id=topic_id,
                 before_id=before_id,
                 limit=limit + 1,
                 latest=latest,
@@ -221,7 +305,7 @@ def call_tool(app, params, reply=None):
             limit = int(args.get("limit", 10))
             matched, total_matches = store.search_messages(
                 group_id,
-                args["query"],
+                args["query"], topic_id=topic_id,
                 sender_name=args.get("sender_name"),
                 limit=limit,
             )
@@ -241,29 +325,25 @@ def call_tool(app, params, reply=None):
                 "truncated": total_matches > len(messages),
             }
         elif tool == "post_group_message":
-            caller = params["caller"]
-            member = store.member_for_session(caller)
             instance_slot = None
-            if member and member["group_id"] == group_id:
+            if caller_topic == topic_id:
                 instance_slot = member.get("instance_slot")
                 sender_type, sender_id, sender_name = "member", member["id"], execution_name(member, instance_slot)
-            elif caller in app.brains and caller not in app.runners:
+            elif is_brain:
                 sender_type, sender_id, sender_name = "brain", caller, app.brains[caller]
             else:
-                if store.session_in_previous_topic(group_id, caller, group["topic_start_msg_id"]):
-                    raise ValueError("原会话已与当前话题解绑，请在群聊中重新点名")
                 sender_type, sender_id, sender_name = "member", caller, f"执行器 · {caller}"
             posted = app.orchestrator.post_message(
                 group_id, args.get("content", ""), sender_type=sender_type, sender_id=sender_id,
                 sender_name=sender_name, reply_to_msg_id=args.get("reply_to_msg_id"), instance_slot=instance_slot,
-                images=args.get("images"), delivery_mode=args.get("delivery_mode", "queue"),
+                topic_id=topic_id, images=args.get("images"), delivery_mode=args.get("delivery_mode", "queue"),
                 on_dispatched=(lambda message: reply(_post_result(message))) if reply is not None else None,
             )
             return None if reply is not None else _post_result(posted)
         elif tool == "stop_member":
             name = args["member_name"].strip().casefold()
             targets = {}
-            for member in store.list_members(group_id):
+            for member in store.list_members(group_id, topic_id=topic_id):
                 targets[member["display_name"].casefold()] = member, None
                 if member["max_concurrency"] > 1:
                     for slot in range(1, member["max_concurrency"] + 1):
@@ -271,18 +351,15 @@ def call_tool(app, params, reply=None):
             if name not in targets:
                 raise KeyError("在群聊中未找到该成员或槽位")
             member, slot = targets[name]
-            app.orchestrator.stop_member(group_id, member["id"], slot)
+            app.orchestrator.stop_member(group_id, member["id"], slot, topic_id=topic_id)
             result = {"stopped": True, "target": execution_name(member, slot)}
-        elif tool == "start_new_topic":
-            result = app.orchestrator.start_new_topic(group_id)
-            app.reset_topic_view(group_id)
         else:
             run_id = args.get("run_id")
             if run_id:
                 run = store.get_run(run_id)
-                if run is None or run["group_id"] != group_id:
+                if run is None or run["topic_id"] != topic_id:
                     raise KeyError("在群聊中未找到该接力")
-            result = {"stopped": app.orchestrator.stop(group_id, run_id)}
+            result = {"stopped": app.orchestrator.stop(group_id, run_id, topic_id=topic_id)}
     return _tool_result(result)
 
 

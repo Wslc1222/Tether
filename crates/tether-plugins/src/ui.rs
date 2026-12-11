@@ -1,4 +1,6 @@
 //! 纯 GPUI 声明式 UI 原语、槽位、微位与模态表单定义。
+use std::num::NonZeroU8;
+
 use crate::manifest::SettingFieldSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -181,11 +183,30 @@ pub enum ImageRadius {
     Named(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiEntrance {
+    None,
+    Fade,
+    SlideUp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressVariant {
+    Bar,
+    Circle,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UiNode {
     /// 通用弹性容器（参考 ChatKit Box），支持层级表面、内边距、圆角、对齐、尺寸与点击事件。
     Box {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enter: Option<UiEntrance>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visible: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         children: Vec<UiNode>,
@@ -332,6 +353,10 @@ pub enum UiNode {
     },
     Card {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        enter: Option<UiEntrance>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visible: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
@@ -371,6 +396,10 @@ pub enum UiNode {
     },
     Section {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        enter: Option<UiEntrance>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visible: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,6 +435,8 @@ pub enum UiNode {
     },
     Text {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        shimmer: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         value: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -422,6 +453,8 @@ pub enum UiNode {
         selectable: Option<bool>,
     },
     Badge {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pulse: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         label: String,
@@ -440,6 +473,8 @@ pub enum UiNode {
     },
     Dot {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        pulse: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tone: Option<String>,
@@ -456,6 +491,10 @@ pub enum UiNode {
         size: Option<f32>,
     },
     Alert {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enter: Option<UiEntrance>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visible: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         message: String,
@@ -476,6 +515,20 @@ pub enum UiNode {
         tone: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         overlap: Option<bool>,
+    },
+    Skeleton {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radius: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lines: Option<NonZeroU8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secondary: Option<bool>,
     },
     Spinner {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -518,6 +571,8 @@ pub enum UiNode {
         tone: Option<String>,
     },
     Progress {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        variant: Option<ProgressVariant>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -751,6 +806,7 @@ impl UiNode {
             | Self::Icon { key, .. }
             | Self::Alert { key, .. }
             | Self::Avatar { key, .. }
+            | Self::Skeleton { key, .. }
             | Self::Spinner { key, .. }
             | Self::Kbd { key, .. }
             | Self::Link { key, .. }

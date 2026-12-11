@@ -16,8 +16,8 @@ use tether_core::{RuntimeEvent, TetherRuntime};
 #[cfg(target_os = "macos")]
 use tether_plugins::PluginWebViewEvent;
 use tether_plugins::{
-    HostBridge, PluginAppState, PluginDiscoveryIssue, PluginHost, PluginHostEvent, PluginSlot,
-    PluginSnapshot, RichBlockOutput, RpcError,
+    HostBridge, PluginAppState, PluginDiscoveryIssue, PluginHost, PluginHostEvent,
+    PluginMotionMode, PluginSlot, PluginSnapshot, RichBlockOutput, RpcError,
 };
 use tokio::{
     runtime::Builder,
@@ -84,6 +84,7 @@ enum Request {
     OpenFile(PathBuf, Option<String>, oneshot::Sender<bool>),
     Runtime(Box<RuntimeEvent>),
     App(PluginAppState),
+    Motion(PluginMotionMode),
     #[cfg(target_os = "macos")]
     ActiveWebView(Option<String>, u64),
     #[cfg(target_os = "macos")]
@@ -102,6 +103,7 @@ pub(crate) struct PluginStartup {
 pub(crate) struct PluginWorker {
     requests: Sender<Request>,
     app: PluginAppState,
+    motion_mode: PluginMotionMode,
     #[cfg(target_os = "macos")]
     pub(crate) webview_events: Receiver<(u64, PluginWebViewEvent)>,
 }
@@ -255,6 +257,7 @@ impl PluginWorker {
                                     }
                                     Request::Runtime(event) => host.push_runtime_event(*event),
                                     Request::App(state) => host.push_app_state(state),
+                                    Request::Motion(mode) => host.push_motion_mode(mode),
                                     #[cfg(target_os = "macos")]
                                     Request::ActiveWebView(id, generation) => {
                                         // 清空切换前的广播积压，避免快速往返同一插件时交付旧事件。
@@ -295,6 +298,7 @@ impl PluginWorker {
             worker: Self {
                 requests,
                 app: PluginAppState::default(),
+                motion_mode: PluginMotionMode::default(),
                 #[cfg(target_os = "macos")]
                 webview_events,
             },
@@ -423,6 +427,13 @@ impl PluginWorker {
         if self.app != app {
             self.app = app.clone();
             let _ = self.requests.try_send(Request::App(app));
+        }
+    }
+
+    pub(crate) fn push_motion_mode(&mut self, mode: PluginMotionMode) {
+        if self.motion_mode != mode {
+            self.motion_mode = mode;
+            let _ = self.requests.try_send(Request::Motion(mode));
         }
     }
 

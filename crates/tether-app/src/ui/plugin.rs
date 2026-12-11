@@ -33,8 +33,7 @@ use gpui_kit::{
         },
         label::Label,
         menu::{DropdownMenu, PopupMenuItem},
-        progress::Progress,
-        spinner::Spinner,
+        progress::{Progress, ProgressCircle},
         switch::Switch,
         tab::{Tab, TabBar},
         tooltip::Tooltip,
@@ -46,8 +45,9 @@ use gpui_kit::{
 use serde_json::{json, Value};
 use tether_core::ImageAttachment;
 use tether_plugins::{
-    ui::CompletionTrigger, MainLayout, ModalSize, PluginDiscoveryIssue, PluginSlot, PluginSnapshot,
-    PluginState, RightPanelScope, SelectOption, TabItem, UiNode,
+    ui::{CompletionTrigger, ProgressVariant, UiEntrance},
+    MainLayout, ModalSize, PluginDiscoveryIssue, PluginSlot, PluginSnapshot, PluginState,
+    RightPanelScope, SelectOption, TabItem, UiNode,
 };
 
 use crate::{
@@ -61,8 +61,9 @@ use super::{
     icon_button,
     markdown::RenderCache,
     model_picker::{ModelPicker, PickerState},
+    motion,
     new_session::DraftOptions,
-    palette::Palette,
+    palette::{tabular_numbers, Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_DIALOG, RADIUS_MICRO},
     pill,
     toast::ToastKind,
     TetherWindow, View, CHROME_TOP, PLUGIN_PANEL_WIDTH,
@@ -77,20 +78,23 @@ pub(super) struct PluginsState {
     cards: BTreeMap<String, PluginCard>,
     install_root: Option<std::path::PathBuf>,
     pub(super) panel_plugin: Option<String>,
+    pub(super) exiting_panel: Option<String>,
     pub(super) right_panel_triggers: OverlayTriggers,
     visible: std::collections::BTreeSet<(String, PluginSlot)>,
     pub(super) dialog: Option<rpc::Dialog>,
+    exiting_dialog: Option<rpc::Dialog>,
     modal: Option<PluginModal>,
+    exiting_modal: Option<PluginModal>,
     issues: Arc<[PluginDiscoveryIssue]>,
     scan: u64,
     error: Option<SharedString>,
     pending: Option<PluginOperation>,
     pub(super) popover: Option<PluginPopoverState>,
+    exiting_popover: Option<(PluginPopoverState, View)>,
     last_popover: HashMap<View, (String, String)>,
     popover_dismissed_views: HashSet<View>,
     popover_was_dockable: Option<bool>,
     pub(super) popover_triggers: OverlayTriggers,
-    completion_escape_installed: bool,
 }
 
 pub(super) struct PluginPopoverState {
@@ -141,10 +145,10 @@ impl Render for PluginDragPreview {
             .max_w(px(220.))
             .px_2()
             .py_1()
-            .rounded(px(8.))
+            .rounded(RADIUS_CARD)
             .bg(palette.surface_bg.opacity(0.92))
             .border_1()
-            .border_color(palette.accent.opacity(0.45))
+            .border_color(palette.control_border)
             .shadow_md()
             .child(
                 Icon::new(AppIcon::GripVertical)
@@ -189,21 +193,28 @@ struct PluginWidgets {
     model_pickers: HashMap<SharedString, PluginModelPicker>,
     switches: HashMap<SharedString, (String, bool, bool)>,
     checkboxes: HashMap<SharedString, (String, bool, bool)>,
-    spinners: HashMap<SharedString, (PluginSpinner, Entity<PluginSpinner>)>,
     rendered_widgets: HashSet<SharedString>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(IntoElement)]
 struct PluginSpinner {
     size: Size,
     color: Option<Hsla>,
 }
 
-impl Render for PluginSpinner {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Spinner::new()
+impl RenderOnce for PluginSpinner {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let icon = Icon::new(IconName::Loader)
             .with_size(self.size)
-            .when_some(self.color, Spinner::color)
+            .when_some(self.color, |icon, color| icon.text_color(color));
+        if cx.reduce_motion() {
+            icon.into_any_element()
+        } else {
+            motion::looping(None, std::time::Duration::from_millis(800), move |phase| {
+                icon.transform(Transformation::rotate(percentage(phase)))
+                    .into_any_element()
+            })
+        }
     }
 }
 
@@ -434,7 +445,7 @@ impl PluginCompletionMenu {
                     .flex_shrink_0()
                     .gap_1p5()
                     .px_2()
-                    .rounded(px(5.))
+                    .rounded(RADIUS_CONTROL)
                     .cursor_pointer()
                     .when(index == self.selected, |row| row.bg(palette.selection()))
                     .hover(|row| row.bg(palette.selection()))
@@ -458,7 +469,7 @@ impl PluginCompletionMenu {
                             .max_w(relative(0.26))
                             .truncate()
                             .px_1()
-                            .rounded(px(4.))
+                            .rounded(RADIUS_MICRO)
                             .bg(palette.inset_bg)
                     }))
                     .child(div().flex_1())
@@ -503,7 +514,7 @@ impl PluginCompletionMenu {
                         .debug_selector(|| "plugin-textarea-completions".into())
                         .role(Role::ListBox)
                         .w(width)
-                        .rounded(px(9.))
+                        .rounded(RADIUS_CARD)
                         .border_1()
                         .border_color(palette.control_border)
                         .bg(palette.surface_bg)
@@ -570,48 +581,46 @@ pub(super) fn initial_panel_open(value: Option<&str>) -> bool {
 }
 
 impl TetherWindow {
-    fn install_completion_escape(&mut self, window_id: WindowId, cx: &mut Context<Self>) {
-        if self.plugins.completion_escape_installed {
-            return;
+    pub(super) fn intercept_plugin_overlay_key(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.plugin_layer_exit_owns_focus(window) {
+            return true;
         }
-        self.plugins.completion_escape_installed = true;
-        let weak_view = cx.weak_entity();
-        // 宿主的窗口级 Escape 先于编辑器 action。合并处理，让补全菜单先消费按键。
-        self._plugin_overlay_escape = cx.intercept_keystrokes(move |event, window, cx| {
-            if event.keystroke.key != "escape" || window.window_handle().window_id() != window_id {
-                return;
-            }
-            let _ = weak_view.update(cx, |view, cx| {
-                let dismissed = event
-                    .context_stack
-                    .iter()
-                    .any(|context| context.contains(PLUGIN_COMPLETION_CONTEXT))
-                    && view
-                        .plugins
-                        .cards
-                        .values()
-                        .flat_map(|card| card.widgets.values())
-                        .flat_map(|widgets| widgets.textareas.values())
-                        .any(|textarea| {
-                            textarea.completions.as_ref().is_some_and(|completions| {
-                                textarea.state.read(cx).focus_handle(cx).is_focused(window)
-                                    && completions.menu.borrow_mut().act(
-                                        PluginCompletionAction::Dismiss,
-                                        &textarea.state,
-                                        window,
-                                        cx,
-                                    )
-                            })
-                        });
-                if view.close_model_picker(window, cx, true)
-                    || dismissed
-                    || view.dismiss_plugin_overlay_on_escape(window, cx)
-                {
-                    cx.notify();
-                    cx.stop_propagation();
-                }
-            });
-        });
+        if event.keystroke.key != "escape" {
+            return false;
+        }
+        // 窗口拦截先于编辑器 action，补全菜单打开时优先关闭补全。
+        let completion_dismissed = event
+            .context_stack
+            .iter()
+            .any(|context| context.contains(PLUGIN_COMPLETION_CONTEXT))
+            && self
+                .plugins
+                .cards
+                .values()
+                .flat_map(|card| card.widgets.values())
+                .flat_map(|widgets| widgets.textareas.values())
+                .any(|textarea| {
+                    textarea.completions.as_ref().is_some_and(|completions| {
+                        textarea.state.read(cx).focus_handle(cx).is_focused(window)
+                            && completions.menu.borrow_mut().act(
+                                PluginCompletionAction::Dismiss,
+                                &textarea.state,
+                                window,
+                                cx,
+                            )
+                    })
+                });
+        if completion_dismissed {
+            cx.notify();
+            return true;
+        }
+        self.close_model_picker(window, cx, true)
+            || self.dismiss_plugin_overlay_on_escape(window, cx)
     }
 
     pub(super) fn attach_plugins(
@@ -811,7 +820,11 @@ slots = ["right_panel"]
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let workspace = self.plugin_markdown_workspace();
-        let id = self.plugins.panel_plugin.clone();
+        let id = if self.plugin_panel_open {
+            self.plugins.panel_plugin.clone()
+        } else {
+            self.plugins.exiting_panel.clone()
+        };
         let card = id.as_ref().and_then(|id| self.plugins.cards.get_mut(id));
         let title = card
             .as_ref()
@@ -1299,7 +1312,20 @@ struct PluginRenderer<'a, 'cx> {
 }
 
 impl PluginRenderer<'_, '_> {
-    fn root(&mut self, node: &UiNode) -> AnyElement {
+    fn root(self, node: &UiNode) -> AnyElement {
+        let id = ElementId::from(SharedString::from(format!(
+            "plugin-surface/{}/{:?}",
+            self.plugin, self.slot
+        )));
+        let window = self.window;
+        let child = window.with_element_namespace(id.clone(), |window| {
+            PluginRenderer { window, ..self }.render_root(node)
+        });
+        // Immediate render-time state and deferred element state use the same surface identity.
+        PluginSurfaceTree { id, child }.into_any()
+    }
+
+    fn render_root(&mut self, node: &UiNode) -> AnyElement {
         self.widgets.rendered_inputs.clear();
         self.widgets.retain_questions(node, self.cx);
         self.widgets.rendered_widgets.clear();
@@ -1331,9 +1357,6 @@ impl PluginRenderer<'_, '_> {
             switches,
             checkboxes
         );
-        self.widgets
-            .spinners
-            .retain(|key, _| rendered.contains(key));
         tree
     }
 
@@ -1363,13 +1386,44 @@ impl PluginRenderer<'_, '_> {
                 | UiNode::ModelPicker { .. }
                 | UiNode::Switch { .. }
                 | UiNode::Checkbox { .. }
-                | UiNode::Spinner { .. }
                 | UiNode::ChatMessage(_)
                 | UiNode::ChatTimeline(_)
         ) {
             self.widgets.rendered_widgets.insert(path.clone());
         }
-        match node {
+        let appearance = match node {
+            UiNode::Box { enter, visible, .. }
+            | UiNode::Card { enter, visible, .. }
+            | UiNode::Section { enter, visible, .. }
+            | UiNode::Alert { enter, visible, .. } => Some((*enter, *visible)),
+            _ => None,
+        };
+        let motion = if let Some((enter, visible)) = appearance {
+            let shown = visible.unwrap_or(true);
+            let id = ElementId::from((ElementId::from("plugin-node-motion"), path.clone()));
+            let mounted = self
+                .window
+                .use_keyed_state((id.clone(), "declared"), self.cx, |_, _| false);
+            let first = !*mounted.read(self.cx);
+            if first {
+                mounted.update(self.cx, |mounted, _| *mounted = true);
+            }
+            let duration =
+                if first && !matches!(enter, Some(UiEntrance::Fade | UiEntrance::SlideUp)) {
+                    std::time::Duration::ZERO
+                } else {
+                    self.cx.theme().motion_tokens().duration_fast
+                };
+            let sample = motion::presence(id, shown, duration, self.window, self.cx);
+            if !sample.should_render() {
+                return div().into_any_element();
+            }
+            Some((enter, visible, sample.progress))
+        } else {
+            None
+        };
+        let reveal_path = path.clone();
+        let element = match node {
             UiNode::Box { .. } => self.render_box(node, path, stretch_height),
             UiNode::Row { .. } | UiNode::Column { .. } => {
                 self.render_stack(node, path, stretch_height)
@@ -1417,6 +1471,7 @@ impl PluginRenderer<'_, '_> {
             | UiNode::Alert { .. }
             | UiNode::Avatar { .. }
             | UiNode::Spinner { .. }
+            | UiNode::Skeleton { .. }
             | UiNode::Kbd { .. }
             | UiNode::Link { .. } => self.render_display(node, path),
             UiNode::Stat { .. }
@@ -1431,6 +1486,27 @@ impl PluginRenderer<'_, '_> {
             | UiNode::Switch { .. }
             | UiNode::Segmented { .. } => self.render_control(node, path),
             UiNode::ModelPicker { .. } => self.model_picker(node, path),
+        };
+        match motion {
+            Some((enter, visible, progress)) if progress < 1. => {
+                let content = div()
+                    .relative()
+                    .when(enter == Some(UiEntrance::SlideUp), |el| {
+                        el.top(px(6. * (1. - progress)))
+                    })
+                    .opacity(progress)
+                    .child(element);
+                if visible.is_some() {
+                    motion::reveal(
+                        (ElementId::from("plugin-node-reveal"), reveal_path),
+                        progress,
+                        content,
+                    )
+                } else {
+                    content.into_any_element()
+                }
+            }
+            _ => element,
         }
     }
 
@@ -1667,15 +1743,12 @@ impl PluginRenderer<'_, '_> {
         let default_gap = self.default_gap();
         let is_row = direction.as_deref() == Some("row");
         let is_primary = surface.as_deref() == Some("primary");
-        let lane_tone = (surface.as_deref() == Some("lane"))
+        let is_lane = surface.as_deref() == Some("lane");
+        let lane_tone = (is_lane && matches!(tone.as_deref(), Some("warning" | "danger")))
             .then(|| tone_color(tone.as_deref(), self.cx))
             .flatten();
         let background = if is_primary {
-            Some(if palette.is_dark {
-                rgb(0x364685).into()
-            } else {
-                palette.accent
-            })
+            Some(palette.accent)
         } else {
             surface_color(surface.as_deref(), palette)
                 .map(|bg| lane_tone.map_or(bg, |tint| bg.blend(tint.opacity(0.06))))
@@ -1687,7 +1760,7 @@ impl PluginRenderer<'_, '_> {
         }
         let mut local_foreground = None;
         if is_primary {
-            self.primary_foreground = tone_color(Some("on_primary"), self.cx);
+            self.primary_foreground = Some(palette.accent_foreground);
             local_foreground = self.primary_foreground;
         } else if foreground.is_some() && background.is_some_and(|color| color.a == 1.) {
             self.primary_foreground = None;
@@ -1703,10 +1776,14 @@ impl PluginRenderer<'_, '_> {
         let padding = spacing_px(padding.as_deref(), 0.);
         let padding_x = spacing_px(padding_x.as_deref(), f32::from(padding));
         let padding_y = spacing_px(padding_y.as_deref(), f32::from(padding));
+        let radius = radius_px(
+            radius.as_deref(),
+            if is_lane { RADIUS_CONTROL } else { px(0.) },
+        );
         let has_accent_bar = *accent_bar == Some(true);
         let fits_content = *fit_content == Some(true) && width.is_none();
         let mut container = if is_row { h_flex() } else { v_flex() }
-            .id(path)
+            .id(path.clone())
             .debug_selector(|| "plugin-node:box".into())
             .min_w_0()
             .max_w_full()
@@ -1714,7 +1791,7 @@ impl PluginRenderer<'_, '_> {
             .px(padding_x)
             .py(padding_y)
             .when(has_accent_bar, |el| el.pl(padding_x + px(7.)))
-            .rounded(radius_px(radius.as_deref(), 0.))
+            .rounded(radius)
             .when(is_row && *wrap == Some(true), |el| el.flex_wrap())
             .when(
                 (stretch_height && height.is_none()) || *grow == Some(true),
@@ -1739,8 +1816,11 @@ impl PluginRenderer<'_, '_> {
             .when_some(background, |el, bg| el.bg(bg))
             .when_some(local_foreground, |el, color| el.text_color(color))
             .when(has_accent_bar, |el| {
-                let radius = radius_px(radius.as_deref(), 0.);
-                let color = tone_color(tone.as_deref(), self.cx).unwrap_or(palette.accent);
+                let color = tone_color(tone.as_deref(), self.cx).unwrap_or(if is_primary {
+                    palette.accent_foreground
+                } else {
+                    palette.accent
+                });
                 el.relative().child(
                     canvas(
                         |_, _, _| (),
@@ -1748,7 +1828,7 @@ impl PluginRenderer<'_, '_> {
                             let clip = ContentMask {
                                 bounds: Bounds::new(
                                     bounds.origin,
-                                    size(px(3.), bounds.size.height),
+                                    size(px(2.), bounds.size.height),
                                 ),
                             };
                             let corners =
@@ -1762,39 +1842,26 @@ impl PluginRenderer<'_, '_> {
                     .inset_0(),
                 )
             })
-            .when(border.unwrap_or(lane_tone.is_some()), |el| {
-                let color = lane_tone.map_or_else(
-                    || {
-                        tone_color(tone.as_deref(), self.cx)
-                            .map_or(palette.hairline, |c| c.opacity(0.42))
-                    },
-                    |c| c.opacity(0.22),
-                );
-                el.border_1().border_color(color)
+            .when(border.unwrap_or(is_lane), |el| {
+                el.border_1().border_color(palette.hairline)
             });
         container = apply_flex_alignment(container, align.as_deref(), justify.as_deref());
         if let Some(action) = action_id.clone() {
             let plugin = self.plugin.to_owned();
             let slot = self.slot;
             let payload = payload.clone().unwrap_or(Value::Null);
-            let hover = if is_primary {
-                background.unwrap_or(palette.accent).blend(palette.hover())
-            } else {
-                palette.hover()
-            };
-            container = container
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .on_click(self.cx.listener(move |view, _, _, cx| {
-                    view.plugin_action(
-                        &plugin,
-                        &action,
-                        payload.clone(),
-                        slot.origin(),
-                        |_| {},
-                        cx,
-                    );
-                }));
+            let hover = background.map_or(palette.hover(), |bg| bg.blend(palette.hover()));
+            container = motion::interactive_surface(
+                container,
+                path,
+                background.unwrap_or_else(transparent_black),
+                hover,
+                self.window,
+                self.cx,
+            )
+            .on_click(self.cx.listener(move |view, _, _, cx| {
+                view.plugin_action(&plugin, &action, payload.clone(), slot.origin(), |_| {}, cx);
+            }));
         }
         let mut container = self
             .container_interactions(container, node)
@@ -1882,7 +1949,6 @@ impl PluginRenderer<'_, '_> {
         let UiNode::Card {
             title,
             subtitle,
-            tone,
             surface,
             padding,
             border,
@@ -1902,7 +1968,7 @@ impl PluginRenderer<'_, '_> {
         let theme = self.cx.theme();
         let pad = spacing_px(padding.as_deref(), if self.compact() { 8. } else { 12. });
         let mut card = v_flex()
-            .id(path)
+            .id(path.clone())
             .min_w_0()
             .max_w_full()
             .when(stretch_height && height.is_none(), |el| {
@@ -1913,13 +1979,10 @@ impl PluginRenderer<'_, '_> {
             })
             .p(pad)
             .gap(px(default_gap))
-            .rounded(px(9.))
+            .rounded(RADIUS_CARD)
             .when_some(bg, |el, color| el.bg(color))
             .when(border.unwrap_or(true), |el| {
-                el.border_1().border_color(
-                    tone_color(tone.as_deref(), self.cx)
-                        .map_or(palette.hairline, |color| color.opacity(0.42)),
-                )
+                el.border_1().border_color(palette.hairline)
             })
             .children(
                 title
@@ -1935,19 +1998,18 @@ impl PluginRenderer<'_, '_> {
             let plugin = self.plugin.to_owned();
             let slot = self.slot;
             let payload = payload.clone().unwrap_or(Value::Null);
-            card = card
-                .cursor_pointer()
-                .hover(|s| s.border_color(palette.control_border))
-                .on_click(self.cx.listener(move |view, _, _, cx| {
-                    view.plugin_action(
-                        &plugin,
-                        &action,
-                        payload.clone(),
-                        slot.origin(),
-                        |_| {},
-                        cx,
-                    );
-                }));
+            let hover = bg.map_or(palette.hover(), |bg| bg.blend(palette.hover()));
+            card = motion::interactive_surface(
+                card,
+                path,
+                bg.unwrap_or_else(transparent_black),
+                hover,
+                self.window,
+                self.cx,
+            )
+            .on_click(self.cx.listener(move |view, _, _, cx| {
+                view.plugin_action(&plugin, &action, payload.clone(), slot.origin(), |_| {}, cx);
+            }));
         }
         self.container_interactions(card, node)
             .children(rendered)
@@ -2012,7 +2074,7 @@ impl PluginRenderer<'_, '_> {
             .min_w_0()
             .max_w_full()
             .when(bg.is_none(), |el| el.pt_1())
-            .when_some(bg, |el, color| el.bg(color).rounded(px(10.)))
+            .when_some(bg, |el, color| el.bg(color).rounded(RADIUS_CARD))
             .p(pad)
             .gap(px(default_gap))
             .child(header)
@@ -2087,7 +2149,7 @@ impl PluginRenderer<'_, '_> {
         };
         let palette = Palette::current(self.cx);
         v_flex()
-            .id(path)
+            .id(path.clone())
             .debug_selector(|| "plugin-node:list".into())
             .gap(px(2.))
             .children(items.iter().map(|item| {
@@ -2102,7 +2164,7 @@ impl PluginRenderer<'_, '_> {
                     .px_2()
                     .py_1p5()
                     .gap_2()
-                    .rounded_md()
+                    .rounded(RADIUS_CONTROL)
                     .when(item.selected, |row| row.bg(palette.selection()))
                     .when(is_dot, |row| {
                         row.child(
@@ -2138,15 +2200,30 @@ impl PluginRenderer<'_, '_> {
                     .children(item.badge.as_ref().map(|b| {
                         let chip = pill(b.clone(), self.cx);
                         if let Some(color) = item_tone {
-                            chip.bg(color.opacity(0.14)).text_color(color)
+                            chip.bg(color.opacity(0.09))
                         } else {
                             chip
                         }
                     }))
                     .when_some(item.action_id.clone(), |row, action| {
-                        row.cursor_pointer()
-                            .when(!item.selected, |row| row.hover(|s| s.bg(palette.hover())))
-                            .on_click(self.cx.listener(move |view, _, _, cx| {
+                        let idle = if item.selected {
+                            palette.selection()
+                        } else {
+                            transparent_black()
+                        };
+                        motion::interactive_surface(
+                            row,
+                            (
+                                ElementId::from(path.clone()),
+                                SharedString::from(item.id.clone()),
+                            ),
+                            idle,
+                            idle.blend(palette.hover()),
+                            self.window,
+                            self.cx,
+                        )
+                        .on_click(self.cx.listener(
+                            move |view, _, _, cx| {
                                 view.plugin_action(
                                     &plugin,
                                     &action,
@@ -2155,7 +2232,8 @@ impl PluginRenderer<'_, '_> {
                                     |_| {},
                                     cx,
                                 )
-                            }))
+                            },
+                        ))
                     })
             }))
             .into_any_element()
@@ -2226,11 +2304,21 @@ impl PluginRenderer<'_, '_> {
             .get(&path)
             .copied()
             .unwrap_or(*default_open);
-        let rendered = if open {
-            self.render_children(children, &path)
-        } else {
-            Vec::new()
-        };
+        let amount = base::motion::spring(
+            ("plugin-collapsible", path.clone()),
+            if open { 1. } else { 0. },
+            self.cx.theme().motion_tokens().spring_control,
+            self.window,
+            self.cx,
+        );
+        let reveal = (open || amount > 0.001).then(|| {
+            let children = self.render_children(children, &path);
+            motion::reveal(
+                (ElementId::from("plugin-collapsible-reveal"), path.clone()),
+                amount,
+                v_flex().gap_1().children(children),
+            )
+        });
         let palette = Palette::current(self.cx);
         let plugin = self.plugin.to_owned();
         let slot = self.slot;
@@ -2239,12 +2327,18 @@ impl PluginRenderer<'_, '_> {
         let button = Button::new("toggle")
             .ghost()
             .small()
-            .icon(Icon::new(if open {
-                AppIcon::ChevronDown
-            } else {
-                AppIcon::ChevronRight
-            }))
-            .label(title.clone())
+            .accessibility_label(title.clone())
+            .toggled(open)
+            .child(
+                motion::chevron(
+                    (ElementId::from("plugin-collapsible-chevron"), path.clone()),
+                    open,
+                    self.window,
+                    self.cx,
+                )
+                .size(px(13.)),
+            )
+            .child(Label::new(title.clone()).text_sm())
             .on_click(self.cx.listener(move |view, _, _, cx| {
                 if let Some(widgets) = view.plugins.widgets_mut(&plugin, slot) {
                     widgets.expanded.insert(control.clone(), !open);
@@ -2279,7 +2373,7 @@ impl PluginRenderer<'_, '_> {
                     .child(button)
                     .children(badge.as_ref().map(|b| pill(b.clone(), self.cx))),
             )
-            .children(rendered)
+            .children(reveal)
             .into_any_element()
     }
 
@@ -2538,15 +2632,12 @@ impl PluginRenderer<'_, '_> {
             input.completions = None;
             return field.child(textarea).into_any_element();
         };
-        let completions = input.completions.get_or_insert_with(|| {
-            self.cx.defer_in(self.window, |view, window, cx| {
-                view.install_completion_escape(window.window_handle().window_id(), cx);
-            });
-            PluginTextareaCompletions {
+        let completions = input
+            .completions
+            .get_or_insert_with(|| PluginTextareaCompletions {
                 menu: Rc::default(),
                 _observer: self.cx.observe(&input.state, |_, _, cx| cx.notify()),
-            }
-        });
+            });
         let dispatch = {
             let state = input.state.clone();
             let menu = completions.menu.clone();
@@ -2643,6 +2734,7 @@ impl PluginRenderer<'_, '_> {
                 max_lines,
                 align,
                 selectable,
+                shimmer,
                 ..
             } => {
                 let mut text = StyleRefinement::default().min_w_0().max_w_full();
@@ -2656,9 +2748,8 @@ impl PluginRenderer<'_, '_> {
                     Some("right") => text.text_right(),
                     _ => text,
                 };
-                if let Some(color) =
-                    tone_color(tone.as_deref(), self.cx).or(self.primary_foreground)
-                {
+                let color = tone_color(tone.as_deref(), self.cx).or(self.primary_foreground);
+                if let Some(color) = color {
                     text = text.text_color(color);
                 }
                 let (mut style, line_height) = match style.as_deref() {
@@ -2698,6 +2789,13 @@ impl PluginRenderer<'_, '_> {
                         .child(SelectableText::new("selectable-text", value.clone()))
                         .test_text(value.clone())
                         .into_any_element()
+                } else if *shimmer == Some(true) {
+                    motion::shimmer_text(
+                        value.clone().into(),
+                        style,
+                        color.unwrap_or(theme.foreground),
+                        self.cx,
+                    )
                 } else {
                     Label::new(value.clone())
                         .id(path)
@@ -2710,60 +2808,69 @@ impl PluginRenderer<'_, '_> {
                 tone,
                 icon,
                 dot,
+                pulse,
                 action_id,
                 payload,
                 tooltip,
                 ..
             } => {
-                let color = tone_color(tone.as_deref(), self.cx);
-                let fg = color.unwrap_or(palette.text_secondary);
-                let mut badge =
-                    h_flex()
-                        .id(path)
-                        .max_w_full()
-                        .min_w_0()
-                        .self_start()
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .h(px(21.))
-                        .rounded(px(6.))
-                        .bg(color.unwrap_or(theme.muted_foreground).opacity(0.14))
-                        .text_color(fg)
-                        .when(*dot == Some(true), |row| {
-                            row.child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(fg))
-                        })
-                        .children(icon.as_deref().and_then(surfaces::plugin_icon).map(|icon| {
-                            Icon::new(icon).size(px(12.)).flex_shrink_0().text_color(fg)
-                        }))
-                        .child(
-                            Label::new(label.clone())
-                                .text_xs()
-                                .text_color(fg)
-                                .min_w_0()
-                                .truncate(),
-                        );
+                let fg = self.primary_foreground.unwrap_or(palette.text_primary);
+                let color = self
+                    .primary_foreground
+                    .or_else(|| tone_color(tone.as_deref(), self.cx));
+                let mark = color.unwrap_or(palette.text_secondary);
+                let tint = color.unwrap_or(fg);
+                let mut badge = h_flex()
+                    .id(path.clone())
+                    .max_w_full()
+                    .min_w_0()
+                    .self_start()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .h(px(21.))
+                    .rounded(RADIUS_CONTROL)
+                    .bg(tint.opacity(0.09))
+                    .text_color(fg)
+                    .when(*dot == Some(true) || *pulse == Some(true), |row| {
+                        let dot = div().size(px(6.)).rounded_full().flex_shrink_0().bg(mark);
+                        if *pulse == Some(true) {
+                            row.child(motion::pulse(dot, self.cx))
+                        } else {
+                            row.child(dot)
+                        }
+                    })
+                    .children(icon.as_deref().and_then(surfaces::plugin_icon).map(|icon| {
+                        Icon::new(icon)
+                            .size(px(12.))
+                            .flex_shrink_0()
+                            .text_color(mark)
+                    }))
+                    .child(
+                        Label::new(label.clone())
+                            .text_xs()
+                            .text_color(fg)
+                            .min_w_0()
+                            .truncate(),
+                    );
                 if let Some(action) = action_id.clone() {
                     let plugin = self.plugin.to_owned();
                     let origin = self.slot.origin();
                     let payload = payload.clone().unwrap_or(Value::Null);
-                    badge = badge
-                        .rounded_full()
-                        .cursor_pointer()
-                        .role(Role::Button)
-                        .aria_label(label.clone())
-                        .hover(move |style| style.bg(fg.opacity(0.23)))
-                        .on_click(self.cx.listener(move |view, _, _, cx| {
-                            cx.stop_propagation();
-                            view.plugin_action(
-                                &plugin,
-                                &action,
-                                payload.clone(),
-                                origin,
-                                |_| {},
-                                cx,
-                            );
-                        }));
+                    badge = motion::interactive_surface(
+                        badge,
+                        path,
+                        tint.opacity(0.09),
+                        tint.opacity(0.14),
+                        self.window,
+                        self.cx,
+                    )
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .on_click(self.cx.listener(move |view, _, _, cx| {
+                        cx.stop_propagation();
+                        view.plugin_action(&plugin, &action, payload.clone(), origin, |_| {}, cx);
+                    }));
                 }
                 badge
                     .when_some(
@@ -2778,16 +2885,21 @@ impl PluginRenderer<'_, '_> {
                     )
                     .into_any_element()
             }
-            UiNode::Dot { tone, size, .. } => {
+            UiNode::Dot {
+                tone, size, pulse, ..
+            } => {
                 let diameter = size.unwrap_or(7.).clamp(4., 18.);
-                div()
-                    .id(path)
+                let dot = div()
                     .debug_selector(|| "plugin-node:dot".into())
                     .size(px(diameter))
                     .rounded_full()
                     .flex_shrink_0()
-                    .bg(tone_color(tone.as_deref(), self.cx).unwrap_or(palette.text_secondary))
-                    .into_any_element()
+                    .bg(tone_color(tone.as_deref(), self.cx).unwrap_or(palette.text_secondary));
+                if *pulse == Some(true) {
+                    motion::pulse(dot, self.cx)
+                } else {
+                    dot.id(path).into_any_element()
+                }
             }
             UiNode::Icon {
                 name, tone, size, ..
@@ -2938,6 +3050,38 @@ impl PluginRenderer<'_, '_> {
                     .child(avatar)
                     .into_any_element()
             }
+            UiNode::Skeleton {
+                width,
+                height,
+                radius,
+                lines,
+                secondary,
+                ..
+            } => {
+                let lines = lines.map_or(1, std::num::NonZeroU8::get);
+                let color = if *secondary == Some(true) {
+                    palette.soft_bg
+                } else {
+                    palette.inset_bg
+                };
+                let skeleton = v_flex()
+                    .debug_selector(|| "plugin-node:skeleton".into())
+                    .w_full()
+                    .when_some(*width, |el, width| el.w(px(width.max(0.))))
+                    .gap_1()
+                    .children((0..lines).map(|index| {
+                        div()
+                            .w(relative(if lines > 1 && index == lines - 1 {
+                                0.68
+                            } else {
+                                1.
+                            }))
+                            .h(px(height.unwrap_or(12.).max(0.)))
+                            .rounded(px(radius.unwrap_or(6.).max(0.)))
+                            .bg(color)
+                    }));
+                motion::pulse(skeleton, self.cx)
+            }
             UiNode::Spinner {
                 label, tone, size, ..
             } => {
@@ -2950,25 +3094,12 @@ impl PluginRenderer<'_, '_> {
                         _ => Size::Small,
                     },
                 };
-                // GPUI 将下一帧通知交给当前 View。标签和其他插件节点留在父视图。
-                let (current, spinner) = self
-                    .widgets
-                    .spinners
-                    .entry(path.clone())
-                    .or_insert_with(|| (settings, self.cx.new(|_| settings)));
-                if *current != settings {
-                    *current = settings;
-                    spinner.update(self.cx, |view, cx| {
-                        *view = settings;
-                        cx.notify();
-                    });
-                }
                 h_flex()
                     .id(path)
                     .debug_selector(|| "plugin-node:spinner".into())
                     .items_center()
                     .gap_1p5()
-                    .child(spinner.clone())
+                    .child(settings)
                     .children(label.as_ref().map(|text| {
                         Label::new(text.clone())
                             .text_xs()
@@ -2983,7 +3114,7 @@ impl PluginRenderer<'_, '_> {
                 .items_center()
                 .px_1p5()
                 .h(px(20.))
-                .rounded(px(5.))
+                .rounded(RADIUS_MICRO)
                 .bg(palette.inset_bg)
                 .border_1()
                 .border_color(palette.control_border)
@@ -3052,46 +3183,37 @@ impl PluginRenderer<'_, '_> {
                 value,
                 unit,
                 hint,
-                tone,
                 ..
             } => {
-                let color = tone_color(tone.as_deref(), self.cx).unwrap_or(theme.foreground);
+                let value_color = self.primary_foreground.unwrap_or(theme.foreground);
+                let label_color = self.primary_foreground.unwrap_or(theme.muted_foreground);
                 v_flex()
                     .id(path)
                     .debug_selector(|| "plugin-node:stat".into())
                     .w_full()
                     .min_w_0()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .bg(theme.muted.opacity(0.5))
-                    .child(
-                        Label::new(label.clone())
-                            .text_xs()
-                            .text_color(theme.muted_foreground),
-                    )
+                    .gap(px(2.))
+                    .child(Label::new(label.clone()).text_xs().text_color(label_color))
                     .child(
                         h_flex()
-                            .items_end()
+                            .items_baseline()
                             .flex_wrap()
                             .gap_1()
                             .child(
                                 Label::new(value.clone())
                                     .text_size(px(18.))
                                     .font_semibold()
-                                    .text_color(color),
+                                    .font_features(tabular_numbers())
+                                    .text_color(value_color),
                             )
                             .children(unit.as_ref().map(|unit| {
-                                Label::new(unit.clone())
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
+                                Label::new(unit.clone()).text_xs().text_color(label_color)
                             })),
                     )
-                    .children(hint.as_ref().map(|hint| {
-                        Label::new(hint.clone())
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                    }))
+                    .children(
+                        hint.as_ref()
+                            .map(|hint| Label::new(hint.clone()).text_xs().text_color(label_color)),
+                    )
                     .into_any_element()
             }
             UiNode::Progress {
@@ -3099,15 +3221,50 @@ impl PluginRenderer<'_, '_> {
                 label,
                 value_label,
                 tone,
+                variant,
                 ..
             } => {
-                let bar = Progress::new("progress-bar")
-                    .accessibility_label(label.clone().unwrap_or_else(|| "进度".into()))
-                    .w_full()
-                    .xsmall()
-                    .loading(value.is_none())
-                    .value((value.unwrap_or_default() * 100.) as f32)
-                    .color(tone_color(tone.as_deref(), self.cx).unwrap_or(theme.primary));
+                let circle = *variant == Some(ProgressVariant::Circle);
+                let label_text = label.clone().unwrap_or_else(|| "进度".into());
+                let color = tone_color(tone.as_deref(), self.cx).unwrap_or(theme.primary);
+                let indicator = match (circle, value) {
+                    (true, Some(value)) => ProgressCircle::new("progress-circle")
+                        .accessibility_label(label_text)
+                        .value((value * 100.) as f32)
+                        .color(color)
+                        .into_any_element(),
+                    (false, Some(value)) => Progress::new("progress-bar")
+                        .accessibility_label(label_text)
+                        .w_full()
+                        .xsmall()
+                        .value((value * 100.) as f32)
+                        .color(color)
+                        .into_any_element(),
+                    (circle, None) => {
+                        let placeholder = if circle {
+                            div().child(ProgressCircle::new("pending-ring").value(36.).color(color))
+                        } else {
+                            div()
+                                .h(px(4.))
+                                .w_full()
+                                .rounded_full()
+                                .bg(color.opacity(0.2))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(0.35))
+                                        .mx_auto()
+                                        .rounded_full()
+                                        .bg(color),
+                                )
+                        };
+                        base::Progress::new("pending-progress")
+                            .indeterminate(true)
+                            .accessibility_label(label_text)
+                            .child(motion::pulse(placeholder, self.cx))
+                            .into_any_element()
+                    }
+                };
                 v_flex()
                     .id(path)
                     .debug_selector(|| "plugin-node:progress".into())
@@ -3126,10 +3283,11 @@ impl PluginRenderer<'_, '_> {
                             .children(value_label.as_ref().map(|value| {
                                 Label::new(value.clone())
                                     .text_xs()
+                                    .font_features(tabular_numbers())
                                     .text_color(theme.muted_foreground)
                             })),
                     )
-                    .child(bar)
+                    .child(indicator)
                     .into_any_element()
             }
             UiNode::KeyValue { items, .. } => v_flex()
@@ -3152,6 +3310,7 @@ impl PluginRenderer<'_, '_> {
                         .child(
                             Label::new(item.value.clone())
                                 .min_w_0()
+                                .font_features(tabular_numbers())
                                 .when(item.mono == Some(true), |text| {
                                     text.font_family(theme.mono_font_family.clone())
                                 })
@@ -3170,8 +3329,8 @@ impl PluginRenderer<'_, '_> {
                 .min_w_0()
                 .gap_1p5()
                 .p_2()
-                .rounded_md()
-                .bg(theme.muted)
+                .rounded(RADIUS_CONTROL)
+                .bg(Palette::current(self.cx).md_code_bg)
                 .children(language.as_ref().map(|language| {
                     Label::new(language.clone())
                         .text_xs()
@@ -3582,28 +3741,29 @@ impl PluginRenderer<'_, '_> {
                     .iter()
                     .position(|option| Some(&option.value) == selected.as_ref());
                 let choose = Rc::new(choose);
-                let theme = self.cx.theme();
-                let active_border = theme.tab_active.blend(theme.tab_foreground.opacity(0.8));
+                let active_border = palette.segment_border();
                 let full_width = *full_width == Some(true);
-                base::Tabs::new(path)
+                let slider = motion::SegmentSlider::new(
+                    (ElementId::from("plugin-segments"), path.clone()),
+                    selected_index.is_some(),
+                    self.window,
+                    self.cx,
+                );
+                palette
+                    .segmented_track(slider.track(base::Tabs::new(path), palette))
                     .debug_selector(|| "plugin-node:segmented".into())
                     .flex()
                     .flex_row_dir(self.cx)
                     .gap(px(2.))
                     .min_w_0()
                     .max_w_full()
-                    .p(px(2.))
-                    .rounded_md()
-                    .bg(theme.tab_bar_segmented)
-                    .border_1()
-                    .border_color(palette.hairline)
                     .when(full_width, |el| el.w_full())
                     .when(!full_width, |el| el.flex_shrink_0().overflow_x_scroll())
                     .children(options.iter().enumerate().map(|(index, option)| {
                         let choose = choose.clone();
                         let value = option.value.clone();
                         let active = selected_index == Some(index);
-                        base::Tab::new(("segment", index))
+                        let tab = base::Tab::new(("segment", index))
                             .debug_selector(move || format!("plugin-segment:{index}"))
                             .selected(active)
                             .accessibility_label(option.label.clone())
@@ -3613,29 +3773,30 @@ impl PluginRenderer<'_, '_> {
                             .min_w_0()
                             .when(full_width, |tab| tab.flex_1())
                             .when(!full_width, |tab| tab.flex_shrink_0())
-                            .rounded(px(5.))
+                            .rounded(RADIUS_CONTROL)
                             .border_1()
                             .border_color(transparent_black())
                             .focus_visible(|style| style.border_color(palette.accent))
                             .text_sm()
-                            .text_color(theme.tab_foreground)
+                            .text_color(palette.text_secondary)
                             .styles(|styles| {
                                 styles.selected(|style| {
-                                    style
-                                        .bg(theme.tab_active)
-                                        .border_color(active_border)
-                                        .text_color(theme.tab_active_foreground)
+                                    style.text_color(palette.text_primary).when(
+                                        !slider.paints_selection(),
+                                        |style| {
+                                            style.bg(palette.surface_bg).border_color(active_border)
+                                        },
+                                    )
                                 })
                             })
                             .when(!active, |tab| {
                                 tab.hover(|style| {
-                                    style
-                                        .bg(palette.hover())
-                                        .text_color(theme.tab_active_foreground)
+                                    style.bg(palette.hover()).text_color(palette.text_primary)
                                 })
                             })
                             .child(div().min_w_0().truncate().child(option.label.clone()))
-                            .on_click(move |_, _, cx| choose(&value, cx))
+                            .on_click(move |_, _, cx| choose(&value, cx));
+                        slider.segment(tab, active)
                     }))
                     .into_any_element()
             }
@@ -3740,6 +3901,7 @@ impl PluginRenderer<'_, '_> {
                     cx,
                 );
             },
+            self.window,
             self.cx,
         )
     }
@@ -3769,15 +3931,27 @@ impl PluginRenderer<'_, '_> {
             }));
         let tab = &tabs[active];
         let tab_path = format!("{path}/tab:{}:{}", tab.id.len(), tab.id);
+        let content =
+            v_flex()
+                .w_full()
+                .gap_2()
+                .children(tab.children.iter().enumerate().map(|(index, child)| {
+                    self.node(child, format!("{tab_path}/{index}").into(), false)
+                }));
         v_flex()
             .id(path)
             .min_w_0()
             .w_full()
             .gap_2()
             .child(bar)
-            .children(tab.children.iter().enumerate().map(|(index, child)| {
-                self.node(child, format!("{tab_path}/{index}").into(), false)
-            }))
+            .child(motion::enter(
+                content,
+                SharedString::from(tab_path),
+                motion::HOVER,
+                point(px(0.), px(0.)),
+                false,
+                self.cx,
+            ))
             .into_any_element()
     }
 
@@ -3882,6 +4056,67 @@ impl PluginRenderer<'_, '_> {
     }
 }
 
+struct PluginSurfaceTree {
+    id: ElementId,
+    child: AnyElement,
+}
+
+impl IntoElement for PluginSurfaceTree {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for PluginSurfaceTree {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
 fn plugin_dropdown(
     button: Button,
     options: Vec<SelectOption>,
@@ -3933,25 +4168,21 @@ fn spacing_px(size: Option<&str>, default: f32) -> Pixels {
     })
 }
 
-fn radius_px(radius: Option<&str>, default: f32) -> Pixels {
-    px(match radius {
-        Some("none") => 0.,
-        Some("sm") => 6.,
-        Some("md") => 8.,
-        Some("lg") => 10.,
-        Some("full") => 999.,
+fn radius_px(radius: Option<&str>, default: Pixels) -> Pixels {
+    match radius {
+        Some("none") => px(0.),
+        Some("sm") => RADIUS_MICRO,
+        Some("md") => RADIUS_CONTROL,
+        Some("lg") => RADIUS_CARD,
+        Some("full") => px(999.),
         _ => default,
-    })
+    }
 }
 
 fn surface_color(surface: Option<&str>, palette: Palette) -> Option<Hsla> {
     match surface {
         Some("canvas") => Some(palette.canvas_bg),
-        Some("lane") => Some(if palette.is_dark {
-            rgb(0x1B1C22).into()
-        } else {
-            palette.soft_bg
-        }),
+        Some("lane") => Some(palette.soft_bg),
         Some("surface") => Some(palette.surface_bg),
         Some("inset") => Some(palette.inset_bg),
         Some("accent") => Some(palette.accent.opacity(0.14)),
@@ -3991,7 +4222,7 @@ pub(in crate::ui) fn tone_color(tone: Option<&str>, cx: &App) -> Option<Hsla> {
         Some("accent") => Some(palette.accent),
         Some("info") => Some(palette.tool_verb),
         Some("muted") => Some(palette.text_secondary),
-        Some("on_primary") => Some(rgb(if palette.is_dark { 0xF3F6FF } else { 0xFFFFFF }).into()),
+        Some("on_primary") => Some(palette.accent_foreground),
         Some("success") => Some(palette.status_ok),
         Some("warning") => Some(palette.status_warning),
         Some("danger") => Some(palette.status_error),
@@ -4065,7 +4296,7 @@ fn render_table(
                             }
                         })
                     })
-                    .child(Label::new(text).truncate())
+                    .child(Label::new(text).font_features(tabular_numbers()).truncate())
             }))
     };
     v_flex()
@@ -4073,7 +4304,7 @@ fn render_table(
         .w_full()
         .min_w_0()
         .text_xs()
-        .rounded_md()
+        .rounded(RADIUS_CONTROL)
         .border_1()
         .border_color(theme.border)
         .overflow_x_scroll()
@@ -4115,7 +4346,7 @@ fn render_logs(
         .max_h(px(156.))
         .gap_1()
         .p_2()
-        .rounded_md()
+        .rounded(RADIUS_CONTROL)
         .bg(theme.muted)
         .overflow_y_scroll()
         .text_xs()

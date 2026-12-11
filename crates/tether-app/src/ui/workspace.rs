@@ -17,7 +17,13 @@ use tether_core::{AccessMode, Workspace, WorkspaceGroup};
 
 use crate::icons::AppIcon;
 
-use super::{icon_button, palette::Palette, status_dot, toast::ToastKind, TetherWindow, View};
+use super::{
+    icon_button,
+    palette::{Palette, RADIUS_CARD, RADIUS_CONTROL},
+    status_dot,
+    toast::ToastKind,
+    TetherWindow, View,
+};
 
 pub(super) enum WorkspaceGroupEdit {
     Create,
@@ -79,7 +85,7 @@ impl Render for WorkspaceDragPreview {
             .gap_2()
             .px_2()
             .py_1()
-            .rounded(px(8.))
+            .rounded(RADIUS_CARD)
             .bg(palette.surface_bg)
             .border_1()
             .border_color(palette.control_border)
@@ -134,11 +140,13 @@ impl TetherWindow {
         let palette = Palette::current(cx);
         let id = group.id.clone();
         let name = group.name.clone();
-        let (state, chevron) = if collapsed {
-            ("已折叠", AppIcon::ChevronRight)
-        } else {
-            ("已展开", AppIcon::ChevronDown)
-        };
+        let state = if collapsed { "已折叠" } else { "已展开" };
+        let chevron = super::motion::chevron(
+            SharedString::from(format!("workspace-chevron:{id}")),
+            !collapsed,
+            window,
+            cx,
+        );
         let row_id = SharedString::from(format!("workspace-group-header:{id}"));
         let hovered = window.use_keyed_state(
             SharedString::from(format!("workspace-group-hover:{id}")),
@@ -156,7 +164,7 @@ impl TetherWindow {
             .relative()
             .w_full()
             .h(px(28.))
-            .rounded(px(7.))
+            .rounded(RADIUS_CONTROL)
             .border_1()
             .border_color(transparent_black())
             .on_hover(move |next, _, cx| {
@@ -223,10 +231,10 @@ impl TetherWindow {
                             .w_full()
                             .min_w_0()
                             .gap(px(6.))
-                            .child(Icon::new(chevron).size(px(11.)).flex_shrink_0())
+                            .child(chevron.size(px(11.)).flex_shrink_0())
                             .child(
                                 Label::new(name)
-                                    .text_size(px(12.))
+                                    .text_size(px(13.5))
                                     .font_semibold()
                                     .truncate(),
                             ),
@@ -467,7 +475,7 @@ impl TetherWindow {
             .mt_2()
             .h(px(26.))
             .justify_center()
-            .rounded(px(6.))
+            .rounded(RADIUS_CONTROL)
             .border_1()
             .border_color(palette.control_border)
             .child(
@@ -588,11 +596,13 @@ impl TetherWindow {
         let draggable = self.runtime.is_some();
         let workspace_drop = self.is_sidebar_dragging(SidebarDragKind::Workspace, cx);
         let drag_view = cx.weak_entity();
-        let (state, chevron) = if collapsed {
-            ("已折叠", AppIcon::ChevronRight)
-        } else {
-            ("已展开", AppIcon::ChevronDown)
-        };
+        let state = if collapsed { "已折叠" } else { "已展开" };
+        let chevron = super::motion::chevron(
+            SharedString::from(format!("workspace-chevron:{id}")),
+            !collapsed,
+            window,
+            cx,
+        );
         let label = match activity {
             Some((status, _)) => format!("{}，{state}，{status}", workspace.name),
             None => format!("{}，{state}", workspace.name),
@@ -601,7 +611,7 @@ impl TetherWindow {
             .id("workspace-header")
             .debug_selector(|| format!("workspace-header:{id}"))
             .w_full()
-            .h(px(24.))
+            .h(px(28.))
             .gap(px(2.))
             .relative()
             .on_hover(move |next, _, cx| {
@@ -659,14 +669,15 @@ impl TetherWindow {
                             .w_full()
                             .min_w_0()
                             .gap(px(6.))
-                            .child(Icon::new(chevron).size(px(11.)).flex_shrink_0())
+                            .child(chevron.size(px(11.)).flex_shrink_0())
                             .child(
                                 Label::new(workspace.name.clone())
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(11.5))
-                                    .line_height(px(16.))
+                                    .text_size(px(13.5))
+                                    .line_height(px(18.))
+                                    .text_color(palette.text_primary)
                                     .font_semibold(),
                             )
                             .children(activity.map(|(_, color)| {

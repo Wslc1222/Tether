@@ -36,7 +36,7 @@ use tether_plugins::{PluginWebViewEvent, RpcError};
 #[cfg(not(test))]
 use crate::webview::WebView;
 use crate::{
-    ui::palette::Palette,
+    ui::palette::{Palette, CRISP_WEB_CSS},
     webview::{appkit_frame, install_webview_key_equivalent_guard},
 };
 
@@ -279,7 +279,10 @@ impl PluginWebViewHost {
             };
             native.load(&url, generation, palette);
         } else if state.document.is_some()
-            && native.dark.replace(Some(palette.is_dark)) != Some(palette.is_dark)
+            && native
+                .appearance
+                .replace(Some((palette.is_dark, palette.reduce_motion)))
+                != Some((palette.is_dark, palette.reduce_motion))
         {
             state.deliver(json!({ "theme": theme(palette) }));
         }
@@ -336,7 +339,7 @@ struct Native {
     controller: Retained<WKUserContentController>,
     _delegate: Retained<Delegate>,
     generation: Cell<Option<u64>>,
-    dark: Cell<Option<bool>>,
+    appearance: Cell<Option<(bool, bool)>>,
 }
 
 impl Native {
@@ -408,14 +411,15 @@ impl Native {
                 controller,
                 _delegate: delegate,
                 generation: Cell::new(None),
-                dark: Cell::new(None),
+                appearance: Cell::new(None),
             })
         }
     }
 
     fn load(&self, url: &NSURL, generation: u64, palette: Palette) {
         self.generation.set(Some(generation));
-        self.dark.set(Some(palette.is_dark));
+        self.appearance
+            .set(Some((palette.is_dark, palette.reduce_motion)));
         let source = NSString::from_str(&format!(
             "(() => {{ const generation = '{generation}'; const initialTheme = {}; {}\n }})();",
             script_json(&theme(palette)),
@@ -748,7 +752,7 @@ define_class!(
             let (id, request) = match message.request {
                 MessageKind::Hello => {
                     native.view.setHidden(state.occluded);
-                    native.dark.set(None);
+                    native.appearance.set(None);
                     state.document = Some(message.page);
                     state.flush_loading_events();
                     if let Some(redraw) = &state.redraw {
@@ -965,7 +969,18 @@ fn theme(palette: Palette) -> Value {
     let tokens = css
         .split_once('}')
         .map_or(css.as_str(), |(tokens, _)| tokens);
-    json!({ "theme": mode, "css": format!("{}}}", tokens.replace("--", "--tether-")) })
+    let css = format!(
+        "{}}}{CRISP_WEB_CSS}",
+        tokens
+            .replace("--", "--tether-")
+            .replace("--tether-tether-", "--tether-")
+    );
+    json!({
+        "theme": mode,
+        "css": css,
+        "motion_mode": tether_plugins::PluginMotionMode::from_reduced(palette.reduce_motion),
+        "reduce_motion": palette.reduce_motion,
+    })
 }
 
 #[cfg(test)]
@@ -1418,6 +1433,34 @@ window.addEventListener("themechange", ({detail}) => window.themeChanges.push(de
         assert_eq!(
             evaluate_editor_script(&view, "JSON.stringify(window.themeChanges)"),
             r#"["light"]"#
+        );
+        evaluate_editor_script(&view,
+            "window.motionChanges = []; window.addEventListener('motionchange', event => motionChanges.push(event.detail)); 'ready';");
+        crate::webview::tests::install_motion_style_fixture(&view);
+        crate::webview::tests::assert_web_motion_style(&view, false);
+        let mut crisp = Palette::new(false);
+        crisp.reduce_motion = true;
+        PluginWebViewHost::paint(
+            &host,
+            gpui.clone(),
+            Bounds::new(point(px(10.), px(20.)), size(px(400.), px(280.))),
+            crisp,
+            false,
+            dispatch.clone(),
+            Rc::new(|| {}),
+        );
+        crate::webview::tests::assert_web_motion_style(&view, true);
+        let motion = evaluate_editor_script(
+            &view,
+            r#"JSON.stringify([
+            document.documentElement.dataset.motion,
+            getComputedStyle(document.documentElement).getPropertyValue("--tether-duration-normal"),
+            motionChanges
+        ])"#,
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&motion).unwrap(),
+            json!(["crisp", "0ms", [{"motion_mode":"crisp","reduce_motion":true}]]),
         );
         window.close();
     }

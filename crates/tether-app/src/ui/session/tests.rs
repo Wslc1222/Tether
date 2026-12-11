@@ -80,6 +80,7 @@ impl AgentRunner for FollowUpTestRunner {
 fn running_composer_supports_default_and_alternate_actions_and_removes_queue_items(
     cx: &mut TestAppContext,
 ) {
+    cx.update(|cx| cx.set_reduce_motion(true));
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let directory = tempfile::tempdir().unwrap();
     let workspace = runtime
@@ -758,10 +759,10 @@ fn sidebar_workspace_spacing_and_session_content_are_consistent(cx: &mut TestApp
         let content = visual.debug_bounds(content_selector).unwrap();
         let icons = visual.debug_bounds(icons_selector).unwrap();
         let title = visual.debug_bounds(title_selector).unwrap();
-        assert_eq!(header.size.height, px(24.), "{header_selector}");
+        assert_eq!(header.size.height, px(28.), "{header_selector}");
         assert_eq!(row.size.height, px(32.), "{row_selector}");
         assert_eq!(row.top() - header.bottom(), px(2.), "{row_selector}");
-        assert_eq!(row.left() - header.left(), px(10.), "{row_selector}");
+        assert_eq!(row.left() - header.left(), px(14.), "{row_selector}");
         assert_eq!(row.right(), header.right(), "{row_selector}");
         assert_eq!(content.size.height, px(17.), "{content_selector}");
         assert_eq!(content.center().y, row.center().y, "{content_selector}");
@@ -3428,6 +3429,7 @@ impl AgentRunner for ApprovalTestRunner {
 fn approval_card_replies_to_runner_and_background_notification_opens_the_session(
     cx: &mut TestAppContext,
 ) {
+    cx.update(|cx| cx.set_reduce_motion(true));
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let folder = tempfile::tempdir().unwrap();
     let workspace = runtime

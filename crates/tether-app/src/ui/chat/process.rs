@@ -5,7 +5,7 @@ use gpui_kit::{
     base::{
         animation::cubic_bezier,
         h_flex,
-        motion::{transition, MotionReveal, Transition},
+        motion::{transition, Transition},
         v_flex,
     },
     component::{button::Button, label::Label, ActiveTheme, Disableable, Icon},
@@ -17,7 +17,7 @@ use tether_plugins::ui::{ChatProcessGroup, ChatProcessItem};
 
 use crate::icons::AppIcon;
 
-use super::super::{motion::quiet_button, Palette, TetherWindow};
+use super::super::{motion::quiet_button, palette::RADIUS_CONTROL, Palette, TetherWindow};
 
 type Toggle = Rc<dyn Fn(&str, &mut App)>;
 
@@ -95,7 +95,7 @@ pub(in crate::ui) fn render_events(
     let steps = run.steps();
     if let [step] = steps.as_slice() {
         if step.tool.is_none() {
-            return process_item(step, live, at_tail, false, state, window, cx);
+            return process_item(step, live, at_tail, state, window, cx);
         }
     }
     process_group(&run.events[0].id, &steps, live, at_tail, state, window, cx)
@@ -156,19 +156,33 @@ fn process_group(
     let palette = Palette::current(cx);
     let key = format!("process-group:{id}");
     let expanded = (state.expanded)(&key);
+    let progress = transition(
+        format!("group-reveal/{}{key}", state.scope),
+        if expanded { 1. } else { 0. },
+        Transition::new(cx.theme().motion_tokens().duration_normal)
+            .easing(cx.theme().motion_tokens().easing_move.clone()),
+        window,
+        cx,
+    );
+    let chevron = super::super::motion::chevron(
+        SharedString::from(format!("group-chevron/{}{key}", state.scope)),
+        expanded,
+        window,
+        cx,
+    );
     let total = steps.len();
     let (icon, title, running) = process_group_header(steps, live, at_tail);
     let (status, status_color) = if running {
         ("执行中", palette.accent)
     } else {
-        ("已完成", palette.status_ok)
+        ("已完成", palette.text_secondary)
     };
     let button = Button::new("toggle-process-group")
         .debug_selector(|| key.clone())
         .w_full()
         .h(px(27.))
         .px(px(3.))
-        .rounded(px(4.))
+        .rounded(RADIUS_CONTROL)
         .toggled(expanded)
         .accessibility_label(format!("{title}，{status}"))
         .child(
@@ -176,14 +190,10 @@ fn process_group(
                 .w_full()
                 .gap(px(7.))
                 .child(
-                    Icon::new(if expanded {
-                        AppIcon::ChevronDown
-                    } else {
-                        AppIcon::ChevronRight
-                    })
-                    .size(px(12.))
-                    .flex_shrink_0()
-                    .text_color(palette.text_secondary),
+                    chevron
+                        .size(px(12.))
+                        .flex_shrink_0()
+                        .text_color(palette.text_secondary),
                 )
                 .child(
                     Icon::new(icon)
@@ -224,22 +234,28 @@ fn process_group(
     v_flex()
         .id(SharedString::from(key))
         .child(button)
-        .when(expanded, |el| {
-            el.child(
+        .when(expanded || progress > 0., |el| {
+            el.child(super::super::motion::reveal(
+                "group-reveal",
+                progress,
                 v_flex()
                     .ml(px(20.))
                     .my_1()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(10.))
-                    .border_1()
+                    .pl_2()
+                    .gap(px(2.))
+                    .border_l_1()
                     .border_color(palette.hairline)
-                    .bg(palette.soft_bg)
                     .children(steps.iter().enumerate().map(|(index, event)| {
-                        let last = index + 1 == total;
-                        process_item(event, live, last && at_tail, !last, state, window, cx)
+                        process_item(
+                            event,
+                            live,
+                            index + 1 == total && at_tail,
+                            state,
+                            window,
+                            cx,
+                        )
                     })),
-            )
+            ))
         })
 }
 
@@ -247,7 +263,6 @@ fn process_item(
     step: &Step<'_>,
     live: bool,
     at_tail: bool,
-    border: bool,
     state: &DisclosureState<'_>,
     window: &mut Window,
     cx: &mut Context<TetherWindow>,
@@ -268,7 +283,6 @@ fn process_item(
                 },
                 palette.text_secondary,
             ),
-            border,
         },
         Some((name, ok)) => Disclosure {
             icon: AppIcon::Wrench,
@@ -283,7 +297,6 @@ fn process_item(
                 None if live => ("执行中", palette.accent),
                 None => ("已结束", palette.text_secondary),
             },
-            border,
         },
     };
     div()
@@ -319,7 +332,7 @@ fn disclosure_row(
         .w_full()
         .h(px(27.))
         .px(px(3.))
-        .rounded(px(4.))
+        .rounded(RADIUS_CONTROL)
         .toggled(expanded)
         .disabled(!has_detail)
         .accessibility_label(label)
@@ -395,7 +408,7 @@ fn disclosure_row(
     v_flex()
         .child(button)
         .when(expanded || progress > 0., |el| {
-            el.child(MotionReveal::new(
+            el.child(super::super::motion::reveal(
                 "details-reveal",
                 progress,
                 Label::new(disclosure.detail.to_owned())
@@ -408,12 +421,8 @@ fn disclosure_row(
                     .text_size(px(12.))
                     .line_height(px(18.))
                     .text_color(palette.text_secondary)
-                    .opacity(progress)
-                    .into_any_element(),
+                    .opacity(progress),
             ))
-        })
-        .when(disclosure.border, |el| {
-            el.border_b_1().border_color(palette.hairline)
         })
 }
 struct Disclosure<'a> {
@@ -422,7 +431,6 @@ struct Disclosure<'a> {
     tool_name: Option<&'a str>,
     detail: &'a str,
     status: (&'static str, Hsla),
-    border: bool,
 }
 
 fn process_group_header(steps: &[Step<'_>], live: bool, at_tail: bool) -> (AppIcon, String, bool) {

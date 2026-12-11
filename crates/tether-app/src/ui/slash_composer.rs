@@ -10,7 +10,10 @@ use tether_core::{slash_completion_range, RunnerSlashCommand, RunnerSlashCommand
 
 use crate::icons::AppIcon;
 
-use super::{palette::Palette, TetherWindow};
+use super::{
+    palette::{Palette, RADIUS_CARD, RADIUS_CONTROL},
+    TetherWindow,
+};
 
 #[derive(PartialEq, Eq, Clone)]
 struct CatalogKey {
@@ -272,11 +275,10 @@ impl TetherWindow {
             .max_h(max_height)
             .overflow_y_scroll()
             .track_scroll(&composer.scroll)
-            .rounded(px(10.))
+            .rounded(RADIUS_CARD)
             .border_1()
             .border_color(palette.control_border)
             .bg(palette.surface_bg)
-            .shadow_md()
             .occlude()
             .p(px(4.));
         if matches.is_empty() {
@@ -305,7 +307,7 @@ impl TetherWindow {
                     .flex_shrink_0()
                     .gap(px(8.))
                     .px(px(8.))
-                    .rounded(px(5.))
+                    .rounded(RADIUS_CONTROL)
                     .cursor_pointer()
                     .when(index == composer.selected, |row| {
                         row.bg(palette.selection())
@@ -356,7 +358,14 @@ impl TetherWindow {
                 .mb(px(6.))
                 .max_w(px(super::READING_WIDTH))
                 .mx_auto()
-                .child(list),
+                .child(super::motion::enter(
+                    list,
+                    "slash-popup-entrance",
+                    std::time::Duration::from_millis(140),
+                    point(px(0.), px(6.)),
+                    true,
+                    cx,
+                )),
         ))
     }
 }

@@ -7,8 +7,8 @@ use crate::{
     rpc::{RpcClient, RpcError, RpcFrame},
     settings::{visible_settings, PluginSettingsError, PluginSettingsStore, Settings},
     ui::{BadgeState, PluginSlot, RichBlockOutput, StatusItem, UiNode},
-    ActivationMode, PluginAppState, PluginDiscoveryIssue, PluginManifest, PluginSessionSummary,
-    PROTOCOL_VERSION,
+    ActivationMode, PluginAppState, PluginDiscoveryIssue, PluginManifest, PluginMotionMode,
+    PluginSessionSummary, PROTOCOL_VERSION,
 };
 use process::{
     dispatch_shared, parse, webview_message_payload, PluginChild, RpcDispatcher, SubscribeParams,
@@ -121,6 +121,7 @@ pub struct PluginHost {
     issues: Vec<PluginDiscoveryIssue>,
     settings: Arc<PluginSettingsStore>,
     app: Mutex<PluginAppState>,
+    motion_mode: Mutex<PluginMotionMode>,
     events: broadcast::Sender<PluginHostEvent>,
     webviews: Arc<WebViewEvents>,
 }
@@ -215,6 +216,7 @@ impl PluginHost {
             issues,
             settings: Arc::new(settings),
             app: Mutex::default(),
+            motion_mode: Mutex::default(),
             events,
             webviews: Arc::new(WebViewEvents {
                 active: Mutex::default(),
@@ -587,6 +589,18 @@ impl PluginHost {
         if *previous != app {
             self.broadcast_topic(&[], "app.changed", || json!({ "app": app }));
             *previous = app;
+        }
+    }
+
+    pub fn push_motion_mode(&self, mode: PluginMotionMode) {
+        let mut previous = self.motion_mode.lock().unwrap();
+        if *previous != mode {
+            self.broadcast_topic(
+                &["motion"],
+                "app.motion_changed",
+                || json!({"motion_mode": mode, "reduce_motion": mode == PluginMotionMode::Crisp}),
+            );
+            *previous = mode;
         }
     }
 
@@ -1242,8 +1256,9 @@ impl WebViewEvents {
 
 fn subscribes_any(subscriptions: &BTreeSet<String>, topics: &[&str]) -> bool {
     topics.is_empty()
-        || subscriptions.contains("*")
-        || topics.iter().any(|topic| subscriptions.contains(*topic))
+        || topics.iter().any(|topic| {
+            subscriptions.contains(*topic) || (*topic != "motion" && subscriptions.contains("*"))
+        })
 }
 
 impl PluginView {

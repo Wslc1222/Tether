@@ -36,7 +36,7 @@ def _detail_text(raw: str) -> str:
 def build_identity_prompt(
     group: dict[str, Any], member: dict[str, Any], members: list[dict[str, Any]],
     runners: dict[str, dict] | None = None, sessions: dict[str, dict] | None = None,
-    instance_slot: int | None = None,
+    instance_slot: int | None = None, *, topic: dict | None = None,
 ) -> str:
     group_id = group.get("id")
     group_tag = f"{group['name']} | `group_id={group_id}`" if group_id else group["name"]
@@ -44,11 +44,17 @@ def build_identity_prompt(
     identity = f"[群聊：{group_tag}] 你是「{name}」。"
     if instance_slot is not None:
         identity = f"[群聊：{group_tag}] 你是「{name}-{instance_slot}」（角色模板：{name}）。"
+    topic_hint = ""
+    if topic:
+        topic_hint = f"`topic_id={topic['id']}`"
+        if topic["title_custom"]:
+            topic_hint = f"{topic['title']} | {topic_hint}"
     details = [
+        ("话题", topic_hint),
         ("群简介", group["description"]),
         ("角色", member["role_prompt"]),
         ("限制", "本次只读，不修改工作区文件。" if member["permission_mode"] == "read_only" else ""),
-        ("交接摘要", group["summary"]),
+        ("交接摘要", group["summary"].encode("utf-8")[:12_000].decode("utf-8", errors="ignore")),
     ]
     sections = [" ".join(identity.split())]
     info = []
@@ -90,6 +96,8 @@ def build_identity_prompt(
         "停止单个成员或槽位用 `stop_member`。",
         "- 查群历史用 `mcp-cli -c \"$TETHER_MCP_CONFIG\"`（`tether`）。",
     ])
+    if topic:
+        rules.append("- 通过 MCP 调用群聊工具时请显式传入当前 `topic_id`（工具支持该参数时）。")
     sections.append("#### 规则\n\n" + "\n".join(rules))
     return "\n\n".join(sections)
 

@@ -479,7 +479,7 @@ impl TetherWindow {
         };
         settings_card(palette)
             .w_full()
-            .child(Label::new("大脑桥接").text_size(px(18.)).font_semibold())
+            .child(Label::new("大脑桥接").text_size(px(20.)).font_semibold())
             .children(
                 notice.map(|(message, color)| Label::new(message).text_sm().text_color(color)),
             )
@@ -529,7 +529,6 @@ impl TetherWindow {
             .gap(px(12.))
             .child(
                 v_flex()
-                    .mt_2()
                     .gap(px(6.))
                     .child(
                         h_flex()
@@ -558,7 +557,8 @@ impl TetherWindow {
                             .outline()
                             .w_full()
                             .h(px(36.))
-                            .bg(palette.canvas_bg)
+                            .bg(palette.soft_bg)
+                            .border_color(palette.hairline)
                             .accessibility_label(format!("大脑，{display_name}"))
                             .child(
                                 h_flex()

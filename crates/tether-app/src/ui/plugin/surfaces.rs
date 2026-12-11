@@ -5,7 +5,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         label::Label,
         tooltip::Tooltip,
-        Icon, Selectable,
+        ActiveTheme, Icon, Selectable,
     },
     *,
 };
@@ -19,7 +19,12 @@ use super::{
 };
 use crate::{
     icons::AppIcon,
-    ui::{palette::Palette, View, CHROME_TOP, RAIL_WIDTH, SIDEBAR_WIDTH},
+    ui::{
+        palette::{
+            tabular_numbers, Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_DIALOG, RADIUS_MICRO,
+        },
+        View, CHROME_TOP, RAIL_WIDTH, SIDEBAR_WIDTH,
+    },
 };
 #[cfg(target_os = "macos")]
 use crate::{
@@ -212,7 +217,7 @@ impl TetherWindow {
                                 .px_2()
                                 .min_w_0()
                                 .max_w_full()
-                                .rounded(px(6.))
+                                .rounded(RADIUS_CONTROL)
                                 .bg(background)
                                 .text_color(foreground)
                                 .tooltip(tooltip)
@@ -240,7 +245,7 @@ impl TetherWindow {
                                 .px_2()
                                 .min_w_0()
                                 .max_w_full()
-                                .rounded(px(6.))
+                                .rounded(RADIUS_CONTROL)
                                 .bg(background)
                                 .text_color(foreground)
                                 .tooltip(move |window, cx| {
@@ -368,10 +373,14 @@ impl TetherWindow {
     }
 
     pub(in crate::ui) fn close_plugin_popover(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.plugins.popover.take().is_none() {
+        let Some(popover) = self.plugins.popover.take() else {
             return false;
+        };
+        if cx.reduce_motion() || popover.docked {
+            self.set_overlay_open("plugin-popover", false, cx);
+        } else {
+            self.plugins.exiting_popover = Some((popover, self.view.clone()));
         }
-        self.set_overlay_open("plugin-popover", false, cx);
         cx.notify();
         true
     }
@@ -381,7 +390,35 @@ impl TetherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Deferred> {
-        let modal = self.plugins.modal.as_ref()?;
+        let live = self.plugins.modal.is_some();
+        let sample = super::motion::presence(
+            "plugin-modal-layer",
+            live,
+            cx.theme().motion_tokens().duration_normal,
+            window,
+            cx,
+        );
+        if !sample.should_render() {
+            if let Some(modal) = self
+                .plugins
+                .exiting_modal
+                .take()
+                .filter(|modal| modal.focus.is_focused(window))
+            {
+                super::rpc::restore_focus(modal.return_focus, window, cx);
+            }
+            self.set_overlay_open("plugin-modal", false, cx);
+            return None;
+        }
+        if live {
+            self.plugins.exiting_modal = None;
+        }
+        let modal = self
+            .plugins
+            .modal
+            .as_ref()
+            .or(self.plugins.exiting_modal.as_ref())?;
+        let progress = sample.progress;
         let viewport = window.viewport_size();
         let width = match modal.size {
             ModalSize::Sm => 420.,
@@ -390,7 +427,8 @@ impl TetherWindow {
         };
         let palette = Palette::current(cx);
         let workspace = self.plugin_markdown_workspace();
-        let dismiss_on_backdrop = self.plugins.dialog.is_none()
+        let dismiss_on_backdrop = live
+            && self.plugins.dialog.is_none()
             && self.model_picker.is_none()
             && !self.plugin_slot_menu_open(PluginSlot::Modal, &modal.plugin_id);
         let card = self.plugins.cards.get_mut(&modal.plugin_id)?;
@@ -419,7 +457,7 @@ impl TetherWindow {
                             .absolute()
                             .inset_0()
                             .occlude()
-                            .bg(black().opacity(0.35))
+                            .bg(black().opacity(0.35 * progress))
                             .when(dismiss_on_backdrop, |el| {
                                 el.on_mouse_down(
                                     MouseButton::Left,
@@ -431,65 +469,80 @@ impl TetherWindow {
                             }),
                     )
                     .child(
-                        v_flex()
-                            .id("plugin-modal")
-                            .debug_selector(|| "plugin-modal".into())
-                            .role(Role::Dialog)
-                            .aria_label(modal.title.clone())
-                            .w(px(width))
-                            .max_w_full()
-                            .max_h(viewport.height * 0.82)
-                            .overflow_hidden()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(palette.control_border)
-                            .bg(palette.surface_bg)
-                            .shadow_lg()
-                            .occlude()
-                            .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .gap_2()
-                                    .px_4()
-                                    .py_2()
-                                    .border_b_1()
-                                    .border_color(palette.hairline)
-                                    .child(
-                                        Label::new(modal.title.clone())
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_semibold(),
-                                    )
-                                    .child(
-                                        icon_button(
-                                            "close-plugin-modal",
-                                            AppIcon::Close,
-                                            "关闭弹窗",
-                                        )
-                                        .debug_selector(|| "close-plugin-modal".into())
+                        super::motion::moving_surface(
+                            v_flex()
+                                .id("plugin-modal")
+                                .debug_selector(|| "plugin-modal".into())
+                                .role(Role::Dialog)
+                                .aria_label(modal.title.clone())
+                                .w(px(width))
+                                .max_w_full()
+                                .max_h(viewport.height * 0.82)
+                                .overflow_hidden()
+                                .rounded(RADIUS_DIALOG)
+                                .border_1()
+                                .border_color(palette.hairline)
+                                .bg(palette.surface_bg)
+                                .relative()
+                                .top(px(12. * (1. - progress)))
+                                .occlude()
+                                .child(
+                                    h_flex()
                                         .flex_shrink_0()
-                                        .on_click(
-                                            cx.listener(|view, _, window, cx| {
-                                                view.close_plugin_modal(window, cx);
-                                            }),
+                                        .gap_2()
+                                        .px_4()
+                                        .py_2()
+                                        .border_b_1()
+                                        .border_color(palette.hairline)
+                                        .child(
+                                            Label::new(modal.title.clone())
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_semibold(),
+                                        )
+                                        .child(
+                                            icon_button(
+                                                "close-plugin-modal",
+                                                AppIcon::Close,
+                                                "关闭弹窗",
+                                            )
+                                            .debug_selector(|| "close-plugin-modal".into())
+                                            .flex_shrink_0()
+                                            .on_click(
+                                                cx.listener(|view, _, window, cx| {
+                                                    view.close_plugin_modal(window, cx);
+                                                }),
+                                            ),
                                         ),
-                                    ),
-                            )
-                            .child(
-                                v_flex()
-                                    .id(SharedString::from(format!(
-                                        "plugin-modal-body:{}",
-                                        modal.plugin_id
-                                    )))
-                                    .debug_selector(|| "plugin-modal-body".into())
-                                    .min_h_0()
-                                    .min_w_0()
-                                    .p_4()
-                                    .overflow_y_scroll()
-                                    .children(content),
-                            )
-                            .focus_trap("plugin-modal-focus", &modal.focus),
+                                )
+                                .child(
+                                    v_flex()
+                                        .id(SharedString::from(format!(
+                                            "plugin-modal-body:{}",
+                                            modal.plugin_id
+                                        )))
+                                        .debug_selector(|| "plugin-modal-body".into())
+                                        .min_h_0()
+                                        .min_w_0()
+                                        .p_4()
+                                        .overflow_y_scroll()
+                                        .children(content),
+                                ),
+                            progress,
+                        )
+                        .map(|layer| {
+                            if live {
+                                layer
+                                    .focus_trap("plugin-modal-focus", &modal.focus)
+                                    .into_any_element()
+                            } else {
+                                layer
+                                    .track_focus(&modal.focus)
+                                    .child(div().absolute().inset_0().occlude())
+                                    .into_any_element()
+                            }
+                        }),
                     ),
             )
             .with_priority(1),
@@ -503,8 +556,12 @@ impl TetherWindow {
     ) -> bool {
         if open {
             self.dismiss_plugin_popover(cx);
-        } else {
+            self.plugins.exiting_panel = None;
+        } else if cx.reduce_motion() {
             self.set_overlay_open("plugin-right-panel", false, cx);
+            self.plugins.exiting_panel = None;
+        } else if self.plugin_panel_open {
+            self.plugins.exiting_panel = self.plugins.panel_plugin.clone();
         }
         let changed = self.plugin_panel_open != open;
         self.plugin_panel_open = open;
@@ -573,19 +630,59 @@ impl TetherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(bool, Stateful<Div>)> {
-        let popover = self.plugins.popover.as_ref()?;
-        let plugin = popover.plugin_id.clone();
-        let action_id = popover.action_id.clone();
-        let width = self.plugins.cards.get(&plugin)?.popover_width();
-        let docked = self.popover_can_dock(window, width);
-        if popover.docked && !docked {
+        let live = self.plugins.popover.is_some();
+        if live {
+            self.plugins.exiting_popover = None;
+        }
+        let popover = self.plugins.popover.as_ref().or_else(|| {
+            self.plugins
+                .exiting_popover
+                .as_ref()
+                .map(|(popover, _)| popover)
+        });
+        let width = popover
+            .and_then(|popover| self.plugins.cards.get(&popover.plugin_id))
+            .map(PluginCard::popover_width);
+        let docked = live && width.is_some_and(|width| self.popover_can_dock(window, width));
+        if live && !docked && popover.is_some_and(|popover| popover.docked) {
             self.close_plugin_popover(cx);
             return None;
         }
-        self.plugins.popover.as_mut()?.docked = docked;
-        self.set_overlay_open("plugin-popover", !docked, cx);
+        let sample = super::motion::presence(
+            "plugin-popover-layer",
+            live && !docked,
+            if docked {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_millis(150)
+            },
+            window,
+            cx,
+        );
+        self.set_overlay_open("plugin-popover", sample.should_render() && !docked, cx);
+        if !live && !sample.should_render() {
+            self.plugins.exiting_popover = None;
+            return None;
+        }
+        let popover = self.plugins.popover.as_ref().or_else(|| {
+            self.plugins
+                .exiting_popover
+                .as_ref()
+                .map(|(popover, _)| popover)
+        })?;
+        let plugin = popover.plugin_id.clone();
+        let action_id = popover.action_id.clone();
+        let width = width?;
+        if let Some(popover) = self.plugins.popover.as_mut() {
+            popover.docked = docked;
+        }
 
-        let actions: Vec<_> = self.plugins.popover_actions(&self.view).collect();
+        let view = self
+            .plugins
+            .exiting_popover
+            .as_ref()
+            .map_or(&self.view, |(_, view)| view);
+        let actions: Vec<_> = self.plugins.popover_actions(view).collect();
         let Some(index) = actions
             .iter()
             .position(|(owner, action)| **owner == plugin && action.id == action_id)
@@ -642,6 +739,7 @@ impl TetherWindow {
             cx,
         );
         let top = px(CHROME_TOP + 6.);
+        let progress = if docked { 1. } else { sample.progress };
         let viewport = window.viewport_size();
         let (bottom_space, height_limit) = if docked { (16., 560.) } else { (56., 480.) };
         let height = (viewport.height - top - px(bottom_space))
@@ -655,29 +753,35 @@ impl TetherWindow {
             .w(width)
             .max_w((viewport.width - px(24.)).max(px(0.)))
             .max_h(height)
-            .rounded(px(12.))
+            .rounded(RADIUS_CARD)
             .border_1()
-            .border_color(palette.control_border)
+            .border_color(palette.hairline)
             .bg(palette.surface_bg)
             .when(docked, |card| card.shadow_sm())
             .when(!docked, |card| {
                 let viewport = Bounds::new(Point::default(), viewport);
-                card.absolute()
-                    .top(top)
-                    .right(px(12.))
-                    .shadow_lg()
-                    .occlude()
-                    .on_mouse_down_out(cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                        if viewport.contains(&event.position)
-                            && !triggers
-                                .borrow()
-                                .iter()
-                                .any(|bounds| bounds.contains(&event.position))
-                            && !view.plugin_slot_menu_open(PluginSlot::Popover, &plugin)
-                        {
-                            view.dismiss_plugin_popover(cx);
-                        }
-                    }))
+                super::motion::moving_surface(
+                    card.absolute()
+                        .top(top - px(8. * (1. - progress)))
+                        .right(px(12.))
+                        .occlude()
+                        .when(live, |card| {
+                            card.on_mouse_down_out(cx.listener(
+                                move |view, event: &MouseDownEvent, _, cx| {
+                                    if viewport.contains(&event.position)
+                                        && !triggers
+                                            .borrow()
+                                            .iter()
+                                            .any(|bounds| bounds.contains(&event.position))
+                                        && !view.plugin_slot_menu_open(PluginSlot::Popover, &plugin)
+                                    {
+                                        view.dismiss_plugin_popover(cx);
+                                    }
+                                },
+                            ))
+                        }),
+                    progress,
+                )
             })
             .child(
                 h_flex()
@@ -704,6 +808,7 @@ impl TetherWindow {
                                 .flex_shrink_0()
                                 .child(
                                     Label::new(format!("{}/{count}", index + 1))
+                                        .font_features(tabular_numbers())
                                         .text_xs()
                                         .text_color(palette.text_secondary),
                                 ),
@@ -719,9 +824,9 @@ impl TetherWindow {
                             })),
                     ),
             )
-            .child(
+            .child(super::motion::enter(
                 v_flex()
-                    .id(scroll_id)
+                    .id(scroll_id.clone())
                     .min_h_0()
                     .p_2p5()
                     .overflow_y_scroll()
@@ -731,7 +836,15 @@ impl TetherWindow {
                             .text_color(palette.text_secondary)
                             .into_any_element()
                     })),
-            );
+                (ElementId::from("popover-content"), scroll_id),
+                super::motion::HOVER,
+                point(px(0.), px(0.)),
+                false,
+                cx,
+            ))
+            .when(!live, |card| {
+                card.child(div().absolute().inset_0().occlude())
+            });
         Some((docked, card))
     }
 }
@@ -741,19 +854,21 @@ use tether_plugins::{BadgeState, RailEntrySpec, SidebarMode};
 
 fn badge(state: Option<&BadgeState>, cx: &App) -> Option<Div> {
     let state = state.filter(|state| !state.is_empty())?;
+    let palette = Palette::current(cx);
     Some(
         div()
             .absolute()
             .top_0()
             .right_0()
-            .rounded_full()
-            .bg(Palette::current(cx).unread_dot)
-            .text_color(gpui_kit::white())
-            .when(state.count == 0, |el| el.size(px(7.)))
+            .bg(palette.unread_dot)
+            .text_color(palette.accent_foreground)
+            .when(state.count == 0, |el| el.size(px(7.)).rounded_full())
             .when(state.count > 0, |el| {
-                el.px_1()
+                el.rounded(RADIUS_MICRO)
+                    .px_1()
                     .text_size(px(9.))
                     .line_height(px(12.))
+                    .font_features(tabular_numbers())
                     .child(state.count.to_string())
             }),
     )
@@ -1148,7 +1263,7 @@ impl TetherWindow {
                                 .flex_shrink_0()
                                 .items_center()
                                 .justify_center()
-                                .rounded(px(4.))
+                                .rounded(RADIUS_MICRO)
                                 .child(
                                     Icon::new(icon).size(px(13.)).text_color(
                                         tone_color(item.tone.as_deref(), cx)

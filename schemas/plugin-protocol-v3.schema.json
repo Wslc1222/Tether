@@ -473,6 +473,27 @@
       }
     },
     {
+      "if": {"required": ["method"], "properties": {"method": {"const": "app.set_motion_mode"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {"mode": {"enum": ["crisp", "lively"]}},
+            "additionalProperties": false,
+            "required": ["mode"]
+          }
+        }
+      }
+    },
+    {
+      "if": {"required": ["event"], "properties": {"event": {"const": "app.motion_changed"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {"params": {"$ref": "#/$defs/MotionState"}}
+      }
+    },
+    {
       "if": {
         "anyOf": [
           {"required": ["method"], "properties": {"method": {"const": "app.changed"}}},
@@ -1762,6 +1783,8 @@
           "type": "object",
           "properties": {
             "kind": {"const": "box"},
+            "enter": {"enum": ["none", "fade", "slide_up", null]},
+            "visible": {"type": ["boolean", "null"]},
             "height": {"type": ["number", "null"]},
             "tooltip": {"type": ["string", "null"]},
             "drag_type": {"type": ["string", "null"]},
@@ -1817,6 +1840,8 @@
           "type": "object",
           "properties": {
             "kind": {"const": "card"},
+            "enter": {"enum": ["none", "fade", "slide_up", null]},
+            "visible": {"type": ["boolean", "null"]},
             "height": {"type": ["number", "null"]},
             "tooltip": {"type": ["string", "null"]},
             "drag_type": {"type": ["string", "null"]},
@@ -1842,6 +1867,8 @@
           "type": "object",
           "properties": {
             "kind": {"const": "section"},
+            "enter": {"enum": ["none", "fade", "slide_up", null]},
+            "visible": {"type": ["boolean", "null"]},
             "title": {"type": "string"},
             "surface": {"type": ["string", "null"]},
             "icon": {"type": ["string", "null"]},
@@ -1901,6 +1928,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "text"},
+            "shimmer": {"type": ["boolean", "null"]},
             "max_lines": {"type": ["integer", "null"], "minimum": 0, "maximum": 255},
             "selectable": {"type": ["boolean", "null"]},
             "value": {"type": "string"},
@@ -1917,6 +1945,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "badge"},
+            "pulse": {"type": ["boolean", "null"]},
             "action_id": {"type": ["string", "null"]},
             "payload": {},
             "tooltip": {"type": ["string", "null"]},
@@ -1933,6 +1962,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "dot"},
+            "pulse": {"type": ["boolean", "null"]},
             "tone": {"type": ["string", "null"]},
             "size": {"type": ["number", "null"]},
             "key": {"type": ["string", "null"]}
@@ -1956,6 +1986,8 @@
           "type": "object",
           "properties": {
             "kind": {"const": "alert"},
+            "enter": {"enum": ["none", "fade", "slide_up", null]},
+            "visible": {"type": ["boolean", "null"]},
             "message": {"type": "string"},
             "title": {"type": ["string", "null"]},
             "tone": {"type": ["string", "null"]},
@@ -2032,6 +2064,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "progress"},
+            "variant": {"enum": ["bar", "circle", null]},
             "value": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"type": "null"}]},
             "label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "value_label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
@@ -2250,6 +2283,20 @@
           "additionalProperties": false,
           "required": ["kind", "action_id"]
         },
+        {"if": {"required": ["kind"], "properties": {"kind": {"const": "skeleton"}}}, "then": {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "skeleton"},
+            "key": {"type": ["string", "null"]},
+            "width": {"type": ["number", "null"]},
+            "height": {"type": ["number", "null"]},
+            "radius": {"type": ["number", "null"]},
+            "lines": {"type": ["integer", "null"], "minimum": 1, "maximum": 255},
+            "secondary": {"type": ["boolean", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind"]
+        }, "else": false},
         {"if": {"required": ["kind"], "properties": {"kind": {"const": "scroll"}}}, "then": {
           "type": "object",
           "properties": {
@@ -2712,6 +2759,37 @@
       "type": "object",
       "properties": {
         "theme": {"enum": ["light", "dark"]},
+        "active_session_id": {"type": ["string", "null"]},
+        "active_view": {"type": ["string", "null"]},
+        "active_workspace_id": {"type": ["string", "null"]}
+      },
+      "additionalProperties": false,
+      "required": ["theme"]
+    },
+    "MotionPreferencePair": {
+      "oneOf": [
+        {"properties": {"motion_mode": {"const": "crisp"}, "reduce_motion": {"const": true}}},
+        {"properties": {"motion_mode": {"const": "lively"}, "reduce_motion": {"const": false}}}
+      ],
+      "required": ["motion_mode", "reduce_motion"]
+    },
+    "MotionState": {
+      "$ref": "#/$defs/MotionPreferencePair",
+      "type": "object",
+      "properties": {
+        "motion_mode": {"enum": ["crisp", "lively"]},
+        "reduce_motion": {"type": "boolean"}
+      },
+      "additionalProperties": false,
+      "required": ["motion_mode", "reduce_motion"]
+    },
+    "AppStateResult": {
+      "$ref": "#/$defs/MotionPreferencePair",
+      "type": "object",
+      "properties": {
+        "theme": {"enum": ["light", "dark"]},
+        "motion_mode": {"enum": ["crisp", "lively"]},
+        "reduce_motion": {"type": "boolean"},
         "active_session_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "active_view": {"type": ["string", "null"]},
         "active_workspace_id": {"type": ["string", "null"]},
@@ -2752,7 +2830,7 @@
         }
       },
       "additionalProperties": false,
-      "required": ["theme"]
+      "required": ["theme", "motion_mode", "reduce_motion"]
     },
     "SessionEventsPage": {
       "type": "object",

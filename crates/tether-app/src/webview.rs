@@ -1431,6 +1431,52 @@ pub(crate) mod tests {
             .unwrap_or_else(|error| panic!("执行 {script:?} 失败：{error}"))
     }
 
+    pub(crate) fn install_motion_style_fixture(view: &WKWebView) {
+        evaluate_editor_script(
+            view,
+            r#"
+            const style = document.createElement('style');
+            style.textContent = [
+                '@keyframes tetherTestPulse { from { opacity: .9; } to { opacity: 1; } }',
+                'html, html::before, html::after, #tether-motion-fixture, #tether-motion-fixture::before, #tether-motion-fixture::after {',
+                '  animation: tetherTestPulse 2s infinite; transition: opacity 1s; scroll-behavior: smooth;',
+                '}',
+                'html::before, html::after, #tether-motion-fixture::before, #tether-motion-fixture::after {',
+                '  content: ""; position: absolute;',
+                '}',
+            ].join(' ');
+            document.head.append(style);
+            const child = document.createElement('div');
+            child.id = 'tether-motion-fixture';
+            child.style.position = 'absolute';
+            document.body.append(child);
+            'ready';
+        "#,
+        );
+    }
+
+    pub(crate) fn assert_web_motion_style(view: &WKWebView, reduced: bool) {
+        let result = evaluate_editor_script(
+            view,
+            r#"
+            JSON.stringify([document.documentElement, document.querySelector('#tether-motion-fixture')]
+                .flatMap(node => [null, '::before', '::after'].map(pseudo => {
+                    const style = getComputedStyle(node, pseudo);
+                    return [style.animationName, style.transitionProperty, style.scrollBehavior];
+                })));
+        "#,
+        );
+        let expected = if reduced {
+            ["none", "none", "auto"]
+        } else {
+            ["tetherTestPulse", "opacity", "smooth"]
+        };
+        assert_eq!(
+            serde_json::from_str::<Vec<[String; 3]>>(&result).unwrap(),
+            [expected; 6]
+        );
+    }
+
     #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
     pub(crate) fn webview_focus_bypasses_gpui_key_equivalents() {
         let (window, gpui_view, web) = mock_gpui_webview(None, true);

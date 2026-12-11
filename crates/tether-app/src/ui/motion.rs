@@ -1,17 +1,567 @@
-use std::time::Duration;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::{Rc, Weak},
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{
     base::{
         h_flex,
-        motion::{transition, Transition},
+        motion::{transition, MotionReveal, Presence, PresenceSample, Transition},
+        set_reduce_motion_preference, ReduceMotionPreference, StyledExt, TestTextExt,
     },
-    component::button::{Button, ButtonCustomVariant, ButtonVariants},
+    component::{
+        button::{Button, ButtonCustomVariant, ButtonVariants},
+        label::Label,
+        ActiveTheme,
+    },
     *,
 };
 
 use super::palette::Palette;
 
 pub(super) const HOVER: Duration = Duration::from_millis(120);
+const LOOP_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 24 + 1);
+
+pub(super) fn apply_preference(reduced: bool, cx: &mut App) {
+    if reduced {
+        if let Some(clocks) = cx.try_global::<WindowLoopClocks>() {
+            for clock in clocks.0.values().filter_map(Weak::upgrade) {
+                clock.cancel();
+            }
+        }
+    }
+    set_reduce_motion_preference(
+        if reduced {
+            ReduceMotionPreference::Reduce
+        } else {
+            ReduceMotionPreference::Allow
+        },
+        cx,
+    );
+}
+
+pub(super) fn presence(
+    id: impl Into<ElementId>,
+    visible: bool,
+    duration: Duration,
+    window: &mut Window,
+    cx: &mut App,
+) -> PresenceSample {
+    let id = id.into();
+    let mounted = window.use_keyed_state((id.clone(), "mounted"), cx, |_, _| false);
+    let was_mounted = *mounted.read(cx);
+    let easing = cx.theme().motion_tokens().easing_enter.clone();
+    let duration = if !visible && !was_mounted {
+        Duration::ZERO
+    } else {
+        duration
+    };
+    let sample = Presence::new(id, visible)
+        .transition(Transition::new(duration).easing(easing))
+        .sample(window, cx);
+    if was_mounted != sample.should_render() {
+        mounted.update(cx, |mounted, _| *mounted = sample.should_render());
+    }
+    sample
+}
+
+pub(super) fn reveal(
+    id: impl Into<ElementId>,
+    progress: f32,
+    child: impl IntoElement,
+) -> AnyElement {
+    if progress >= 1. {
+        child.into_any_element()
+    } else {
+        MotionReveal::new(id, progress, child.into_any_element()).into_any_element()
+    }
+}
+
+pub(super) fn moving_surface<T: Styled>(el: T, progress: f32) -> T {
+    // GPUI 在绘制时还会乘一次元素透明度。
+    let shadow_alpha = if progress > 0. {
+        0.22 * progress.powi(3) / progress
+    } else {
+        0.
+    };
+    let shadow = BoxShadow::new(px(0.), px(8.), black().opacity(shadow_alpha)).blur_radius(px(24.));
+    el.opacity(progress).shadow(vec![shadow])
+}
+
+pub(super) fn enter<T: IntoElement + Styled + 'static>(
+    el: T,
+    id: impl Into<ElementId>,
+    duration: Duration,
+    offset: Point<Pixels>,
+    shadow: bool,
+    cx: &App,
+) -> AnyElement {
+    if cx.reduce_motion() {
+        return if shadow { moving_surface(el, 1.) } else { el }.into_any_element();
+    }
+    let easing = cx.theme().motion_tokens().easing_enter.clone();
+    el.with_animation(
+        id,
+        Animation::new(duration).with_easing(move |delta| easing.sample(delta)),
+        move |el, progress| {
+            let el = el
+                .relative()
+                .left(offset.x * (1. - progress))
+                .top(offset.y * (1. - progress));
+            if shadow {
+                moving_surface(el, progress)
+            } else {
+                el.opacity(progress)
+            }
+        },
+    )
+    .into_any_element()
+}
+
+pub(super) fn chevron(
+    id: impl Into<ElementId>,
+    expanded: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Svg {
+    rotate_chevron(id, if expanded { 90. } else { 0. }, window, cx)
+}
+
+pub(super) fn rotate_chevron(
+    id: impl Into<ElementId>,
+    target: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> Svg {
+    use gpui_kit::assets::IconNamed;
+
+    let angle = transition(
+        id.into(),
+        target,
+        Transition::new(cx.theme().motion_tokens().duration_fast)
+            .easing(cx.theme().motion_tokens().easing_move.clone()),
+        window,
+        cx,
+    );
+    svg()
+        .path(crate::icons::AppIcon::ChevronRight.path())
+        .with_transformation(Transformation::rotate(radians(
+            angle * std::f32::consts::PI / 180.,
+        )))
+}
+
+#[derive(Default)]
+struct WindowLoopClocks(HashMap<WindowId, Weak<LoopClock>>);
+
+impl Global for WindowLoopClocks {}
+
+pub(super) struct LoopClock {
+    start: Instant,
+    sample: Cell<Duration>,
+    needed: Cell<bool>,
+    last_refresh: Cell<Option<Instant>>,
+    pending: RefCell<Option<Task<()>>>,
+    #[cfg(test)]
+    refreshes: Cell<usize>,
+}
+
+impl LoopClock {
+    pub fn begin_frame(window: &mut Window, cx: &mut App) -> Rc<Self> {
+        let now = cx.background_executor().now();
+        let clock = window
+            .use_keyed_state("window-loop-clock", cx, |_, _| {
+                Rc::new(Self {
+                    start: now,
+                    sample: Cell::default(),
+                    needed: Cell::default(),
+                    last_refresh: Cell::default(),
+                    pending: RefCell::default(),
+                    #[cfg(test)]
+                    refreshes: Cell::default(),
+                })
+            })
+            .read(cx)
+            .clone();
+        let clocks = &mut cx.default_global::<WindowLoopClocks>().0;
+        clocks.retain(|_, clock| clock.strong_count() > 0);
+        clocks.insert(window.window_handle().window_id(), Rc::downgrade(&clock));
+        clock.needed.set(false);
+        let elapsed = now.saturating_duration_since(clock.start);
+        let since_tick = elapsed.as_nanos() % LOOP_INTERVAL.as_nanos();
+        clock
+            .sample
+            .set(elapsed - Duration::from_nanos(since_tick as u64));
+        if cx.reduce_motion() {
+            clock.cancel();
+        }
+        clock
+    }
+
+    fn current(window: &Window, cx: &App) -> Option<Rc<Self>> {
+        if cx.reduce_motion() {
+            return None;
+        }
+        cx.try_global::<WindowLoopClocks>()?
+            .0
+            .get(&window.window_handle().window_id())?
+            .upgrade()
+    }
+
+    pub fn register(window: &Window, cx: &App) -> bool {
+        let Some(clock) = Self::current(window, cx) else {
+            return false;
+        };
+        clock.needed.set(true);
+        true
+    }
+
+    fn cancel(&self) {
+        self.pending.borrow_mut().take();
+        self.last_refresh.set(None);
+    }
+
+    pub fn finish_frame(self: &Rc<Self>, window: &Window, cx: &App) {
+        if !self.needed.get() || cx.reduce_motion() {
+            self.cancel();
+        } else if self.pending.borrow().is_none() {
+            let now = cx.background_executor().now();
+            let delay = self.last_refresh.get().map_or(LOOP_INTERVAL, |last| {
+                LOOP_INTERVAL.saturating_sub(now.saturating_duration_since(last))
+            });
+            let clock = Rc::downgrade(self);
+            let timer = cx.background_executor().timer(delay);
+            *self.pending.borrow_mut() = Some(window.spawn(cx, async move |cx| {
+                timer.await;
+                let Some(clock) = clock.upgrade() else { return };
+                let _ = cx.update(|window, cx| {
+                    // 把任务保留到本次刷新完成，下一帧才允许安排后续 tick。
+                    let _completed = clock.pending.borrow_mut().take();
+                    if clock.needed.get() && !cx.reduce_motion() {
+                        clock.last_refresh.set(Some(cx.background_executor().now()));
+                        #[cfg(test)]
+                        clock.refreshes.set(clock.refreshes.get() + 1);
+                        window.refresh();
+                    }
+                });
+            }));
+        }
+    }
+}
+
+#[derive(IntoElement)]
+struct LoopAnimation<F: FnOnce(f32) -> AnyElement + 'static> {
+    restart: Option<ElementId>,
+    duration: Duration,
+    render: F,
+}
+
+impl<F> RenderOnce for LoopAnimation<F>
+where
+    F: FnOnce(f32) -> AnyElement + 'static,
+{
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let clock = LoopClock::current(window, cx);
+        let phase = clock.as_ref().map_or(0., |clock| {
+            let sample = clock.sample.get();
+            let elapsed = if let Some(id) = self.restart {
+                let start = window.use_keyed_state(id, cx, |_, _| sample);
+                sample.saturating_sub(*start.read(cx))
+            } else {
+                sample
+            };
+            (elapsed.as_nanos() % self.duration.as_nanos()) as f32 / self.duration.as_nanos() as f32
+        });
+        LoopElement {
+            child: (self.render)(phase),
+            clock,
+        }
+    }
+}
+
+struct LoopElement {
+    child: AnyElement,
+    clock: Option<Rc<LoopClock>>,
+}
+
+impl IntoElement for LoopElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for LoopElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(clock) = &self.clock {
+            if window.content_mask().bounds.intersects(&bounds) && !bounds.is_empty() {
+                clock.needed.set(true);
+            }
+        }
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+pub(super) fn looping(
+    restart: Option<ElementId>,
+    duration: Duration,
+    render: impl FnOnce(f32) -> AnyElement + 'static,
+) -> AnyElement {
+    LoopAnimation {
+        restart,
+        duration,
+        render,
+    }
+    .into_any_element()
+}
+
+pub(super) fn pulse(el: Div, cx: &App) -> AnyElement {
+    if cx.reduce_motion() {
+        el.into_any_element()
+    } else {
+        looping(None, Duration::from_millis(1800), move |phase| {
+            el.opacity(0.58 + 0.42 * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()))
+                .into_any_element()
+        })
+    }
+}
+
+#[derive(Default)]
+struct SegmentGeometry {
+    origin: Cell<Point<Pixels>>,
+    target: Cell<Option<(Pixels, Pixels)>>,
+}
+
+pub(super) struct SegmentSlider {
+    geometry: Option<Rc<SegmentGeometry>>,
+    indicator: Option<(Pixels, Pixels)>,
+}
+
+impl SegmentSlider {
+    pub fn new(
+        id: impl Into<ElementId>,
+        has_selection: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let id = id.into();
+        let geometry = window
+            .use_keyed_state((id.clone(), "segment-geometry"), cx, |_, _| {
+                Rc::new(SegmentGeometry::default())
+            })
+            .read(cx)
+            .clone();
+        if !has_selection || cx.reduce_motion() {
+            geometry.target.set(None);
+            return Self {
+                geometry: None,
+                indicator: None,
+            };
+        }
+        let spring = cx.theme().motion_tokens().spring_move;
+        let indicator = geometry.target.get().map(|(left, width)| {
+            (
+                gpui_kit::base::motion::spring(
+                    (id.clone(), "segment-left"),
+                    left,
+                    spring,
+                    window,
+                    cx,
+                ),
+                gpui_kit::base::motion::spring((id, "segment-width"), width, spring, window, cx),
+            )
+        });
+        Self {
+            geometry: Some(geometry),
+            indicator,
+        }
+    }
+
+    pub fn paints_selection(&self) -> bool {
+        self.indicator.is_some()
+    }
+
+    pub fn track<T: ParentElement + Styled>(&self, mut track: T, palette: Palette) -> T {
+        if let Some(geometry) = self.geometry.clone() {
+            track = track.relative().child(
+                canvas(
+                    move |bounds, _, _| geometry.origin.set(bounds.origin),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+        if let Some((left, width)) = self.indicator {
+            track = track.child(
+                div()
+                    .debug_selector(|| "segment-selection".into())
+                    .absolute()
+                    .left(left)
+                    .top(px(2.))
+                    .bottom(px(2.))
+                    .w(width.max(px(0.)))
+                    .rounded(super::palette::RADIUS_CONTROL)
+                    .bg(palette.surface_bg)
+                    .border_1()
+                    .border_color(palette.segment_border()),
+            );
+        }
+        track
+    }
+
+    pub fn segment<T: ParentElement + Styled>(&self, mut segment: T, selected: bool) -> T {
+        if let Some(geometry) = self.geometry.clone().filter(|_| selected) {
+            segment = segment.relative().child(
+                canvas(
+                    move |bounds, window, _| {
+                        let target = (bounds.left() - geometry.origin.get().x, bounds.size.width);
+                        if geometry.target.replace(Some(target)) != Some(target) {
+                            window.request_animation_frame();
+                        }
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+        segment
+    }
+}
+
+pub(super) fn interactive_surface(
+    el: Stateful<Div>,
+    id: impl Into<ElementId>,
+    idle: Hsla,
+    hovered: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let id = id.into();
+    let state = window.use_keyed_state((id.clone(), "pointer"), cx, |_, _| (false, false));
+    let (over, down) = *state.read(cx);
+    let target = if down {
+        hovered.blend(Palette::current(cx).hover())
+    } else if over {
+        hovered
+    } else {
+        idle
+    };
+    let color = transition(
+        (id, "surface-color"),
+        target,
+        Transition::new(HOVER).easing(cx.theme().motion_tokens().easing_move.clone()),
+        window,
+        cx,
+    );
+    el.bg(color)
+        .cursor_pointer()
+        .on_hover({
+            let state = state.clone();
+            move |over, window, cx| {
+                state.update(cx, |pointer, _| {
+                    pointer.0 = *over;
+                    if !over {
+                        pointer.1 = false;
+                    }
+                });
+                window.refresh();
+            }
+        })
+        .on_mouse_down(MouseButton::Left, {
+            let state = state.clone();
+            move |_, window, cx| {
+                state.update(cx, |pointer, _| pointer.1 = true);
+                window.refresh();
+            }
+        })
+        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+            state.update(cx, |pointer, _| pointer.1 = false);
+            window.refresh();
+        })
+}
+
+pub(super) fn shimmer_text(
+    value: SharedString,
+    style: StyleRefinement,
+    color: Hsla,
+    cx: &App,
+) -> AnyElement {
+    if cx.reduce_motion() || value.is_empty() {
+        return Label::new(value).refine_style(&style).into_any_element();
+    }
+    let highlight = color.blend(Palette::current(cx).text_primary.opacity(0.52));
+    let length = value.chars().count() as f32;
+    looping(None, Duration::from_millis(1700), move |progress| {
+        let center = progress * (length + 4.) - 2.;
+        let marks: Vec<_> = value
+            .char_indices()
+            .enumerate()
+            .filter_map(|(index, (offset, ch))| {
+                let amount = (1_f32 - (index as f32 - center).abs() / 2.).max(0.);
+                (amount > 0.).then(|| {
+                    (
+                        offset..offset + ch.len_utf8(),
+                        HighlightStyle {
+                            color: Some(color.blend(highlight.opacity(amount))),
+                            ..Default::default()
+                        },
+                    )
+                })
+            })
+            .collect();
+        div()
+            .refine_style(&style)
+            .test_text(value.clone())
+            .child(StyledText::new(value).with_highlights(marks))
+            .into_any_element()
+    })
+}
 
 /// 由原生按钮处理键盘焦点、触发和无障碍语义。
 pub(super) fn quiet_button(
@@ -36,7 +586,8 @@ pub(super) fn quiet_button(
             } else {
                 colors.0
             };
-            let policy = Transition::new(HOVER);
+            let policy =
+                Transition::new(HOVER).easing(cx.theme().motion_tokens().easing_move.clone());
             (
                 transition("background", target, policy.clone(), window, cx),
                 transition("foreground", colors.1, policy, window, cx),
@@ -75,17 +626,108 @@ pub(super) fn running_dot(color: Hsla, cx: &App) -> AnyElement {
         .bg(color.opacity(0.20))
         .child(super::status_dot(color));
 
-    if cx.reduce_motion() {
-        dot.into_any_element()
-    } else {
-        // GPUI 会把子 View 的帧失效向上传播到窗口根节点。保留同步时钟与原有渲染路径。
-        dot.with_animation(
-            "running-dot",
-            Animation::new(Duration::from_millis(1800))
-                .repeat_synced()
-                .with_easing(|phase| 0.5 - 0.5 * (std::f32::consts::TAU * phase).cos()),
-            |dot, progress| dot.opacity(0.45 + 0.55 * progress),
-        )
-        .into_any_element()
+    pulse(dot, cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc, time::Duration};
+
+    use gpui_kit::{
+        base::h_flex, canvas, div, px, size, Context, IntoElement, ParentElement, Render, Styled,
+        TestAppContext, VisualTestContext, Window,
+    };
+
+    use super::{apply_preference, looping, LoopClock};
+
+    #[derive(Default)]
+    struct ClockWindow {
+        count: usize,
+        clock: Option<Rc<LoopClock>>,
+        phases: Rc<RefCell<Vec<f32>>>,
+    }
+
+    impl Render for ClockWindow {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let clock = LoopClock::begin_frame(window, cx);
+            self.clock = Some(clock.clone());
+            self.phases.borrow_mut().clear();
+            h_flex()
+                .children((0..self.count).map(|_| {
+                    let phases = self.phases.clone();
+                    looping(None, Duration::from_secs(1), move |phase| {
+                        phases.borrow_mut().push(phase);
+                        div().size(px(8.)).into_any_element()
+                    })
+                }))
+                .child(canvas(
+                    |_, _, _| (),
+                    move |_, (), window, cx| clock.finish_frame(window, cx),
+                ))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn staggered_loops_share_ticks_and_cancel_when_reduced_or_unmounted(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let handle = cx.open_window(size(px(200.), px(100.)), |_, _| ClockWindow {
+            count: 1,
+            ..Default::default()
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        let draw =
+            |visual: &mut VisualTestContext| visual.update(|window, cx| window.draw(cx).clear(cx));
+        draw(&mut visual);
+        let clock = handle
+            .read_with(&visual, |view, _| view.clock.clone().unwrap())
+            .unwrap();
+        assert!(clock.pending.borrow().is_some());
+
+        visual.executor().advance_clock(Duration::from_millis(20));
+        handle
+            .update(&mut visual, |view, _, _| view.count = 3)
+            .unwrap();
+        draw(&mut visual);
+        assert_eq!(clock.refreshes.get(), 0);
+        visual.executor().advance_clock(Duration::from_millis(23));
+        visual.run_until_parked();
+        assert_eq!(clock.refreshes.get(), 1);
+        draw(&mut visual);
+        handle
+            .read_with(&visual, |view, _| {
+                let phases = view.phases.borrow();
+                assert_eq!(phases.len(), 3);
+                assert!(phases[0] > 0.);
+                assert!(phases.iter().all(|phase| *phase == phases[0]));
+            })
+            .unwrap();
+        visual.executor().advance_clock(Duration::from_millis(20));
+        visual.run_until_parked();
+        assert_eq!(clock.refreshes.get(), 1);
+        assert!(clock.pending.borrow().is_some());
+
+        visual.update(|_, cx| apply_preference(true, cx));
+        assert!(
+            clock.pending.borrow().is_none(),
+            "切档时直接取消，早于下一次渲染"
+        );
+        visual.executor().advance_clock(Duration::from_millis(100));
+        visual.run_until_parked();
+        assert_eq!(clock.refreshes.get(), 1);
+
+        visual.update(|_, cx| apply_preference(false, cx));
+        draw(&mut visual);
+        assert!(clock.pending.borrow().is_some());
+        handle
+            .update(&mut visual, |view, _, _| view.count = 0)
+            .unwrap();
+        draw(&mut visual);
+        assert!(
+            clock.pending.borrow().is_none(),
+            "卸载循环组件的帧直接取消任务"
+        );
+        visual.executor().advance_clock(Duration::from_millis(100));
+        visual.run_until_parked();
+        assert_eq!(clock.refreshes.get(), 1);
     }
 }

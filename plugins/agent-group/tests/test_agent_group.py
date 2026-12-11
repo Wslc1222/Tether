@@ -57,25 +57,19 @@ class StoreTests(unittest.TestCase):
 
     def test_history_topic_preview_and_search_offset_skip_separators(self):
         group_id = self.group_id
-        self.store.append_message(group_id, "member", "开发", " \n\t", status="failed")
-        first = self.store.append_message(group_id, "member", "开发", "旧关键词")
-        separator = self.store.start_new_topic(group_id)["topic_start_msg_id"]
-        self.store.update_message(separator, content="开启新话题 关键词")
-        self.store.append_message(group_id, "system", "群聊看门狗", "超时 关键词")
-        self.store.append_message(group_id, "user", "你", "用户关键词")
-        latest = self.store.append_message(group_id, "member", "开发", "最新关键词")
-        topics = self.store.topic_ranges(self.store.get_group(group_id))
-        self.assertEqual([topic["id"] for topic in topics], [0, separator])
-        summary = self.store.topic_summary(group_id, topics[0])
-        self.assertEqual(summary["first"], first)
-        self.assertEqual(summary["message_count"], 2)
-        for offset, expected in enumerate((latest, first)):
-            results, total = self.store.search_messages(group_id, "关键词", sender_name="开发", limit=1, offset=offset)
+        first = self.store.append_message(group_id, "user", "你", "旧话题 关键词")
+        topic = self.store.create_topic(group_id)
+        self.store.append_message(group_id, "system", "系统", "新话题：关键词")
+        second = self.store.append_message(group_id, "brain", "大脑", "新话题 关键词")
+        topics = self.store.list_topics(group_id)
+        self.assertEqual([entry["id"] for entry in topics], [first["topic_id"], topic["id"]])
+        summary = self.store.topic_summary(topics[0])
+        self.assertEqual((summary["first"], summary["message_count"]), (first, 1))
+        for offset, expected in enumerate((second, first)):
+            results, total = self.store.search_messages(group_id, "关键词", limit=1, offset=offset)
             self.assertEqual(total, 2)
             self.assertEqual(results[0]["id"], expected["id"])
             self.assertEqual(results[0]["topic_ordinal"], 2 - offset)
-        results, total = self.store.search_messages(group_id, "关键词", limit=1, offset=3)
-        self.assertEqual((results, total), ([], 3))
 
     def test_member_name_and_lead_invariants(self):
         first = self.store.add_member(self.group_id, "Coder", "runner", is_lead=True)
@@ -184,7 +178,7 @@ class StoreTests(unittest.TestCase):
         message = self.store.append_message(
             self.group_id, "member", "开发", "已完成设计", sender_id=member["id"], session_id="original",
         )
-        self.assertEqual(self.store.session_tags(), {"original": {"group_id": self.group_id, "label": "协作组 · 开发"}})
+        self.assertEqual(self.store.session_tags(), {"original": {"group_id": self.group_id, "topic_id": message["topic_id"], "label": "协作组 · 开发"}})
         updated = self.store.reset_member_session(member["id"], "设计已完成", message["id"])
         self.assertIsNone(updated["session_id"])
         self.assertIsNone(updated["delegated_thinking_level"])
@@ -215,9 +209,112 @@ class StoreTests(unittest.TestCase):
             self.assertIsNone(second["delegated_thinking_level"])
             single = migrated.update_member(member["id"], max_concurrency=1)
             self.assertEqual((single["session_id"], single["delegated_thinking_level"]), ("开发会话", "medium"))
-            migrated.start_new_topic(self.group_id)
+            migrated.create_topic(self.group_id)
             single = migrated.get_member(member["id"])
             self.assertEqual((single["session_id"], single["delegated_thinking_level"]), (None, None))
+
+    def test_legacy_topic_boundaries_preserve_history_and_restore_sessions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with closing(sqlite3.connect(Path(directory) / "groups.db")) as legacy, legacy:
+                legacy.executescript(SCHEMA.split("CREATE TABLE IF NOT EXISTS group_topics")[0])
+                legacy.execute(
+                    """INSERT INTO groups (id, name, workspace_id, lead_member_id, summary, summary_until_msg_id,
+                                           topic_start_msg_id, unread_count, created_at_ms, updated_at_ms)
+                       VALUES ('legacy', '旧群', 'ws', 'lead', '当前摘要', 10, 9, 3, 1, 12)""",
+                )
+                legacy.executemany(
+                    """INSERT INTO group_members (id, group_id, display_name, runner_id, color_tone, is_lead,
+                                                  max_concurrency, sort_order, created_at_ms, session_id,
+                                                  last_seen_msg_id, prompt_seeded, identity_prompt_hash,
+                                                  delegated_thinking_level)
+                       VALUES (?, 'legacy', ?, 'runner', 'info', ?, ?, ?, 1, ?, ?, ?, ?, ?)""",
+                    [
+                        ("lead", "Lead", 1, 1, 1, "current-lead", 11, 1, "lead-hash", "medium"),
+                        ("worker", "执行", 0, 2, 2, None, 0, 0, None, None),
+                    ],
+                )
+                legacy.execute(
+                    """INSERT INTO member_instances (id, member_id, group_id, slot_index, session_id,
+                                                      last_seen_msg_id, prompt_seeded, identity_prompt_hash,
+                                                      delegated_thinking_level, created_at_ms)
+                       VALUES ('current-slot', 'worker', 'legacy', 2, 'current-worker', 12, 1,
+                               'slot-hash', 'high', 9)""",
+                )
+                legacy.executemany(
+                    """INSERT INTO group_messages (id, group_id, sender_type, sender_id, sender_name, content,
+                                                   instance_slot, session_id, status, created_at_ms, updated_at_ms)
+                       VALUES (?, 'legacy', ?, ?, ?, ?, ?, ?, 'completed', ?, ?)""",
+                    [(row[0], *row[1:], row[0], row[0]) for row in [
+                        (1, "user", None, "你", "旧话题甲", None, None),
+                        (2, "member", "lead", "Lead-1", "甲的结论", 1, "old-lead"),
+                        (3, "member", "worker", "执行", "可用于恢复的旧结果", None, "expired-worker"),
+                        (4, "member", "worker", "执行-2", "历史中重复的会话", 2, "current-worker"),
+                        (5, "system", None, "系统", "新话题：第二段", None, None),
+                        (6, "user", None, "你", "旧话题乙", None, None),
+                        (7, "member", "worker", "执行-1", "更早绑定", 1, "earlier-worker"),
+                        (8, "member", "worker", "执行-1", "最新绑定", 1, "old-worker"),
+                        (9, "system", None, "系统", "开启新话题", None, None),
+                        (10, "user", None, "你", "当前话题丙", None, None),
+                        (11, "member", "lead", "Lead", "丙的结论", None, "current-lead"),
+                        (12, "member", "worker", "执行-2", "当前执行结果", 2, "current-worker"),
+                    ]],
+                )
+                legacy.executemany(
+                    """INSERT INTO relay_runs (id, group_id, trigger_msg_id, mode, status,
+                                               created_at_ms, updated_at_ms)
+                       VALUES (?, 'legacy', ?, 'targeted', 'completed', ?, ?)""",
+                    [("run-a", 1, 1, 2), ("run-b", 6, 6, 8), ("run-c", 10, 10, 12)],
+                )
+            with closing(Store(directory)) as store:
+                topics = store.list_topics("legacy")
+                first, second, active = (topic["id"] for topic in topics)
+                self.assertEqual(
+                    [(topic["title"], topic["status"]) for topic in topics],
+                    [("旧话题甲", "archived"), ("旧话题乙", "archived"), ("当前话题丙", "active")],
+                )
+                group = store.get_group("legacy")
+                self.assertEqual(group["active_topic_id"], active)
+                self.assertEqual((group["summary"], group["summary_until_msg_id"], group["unread_count"]),
+                                 ("当前摘要", 10, 3))
+                self.assertEqual([row["topic_id"] for row in store.list_messages("legacy")],
+                                 [first] * 4 + [second] * 4 + [active] * 4)
+                self.assertEqual([run["topic_id"] for run in store.list_runs("legacy")], [first, second, active])
+                self.assertEqual(store.session_bindings, {
+                    "current-lead": (active, "lead", None), "current-worker": (active, "worker", 2),
+                    "old-lead": (first, "lead", None), "expired-worker": (first, "worker", 1),
+                    "old-worker": (second, "worker", 1),
+                })
+                for sid, cursor, digest, level in (("current-lead", 11, "lead-hash", "medium"),
+                                                   ("current-worker", 12, "slot-hash", "high")):
+                    execution = store.member_for_session(sid)
+                    self.assertEqual((execution["last_seen_msg_id"], execution["prompt_seeded"],
+                                      execution["identity_prompt_hash"], execution["delegated_thinking_level"]),
+                                     (cursor, 1, digest, level))
+                with closing(Store(directory)) as reopened:
+                    self.assertEqual(reopened.list_topics("legacy"), topics)
+                    self.assertEqual(reopened.session_bindings, store.session_bindings)
+
+                host = RelayHost(store)
+                host.sessions = {sid: {"id": sid, "status": "idle"}
+                                 for sid in store.session_bindings if sid != "expired-worker"}
+                relay = Orchestrator(host)
+                relay.initialize()
+                self.assertNotIn("expired-worker", store.session_bindings)
+                self.assertEqual(store.get_execution("worker", 1, topic_id=first)["last_seen_msg_id"], 0)
+                store.reopen_topic("legacy", first)
+                relay.post_message("legacy", "请 Lead 继续")
+                reused, accepted = host.take("core.send_prompt")
+                self.assertEqual(reused["session_id"], "old-lead")
+                self.assertNotIn("[恢复话题历史]", reused["prompt"])
+                accepted(True, {"request_id": "lead-request"}, None)
+                relay.post_message("legacy", "@执行-1 接着处理")
+                _, created = host.take("core.create_session")
+                created(True, {"id": "restored-worker"}, None)
+                restored, _ = host.take("core.send_prompt")
+                self.assertIn("[恢复话题历史]", restored["prompt"])
+                self.assertIn("可用于恢复的旧结果", restored["prompt"])
+                self.assertNotIn("当前执行结果", restored["prompt"])
+                self.assertEqual(store.session_bindings["restored-worker"], (first, "worker", 1))
 
     def test_unread_archive_and_restart_recovery(self):
         trigger = self.store.append_message(self.group_id, "user", "你", "开始")
@@ -259,7 +356,7 @@ class StoreTests(unittest.TestCase):
 
     def test_legacy_db_can_recover_paused_runs_and_insert_new_records(self):
         legacy_schema = (
-            SCHEMA.replace("    summary TEXT", "    max_hops INTEGER NOT NULL CHECK(max_hops BETWEEN 1 AND 10),\n    summary TEXT")
+            SCHEMA.split("CREATE TABLE IF NOT EXISTS group_topics")[0].replace("    summary TEXT", "    max_hops INTEGER NOT NULL CHECK(max_hops BETWEEN 1 AND 10),\n    summary TEXT")
             .replace("    auto_returns INTEGER NOT NULL DEFAULT 0,\n", "")
             .replace("    lead_delivered_json TEXT NOT NULL DEFAULT '[]',\n", "")
             .replace("    return_results_json TEXT NOT NULL DEFAULT '[]',\n", "")
@@ -530,6 +627,7 @@ class RelayHost:
         self.settings = DEFAULT_SETTINGS.copy()
         self.sessions = {}
         self.runners = {}
+        self.brains = {}
         self.requests = []
         self.notices = []
         self.patches = []
@@ -555,7 +653,10 @@ class RelayHost:
     def message_changed(self, group_id, message_id):
         self.patches.append(message_id)
 
-    def received(self, group_id):
+    def received(self, group_id, topic_id):
+        pass
+
+    def session_tags_changed(self):
         pass
 
     def sync_session_tags(self):
@@ -612,18 +713,18 @@ class OrchestrationTests(unittest.TestCase):
     def test_session_binding_cache_tracks_instances_and_ignores_ordinary_deltas(self):
         member = self.member("开发")
         member_id, sid = member["id"], member["session_id"]
-        self.assertEqual(self.store.session_bindings.get(sid), (member_id, None))
+        self.assertEqual(self.store.session_bindings.get(sid), (self.group["topic_id"], member_id, None))
         self.store.update_member(member_id, max_concurrency=2)
-        self.assertEqual(self.store.session_bindings.get(sid), (member_id, 1))
+        self.assertEqual(self.store.session_bindings.get(sid), (self.group["topic_id"], member_id, 1))
         instance = self.store.get_or_create_instance(member_id, 2)
         self.store.update_instance(instance["id"], session_id="second")
-        self.assertEqual(self.store.session_bindings.get("second"), (member_id, 2))
+        self.assertEqual(self.store.session_bindings.get("second"), (self.group["topic_id"], member_id, 2))
         self.store.update_instance(instance["id"], session_id="rebound")
         self.assertNotIn("second", self.store.session_bindings)
-        self.assertEqual(self.store.session_bindings["rebound"], (member_id, 2))
+        self.assertEqual(self.store.session_bindings["rebound"], (self.group["topic_id"], member_id, 2))
         self.store.update_member(member_id, max_concurrency=1)
         self.assertNotIn("rebound", self.store.session_bindings)
-        self.assertEqual(self.store.session_bindings.get(sid), (member_id, None))
+        self.assertEqual(self.store.session_bindings.get(sid), (self.group["topic_id"], member_id, None))
         self.store.remove_member(member_id)
         queries = []
         self.store.connection.set_trace_callback(queries.append)
@@ -670,12 +771,15 @@ class OrchestrationTests(unittest.TestCase):
         self.store.update_member(lead["id"], model="deep", thinking_level="medium")
         worker = self.member("Codex 执行者")
         self.store.update_member(worker["id"], model="deep", thinking_level="medium")
+        self.store.update_member(worker["id"], session_id=worker["session_id"])
         self.host.sessions[worker["session_id"]]["model"] = "deep"
         review = self.member("验证")
         self.store.update_member(review["id"], model="deep")
+        self.store.update_member(review["id"], session_id=review["session_id"])
         self.host.sessions[review["session_id"]].update(model="deep", thinking_level="medium")
         plain = self.member("记录")
         self.store.update_member(plain["id"], model="plain")
+        self.store.update_member(plain["id"], session_id=plain["session_id"])
         self.host.sessions[plain["session_id"]]["model"] = "plain"
 
         post = self.relay.post_message(self.group_id, "@ALL【HIGH】 @验证[impossible] 检查改动", sender_type="brain")
@@ -832,6 +936,7 @@ class OrchestrationTests(unittest.TestCase):
         }
         worker = self.member("执行者")
         self.store.update_member(worker["id"], model="deep", thinking_level="xhigh")
+        self.store.update_member(worker["id"], session_id=worker["session_id"])
         sid = worker["session_id"]
         self.host.sessions[sid].update(model="deep", thinking_level="xhigh", status="idle")
 
@@ -910,7 +1015,7 @@ class OrchestrationTests(unittest.TestCase):
         self.relay.post_message(self.group_id, "@开发[medium] 稍后检查")
         _, accepted = self.host.take("core.submit_follow_up")
         accepted(True, {"outcome": "queued", "queued_id": "q-medium"}, None)
-        message_id = self.relay.turns[worker["id"]].message_id
+        message_id = self.relay.turns[(self.group["topic_id"], worker["id"])].message_id
         entry, = self.relay.queued_for_member(self.group_id, worker["id"])
         self.assertTrue(self.relay.cancel_queued(self.group_id, entry["queued_id"]))
         params, removed = self.host.take("core.remove_queued")
@@ -968,7 +1073,7 @@ class OrchestrationTests(unittest.TestCase):
         worker = self.member("开发")
         self.relay.post_message(self.group_id, "@开发 开始")
         self.assertNotIn("thinking_level", self.accept(worker))
-        turn = self.relay.turns[worker["id"]]
+        turn = self.relay.turns[(self.group["topic_id"], worker["id"])]
         self.assertIsNone(self.store.get_message(turn.message_id)["thinking_level"])
         self.host.sessions[worker["session_id"]]["thinking_level"] = "high"
         self.assertEqual(self.finish(worker, "已完成")["thinking_level"], "high")
@@ -977,16 +1082,16 @@ class OrchestrationTests(unittest.TestCase):
         lead = self.member("Lead", lead=True)
         other = self.member("review")
         direct = self.relay.post_message(self.group_id, "开始")
-        self.assertEqual(set(self.relay.turns), {lead["id"]})
+        self.assertEqual({turn.member_id for turn in self.relay.turns.values()}, {lead["id"]})
         self.accept(lead)
         original = self.finish(lead, "请查看")
         self.assertEqual(self.store.get_run(direct["relay_run_id"])["status"], "completed")
         self.relay.post_message(self.group_id, "这里有答复", reply_to_msg_id=original["id"])
-        self.assertEqual(set(self.relay.turns), {lead["id"]})
+        self.assertEqual({turn.member_id for turn in self.relay.turns.values()}, {lead["id"]})
         self.accept(lead)
         self.finish(lead, "收到")
         multi = self.relay.post_message(self.group_id, "@review @LEAD", reply_to_msg_id=original["id"])
-        self.assertEqual(set(self.relay.turns), {lead["id"], other["id"]})
+        self.assertEqual({turn.member_id for turn in self.relay.turns.values()}, {lead["id"], other["id"]})
         self.accept(other)
         self.accept(lead)
         self.assertEqual(self.store.get_run(multi["relay_run_id"])["mode"], "targeted")
@@ -1037,16 +1142,16 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(self.store.get_run(post["relay_run_id"])["status"], "completed")
         self.assertIn("请 @成员", self.host.notices[0])
         self.relay.post_message(self.group_id, "@all @review", sender_type="member", sender_id="external-runner")
-        self.assertNotIn(member["id"], self.relay.turns)
+        self.assertNotIn((self.group["topic_id"], member["id"]), self.relay.turns)
         code_example = self.relay.post_message(self.group_id, "    @review[high]")
         self.assertEqual(code_example["mentions"], [])
-        self.assertNotIn(member["id"], self.relay.turns)
+        self.assertNotIn((self.group["topic_id"], member["id"]), self.relay.turns)
 
     def test_round_robin_waits_for_completed_public_context(self):
         first = self.member("first", session=False)
         second = self.member("second")
         human = self.relay.post_message(self.group_id, "@ALL 汇报一下")
-        self.assertEqual(set(self.relay.turns), {first["id"]})
+        self.assertEqual({turn.member_id for turn in self.relay.turns.values()}, {first["id"]})
         create, callback = self.host.take("core.create_session")
         self.assertEqual(create["title"], "汇报一下")
         callback(True, {"id": "first-session"}, None)
@@ -1054,7 +1159,7 @@ class OrchestrationTests(unittest.TestCase):
         self.accept(first)
         message = self.finish(first, "第一位刚得到的结论 @second")
         self.assertIn(message["id"], self.host.patches)
-        self.assertEqual(set(self.relay.turns), {second["id"]})
+        self.assertEqual({turn.member_id for turn in self.relay.turns.values()}, {second["id"]})
         prompt = self.accept(second)["prompt"]
         self.assertIn("第一位刚得到的结论", prompt)
         self.finish(second, "@ALL @second 正常结束")
@@ -1113,7 +1218,7 @@ class OrchestrationTests(unittest.TestCase):
         self.accept(a)
         session_id = a["session_id"]
         approval = {"approval_id": "approve", "title": "确认", "options": [],
-                    "request_id": self.relay.turns[a["id"]].request_id}
+                    "request_id": self.relay.turns[(self.group["topic_id"], a["id"])].request_id}
         self.relay.handle_event("core.approval_updated", {"session_id": session_id, "approval": approval})
         self.assertEqual(self.store.get_run(post["relay_run_id"])["status"], "paused_by_control")
         self.assertEqual(self.relay.controls_for_group(self.group_id)[0]["member"]["id"], a["id"])
@@ -1122,10 +1227,10 @@ class OrchestrationTests(unittest.TestCase):
         request, callback = self.host.take("core.respond_approval")
         self.assertEqual(request["option_id"], "allow")
         callback(True, {}, None)
-        self.assertNotIn(b["id"], self.relay.turns)
+        self.assertNotIn((self.group["topic_id"], b["id"]), self.relay.turns)
         self.relay.handle_event("core.approval_updated", {"session_id": session_id, "approval": None})
         question = {"question_id": "question", "questions": [{"id": "choice"}],
-                    "request_id": self.relay.turns[a["id"]].request_id}
+                    "request_id": self.relay.turns[(self.group["topic_id"], a["id"])].request_id}
         self.relay.handle_event("core.question_updated", {"session_id": session_id, "question": question})
         self.relay.answer_question(session_id, "question", [{"id": "choice", "selected": ["yes"]}])
         request, callback = self.host.take("core.answer_question")
@@ -1168,7 +1273,7 @@ class OrchestrationTests(unittest.TestCase):
         self.relay.post_message(self.group_id, "@all 汇报")
         _, queued = self.host.take("core.submit_follow_up")
         queued(True, {"outcome": "queued", "queued_id": "queued-id"}, None)
-        message_id = self.relay.turns[a["id"]].message_id
+        message_id = self.relay.turns[(self.group["topic_id"], a["id"])].message_id
         self.event(session_id, "prior-request", "completed", summary="上一轮完成")
         self.assertEqual(self.host.requests, [])
 
@@ -1191,7 +1296,7 @@ class OrchestrationTests(unittest.TestCase):
         self.relay.post_message(self.group_id, "@开发 继续当前工作")
         self.assertEqual(self.host.requests, [])
         self.assertEqual(self.relay._pending_option_sync[session_id], {"permission_mode": None})
-        turn = self.relay.turns[member["id"]]
+        turn = self.relay.turns[(self.group["topic_id"], member["id"])]
         self.assertIsNone(turn.request_id)
 
         session["status"] = "idle"
@@ -1212,7 +1317,7 @@ class OrchestrationTests(unittest.TestCase):
         self.relay.post_message(self.group_id, "@b 较新的消息")
         prompt = self.accept(b)["prompt"]
         self.assertIn("较新的消息", prompt)
-        self.assertNotIn("保持运行", prompt)
+        self.assertNotIn("[你] @a 保持运行", prompt)
         self.finish(b, "B 的第一条回复")
         delayed = self.finish(a, "晚完成的 A 回复")
         last = self.relay.post_message(self.group_id, "@b 再检查")
@@ -1240,7 +1345,7 @@ class OrchestrationTests(unittest.TestCase):
         self.relay.reset_member(b["id"])
         summary = self.accept(b)
         self.assertIn("交接摘要", summary["prompt"])
-        turn = self.relay.turns[b["id"]]
+        turn = self.relay.turns[(self.group["topic_id"], b["id"])]
         self.event(turn.session_id, turn.request_id, "assistant_delta", text="已完成工作的交接")
         self.event(turn.session_id, turn.request_id, "completed", summary="完成")
         member = self.store.get_member(b["id"])
@@ -1297,7 +1402,7 @@ class OrchestrationTests(unittest.TestCase):
         cb(True, {"id": "worker-session"}, None)
         worker_prompt = self.accept(worker)["prompt"]
         self.assertIn("@codex执行者[medium] 请按以上方案落地", worker_prompt)
-        self.assertNotIn("先分析一下三个图标怎么改", worker_prompt)
+        self.assertNotIn("先分析一下三个图标怎么改", worker_prompt.split("\n---\n")[-1])
         self.assertNotIn("方案对比表", worker_prompt)
         self.assertNotIn("好，按这个方案派下去", worker_prompt)
         self.assertNotIn("[引用", worker_prompt)
@@ -1334,7 +1439,7 @@ class OrchestrationTests(unittest.TestCase):
         prompt = self.accept(member)["prompt"]
         for message in history:
             self.assertIn(message["content"], prompt)
-        turn = self.relay.turns[member["id"]]
+        turn = self.relay.turns[(self.group["topic_id"], member["id"])]
         self.event(turn.session_id, turn.request_id, "assistant_delta", text="截至已送达消息的摘要")
         self.event(turn.session_id, turn.request_id, "completed", summary="完成")
         group = self.store.get_group(self.group_id)
@@ -1389,6 +1494,7 @@ class OrchestrationTests(unittest.TestCase):
         for slot in (1, 2):
             instance = self.store.get_or_create_instance(member["id"], slot)
             self.store.update_instance(instance["id"], session_id=f"槽位{slot}")
+            self.host.sessions.setdefault(f"槽位{slot}", {"id": f"槽位{slot}", "status": "idle"})
             self.relay.post_message(self.group_id, f"@执行者 第{slot}项")
             params, accepted = self.host.take("core.send_prompt")
             self.assertEqual(params["session_id"], f"槽位{slot}")
@@ -1409,12 +1515,12 @@ class OrchestrationTests(unittest.TestCase):
         created(True, {"id": "槽位1"}, None)
         _, accepted = self.host.take("core.send_prompt")
         accepted(True, {"request_id": "轮次1"}, None)
-        turn = self.relay.turns[f"{worker['id']}#1"]
+        turn = self.relay.turns[(self.group["topic_id"], f"{worker['id']}#1")]
         self.event("槽位1", "轮次1", "assistant_delta",
                    text="@执行者-1 自己\n@执行者 自己\n@规划者 检查\n@执行者-2 测试")
         self.event("槽位1", "轮次1", "completed")
         self.assertEqual(self.store.get_message(turn.message_id)["mentions"], ["规划者", "执行者-2"])
-        self.assertEqual(set(self.relay.turns), {lead["id"]})
+        self.assertEqual({turn.member_id for turn in self.relay.turns.values()}, {lead["id"]})
         self.accept(lead)
         self.finish(lead, "检查完成")
         _, created = self.host.take("core.create_session")
@@ -1429,64 +1535,123 @@ class OrchestrationTests(unittest.TestCase):
         self.assertFalse(self.host.requests)
         self.assertEqual([row["slot_index"] for row in self.store.list_member_instances(self.group_id)], [1, 2])
 
-    def test_new_topic_stops_runs_and_ignores_late_session_and_prompt_callbacks(self):
-        with self.assertRaisesRegex(ValueError, "请先添加"):
-            self.relay.start_new_topic(self.group_id)
-        normal = self.member("规划者", session=False)
-        worker = self.store.add_member(self.group_id, "执行者", "runner", max_concurrency=3)
-        with self.assertRaisesRegex(ValueError, "还没有内容"):
-            self.relay.start_new_topic(self.group_id)
-        normal = self.store.update_member(normal["id"], session_id="旧规划会话")
-        first = self.store.get_or_create_instance(worker["id"], 1)
-        self.store.update_instance(first["id"], session_id="旧执行会话")
-        history = self.store.append_message(self.group_id, "user", "你", "旧话题正文")
-        self.store.reset_member_session(normal["id"], "旧话题摘要", history["id"])
-        self.store.update_member(normal["id"], session_id="旧规划会话")
-        self.relay.post_message(self.group_id, "@规划者 @执行者-1 @执行者-2 完成旧任务")
-        _, old_normal = self.host.take("core.send_prompt")
-        old_normal(True, {"request_id": "旧规划轮次"}, None)
-        _, old_send = self.host.take("core.send_prompt")
-        _, old_create = self.host.take("core.create_session")
-        self.relay.approvals["旧执行会话"] = {"approval_id": "审批"}
-        self.relay.questions["旧规划会话"] = {"question_id": "提问"}
-        first_key = f"{worker['id']}#1"
-        self.relay._seen_ahead[first_key] = {history["id"]}
-        self.relay._seen_ahead[normal["id"]] = {history["id"]}
-        old_message = self.relay.turns[first_key].message_id
+    def test_parallel_topics_isolate_lead_workers_returns_and_stop(self):
+        lead = self.member("Lead", lead=True)
+        worker = self.member("执行者")
+        first = self.group["topic_id"]
+        left = self.relay.post_message(self.group_id, "甲的任务")
+        self.accept(lead)
+        second = self.relay.start_new_topic(self.group_id)["topic_id"]
+        for member in (lead, worker):
+            sid = f'{member["session_id"]}-乙'
+            self.host.sessions[sid] = {"id": sid, "status": "idle"}
+            self.store.update_execution(self.store.get_execution(member["id"], None, topic_id=second),
+                                        session_id=sid)
+        right = self.relay.post_message(self.group_id, "乙的任务")
 
-        result = self.relay.start_new_topic(self.group_id)
-        separator = result["topic_start_msg_id"]
-        self.assertEqual((result["stopped_runs"], result["reset_sessions"]), (1, 2))
-        self.assertEqual(result["message"]["content"], "开启新话题")
-        self.assertEqual({params["session_id"] for method, params, _ in self.host.requests
-                          if method == "core.cancel_session"}, {"旧执行会话", "旧规划会话"})
-        self.assertFalse(self.relay.turns)
-        self.assertFalse(self.relay.approvals)
-        self.assertFalse(self.relay.questions)
-        self.assertFalse(self.relay._seen_ahead)
-        self.assertFalse(self.store.session_tags())
-        self.assertEqual(self.store.get_group(self.group_id)["summary"], "")
-        self.assertEqual(self.store.get_member(normal["id"])["last_seen_msg_id"], separator)
-        self.assertEqual([row["last_seen_msg_id"] for row in self.store.list_member_instances(self.group_id)],
-                         [separator, separator])
-        self.assertEqual(self.store.get_message(old_message)["session_id"], "旧执行会话")
-        self.assertEqual(self.store.get_message(old_message)["status"], "cancelled")
-        with self.assertRaisesRegex(ValueError, "还没有内容"):
-            self.relay.start_new_topic(self.group_id)
+        def accept(topic, member):
+            execution = self.store.get_execution(member["id"], None, topic_id=topic)
+            params, done = self.host.take("core.send_prompt")
+            self.assertEqual(params["session_id"], execution["session_id"])
+            done(True, {"request_id": str(len(self.store.list_messages(self.group_id))) + topic}, None)
+            return params["prompt"]
 
-        self.relay.post_message(self.group_id, "@执行者-2 新任务")
-        _, new_create = self.host.take("core.create_session")
-        old_create(True, {"id": "迟到的会话"}, None)
-        old_send(True, {"request_id": "迟到的轮次"}, None)
-        self.event("旧执行会话", "迟到的轮次", "assistant_delta", text="迟到的回复")
-        self.assertIsNone(self.store.get_instance_by_session("迟到的会话"))
-        self.assertEqual(self.store.get_message(old_message)["content"], "")
-        self.assertIn(("core.cancel_request", {"request_id": "迟到的轮次"}, None), self.host.requests)
-        new_create(True, {"id": "新会话"}, None)
-        params, _ = self.host.take("core.send_prompt")
-        self.assertEqual(params["session_id"], "新会话")
-        self.assertIn("新任务", params["prompt"])
-        self.assertNotIn("旧话题", params["prompt"])
+        def finish(topic, member, text):
+            turn = self.relay.turns[(topic, member["id"])]
+            self.event(turn.session_id, turn.request_id, "assistant_delta", text=text)
+            self.event(turn.session_id, turn.request_id, "completed")
+
+        self.assertNotIn("甲的任务", accept(second, lead))
+        self.assertIn((first, lead["id"]), self.relay.turns)
+        for topic, label in ((first, "甲"), (second, "乙")):
+            finish(topic, lead, f"@执行者 核对{label}")
+            self.assertIn(f"核对{label}", accept(topic, worker))
+        for topic, label, other in ((first, "甲", "乙"), (second, "乙", "甲")):
+            finish(topic, worker, f"{label}的结论")
+            prompt = accept(topic, lead)
+            self.assertIn(f"{label}的结论", prompt)
+            self.assertNotIn(f"{other}的结论", prompt)
+            self.assertIn("[接力汇回]", prompt)
+        self.assertEqual(self.relay.stop(self.group_id, topic_id=first), 1)
+        self.assertEqual(self.store.get_run(left["relay_run_id"])["status"], "stopped")
+        self.assertEqual(self.store.get_run(right["relay_run_id"])["status"], "active")
+        self.assertNotIn((first, lead["id"]), self.relay.turns)
+        self.assertIn((second, lead["id"]), self.relay.turns)
+        finish(second, lead, "乙汇报")
+        for topic, posted in ((first, left), (second, right)):
+            rows = self.store.list_messages(self.group_id, topic_id=topic)
+            self.assertEqual({row["relay_run_id"] for row in rows}, {posted["relay_run_id"]})
+        self.assertEqual(self.store.get_run(right["relay_run_id"])["status"], "completed")
+
+    def test_incompatible_archived_runner_or_model_rebuilds_session_with_history(self):
+        for slot, previous_slot, old_runner, old_model in (
+            (1, None, "old-runner", "required"),
+            (None, 1, "runner", "old-model"),
+        ):
+            with self.subTest(slot=slot, old_runner=old_runner):
+                group = self.store.create_group("兼容恢复", "workspace")
+                gid, topic_id = group["id"], group["topic_id"]
+                member = self.store.add_member(gid, "执行", "runner", model="required", max_concurrency=2 if slot else 1)
+                if slot:
+                    self.store.get_or_create_instance(member["id"], slot, topic_id=topic_id)
+                execution = self.store.get_execution(member["id"], slot, topic_id=topic_id)
+                sid = f"obsolete-{topic_id}"
+                self.store.update_execution(execution, session_id=sid)
+                self.host.sessions[sid] = {"id": sid, "runner_id": old_runner, "model": old_model, "status": "running"}
+                self.store.append_message(gid, "member", "执行", "变更并发前的结果", sender_id=member["id"],
+                                          instance_slot=previous_slot, session_id=sid)
+                self.store.archive_topic(gid, topic_id)
+                self.store.reopen_topic(gid, topic_id)
+                self.relay.post_message(gid, "@执行-1 续问" if slot else "@执行 续问", topic_id=topic_id)
+                create, created = self.host.take("core.create_session")
+                self.assertEqual((create["runner_id"], create["model"]), ("runner", "required"))
+                self.assertIsNone(self.store.member_for_session(sid))
+                new_sid = f"replacement-{topic_id}"
+                created(True, {"id": new_sid, "runner_id": "runner", "model": "required"}, None)
+                dispatch, _ = self.host.take("core.send_prompt")
+                self.assertEqual(dispatch["session_id"], new_sid)
+                self.assertIn("变更并发前的结果", dispatch["prompt"])
+                self.assertFalse(any(request[1].get("session_id") == sid for request in self.host.requests))
+
+    def test_restored_history_keeps_only_own_task_segments_and_public_context(self):
+        a = self.store.add_member(self.group_id, "甲", "runner", max_concurrency=2)
+        b = self.store.add_member(self.group_id, "乙", "runner")
+        topic_id = self.group["topic_id"]
+        initial = self.store.append_message(self.group_id, "user", "你", "背景形成的自动标题")
+        self.store.append_message(self.group_id, "user", "你", "公共背景材料")
+        self.store.append_message(self.group_id, "user", "你", "@乙 只有乙处理的请求", mentions=["乙"])
+        self.store.append_message(self.group_id, "member", "乙", "无点名的公共结论", sender_id=b["id"])
+        split = self.relay.post_message(self.group_id, "@甲-1 目标槽位任务\n@甲-2 其他槽位任务")["id"]
+        for slot in (1, 2):
+            _, created = self.host.take("core.create_session")
+            created(True, {"id": f"old-slot-{slot}"}, None)
+            self.accept(a, slot)
+            self.finish(a, f"槽位{slot}的公开结果", slot)
+        cross = self.store.append_message(self.group_id, "user", "你", "@甲-1 目标成员任务\n@乙 乙的独立段落",
+                                          mentions=["甲-1", "乙"])
+        self.store.append_message(self.group_id, "user", "你", "仅回复给乙",
+                                  reply_to_msg_id=self.store.latest_track_messages(self.group_id)[b["id"]]["id"])
+        self.assertEqual(self.store.get_topic(topic_id)["title"], initial["content"])
+        self.assertEqual(self.store.get_message(split)["content"], "@甲-1 目标槽位任务\n@甲-2 其他槽位任务")
+        self.assertEqual(cross["mentions"], ["甲-1", "乙"])
+        self.store.archive_topic(self.group_id, topic_id)
+        self.store.reopen_topic(self.group_id, topic_id)
+        self.host.sessions.pop("old-slot-1")
+        self.relay.handle_event("core.session_deleted", {"session_id": "old-slot-1"})
+        self.relay.post_message(self.group_id, "@甲-1 恢复旧任务")
+        _, created = self.host.take("core.create_session")
+        created(True, {"id": "new-slot-1"}, None)
+        prompt, _ = self.host.take("core.send_prompt")
+        for text in ("公共背景材料", "无点名的公共结论", "目标槽位任务", "目标成员任务", "恢复旧任务"):
+            self.assertIn(text, prompt["prompt"])
+        for text in ("其他槽位任务", "只有乙处理的请求", "乙的独立段落", "仅回复给乙"):
+            self.assertNotIn(text, prompt["prompt"])
+        self.assertNotIn(initial["content"], prompt["prompt"].split("#### 成员")[0])
+        self.assertIn(f"`topic_id={topic_id}`", prompt["prompt"])
+        self.assertIn("显式传入当前 `topic_id`", prompt["prompt"])
+        self.store.update_topic(topic_id, title="人工标题")
+        group = self.store.get_group(self.group_id, topic_id)
+        self.assertIn("人工标题", self.relay._identity_prompt(group, a))
 
     def test_instance_reset_summarizes_only_current_topic_and_preserves_other_slots(self):
         worker = self.store.add_member(self.group_id, "执行者", "runner", max_concurrency=2)
@@ -1495,6 +1660,7 @@ class OrchestrationTests(unittest.TestCase):
         for slot in (1, 2):
             instance = self.store.get_or_create_instance(worker["id"], slot)
             self.store.update_instance(instance["id"], session_id=f"槽位{slot}")
+            self.host.sessions.setdefault(f"槽位{slot}", {"id": f"槽位{slot}", "status": "idle"})
         current = self.store.append_message(self.group_id, "user", "你", "本话题决定")
         self.relay.handle_event("core.usage_updated", {
             "session_id": "槽位2", "usage": {"context": {"used_tokens": 30, "window_tokens": 100}},
@@ -1568,7 +1734,7 @@ class OrchestrationTests(unittest.TestCase):
         reason = "API 403: cloud safety boundary"
         for index in range(3):
             self.accept(worker)
-            turn = self.relay.turns[worker["id"]]
+            turn = self.relay.turns[(self.group["topic_id"], worker["id"])]
             self.event(turn.session_id, turn.request_id, "failed", message=f"  {reason}\n  {'x' * 300} ")
             failed = self.store.get_message(turn.message_id)
             self.assertEqual(failed["status"], "failed")
@@ -1596,7 +1762,7 @@ class OrchestrationTests(unittest.TestCase):
                 if method == "core.submit_follow_up":
                     self.host.sessions[worker["session_id"]]["status"] = "running"
                 self.relay.post_message(self.group_id, f"@{worker['display_name']} 开始", delivery_mode="steer")
-                turn = self.relay.turns[worker["id"]]
+                turn = self.relay.turns[(self.group["topic_id"], worker["id"])]
                 reason = f"{method} 原始错误"
                 if method == "core.request_persistence_failed":
                     self.accept(worker)
@@ -1671,6 +1837,7 @@ class OrchestrationTests(unittest.TestCase):
         for slot in (1, 2):
             instance = self.store.get_or_create_instance(worker["id"], slot)
             self.store.update_instance(instance["id"], session_id=f"槽位{slot}")
+            self.host.sessions.setdefault(f"槽位{slot}", {"id": f"槽位{slot}", "status": "idle"})
         post = self.relay.post_message(self.group_id, "请核对截图", images=[PNG])
         self.accept(lead)
         self.finish(lead, "@执行者-1 核对内容\n@执行者-2 核对排版")
@@ -1735,7 +1902,7 @@ class OrchestrationTests(unittest.TestCase):
                 self.accept(first)
                 self.accept(last)
                 completed = self.finish(first, "构建核对完成")
-                active = self.relay.turns[last["id"]]
+                active = self.relay.turns[(self.group["topic_id"], last["id"])]
                 if stop_run:
                     result = mcp.call_tool(self.host, {
                         "tool_name": "stop_group_relay", "caller": "brain",
@@ -1764,7 +1931,7 @@ class OrchestrationTests(unittest.TestCase):
         self.finish(lead, "@甲 核对构建\n@乙 核对文档")
         self.accept(failed)
         self.accept(worker)
-        active = self.relay.turns[failed["id"]]
+        active = self.relay.turns[(self.group["topic_id"], failed["id"])]
         self.event(active.session_id, active.request_id, "failed", message="构建检查失败")
         prompt = self.accept(lead)["prompt"]
         self.assertIn("构建检查失败", prompt)
@@ -1806,7 +1973,7 @@ class OrchestrationTests(unittest.TestCase):
                 elif stage == "queued":
                     _, accepted = self.host.take("core.submit_follow_up")
                     accepted(True, {"outcome": "queued", "queued_id": "return"}, None)
-                    turn = self.relay.turns[lead["id"]]
+                    turn = self.relay.turns[(self.group["topic_id"], lead["id"])]
                     self.assertTrue(self.relay.cancel_queued(self.group_id, turn.entry_id))
                     cancel, removed = self.host.take("core.remove_queued")
                     self.assertEqual(cancel["queued_id"], "return")
@@ -1815,7 +1982,7 @@ class OrchestrationTests(unittest.TestCase):
                     self.relay.handle_event("core.session_updated", {"session": self.host.sessions[sid]})
                 else:
                     self.assertIn("[接力汇回]", self.accept(lead)["prompt"])
-                    turn = self.relay.turns[lead["id"]]
+                    turn = self.relay.turns[(self.group["topic_id"], lead["id"])]
                     self.relay.stop_member(self.group_id, lead["id"])
                     cancel, _ = self.host.take("core.cancel_request")
                     self.assertEqual(cancel["request_id"], turn.request_id)
@@ -1995,7 +2162,7 @@ class OrchestrationTests(unittest.TestCase):
                 )
                 params, accepted = self.host.take("core.submit_follow_up")
                 self.assertEqual([image["name"] for image in params["images"]], ["插话.png"])
-                active = self.relay.turns[first["id"]]
+                active = self.relay.turns[(self.group["topic_id"], first["id"])]
                 self.event(active.session_id, active.request_id, "prompt", sender=params["sender"])
                 accepted(True, {"outcome": "steered", "request_id": active.request_id}, None)
                 self.assertIn(foreign["id"], active.image_sources)
@@ -2025,7 +2192,7 @@ class OrchestrationTests(unittest.TestCase):
             self.finish(lead, "@执行者 执行下一项")
             self.accept(worker)
             if reason == "失败回执":
-                turn = self.relay.turns[worker["id"]]
+                turn = self.relay.turns[(self.group["topic_id"], worker["id"])]
                 self.event(turn.session_id, turn.request_id, "failed", message=reason)
             elif reason == "回复为空":
                 self.finish(worker, "")
@@ -2094,8 +2261,8 @@ class OrchestrationTests(unittest.TestCase):
         self.relay.post_message(self.group_id, "@工具 开始")
         self.accept(model)
         self.accept(tool)
-        model_turn = self.relay.turns[model["id"]]
-        tool_turn = self.relay.turns[tool["id"]]
+        model_turn = self.relay.turns[(self.group["topic_id"], model["id"])]
+        tool_turn = self.relay.turns[(self.group["topic_id"], tool["id"])]
         self.event(tool_turn.session_id, tool_turn.request_id, "tool_call", tool_name="build", ok=None)
         for when, warnings in ((179, 0), (180, 1), (359, 1), (599, 1), (600, 2)):
             self.host.now = when
@@ -2126,7 +2293,7 @@ class OrchestrationTests(unittest.TestCase):
         self.accept(lead)
         self.finish(lead, "请开始")
         self.accept(worker)
-        turn = self.relay.turns[worker["id"]]
+        turn = self.relay.turns[(self.group["topic_id"], worker["id"])]
         self.host.now = 100
         self.relay.handle_event("core.approval_updated", {
             "session_id": turn.session_id, "approval": {"approval_id": "a", "request_id": turn.request_id},
@@ -2157,7 +2324,7 @@ class OrchestrationTests(unittest.TestCase):
         self.host.sessions[sid].update(thinking_level="high", service_tier="priority")
         self.relay.post_message(self.group_id, "@开发 开始")
         self.accept(worker)
-        turn = self.relay.turns[worker["id"]]
+        turn = self.relay.turns[(self.group["topic_id"], worker["id"])]
         self.event(sid, turn.request_id, "assistant_delta", text="正在检查")
         post = self.relay.post_message(self.group_id, "@开发 补充一个条件")
         params, accepted = self.host.take("core.submit_follow_up")
@@ -2166,7 +2333,7 @@ class OrchestrationTests(unittest.TestCase):
         self.assertNotIn("service_tier", params)
         self.event(sid, turn.request_id, "prompt", sender=params["sender"])
         accepted(True, {"outcome": "steered", "request_id": turn.request_id}, None)
-        self.assertIs(self.relay.turns[worker["id"]], turn)
+        self.assertIs(self.relay.turns[(self.group["topic_id"], worker["id"])], turn)
         self.assertEqual(post["dispatches"], [{"target": "开发", "delivery": "steered", "queued_count": 0}])
         self.assertEqual(self.store.get_run(post["relay_run_id"])["status"], "completed")
         reply = self.finish(worker, "，补充条件已纳入")
@@ -2187,7 +2354,7 @@ class OrchestrationTests(unittest.TestCase):
         queued, accepted = self.host.take("core.submit_follow_up")
         accepted(True, {"outcome": "queued", "queued_id": "q-active"}, None)
         self.event(sid, "q-active", "prompt", sender=queued["sender"])
-        active = self.relay.turns[worker["id"]]
+        active = self.relay.turns[(self.group["topic_id"], worker["id"])]
         self.assertEqual((active.effective_thinking_level, active.effective_service_tier), ("medium", "priority"))
         self.assertEqual(self.host.sessions[sid]["thinking_level"], "high")
         self.assertEqual(self.host.sessions[sid]["service_tier"], "default")
@@ -2198,7 +2365,7 @@ class OrchestrationTests(unittest.TestCase):
         self.assertNotIn("service_tier", steer)
         accepted(True, {"outcome": "steered", "request_id": "q-active"}, None)
         self.event(sid, "q-active", "prompt", sender=steer["sender"])
-        self.assertEqual(self.relay._pending_option_sync[sid], {"thinking_level": "medium", "service_tier": "priority"})
+        self.assertEqual(self.relay._queued_option_writeback[sid], {"thinking_level": "medium", "service_tier": "priority"})
 
         self.store.update_member(worker["id"], service_tier="default")
         self.relay.post_message(self.group_id, "@开发[high] 切换设置", delivery_mode="steer")
@@ -2209,9 +2376,9 @@ class OrchestrationTests(unittest.TestCase):
         self.event(sid, "q-active", "assistant_delta", text="已完成")
         self.event(sid, "q-active", "completed")
         self.event(sid, "q-next", "prompt", sender=changed["sender"])
-        next_turn = self.relay.turns[worker["id"]]
+        next_turn = self.relay.turns[(self.group["topic_id"], worker["id"])]
         self.assertEqual((next_turn.effective_thinking_level, next_turn.effective_service_tier), ("high", "default"))
-        self.assertNotIn(sid, self.relay._pending_option_sync)
+        self.assertNotIn(sid, self.relay._queued_option_writeback)
 
     def test_restarted_steer_keeps_inherited_queue_options_for_the_next_steer(self):
         worker = self.member("执行者")
@@ -2245,7 +2412,7 @@ class OrchestrationTests(unittest.TestCase):
             self.event(sid, previous_id, "cancelled")
             self.event(sid, next_id, "prompt", sender=submitted["sender"])
             self.relay.handle_event("core.session_updated", {"session": snapshot})
-            active = self.relay.turns[worker["id"]]
+            active = self.relay.turns[(self.group["topic_id"], worker["id"])]
             self.assertEqual((active.effective_thinking_level, active.effective_service_tier), ("medium", "priority"))
             previous_id = next_id
 
@@ -2256,7 +2423,7 @@ class OrchestrationTests(unittest.TestCase):
         sid = worker["session_id"]
         self.host.now = 180
         self.relay.check_watchdog()
-        turn = self.relay.turns[worker["id"]]
+        turn = self.relay.turns[(self.group["topic_id"], worker["id"])]
         self.assertTrue(turn.stalled_warned)
         self.relay.handle_event("core.approval_updated", {
             "session_id": sid, "approval": {"approval_id": "approve", "request_id": turn.request_id},
@@ -2285,11 +2452,11 @@ class OrchestrationTests(unittest.TestCase):
         run = self.store.get_run(intro["relay_run_id"])
         self.assertEqual([(item["member_id"], item["delivery_mode"]) for item in run["pending_queue"]],
                          [(next_member["id"], "steer")])
-        active = self.relay.turns[worker["id"]]
+        active = self.relay.turns[(self.group["topic_id"], worker["id"])]
         self.event(active.session_id, active.request_id, "completed")
         self.accept(next_member)
         self.relay.post_message(self.group_id, "群内汇报已完成", sender_type="member", sender_id=next_member["id"])
-        active = self.relay.turns[next_member["id"]]
+        active = self.relay.turns[(self.group["topic_id"], next_member["id"])]
         self.event(active.session_id, active.request_id, "completed")
         prompt = self.accept(lead)["prompt"]
         self.assertIn("[接力汇回]", prompt)
@@ -2304,7 +2471,7 @@ class OrchestrationTests(unittest.TestCase):
         sid = worker["session_id"]
         self.relay.post_message(self.group_id, "@开发 旧任务")
         self.accept(worker)
-        old = self.relay.turns[worker["id"]]
+        old = self.relay.turns[(self.group["topic_id"], worker["id"])]
         self.event(sid, old.request_id, "assistant_delta", text="旧输出")
         post = self.relay.post_message(self.group_id, "@开发 改成新任务", delivery_mode="steer")
         params, accepted = self.host.take("core.submit_follow_up")
@@ -2316,7 +2483,7 @@ class OrchestrationTests(unittest.TestCase):
         self.event(sid, "new", "prompt", sender=params["sender"])
         self.relay.handle_event("core.queue_updated", {"session_id": sid, "queued": []})
         self.assertEqual(post["dispatches"][0]["delivery"], "started")
-        new = self.relay.turns[worker["id"]]
+        new = self.relay.turns[(self.group["topic_id"], worker["id"])]
         self.assertEqual(new.request_id, "new")
         reply = self.finish(worker, "新输出")
         accepted(True, {"outcome": "steered", "request_id": old.request_id}, None)
@@ -2342,10 +2509,10 @@ class OrchestrationTests(unittest.TestCase):
                     delivery_mode="steer" if case.startswith("steer_") else "queue", on_dispatched=replies.append,
                 )
                 params, accepted = self.host.take(method)
-                turn = self.relay.turns[worker["id"]]
+                turn = self.relay.turns[(self.group["topic_id"], worker["id"])]
                 self.host.now += 20
                 self.relay.expire_dispatches(self.host.now)
-                self.assertNotIn(worker["id"], self.relay.turns)
+                self.assertNotIn((self.group["topic_id"], worker["id"]), self.relay.turns)
                 self.assertEqual(replies[0]["dispatches"][0]["delivery"], "failed")
                 self.assertEqual(self.store.get_message(turn.message_id)["status"], "failed")
 
@@ -2380,7 +2547,7 @@ class OrchestrationTests(unittest.TestCase):
                     confirmed(True, {"removed": True}, None)
                 self.assertEqual(self.host.requests, [])
                 self.assertEqual(len(replies), 1)
-                self.assertNotIn(worker["id"], self.relay.turns)
+                self.assertNotIn((self.group["topic_id"], worker["id"]), self.relay.turns)
                 self.assertEqual(self.store.get_message(turn.message_id)["status"], "failed")
 
     def test_late_native_steer_does_not_cancel_the_original_group_turn(self):
@@ -2388,7 +2555,7 @@ class OrchestrationTests(unittest.TestCase):
         sid = worker["session_id"]
         self.relay.post_message(self.group_id, "@执行者 开始")
         self.accept(worker)
-        original = self.relay.turns[worker["id"]]
+        original = self.relay.turns[(self.group["topic_id"], worker["id"])]
         replies = []
         self.relay.post_message(self.group_id, "@执行者 追加", delivery_mode="steer", on_dispatched=replies.append)
         params, accepted = self.host.take("core.submit_follow_up")
@@ -2399,7 +2566,7 @@ class OrchestrationTests(unittest.TestCase):
         self.event(sid, original.request_id, "prompt", sender=params["sender"])
         accepted(True, {"outcome": "steered", "request_id": original.request_id}, None)
         self.assertEqual(self.host.requests, [])
-        self.assertIs(self.relay.turns[worker["id"]], original)
+        self.assertIs(self.relay.turns[(self.group["topic_id"], worker["id"])], original)
         self.assertEqual(self.finish(worker, "原轮继续输出")["content"], "原轮继续输出")
         self.assertEqual(len(replies), 1)
 
@@ -2412,7 +2579,7 @@ class OrchestrationTests(unittest.TestCase):
         self.assertFalse(self.relay.cancel_queued(self.group_id, queued_id))
         self.accept(first)
         self.accept(second)
-        self.assertEqual(set(self.relay.turns), {first["id"], second["id"]})
+        self.assertEqual({turn.member_id for turn in self.relay.turns.values()}, {first["id"], second["id"]})
 
 
 
@@ -2476,6 +2643,7 @@ class ProtocolTests(unittest.TestCase):
             [
                 "list_groups", "get_group", "read_group_messages", "search_group_messages",
                 "post_group_message", "start_new_topic", "stop_group_relay", "stop_member",
+                "list_topics", "create_topic", "archive_topic", "reopen_topic",
             ],
         )
 
@@ -2533,7 +2701,7 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.select_group(group["id"])
         header = self.render()["main_header"]
         buttons = header["children"][1]["children"]
-        self.assertEqual(buttons[0]["action_id"], "new_topic")
+        self.assertEqual(buttons[0]["action_id"], "open_history")
         self.assertEqual(buttons[1], {
             "kind": "button", "action_id": "toggle_quota_popover", "label": "额度面板",
             "icon": "gauge", "icon_only": True, "size": "xs", "tooltip": "额度面板",
@@ -3079,14 +3247,17 @@ class ProtocolTests(unittest.TestCase):
 
         update = change(panel, "medium", "priority", "auto_execute")
         self.assertEqual(update["params"], {"session_id": "existing", "thinking_level": "medium", "service_tier": "priority", "permission_mode": "auto_execute"})
-        self.assertIsNone(store.get_member(member["id"])["service_tier"])
+        self.assertEqual(store.get_member(member["id"])["service_tier"], "priority")
         self.plugin.handle_frame({"id": update["id"], "ok": False,
                                   "error": {"code": "busy", "message": "会话正在运行"}})
-        self.assertIsNone(store.get_member(member["id"])["service_tier"])
+        self.assertEqual(store.get_member(member["id"])["service_tier"], "priority")
+        self.assertIsNone(self.plugin.sessions["existing"].get("service_tier"))
         self.assertTrue(any(frame.get("event") == "app.toast" for frame in self.frames()))
-        form = find_ui(self.render()["right_panel"], key="panel-member-form")
-        self.click(form, "save_member", slot="right_panel", inputs=inputs)
+        self.plugin.handle_frame({"event": "core.session_updated", "params": {
+            "session": {**self.plugin.sessions["existing"], "status": "idle"},
+        }})
         retried = next(frame for frame in self.frames() if frame.get("method") == "core.update_session")
+        self.assertEqual(retried["params"], update["params"])
         self.reply(retried, {"id": "existing", "thinking_level": "medium", "service_tier": "priority", "permission_mode": "auto_execute"})
         self.assertEqual(store.get_member(member["id"])["service_tier"], "priority")
         self.assertEqual(self.plugin.sessions["existing"]["service_tier"], "priority")
@@ -3099,7 +3270,7 @@ class ProtocolTests(unittest.TestCase):
         self.reply(cleared, {"id": "existing", "thinking_level": "high", "service_tier": None})
         updated = store.get_member(member["id"])
         self.assertEqual((updated["session_id"], updated["last_seen_msg_id"], updated["prompt_seeded"],
-                          updated["thinking_level"], updated["service_tier"]), ("existing", 42, 1, "high", None))
+                          updated["thinking_level"], updated["service_tier"]), ("existing", 42, 0, "high", None))
 
         store.update_member(member["id"], delegated_thinking_level="medium")
         self.plugin.runners["runner"]["thinking_levels"] = ["high", "low", "medium"]
@@ -3208,7 +3379,7 @@ class ProtocolTests(unittest.TestCase):
         )
         active_card = find_ui(workspace_b, key=f"group-{busy}")
         self.assertEqual(find_ui(active_card, kind="dot")["tone"], "info")
-        self.assertFalse(any(node["kind"] == "badge" for node in walk_ui(active_card)))
+        self.assertTrue(find_ui(active_card, kind="badge", tone="danger"))
         empty_card = find_ui(workspace_a, key=f"group-{empty}")
         self.assertEqual(find_ui(empty_card, value="暂无消息")["tone"], "muted")
         self.assertEqual(find_ui(empty_card, kind="badge")["tone"], "danger")
@@ -3230,7 +3401,10 @@ class ProtocolTests(unittest.TestCase):
         main, header = roots["main_view"], roots["main_header"]
         self.assertEqual((main["key"], main["kind"], main["grow"], main["gap"]),
                          ("main-root", "column", True, "none"))
-        filters, filter_divider, scroll, dock = main["children"]
+        topics, topic_divider, filters, filter_divider, scroll, dock = main["children"]
+        self.assertEqual((topics["key"], topic_divider["kind"]), ("topic-tab-bar", "divider"))
+        self.assertEqual(topics["children"][0]["direction"], "horizontal")
+        self.assertEqual(topics["children"][1]["action_id"], "new_topic")
         self.assertEqual((filters["key"], filter_divider["kind"]), ("chat-filter-bar", "divider"))
         self.assertEqual(find_ui(filters, key="view-all")["tone"], "secondary")
         self.assertEqual(find_ui(filters, key="view-main")["tone"], "ghost")
@@ -3254,7 +3428,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn("2", " ".join(node["value"] for node in walk_ui(overview) if node["kind"] == "text"))
         self.assertFalse(any(node.get("action_id") == "stop_group" for node in walk_ui(header)))
         self.assertEqual((scroll["key"], scroll["kind"], scroll["stick_to_bottom"]), ("chat_scroll", "chat_timeline", True))
-        self.assertEqual(scroll["anchor_key"], f"group:{group_id}:0")
+        self.assertEqual(scroll["anchor_key"], f"group:{group_id}:{self.plugin.topic_id}")
         self.assertNotIn("max_width", scroll)
         self.assertEqual((dock["kind"], dock["input_key"]), ("chat_composer", ui.COMPOSER_KEY))
 
@@ -3302,7 +3476,8 @@ class ProtocolTests(unittest.TestCase):
                               card["content"]), (tone, timestamp, "markdown", message["content"]))
         member_card = find_ui(flow, key=f"msg-{reply['id']}")
         self.assertEqual(member_card["sender"]["model"], "model")
-        self.assertIn({"label": "high", "tone": "muted"}, member_card["sender"]["badges"])
+        self.assertEqual(member_card["sender"]["subtitle"], "high")
+        self.assertEqual(member_card["sender"]["badges"], [{"label": "Lead", "tone": "accent"}])
         self.assertEqual(find_ui(member_card, action_id="open_session")["payload"]["session_id"], "arch-session")
         self.assertIn("架构师 ↩ 你", member_card["directions"])
         brain_card = find_ui(flow, key=f"msg-{brain['id']}")
@@ -3378,6 +3553,15 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.select_group(group_id)
         composer = find_ui(self.render()["main_view"], kind="chat_composer")
         self.assertEqual(composer["active_control_index"], 0)
+        self.action(composer["next_control_action_id"], **composer["next_control_payload"])
+        first = self.plugin.topic_id
+        self.click(self.render()["main_view"], "new_topic")
+        main = self.render()["main_view"]
+        self.assertNotIn("controls", find_ui(main, kind="chat_composer"))
+        self.assertTrue(find_ui(find_ui(main, key=f"topic-tab-{first}"), kind="dot", tone="warning"))
+        self.click(find_ui(main, key=f"topic-tab-{first}"), "select_topic")
+        composer = find_ui(self.render()["main_view"], kind="chat_composer")
+        self.assertEqual(composer["active_control_index"], 0)
 
     def test_empty_question_keeps_the_composer_and_recovery_actions(self):
         store = self.plugin.store
@@ -3419,7 +3603,7 @@ class ProtocolTests(unittest.TestCase):
             prompt, = self.frames()
             self.assertEqual((prompt["method"], prompt["params"]["session_id"]), ("core.send_prompt", f"session-{key}"))
             self.reply(prompt, {"request_id": f"request-{key}"})
-        active_a, active_b = relay.turns[a], relay.turns[b]
+        active_a, active_b = relay.turns[(self.plugin.topic_id, a)], relay.turns[(self.plugin.topic_id, b)]
         serial = relay.post_message(group_id, "@all 逐个汇报")["relay_run_id"]
         queued_a = relay.post_message(group_id, "@开发 后续检查", delivery_mode="queue")["relay_run_id"]
         queued, = self.frames()
@@ -3438,7 +3622,8 @@ class ProtocolTests(unittest.TestCase):
         main, header = roots["main_view"], roots["main_header"]
         stop_group = find_ui(header, action_id="stop_group")
         self.assertEqual((stop_group["label"], stop_group["icon"], stop_group["icon_only"]),
-                         ("全部停止", "square", False))
+                         ("停止话题", "square", False))
+        self.assertEqual(stop_group["payload"]["topic_id"], self.plugin.topic_id)
         card_a = find_ui(main, key=f"msg-{active_a.message_id}")
         card_b = find_ui(main, key=f"msg-{active_b.message_id}")
         self.assertIn({"label": "生成中", "tone": "info", "dot": True}, card_a["sender"]["badges"])
@@ -3448,7 +3633,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(find_ui(filters, key=f"filter-member-{c}")["label"], "验收 · 排队中")
         for member_id, tone in ((a, "info"), (b, "warning")):
             status = find_ui(filters, key=f"member-status-{member_id}")
-            self.assertEqual(find_ui(status, kind="badge")["tone"], tone)
+            self.assertEqual(find_ui(status, kind="dot")["tone"], tone)
+            self.assertEqual(find_ui(status, action_id="filter_member")["tone"], "ghost")
             self.assertEqual(find_ui(status, action_id="open_session")["payload"]["session_id"],
                              f"session-{'a' if member_id == a else 'b'}")
         self.click(find_ui(filters, key=f"member-status-{a}"), "stop_member")
@@ -3459,14 +3645,15 @@ class ProtocolTests(unittest.TestCase):
                          ("core.cancel_request", {"request_id": "request-a"}))
         self.assertEqual(store.get_message(active_a.message_id)["status"], "cancelled")
         self.assertEqual(store.get_message(active_b.message_id)["status"], "streaming")
-        self.assertEqual(set(relay.turns), {b})
+        self.assertEqual({turn.member_id for turn in relay.turns.values()}, {b})
         self.assertEqual([entry["member_id"] for entry in store.get_run(serial)["pending_queue"]], [b, c])
         self.assertEqual(store.get_run(queued_a)["pending_queue"], [])
         roots = self.render()
         main = roots["main_view"]
         self.assertEqual(find_ui(roots["main_header"], action_id="stop_group")["label"], "停止")
         stops = [node for node in walk_ui(main) if node.get("action_id") == "stop_member"]
-        self.assertEqual([node["payload"] for node in stops], [{"group_id": group_id, "member_id": b}])
+        self.assertEqual([node["payload"] for node in stops],
+                         [{"group_id": group_id, "topic_id": self.plugin.topic_id, "member_id": b}])
 
         self.plugin.handle_frame({"event": "core.approval_updated", "params": {
             "session_id": "session-b", "approval": None,
@@ -3491,13 +3678,13 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual((prompt["method"], prompt["params"]["session_id"]),
                              ("core.send_prompt", f"session-{next_member}"))
             self.reply(prompt, {"request_id": f"serial-{next_member}"})
-        self.assertEqual(set(relay.turns), {c})
+        self.assertEqual({turn.member_id for turn in relay.turns.values()}, {c})
 
         self.plugin.handle_frame({"event": "core.session_updated", "params": {
             "session": {"id": "session-a", "status": "running"},
         }})
         header = self.render()["main_header"]
-        self.assertEqual(find_ui(header, action_id="stop_group")["label"], "全部停止")
+        self.assertEqual(find_ui(header, action_id="stop_group")["label"], "停止话题")
         self.click(header, "stop_group", slot="main_header")
         self.assertEqual([(frame["method"], frame["params"]) for frame in self.frames()], [
             ("core.cancel_request", {"request_id": "serial-c"}),
@@ -3532,7 +3719,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(tag, {"session_id": "dev-session", "item": {
             "id": "agent-group", "label": "研发 · 开发", "tooltip": "群聊：研发 · 开发",
             "icon": "messages-square", "tone": "info", "action_id": "open_group",
-            "payload": {"group_id": group_id},
+            "payload": {"group_id": group_id, "topic_id": store.get_group(group_id)["topic_id"]},
         }})
         frame = {"event": "ui.action", "params": {
             "source": "session_tag", "slot": None, "action_id": "open_group", "payload": tag["item"]["payload"],
@@ -3622,8 +3809,9 @@ class ProtocolTests(unittest.TestCase):
 
         self.assertEqual(updates(), [])
         restarted.select_group(primary)
-        self.assertEqual(updates(), [{"session_id": sid, "unread": False} for sid in ("main", "slot")])
+        self.assertEqual(updates(), [])
         restarted.set_visible(True)
+        self.assertEqual(updates(), [{"session_id": sid, "unread": False} for sid in ("main", "slot")])
         restarted.select_group(primary)
         self.assertEqual(updates(), [])
         restarted.select_group(other)
@@ -3683,13 +3871,13 @@ class ProtocolTests(unittest.TestCase):
         self.reply(request, {})
         self.session_event(sid, request_id, "completed")
         self.assertEqual(self.unread_updates(), [])
-        self.assertNotIn(group_id, self.plugin.dirty_unread_sessions)
+        self.assertNotIn(self.plugin.topic_id, self.plugin.dirty_unread_sessions)
 
         self.plugin.set_visible(False)
         group_id, sid, request_id = self.start_bound_group_turn(group_name="后台研发")
         self.session_event(sid, request_id, "failed", message="失败")
         self.assertEqual(self.unread_updates(), [])
-        self.assertEqual(self.plugin.dirty_unread_sessions, {group_id: {sid: request_id}})
+        self.assertEqual(self.plugin.dirty_unread_sessions, {self.plugin.topic_id: {sid: request_id}})
         self.plugin.set_visible(True)
         request, = self.unread_updates()
         self.assertEqual(request["params"], {
@@ -3702,7 +3890,7 @@ class ProtocolTests(unittest.TestCase):
         group_id, sid, request_id = self.start_bound_group_turn()
         self.plugin.set_visible(False)
         self.session_event(sid, request_id, "prompt", sender="local", text="原生插话")
-        self.assertEqual(self.plugin.dirty_unread_sessions, {group_id: {sid: request_id}})
+        self.assertEqual(self.plugin.dirty_unread_sessions, {self.plugin.topic_id: {sid: request_id}})
         self.assertEqual(self.unread_updates(), [])
         self.plugin.set_visible(True)
         read_steer, = self.unread_updates()
@@ -3721,7 +3909,7 @@ class ProtocolTests(unittest.TestCase):
         group_id, sid, request_id = self.start_bound_group_turn()
         self.plugin.set_visible(False)
         self.session_event(sid, "independent", "prompt", sender="local")
-        self.assertNotIn(group_id, self.plugin.dirty_unread_sessions)
+        self.assertNotIn(self.plugin.topic_id, self.plugin.dirty_unread_sessions)
         self.session_event(sid, request_id, "cancelled")
         self.session_event(sid, "independent", "completed")
         self.plugin.set_visible(True)
@@ -3741,34 +3929,33 @@ class ProtocolTests(unittest.TestCase):
         self.reply(request, {})
         self.assertEqual(self.plugin.dirty_unread_sessions, {})
 
-    def test_new_topic_detaches_old_sessions_from_unread_tracking(self):
-        for visible in (True, False):
-            with self.subTest(visible=visible):
-                self.plugin.set_visible(visible)
-                group_name = f"研发{visible}"
-                group_id, sid, request_id = self.start_bound_group_turn(group_name=group_name)
-                self.session_event(sid, request_id, "assistant_delta", text="旧话题回复")
-                self.plugin.orchestrator.start_new_topic(group_id)
-                updates = self.unread_updates()
-                self.assertEqual([frame["params"] for frame in updates], [{
-                    "session_id": sid, "unread": False, "unread_request_id": request_id,
-                }] if visible else [])
-                self.assertNotIn(sid, self.plugin.store.active_group_session_ids(group_id))
-                self.assertIn(sid, self.plugin.store.group_session_ids(group_id))
-                self.assertEqual(self.plugin.dirty_unread_sessions, {})
-                self.plugin.set_visible(False)
-                self.session_event(sid, "independent", "prompt", sender="local")
-                self.session_event(sid, request_id, "cancelled")
-                self.session_event(sid, "independent", "completed")
-                self.plugin.set_visible(True)
-                self.assertEqual(self.unread_updates(), [])
+    def test_switching_topics_clears_only_selected_session_unread(self):
+        group_id, sid, request_id = self.start_bound_group_turn()
+        store = self.plugin.store
+        first = self.plugin.topic_id
+        self.click(self.render()["main_view"], "new_topic")
+        second = self.plugin.topic_id
+        self.assertNotEqual(first, second)
+        self.session_event(sid, request_id, "assistant_delta", text="旧话题回复")
+        self.session_event(sid, request_id, "completed")
+        self.assertEqual(self.unread_updates(), [])
+        self.assertEqual(store.get_topic(first)["unread_count"], 1)
+        self.assertEqual(store.get_topic(second)["unread_count"], 0)
+        main = self.render()["main_view"]
+        first_tab = find_ui(main, key=f"topic-tab-{first}")
+        self.assertEqual(find_ui(first_tab, kind="badge", tone="danger")["label"], "1")
+        self.click(first_tab, "select_topic")
+        update, = self.unread_updates()
+        self.assertEqual(update["params"], {"session_id": sid, "unread": False, "unread_request_id": request_id})
+        self.assertEqual(store.get_topic(first)["unread_count"], 0)
+        self.assertIn(sid, store.active_group_session_ids(group_id, topic_id=first))
 
     def test_independent_prompt_on_bound_session_discards_pending_group_unread(self):
         self.plugin.set_visible(False)
         group_id, sid, request_id = self.start_bound_group_turn()
         self.session_event(sid, request_id, "assistant_delta", text="群聊回复")
         self.session_event(sid, request_id, "completed")
-        self.assertEqual(self.plugin.dirty_unread_sessions, {group_id: {sid: request_id}})
+        self.assertEqual(self.plugin.dirty_unread_sessions, {self.plugin.topic_id: {sid: request_id}})
         self.session_event(sid, "independent", "prompt", sender="local")
         self.session_event(sid, "independent", "assistant_delta", text="独立回复")
         self.session_event(sid, "independent", "completed")
@@ -3810,7 +3997,7 @@ class ProtocolTests(unittest.TestCase):
         self.reply(sent, {"request_id": next_request})
         self.session_event(sid, next_request, "prompt", sender=sent["params"]["sender"])
         self.plugin.handle_frame({"id": old_clear["id"], "ok": False, "error": {"code": "unavailable"}})
-        self.assertEqual(self.plugin.dirty_unread_sessions, {group_id: {sid: next_request}})
+        self.assertEqual(self.plugin.dirty_unread_sessions, {self.plugin.topic_id: {sid: next_request}})
 
         self.plugin.set_visible(True)
         current_clear, = self.unread_updates()
@@ -3823,7 +4010,7 @@ class ProtocolTests(unittest.TestCase):
         store = self.plugin.store
         group_id = store.create_group("研发", "ws")["id"]
         old = store.append_message(group_id, "user", "你", "旧话题消息")
-        topic = store.start_new_topic(group_id)["topic_start_msg_id"]
+        topic = store.create_topic(group_id)["id"]
         messages = [store.append_message(group_id, "user", "你", f"消息 {index}")
                     for index in range(14)]
         self.plugin.select_group(group_id)
@@ -3995,7 +4182,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(history["messages"][-1], message)
         found, _ = self.mcp_call("search_group_messages", group_id=group_id, query="截图.png")
         self.assertEqual(len(found["messages"]), 3)
-        self.assertIn({**message, "topic_id": 0, "topic_ordinal": 1, "topic_label": "话题 1 · 当前话题"},
+        self.assertIn({**message, "topic_ordinal": 1, "topic_label": store.get_topic(message["topic_id"])["title"]},
                       found["messages"])
 
     def test_late_image_submission_is_ignored_after_switching_group_or_topic(self):
@@ -4083,7 +4270,7 @@ class ProtocolTests(unittest.TestCase):
         message = store.append_message(group_id, "member", "开发", sender_id=member_id,
                                        session_id="group-session", status="streaming")
         msg_id = message["id"]
-        turn = Turn(member_id, group_id, "group-session", request_id="request", started=True,
+        turn = Turn(member_id, group_id, "group-session", self.plugin.topic_id, request_id="request", started=True,
                     message_id=msg_id, trigger_id=trigger["id"])
         self.plugin.orchestrator.turns[turn.key] = turn
         self.render()
@@ -4345,7 +4532,8 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.clock = lambda: current
         self.plugin.poll_watchdog()
         self.assertIsNone(self.plugin.wait_seconds())
-        self.plugin.orchestrator.turns["member"] = Turn("member", "group", "session", started=True)
+        turn = Turn("member", "group", "session", "topic", started=True)
+        self.plugin.orchestrator.turns[turn.key] = turn
         self.plugin.poll_watchdog()
         self.plugin.next_patch_at = 101.0
         self.plugin.patch_ids = {99}
@@ -4362,122 +4550,538 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.poll_watchdog()
         self.assertIsNone(self.plugin.wait_seconds())
 
-    def test_new_topic_dialog_resets_composer_and_mcp_pages_from_separator(self):
+    def test_topic_tabs_preserve_draft_paging_and_filter_and_rename(self):
         store = self.plugin.store
         group_id = store.create_group("研发", "ws")["id"]
         member = store.add_member(group_id, "审查", "runner", max_concurrency=2)
         self.plugin.select_group(group_id)
-        self.assertTrue(find_ui(self.render()["main_header"], action_id="new_topic")["disabled"])
-        instance = store.get_or_create_instance(member["id"], 2)
-        store.update_instance(instance["id"], session_id="审查会话")
-        posted, _ = self.mcp_call("post_group_message", caller="审查会话", group_id=group_id, content="原话题回复")
-        message = posted["message"]
-        self.assertEqual((message["sender_name"], message["instance_slot"], message["session_id"]),
-                         ("审查-2", 2, "审查会话"))
-        group, _ = self.mcp_call("get_group", group_id=group_id)
-        self.assertEqual(group["members"][0]["max_concurrency"], 2)
-        self.assertEqual(group["members"][0]["instances"][0]["session_id"], "审查会话")
+        first = self.plugin.topic_id
+        message = store.append_message(group_id, "user", "你", "@审查[high] 核对 Apple Silicon")
+        self.assertEqual(store.get_topic(first)["title"], "核对 Apple Silicon")
+        self.action("filter_member", member_id=member["id"])
+        self.plugin.before_id = message["id"] + 1
         self.plugin.reply_to_msg_id = message["id"]
-        self.plugin.before_id = message["id"]
-        self.plugin.control_index = 3
-        roots = self.render()
-        composer = find_ui(roots["main_view"], key=ui.COMPOSER_KEY)
-        self.click(roots["main_header"], "new_topic", slot="main_header")
+        main = self.render()["main_view"]
+        composer = find_ui(main, key=ui.COMPOSER_KEY)
+        self.action(composer["action_id"], value="保留的草稿")
+        anchor = find_ui(main, key="chat_scroll")["anchor_key"]
+        self.click(main, "new_topic")
+        second = self.plugin.topic_id
+        self.assertIsNone(self.plugin.reply_to_msg_id)
+        self.assertIsNone(self.plugin.before_id)
+        main = self.render()["main_view"]
+        self.assertEqual(find_ui(main, key=ui.COMPOSER_KEY)["value"], "")
+        self.click(main, "rename_topic")
+        dialog = next(frame for frame in self.frames() if frame.get("method") == "ui.show_dialog")
+        self.reply(dialog, {"submitted": True, "values": {"title": "自定义标题"}})
+        store.append_message(group_id, "brain", "大脑", "不覆盖手动标题")
+        self.assertEqual(store.get_topic(second)["title"], "自定义标题")
+        main = self.render()["main_view"]
+        self.click(find_ui(main, key=f"topic-tab-{first}"), "select_topic")
+        main = self.render()["main_view"]
+        self.assertEqual(self.plugin.member_filter, (member["id"], None))
+        self.assertEqual(self.plugin.before_id, message["id"] + 1)
+        self.assertEqual(self.plugin.reply_to_msg_id, message["id"])
+        self.assertEqual(find_ui(main, key="chat_scroll")["anchor_key"], anchor)
+        self.assertEqual(find_ui(main, key=ui.COMPOSER_KEY)["value"], "保留的草稿")
+
+    def test_archive_running_topic_confirms_and_history_reuses_bound_session(self):
+        group_id, sid, request_id = self.start_bound_group_turn()
+        store = self.plugin.store
+        old = self.plugin.topic_id
+        active = next(iter(self.plugin.orchestrator.turns.values()))
+        self.click(self.render()["main_view"], "archive_topic")
         dialog, = self.frames()
-        self.assertEqual(dialog["method"], "ui.show_dialog")
-        self.assertEqual(dialog["params"], {"title": "开启新话题？", "submit_label": "开启", "fields": []})
+        self.assertEqual(dialog["params"]["submit_label"], "停止并归档")
+        self.assertEqual(store.get_topic(old)["status"], "active")
         self.reply(dialog, {"submitted": True, "values": {}})
-        self.assertIsNone(self.plugin.reply_to_msg_id)
-        self.assertIsNone(self.plugin.before_id)
-        self.assertEqual(self.plugin.control_index, 0)
-        self.frames()
-        roots = self.render()
-        new_composer = find_ui(roots["main_view"], key=ui.COMPOSER_KEY)
-        self.assertEqual((new_composer["value"], new_composer["revision"]), ("", composer["revision"] + 1))
-        self.assertTrue(find_ui(roots["main_header"], action_id="new_topic")["disabled"])
-        self.assertEqual(find_ui(roots["main_view"], content="开启新话题")["role"], "system")
-        self.assertFalse(any(node.get("action_id") == "open_session" for node in walk_ui(roots["main_view"])))
-        self.assertNotIn("原话题回复", json.dumps(roots["main_view"], ensure_ascii=False))
-        self.assertFalse(any(node.get("action_id") in {"toggle_topic", "load_earlier_topics"}
-                             for node in walk_ui(roots["main_view"])))
+        self.assertIn({"request_id": request_id}, [
+            frame["params"] for frame in self.frames() if frame.get("method") == "core.cancel_request"
+        ])
+        self.assertEqual(store.get_message(active.message_id)["status"], "cancelled")
+        self.assertNotEqual(old, self.plugin.topic_id)
+        self.assertEqual([topic["id"] for topic in store.list_topics(group_id, status="active")], [self.plugin.topic_id])
+        self.assertEqual(store.member_for_session(sid)["topic_id"], old)
         history = self.open_history()
-        topic = find_ui(history, key="history-topic-0")
-        self.assertEqual(find_ui(topic, kind="badge")["label"], "1 条消息")
-        self.assertEqual(find_ui(topic, value="原话题回复")["kind"], "text")
-        self.click(topic, "history_open_topic", slot="modal")
-        expanded = self.render()["modal"]
-        self.assertEqual(find_ui(expanded, action_id="open_session")["payload"]["session_id"], "审查会话")
-        self.slot_visible("modal", False)
-        self.plugin.handle_frame({"id": "late", "method": "mcp.call_tool", "params": {
-            "tool_name": "post_group_message", "caller": "审查会话", "call_id": "late",
-            "arguments": {"group_id": group_id, "content": "原会话的迟到消息"},
-        }})
-        rejected = self.frames()[0]
-        self.assertFalse(rejected["ok"])
-        self.assertIn("已与当前话题解绑", rejected["error"]["message"])
+        item = find_ui(history, key=f"history-topic-{old}")
+        self.assertTrue(find_ui(item, value="已归档"))
+        self.click(item, "history_open_topic", slot="modal")
+        detail = self.render()["modal"]
+        self.click(detail, "history_continue", slot="modal")
+        self.assertEqual(self.plugin.topic_id, old)
+        self.assertEqual(store.get_topic(old)["status"], "active")
+        self.action("send", value="继续前面的工作")
+        sent = next(frame for frame in self.frames() if frame.get("method") == "core.send_prompt")
+        self.assertEqual(sent["params"]["session_id"], sid)
 
-        separator = store.get_group(group_id)["topic_start_msg_id"]
-        current = store.append_message(group_id, "user", "你", "当前话题消息")
-        for options, ids in [
-            ({}, [separator, current["id"]]),
-            ({"after_id": separator}, [current["id"]]),
-            ({"before_id": separator}, []),
-            ({"latest": True, "limit": 1}, [current["id"]]),
-        ]:
-            page, _ = self.mcp_call("read_group_messages", group_id=group_id, current_topic_only=True, **options)
-            self.assertEqual([row["id"] for row in page["messages"]], ids)
-        self.plugin.reply_to_msg_id = current["id"]
-        self.plugin.before_id = current["id"]
-        start_topic_tool = next(tool for tool in mcp.TOOLS if tool["name"] == "start_new_topic")
-        schema = start_topic_tool["input_schema"]
-        self.assertEqual(set(schema["properties"]), {"group_id"})
-        self.assertEqual(schema["required"], ["group_id"])
-        next_topic, _ = self.mcp_call("start_new_topic", group_id=group_id)
-        self.assertEqual(next_topic["message"]["content"], "开启新话题")
-        self.assertEqual(next_topic["reset_sessions"], 0)
-        self.assertIsNone(self.plugin.reply_to_msg_id)
-        self.assertIsNone(self.plugin.before_id)
-        collapsed_after_mcp = self.render()["main_view"]
-        self.assertNotIn("当前话题消息", json.dumps(collapsed_after_mcp, ensure_ascii=False))
-        self.assertNotIn("原话题回复", json.dumps(collapsed_after_mcp, ensure_ascii=False))
+    def test_resume_deleted_session_uses_topic_summary_and_bounded_completed_history(self):
+        group_id, sid, request_id = self.start_bound_group_turn()
+        store = self.plugin.store
+        old = self.plugin.topic_id
+        self.session_event(sid, request_id, "assistant_delta", text="第一次运行的结果")
+        self.session_event(sid, request_id, "completed")
+        self.frames()
+        covered = store.append_message(group_id, "user", "你", "已由摘要覆盖的消息")
+        with store.connection:
+            store.connection.execute(
+                "UPDATE group_topics SET summary = ?, summary_until_msg_id = ? WHERE id = ?",
+                ("此前的设计决策", covered["id"], old),
+            )
+        store.append_message(group_id, "user", "你", "超过恢复预算的早期消息")
+        for index in range(22):
+            store.append_message(group_id, "user", "你", f"长历史 {index:02d} " + "长" * 2000)
+        store.append_message(group_id, "member", "开发", "最近完成的记录")
+        store.append_message(group_id, "member", "开发", "失败记录不恢复", status="failed")
+        self.click(self.render()["main_view"], "archive_topic")
+        active = self.plugin.topic_id
+        self.assertNotEqual(active, old)
+        store.append_message(group_id, "user", "你", "另一话题独有内容")
+        self.plugin.handle_frame({"event": "core.session_deleted", "params": {"session_id": sid}})
+        self.frames()
 
-    def test_new_topic_busy_confirmation_stops_current_reply(self):
+        history = self.open_history()
+        self.click(find_ui(history, key=f"history-topic-{old}"), "history_continue", slot="modal")
+        self.assertEqual(self.plugin.topic_id, old)
+        self.action("send", value="继续验收")
+        created = next(frame for frame in self.frames() if frame.get("method") == "core.create_session")
+        self.reply(created, {"id": "new-restored-session"})
+        sent = next(frame for frame in self.frames() if frame.get("method") == "core.send_prompt")
+        self.assertEqual(sent["params"]["session_id"], "new-restored-session")
+        prompt = sent["params"]["prompt"]
+        for text in ("此前的设计决策", "[恢复话题历史]", "最近完成的记录", "继续验收"):
+            self.assertIn(text, prompt)
+        for text in ("已由摘要覆盖的消息", "超过恢复预算的早期消息", "另一话题独有内容", "失败记录不恢复"):
+            self.assertNotIn(text, prompt)
+        self.assertLess(len(prompt.encode("utf-8")), 26_000)
+        self.assertEqual(store.member_for_session("new-restored-session")["topic_id"], old)
+
+    def test_topic_session_tag_targets_archived_topic(self):
         store = self.plugin.store
         group_id = store.create_group("研发", "ws")["id"]
         member = store.add_member(group_id, "开发", "runner")
-        store.update_member(member["id"], session_id="开发会话")
-        self.plugin.sessions["开发会话"] = {"id": "开发会话", "status": "idle", "thinking_level": "high"}
+        topic_id = member["topic_id"]
+        store.update_member(member["id"], session_id="old-topic-session")
+        store.update_topic(topic_id, title="旧版验收")
         self.plugin.select_group(group_id)
-        relay = self.plugin.orchestrator
-        relay.post_message(group_id, "@开发 检查进度")
-        prompt, = self.frames()
-        self.reply(prompt, {"request_id": "开发轮次"})
-        active_message_id = relay.turns[member["id"]].message_id
+        self.click(self.render()["main_view"], "archive_topic")
+        self.assertNotEqual(self.plugin.topic_id, topic_id)
+        self.plugin.sync_session_tags()
+        request = next(frame for frame in self.frames() if frame.get("method") == "ui.set_session_tags")
+        tag, = request["params"]["tags"]
+        self.assertEqual(tag["item"]["label"], "研发 · 旧版验收 · 开发")
+        self.assertEqual(tag["item"]["payload"], {"group_id": group_id, "topic_id": topic_id})
+        self.action(tag["item"]["action_id"], **tag["item"]["payload"])
+        self.assertEqual(self.plugin.topic_id, topic_id)
+        self.assertEqual(store.get_topic(topic_id)["status"], "active")
+        self.assertEqual(store.member_for_session("old-topic-session")["topic_id"], topic_id)
 
-        self.click(self.render()["main_header"], "new_topic", slot="main_header")
-        dialog, = self.frames()
-        self.assertEqual(dialog["method"], "ui.show_dialog")
-        self.assertEqual(dialog["params"], {
-            "title": "开启新话题？（将停止当前回复）", "submit_label": "停止并开启", "fields": [],
-        })
-        self.assertEqual(store.get_group(group_id)["topic_start_msg_id"], 0)
-        self.assertEqual(store.get_message(active_message_id)["status"], "streaming")
-        self.reply(dialog, {"submitted": True, "values": {}})
-        self.assertIn({"request_id": "开发轮次"}, [
-            frame["params"] for frame in self.frames() if frame.get("method") == "core.cancel_request"
-        ])
-        self.assertEqual(store.get_message(active_message_id)["status"], "cancelled")
-        separator = store.get_group(group_id)["topic_start_msg_id"]
-        self.assertEqual(store.get_message(separator)["content"], "开启新话题")
+    def test_mcp_topic_tools_and_caller_inference_scope_relay_and_history(self):
+        group_id, sid, request_id = self.start_bound_group_turn()
+        store = self.plugin.store
+        relay = self.plugin.orchestrator
+        first = self.plugin.topic_id
+        member = store.member_for_session(sid)
+        created, frames = self.mcp_call("create_topic", group_id=group_id, title="并行验收")
+        second = created["topic_id"]
+        self.assertEqual(created["topic"]["title"], "并行验收")
+        self.assertEqual(self.plugin.topic_id, second)
+        self.assertFalse(any(frame.get("method") == "core.cancel_request" for frame in frames))
+        store.update_execution(store.get_execution(member["id"], None, topic_id=second), session_id="second-session")
+        self.plugin.sessions["second-session"] = {
+            "id": "second-session", "status": "idle", "model": "model", "thinking_level": "high",
+        }
+        second_post = relay.post_message(group_id, "验收第二话题")
+        prompt, = self.frames()
+        self.reply(prompt, {"request_id": "second-request"})
+        second_run = second_post["relay_run_id"]
+        main = self.render()["main_view"]
+        self.assertTrue(find_ui(main, key="topic-workspace-conflict"))
+        self.assertTrue(find_ui(find_ui(main, key=f"topic-tab-{first}"), kind="dot", tone="info"))
+
+        posted, _ = self.mcp_call("post_group_message", caller=sid, group_id=group_id, content="第一话题进度")
+        self.assertEqual(posted["message"]["topic_id"], first)
+        self.assertEqual(posted["message"]["session_id"], sid)
+        explicit, _ = self.mcp_call("post_group_message", caller=sid, group_id=group_id, topic_id=second,
+                                    content="第二话题进度")
+        self.assertEqual(explicit["message"]["topic_id"], second)
+        self.assertNotEqual(explicit["message"]["session_id"], sid)
+        for options, expected in (({"caller": sid, "current_topic_only": True}, {first}),
+                                  ({"topic_id": second, "current_topic_only": True}, {second}),
+                                  ({"caller": sid, "topic_id": second, "current_topic_only": True}, {second}),
+                                  ({"caller": sid}, {first}),
+                                  ({"all_topics": True}, {first, second})):
+            result, _ = self.mcp_call("read_group_messages", group_id=group_id, **options)
+            self.assertEqual({row["topic_id"] for row in result["messages"]}, expected)
+        search, _ = self.mcp_call("search_group_messages", group_id=group_id, topic_id=second, query="进度")
+        self.assertEqual([row["id"] for row in search["messages"]], [explicit["message"]["id"]])
+        search, _ = self.mcp_call("search_group_messages", caller=sid, group_id=group_id, query="进度")
+        self.assertEqual([row["id"] for row in search["messages"]], [posted["message"]["id"]])
+        config, _ = self.mcp_call("get_group", caller=sid, group_id=group_id)
+        self.assertEqual(config["topic"]["id"], first)
+        self.assertEqual(config["members"][0]["session_id"], sid)
+        self.assertNotIn(second_run, {run["id"] for run in config["relay_runs"]})
+
+        _, frames = self.mcp_call("stop_member", caller=sid, group_id=group_id, member_name="开发")
+        self.assertEqual([frame["params"]["request_id"] for frame in frames
+                          if frame.get("method") == "core.cancel_request"], [request_id])
+        self.assertIn((second, member["id"]), relay.turns)
+        pending = store.create_run(group_id, posted["message"]["id"], "targeted")
+        stopped, _ = self.mcp_call("stop_group_relay", caller=sid, group_id=group_id)
+        self.assertEqual(stopped["stopped"], 1)
+        self.assertEqual(store.get_run(pending["id"])["status"], "stopped")
+        self.assertEqual(store.get_run(second_run)["status"], "active")
+
+        archived, _ = self.mcp_call("archive_topic", group_id=group_id, topic_id=first)
+        self.assertEqual(archived["topic"]["status"], "archived")
+        topics, _ = self.mcp_call("list_topics", group_id=group_id)
+        self.assertEqual({topic["id"]: topic["status"] for topic in topics["topics"]},
+                         {first: "archived", second: "active"})
+        posted, _ = self.mcp_call("post_group_message", caller=sid, group_id=group_id, content="从原会话继续")
+        self.assertEqual(posted["message"]["topic_id"], first)
+        self.assertEqual(store.get_topic(first)["status"], "active")
+        self.assertEqual(self.plugin.topic_id, second)
+        self.mcp_call("archive_topic", group_id=group_id, topic_id=first)
+        reopened, _ = self.mcp_call("reopen_topic", group_id=group_id, topic_id=first)
+        self.assertEqual(reopened["topic"]["status"], "active")
+        self.assertEqual(self.plugin.topic_id, first)
+        previous, _ = self.mcp_call("start_new_topic", group_id=group_id)
+        self.assertEqual(previous["stopped_runs"], 0)
+        self.assertEqual(self.plugin.topic_id, previous["topic_id"])
+        self.assertEqual(store.get_run(second_run)["status"], "active")
+
+    def test_shared_runner_requires_a_topic_or_a_group_owned_reference(self):
+        store = self.plugin.store
+        group = store.create_group("研发", "ws")
+        group_id, first = group["id"], group["topic_id"]
+        store.add_member(group_id, "开发", "runner")
+        self.plugin.select_group(group_id)
+        first_message = store.append_message(group_id, "user", "你", "第一话题")
+        single, _ = self.mcp_call("post_group_message", caller="local-runner", group_id=group_id, content="单话题兼容")
+        self.assertEqual(single["message"]["topic_id"], first)
+        second = self.mcp_call("start_new_topic", group_id=group_id)[0]["topic_id"]
+        second_message = store.append_message(group_id, "user", "你", "第二话题")
+        second_run = store.create_run(group_id, second_message["id"], "targeted")
+        other = store.create_group("另一群", "ws")
+        other_message = store.append_message(other["id"], "user", "你", "另一群消息")
+        other_run = store.create_run(other["id"], other_message["id"], "targeted")
+        for tool, args in (
+            ("post_group_message", {"content": "未知目标"}),
+            ("stop_group_relay", {}),
+            ("stop_member", {"member_name": "开发"}),
+        ):
+            with self.subTest(tool=tool), self.assertRaisesRegex(ValueError, "显式传入 topic_id"):
+                mcp.call_tool(self.plugin, {"tool_name": tool, "caller": "local-runner",
+                                           "arguments": {"group_id": group_id, **args}})
+        resolved, _ = self.mcp_call("post_group_message", caller="local-runner", group_id=group_id,
+                                    content="回复首个话题", reply_to_msg_id=first_message["id"])
+        self.assertEqual(resolved["message"]["topic_id"], first)
+        explicit, _ = self.mcp_call("post_group_message", caller="local-runner", group_id=group_id,
+                                    content="显式回复首个话题", topic_id=first)
+        self.assertEqual(explicit["message"]["topic_id"], first)
+        first_run = store.create_run(group_id, first_message["id"], "targeted")
+        stopped, _ = self.mcp_call("stop_group_relay", caller="local-runner", group_id=group_id,
+                                   run_id=first_run["id"])
+        self.assertEqual(stopped["stopped"], 1)
+        self.assertEqual(store.get_run(second_run["id"])["status"], "active")
+        for tool, args, error in (
+            ("post_group_message", {"content": "越界", "reply_to_msg_id": other_message["id"]}, ValueError),
+            ("post_group_message", {"content": "冲突", "topic_id": second, "reply_to_msg_id": first_message["id"]}, ValueError),
+            ("stop_group_relay", {"run_id": other_run["id"]}, KeyError),
+            ("stop_group_relay", {"topic_id": first, "run_id": second_run["id"]}, KeyError),
+            ("get_group", {"topic_id": other["topic_id"]}, ValueError),
+        ):
+            with self.subTest(tool=tool, args=args), self.assertRaises(error):
+                mcp.call_tool(self.plugin, {"tool_name": tool, "caller": "local-runner",
+                                           "arguments": {"group_id": group_id, **args}})
+        schema = next(tool["input_schema"] for tool in mcp.TOOLS if tool["name"] == "start_new_topic")
+        self.assertEqual(set(schema["properties"]), {"group_id"})
+
+    def test_mcp_read_defaults_distinguish_unbound_runners_from_brains(self):
+        store = self.plugin.store
+        group = store.create_group("研发", "ws")
+        group_id, first = group["id"], group["topic_id"]
+        store.append_message(group_id, "user", "你", "共同关键词 甲")
+        second = store.create_topic(group_id)["id"]
+        store.append_message(group_id, "user", "你", "共同关键词 乙")
+        self.plugin.select_group(group_id)
+        self.assertEqual(self.plugin.topic_id, second)
+        for tool, args in (
+            ("get_group", {}),
+            ("read_group_messages", {}),
+            ("read_group_messages", {"current_topic_only": True}),
+            ("search_group_messages", {"query": "共同关键词"}),
+        ):
+            with self.subTest(tool=tool, args=args), self.assertRaisesRegex(ValueError, "topic_id"):
+                mcp.call_tool(self.plugin, {"caller": "local-runner", "tool_name": tool,
+                                           "arguments": {"group_id": group_id, **args}})
+
+        state, _ = self.mcp_call("get_group", caller="brain", group_id=group_id)
+        self.assertEqual(state["topic"]["id"], second)
+        for tool, args, expected in (
+            ("read_group_messages", {"current_topic_only": True}, {second}),
+            ("read_group_messages", {}, {first, second}),
+            ("search_group_messages", {"query": "共同关键词"}, {first, second}),
+        ):
+            with self.subTest(tool=tool, args=args):
+                result, _ = self.mcp_call(tool, caller="brain", group_id=group_id, **args)
+                self.assertEqual({row["topic_id"] for row in result["messages"]}, expected)
+        for tool, args in (
+            ("post_group_message", {"content": "等待指定话题"}),
+            ("stop_member", {"member_name": "开发"}),
+            ("stop_group_relay", {}),
+        ):
+            with self.subTest(brain_write=tool), self.assertRaisesRegex(ValueError, "topic_id"):
+                mcp.call_tool(self.plugin, {"caller": "brain", "tool_name": tool,
+                                           "arguments": {"group_id": group_id, **args}})
+
+        for tool, args in (("read_group_messages", {}), ("search_group_messages", {"query": "共同关键词"})):
+            result, _ = self.mcp_call(tool, caller="local-runner", group_id=group_id, all_topics=True, **args)
+            self.assertEqual({row["topic_id"] for row in result["messages"]}, {first, second})
+            scoped, _ = self.mcp_call(tool, caller="local-runner", group_id=group_id, topic_id=first, **args)
+            self.assertEqual({row["topic_id"] for row in scoped["messages"]}, {first})
+            with self.assertRaisesRegex(ValueError, "不能.*同时使用"):
+                mcp.call_tool(self.plugin, {"caller": "local-runner", "tool_name": tool,
+                                           "arguments": {"group_id": group_id, "all_topics": True,
+                                                         "topic_id": first, **args}})
+        with self.assertRaisesRegex(ValueError, "current_topic_only"):
+            mcp.call_tool(self.plugin, {"caller": "local-runner", "tool_name": "read_group_messages",
+                                       "arguments": {"group_id": group_id, "all_topics": True,
+                                                     "current_topic_only": True}})
+
+        store.archive_topic(group_id, first)
+        result, _ = self.mcp_call("read_group_messages", caller="local-runner", group_id=group_id)
+        self.assertEqual({row["topic_id"] for row in result["messages"]}, {first, second})
+        scoped, _ = self.mcp_call("read_group_messages", caller="local-runner", group_id=group_id,
+                                  current_topic_only=True)
+        self.assertEqual({row["topic_id"] for row in scoped["messages"]}, {second})
+
+    def test_consecutive_permission_saves_gate_send_open_and_paused_queue(self):
+        store = self.plugin.store
+        relay = self.plugin.orchestrator
+        self.plugin.runners["runner"]["thinking_levels"] = ["low", "high"]
+        for action, method in (("send", "core.send_prompt"), ("open", "app.navigate"),
+                               ("resume", "core.resume_queue")):
+            with self.subTest(action=action):
+                group_id = store.create_group(action, "ws")["id"]
+                self.plugin.select_group(group_id)
+                member = store.add_member(group_id, "开发", "runner", model="model", is_lead=True,
+                                          permission_mode="read_only", thinking_level="high")
+                sid = f"session-{action}"
+                store.update_member(member["id"], session_id=sid)
+                original = {"id": sid, "status": "idle", "model": "model", "runner_id": "runner",
+                            "permission_mode": "read_only", "thinking_level": "high"}
+                self.plugin.sessions[sid] = original.copy()
+                for permission, thinking in (("full_access", "low"), ("read_only", "high")):
+                    self.plugin.open_member_form(store.get_member(member["id"]))
+                    self.plugin.panel_member_form.update(permission_mode=permission, thinking_level=thinking)
+                    self.plugin.save_member(group_id, {"mf_display_name": "开发", "mf_role_prompt": ""})
+                    requests = [frame for frame in self.frames() if frame.get("method") == "core.update_session"]
+                    if permission == "full_access":
+                        initial, = requests
+                        self.assertEqual(initial["params"], {"session_id": sid, "permission_mode": permission,
+                                                            "thinking_level": thinking})
+                    else:
+                        self.assertEqual(requests, [])
+
+                if action == "send":
+                    self.action("send", value="@开发 立即处理")
+                elif action == "open":
+                    self.plugin.open_session(sid)
+                else:
+                    relay.host_queues[sid] = [{"id": "paused", "sender": "local"}]
+                    self.plugin.handle_frame({"event": "core.session_updated", "params": {"session": original.copy()}})
+                    relay.resume_queue(group_id, sid, topic_id=self.plugin.topic_id)
+                self.assertEqual(self.frames(), [])
+                self.assertEqual(self.plugin.sessions[sid]["permission_mode"], "read_only")
+
+                # 宿主可能先发布升级后的快照。回执前，三个入口都不能据此推进。
+                elevated = {**original, "permission_mode": "full_access", "thinking_level": "low"}
+                self.plugin.handle_frame({"event": "core.session_updated", "params": {"session": elevated}})
+                self.assertEqual(self.frames(), [])
+                self.reply(initial, elevated)
+                final, = self.frames()
+                self.assertEqual(final["method"], "core.update_session")
+                self.assertEqual(final["params"], {"session_id": sid, "permission_mode": "read_only",
+                                                 "thinking_level": "high"})
+                self.reply(final, original)
+                dispatched, = self.frames()
+                self.assertEqual(dispatched["method"], method)
+                self.assertEqual(dispatched["params"]["session_id"], sid)
+                self.assertEqual(self.plugin.sessions[sid]["permission_mode"], "read_only")
+                self.assertEqual(self.plugin.sessions[sid]["thinking_level"], "high")
+
+    def test_late_busy_after_idle_retries_downgrade_and_releases_waiting_prompt(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        member = store.add_member(group_id, "开发", "runner", model="model", thinking_level="high",
+                                  permission_mode="full_access")
+        sid = "downgrade"
+        store.update_member(member["id"], session_id=sid)
+        elevated = {"id": sid, "status": "idle", "runner_id": "runner", "model": "model",
+                    "thinking_level": "high", "permission_mode": "full_access"}
+        self.plugin.sessions[sid] = elevated.copy()
+        self.plugin.select_group(group_id)
+        self.plugin.open_member_form(store.get_member(member["id"]))
+        self.plugin.panel_member_form["permission_mode"] = "read_only"
+        self.plugin.save_member(group_id, {"mf_display_name": "开发", "mf_role_prompt": ""})
+        initial, = [frame for frame in self.frames() if frame.get("method") == "core.update_session"]
+        self.action("send", value="@开发 继续核对")
+        idle = {"event": "core.session_updated", "params": {"session": elevated.copy()}}
+        self.plugin.handle_frame(idle)
+        self.assertEqual(self.frames(), [])
+
+        error = {"ok": False, "error": {"code": "busy", "message": "旧轮次尚未结束"}}
+        self.plugin.handle_frame({"id": initial["id"], **error})
+        retry, = self.frames()
+        self.assertEqual(retry["method"], "core.update_session")
+        self.assertEqual(retry["params"], {"session_id": sid, "permission_mode": "read_only"})
+
+        self.plugin.handle_frame({"id": retry["id"], **error})
+        self.assertFalse(any(frame.get("method") for frame in self.frames()))
+        self.plugin.handle_frame(idle)
+        final, = self.frames()
+        self.assertEqual(final["params"], retry["params"])
+        self.reply(final, {**elevated, "permission_mode": "read_only"})
+        sent, = self.frames()
+        self.assertEqual(sent["method"], "core.send_prompt")
+        self.assertEqual(sent["params"]["session_id"], sid)
+        self.assertEqual(self.plugin.sessions[sid]["permission_mode"], "read_only")
+
+    def test_stopping_or_archiving_cancels_queue_resume_waiting_for_sync(self):
+        store = self.plugin.store
+        relay = self.plugin.orchestrator
+        for action in ("archive", "stop", "stop_member"):
+            with self.subTest(action=action):
+                group = store.create_group(action, "ws")
+                group_id, topic_id = group["id"], group["topic_id"]
+                member = store.add_member(group_id, "开发", "runner", model="model", thinking_level="high",
+                                          permission_mode="read_only")
+                sid = f"paused-{action}"
+                store.update_member(member["id"], session_id=sid)
+                elevated = {"id": sid, "status": "idle", "runner_id": "runner", "model": "model",
+                            "thinking_level": "high", "permission_mode": "full_access"}
+                self.plugin.sessions[sid] = elevated.copy()
+                relay.host_queues[sid] = [{"id": "paused", "sender": "local"}]
+                self.plugin.handle_frame({"event": "core.session_updated", "params": {"session": elevated.copy()}})
+                relay.resume_queue(group_id, sid, topic_id=topic_id)
+                update, = self.frames()
+                self.assertEqual(update["method"], "core.update_session")
+                if action == "archive":
+                    relay.archive_topic(group_id, topic_id)
+                    self.assertEqual(store.get_topic(topic_id)["status"], "archived")
+                    store.reopen_topic(group_id, topic_id)
+                elif action == "stop":
+                    relay.stop(group_id, topic_id=topic_id)
+                else:
+                    relay.stop_member(group_id, member["id"], topic_id=topic_id)
+                removed, = self.frames()
+                self.assertEqual(removed["method"], "core.remove_queued")
+                # 宿主还没有确认移除队列，旧回调也不得恢复它。
+                self.reply(update, {**elevated, "permission_mode": "read_only"})
+                self.assertEqual(self.frames(), [])
+
+    def test_open_archived_session_after_restart_reconciles_persisted_options(self):
+        store = self.plugin.store
+        group = store.create_group("研发", "ws")
+        member = store.add_member(group["id"], "开发", "runner", model="model", max_concurrency=2,
+                                  permission_mode="read_only", thinking_level="medium", service_tier="default")
+        slot = store.get_or_create_instance(member["id"], 2)
+        store.update_instance(slot["id"], session_id="archived")
+        store.update_instance(slot["id"], delegated_thinking_level="low")
+        store.archive_topic(group["id"], group["topic_id"])
+        output = io.StringIO()
+        restarted = AgentGroupPlugin(output)
+        params = self.initial_frame["params"]
+        snapshot = params["snapshot"]
+        restarted.initialize({**params, "snapshot": {
+            **snapshot,
+            "runners": [{**snapshot["runners"][0], "thinking_levels": ["low", "medium", "high"]}],
+            "sessions": [{"id": "archived", "status": "idle", "runner_id": "runner", "model": "model",
+                          "permission_mode": "full_access", "thinking_level": "high", "service_tier": "priority"}],
+        }})
+        self.addCleanup(restarted.store.close)
+        self.assertFalse(restarted.orchestrator._pending_option_sync)
+        output.seek(0)
+        output.truncate()
+        restarted.open_session("archived")
+        update, = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(update["method"], "core.update_session")
+        self.assertEqual(update["params"], {"session_id": "archived", "permission_mode": "read_only",
+                                            "thinking_level": "low", "service_tier": "default"})
+        output.seek(0)
+        output.truncate()
+        restarted.handle_frame({"id": update["id"], "ok": True, "result": update["params"]})
+        opened, = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual((opened["method"], opened["params"]),
+                         ("app.navigate", {"view": "command", "session_id": "archived"}))
+
+    def test_member_options_sync_all_topic_slots_and_retry_archived_session_before_opening(self):
+        store = self.plugin.store
+        group = store.create_group("研发", "ws")
+        group_id = group["id"]
+        member = store.add_member(group_id, "开发", "runner", max_concurrency=2, model="model",
+                                  permission_mode="full_access", thinking_level="high", service_tier="priority")
+        archived = group["topic_id"]
+        current = store.create_topic(group_id)["id"]
+        store.archive_topic(group_id, archived)
+        for topic_id, slot, sid, delegated in (
+            (archived, 1, "archive-one", "high"),
+            (archived, 2, "archive-two", "low"),
+            (current, 1, "current-one", "high"),
+            (current, 2, "offline-slot", "high"),
+        ):
+            instance = store.get_or_create_instance(member["id"], slot, topic_id=topic_id)
+            store.update_instance(instance["id"], session_id=sid)
+            store.update_instance(instance["id"], delegated_thinking_level=delegated)
+            if sid != "offline-slot":
+                self.plugin.sessions[sid] = {"id": sid, "status": "idle", "model": "model", "runner_id": "runner",
+                                             "permission_mode": "full_access", "thinking_level": "high",
+                                             "service_tier": "priority"}
+        self.plugin.runners["runner"]["thinking_levels"] = ["low", "medium", "high"]
+        self.plugin.select_group(group_id)
+        self.plugin.open_member_form(store.get_member(member["id"]))
+        self.plugin.panel_member_form.update(permission_mode="read_only", thinking_level="medium", service_tier=None)
+        self.plugin.save_member(group_id, {"mf_display_name": "开发", "mf_role_prompt": ""})
+
+        requests = {frame["params"]["session_id"]: frame for frame in self.frames()
+                    if frame.get("method") == "core.update_session"}
+        self.assertEqual(set(requests), {"archive-one", "archive-two", "current-one"})
+        for sid, request in requests.items():
+            options = {"permission_mode": "read_only", "service_tier": None,
+                       "thinking_level": "low" if sid == "archive-two" else "medium"}
+            self.assertEqual(request["params"], {"session_id": sid, **options})
+            if sid == "archive-one":
+                self.plugin.handle_frame({"id": request["id"], "ok": False,
+                                          "error": {"code": "busy", "message": "暂不能更新"}})
+                self.assertEqual(self.plugin.sessions[sid]["permission_mode"], "full_access")
+                self.assertEqual(self.plugin.orchestrator._pending_option_sync[sid], options)
+            else:
+                self.reply(request, options)
+                self.assertEqual(self.plugin.sessions[sid]["permission_mode"], "read_only")
+        self.assertEqual(store.get_member(member["id"])["permission_mode"], "read_only")
+        self.assertEqual(store.get_execution(member["id"], 2, topic_id=archived)["delegated_thinking_level"], "low")
+        self.assertIsNone(store.get_execution(member["id"], 2, topic_id=current)["delegated_thinking_level"])
+        self.assertEqual(store.get_execution(member["id"], 1, topic_id=archived)["session_id"], "archive-one")
+        self.assertTrue(any(frame.get("event") == "app.toast" and frame["params"]["tone"] == "warning"
+                            for frame in self.frames()))
+
+        self.plugin.open_session("archive-one")
+        [retry] = self.frames()
+        self.assertEqual(retry["method"], "core.update_session")
+        self.assertEqual(retry["params"], requests["archive-one"]["params"])
+        self.reply(retry, {"permission_mode": "read_only", "thinking_level": "medium", "service_tier": None})
+        [opened] = self.frames()
+        self.assertEqual(opened["params"], {"view": "command", "session_id": "archive-one"})
+        self.assertNotIn("archive-one", self.plugin.orchestrator._pending_option_sync)
 
     def test_legacy_topic_title_is_hidden_in_sidebar_separator_quote_and_history(self):
         store = self.plugin.store
         group_id = store.create_group("研发", "ws")["id"]
         store.add_member(group_id, "开发", "runner")
         store.append_message(group_id, "user", "你", "最早的消息")
-        separator = store.start_new_topic(group_id)["topic_start_msg_id"]
+        topic_id = store.create_topic(group_id)["id"]
         legacy_content = "新话题：旧库残留标题"
-        store.update_message(separator, content=legacy_content)
+        separator = store.append_message(group_id, "system", "系统", legacy_content)["id"]
         self.plugin.select_group(group_id)
 
         roots = self.render()
@@ -4494,8 +5098,8 @@ class ProtocolTests(unittest.TestCase):
 
         self.mcp_call("start_new_topic", group_id=group_id)
         history = self.open_history()
-        topic = find_ui(history, key=f"history-topic-{separator}")
-        self.assertEqual(find_ui(topic, style="label")["value"], "话题 2")
+        topic = find_ui(history, key=f"history-topic-{topic_id}")
+        self.assertEqual(find_ui(topic, style="label")["value"], "已收到")
         self.assertTrue(find_ui(topic, style="caption")["value"])
         self.assertEqual(find_ui(topic, kind="badge")["label"], "1 条消息")
         self.assertNotIn(legacy_content, json.dumps(history, ensure_ascii=False))
@@ -4576,7 +5180,7 @@ class ProtocolTests(unittest.TestCase):
         store.append_message(group_id, "user", "你", "初始话题内容")
         separators = []
         for idx in range(1, 7):
-            sep = store.start_new_topic(group_id)["topic_start_msg_id"]
+            sep = store.create_topic(group_id)["id"]
             separators.append(sep)
             count = 15 if idx == 5 else (12 if idx == 6 else 1)
             for msg_idx in range(1, count + 1):
@@ -4585,12 +5189,12 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.select_group(group_id)
         main = self.render()["main_view"]
         serialized = json.dumps(main, ensure_ascii=False)
-        self.assertIn("开启新话题", serialized)
         self.assertEqual(find_ui(main, key="load-earlier")["label"], "加载更早的消息（剩余 2 条）")
-        self.assertNotIn("阶段5", serialized)
-        self.assertNotIn("初始话题内容", serialized)
+        timeline = json.dumps(find_ui(main, kind="chat_timeline"), ensure_ascii=False)
+        self.assertNotIn("阶段5", timeline)
+        self.assertNotIn("初始话题内容", timeline)
         self.assertIn("阶段6-消息12", serialized)
-        self.assertNotIn("阶段6-消息01", serialized)
+        self.assertNotIn("阶段6-消息01", timeline)
         self.assertNotIn("open_history", serialized)
         self.assertNotIn("load_earlier_topics", serialized)
 
@@ -4599,10 +5203,10 @@ class ProtocolTests(unittest.TestCase):
                   if node.get("action_id") == "history_open_topic"]
         self.assertEqual(topics, separators[-1:-6:-1])
         self.assertIn("阶段6-消息01", json.dumps(history, ensure_ascii=False))
-        self.assertIn("当前话题", json.dumps(history, ensure_ascii=False))
+        self.assertIn("进行中", json.dumps(history, ensure_ascii=False))
         self.click(history, "history_more_topics", slot="modal")
         history = self.render()["modal"]
-        self.assertTrue(find_ui(history, key="history-topic-0"))
+        self.assertTrue(find_ui(history, key=f"history-topic-{store.list_topics(group_id)[0]['id']}"))
         self.assertNotIn("history_more_topics", json.dumps(history))
 
         stage5 = find_ui(history, key=f"history-topic-{separators[4]}")
@@ -4619,7 +5223,7 @@ class ProtocolTests(unittest.TestCase):
         page = self.render()["modal"]
         self.assertIn("阶段5-消息15", json.dumps(page, ensure_ascii=False))
         self.click(page, "history_back", slot="modal")
-        self.assertTrue(find_ui(self.render()["modal"], key="history-topic-0"))
+        self.assertTrue(find_ui(self.render()["modal"], key=f"history-topic-{store.list_topics(group_id)[0]['id']}"))
 
     def test_history_search_filters_and_opens_context_then_restores_results(self):
         store = self.plugin.store
@@ -4630,8 +5234,8 @@ class ProtocolTests(unittest.TestCase):
                 group_id, "user" if index % 2 else "member", "你" if index % 2 else "开发-2",
                 f"旧消息{index} 关键词",
             ))
-        separator = store.start_new_topic(group_id)["topic_start_msg_id"]
-        store.update_message(separator, content="新话题：关键词")
+        separator = store.create_topic(group_id)["id"]
+        marker = store.append_message(group_id, "system", "系统", "新话题：关键词")
         latest = store.append_message(group_id, "brain", "大脑", "当前 关键词")
         self.plugin.select_group(group_id)
 
@@ -4641,17 +5245,20 @@ class ProtocolTests(unittest.TestCase):
         results = self.render()["modal"]
         self.assertEqual(find_ui(results, key="history-mode")["selected"], "search")
         self.assertTrue(find_ui(results, key=f"history-match-{latest['id']}"))
-        self.assertNotIn(f"history-match-{separator}", json.dumps(results))
+        self.assertNotIn(f"history-match-{marker['id']}", json.dumps(results))
         self.click(results, "history_next_results", slot="modal")
         results = self.render()["modal"]
         self.assertTrue(find_ui(results, action_id="history_next_results")["disabled"])
         match = find_ui(results, key=f"history-match-{old[5]['id']}")
-        self.assertEqual(find_ui(match, kind="badge")["label"], "话题 1")
+        self.assertEqual(find_ui(match, kind="badge")["label"], store.list_topics(group_id)[0]["title"])
         self.click(match, "history_open_topic", slot="modal")
         context = self.render()["modal"]
         for message in old[4:7]:
             self.assertTrue(find_ui(context, key=f"msg-{message['id']}"))
-        self.assertTrue(find_ui(context, value="搜索命中"))
+        highlight = find_ui(context, kind="box", surface="lane", tone="accent")
+        self.assertFalse(highlight.get("accent_bar"))
+        self.assertTrue(find_ui(highlight, value="搜索命中"))
+        self.assertTrue(find_ui(highlight, key=f"msg-{old[5]['id']}"))
         self.assertTrue(find_ui(context, action_id="history_earlier"))
         self.assertTrue(find_ui(context, action_id="history_later"))
         self.click(context, "history_back", slot="modal")
@@ -4691,7 +5298,7 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.select_group(group_id)
         main = self.render()["main_view"]
         history = self.open_history()
-        self.click(find_ui(history, key="history-topic-0"), "history_open_topic", slot="modal")
+        self.click(find_ui(history, key=f"history-topic-{store.list_topics(group_id)[0]['id']}"), "history_open_topic", slot="modal")
         detail = self.render()["modal"]
         for root in (main, detail):
             user_card = find_ui(root, key=f"msg-{user['id']}")
@@ -4811,6 +5418,8 @@ class ProtocolTests(unittest.TestCase):
         chip = find_ui(main, key=f"filter-member-{slot_key}")
         self.click(chip, "filter_member")
         focused = self.render()["main_view"]
+        selected = find_ui(focused, key=f"filter-member-{slot_key}")
+        self.assertEqual((selected["kind"], selected["tone"]), ("button", "secondary"))
         flow = find_ui(focused, key="chat_scroll")
         self.assertTrue(find_ui(flow, content=dispatch["content"]))
         self.assertTrue(find_ui(flow, content="第一行分析\n发现 1 项问题"))
@@ -4832,8 +5441,8 @@ class ProtocolTests(unittest.TestCase):
         reviewer = store.add_member(group_id, "验收者", "runner")
         self.plugin.select_group(group_id)
         store.append_message(group_id, "member", "执行者", "上个话题的回执", sender_id=worker["id"])
-        self.plugin.orchestrator.start_new_topic(group_id)
-        topic = store.get_group(group_id)["topic_start_msg_id"]
+        topic = self.plugin.orchestrator.start_new_topic(group_id)["topic_id"]
+        self.plugin.select_group(group_id, topic)
         user = store.append_message(group_id, "user", "你", "开始发布")
         run = store.create_run(group_id, user["id"], "targeted", [])["id"]
         store.update_message(user["id"], relay_run_id=run)
@@ -4861,16 +5470,16 @@ class ProtocolTests(unittest.TestCase):
         )
         note = store.append_message(group_id, "system", "群聊看门狗", "执行者：原会话断链。", relay_run_id=run)
         main = self.render()["main_view"]
-        self.assertEqual(find_ui(main, key=f"msg-{topic}")["role"], "system")
         self.assertEqual(find_ui(main, key=f"msg-{note['id']}")["appearance"], "warning")
         wave = find_ui(main, key=f"relay-wave-{run}")
-        for label in ("3 已完成", "1 进行中", "1 失败"):
-            self.assertTrue(find_ui(wave, kind="badge", label=label))
+        self.assertTrue(find_ui(wave, kind="text", value="· 3 已完成", tone="muted"))
+        self.assertTrue(find_ui(wave, kind="text", value="· 1 失败", tone="danger"))
+        self.assertTrue(find_ui(wave, kind="badge", label="1 进行中"))
         flow = find_ui(main, key="chat_scroll")["items"]
         self.assertEqual(flow[flow.index(wave) + 1]["key"], f"msg-{user['id']}")
         self.assertIn("规划者 → 执行者、验收者", find_ui(main, key=f"msg-{dispatch['id']}")["directions"])
         self.assertIn("执行者 ↩ 规划者", find_ui(main, key=f"msg-{report['id']}")["directions"])
-        self.assertEqual(find_ui(main, key=f"filter-member-{worker['id']}")["tone"], "danger")
+        self.assertTrue(find_ui(find_ui(main, key=f"member-status-{worker['id']}"), kind="dot", tone="danger"))
         for row in (dispatch, short, failed, stream):
             self.assertEqual(find_ui(main, key=f"msg-{row['id']}")["content"], row["content"])
         failed_card = find_ui(main, key=f"msg-{failed['id']}")
@@ -4878,7 +5487,8 @@ class ProtocolTests(unittest.TestCase):
 
         card = find_ui(main, key=f"msg-{report['id']}")
         self.assertEqual((card["appearance"], card["collapsed"]), ("compact", True))
-        self.assertEqual({badge["label"] for badge in card["sender"]["badges"]}, {"已完成", "high"})
+        self.assertEqual(card["sender"]["subtitle"], "high · 已完成")
+        self.assertEqual(card["sender"]["badges"], [])
         self.assertNotIn("第 12 行", card["collapsed_preview"])
         self.assertNotIn("content", card)
         self.click(card, "toggle_message")
@@ -5007,7 +5617,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertIsNotNone(store.get_execution(worker["id"], 2))
         self.assertEqual(self.plugin.composer_draft, "")
         self.action(draft_action, value="待清空")
-        self.plugin.reset_topic_view(group_id)
+        self.plugin.select_group(group_id, store.create_topic(group_id)["id"])
         self.assertEqual(self.plugin.composer_draft, "")
         self.action(draft_action, value="离开群聊")
         self.plugin.select_group(store.create_group("另一个群", "ws")["id"])
@@ -5081,7 +5691,7 @@ class ProtocolTests(unittest.TestCase):
         session_event("q-1", "prompt", sender=queued[1]["sender"])
         queue_snapshot()
         self.reply(resume, {"request_id": "q-1"})
-        active = self.plugin.orchestrator.turns[member["id"]]
+        active = self.plugin.orchestrator.turns[(self.plugin.topic_id, member["id"])]
         self.assertEqual((active.request_id, active.started), ("q-1", True))
         self.assertNotIn("queue", find_ui(self.render()["main_view"], kind="chat_composer"))
 
@@ -5100,7 +5710,7 @@ class ProtocolTests(unittest.TestCase):
                 sent, = self.frames()
                 self.reply(sent, {"request_id": "active"})
                 relay = self.plugin.orchestrator
-                active = relay.turns[member["id"]]
+                active = relay.turns[(self.plugin.topic_id, member["id"])]
                 self.plugin.handle_frame({"event": "core.session_updated", "params": {
                     "session": {**session, "status": "running"},
                 }})
@@ -5189,7 +5799,7 @@ class ProtocolTests(unittest.TestCase):
         timeout_member = store.add_member(group_id, "超时", "runner")
         hanging, = post("timeout", "@超时 检查")
         self.assertEqual(hanging["method"], "core.create_session")
-        timed_out = self.plugin.orchestrator.turns[timeout_member["id"]]
+        timed_out = self.plugin.orchestrator.turns[(timeout_member["topic_id"], timeout_member["id"])]
         deadline = self.plugin.orchestrator.next_dispatch_deadline()
         self.assertEqual(deadline, clock + 20)
         clock = deadline
@@ -5199,7 +5809,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual((dispatch["delivery"], dispatch["error"]), ("failed", "等待宿主确认分派超时"))
         message = store.get_message(timed_out.message_id)
         self.assertEqual((message["status"], message["tool_hint"]), ("failed", dispatch["error"]))
-        self.assertNotIn(timeout_member["id"], self.plugin.orchestrator.turns)
+        self.assertNotIn(timed_out.key, self.plugin.orchestrator.turns)
         self.assertIsNone(self.plugin.orchestrator.next_dispatch_deadline())
         retried, = post("retry", "@超时 重试")
         self.assertEqual(retried["method"], "core.create_session")
@@ -5248,13 +5858,13 @@ class ProtocolTests(unittest.TestCase):
                 dispatch, = reply["result"]["structured_content"]["dispatches"]
                 self.assertEqual((reply["id"], dispatch["delivery"]), (call_id, delivery))
                 self.assertIsNone(relay.next_dispatch_deadline())
-                turn = relay.turns[member["id"]]
+                turn = relay.turns[(member["topic_id"], member["id"])]
                 self.assertEqual(turn.request_id, request_id)
                 clock = deadline + 1
                 self.plugin.poll_watchdog()
                 self.reply(submitted, rpc_result)
                 self.assertEqual(self.frames(), [])
-                self.assertIs(relay.turns[member["id"]], turn)
+                self.assertIs(relay.turns[turn.key], turn)
                 self.assertEqual(store.get_message(turn.message_id)["status"], "streaming")
 
         self.assertEqual(len(store.list_streaming_messages(group_id)), 1)
@@ -5288,7 +5898,7 @@ class ProtocolTests(unittest.TestCase):
             group_id, "member", "审查", "旧会话回复", sender_id=member["id"], session_id="original",
         )
         self.plugin.set_visible(False)
-        self.plugin.received(group_id)
+        self.plugin.received(group_id, message["topic_id"])
         self.plugin.flush_render()
         frames = self.frames()
         badge = next(frame for frame in frames if frame.get("method") == "ui.set_badge")

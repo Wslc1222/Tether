@@ -212,6 +212,314 @@ fn wait_for_plugin_text(visual: &mut VisualTestContext, label: &str) {
 }
 
 #[gpui_kit::test]
+fn plugin_segments_with_the_same_key_settle_independently_across_slots(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("segment-scope");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "segment-scope"
+name = "分段隔离"
+version = "1"
+entry = "python3 main.py"
+slots = ["main_view", "right_panel"]
+[entries.rail]
+icon = "blocks"
+label = "分段隔离"
+target = "main_view"
+sidebar_mode = "none"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("main.py"),
+        r#"
+import json, sys
+for line in sys.stdin:
+    event = json.loads(line).get("event")
+    if event == "host.init":
+        for slot, width, selected, labels in (
+            ("main_view", 300, "one", ["主区左", "主区右"]),
+            ("right_panel", 200, "two", ["面板左", "面板右"]),
+        ):
+            root = {"kind":"box", "width":width, "children":[
+                {"kind":"segmented","key":"mode","action_id":"choose","selected":selected,
+                 "full_width":True, "options":[{"value":"one","label":labels[0]},
+                                               {"value":"two","label":labels[1]}]},
+                {"kind":"text","value":"主区就绪" if slot == "main_view" else "面板就绪"}
+            ]}
+            print(json.dumps({"event":"ui.render","params":{"slot":slot,"root":root}}), flush=True)
+    elif event == "host.shutdown":
+        break
+"#,
+    )
+    .unwrap();
+    let handle = start_panel_fixture(
+        cx,
+        dir.path(),
+        View::Plugin("segment-scope".into()),
+        px(1280.),
+    );
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "主区就绪");
+    handle
+        .update(&mut visual, |view, _, cx| {
+            view.set_plugin_panel_open(true, cx)
+        })
+        .unwrap();
+    draw(&mut visual);
+    visual.executor().advance_clock(Duration::from_millis(650));
+    draw(&mut visual);
+    wait_for_plugin_text(&mut visual, "面板就绪");
+    let indicators = |visual: &mut VisualTestContext, selected: &[&str], unselected: &[&str]| {
+        visual.update(|window, cx| {
+            let edge = super::Palette::current(cx).segment_border();
+            let scale = window.scale_factor();
+            let tabs = snapshots(window);
+            let quads = window.painted_quads();
+            let mut indicators: Vec<_> = quads
+                .iter()
+                .filter(|quad| quad.border_color == edge)
+                .map(|quad| quad.bounds)
+                .collect();
+            // GPUI 为描边的每一边提交一个 quad，四边共享同一个外框。
+            indicators.dedup();
+            assert_eq!(indicators.len(), selected.len(), "{indicators:?}");
+            for (label, expected) in selected
+                .iter()
+                .map(|label| (label, true))
+                .chain(unselected.iter().map(|label| (label, false)))
+            {
+                let center = tabs
+                    .iter()
+                    .find(|tab| tab.label() == Some(*label))
+                    .unwrap()
+                    .bounds()
+                    .center()
+                    .scale(scale);
+                assert_eq!(
+                    indicators.iter().any(|bounds| bounds.contains(&center)),
+                    expected,
+                    "{label}"
+                );
+            }
+        });
+    };
+    for _ in 0..5 {
+        visual.executor().advance_clock(Duration::from_millis(160));
+        visual.update(|window, cx| window.simulate_next_frame(cx));
+        draw(&mut visual);
+    }
+    for _ in 0..2 {
+        indicators(&mut visual, &["主区左", "面板右"], &["主区右", "面板左"]);
+        assert_eq!(
+            visual.update(|window, cx| window.simulate_next_frame(cx)),
+            0
+        );
+        draw(&mut visual);
+    }
+    // 删除已选项后，只清掉它所在槽位的滑块。
+    handle
+        .update(&mut visual, |view, _, cx| {
+            let card = view.plugins.cards.get_mut("segment-scope").unwrap();
+            let snapshot = Arc::make_mut(&mut card.snapshot);
+            let root = snapshot.views.get_mut(&PluginSlot::MainView).unwrap();
+            let mut wire = serde_json::to_value(&*root).unwrap();
+            wire["children"][0]["options"]
+                .as_array_mut()
+                .unwrap()
+                .remove(0);
+            *root = serde_json::from_value(wire).unwrap();
+            cx.notify();
+        })
+        .unwrap();
+    draw(&mut visual);
+    indicators(&mut visual, &["面板右"], &["主区右", "面板左"]);
+}
+
+#[gpui_kit::test]
+fn exiting_modal_and_dialog_block_draft_submit_and_preserve_reopened_focus(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{component::input::InputEvent, Focusable, KeyBinding};
+    use std::{cell::Cell, rc::Rc};
+
+    gpui_kit::actions!(plugin_exit_test, [GlobalShortcut]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("exit-test");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "exit-test"
+name = "退场测试"
+version = "1"
+entry = "python3 main.py"
+slots = ["modal", "right_panel"]
+"#,
+    )
+    .unwrap();
+    fs::write(plugin.join("main.py"), r#"
+import json, sys
+for line in sys.stdin:
+    if json.loads(line).get("event") == "host.init":
+        print(json.dumps({"event":"ui.render","params":{"slot":"modal","root":{"kind":"text","value":"弹窗测试"}}}), flush=True)
+        root = {"kind":"textarea","key":"mentions","label":"补全测试","value":"",
+                "action_id":"edit","completions":[{"trigger":"@","items":[{"value":"alice","label":"Alice"}]}]}
+        print(json.dumps({"event":"ui.render","params":{"slot":"right_panel","root":root}}), flush=True)
+"#).unwrap();
+    let shortcuts = Rc::new(Cell::new(0));
+    cx.update({
+        let shortcuts = shortcuts.clone();
+        move |cx| {
+            cx.bind_keys([KeyBinding::new("cmd-q", GlobalShortcut, None)]);
+            cx.on_action(move |_: &GlobalShortcut, _| shortcuts.set(shortcuts.get() + 1));
+        }
+    });
+    let handle = start_panel_fixture(cx, dir.path(), View::Command, px(1280.));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle
+        .read_with(&visual, |view, _| {
+            view.plugins.cards.contains_key("exit-test")
+        })
+        .unwrap()
+    {
+        assert!(Instant::now() < deadline);
+        visual.run_until_parked();
+        thread::sleep(Duration::from_millis(5));
+    }
+    handle
+        .update(&mut visual, |view, _, cx| {
+            view.set_plugin_panel_open(true, cx)
+        })
+        .unwrap();
+    draw(&mut visual);
+    visual.executor().advance_clock(Duration::from_millis(650));
+    wait_for_plugin_text(&mut visual, "补全测试");
+    visual.run_until_parked();
+    handle
+        .read_with(&visual, |view, _| {
+            let widgets = &view.plugins.cards["exit-test"].widgets
+                [&super::Surface::Slot(PluginSlot::RightPanel)];
+            assert!(widgets.textareas["key/mentions"].completions.is_some());
+        })
+        .unwrap();
+    let presses = Rc::new(Cell::new(0));
+    let focus = handle
+        .update(&mut visual, |view, window, cx| {
+            let id = view.composer_id().unwrap().to_owned();
+            let input = view.draft(&id, window, cx);
+            input.update(cx, |input, cx| {
+                input.set_value("保留的草稿", window, cx);
+                input.focus(window, cx);
+            });
+            let presses = presses.clone();
+            cx.subscribe(&input, move |_, _, event, _| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    presses.set(presses.get() + 1);
+                }
+            })
+            .detach();
+            input.read(cx).focus_handle(cx)
+        })
+        .unwrap();
+    draw(&mut visual);
+    visual.simulate_keystrokes("cmd-q");
+    assert_eq!(shortcuts.get(), 1, "打开浮层前，全局绑定能够触发");
+    for (method, params, overlay) in [
+        ("ui.show_dialog", json!({"title":"表单"}), "plugin-dialog"),
+        ("ui.set_modal", json!({"open":true}), "plugin-modal"),
+    ] {
+        let open = |visual: &mut VisualTestContext| {
+            drop(plugin_call(
+                handle,
+                visual,
+                "exit-test",
+                method,
+                params.clone(),
+            ));
+            draw(visual);
+        };
+        let advance = |visual: &mut VisualTestContext, millis| {
+            visual
+                .executor()
+                .advance_clock(Duration::from_millis(millis));
+            draw(visual);
+        };
+        open(&mut visual);
+        advance(&mut visual, 210);
+        visual.simulate_keystrokes("escape cmd-q enter");
+        draw(&mut visual);
+        assert_eq!(presses.get(), 0, "{overlay} 的退场期不得向草稿发送 Enter");
+        assert_eq!(shortcuts.get(), 1, "{overlay} 的退场期不得触发全局快捷键");
+        assert!(visual.debug_bounds(overlay).is_some());
+        assert!(handle
+            .read_with(&visual, |view, _| view.open_overlays.contains(overlay))
+            .unwrap());
+        advance(&mut visual, 40);
+        open(&mut visual);
+        advance(&mut visual, 210);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                let opened = if overlay == "plugin-dialog" {
+                    &view.plugins.dialog.as_ref().unwrap().focus
+                } else {
+                    &view.plugins.modal.as_ref().unwrap().focus
+                };
+                assert!(opened.contains_focused(window, cx));
+                assert!(view.open_overlays.contains(overlay));
+            })
+            .unwrap();
+        visual.simulate_keystrokes("escape cmd-q enter");
+        draw(&mut visual);
+        assert_eq!(presses.get(), 0);
+        assert_eq!(shortcuts.get(), 1);
+        advance(&mut visual, 210);
+        assert!(visual.debug_bounds(overlay).is_none());
+        assert!(visual.update(|window, _| focus.is_focused(window)));
+    }
+    visual.simulate_keystrokes("cmd-q enter");
+    assert_eq!(shortcuts.get(), 2, "退场结束后恢复全局绑定");
+    assert_eq!(presses.get(), 1, "退场结束后恢复草稿键盘输入");
+}
+
+#[gpui_kit::test]
+fn desktop_motion_rpc_reads_and_changes_the_actual_preference(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        TetherWindow::loading(window, cx, View::Settings, false)
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let call = |visual: &mut VisualTestContext, method, params| {
+        plugin_call(handle, visual, "test", method, params)
+            .try_recv()
+            .unwrap()
+    };
+    for (mode, reduced) in [("crisp", true), ("lively", false)] {
+        call(&mut visual, "app.set_motion_mode", json!({"mode":mode})).unwrap();
+        let state = call(&mut visual, "app.get_state", json!({})).unwrap();
+        assert_eq!(state["motion_mode"], mode);
+        assert_eq!(state["reduce_motion"], reduced);
+        assert_eq!(visual.update(|_, cx| cx.reduce_motion()), reduced);
+    }
+    assert_eq!(
+        call(
+            &mut visual,
+            "app.set_motion_mode",
+            json!({"mode":"unknown"})
+        )
+        .unwrap_err()
+        .code,
+        "invalid_params"
+    );
+}
+
+#[gpui_kit::test]
 fn plugin_button_includes_live_input_values_in_each_payload_shape(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let plugin = dir.path().join("button-inputs");
@@ -472,6 +780,7 @@ fn empty_plugin_page_imports_a_zip_after_cancelling_the_picker(cx: &mut TestAppC
 
 #[gpui_kit::test]
 fn right_panel_resizes_and_accepts_owner_rpc_only_in_scope(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
     let directory = tempfile::tempdir().unwrap();
     for (id, name, activation, slots, target) in [
         (
@@ -1029,6 +1338,7 @@ label = "打开"
 
 #[gpui_kit::test]
 fn popover_docks_responsively_and_switches_between_plugin_actions(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
     let directory = tempfile::tempdir().unwrap();
     for (id, activation, title, action) in [
         ("first", "startup", "最近活动", "activity"),
@@ -1364,6 +1674,7 @@ for line in sys.stdin:
 
 #[gpui_kit::test]
 fn popover_scope_remembers_each_view_and_slot_triggers_toggle_overlays(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
     let directory = tempfile::tempdir().unwrap();
     for (id, slots, rail) in [
         ("command-card", r#"["popover"]"#, ""),
@@ -1895,6 +2206,7 @@ for line in sys.stdin:
 
 #[gpui_kit::test]
 fn chat_composer_completes_the_focused_token_without_submitting(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
     use gpui_kit::{EntityInputHandler as _, Focusable as _};
 
     let directory = tempfile::tempdir().unwrap();
@@ -2945,6 +3257,7 @@ hide_host_header = true
 
 #[gpui_kit::test]
 fn plugin_dialog_returns_typed_form_values_and_clears_overlay(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
         TetherWindow::loading(window, cx, View::Command, false)
@@ -2986,10 +3299,33 @@ fn plugin_dialog_returns_typed_form_values_and_clears_overlay(cx: &mut TestAppCo
     assert!(!handle
         .read_with(&visual, |v, _| v.open_overlays.contains("plugin-dialog"))
         .unwrap());
+
+    visual.update(|_, cx| cx.set_reduce_motion(false));
+    let mut response = request(
+        &mut visual,
+        "ui.show_dialog",
+        json!({"title":"带动效的弹窗"}),
+    );
+    draw(&mut visual);
+    visual.executor().advance_clock(Duration::from_millis(240));
+    draw(&mut visual);
+    click(&mut visual, "plugin-dialog-cancel");
+    assert_eq!(response.try_recv().unwrap().unwrap()["submitted"], false);
+    assert!(handle
+        .read_with(&visual, |view, _| view.plugin_webview_occluded())
+        .unwrap());
+    assert!(visual.debug_bounds("plugin-dialog").is_some());
+    visual.executor().advance_clock(Duration::from_millis(240));
+    draw(&mut visual);
+    assert!(!handle
+        .read_with(&visual, |view, _| view.plugin_webview_occluded())
+        .unwrap());
+    assert!(visual.debug_bounds("plugin-dialog").is_none());
 }
 
 #[gpui_kit::test]
 fn plugin_modal_routes_slot_updates_and_closes_in_overlay_order(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
     let dir = tempfile::tempdir().unwrap();
     let plugin_dir = dir.path().join("modal-test");
     let denied_dir = dir.path().join("modal-denied");
@@ -3556,7 +3892,9 @@ sidebar_mode = "plugin"
                         {"kind": "text", "value": "群消息预览".repeat(30), "style": "caption", "truncate": true}
                     ]},
                     {"kind": "text", "value": "2人", "style": "caption", "truncate": true}
-                ]}
+                ]},
+                {"kind": "skeleton", "width": 84, "height": 6, "lines": 2},
+                {"kind": "progress", "label": "同步比例", "value": 0.5, "variant": "circle"}
             ]
         }))
         .unwrap(),
@@ -3609,7 +3947,7 @@ sidebar_mode = "plugin"
                             "align": "center",
                             "gap": "xs",
                             "children": [
-                                {"kind": "dot", "tone": "info", "size": 7},
+                                {"kind": "dot", "tone": "info", "size": 7, "pulse": true},
                                 {"kind": "icon", "name": "layers", "tone": "info"},
                                 {"kind": "avatar", "name": "Dot", "size": "xs"},
                                 {"kind": "spinner", "label": "同步中", "size": "xs"},
@@ -3617,7 +3955,7 @@ sidebar_mode = "plugin"
                                 {"kind": "link", "label": "查看详情", "action_id": "open"}
                             ]
                         },
-                        {"kind": "alert", "title": "状态提示", "message": "新原语可正常组合渲染", "tone": "info"},
+                        {"kind": "alert", "title": "状态提示", "message": "新原语可正常组合渲染", "tone": "info", "visible": true, "enter": "slide_up"},
                         {"kind": "checkbox", "label": "仅看关联会话", "checked": true, "action_id": "toggle-linked"},
                         {
                             "kind": "grid",
@@ -3696,6 +4034,8 @@ sidebar_mode = "plugin"
         "plugin-node:icon",
         "plugin-node:avatar",
         "plugin-node:spinner",
+        "plugin-node:skeleton",
+        "plugin-node:progress",
         "plugin-node:kbd",
         "plugin-node:link",
         "plugin-node:alert",
@@ -3735,8 +4075,8 @@ sidebar_mode = "plugin"
         })
         .unwrap();
     for (mode, primary, on_primary) in [
-        (ThemeMode::Light, 0x4A5DB5, 0xFFFFFF),
-        (ThemeMode::Dark, 0x364685, 0xF3F6FF),
+        (ThemeMode::Light, 0x235A96, 0xFFFFFF),
+        (ThemeMode::Dark, 0x73AFE8, 0x141414),
     ] {
         visual.update(|window, cx| {
             Theme::change(mode, None, cx);
@@ -3769,9 +4109,9 @@ sidebar_mode = "plugin"
                 quad.background == palette.status_warning.into()
                     && bounds.origin == bubble.origin
                     && bounds.size.height == bubble.size.height
-                    && bounds.size.width == px(3.).scale(scale)
-                    && quad.corner_radii.top_left == px(8.).scale(scale)
-                    && quad.corner_radii.bottom_left == px(8.).scale(scale)
+                    && bounds.size.width == px(2.).scale(scale)
+                    && quad.corner_radii.top_left == px(6.).scale(scale)
+                    && quad.corner_radii.bottom_left == px(6.).scale(scale)
             }));
             assert!(quads.iter().any(|quad| {
                 let bounds = quad.bounds;
@@ -4003,7 +4343,7 @@ for line in sys.stdin:
         draw(&mut visual);
         visual.update(|window, cx| {
             let theme = cx.theme();
-            let edge = theme.tab_active.blend(theme.tab_foreground.opacity(0.8));
+            let edge = super::Palette::current(cx).segment_border();
             let scale = window.scale_factor();
             let quads = window.painted_quads();
             assert!(quads.iter().any(|quad| {
@@ -4437,6 +4777,7 @@ hide_host_header = true
 
 #[gpui_kit::test]
 fn model_picker_keeps_overlay_panel_open_and_dispatches_atomic_selection(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
     use crate::ui::new_session::tests::{add_test_speed_tiers, TestRunner};
     use std::sync::mpsc;
 

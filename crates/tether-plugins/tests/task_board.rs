@@ -314,12 +314,17 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     let card_badge = objects(&board)
         .find(|node| node["action_id"] == "open_session")
         .expect("看板上的关联会话徽章");
-    assert_eq!(card_badge["kind"], "badge");
+    assert_eq!(card_badge["kind"], "button");
     assert_eq!(card_badge["payload"]["session_id"], session.id);
-    let workspace_badge = objects(&board)
-        .find(|node| node["kind"] == "badge" && node["tooltip"] == "demo-repo")
-        .expect("看板上的工作区徽章");
-    assert_eq!(workspace_badge["label"], "demo-repo");
+    let workspace_metadata = objects(&board)
+        .find(|node| node["kind"] == "box" && node["tooltip"] == "demo-repo")
+        .expect("看板上的工作区说明");
+    assert!(objects(workspace_metadata).any(|node| {
+        node["kind"] == "text"
+            && node["value"]
+                .as_str()
+                .is_some_and(|value| value.contains("demo-repo"))
+    }));
 
     // 5. 点击已完成任务后显示选中条，只有会话徽章触发跳转。
     host.dispatch_action_from(
@@ -360,9 +365,12 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     let session_badge = objects(selected)
         .find(|node| node["action_id"] == "open_session")
         .unwrap();
-    assert_eq!(session_badge["kind"], "badge");
+    assert_eq!(session_badge["kind"], "button");
     assert_eq!(session_badge["icon"], "external-link");
-    assert_eq!(session_badge["tooltip"], "点击跳转到关联会话");
+    assert!(session_badge["tooltip"]
+        .as_str()
+        .unwrap()
+        .starts_with("打开关联会话 · "));
     let status = objects(selected)
         .find(|node| node["action_id"] == "change_selected_status")
         .unwrap();
@@ -820,8 +828,11 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
         assert_eq!(lane["kind"], "box");
         assert_eq!(lane["surface"], "lane");
         assert_eq!(lane["grow"], true);
-        assert_eq!(lane["border"], true);
-        assert_eq!(lane["tone"], tone);
+        assert_eq!(lane["border"], false);
+        assert!(lane.get("tone").is_none());
+        let status_dot = objects(lane).find(|node| node["kind"] == "dot").unwrap();
+        assert_eq!(status_dot["tone"], tone);
+        assert_eq!(status_dot["pulse"], status == "in_progress");
         assert_eq!(lane["drop_accept"], "task_card");
         assert_eq!(lane["drop_action_id"], "move_task_drop");
         assert_eq!(
@@ -844,13 +855,18 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
             );
             assert_eq!(card["height"], 112.0);
             assert!(card["action_id"].is_null());
-            assert_eq!(card["children"][0]["kind"], "text");
-            assert_eq!(card["children"][0]["max_lines"], 2);
-            if status == "needs_input" {
-                assert_eq!(card["tone"], "warning");
-            }
+            let title = objects(&card["children"][0])
+                .find(|node| node["kind"] == "text")
+                .unwrap();
+            assert_eq!(title["max_lines"], 2);
+            assert_eq!(
+                objects(&card["children"][0])
+                    .any(|node| node["kind"] == "dot" && node["pulse"] == true),
+                status == "in_progress"
+            );
+            assert!(card.get("tone").is_none());
             let buttons: Vec<_> = objects(card)
-                .filter(|node| node["kind"] == "button")
+                .filter(|node| node["kind"] == "button" && node["action_id"] != "open_session")
                 .collect();
             assert_eq!(buttons.len(), 2);
             for (button, (action, icon, label)) in buttons.into_iter().zip([
@@ -879,9 +895,8 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
             && node["label"] != "隐藏来源"));
         assert!(objects(root)
             .filter(|node| node["action_id"] == "open_session")
-            .all(
-                |node| node["kind"] == "badge" && node["payload"]["session_id"] == "linked-session"
-            ));
+            .all(|node| node["kind"] == "button"
+                && node["payload"]["session_id"] == "linked-session"));
     }
     assert!(roots(&frames, "left_sidebar")
         .all(|root| objects(root).all(|node| node["action_id"] != "new_task")));
@@ -918,9 +933,9 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
         .any(|node| node["key"] == "kanban-scroll-in_progress" && node["grow"] == true));
     for view in [board, main_views[9]] {
         let deleted = objects(view)
-            .find(|node| node["kind"] == "badge" && node["label"] == "会话已删除")
+            .find(|node| node["kind"] == "text" && node["value"] == "会话已删除")
             .unwrap();
-        assert_eq!(deleted["tone"], "warning");
+        assert_eq!(deleted["tone"], "muted");
         assert!(deleted["action_id"].is_null());
     }
 
@@ -1030,7 +1045,7 @@ fn task_board_unread_tracks_active_session_changes_and_removes_cleared_tasks() {
     );
     let visible_views: Vec<_> = roots(&frames, "main_view").collect();
     assert_eq!(visible_views.len(), 2);
-    assert!(objects(visible_views[0]).any(|node| node["label"] == "会话已删除"));
+    assert!(objects(visible_views[0]).any(|node| node["value"] == "会话已删除"));
     assert!(roots(&frames, "left_sidebar").count() > visible_views.len());
     let persisted: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
     assert_eq!(persisted["unread_task_ids"], json!([]));

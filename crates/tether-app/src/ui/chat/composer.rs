@@ -1,3 +1,5 @@
+use std::{cell::Cell, rc::Rc};
+
 use gpui_kit::{
     base::{h_flex, v_flex, StyledExt},
     component::{
@@ -12,7 +14,11 @@ use gpui_kit::{
 
 use crate::icons::AppIcon;
 
-use super::super::{icon_button, Palette, CHROME_TOP, READING_WIDTH};
+use super::super::{
+    icon_button, motion,
+    palette::{tabular_numbers, RADIUS_CARD, RADIUS_CONTROL, RADIUS_DIALOG},
+    Palette, CHROME_TOP, READING_WIDTH,
+};
 
 mod question;
 pub(in crate::ui) use question::{question_card, QuestionCard, QuestionDraft};
@@ -27,7 +33,25 @@ pub(in crate::ui) struct Dock {
 }
 
 impl Dock {
-    pub fn render(self, id: impl Into<ElementId>, viewport_height: Pixels) -> Stateful<Div> {
+    pub fn render(
+        self,
+        id: impl Into<ElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Stateful<Div> {
+        let id = id.into();
+        let viewport_height = window.viewport_size().height;
+        let controls = window.with_element_namespace(id.clone(), |window| {
+            [
+                ("question", self.question.map(IntoElement::into_any_element)),
+                ("switcher", self.switcher.map(IntoElement::into_any_element)),
+                ("queue", self.queue.map(IntoElement::into_any_element)),
+                ("approval", self.approval.map(IntoElement::into_any_element)),
+            ]
+            .into_iter()
+            .filter_map(|(key, child)| control_reveal(key, child, window, cx))
+            .collect::<Vec<_>>()
+        });
         v_flex()
             .id(id)
             .debug_selector(|| "composer-dock".into())
@@ -39,25 +63,16 @@ impl Dock {
             .flex_shrink_0()
             .px(relative(0.03))
             .pb(px(28.))
-            .when(
-                self.question.is_some()
-                    || self.switcher.is_some()
-                    || self.queue.is_some()
-                    || self.approval.is_some(),
-                |dock| {
-                    dock.child(
-                        v_flex()
-                            .id("composer-controls")
-                            .debug_selector(|| "composer-controls".into())
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .children(self.question)
-                            .children(self.switcher)
-                            .children(self.queue)
-                            .children(self.approval),
-                    )
-                },
-            )
+            .when(!controls.is_empty(), |dock| {
+                dock.child(
+                    v_flex()
+                        .id("composer-controls")
+                        .debug_selector(|| "composer-controls".into())
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .children(controls),
+                )
+            })
             .child(self.frame.flex_shrink_0())
             .children(
                 self.footer
@@ -66,7 +81,65 @@ impl Dock {
     }
 }
 
-pub(in crate::ui) fn frame(focused: bool, palette: Palette, cx: &App) -> Div {
+pub(in crate::ui) fn control_reveal(
+    key: impl Into<ElementId>,
+    child: Option<AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let key = key.into();
+    let progress = motion::presence(
+        key.clone(),
+        child.is_some(),
+        cx.theme().motion_tokens().duration_normal,
+        window,
+        cx,
+    );
+    if !progress.should_render() || cx.reduce_motion() {
+        return child;
+    }
+    let height = window
+        .use_keyed_state((key.clone(), "height"), cx, |_, _| {
+            Rc::new(Cell::new(px(0.)))
+        })
+        .read(cx)
+        .clone();
+    match child {
+        Some(child) => Some(motion::reveal(
+            (key, "reveal"),
+            progress.progress,
+            div().relative().child(child).child(
+                canvas(
+                    move |bounds, _, _| height.set(bounds.size.height),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            ),
+        )),
+        None => Some(div().h(height.get() * progress.progress).into_any_element()),
+    }
+}
+
+pub(in crate::ui) fn frame(
+    id: impl Into<ElementId>,
+    focused: bool,
+    palette: Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let color = gpui_kit::base::motion::transition(
+        id.into(),
+        if focused {
+            palette.accent
+        } else {
+            palette.control_border
+        },
+        gpui_kit::base::motion::Transition::new(motion::HOVER)
+            .easing(cx.theme().motion_tokens().easing_move.clone()),
+        window,
+        cx,
+    );
     v_flex()
         .debug_selector(|| "composer".into())
         .w_full()
@@ -74,13 +147,9 @@ pub(in crate::ui) fn frame(focused: bool, palette: Palette, cx: &App) -> Div {
         .min_h(px(48.))
         .mx_auto()
         .pb(px(5.))
-        .rounded(px(13.))
+        .rounded(RADIUS_DIALOG)
         .border_1()
-        .border_color(if focused {
-            palette.accent
-        } else {
-            palette.control_border
-        })
+        .border_color(color)
         .bg(palette.surface_bg)
         .when(!cx.theme().is_dark(), |el| el.shadow_sm())
 }
@@ -129,7 +198,7 @@ pub(in crate::ui) fn reply_bar(label: &str, cancel: Button, palette: Palette) ->
         .mt_2()
         .pl_2()
         .pr_1()
-        .rounded(px(5.))
+        .rounded(RADIUS_CONTROL)
         .bg(palette.soft_bg)
         .child(
             Label::new(label.to_owned())
@@ -149,12 +218,13 @@ pub(in crate::ui) fn control_switch(remaining: usize, next: Button, palette: Pal
             .justify_between()
             .gap_2()
             .px_2()
-            .rounded(px(8.))
+            .rounded(RADIUS_CARD)
             .border_1()
             .border_color(palette.hairline)
             .bg(palette.surface_bg)
             .child(
                 Label::new(format!("还有 {remaining} 项待处理"))
+                    .font_features(tabular_numbers())
                     .text_xs()
                     .text_color(palette.text_secondary),
             )
@@ -173,7 +243,7 @@ pub(in crate::ui) fn queue_bar(
         .flex_shrink_0()
         .px(px(10.))
         .py_1()
-        .rounded(px(8.))
+        .rounded(RADIUS_CARD)
         .border_1()
         .border_color(palette.hairline)
         .bg(palette.surface_bg)
@@ -284,9 +354,9 @@ pub(in crate::ui) fn approval_card(
         .flex_shrink_0()
         .gap_2()
         .p_3()
-        .rounded(px(10.))
+        .rounded(RADIUS_CARD)
         .border_1()
-        .border_color(palette.control_border)
+        .border_color(palette.hairline)
         .bg(palette.surface_bg)
         .child(
             h_flex()
@@ -310,7 +380,7 @@ pub(in crate::ui) fn approval_card(
                 .debug_selector(|| "approval-detail".into())
                 .max_h(px(88.))
                 .overflow_y_scroll()
-                .rounded(px(5.))
+                .rounded(RADIUS_CONTROL)
                 .bg(palette.soft_bg)
                 .px_2()
                 .py_1()

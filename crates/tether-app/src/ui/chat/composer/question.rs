@@ -13,7 +13,8 @@ use tether_core::{UserQuestion, UserQuestionAnswer, UserQuestionResponse};
 
 use crate::icons::AppIcon;
 
-use super::{lane, Palette};
+use super::{lane, Palette, RADIUS_CARD};
+use crate::ui::palette::RADIUS_MICRO;
 
 #[derive(Default)]
 struct QuestionSelection {
@@ -226,7 +227,8 @@ pub(in crate::ui) fn question_card(
                     } else {
                         palette.text_secondary
                     })
-                    .rounded(if multi_select { px(3.) } else { px(7.) })
+                    .when(multi_select, |el| el.rounded(RADIUS_MICRO))
+                    .when(!multi_select, |el| el.rounded_full())
                     .when(checked && multi_select, |indicator| {
                         indicator.bg(palette.accent).child(
                             Icon::new(AppIcon::Check)
@@ -351,9 +353,9 @@ pub(in crate::ui) fn question_card(
         .id(card.id)
         .debug_selector(|| "composer-question".into())
         .when(total > 0, |card| card.min_h(px(114.)))
-        .rounded(px(13.))
+        .rounded(RADIUS_CARD)
         .border_1()
-        .border_color(palette.accent.opacity(0.28))
+        .border_color(palette.hairline)
         .bg(palette.surface_bg)
         .overflow_hidden()
         .child(

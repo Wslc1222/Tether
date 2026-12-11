@@ -277,18 +277,25 @@ impl PluginRenderer<'_, '_> {
             .footer
             .as_deref()
             .map(|node| self.node(node, format!("{path}/footer").into(), false));
+        let border = (ElementId::from("plugin-composer-border"), path.clone());
+        let reply = composer::control_reveal(
+            (ElementId::from("plugin-composer-reply"), path.clone()),
+            reply.map(IntoElement::into_any_element),
+            self.window,
+            self.cx,
+        );
         composer::Dock {
             question,
             switcher,
             queue,
             approval,
-            frame: composer::frame(focused, palette, self.cx)
+            frame: composer::frame(border, focused, palette, self.window, self.cx)
                 .children(reply)
                 .child(composer::editor_field().child(editor))
                 .child(composer::toolbar(leading, trailing)),
             footer: footer.map(|footer| composer::footer().child(footer).into_any_element()),
         }
-        .render(path, self.window.viewport_size().height)
+        .render(path, self.window, self.cx)
         .into_any_element()
     }
 

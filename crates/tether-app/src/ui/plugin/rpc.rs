@@ -8,21 +8,54 @@ use crate::{
 use gpui_kit::base::FocusTrapElement;
 use serde::Deserialize;
 use tether_plugins::{
-    ui::SetPopoverParams, DialogSpec, PluginAppState, PluginTheme, RpcError, SetModalParams,
-    SetRightPanelParams, SettingKind,
+    ui::SetPopoverParams, DialogSpec, PluginAppState, PluginMotionMode, PluginTheme, RpcError,
+    SetModalParams, SetRightPanelParams, SettingKind,
 };
 use tokio::sync::oneshot;
 
 pub(in crate::ui) struct Dialog {
     spec: DialogSpec,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     return_focus: Option<FocusHandle>,
     error: Option<String>,
     pub(super) form: PluginSettingsForm,
-    reply: oneshot::Sender<Result<Value, RpcError>>,
+    reply: Option<oneshot::Sender<Result<Value, RpcError>>>,
 }
 
 impl TetherWindow {
+    fn plugin_layer_return_focus(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
+        let focused = window.focused(cx)?;
+        if let Some(dialog) = self
+            .plugins
+            .exiting_dialog
+            .as_ref()
+            .filter(|dialog| dialog.focus == focused)
+        {
+            return dialog.return_focus.clone();
+        }
+        if let Some(modal) = self
+            .plugins
+            .exiting_modal
+            .as_ref()
+            .filter(|modal| modal.focus == focused)
+        {
+            return modal.return_focus.clone();
+        }
+        Some(focused)
+    }
+
+    pub(in crate::ui) fn plugin_layer_exit_owns_focus(&self, window: &Window) -> bool {
+        self.plugins
+            .exiting_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.focus.is_focused(window))
+            || self
+                .plugins
+                .exiting_modal
+                .as_ref()
+                .is_some_and(|modal| modal.focus.is_focused(window))
+    }
+
     pub(in crate::ui) fn plugin_app_state(&self, cx: &App) -> PluginAppState {
         let session = self.state.active().map(|row| &row.session);
         PluginAppState {
@@ -94,7 +127,7 @@ impl TetherWindow {
                 if self.plugins.modal.is_some() && self.close_model_picker(window, cx, false) {
                     self.plugins.modal.as_ref().map(|modal| modal.focus.clone())
                 } else {
-                    window.focused(cx)
+                    self.plugin_layer_return_focus(window, cx)
                 };
             let focus = cx.focus_handle();
             focus.focus(window, cx);
@@ -104,7 +137,7 @@ impl TetherWindow {
                 return_focus,
                 error: None,
                 form: Default::default(),
-                reply,
+                reply: Some(reply),
             });
             self.set_overlay_open("plugin-dialog", true, cx);
             cx.notify();
@@ -142,6 +175,9 @@ impl TetherWindow {
             match method.as_str() {
                 "app.get_state" => {
                     let mut state = json!(self.plugin_app_state(cx));
+                    state["motion_mode"] =
+                        json!(PluginMotionMode::from_reduced(cx.reduce_motion()));
+                    state["reduce_motion"] = json!(cx.reduce_motion());
                     state["right_panel"] = json!({
                         "open": self.plugin_panel_visible(window),
                         "mode": self.effective_right_panel_mode(window),
@@ -159,6 +195,16 @@ impl TetherWindow {
                         json!({"plugin_id": modal.plugin_id, "title": modal.title, "size": modal.size})
                     }));
                     return Ok(state);
+                }
+                "app.set_motion_mode" => {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Params {
+                        mode: PluginMotionMode,
+                    }
+                    let params = Params::deserialize(&params)
+                        .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+                    self.set_motion_mode(params.mode, cx);
                 }
                 "app.locate_active_session" => {
                     if !self.locate_active_session(cx) {
@@ -318,7 +364,7 @@ impl TetherWindow {
                             modal.size = size;
                         } else {
                             self.close_plugin_modal(window, cx);
-                            let return_focus = window.focused(cx);
+                            let return_focus = self.plugin_layer_return_focus(window, cx);
                             self.close_model_picker(window, cx, false);
                             let focus = cx.focus_handle();
                             let return_focus = if let Some(dialog) = self.plugins.dialog.as_mut() {
@@ -368,18 +414,29 @@ impl TetherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(modal) = self.plugins.modal.take() else {
+        let Some(mut modal) = self.plugins.modal.take() else {
             return false;
         };
         self.close_model_picker(window, cx, false);
         if let Some(dialog) = self.plugins.dialog.as_mut() {
-            dialog.return_focus = modal.return_focus;
-        } else if let Some(focus) = modal.return_focus {
-            focus.focus(window, cx);
+            dialog.return_focus = modal.return_focus.take();
+        } else if let Some(dialog) = self
+            .plugins
+            .exiting_dialog
+            .as_mut()
+            .filter(|dialog| dialog.focus.is_focused(window))
+        {
+            dialog.return_focus = modal.return_focus.take();
+        } else if cx.reduce_motion() {
+            restore_focus(modal.return_focus.take(), window, cx);
         } else {
-            window.blur(cx);
+            modal.focus.focus(window, cx);
         }
-        self.set_overlay_open("plugin-modal", false, cx);
+        if cx.reduce_motion() {
+            self.set_overlay_open("plugin-modal", false, cx);
+        } else {
+            self.plugins.exiting_modal = Some(modal);
+        }
         cx.notify();
         true
     }
@@ -457,15 +514,18 @@ impl TetherWindow {
                 values.insert(field.key.clone(), value);
             }
         }
-        let dialog = self.plugins.dialog.take().unwrap();
-        if let Some(focus) = dialog.return_focus {
-            focus.focus(window, cx);
+        let mut dialog = self.plugins.dialog.take().unwrap();
+        if let Some(reply) = dialog.reply.take() {
+            let _ = reply.send(Ok(json!({"submitted":submitted,"values":values})));
         }
-        self.set_overlay_open("plugin-dialog", false, cx);
+        if cx.reduce_motion() {
+            restore_focus(dialog.return_focus.take(), window, cx);
+            self.set_overlay_open("plugin-dialog", false, cx);
+        } else {
+            dialog.focus.focus(window, cx);
+            self.plugins.exiting_dialog = Some(dialog);
+        }
         cx.notify();
-        let _ = dialog
-            .reply
-            .send(Ok(json!({"submitted":submitted,"values":values})));
         true
     }
 
@@ -474,7 +534,35 @@ impl TetherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let dialog = self.plugins.dialog.as_mut()?;
+        let live = self.plugins.dialog.is_some();
+        let sample = motion::presence(
+            "plugin-dialog-layer",
+            live,
+            cx.theme().motion_tokens().duration_normal,
+            window,
+            cx,
+        );
+        if !sample.should_render() {
+            if let Some(dialog) = self
+                .plugins
+                .exiting_dialog
+                .take()
+                .filter(|dialog| dialog.focus.is_focused(window))
+            {
+                restore_focus(dialog.return_focus, window, cx);
+            }
+            self.set_overlay_open("plugin-dialog", false, cx);
+            return None;
+        }
+        if live {
+            self.plugins.exiting_dialog = None;
+        }
+        let dialog = self
+            .plugins
+            .dialog
+            .as_mut()
+            .or(self.plugins.exiting_dialog.as_mut())?;
+        let progress = sample.progress;
         let palette = Palette::current(cx);
         let fields = dialog
             .spec
@@ -496,72 +584,95 @@ impl TetherWindow {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(gpui_kit::black().opacity(0.35))
+                .bg(gpui_kit::black().opacity(0.35 * progress))
                 .child(
-                    v_flex()
-                        .id("plugin-dialog")
-                        .debug_selector(|| "plugin-dialog".into())
-                        .w(px(420.))
-                        .max_w_full()
-                        .max_h_full()
-                        .p_5()
-                        .gap_3()
-                        .rounded_lg()
-                        .shadow_lg()
-                        .bg(palette.surface_bg)
-                        .child(Label::new(dialog.spec.title.clone()).font_semibold())
-                        .children(dialog.spec.description.clone().map(Label::new))
-                        .children(
-                            dialog
-                                .error
-                                .clone()
-                                .map(|e| Label::new(e).text_sm().text_color(cx.theme().danger)),
-                        )
-                        .child(
-                            v_flex()
-                                .id("dialog-fields")
-                                .min_h_0()
-                                .gap_2()
-                                .overflow_y_scroll()
-                                .children(fields),
-                        )
-                        .child(
-                            h_flex()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    Button::new("cancel")
-                                        .debug_selector(|| "plugin-dialog-cancel".into())
-                                        .label(
-                                            dialog
-                                                .spec
-                                                .cancel_label
-                                                .clone()
-                                                .unwrap_or_else(|| "取消".into()),
-                                        )
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.finish_plugin_dialog(false, window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("submit")
-                                        .debug_selector(|| "plugin-dialog-submit".into())
-                                        .primary()
-                                        .label(
-                                            dialog
-                                                .spec
-                                                .submit_label
-                                                .clone()
-                                                .unwrap_or_else(|| "确定".into()),
-                                        )
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.finish_plugin_dialog(true, window, cx);
-                                        })),
-                                ),
-                        )
-                        .focus_trap("plugin-dialog-focus", &dialog.focus),
+                    motion::moving_surface(
+                        v_flex()
+                            .id("plugin-dialog")
+                            .debug_selector(|| "plugin-dialog".into())
+                            .w(px(420.))
+                            .max_w_full()
+                            .max_h_full()
+                            .p_5()
+                            .gap_3()
+                            .rounded(RADIUS_DIALOG)
+                            .relative()
+                            .top(px(12. * (1. - progress)))
+                            .bg(palette.surface_bg)
+                            .child(Label::new(dialog.spec.title.clone()).font_semibold())
+                            .children(dialog.spec.description.clone().map(Label::new))
+                            .children(
+                                dialog
+                                    .error
+                                    .clone()
+                                    .map(|e| Label::new(e).text_sm().text_color(cx.theme().danger)),
+                            )
+                            .child(
+                                v_flex()
+                                    .id("dialog-fields")
+                                    .min_h_0()
+                                    .gap_2()
+                                    .overflow_y_scroll()
+                                    .children(fields),
+                            )
+                            .child(
+                                h_flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("cancel")
+                                            .debug_selector(|| "plugin-dialog-cancel".into())
+                                            .label(
+                                                dialog
+                                                    .spec
+                                                    .cancel_label
+                                                    .clone()
+                                                    .unwrap_or_else(|| "取消".into()),
+                                            )
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.finish_plugin_dialog(false, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("submit")
+                                            .debug_selector(|| "plugin-dialog-submit".into())
+                                            .primary()
+                                            .label(
+                                                dialog
+                                                    .spec
+                                                    .submit_label
+                                                    .clone()
+                                                    .unwrap_or_else(|| "确定".into()),
+                                            )
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.finish_plugin_dialog(true, window, cx);
+                                            })),
+                                    ),
+                            ),
+                        progress,
+                    )
+                    .map(|layer| {
+                        if live {
+                            layer
+                                .focus_trap("plugin-dialog-focus", &dialog.focus)
+                                .into_any_element()
+                        } else {
+                            layer
+                                .track_focus(&dialog.focus)
+                                .child(div().absolute().inset_0().occlude())
+                                .into_any_element()
+                        }
+                    }),
                 ),
         )
+    }
+}
+
+pub(super) fn restore_focus(focus: Option<FocusHandle>, window: &mut Window, cx: &mut App) {
+    if let Some(focus) = focus {
+        focus.focus(window, cx);
+    } else {
+        window.blur(cx);
     }
 }
 

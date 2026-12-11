@@ -1,20 +1,21 @@
 use serde_json::{json, Value};
 use tether_plugins::{
-    MainLayout, ModalSize, PluginManifest, RightPanelMode, RpcError, RpcFrame, RpcId,
-    SetModalParams, SetRightPanelParams, UiNode,
+    MainLayout, ModalSize, PluginAppState, PluginManifest, PluginMotionMode, RightPanelMode,
+    RpcError, RpcFrame, RpcId, SetModalParams, SetRightPanelParams, UiNode,
 };
 
 #[test]
 fn all_ui_nodes_round_trip_with_stable_wire_names() {
-    let text = json!({"kind": "text", "value": "在线"});
+    let text = json!({"kind": "text", "value": "在线", "shimmer": true});
     let nodes = [
-        json!({"kind":"box","direction":"row","surface":"lane","padding":"md","padding_x":"lg","padding_y":"xs","gap":"sm","radius":"lg","border":true,"justify":"between","align":"center","grow":true,"children":[text.clone()]}),
-        json!({"kind":"alert","title":"提醒","message":"连接正常","tone":"info","banner":false}),
+        json!({"kind":"box","direction":"row","surface":"lane","padding":"md","padding_x":"lg","padding_y":"xs","gap":"sm","radius":"lg","border":true,"justify":"between","align":"center","grow":true,"enter":"slide_up","visible":false,"children":[text.clone()]}),
+        json!({"kind":"alert","title":"提醒","message":"连接正常","tone":"info","banner":false,"enter":"fade","visible":true}),
         json!({"kind":"checkbox","label":"已完成","checked":true,"action_id":"check"}),
         json!({"kind":"avatar","name":"Dot","size":"sm"}),
         json!({"kind":"spinner","label":"加载中","tone":"info","size":"sm"}),
+        json!({"kind":"skeleton","key":"placeholder","width":128.0,"height":12.0,"radius":6.0,"lines":2,"secondary":true}),
         json!({"kind":"kbd","keys":"⌘K"}),
-        json!({"kind":"dot","tone":"success","size":7.0}),
+        json!({"kind":"dot","tone":"success","size":7.0,"pulse":true}),
         json!({"kind":"icon","name":"layers","tone":"accent","size":14.0}),
         json!({"kind":"link","label":"打开会话","action_id":"open","tone":"accent"}),
         json!({"kind":"list","items":[{"id":"w","title":"工作区","selected":true}]}),
@@ -24,16 +25,17 @@ fn all_ui_nodes_round_trip_with_stable_wire_names() {
         json!({"kind": "row", "children": [text.clone()]}),
         json!({"kind": "column", "children": [text.clone()]}),
         json!({"kind": "grid", "columns": 4, "children": [text.clone()]}),
-        json!({"kind": "card", "title": "状态", "children": [text.clone()]}),
-        json!({"kind": "section", "title": "状态", "children": [text.clone()]}),
+        json!({"kind": "card", "title": "状态", "enter":"none", "visible":false, "children": [text.clone()]}),
+        json!({"kind": "section", "title": "状态", "enter":"fade", "visible":true, "children": [text.clone()]}),
         json!({"kind": "tabs", "tabs": [{"id": "main", "label": "主面板", "children": [text.clone()]}], "active_tab": "main"}),
         json!({"kind": "divider"}),
         json!({"kind": "divider", "orientation": "vertical"}),
         json!({"kind": "spacer", "size": "sm"}),
         text,
-        json!({"kind": "badge", "label": "在线", "tone": "success", "icon": "check"}),
+        json!({"kind": "badge", "label": "在线", "tone": "success", "icon": "check", "pulse":true}),
         json!({"kind": "stat", "label": "用量", "value": "42", "unit": "tokens"}),
         json!({"kind": "progress", "value": 0.42, "value_label": "42%"}),
+        json!({"kind": "progress", "value": 0.42, "variant":"circle"}),
         json!({"kind": "key_value", "items": [{"key": "状态", "value": "在线", "mono": true}]}),
         json!({"kind": "markdown", "content": "## 状态"}),
         json!({"kind": "code", "content": "fn main() {}", "language": "rust"}),
@@ -54,6 +56,117 @@ fn all_ui_nodes_round_trip_with_stable_wire_names() {
             assert_eq!(&encoded[key], value);
         }
         assert_eq!(serde_json::from_value::<UiNode>(encoded).unwrap(), node);
+    }
+}
+
+#[test]
+fn legacy_v3_app_frames_keep_the_strict_four_field_shape() {
+    let old_schema = json!({
+        "type":"object",
+        "properties":{
+            "theme":{"enum":["light","dark"]},
+            "active_view":{"type":["string","null"]},
+            "active_session_id":{"type":["string","null"]},
+            "active_workspace_id":{"type":["string","null"]}
+        },
+        "required":["theme"],
+        "additionalProperties":false
+    });
+    let old_validator = jsonschema::draft202012::new(&old_schema).unwrap();
+    let new_schema: Value = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let new_validator = jsonschema::draft202012::new(&new_schema).unwrap();
+    let app = json!({
+        "theme":"dark","active_view":"command",
+        "active_session_id":"session","active_workspace_id":"workspace"
+    });
+    let app = serde_json::to_value(serde_json::from_value::<PluginAppState>(app).unwrap()).unwrap();
+    for frame in [
+        RpcFrame::event(
+            "host.init",
+            json!({
+                "protocol_version":3,"plugin_id":"strict","host_version":"test",
+                "data_dir":"test","cache_dir":"test","settings":{},
+                "app":app,"snapshot":{"sessions":[],"runners":[],"accounts":[],"workspaces":[],"workspace_groups":[]}
+            }),
+        ),
+        RpcFrame::event("app.changed", json!({"app":app})),
+    ] {
+        let mut frame = serde_json::to_value(frame).unwrap();
+        assert!(old_validator.is_valid(&frame["params"]["app"]));
+        assert!(new_validator.is_valid(&frame), "{frame}");
+        for field in ["motion_mode", "reduce_motion"] {
+            assert!(frame["params"]["app"].get(field).is_none());
+            frame["params"]["app"][field] = json!(PluginMotionMode::Crisp);
+            assert!(!old_validator.is_valid(&frame["params"]["app"]));
+            assert!(!new_validator.is_valid(&frame));
+            frame["params"]["app"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+        }
+    }
+}
+
+#[test]
+fn motion_state_schema_requires_the_mode_and_flag_to_agree() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let frames = jsonschema::draft202012::new(&schema).unwrap();
+    let app_state = jsonschema::draft202012::new(&json!({
+        "$defs": schema["$defs"],
+        "$ref": "#/$defs/AppStateResult"
+    }))
+    .unwrap();
+    for (mode, reduced, valid) in [
+        ("crisp", true, true),
+        ("lively", false, true),
+        ("crisp", false, false),
+        ("lively", true, false),
+    ] {
+        let event = json!({
+            "event": "app.motion_changed",
+            "params": {"motion_mode": mode, "reduce_motion": reduced}
+        });
+        let result = json!({
+            "theme": "dark", "motion_mode": mode, "reduce_motion": reduced,
+            "right_panel": {"open": false, "mode": "docked", "plugin_id": null},
+            "popover": null, "modal": null
+        });
+        assert_eq!(frames.is_valid(&event), valid, "{event}");
+        assert_eq!(app_state.is_valid(&result), valid, "{result}");
+    }
+}
+
+#[test]
+fn motion_node_boundaries_are_rejected_by_the_schema_and_deserializer() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    for node in [
+        json!({"kind":"skeleton","lines":0}),
+        json!({"kind":"skeleton","lines":256}),
+        json!({"kind":"box","enter":"zoom","children":[]}),
+        json!({"kind":"card","enter":"zoom","children":[]}),
+        json!({"kind":"section","enter":"zoom","title":"组","children":[]}),
+        json!({"kind":"alert","enter":"zoom","message":"消息"}),
+        json!({"kind":"progress","variant":"spin"}),
+    ] {
+        assert!(
+            serde_json::from_value::<UiNode>(node.clone()).is_err(),
+            "{node}"
+        );
+        assert!(
+            !validator.is_valid(&json!({"id":1,"method":"ui.render","params":{
+                "slot":"main_view","root":node
+            }}))
+        );
     }
 }
 
@@ -699,7 +812,7 @@ fn frame_schema_validates_popover_control_and_overlay_triggers() {
     }
     let states = jsonschema::draft202012::new(&json!({
         "$defs": schema["$defs"],
-        "$ref": "#/$defs/AppState"
+        "$ref": "#/$defs/AppStateResult"
     }))
     .unwrap();
     for (popover, valid) in [
@@ -726,7 +839,10 @@ fn frame_schema_validates_popover_control_and_overlay_triggers() {
         ),
     ] {
         assert_eq!(
-            states.is_valid(&json!({"theme": "light", "popover": popover})),
+            states.is_valid(&json!({
+                "theme": "light", "popover": popover,
+                "motion_mode": "lively", "reduce_motion": false
+            })),
             valid
         );
     }

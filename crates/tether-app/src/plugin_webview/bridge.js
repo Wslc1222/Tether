@@ -8,11 +8,13 @@ let nextId = 0;
 let initialization;
 let style;
 
-function theme({ theme, css }, notify) {
+function theme({ theme, css, motion_mode, reduce_motion }, notify) {
     const apply = () => {
         const root = document.documentElement;
         const previous = root.dataset.tetherTheme;
+        const previousMotion = root.dataset.motion;
         root.dataset.tetherTheme = theme;
+        root.dataset.motion = motion_mode;
         root.classList.toggle("dark", theme === "dark");
         root.classList.toggle("light", theme === "light");
         if (!style) {
@@ -22,6 +24,9 @@ function theme({ theme, css }, notify) {
         style.textContent = css;
         if (notify && previous !== theme) {
             window.dispatchEvent(new CustomEvent("themechange", { detail: { theme } }));
+        }
+        if (notify && previousMotion !== motion_mode) {
+            window.dispatchEvent(new CustomEvent("motionchange", { detail: { motion_mode, reduce_motion } }));
         }
     };
     if (document.documentElement) apply();
@@ -114,6 +119,7 @@ Object.defineProperty(window, "__tetherHostDeliver", {
         }
     },
 });
+
 
 theme(initialTheme, false);
 send(JSON.stringify({ generation, page, kind: "hello" }));

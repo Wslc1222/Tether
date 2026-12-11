@@ -116,7 +116,7 @@ const EXTERNAL_LINKS: &str = r#"
 })();
 "#;
 
-fn widget_document(html: &str, mode: &str, css: &str) -> String {
+fn widget_document(html: &str, mode: &str, css: &str, motion_mode: &str) -> String {
     static ROOT_TAG: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?is)^\u{feff}?\s*(?:(?:<!doctype\s+html[^>]*>|<!--.*?-->)\s*)*<html(?:\s+(?:[^"'>]|"[^"]*"|'[^']*')*)?>"#)
             .expect("HTML 根标签语法有效")
@@ -135,7 +135,7 @@ fn widget_document(html: &str, mode: &str, css: &str) -> String {
     let root = ROOT_TAG.find(html);
     if root.is_none() && !BODY_TAG.captures_iter(html).any(|tag| tag.get(1).is_some()) {
         return format!(
-            "<!DOCTYPE html><html class=\"{mode}\"><head>{head}</head><body>{html}</body></html>"
+            "<!DOCTYPE html><html class=\"{mode}\" data-motion=\"{motion_mode}\"><head>{head}</head><body>{html}</body></html>"
         );
     }
     let (before_theme, after_theme) = html.split_at(root.map_or(0, |tag| tag.end()));
@@ -144,11 +144,12 @@ fn widget_document(html: &str, mode: &str, css: &str) -> String {
     format!(
         "<!DOCTYPE html>{head}{before_theme}\
          <script>document.documentElement.classList.remove('dark','light');\
-         document.documentElement.classList.add('{mode}')</script>{after_theme}"
+         document.documentElement.classList.add('{mode}');\
+         document.documentElement.dataset.motion='{motion_mode}'</script>{after_theme}"
     )
 }
 
-fn theme_script(mode: &str, css: &str) -> String {
+fn theme_script(mode: &str, css: &str, motion_mode: &str) -> String {
     let css = serde_json::to_string(css).expect("CSS 可以序列化为 JavaScript 字符串");
     format!(
         r#"(() => {{
@@ -156,12 +157,19 @@ fn theme_script(mode: &str, css: &str) -> String {
             const style = document.getElementById('tether-embed-theme');
             if (!root || !style) return;
             const css = {css};
-            const changed = !root.classList.contains('{mode}') || style.textContent !== css;
+            const changed = !root.classList.contains('{mode}');
+            const motionChanged = root.dataset.motion !== '{motion_mode}';
             root.classList.toggle('dark', '{mode}' === 'dark');
             root.classList.toggle('light', '{mode}' === 'light');
+            root.dataset.motion = '{motion_mode}';
+            style.textContent = css;
             if (changed) {{
-                style.textContent = css;
                 window.dispatchEvent(new CustomEvent('themechange'));
+            }}
+            if (motionChanged) {{
+                window.dispatchEvent(new CustomEvent('motionchange', {{
+                    detail: {{ motion_mode: '{motion_mode}', reduce_motion: '{motion_mode}' === 'crisp' }}
+                }}));
             }}
         }})()"#
     )
@@ -224,7 +232,7 @@ struct EmbedDelegateState {
     loaded: Cell<bool>,
     metrics: Rc<Cell<ScrollMetrics>>,
     resized: Option<Box<dyn Fn()>>,
-    theme: RefCell<(bool, String)>,
+    theme: RefCell<((bool, bool), String)>,
 }
 
 define_class!(
@@ -337,8 +345,13 @@ define_class!(
 
 impl EmbedDelegate {
     fn apply_theme(&self, view: &WKWebView) {
-        let (dark, css) = &*self.ivars().theme.borrow();
-        let script = NSString::from_str(&theme_script(if *dark { "dark" } else { "light" }, css));
+        let ((dark, reduced), css) = &*self.ivars().theme.borrow();
+        let motion_mode = tether_plugins::PluginMotionMode::from_reduced(*reduced).as_str();
+        let script = NSString::from_str(&theme_script(
+            if *dark { "dark" } else { "light" },
+            css,
+            motion_mode,
+        ));
         // SAFETY: 页面与隔离世界属于当前主线程 WebView。
         unsafe {
             view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
@@ -384,7 +397,7 @@ impl EmbedWebView {
                     loaded: Cell::new(false),
                     metrics: metrics.clone(),
                     resized,
-                    theme: RefCell::new((palette.is_dark, css.clone())),
+                    theme: RefCell::new(((palette.is_dark, palette.reduce_motion), css.clone())),
                 })),
                 init
             ];
@@ -424,7 +437,9 @@ impl EmbedWebView {
                 &NSString::from_str("drawsBackground"),
             );
             view.setHidden(true);
-            let document = widget_document(html, mode, &css);
+            let motion_mode =
+                tether_plugins::PluginMotionMode::from_reduced(palette.reduce_motion).as_str();
+            let document = widget_document(html, mode, &css, motion_mode);
             view.loadHTMLString_baseURL(&NSString::from_str(&document), None);
             (view, delegate)
         };
@@ -436,11 +451,12 @@ impl EmbedWebView {
     }
 
     fn sync_theme(&self, palette: Palette) {
-        if self.delegate.ivars().theme.borrow().0 != palette.is_dark {
+        let appearance = (palette.is_dark, palette.reduce_motion);
+        if self.delegate.ivars().theme.borrow().0 != appearance {
             self.delegate
                 .ivars()
                 .theme
-                .replace((palette.is_dark, palette.widget_theme().1));
+                .replace((appearance, palette.widget_theme().1));
             self.delegate.apply_theme(&self.view);
         }
     }
@@ -921,8 +937,10 @@ pub(crate) mod tests {
         let fragment = r#"<div data-template="<body>"><h2>组件</h2><script>const markup = "<body>"</script></div>"#;
         for palette in [Palette::new(false), Palette::new(true)] {
             let (mode, css) = palette.widget_theme();
-            let document = widget_document(fragment, mode, &css);
-            assert!(document.starts_with(&format!("<!DOCTYPE html><html class=\"{mode}\"><head>")));
+            let document = widget_document(fragment, mode, &css, "lively");
+            assert!(document.starts_with(&format!(
+                "<!DOCTYPE html><html class=\"{mode}\" data-motion=\"lively\"><head>"
+            )));
             assert!(document.ends_with(&format!("</head><body>{fragment}</body></html>")));
             let (head, _) = document.split_once("</head>").unwrap();
             assert!(head.contains("Content-Security-Policy"));
@@ -935,38 +953,41 @@ pub(crate) mod tests {
 
         let (mode, css) = Palette::new(false).widget_theme();
         let body = r#"<body class="widget"><h2>自带 body</h2></body>"#;
-        assert!(widget_document(body, mode, &css).ends_with(&format!("</script>{body}")));
+        assert!(widget_document(body, mode, &css, "lively").ends_with(&format!("</script>{body}")));
     }
 
     #[test]
     fn document_installs_csp_before_widget_markup_and_updates_the_live_theme() {
         let (mode, css) = Palette::new(false).widget_theme();
         let html = r#"<html class="demo"><script>window.widget = true</script></html>"#;
-        let document = widget_document(html, mode, &css);
+        let document = widget_document(html, mode, &css, "lively");
         let csp = document.find("Content-Security-Policy").unwrap();
         let root = document.find("<html class=\"demo\">").unwrap();
         let theme = document.find("classList.add('light')").unwrap();
         let widget = document.find("window.widget = true").unwrap();
         assert!(csp < root && root < theme && theme < widget);
 
-        let light = theme_script(mode, &css);
-        let (mode, css) = Palette::new(true).widget_theme();
-        let dark = theme_script(mode, &css);
+        let light = theme_script(mode, &css, "lively");
+        let mut crisp = Palette::new(true);
+        crisp.reduce_motion = true;
+        let (mode, css) = crisp.widget_theme();
+        let dark = theme_script(mode, &css, "crisp");
         let script = format!(
             r#"const classes = new Set(['demo', 'light']);
             const style = {{textContent: 'initial'}};
-            const root = {{classList: {{
+            const root = {{dataset: {{motion: 'lively'}}, classList: {{
                 contains(name) {{ return classes.has(name); }},
                 toggle(name, enabled) {{ enabled ? classes.add(name) : classes.delete(name); }}
             }}}};
             const document = {{documentElement: root, getElementById: () => style}};
-            class CustomEvent {{ constructor(type) {{ this.type = type; }} }}
+            class CustomEvent {{ constructor(type, options) {{ this.type = type; this.detail = options?.detail; }} }}
             const events = [];
-            const window = {{dispatchEvent: (event) => events.push(event.type)}};
+            const window = {{dispatchEvent: (event) => events.push(event.detail || event.type)}};
             {dark};
             {dark};
             const darkTheme = [[...classes], style.textContent.includes('color-scheme: dark;'),
-                style.textContent.includes('--background:#16171b;')];
+                style.textContent.includes('--background:#141414;'), root.dataset.motion,
+                style.textContent.includes('--tether-duration-normal:0ms;')];
             {light};
             JSON.stringify([darkTheme, [...classes], events, style.textContent.includes('color-scheme: light;')])"#
         );
@@ -974,9 +995,10 @@ pub(crate) mod tests {
         assert_eq!(
             result,
             serde_json::json!([
-                [["demo", "dark"], true, true],
+                [["demo", "dark"], true, true, "crisp", true],
                 ["demo", "light"],
-                ["themechange", "themechange"],
+                ["themechange", {"motion_mode":"crisp","reduce_motion":true},
+                 "themechange", {"motion_mode":"lively","reduce_motion":false}],
                 true
             ])
         );
@@ -1271,6 +1293,12 @@ pub(crate) mod tests {
         wait_on_main_run_loop("组件内容高度", || {
             (web.view.ivars().metrics.get().height == 96.).then_some(())
         });
+        crate::webview::tests::install_motion_style_fixture(&web.view);
+        crate::webview::tests::assert_web_motion_style(&web.view, false);
+        let mut crisp = light;
+        crisp.reduce_motion = true;
+        web.sync_theme(crisp);
+        crate::webview::tests::assert_web_motion_style(&web.view, true);
         web.sync_theme(dark);
         assert_eq!(
             evaluate_editor_script(&web.view, "JSON.stringify([document.documentElement.className,getComputedStyle(document.querySelector('main')).backgroundColor,window.themeChanges,window.openai.widgetState.privateContent.selected])"),

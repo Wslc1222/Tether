@@ -1,9 +1,29 @@
+use std::sync::{Arc, LazyLock};
+
 use gpui_kit::{
     base::apply_system_reduce_motion,
     component::{ActiveTheme, Theme},
-    px, rgb, App, Hsla, Window,
+    px, rgb, App, FontFeatures, Hsla, Pixels, Styled, Window,
 };
 use tether_core::RunnerBrand;
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const CRISP_WEB_CSS: &str = concat!(
+    "html[data-motion=crisp],html[data-motion=crisp]::before,html[data-motion=crisp]::after,",
+    "html[data-motion=crisp] *,html[data-motion=crisp] *::before,html[data-motion=crisp] *::after",
+    "{animation:none!important;transition:none!important;scroll-behavior:auto!important}"
+);
+
+pub(super) const RADIUS_MICRO: Pixels = px(4.);
+pub(super) const RADIUS_CONTROL: Pixels = px(6.);
+pub(super) const RADIUS_CARD: Pixels = px(10.);
+pub(super) const RADIUS_DIALOG: Pixels = px(14.);
+
+pub(super) fn tabular_numbers() -> FontFeatures {
+    static FEATURES: LazyLock<FontFeatures> =
+        LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+    FEATURES.clone()
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
@@ -38,6 +58,7 @@ pub(crate) struct Palette {
     pub(super) status_warning: Hsla,
     pub(super) status_error: Hsla,
     pub(crate) is_dark: bool,
+    pub(crate) reduce_motion: bool,
 }
 
 pub(crate) fn sync(window: &mut Window, cx: &mut App) {
@@ -49,48 +70,55 @@ pub(crate) fn sync(window: &mut Window, cx: &mut App) {
 impl Palette {
     pub(crate) fn new(dark: bool) -> Self {
         let color = |light, night| Hsla::from(rgb(if dark { night } else { light }));
+        let text_primary = color(0x1A1A19, 0xEFEFED);
+        let accent = color(0x235A96, 0x73AFE8);
         Self {
-            rail_bg: color(0xEDF0F3, 0x1C1D22),
-            sidebar_bg: color(0xF4F5F7, 0x202126),
-            canvas_bg: color(0xFFFFFF, 0x16171B),
-            surface_bg: color(0xFFFFFF, 0x21232A),
-            soft_bg: color(0xF4F5F7, 0x21232A),
-            inset_bg: color(0xEDF0F3, 0x292C34),
-            hairline: color(0xE3E6EC, 0x2D3038),
-            control_border: color(0xD4DAE5, 0x3A3E49),
-            text_primary: color(0x212631, 0xECEEF3),
-            text_secondary: color(0x5D687A, 0x9EA6B5),
-            text_body: color(0x212631, 0xE4E7EE),
-            md_heading: color(0x8A6218, 0xE8D4A2),
-            md_table_head: color(0x7A5614, 0xD8C596),
-            md_strong: color(0xB8434A, 0xE9A08E),
-            md_code: color(0x1B7A54, 0x7AD1A8),
-            md_code_bg: color(0xEFF5F2, 0x212529),
-            md_link: color(0x3B5BDB, 0x8FA8FF),
-            tool_verb: color(0x2563A8, 0x7DB7F0),
-            syntax_keyword: color(0x4A5DB5, 0xA8B4FF),
-            syntax_string: color(0x1B7A54, 0x7AD1A8),
-            syntax_function: color(0x2563A8, 0x7DB7F0),
-            syntax_constant: color(0x9A5B13, 0xE5B583),
-            syntax_comment: color(0x6E7787, 0x7B8498),
-            accent: color(0x4A5DB5, 0xA3AFF2),
-            accent_foreground: color(0xFFFFFF, 0x16171B),
-            brain_accent: color(0xD4790A, 0xF5AE52),
-            unread_dot: color(0xE5484D, 0xFF5C5C),
+            rail_bg: color(0xEFEFED, 0x191919),
+            sidebar_bg: color(0xF5F5F3, 0x1B1B1B),
+            canvas_bg: color(0xFAF9F7, 0x141414),
+            surface_bg: color(0xFFFFFF, 0x222222),
+            soft_bg: color(0xF1F1EE, 0x282828),
+            inset_bg: color(0xE8E8E4, 0x303030),
+            hairline: color(0xE5E5E0, 0x2D2D2D),
+            control_border: color(0xD4D4CE, 0x3D3D3D),
+            text_primary,
+            text_secondary: color(0x63635E, 0xA0A09B),
+            text_body: color(0x242422, 0xE3E3E0),
+            md_heading: text_primary,
+            md_table_head: text_primary,
+            md_strong: text_primary,
+            md_code: color(0x464643, 0xCBCBC5),
+            md_code_bg: color(0xEEEEEB, 0x2C2C2C),
+            md_link: accent,
+            tool_verb: color(0x1F5579, 0xA7C4DA),
+            syntax_keyword: accent,
+            syntax_string: color(0x375D49, 0x9DBEAB),
+            syntax_function: color(0x1F5579, 0xA7C4DA),
+            syntax_constant: color(0x745328, 0xCDB68D),
+            syntax_comment: color(0x60605B, 0xA0A09B),
+            accent,
+            accent_foreground: color(0xFFFFFF, 0x141414),
+            brain_accent: color(0x8A561D, 0xD8AA77),
+            unread_dot: color(0xA8262D, 0xFF8082),
             status_ok: color(0x24734C, 0x7AC8A0),
-            status_warning: color(0xD48806, 0xF5B942),
-            status_error: color(0xE5484D, 0xFF5C5C),
+            status_warning: color(0x805409, 0xE7B35C),
+            status_error: color(0xA8262D, 0xFF8082),
             is_dark: dark,
+            reduce_motion: false,
         }
     }
 
     pub(super) fn current(cx: &App) -> Self {
-        Self::new(cx.theme().is_dark())
+        Self {
+            reduce_motion: cx.reduce_motion(),
+            ..Self::new(cx.theme().is_dark())
+        }
     }
 
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn widget_theme(self) -> (&'static str, String) {
         let mode = if self.is_dark { "dark" } else { "light" };
+        let purple = Hsla::from(rgb(if self.is_dark { 0xC2A7D5 } else { 0x69537B }));
         let mut css = format!(":root {{color-scheme: {mode};");
         for (name, color) in [
             ("background", self.canvas_bg),
@@ -113,31 +141,31 @@ impl Palette {
             ("secondary-foreground", self.text_primary),
             ("accent", self.inset_bg),
             ("accent-foreground", self.text_primary),
-            ("destructive", self.md_strong),
+            ("destructive", self.status_error),
             ("input", self.control_border),
             ("ring", self.accent),
             ("link", self.md_link),
             ("success", self.status_ok),
-            ("warning", self.syntax_constant),
-            ("error", self.md_strong),
+            ("warning", self.status_warning),
+            ("error", self.status_error),
             ("blue", self.md_link),
             ("orange", self.brain_accent),
             ("green", self.status_ok),
-            ("red", self.md_strong),
-            ("purple", self.accent),
+            ("red", self.status_error),
+            ("purple", purple),
             ("yellow", self.syntax_constant),
             ("chart-1", self.md_link),
             ("chart-2", self.status_ok),
             ("chart-3", self.brain_accent),
-            ("chart-4", self.md_strong),
-            ("chart-5", self.accent),
-            ("chart-6", self.tool_verb),
+            ("chart-4", self.status_error),
+            ("chart-5", purple),
+            ("chart-6", self.text_secondary),
             ("viz-series-1", self.md_link),
             ("viz-series-2", self.status_ok),
             ("viz-series-3", self.brain_accent),
-            ("viz-series-4", self.md_strong),
-            ("viz-series-5", self.accent),
-            ("viz-series-6", self.tool_verb),
+            ("viz-series-4", self.status_error),
+            ("viz-series-5", purple),
+            ("viz-series-6", self.text_secondary),
         ] {
             use std::fmt::Write;
             let color = gpui_kit::Rgba::from(color);
@@ -151,8 +179,10 @@ impl Palette {
             )
             .expect("写入 CSS 字符串");
         }
+        css.push_str(&web_motion_tokens(self.reduce_motion));
+        css.push('}');
+        css.push_str(CRISP_WEB_CSS);
         css.push_str(concat!(
-            "}",
             "html,body{margin:0;background:transparent}",
             "body{display:flow-root;color:var(--foreground);font:14px system-ui,sans-serif}",
             "a{color:var(--link)}",
@@ -172,16 +202,29 @@ impl Palette {
     }
 
     pub(super) fn selection(self) -> Hsla {
-        self.accent.opacity(0.12)
+        self.text_primary.opacity(0.065)
     }
 
     pub(super) fn hover(self) -> Hsla {
-        self.text_secondary.opacity(0.10)
+        self.text_secondary.opacity(0.06)
+    }
+
+    pub(super) fn segmented_track<T: Styled>(self, track: T) -> T {
+        track
+            .p(px(2.))
+            .rounded(px(8.))
+            .bg(self.inset_bg)
+            .border_1()
+            .border_color(self.hairline)
+    }
+
+    pub(super) fn segment_border(self) -> Hsla {
+        self.surface_bg.blend(self.text_secondary.opacity(0.8))
     }
 
     pub(super) fn apply(self, cx: &mut App) {
         Theme::update(cx, |theme| {
-            theme.radius = px(8.);
+            theme.radius = RADIUS_CONTROL;
             theme.background = self.canvas_bg;
             theme.foreground = self.text_primary;
             theme.title_bar = self.canvas_bg;
@@ -203,7 +246,7 @@ impl Palette {
             theme.muted_foreground = self.text_secondary;
             theme.accent = self.inset_bg;
             theme.accent_foreground = self.text_primary;
-            theme.selection = self.accent.opacity(0.24);
+            theme.selection = self.text_primary.opacity(0.15);
             theme.primary = self.accent;
             theme.primary_foreground = self.accent_foreground;
             theme.primary_hover = self.accent.blend(self.text_primary.opacity(0.10));
@@ -227,26 +270,16 @@ impl Palette {
             theme.link = self.accent;
             theme.link_hover = theme.primary_hover;
             theme.link_active = theme.primary_active;
-            theme.tab_bar = if self.is_dark {
-                self.sidebar_bg
-            } else {
-                self.inset_bg
-            };
-            theme.tab_bar_segmented = if self.is_dark {
-                self.canvas_bg
-            } else {
-                self.inset_bg
-            };
+            theme.tab_bar = self.inset_bg;
+            theme.tab_bar_segmented = self.inset_bg;
             theme.tab = self.soft_bg;
             theme.tab_foreground = self.text_secondary;
-            theme.tab_active = if self.is_dark {
-                rgb(0x424957).into()
-            } else {
-                self.surface_bg
-            };
+            theme.tab_active = self.surface_bg;
             theme.tab_active_foreground = self.text_primary;
             theme.success = self.status_ok;
             theme.success_foreground = self.accent_foreground;
+            theme.warning = self.status_warning;
+            theme.danger = self.status_error;
             theme.info = self.accent;
             theme.colors.list = self.surface_bg;
             theme.list_even = self.surface_bg;
@@ -267,6 +300,37 @@ impl Palette {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn web_motion_tokens(reduced: bool) -> String {
+    use gpui_kit::base::motion::Easing;
+    use std::fmt::Write;
+
+    let tokens = gpui_kit::component::theme::MotionTokens::default();
+    let mut css = String::new();
+    for (name, duration) in [
+        ("fast", tokens.duration_fast),
+        ("normal", tokens.duration_normal),
+        ("slow", tokens.duration_slow),
+    ] {
+        let ms = if reduced { 0 } else { duration.as_millis() };
+        write!(css, "--tether-duration-{name}:{ms}ms;").unwrap();
+    }
+    for (name, easing) in [
+        ("enter", tokens.easing_enter),
+        ("exit", tokens.easing_exit),
+        ("move", tokens.easing_move),
+    ] {
+        if let Easing::CubicBezier { x1, y1, x2, y2 } = easing {
+            write!(
+                css,
+                "--tether-ease-{name}:cubic-bezier({x1},{y1},{x2},{y2});"
+            )
+            .unwrap();
+        }
+    }
+    css
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::{base, component::ThemeMode, Rgba, TestAppContext};
@@ -275,15 +339,28 @@ mod tests {
 
     #[test]
     fn widget_css_uses_palette_colors_and_includes_all_theme_variables() {
-        for (dark, expected_mode, background, foreground) in [
-            (false, "light", "#ffffff", "#212631"),
-            (true, "dark", "#16171b", "#eceef3"),
+        for (dark, expected_mode, background, foreground, error) in [
+            (false, "light", "#faf9f7", "#1a1a19", "#a8262d"),
+            (true, "dark", "#141414", "#efefed", "#ff8082"),
         ] {
             let (mode, css) = Palette::new(dark).widget_theme();
+            let mut crisp = Palette::new(dark);
+            crisp.reduce_motion = true;
+            let (_, crisp_css) = crisp.widget_theme();
+            for (name, duration) in [("fast", 120), ("normal", 180), ("slow", 280)] {
+                assert!(css.contains(&format!("--tether-duration-{name}:{duration}ms;")));
+                assert!(crisp_css.contains(&format!("--tether-duration-{name}:0ms;")));
+            }
+            for name in ["enter", "exit", "move"] {
+                assert!(css.contains(&format!("--tether-ease-{name}:cubic-bezier(")));
+            }
             assert_eq!(mode, expected_mode);
             assert!(css.contains(&format!("color-scheme: {mode};")));
             assert!(css.contains(&format!("--background:{background};")));
             assert!(css.contains(&format!("--foreground:{foreground};")));
+            for name in ["destructive", "error", "red"] {
+                assert!(css.contains(&format!("--{name}:{error};")));
+            }
             for name in [
                 "content",
                 "card",
@@ -303,17 +380,14 @@ mod tests {
                 "secondary-foreground",
                 "accent",
                 "accent-foreground",
-                "destructive",
                 "input",
                 "ring",
                 "link",
                 "success",
                 "warning",
-                "error",
                 "blue",
                 "orange",
                 "green",
-                "red",
                 "purple",
                 "yellow",
                 "chart-1",
@@ -335,30 +409,22 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn penpot_colors_and_component_tokens_follow_both_appearances(cx: &mut TestAppContext) {
+    fn palette_and_component_tokens_follow_both_appearances(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            for (mode, expected, semantic) in [
+            for (mode, expected) in [
                 (
                     ThemeMode::Light,
                     [
-                        0xEDF0F3, 0xF4F5F7, 0xFFFFFF, 0xFFFFFF, 0xE3E6EC, 0x212631, 0x5D687A,
-                        0x4A5DB5, 0x24734C,
-                    ],
-                    [
-                        0x212631, 0x8A6218, 0x7A5614, 0xB8434A, 0x1B7A54, 0xEFF5F2, 0x3B5BDB,
-                        0x2563A8, 0x4A5DB5, 0x1B7A54, 0x2563A8, 0x9A5B13, 0x6E7787,
+                        0xEFEFED, 0xF5F5F3, 0xFAF9F7, 0xFFFFFF, 0xF1F1EE, 0xE8E8E4, 0xE5E5E0,
+                        0xD4D4CE, 0x1A1A19, 0x63635E, 0x235A96,
                     ],
                 ),
                 (
                     ThemeMode::Dark,
                     [
-                        0x1C1D22, 0x202126, 0x16171B, 0x21232A, 0x2D3038, 0xECEEF3, 0x9EA6B5,
-                        0xA3AFF2, 0x7AC8A0,
-                    ],
-                    [
-                        0xE4E7EE, 0xE8D4A2, 0xD8C596, 0xE9A08E, 0x7AD1A8, 0x212529, 0x8FA8FF,
-                        0x7DB7F0, 0xA8B4FF, 0x7AD1A8, 0x7DB7F0, 0xE5B583, 0x7B8498,
+                        0x191919, 0x1B1B1B, 0x141414, 0x222222, 0x282828, 0x303030, 0x2D2D2D,
+                        0x3D3D3D, 0xEFEFED, 0xA0A09B, 0x73AFE8,
                     ],
                 ),
             ] {
@@ -370,31 +436,19 @@ mod tests {
                         palette.sidebar_bg,
                         palette.canvas_bg,
                         palette.surface_bg,
+                        palette.soft_bg,
+                        palette.inset_bg,
                         palette.hairline,
+                        palette.control_border,
                         palette.text_primary,
                         palette.text_secondary,
                         palette.accent,
-                        palette.status_ok,
                     ],
                     expected.map(|hex| rgb(hex).into())
                 );
                 assert_eq!(
-                    [
-                        palette.text_body,
-                        palette.md_heading,
-                        palette.md_table_head,
-                        palette.md_strong,
-                        palette.md_code,
-                        palette.md_code_bg,
-                        palette.md_link,
-                        palette.tool_verb,
-                        palette.syntax_keyword,
-                        palette.syntax_string,
-                        palette.syntax_function,
-                        palette.syntax_constant,
-                        palette.syntax_comment,
-                    ],
-                    semantic.map(|hex| rgb(hex).into()),
+                    [palette.md_heading, palette.md_table_head, palette.md_strong,],
+                    [palette.text_primary; 3],
                 );
                 palette.apply(cx);
                 let theme = cx.theme();
@@ -402,6 +456,9 @@ mod tests {
                 assert_eq!(theme.button_primary, palette.accent);
                 assert_eq!(theme.tokens.button_primary, palette.accent.into());
                 assert_eq!(theme.table_head, palette.soft_bg);
+                assert_eq!(theme.tab_bar_segmented, palette.inset_bg);
+                assert_eq!(theme.tab_active, palette.surface_bg);
+                assert_eq!(theme.danger, palette.status_error);
                 let base = base::Theme::global(cx);
                 assert_eq!(base.tokens.colors.selection, theme.selection);
                 assert_eq!(base.tokens.colors.foreground, palette.text_primary);
@@ -421,18 +478,58 @@ mod tests {
                     let (first, second) = (luminance(first), luminance(second));
                     (first.max(second) + 0.05) / (first.min(second) + 0.05)
                 };
+                let surfaces = [
+                    palette.rail_bg,
+                    palette.sidebar_bg,
+                    palette.canvas_bg,
+                    palette.surface_bg,
+                    palette.soft_bg,
+                    palette.inset_bg,
+                ];
+                for (index, background) in surfaces.into_iter().enumerate() {
+                    assert!(
+                        !surfaces[..index].contains(&background),
+                        "{mode:?}: 表面层级"
+                    );
+                    for text in [
+                        palette.text_primary,
+                        palette.text_secondary,
+                        palette.text_body,
+                        palette.md_link,
+                        palette.tool_verb,
+                        palette.brain_accent,
+                        palette.status_ok,
+                        palette.status_warning,
+                        palette.status_error,
+                    ] {
+                        let ratio = contrast(text, background);
+                        assert!(
+                            ratio >= 4.5,
+                            "{mode:?}: {text:?} / {background:?} = {ratio}"
+                        );
+                    }
+                }
+                for text in [
+                    palette.md_code,
+                    palette.syntax_keyword,
+                    palette.syntax_string,
+                    palette.syntax_function,
+                    palette.syntax_constant,
+                    palette.syntax_comment,
+                ] {
+                    let ratio = contrast(text, palette.md_code_bg);
+                    assert!(ratio >= 4.5, "{mode:?}: 代码对比度 {ratio}");
+                }
                 for (text, background) in [
-                    (palette.text_primary, palette.canvas_bg),
-                    (palette.text_secondary, palette.surface_bg),
-                    (palette.text_secondary, palette.sidebar_bg),
-                    (palette.accent, palette.canvas_bg),
+                    (
+                        palette.accent,
+                        palette.sidebar_bg.blend(palette.selection()),
+                    ),
                     (palette.accent_foreground, palette.accent),
-                    (theme.tab_foreground, theme.tab),
-                    (theme.tab_foreground, theme.tab_bar),
-                    (theme.tab_foreground, theme.tab_bar_segmented),
+                    (palette.accent_foreground, palette.unread_dot),
                     (theme.tab_active_foreground, theme.tab_active),
                     (
-                        theme.tab_active_foreground,
+                        theme.tab_foreground,
                         theme.tab_bar_segmented.blend(palette.hover()),
                     ),
                 ] {
@@ -440,11 +537,11 @@ mod tests {
                     assert!(ratio >= 4.5, "{mode:?}: {ratio}");
                 }
                 let track = theme.tab_bar_segmented;
-                let indicator = theme.tab_active;
-                let edge = indicator.blend(theme.tab_foreground.opacity(0.8));
-                assert!(luminance(indicator) > luminance(track));
-                assert!(contrast(edge, track) >= 3., "{mode:?}: 分段选中态描边");
-                assert!(contrast(theme.tab_active, theme.tab_bar) >= 1.1);
+                assert!(
+                    contrast(palette.segment_border(), track) >= 3.,
+                    "{mode:?}: 分段选中态描边"
+                );
+                assert!(contrast(theme.tab_active, track) >= 1.1);
             }
         });
     }

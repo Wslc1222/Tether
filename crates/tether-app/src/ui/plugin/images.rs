@@ -12,7 +12,7 @@ use tether_plugins::ui::{ImageRadius, PromptImage};
 use super::{
     attachments, icon_button, radius_px, AppIcon, AttachmentSource, Context, Div, EntityId,
     ImageAttachment, Palette, PluginInputKind, PluginRenderer, PluginTextarea, Surface,
-    TetherWindow, ToastKind, UiNode, Value, Window,
+    TetherWindow, ToastKind, UiNode, Value, Window, RADIUS_CONTROL,
 };
 use gpui_kit::{
     base::h_flex,
@@ -212,14 +212,14 @@ pub(super) fn textarea_thumbnails(
                 .relative()
                 .size(px(52.))
                 .flex_shrink_0()
-                .rounded(px(6.))
+                .rounded(RADIUS_CONTROL)
                 .overflow_hidden()
                 .bg(palette.inset_bg)
                 .debug_selector(move || format!("plugin-attachment:{index}"))
                 .child(
                     img(path.clone())
                         .size_full()
-                        .rounded(px(6.))
+                        .rounded(RADIUS_CONTROL)
                         .object_fit(ObjectFit::Cover)
                         .with_fallback(unavailable),
                 )
@@ -229,7 +229,7 @@ pub(super) fn textarea_thumbnails(
                         .right(px(1.))
                         .top(px(1.))
                         .size(px(18.))
-                        .rounded(px(5.))
+                        .rounded(RADIUS_CONTROL)
                         .bg(palette.surface_bg)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             cx.stop_propagation();
@@ -462,8 +462,8 @@ impl PluginRenderer<'_, '_> {
         let palette = Palette::current(self.cx);
         let radius = match radius {
             Some(ImageRadius::Pixels(value)) => px(value.max(0.)),
-            Some(ImageRadius::Named(name)) => radius_px(Some(name), 8.),
-            None => px(8.),
+            Some(ImageRadius::Named(name)) => radius_px(Some(name), RADIUS_CONTROL),
+            None => RADIUS_CONTROL,
         };
         let placeholder = {
             let name = name.clone();

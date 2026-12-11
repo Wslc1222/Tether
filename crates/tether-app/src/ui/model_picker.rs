@@ -19,7 +19,7 @@ use crate::{
 
 use super::{
     new_session::DraftOptions,
-    palette::Palette,
+    palette::{Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_MICRO},
     plugin::{OverlayTrigger, OverlayTriggers},
     TetherWindow,
 };
@@ -90,7 +90,8 @@ impl ModelPicker<'_> {
     pub(super) fn render(
         self,
         on_change: impl Fn(&mut TetherWindow, DraftOptions, &mut Context<TetherWindow>) + 'static,
-        cx: &Context<TetherWindow>,
+        window: &mut Window,
+        cx: &mut Context<TetherWindow>,
     ) -> AnyElement {
         let current = self.selection.runner_id.as_deref();
         let runners: Vec<_> = self
@@ -141,6 +142,12 @@ impl ModelPicker<'_> {
             .as_ref()
             .is_some_and(|menu| menu.key == self.key);
         let key = self.key.clone();
+        let chevron = super::motion::rotate_chevron(
+            (ElementId::from("model-picker-chevron"), key.clone()),
+            if is_open { 270. } else { 90. },
+            window,
+            cx,
+        );
         let tone = if disabled {
             palette.text_secondary.opacity(0.65)
         } else {
@@ -153,9 +160,10 @@ impl ModelPicker<'_> {
             .px_2()
             .min_w_0()
             .when(self.full_width, |el| el.w_full())
-            .rounded_full()
+            .rounded(RADIUS_CONTROL)
             .border_1()
-            .border_color(palette.control_border)
+            .border_color(palette.hairline)
+            .bg(palette.soft_bg)
             .when(is_open && !disabled, |button| {
                 button.bg(palette.selection())
             })
@@ -172,7 +180,7 @@ impl ModelPicker<'_> {
                             .min_w_0()
                             .truncate()
                             .text_size(px(12.))
-                            .text_color(tone),
+                            .text_color(if disabled { tone } else { palette.text_primary }),
                     )
                     .children(effort.map(|level| {
                         Label::new(format!("· {level}"))
@@ -180,13 +188,13 @@ impl ModelPicker<'_> {
                             .text_size(px(11.))
                             .text_color(tone)
                     }))
-                    .children(speed.map(|label| speed_badge(label, palette)))
-                    .child(
-                        Icon::new(AppIcon::ChevronDown)
-                            .size(px(11.))
+                    .children(speed.map(|label| {
+                        Label::new(format!("· {label}"))
                             .flex_shrink_0()
-                            .text_color(tone),
-                    ),
+                            .text_size(px(11.))
+                            .text_color(tone)
+                    }))
+                    .child(chevron.size(px(11.)).flex_shrink_0().text_color(tone)),
             );
         let container = div()
             .relative()
@@ -805,48 +813,48 @@ impl PickerController {
                 let keyboard = controller.clone();
                 let outside = controller.clone();
                 let column_count = columns.len();
-                let mut popup =
-                    h_flex()
-                        .id("model-picker-menu")
-                        .debug_selector(|| "model-picker-menu".into())
-                        .track_focus(&focus)
-                        .items_stretch()
-                        .when(geometry.left, |el| el.flex_row_reverse())
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(palette.control_border)
-                        .bg(palette.surface_bg)
-                        .h(geometry.height + px(2.))
-                        .shadow_lg()
-                        .occlude()
-                        .on_key_down(move |event, window, cx| {
-                            keyboard.keyboard(&event.keystroke.key, geometry, window, cx)
-                        })
-                        .on_mouse_down_out(move |event, window, cx| {
-                            if !bounds.contains(&event.position) {
-                                let _ = outside.view.update(cx, |view, cx| {
-                                    if view
-                                        .model_picker
-                                        .as_ref()
-                                        .is_some_and(|open| open.key == outside.key)
-                                    {
-                                        view.close_model_picker(window, cx, true);
-                                    }
-                                });
-                            }
-                        })
-                        .children(columns.into_iter().enumerate().map(
-                            |(i, (rows, cursor, scroll))| {
-                                let column = first + i;
-                                let selector = [
-                                    "model-picker-runners",
-                                    "model-picker-models",
-                                    "model-picker-options",
-                                ][column];
-                                let empty = rows.is_empty();
-                                let mut heading = None;
-                                let rows = rows.into_iter().enumerate().flat_map(
-                                    |(index, (choice, row))| {
+                let popup = h_flex()
+                    .id("model-picker-menu")
+                    .debug_selector(|| "model-picker-menu".into())
+                    .track_focus(&focus)
+                    .items_stretch()
+                    .when(geometry.left, |el| el.flex_row_reverse())
+                    .rounded(RADIUS_CARD)
+                    .border_1()
+                    .border_color(palette.control_border)
+                    .bg(palette.surface_bg)
+                    .h(geometry.height + px(2.))
+                    .occlude()
+                    .on_key_down(move |event, window, cx| {
+                        keyboard.keyboard(&event.keystroke.key, geometry, window, cx)
+                    })
+                    .on_mouse_down_out(move |event, window, cx| {
+                        if !bounds.contains(&event.position) {
+                            let _ = outside.view.update(cx, |view, cx| {
+                                if view
+                                    .model_picker
+                                    .as_ref()
+                                    .is_some_and(|open| open.key == outside.key)
+                                {
+                                    view.close_model_picker(window, cx, true);
+                                }
+                            });
+                        }
+                    })
+                    .children(columns.into_iter().enumerate().map(
+                        |(i, (rows, cursor, scroll))| {
+                            let column = first + i;
+                            let selector = [
+                                "model-picker-runners",
+                                "model-picker-models",
+                                "model-picker-options",
+                            ][column];
+                            let empty = rows.is_empty();
+                            let mut heading = None;
+                            let rows =
+                                rows.into_iter()
+                                    .enumerate()
+                                    .flat_map(|(index, (choice, row))| {
                                         let section = match choice {
                                             Choice::Thinking(_) => Some("思考程度"),
                                             Choice::Speed(_) => Some("速度档位"),
@@ -892,38 +900,54 @@ impl PickerController {
                                             })
                                             .into_any_element();
                                         header.into_iter().chain([row])
-                                    },
-                                );
-                                v_flex()
-                                    .id(("model-picker-column", column))
-                                    .debug_selector(move || selector.into())
-                                    .role(Role::ListBox)
-                                    .aria_label(["执行器", "模型", "模型选项"][column])
-                                    .w(geometry.widths[column])
-                                    .max_h(geometry.height)
-                                    .min_h_0()
-                                    .flex_shrink_0()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&scroll)
-                                    .p_1()
-                                    .children(rows)
-                                    .when(empty, |el| {
-                                        el.child(
-                                            Label::new("暂无可用模型")
-                                                .text_sm()
-                                                .text_color(palette.text_secondary)
-                                                .p_2(),
-                                        )
-                                    })
-                                    .when(i + 1 < column_count, |column| {
-                                        column
-                                            .border_color(palette.hairline)
-                                            .when(geometry.left, |el| el.border_l_1())
-                                            .when(!geometry.left, |el| el.border_r_1())
-                                    })
-                            },
-                        ))
-                        .into_any_element();
+                                    });
+                            v_flex()
+                                .id(("model-picker-column", column))
+                                .debug_selector(move || selector.into())
+                                .role(Role::ListBox)
+                                .aria_label(["执行器", "模型", "模型选项"][column])
+                                .w(geometry.widths[column])
+                                .max_h(geometry.height)
+                                .min_h_0()
+                                .flex_shrink_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll)
+                                .p_1()
+                                .children(rows)
+                                .when(empty, |el| {
+                                    el.child(
+                                        Label::new("暂无可用模型")
+                                            .text_sm()
+                                            .text_color(palette.text_secondary)
+                                            .p_2(),
+                                    )
+                                })
+                                .when(i + 1 < column_count, |column| {
+                                    column
+                                        .border_color(palette.hairline)
+                                        .when(geometry.left, |el| el.border_l_1())
+                                        .when(!geometry.left, |el| el.border_r_1())
+                                })
+                        },
+                    ));
+                let above = geometry.origin.y <= bounds.top();
+                let distance = if above {
+                    bounds.top() - geometry.origin.y
+                } else {
+                    geometry.origin.y - bounds.bottom()
+                };
+                let offset = distance.min(px(6.)) * if above { 1. } else { -1. };
+                let mut popup = super::motion::enter(
+                    popup,
+                    (
+                        ElementId::from("model-picker-entrance"),
+                        controller.key.clone(),
+                    ),
+                    std::time::Duration::from_millis(140),
+                    point(px(0.), offset),
+                    true,
+                    cx,
+                );
                 for trigger in triggers.into_iter().flatten() {
                     popup = OverlayTrigger::wrap(popup, &trigger);
                 }
@@ -1054,7 +1078,7 @@ impl PickerRow {
             .gap_1()
             .px_2()
             .py_1()
-            .rounded(px(5.))
+            .rounded(RADIUS_CONTROL)
             .cursor_pointer()
             .when(self.selected || cursor, |el| el.bg(palette.selection()))
             .hover(|el| el.bg(palette.hover()))
@@ -1118,12 +1142,12 @@ fn speed_label<'a>(
 fn speed_badge(label: &str, palette: Palette) -> Div {
     div()
         .flex_shrink_0()
-        .rounded(px(4.))
+        .rounded(RADIUS_MICRO)
         .px_1()
-        .bg(palette.accent.opacity(0.12))
+        .bg(palette.soft_bg)
         .text_size(px(10.))
         .font_medium()
-        .text_color(palette.accent)
+        .text_color(palette.text_secondary)
         .child(label.to_owned())
 }
 

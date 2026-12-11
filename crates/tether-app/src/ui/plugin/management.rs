@@ -15,7 +15,11 @@ use crate::{icons::AppIcon, plugin_worker::PluginOperation};
 
 use super::{plugin_icon, render_logs, OverlayTrigger, PluginCard, TetherWindow};
 use crate::ui::{
-    details, palette::Palette, pill, settings_card, status_dot, toast::ToastKind, READING_WIDTH,
+    details,
+    palette::{tabular_numbers, Palette, RADIUS_CARD},
+    settings_card, status_dot,
+    toast::ToastKind,
+    READING_WIDTH,
 };
 
 impl PluginOperation {
@@ -52,7 +56,7 @@ impl TetherWindow {
             )
             .child(OverlayTrigger::wrap(
                 Button::new("preview-plugin-panel")
-                    .outline()
+                    .ghost()
                     .small()
                     .label(if self.plugin_panel_open {
                         "关闭右侧面板"
@@ -69,7 +73,7 @@ impl TetherWindow {
             ))
             .child(
                 Button::new("open-plugin-dir")
-                    .outline()
+                    .ghost()
                     .small()
                     .label("打开插件目录")
                     .disabled(root.is_none())
@@ -97,17 +101,17 @@ impl TetherWindow {
     pub(in crate::ui) fn plugin_management(
         &self,
         status: Option<Stateful<Div>>,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let palette = Palette::current(cx);
-        let theme = cx.theme();
         let notice =
             if let Some(error) = self.startup_error.as_ref().or(self.plugins.error.as_ref()) {
-                Some((error.clone(), theme.danger))
+                Some((error.clone(), palette.status_error))
             } else if self.plugins.scan == 0 {
-                Some(("正在发现插件…".into(), theme.muted_foreground))
+                Some(("正在发现插件…".into(), palette.text_secondary))
             } else if self.plugins.cards.is_empty() {
-                Some(("尚未发现插件".into(), theme.muted_foreground))
+                Some(("尚未发现插件".into(), palette.text_secondary))
             } else {
                 None
             };
@@ -122,7 +126,7 @@ impl TetherWindow {
                         .justify_between()
                         .flex_wrap()
                         .gap_3()
-                        .child(Label::new("插件").text_size(px(18.)).font_semibold())
+                        .child(Label::new("插件").text_size(px(20.)).font_semibold())
                         .child(self.plugin_toolbar(cx)),
                 )
                 .children(status.map(|status| settings_card(palette).p_3().child(status)))
@@ -134,15 +138,15 @@ impl TetherWindow {
                         v_flex()
                             .gap_2()
                             .p_3()
-                            .rounded_md()
-                            .bg(theme.warning.opacity(0.08))
+                            .rounded(RADIUS_CARD)
+                            .bg(palette.soft_bg.blend(palette.status_warning.opacity(0.055)))
                             .child(
                                 h_flex()
                                     .gap_2()
                                     .child(
                                         Icon::new(AppIcon::CircleAlert)
                                             .size(px(15.))
-                                            .text_color(theme.warning),
+                                            .text_color(palette.status_warning),
                                     )
                                     .child(Label::new("插件发现异常").text_sm().font_medium()),
                             )
@@ -163,25 +167,53 @@ impl TetherWindow {
                                     Label::new(message)
                                         .id(index)
                                         .text_xs()
-                                        .text_color(theme.muted_foreground)
+                                        .text_color(palette.text_secondary)
                                 },
                             )),
                     )
                 })
-                .children(
-                    self.plugins
-                        .cards
-                        .values()
-                        .map(|card| self.plugin_card(card, cx)),
-                ),
+                .when(!self.plugins.cards.is_empty(), |content| {
+                    content.child(
+                        settings_card(palette).p_0().gap_0().children(
+                            self.plugins
+                                .cards
+                                .values()
+                                .enumerate()
+                                .map(|(index, card)| {
+                                    self.plugin_card(card, window, cx).when(index > 0, |row| {
+                                        row.border_t_1().border_color(palette.hairline)
+                                    })
+                                }),
+                        ),
+                    )
+                }),
         )
     }
 
-    fn plugin_card(&self, card: &PluginCard, cx: &Context<Self>) -> Stateful<Div> {
-        let theme = cx.theme();
+    fn plugin_card(
+        &self,
+        card: &PluginCard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let snapshot = &card.snapshot;
         let manifest = &snapshot.manifest;
         let id = manifest.id.clone();
+        let logs_key = SharedString::from(format!("plugin-logs:{id}"));
+        let logs_motion = crate::ui::motion::presence(
+            logs_key.clone(),
+            card.logs_open,
+            cx.theme().motion_tokens().duration_normal,
+            window,
+            cx,
+        );
+        let chevron = crate::ui::motion::chevron(
+            SharedString::from(format!("plugin-logs-chevron:{id}")),
+            card.logs_open,
+            window,
+            cx,
+        );
+        let theme = cx.theme();
         let (status, color, problem) = match &snapshot.state {
             _ if card.frontend_only() => {
                 if snapshot.enabled {
@@ -197,14 +229,23 @@ impl TetherWindow {
         let pending = self.plugins.pending.as_ref();
         let operation = PluginOperation::SetEnabled(id.clone(), !snapshot.enabled);
         let label = operation.label();
-        let chevron = if card.logs_open {
-            AppIcon::ChevronDown
-        } else {
-            AppIcon::ChevronRight
-        };
-        settings_card(Palette::current(cx))
+        let slots = manifest
+            .slots
+            .iter()
+            .map(|slot| match slot {
+                PluginSlot::LeftSidebar => "左侧栏",
+                PluginSlot::MainView => "主视图",
+                PluginSlot::MainHeader => "主顶栏",
+                PluginSlot::Popover => "浮卡",
+                PluginSlot::RightPanel => "右侧面板",
+                PluginSlot::SettingsSection => "设置",
+                PluginSlot::Modal => "弹窗",
+            })
+            .collect::<Vec<_>>();
+        v_flex()
             .id(SharedString::from(id.clone()))
-            .gap_3()
+            .p_4()
+            .gap_2()
             .child(
                 h_flex()
                     .flex_wrap()
@@ -239,6 +280,7 @@ impl TetherWindow {
                             .child(
                                 Label::new(format!("v{}", manifest.version))
                                     .text_xs()
+                                    .font_features(tabular_numbers())
                                     .text_color(theme.muted_foreground),
                             ),
                     )
@@ -249,7 +291,7 @@ impl TetherWindow {
                             .child(
                                 Button::new("plugin-lifecycle")
                                     .debug_selector(|| format!("plugin-enabled:{}", manifest.id))
-                                    .outline()
+                                    .ghost()
                                     .small()
                                     .label(label)
                                     .accessibility_label(format!("{label}{}", manifest.name))
@@ -261,7 +303,13 @@ impl TetherWindow {
                             .when(
                                 (!card.frontend_only() || !manifest.brains.is_empty())
                                     && snapshot.enabled != card.startup_enabled,
-                                |row| row.child(pill("重启生效", cx)),
+                                |row| {
+                                    row.child(
+                                        Label::new("重启生效")
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground),
+                                    )
+                                },
                             ),
                     ),
             )
@@ -282,28 +330,13 @@ impl TetherWindow {
                             .build(window, cx)
                     })
             }))
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .child(
-                        Label::new("槽位")
-                            .text_xs()
-                            .text_color(theme.muted_foreground),
-                    )
-                    .children(manifest.slots.iter().enumerate().map(|(index, slot)| {
-                        let label = match slot {
-                            PluginSlot::LeftSidebar => "左侧栏",
-                            PluginSlot::MainView => "主视图",
-                            PluginSlot::MainHeader => "主顶栏",
-                            PluginSlot::Popover => "浮卡",
-                            PluginSlot::RightPanel => "右侧面板",
-                            PluginSlot::SettingsSection => "设置",
-                            PluginSlot::Modal => "弹窗",
-                        };
-                        pill(label, cx).id(("slot", index))
-                    })),
-            )
+            .when(!slots.is_empty(), |row| {
+                row.child(
+                    Label::new(format!("槽位 · {}", slots.join("、")))
+                        .text_xs()
+                        .text_color(theme.muted_foreground),
+                )
+            })
             .child(
                 Label::new(format!(
                     "执行器 {} · 大脑 {} · MCP {}",
@@ -316,21 +349,20 @@ impl TetherWindow {
                     }
                 ))
                 .text_xs()
+                .font_features(tabular_numbers())
                 .text_color(theme.muted_foreground),
             )
             .child(
                 v_flex()
                     .items_start()
                     .gap_2()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(theme.border)
                     .child(
                         Button::new("plugin-logs-toggle")
                             .ghost()
                             .small()
-                            .icon(Icon::new(chevron))
-                            .label("最近日志")
+                            .accessibility_label("最近日志")
+                            .child(chevron.size(px(13.)))
+                            .child(Label::new("最近日志").text_sm())
                             .toggled(card.logs_open)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 if let Some(card) = view.plugins.cards.get_mut(&id) {
@@ -339,15 +371,17 @@ impl TetherWindow {
                                 }
                             })),
                     )
-                    .when(card.logs_open, |logs| {
-                        logs.child(render_logs(
-                            "plugin-logs",
-                            snapshot
-                                .logs
-                                .iter()
-                                .rev()
-                                .map(|entry| format!("[{}] {}", entry.level, entry.message).into()),
-                            cx,
+                    .when(logs_motion.should_render(), |logs| {
+                        logs.child(crate::ui::motion::reveal(
+                            logs_key,
+                            logs_motion.progress,
+                            render_logs(
+                                "plugin-logs",
+                                snapshot.logs.iter().rev().map(|entry| {
+                                    format!("[{}] {}", entry.level, entry.message).into()
+                                }),
+                                cx,
+                            ),
                         ))
                     }),
             )

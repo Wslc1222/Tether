@@ -84,7 +84,7 @@ entry = "dist/index.html"
 | `postMessage(payload)` | 调用 `webview.post_message({payload})` 向同插件的子进程发送消息。纯前端插件的 Promise 以 `unavailable` 拒绝。 |
 | `on(event, listener)` | 注册宿主事件监听器。监听器接收该事件的 `params`，调用返回的函数可取消监听。 |
 
-宿主在页面根元素上同步 `--tether-*` CSS 变量和 `html.light` 或 `html.dark`。亮暗主题变化时，宿主在 `window` 派发 `themechange` 事件，`event.detail.theme` 为 `light` 或 `dark`。
+宿主在页面根元素上同步 `--tether-*` CSS 变量、`html.light` 或 `html.dark`，以及 `html[data-motion="crisp"|"lively"]`。亮暗主题变化时，宿主在 `window` 派发 `themechange` 事件，`event.detail.theme` 为 `light` 或 `dark`。动画偏好变化时，插件 WebView 和对话内 HTML 预览均在 `window` 派发 `motionchange`，`event.detail` 包含 `motion_mode` 和 `reduce_motion`。布局和样式可使用 `--tether-duration-fast`、`--tether-duration-normal`、`--tether-duration-slow`、`--tether-ease-enter`、`--tether-ease-exit` 和 `--tether-ease-move`。清爽档的三个时长为 `0ms`。
 
 ## 内核调用与订阅
 
@@ -180,6 +180,10 @@ entry = "dist/index.html"
 
 `app.locate_active_session({})` 在侧栏展开并定位活动会话，主区维持当前视图。当前无活动会话时返回 `unavailable`。
 
+`host.init.app` 和 `app.changed.app` 使用严格 v3 `AppState`，包含 `theme` 和可选的 `active_view`、`active_session_id`、`active_workspace_id`。桌面宿主的 `app.get_state({})` 额外返回 `motion_mode` 与 `reduce_motion`。默认档位为 `lively`（灵动），`reduce_motion` 为 `false`。选中 `crisp`（清爽）时为 `true`。
+
+插件可通过 `app.set_motion_mode({mode})` 切换宿主动画档位。通过清单或 `events.subscribe` 显式订阅 `motion` 后，子进程与活跃 WebView 会收到 `app.motion_changed`，载荷为 `{motion_mode, reduce_motion}`。通配订阅 `*` 不包含此主题。初始值通过 `app.get_state({})` 读取。
+
 桌面宿主的 `app.get_state({})` 还返回 `right_panel: {open, mode, plugin_id}`、`popover` 和 `modal`。`right_panel.open` 表示右侧面板当前是否可见，`mode` 为 `overlay` 或 `docked`，无选定插件时 `plugin_id` 为 null。`popover` 打开时为 `{plugin_id, action_id, mode, pinned}`，其中 `mode` 为 `docked` 或 `overlay`。`pinned` 是 v3 过渡兼容布尔字段，等价于 `mode == "docked"`。`modal` 打开时为 `{plugin_id, title, size}`。两者关闭时各自返回 null。
 
 ## MCP 工具与资源
@@ -221,12 +225,16 @@ entry = "dist/index.html"
 - `ui.render({slot,root})` 替换已声明槽位的整棵树。`ui.render_patch({slot,key,node})` 替换首次匹配的子树，替换节点必须带相同的 key。找不到节点时返回 `not_found`。
 - 声明 `modal` 的插件可调用 `ui.set_modal({open,title?,size?})`。打开时关闭浮卡，并在窗口中央展示调用方的 `modal` 槽位。窗口同一时间展示一个插件弹窗。`sm`、`md`、`lg` 的目标宽度分别为 420、540、680px，随窗口缩小，最大高度为视口的 82%，内容可滚动。默认尺寸为 `md`，标题缺省或为空白时取插件名。未声明槽位返回 `forbidden`。传 `open: false` 只关闭调用方的弹窗。
 - 关闭按钮、遮罩、Escape、视图切换和插件停止、重启或禁用都会关闭弹窗。弹窗可见性变化会发送 `ui.slot_state`。弹窗内的下拉层可先关闭，`ui.show_dialog` 可叠在弹窗上方并优先响应 Escape。
-- 41 个原语使用蛇形 `kind`。布局包括 `box`（通用弹性容器，支持 `direction`、`surface`、`padding`、`gap`、`radius`、`border`、`accent_bar`、`align`、`justify`、`grow`、`fit_content`、宽高与点击）、`row`、`column`、`grid`、`scroll`、`chat_timeline`、`collapsible`、`list`、`card`、`section`、`tabs`、`divider`、`spacer`（支持 `size = "flex"`）。内容包括 `text`、`badge`、`dot`、`icon`、`alert`、`avatar`、`spinner`、`kbd`、`link`、`stat`、`progress`、`key_value`、`markdown`、`image`、`code`、`table`、`log_list`、`empty_state`、`chat_message`。交互包括 `button`（支持 `primary`/`secondary`/`success`/`warning`/`info`/`danger`/`ghost`、`icon`、`size`、`full_width`）、`checkbox`、`input`、`textarea`、`chat_composer`、`select`、`switch`、`segmented`、`model_picker`。
+- 42 个原语使用蛇形 `kind`。布局包括 `box`（通用弹性容器，支持 `direction`、`surface`、`padding`、`gap`、`radius`、`border`、`accent_bar`、`align`、`justify`、`grow`、`fit_content`、宽高与点击）、`row`、`column`、`grid`、`scroll`、`chat_timeline`、`collapsible`、`list`、`card`、`section`、`tabs`、`divider`、`spacer`（支持 `size = "flex"`）。内容包括 `text`、`badge`、`dot`、`icon`、`alert`、`avatar`、`spinner`、`skeleton`、`kbd`、`link`、`stat`、`progress`、`key_value`、`markdown`、`image`、`code`、`table`、`log_list`、`empty_state`、`chat_message`。交互包括 `button`（支持 `primary`/`secondary`/`success`/`warning`/`info`/`danger`/`ghost`、`icon`、`size`、`full_width`）、`checkbox`、`input`、`textarea`、`chat_composer`、`select`、`switch`、`segmented`、`model_picker`。
 - `model_picker` 以执行器元数据联动选择执行器、模型、思考档位和服务档位。必填字符串 `action_id` 指定动作。可选字符串 `key` 用于按键更新，`runner_id`、`model`、`thinking_level`、`service_tier` 指定当前值，`placeholder` 指定未选择时的文案。`allow_runner_switch` 默认 `true`，`allow_default`、`disabled`、`full_width` 默认 `false`。布尔属性省略或传 null 时使用默认值。`allow_default` 允许由执行器决定模型和档位，`disabled` 禁用选择，`full_width` 让控件填满可用宽度。
 - `model_picker` 的选择变更以一次 `ui.action` 原子派发。普通槽位的 `source` 为 `"slot"`，富内容节点的 `source` 为 `"rich_block"`。载荷同时包含 `{runner_id, model, thinking_level, service_tier}`，未选择的值为 null。使用默认模型时仍可独立设置思考档位和速度档位，`model` 保持 null。节点提供对象类型的 `payload` 时保留其原字段并覆写这四个字段，其余类型使用四字段载荷。
 - `box` 设置 `max_width` 且省略 `width` 时，默认填满可用空间，最大为 `max_width`。`fit_content: true` 按内容确定宽度，显式宽度及宽度上下限继续生效。父容器可通过 `align: "center"` 居中子容器，用于宽度受限的阅读区。`accent_bar: true` 在容器左侧显示 3px 宽的竖条，优先使用 `tone`，缺省使用主题强调色。
 - `box.padding_x` 和 `box.padding_y` 分别覆盖水平和垂直内边距，未设置的轴沿用 `padding`。启用 `accent_bar` 时，在实际左内边距上额外留出 7px。`divider.orientation` 默认 `horizontal`，设为 `vertical` 时绘制 1px 宽的分割线，在横排中拉伸至容器的内容高度。
-- `box.surface` 可设为 `primary`。浅色主题背景为强调色 `#4A5DB5`，深色主题背景为 `#364685`。默认前景色为 `on_primary`，浅色主题为 `#FFFFFF`，深色主题为 `#F3F6FF`。`text` 和 `icon` 也可通过 `tone: "on_primary"` 显式使用该前景色。
+- `skeleton` 接受可选的 `key`、`width`、`height`、`radius`、`lines` 和 `secondary`。宽、高、圆角以像素计，`height` 是每行高度，`lines` 默认 1，`secondary: true` 使用更浅的占位底色。
+- `text.shimmer: true` 为非选择文本启用扫光。 `badge.pulse: true` 显示呼吸状态点，`dot.pulse: true` 为点启用相同的呼吸效果。循环动效按 24 FPS 采样，清爽档显示静态状态。
+- `progress.variant` 默认 `bar`，`circle` 显示环形进度。省略 `value` 显示未确定进度。
+- `box`、`card`、`alert` 和 `section` 支持 `enter: "none" | "fade" | "slide_up"`，默认 `none`。宿主在节点首次出现时播放入场，插件应为需要跨整树更新保留身份的节点填写稳定 `key`。可通过 `visible` 更新显示状态（默认 `true`），保留节点以完成展开或收起。清爽档直接应用最终状态。
+- `box.surface` 可设为 `primary`。浅色主题背景为强调色 `#235A96`，深色主题背景为 `#73AFE8`。默认前景色为 `on_primary`，浅色主题为 `#FFFFFF`，深色主题为 `#141414`。`text` 和 `icon` 也可通过 `tone: "on_primary"` 显式使用该前景色。
 - `box`、`card` 可设置固定像素高度 `height` 和悬停提示 `tooltip`。`box.surface: "lane"` 配合 `tone: "muted" | "info" | "warning" | "success" | "accent" | "danger"` 使用淡色背景和语义边框，`border: false` 隐藏边框。
 - `box`、`card` 同时提供 `drag_type`（字符串）和 `drag_payload`（任意 JSON）时可拖动。目标同时提供 `drop_accept`（字符串）和 `drop_action_id`（字符串）。同插件同槽位、类型匹配时高亮目标并派发 `ui.action`，`action_id` 取目标的 `drop_action_id`，`source` 为 `"slot"`，`slot` 为目标槽位，`payload` 为 `{"drag": <drag_payload>, "drop": <drop_payload>}`。省略可选的 `drop_payload` 时 `drop` 为 null。内层匹配目标接收一次，外层目标不再接收。
 - `grid.grow: true` 让列拉伸至剩余高度。在 `main_layout = "fixed"` 下可在每个列容器中放置独立的 `scroll.grow: true` 区域。`text.max_lines` 为 0–255 的整数，最少渲染一行，超出设定行数的内容会被截断。

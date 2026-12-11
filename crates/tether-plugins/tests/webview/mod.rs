@@ -357,6 +357,30 @@ async fn frontend_init_rpc_and_live_events_use_the_shared_protocol() {
     }
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
 
+    use tether_plugins::PluginMotionMode::{Crisp, Lively};
+    host.push_motion_mode(Crisp);
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    host.call_webview_rpc("frontend", "events.subscribe", json!({"topics":["*"]}))
+        .await
+        .unwrap();
+    host.push_motion_mode(Lively);
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    host.call_webview_rpc("frontend", "events.subscribe", json!({"topics":["motion"]}))
+        .await
+        .unwrap();
+    host.push_motion_mode(Crisp);
+    let motion = events.try_recv().unwrap();
+    assert_eq!(motion.event, "app.motion_changed");
+    assert_eq!(
+        motion.params,
+        json!({"motion_mode":"crisp","reduce_motion":true})
+    );
+    host.push_motion_mode(Crisp);
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    assert!(host.webview_init_payload("frontend").unwrap()["app"]
+        .get("motion_mode")
+        .is_none());
+
     host.set_active_webview(Some("other")).unwrap();
     host.push_runtime_event(RuntimeEvent::SessionDeleted("after_switch".into()));
     assert_eq!(events.try_recv().unwrap().plugin_id, "other");

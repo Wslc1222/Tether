@@ -40,7 +40,7 @@ use gpui_kit::{
         label::Label,
         menu::{DropdownMenu, PopupMenu},
         tooltip::Tooltip,
-        Icon,
+        ActiveTheme, Icon,
     },
     prelude::FluentBuilder as _,
     *,
@@ -70,7 +70,7 @@ use self::{
     model_picker::{OpenModelPicker, PickerState},
     motion::quiet_button,
     new_session::{DraftOptions, SessionDraft},
-    palette::Palette,
+    palette::{tabular_numbers, Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_MICRO},
     plugin::{plugin_icon, OverlayTrigger, PluginsState},
     reading_position::{ReadingAnchor, SessionReadingAnchors},
     session::{
@@ -102,6 +102,8 @@ const WORKSPACE_SESSION_ORDER_KEY: &str = "WorkspaceSessionOrder";
 const FOLLOW_UP_MODE_KEY: &str = "FollowUpMode";
 #[cfg(target_os = "macos")]
 const PERMISSION_MODE_KEY: &str = "PermissionMode";
+#[cfg(target_os = "macos")]
+const MOTION_MODE_KEY: &str = "MotionMode";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BuiltInRailView {
@@ -286,6 +288,7 @@ pub(crate) struct TetherWindow {
     bridge: BridgeState,
     view: View,
     rail_order: Vec<RailItem>,
+    rail_scroll: ScrollHandle,
     session_draft: Option<SessionDraft>,
     last_draft_options: Option<DraftOptions>,
     composer_picker: PickerState,
@@ -329,7 +332,7 @@ pub(crate) struct TetherWindow {
     session_reading_anchors: SessionReadingAnchors,
     reading_anchor_write: Option<Task<()>>,
     timeline_focus: FocusHandle,
-    _plugin_overlay_escape: Subscription,
+    _plugin_overlay_keystrokes: Subscription,
     plugin_panel_open: bool,
     web_sessions_collapsed: bool,
     notifications: NotificationManager,
@@ -348,6 +351,21 @@ impl TetherWindow {
         notifications: NotificationManager,
         notification_actions: Receiver<NotificationAction>,
     ) -> Self {
+        if cx
+            .background_executor()
+            .scheduler_executor()
+            .scheduler()
+            .as_test()
+            .is_none()
+        {
+            #[cfg(target_os = "macos")]
+            let reduced = NSUserDefaults::standardUserDefaults()
+                .stringForKey(&NSString::from_str(MOTION_MODE_KEY))
+                .is_some_and(|mode| mode.to_string() == "crisp");
+            #[cfg(not(target_os = "macos"))]
+            let reduced = false;
+            motion::apply_preference(reduced, cx);
+        }
         let mut view = Self::loading(
             window,
             cx,
@@ -514,17 +532,16 @@ impl TetherWindow {
         view: View,
         plugin_panel_open: bool,
     ) -> Self {
-        // 纯展示插件页面也可以通过 Escape 关闭浮层，无需把焦点从主区移走。
+        // 统一处理浮层和补全菜单，保持窗口级退场拦截始终生效。
         let window_id = window.window_handle().window_id();
         let weak_view = cx.weak_entity();
-        let plugin_overlay_escape = cx.intercept_keystrokes(move |event, window, cx| {
-            if event.keystroke.key != "escape" || window.window_handle().window_id() != window_id {
+        let plugin_overlay_keystrokes = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() != window_id {
                 return;
             }
             let _ = weak_view.update(cx, |view, cx| {
-                if view.close_model_picker(window, cx, true)
-                    || view.dismiss_plugin_overlay_on_escape(window, cx)
-                {
+                if view.intercept_plugin_overlay_key(event, window, cx) {
+                    window.prevent_default();
                     cx.stop_propagation();
                 }
             });
@@ -583,6 +600,7 @@ impl TetherWindow {
             bridge: BridgeState::default(),
             view,
             rail_order: DEFAULT_RAIL_ORDER.map(RailItem::BuiltIn).to_vec(),
+            rail_scroll: ScrollHandle::new(),
             session_draft: None,
             last_draft_options: None,
             composer_picker: PickerState::default(),
@@ -626,7 +644,7 @@ impl TetherWindow {
             session_reading_anchors: SessionReadingAnchors::new(),
             reading_anchor_write: None,
             timeline_focus: cx.focus_handle(),
-            _plugin_overlay_escape: plugin_overlay_escape,
+            _plugin_overlay_keystrokes: plugin_overlay_keystrokes,
             plugin_panel_open,
             web_sessions_collapsed: false,
             notifications: NotificationManager::default(),
@@ -1230,7 +1248,34 @@ impl TetherWindow {
         let palette = Palette::current(cx);
         let compact_tooltips = self.view == View::BrainWeb && self.web_sessions_collapsed;
         let plugins: BTreeMap<_, _> = self.plugins.rail_entries().collect();
-        let order = merge_rail_order(&self.rail_order, plugins.keys().copied());
+        let order: Vec<_> = merge_rail_order(&self.rail_order, plugins.keys().copied())
+            .into_iter()
+            .filter(|item| match item {
+                RailItem::BuiltIn(_) => true,
+                RailItem::Plugin(id) => plugins.contains_key(id.as_str()),
+            })
+            .collect();
+        let top = order
+            .iter()
+            .position(|item| match item {
+                RailItem::BuiltIn(view) => view.view() == self.view,
+                RailItem::Plugin(id) => {
+                    matches!(&self.view, View::Plugin(current) if current == id)
+                }
+            })
+            .map_or(window.viewport_size().height - px(50.), |index| {
+                px(CHROME_TOP + 28. + index as f32 * 43.) + self.rail_scroll.offset().y
+            });
+        let indicator_visible = self.view == View::Settings
+            || (top >= px(CHROME_TOP + 22.)
+                && top + px(20.) <= window.viewport_size().height - px(67.));
+        let indicator = gpui_kit::base::motion::spring(
+            "rail-selection-y",
+            top,
+            cx.theme().motion_tokens().spring_move,
+            window,
+            cx,
+        );
         let mut render_entry = |item: RailItem, slot: Option<usize>| {
             let (selector, title, icon, active, panel_plugin, unread, count) = match &item {
                 RailItem::BuiltIn(view) => (
@@ -1268,9 +1313,10 @@ impl TetherWindow {
                         .absolute()
                         .top_0()
                         .right_0()
-                        .rounded_full()
+                        .rounded(RADIUS_MICRO)
                         .bg(palette.unread_dot)
-                        .text_color(gpui_kit::white())
+                        .text_color(palette.accent_foreground)
+                        .font_features(tabular_numbers())
                         .px_1()
                         .text_size(px(9.))
                         .line_height(px(12.))
@@ -1386,7 +1432,7 @@ impl TetherWindow {
                     .debug_selector(|| format!("rail-slot:{slot_index}"))
                     .size(px(32.))
                     .flex_shrink_0()
-                    .rounded(px(8.))
+                    .rounded(RADIUS_CONTROL)
                     .on_drag(
                         RailDrag {
                             item: item.clone(),
@@ -1418,15 +1464,12 @@ impl TetherWindow {
         };
         let entries: Vec<_> = order
             .into_iter()
-            .filter(|item| match item {
-                RailItem::BuiltIn(_) => true,
-                RailItem::Plugin(id) => plugins.contains_key(id.as_str()),
-            })
             .enumerate()
             .map(|(slot, item)| render_entry(item, Some(slot)))
             .collect();
         let settings = render_entry(RailItem::BuiltIn(BuiltInRailView::Settings), None);
         v_flex()
+            .relative()
             .w(px(RAIL_WIDTH))
             .flex_shrink_0()
             .bg(palette.rail_bg)
@@ -1460,10 +1503,25 @@ impl TetherWindow {
                             .items_center()
                             .gap(px(11.))
                             .overflow_y_scroll()
+                            .track_scroll(&self.rail_scroll)
+                            .on_scroll(|_, window, _| window.refresh())
                             .children(entries),
                     )
                     .child(settings),
             )
+            .when(indicator_visible, |rail| {
+                rail.child(
+                    div()
+                        .debug_selector(|| "rail-selection".into())
+                        .absolute()
+                        .left(px(3.))
+                        .top(indicator)
+                        .h(px(20.))
+                        .w(px(2.))
+                        .rounded_full()
+                        .bg(palette.accent),
+                )
+            })
     }
 
     fn header(&self, cx: &Context<Self>) -> Div {
@@ -1554,7 +1612,7 @@ impl Render for RailDragPreview {
             .left(px(6.))
             .size(px(32.))
             .justify_center()
-            .rounded(px(8.))
+            .rounded(RADIUS_CARD)
             .border_1()
             .border_color(palette.control_border)
             .bg(palette.surface_bg)
@@ -1577,11 +1635,16 @@ impl Render for RailTooltip {
 
 impl Render for TetherWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let loop_clock = motion::LoopClock::begin_frame(window, cx);
+        self.clear_closing_toast_if_reduced(cx);
         #[cfg(target_os = "macos")]
         self.sync_plugin_webview(window);
         let app_state = self.plugin_app_state(cx);
         if let Some(worker) = &mut self.plugins.worker {
             worker.push_app_state(app_state);
+            worker.push_motion_mode(tether_plugins::PluginMotionMode::from_reduced(
+                cx.reduce_motion(),
+            ));
         }
         self.plugins.popover_triggers.borrow_mut().clear();
         self.plugins.right_panel_triggers.borrow_mut().clear();
@@ -1598,11 +1661,44 @@ impl Render for TetherWindow {
                 .right_panel_target(&self.view)
                 .map(str::to_owned);
         }
-        let overlay_panel =
-            show_panel && self.effective_right_panel_mode(window) == RightPanelMode::Overlay;
+        let overlay_mode = self.effective_right_panel_mode(window) == RightPanelMode::Overlay;
+        let panel_sample = motion::presence(
+            "right-panel-layer",
+            show_panel && overlay_mode,
+            if overlay_mode {
+                cx.theme().motion_tokens().duration_normal
+            } else {
+                Duration::ZERO
+            },
+            window,
+            cx,
+        );
+        let overlay_panel = panel_sample.should_render();
         self.set_overlay_open("plugin-right-panel", overlay_panel, cx);
+        let docked_target = if show_panel && !overlay_mode {
+            px(PLUGIN_PANEL_WIDTH)
+        } else {
+            px(0.)
+        };
+        let docked_width = gpui_kit::base::motion::spring(
+            "right-panel-docked-width",
+            docked_target,
+            if showing_web || overlay_mode {
+                gpui_kit::base::motion::Spring::new(Duration::ZERO)
+            } else {
+                cx.theme().motion_tokens().spring_move
+            },
+            window,
+            cx,
+        )
+        .clamp(px(0.), px(PLUGIN_PANEL_WIDTH));
+        if !show_panel && !overlay_panel && docked_width <= px(0.1) {
+            self.plugins.exiting_panel = None;
+        }
         self.sync_plugin_visibility(show_panel);
-        let panel = show_panel.then(|| self.plugin_panel(window, cx));
+        let panel = (show_panel
+            || (self.plugins.exiting_panel.is_some() && (overlay_panel || docked_width > px(0.1))))
+        .then(|| self.plugin_panel(window, cx));
         let popover = self.plugin_popover(window, cx);
         let header = match &self.view {
             View::Command => Some(self.header(cx)),
@@ -1646,13 +1742,12 @@ impl Render for TetherWindow {
                     };
                 (
                     None,
-                    Some(deferred(
+                    Some(deferred(motion::moving_surface(
                         panel
                             .absolute()
                             .top_0()
                             .bottom_0()
-                            .right_0()
-                            .shadow_lg()
+                            .right(px(-PLUGIN_PANEL_WIDTH * (1. - panel_sample.progress)))
                             .occlude()
                             .on_mouse_down_out(cx.listener(
                                 move |view, event: &MouseDownEvent, _, cx| {
@@ -1665,7 +1760,7 @@ impl Render for TetherWindow {
                                     }
                                 },
                             ))
-                            .when(header_inset, |panel| {
+                            .when(header_inset && show_panel, |panel| {
                                 panel.on_mouse_up_out(
                                     MouseButton::Left,
                                     cx.listener(move |view, event: &MouseUpEvent, _, cx| {
@@ -1674,11 +1769,24 @@ impl Render for TetherWindow {
                                         }
                                     }),
                                 )
+                            })
+                            .when(!show_panel, |panel| {
+                                panel.child(div().absolute().inset_0().occlude())
                             }),
-                    )),
+                        panel_sample.progress,
+                    ))),
                 )
             }
-            panel => (panel, None),
+            panel => (
+                panel.map(|panel| {
+                    div()
+                        .flex_shrink_0()
+                        .w(docked_width)
+                        .overflow_hidden()
+                        .child(panel.h_full())
+                }),
+                None,
+            ),
         };
         let rail = self.rail(window, cx);
         let sessions = match &self.view {
@@ -1709,13 +1817,12 @@ impl Render for TetherWindow {
         let toast = (!has_composer && !showing_web)
             .then(|| self.toast_element(false, window, cx))
             .flatten();
+        let modal = self.plugin_modal(window, cx);
+        let dialog = self
+            .plugin_dialog(window, cx)
+            .map(|dialog| deferred(dialog).with_priority(5));
         let body = match self.view {
             View::Command => self.conversation(window, cx).into_any_element(),
-            #[cfg(target_os = "macos")]
-            View::BrainWeb if self.plugins.dialog.is_some() => {
-                self.brain_web.hide(window, View::BrainWeb);
-                div().into_any_element()
-            }
             #[cfg(target_os = "macos")]
             View::BrainWeb => self.brain_web_view(window, cx).into_any_element(),
             #[cfg(not(target_os = "macos"))]
@@ -1733,7 +1840,8 @@ impl Render for TetherWindow {
                 .into_any_element(),
             View::Plugins => {
                 let status = self.plugin_status(cx);
-                self.plugin_management(status, cx).into_any_element()
+                self.plugin_management(status, window, cx)
+                    .into_any_element()
             }
             View::Settings => {
                 let plugin_settings = self.plugin_settings(window, cx);
@@ -1741,8 +1849,29 @@ impl Render for TetherWindow {
                     .into_any_element()
             }
         };
+        let view_key = match &self.view {
+            View::Plugin(id) => SharedString::from(format!("view/plugin/{id}")),
+            view => SharedString::from(format!("view/{}", view.key())),
+        };
+        let view_motion =
+            window.use_keyed_state("main-view-motion", cx, |_, _| (view_key.clone(), false));
+        if view_motion.read(cx).0 != view_key {
+            view_motion.update(cx, |state, _| *state = (view_key.clone(), !showing_web));
+        }
+        let body = v_flex().flex_1().min_w_0().h_full().child(body);
+        let body = if !showing_web && view_motion.read(cx).1 {
+            motion::enter(
+                body,
+                view_key,
+                Duration::from_millis(160),
+                point(px(0.), px(6.)),
+                false,
+                cx,
+            )
+        } else {
+            body.into_any_element()
+        };
 
-        let modal = self.plugin_modal(window, cx);
         if self
             .model_picker
             .as_ref()
@@ -1800,19 +1929,7 @@ impl Render for TetherWindow {
                             .items_start()
                             .flex_1()
                             .min_h_0()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .child(body)
-                                    .with_animation(
-                                        SharedString::from(format!("view/{}", self.view.key())),
-                                        Animation::new(Duration::from_millis(120))
-                                            .with_easing(gpui_kit::base::animation::ease_out_cubic),
-                                        |body, progress| body.opacity(0.94 + 0.06 * progress),
-                                    ),
-                            )
+                            .child(body)
                             .children(docked_popover),
                     )
                     .children(
@@ -1823,10 +1940,7 @@ impl Render for TetherWindow {
             .children(overlay_panel)
             .children(overlay_popover)
             .children(modal)
-            .children(
-                self.plugin_dialog(window, cx)
-                    .map(|dialog| deferred(dialog).with_priority(5)),
-            );
+            .children(dialog);
         #[cfg(target_os = "macos")]
         let root = root.child({
             let host = self.embed_webviews.clone();
@@ -1854,6 +1968,15 @@ impl Render for TetherWindow {
             )
             .absolute()
         })
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, cx| {
+                    loop_clock.finish_frame(window, cx);
+                },
+            )
+            .absolute(),
+        )
     }
 }
 
@@ -1890,8 +2013,8 @@ fn settings_card(palette: Palette) -> Div {
     v_flex()
         .min_w_0()
         .gap_4()
-        .p(px(21.))
-        .rounded(px(13.))
+        .p_5()
+        .rounded(RADIUS_CARD)
         .border_1()
         .border_color(palette.hairline)
         .bg(palette.surface_bg)
@@ -1913,7 +2036,7 @@ fn pill(label: impl Into<SharedString>, cx: &App) -> Div {
         .min_w_0()
         .h(px(22.))
         .px_2()
-        .rounded(px(6.))
+        .rounded(RADIUS_CONTROL)
         .bg(palette.soft_bg)
         .text_size(px(11.))
         .line_height(px(18.))

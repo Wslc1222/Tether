@@ -371,6 +371,58 @@ fn selectable_text_matches_the_v3_wire_schema() {
 }
 
 #[test]
+fn motion_preferences_and_node_fields_match_the_v3_wire_schema() {
+    use serde_json::{json, Value};
+
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let state = jsonschema::draft202012::new(&json!({
+        "$defs": schema["$defs"],
+        "$ref": "#/$defs/AppStateResult"
+    }))
+    .unwrap();
+    for (mode, reduced) in [("crisp", true), ("lively", false)] {
+        let event = json!({"event":"app.motion_changed","params":{
+            "motion_mode":mode,"reduce_motion":reduced
+        }});
+        assert!(validator.is_valid(&event), "{event}");
+        let request = json!({"id":1,"method":"app.set_motion_mode","params":{"mode":mode}});
+        assert!(validator.is_valid(&request), "{request}");
+        assert!(state.is_valid(&json!({
+            "theme":"light",
+            "motion_mode":mode,
+            "reduce_motion":reduced,
+            "right_panel":{"mode":"docked","open":false,"plugin_id":null},
+            "popover":null,
+            "modal":null
+        })));
+    }
+    assert!(PLUGIN_HOST_SRC.contains("app.motion_changed"));
+    assert!(APP_RPC_SRC.contains("app.set_motion_mode"));
+    assert!(PLUGIN_CONTRACT_DOC.contains("`app.motion_changed`"));
+    for node in [
+        json!({"kind":"box","children":[],"enter":"slide_up","visible":false}),
+        json!({"kind":"card","children":[],"enter":"fade","visible":true}),
+        json!({"kind":"alert","message":"更新中","enter":"none","visible":true}),
+        json!({"kind":"section","title":"状态","children":[],"enter":"fade","visible":false}),
+        json!({"kind":"text","value":"生成中","shimmer":true}),
+        json!({"kind":"badge","label":"运行中","dot":true,"pulse":true}),
+        json!({"kind":"dot","pulse":true}),
+        json!({"kind":"progress","variant":"circle","value":0.5}),
+        json!({"kind":"skeleton","lines":3,"secondary":true}),
+    ] {
+        let frame =
+            json!({"id":"render","method":"ui.render","params":{"slot":"main_view","root":node}});
+        assert!(validator.is_valid(&frame), "{frame}");
+    }
+    for field in ["motion_mode", "reduce_motion"] {
+        assert!(APP_RPC_SRC.contains(field));
+        assert!(PLUGIN_CONTRACT_DOC.contains(&format!("`{field}`")));
+    }
+    assert!(PLUGIN_CONTRACT_DOC.contains("`motionchange`"));
+}
+
+#[test]
 fn workspace_and_native_interaction_contracts_are_synced() {
     for (source, methods) in [
         (

@@ -1140,23 +1140,31 @@ class TaskBoardPlugin:
 
     # ---- 声明式 GPUI 视图构建（使用升级后的 ChatKit 风格原语）----
 
-    def _session_badge(self, task: dict[str, Any]) -> dict[str, Any] | None:
+    def _session_link(self, task: dict[str, Any]) -> dict[str, Any] | None:
         sid = task.get("session_id")
         if not sid:
             return None
         session = self.sessions.get(sid)
         if not session:
-            return {"kind": "badge", "label": "会话已删除", "tone": "warning"}
+            return {"kind": "text", "value": "会话已删除", "style": "caption", "tone": "muted"}
         s_label, s_tone = SESSION_STATUS_META.get(session.get("status", ""), ("会话", "muted"))
-        title = truncate(session.get("title") or sid[:8], 12)
+        title = session.get("title") or sid[:8]
         return {
-            "kind": "badge",
-            "label": f"{s_label} · {title}",
-            "tone": s_tone,
-            "icon": "external-link",
-            "action_id": "open_session",
-            "payload": {"session_id": sid},
-            "tooltip": "点击跳转到关联会话",
+            "kind": "row", "gap": "xs", "align": "center", "wrap": False,
+            "children": [
+                *([{"kind": "dot", "tone": s_tone, "size": 5.0, "pulse": session.get("status") == "running"}]
+                  if session.get("status") in {"running", "failed"} else []),
+                {
+                    "kind": "button",
+                    "label": f"{s_label} · {truncate(title, 10)}",
+                    "tone": "ghost",
+                    "size": "xs",
+                    "icon": "external-link",
+                    "action_id": "open_session",
+                    "payload": {"session_id": sid},
+                    "tooltip": f"打开关联会话 · {title}（{s_label}）",
+                },
+            ],
         }
 
     def _task_icon_actions(self, task_id: str) -> list[dict[str, Any]]:
@@ -1190,31 +1198,35 @@ class TaskBoardPlugin:
             }
         ]
 
-        session_badge = self._session_badge(task)
-        if session_badge:
-            children.append({"kind": "row", "wrap": False, "children": [session_badge]})
+        if status == "in_progress":
+            title = children[0]
+            children[0] = {
+                "kind": "row", "align": "center", "gap": "xs", "children": [
+                    {"kind": "dot", "tone": "info", "size": 6.0, "pulse": True},
+                    {"kind": "box", "grow": True, "children": [title]},
+                ],
+            }
+        if session_link := self._session_link(task):
+            children.append(session_link)
 
         workspace = self.workspaces.get(self._effective_workspace_id(task))
         workspace_name = workspace.get("name") if workspace else None
-        footer: list[dict[str, Any]] = []
-        if workspace_name:
-            footer.append({
-                "kind": "badge",
-                "label": truncate(workspace_name, 14),
-                "tooltip": workspace_name,
-                "tone": "muted",
-            })
-        footer.extend([
+        footer = [
             {
-                "kind": "text",
-                "value": format_relative_time(task.get("updated_at_ms")),
-                "style": "caption",
-                "tone": "muted",
-                "max_lines": 1,
+                "kind": "box", "grow": True, "tooltip": workspace_name, "children": [
+                    {
+                        "kind": "text",
+                        "value": " · ".join(filter(None, (
+                            format_relative_time(task.get("updated_at_ms")), workspace_name,
+                        ))),
+                        "style": "caption",
+                        "tone": "muted",
+                        "truncate": True,
+                    },
+                ],
             },
-            {"kind": "spacer", "size": "flex"},
             *self._task_icon_actions(tid),
-        ])
+        ]
 
         return {
             "kind": "box",
@@ -1225,7 +1237,6 @@ class TaskBoardPlugin:
             "radius": "md",
             "padding": "sm",
             "gap": "xs",
-            "tone": "warning" if status == "needs_input" else None,
             "tooltip": truncate(task["content"], 200),
             "drag_type": "task_card",
             "drag_payload": {"task_id": tid},
@@ -1270,7 +1281,7 @@ class TaskBoardPlugin:
                     "gap": "xs",
                     "wrap": False,
                     "children": [
-                        {"kind": "dot", "tone": tone, "size": 7.0},
+                        {"kind": "dot", "tone": tone, "size": 7.0, "pulse": code == "in_progress" and bool(lane_tasks)},
                         {"kind": "text", "value": label, "style": "label"},
                         {"kind": "text", "value": str(len(lane_tasks)), "style": "caption", "tone": "muted"},
                     ],
@@ -1296,8 +1307,7 @@ class TaskBoardPlugin:
                 "key": f"kanban-col-{code}",
                 "grow": True,
                 "surface": "lane",
-                "border": True,
-                "tone": tone,
+                "border": False,
                 "radius": "lg",
                 "padding": "sm",
                 "gap": "sm",
@@ -1322,7 +1332,7 @@ class TaskBoardPlugin:
     def _build_selected_action_bar(self, task: dict[str, Any]) -> dict[str, Any]:
         tid = task["id"]
         status = task["status"]
-        session_badge = self._session_badge(task)
+        session_link = self._session_link(task)
         return {
             "kind": "box",
             "key": f"selected-detail-{tid}",
@@ -1339,7 +1349,7 @@ class TaskBoardPlugin:
                     "grow": True,
                     "children": [{"kind": "text", "value": task["content"], "max_lines": 1}],
                 },
-                *([session_badge] if session_badge else []),
+                *([session_link] if session_link else []),
                 {
                     "kind": "box",
                     "width": 92.0,
@@ -1412,8 +1422,6 @@ class TaskBoardPlugin:
                     "id": task["id"],
                     "title": truncate(task["content"], 120),
                     "subtitle": " · ".join(sub_parts) if sub_parts else None,
-                    "icon": "dot",
-                    "tone": meta["tone"],
                     "selected": self.selected_task_id == task["id"],
                     "action_id": "select_task",
                     "payload": {"task_id": task["id"]},
@@ -1424,14 +1432,14 @@ class TaskBoardPlugin:
                     "kind": "box",
                     "key": f"list-group-box-{code}",
                     "surface": "lane",
+                    "border": False,
                     "padding": "sm",
                     "radius": "lg",
                     "children": [
                         {
                             "kind": "collapsible",
                             "key": f"list-group-{code}",
-                            "title": meta["label"],
-                            "badge": str(len(group_tasks)),
+                            "title": f"{meta['label']} · {len(group_tasks)}",
                             "icon": "dot",
                             "tone": meta["tone"],
                             "default_open": True,
@@ -1463,10 +1471,7 @@ class TaskBoardPlugin:
         nav_items = [
             {
                 "id": "nav-all",
-                "title": "全部任务",
-                "icon": "dot",
-                "tone": "accent",
-                "badge": str(counts["total"]),
+                "title": f"全部任务 · {counts['total']}",
                 "selected": self.status_filter == "all",
                 "action_id": "filter_status",
                 "payload": {"status": "all"},
@@ -1476,10 +1481,9 @@ class TaskBoardPlugin:
             nav_items.append(
                 {
                     "id": f"nav-{code}",
-                    "title": label,
+                    "title": f"{label} · {counts[code]}",
                     "icon": "dot",
                     "tone": tone,
-                    "badge": str(counts[code]),
                     "selected": self.status_filter == code,
                     "action_id": "filter_status",
                     "payload": {"status": code},
@@ -1498,8 +1502,7 @@ class TaskBoardPlugin:
         ws_items: list[dict[str, Any]] = [
             {
                 "id": "ws-all",
-                "title": "全部工作区",
-                "badge": str(counts["total"]),
+                "title": f"全部工作区 · {counts['total']}",
                 "selected": self.workspace_filter == "all",
                 "action_id": "filter_workspace",
                 "payload": {"value": "all"},
@@ -1510,9 +1513,8 @@ class TaskBoardPlugin:
             ws_items.append(
                 {
                     "id": f"ws-{wid}",
-                    "title": ws.get("name") or wid,
+                    "title": f"{ws.get('name') or wid} · {ws_counts.get(wid, 0)}",
                     "icon": "folder-open" if self.workspace_filter == wid else "folder-closed",
-                    "badge": str(ws_counts.get(wid, 0)),
                     "selected": self.workspace_filter == wid,
                     "action_id": "filter_workspace",
                     "payload": {"value": wid},
@@ -1522,8 +1524,7 @@ class TaskBoardPlugin:
             ws_items.append(
                 {
                     "id": "ws-unassigned",
-                    "title": "未归类",
-                    "badge": str(unassigned_count),
+                    "title": f"未归类 · {unassigned_count}",
                     "selected": self.workspace_filter == UNASSIGNED_WS,
                     "action_id": "filter_workspace",
                     "payload": {"value": UNASSIGNED_WS},
@@ -1609,10 +1610,11 @@ class TaskBoardPlugin:
                             ],
                         },
                         {
-                            "kind": "badge",
-                            "label": f"{len(filtered)} 项"
+                            "kind": "text",
+                            "value": f"{len(filtered)} 项"
                             if len(filtered) == all_counts["total"]
                             else f"{len(filtered)} / {all_counts['total']} 项",
+                            "style": "caption",
                             "tone": "muted",
                         },
                     ],

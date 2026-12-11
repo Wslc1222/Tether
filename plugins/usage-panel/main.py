@@ -76,13 +76,6 @@ def key_value(*items):
     }
 
 
-def stats(*items):
-    return {
-        "kind": "grid", "columns": 2, "gap": "sm",
-        "children": [{"kind": "stat", **item} for item in items],
-    }
-
-
 def percent_label(percent):
     return f"{percent:.0f}%" if percent is not None else MISSING
 
@@ -196,8 +189,8 @@ def context_panel(usage, warn):
     rows.append(("累计总计", compact(total.get("total_tokens"))))
     return [
         progress("上下文占用", context, percent, risk(percent, warn)),
-        stats({"label": "剩余空间", "value": compact(remaining)},
-              {"label": "本轮输入 / 输出", "value": turn_value}),
+        key_value(("剩余空间", compact(remaining)), ("本轮输入 / 输出", turn_value)),
+        {"kind": "divider"},
         key_value(*rows),
     ]
 
@@ -208,19 +201,20 @@ def cache_panel(usage):
     turn_input, cached = normalized_input_tokens(turn), turn.get("cached_input_tokens")
     percent = cache_percent(turn)
     missed = turn_input - cached if turn_input is not None and cached is not None else None
-    rows = [("本轮未命中", compact(missed))]
+    rows = [("本轮命中", compact(cached)), ("本轮未命中", compact(missed))]
     if turn.get("cache_write_tokens") is not None:
         rows.append(("本轮缓存写入", compact(turn["cache_write_tokens"])))
-    rows.extend([
+    totals = [
+        ("累计命中率", percent_label(cache_percent(total))),
         ("累计缓存命中", compact(total.get("cached_input_tokens"))),
         ("累计总输入", compact(normalized_input_tokens(total))),
-    ])
+    ]
     return [
         progress("本轮缓存命中率", percent_label(percent), percent,
                  "success" if percent is not None and percent >= 50 else "info"),
-        stats({"label": "本轮命中", "value": compact(cached)},
-              {"label": "累计命中率", "value": percent_label(cache_percent(total))}),
         key_value(*rows),
+        {"kind": "divider"},
+        key_value(*totals),
     ]
 
 
@@ -245,13 +239,12 @@ def performance_panel(usage):
     reasoning, output = metrics.get("reasoning_tokens"), metrics.get("output_tokens")
     if reasoning is not None and output is not None and output > 0:
         rows.append(("推理占比", percent_label(100 * reasoning / output)))
+    rate = f"{tps:.1f} tok/s" if tps is not None else MISSING
+    if tps and tps > 0:
+        rate += f" · TPOT {1000 / tps:.0f} ms/tok"
     return [
-        stats(
-            {"label": "TTFT 首响", "value": latency(ttft), "hint": "含思考"},
-            {"label": "输出速率", "value": f"{tps:.1f}" if tps is not None else MISSING,
-             "unit": "tok/s" if tps is not None else None,
-             "hint": f"TPOT {1000 / tps:.0f} ms/tok" if tps and tps > 0 else None},
-        ),
+        key_value(("TTFT 首响（含思考）", latency(ttft)), ("净输出速率", rate)),
+        {"kind": "divider"},
         key_value(*rows),
         text("速率已扣除工具与等待耗时", "caption", "muted"),
     ]
@@ -302,6 +295,8 @@ class UsagePanel:
         self.settings = {}
         self.popover_visible = False
         self.page = ("context", None, 0)
+        self.refresh_requests = {}
+        self.refresh_sequence = 0
 
     def handle(self, event, params):
         if event == "host.init":
@@ -384,8 +379,18 @@ class UsagePanel:
                     notify("app.toast", message="暂无可刷新额度的执行器", tone="warning")
                     return
                 for runner_id in runner_ids:
-                    notify("core.refresh_account", runner_id=runner_id)
+                    if runner_id in self.refresh_requests.values():
+                        continue
+                    self.refresh_sequence += 1
+                    request_id = f"refresh-{self.refresh_sequence}"
+                    self.refresh_requests[request_id] = runner_id
+                    print(json.dumps({
+                        "id": request_id, "method": "core.refresh_account",
+                        "params": {"runner_id": runner_id},
+                    }, ensure_ascii=False), flush=True)
                 notify("app.toast", message="已请求刷新额度", tone="info")
+                if self.popover_visible:
+                    self.render_popover()
                 return
             else:
                 return
@@ -424,9 +429,9 @@ class UsagePanel:
         warn = self.settings.get("warn_context_percent", 80)
         items = []
         if self.settings.get("show_footer", True):
-            def item(key, label, icon, tone, tooltip, panel=None):
+            def item(key, label, tooltip, *, tone="muted", panel=None):
                 items.append({
-                    "id": key, "label": label, "icon": icon, "tone": tone,
+                    "id": key, "label": label, "tone": tone if tone in {"warning", "danger"} else "muted",
                     "tooltip": tooltip, "action_id": "open_panel",
                     "popover_trigger": True, "payload": {"panel": panel or key},
                 })
@@ -434,21 +439,20 @@ class UsagePanel:
             used, window, percent = context_values(usage)
             if used is not None:
                 value = f"{percent:.0f}%" if percent is not None else compact(used)
-                item("context", f"上下文 {value}", "gauge", risk(percent, warn),
-                     f"上下文占用 {compact(used)} / {compact(window)}")
+                item("context", f"上下文 {value}", f"上下文占用 {compact(used)} / {compact(window)}",
+                     tone=risk(percent, warn))
             turn = usage.get("last_turn") or {}
             turn_input = normalized_input_tokens(turn)
             cache = cache_percent(turn)
             if cache is not None:
-                item("cache", f"缓存 {cache:.0f}%", "layers",
-                     "success" if cache >= 50 else "info",
+                item("cache", f"缓存 {cache:.0f}%",
                      f"本轮缓存命中 {turn['cached_input_tokens']:,} / {turn_input:,}")
             metrics = usage.get("last_turn_metrics") or {}
             tps, ttft = metrics.get("output_tps"), metrics.get("ttft_ms")
             if self.settings.get("show_perf_capsule", True) and (tps is not None or ttft is not None):
                 rate = f"{tps:.0f} tok/s" if tps is not None else None
-                delay = latency(ttft) if ttft is not None else None
-                item("perf", " · ".join(filter(None, (rate, delay))), "sparkles", "info",
+                delay = f"首响 {latency(ttft)}" if ttft is not None else None
+                item("perf", " · ".join(filter(None, (rate, delay))),
                      " · ".join(filter(None, (
                          f"净输出速率 {tps:.1f} tok/s" if rate else None,
                          f"TTFT 首响 {latency(ttft)}" if delay else None,
@@ -463,9 +467,8 @@ class UsagePanel:
                     )
                 else:
                     tooltip = f"{label}套餐额度 · {value}"
-                item("account", f"{label} {value}", "clock",
-                     "danger" if limit.get("reached") else risk(limit.get("used_percent")),
-                     tooltip, panel="quota")
+                item("account", f"{label} {value}", tooltip, panel="quota",
+                     tone="danger" if limit.get("reached") else risk(limit.get("used_percent")))
         notify("ui.set_status_items", items=items)
 
     def render_popover(self):
@@ -504,6 +507,8 @@ class UsagePanel:
             runner_id = self.page[1]
             content = (quota_panel(self.accounts.get(runner_id) or {}, limits)
                        if runner_id else [text("暂无执行器", "caption", "muted")])
+            if runner_id in self.refresh_requests.values():
+                content.insert(0, {**text("正在刷新额度…", "caption", "muted"), "shimmer": True})
         elif group == "context":
             content = context_panel(usage, warn)
         elif group == "cache":
@@ -512,7 +517,7 @@ class UsagePanel:
             content = performance_panel(usage)
 
         root = {
-            "kind": "box", "min_height": 168, "gap": "xs", "children": [header, *content],
+            "kind": "box", "min_height": 168, "gap": "sm", "children": [header, *content],
         }
         notify("ui.render", slot="popover", root=root)
 
@@ -530,6 +535,8 @@ def main():
                 break
             if event:
                 panel.handle(event, frame.get("params") or {})
+            elif panel.refresh_requests.pop(frame.get("id"), None) is not None and panel.popover_visible:
+                panel.render_popover()
         except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError):
             notify("app.log", level="warning", message="忽略无法处理的宿主消息")
 
