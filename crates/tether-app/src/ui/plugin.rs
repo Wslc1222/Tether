@@ -13,7 +13,7 @@ mod tests;
 
 use std::{
     cell::RefCell,
-    collections::{btree_map::Entry, BTreeMap, HashMap, HashSet},
+    collections::{btree_map::Entry, BTreeMap, HashMap, HashSet, VecDeque},
     io,
     ops::Range,
     rc::Rc,
@@ -71,6 +71,7 @@ use super::{
 
 pub(super) type OverlayTriggers = Rc<RefCell<Vec<Bounds<Pixels>>>>;
 const PLUGIN_COMPLETION_CONTEXT: &str = "TetherPluginTextarea";
+const MAX_PENDING_TEXTAREA_ECHOES: usize = 32;
 
 #[derive(Default)]
 pub(super) struct PluginsState {
@@ -231,6 +232,7 @@ struct PluginTextarea {
     action: String,
     declared: String,
     revision: Option<u64>,
+    pending_echoes: VecDeque<SharedString>,
     submit_on_enter: bool,
     emit_on_change: bool,
     allow_images: bool,
@@ -2443,7 +2445,7 @@ impl PluginRenderer<'_, '_> {
                         let Some(textarea) = view
                             .plugins
                             .widgets_mut(&plugin, slot)
-                            .and_then(|widgets| widgets.textareas.get(&input_path))
+                            .and_then(|widgets| widgets.textareas.get_mut(&input_path))
                         else {
                             return;
                         };
@@ -2454,11 +2456,6 @@ impl PluginRenderer<'_, '_> {
                             InputEvent::PressEnter { secondary, shift }
                                 if textarea.submit_on_enter && (*secondary || !shift) =>
                             {
-                                if input.update(cx, |input, cx| {
-                                    input.marked_text_range(window, cx).is_some()
-                                }) {
-                                    return;
-                                }
                                 true
                             }
                             InputEvent::PressEnter {
@@ -2467,6 +2464,11 @@ impl PluginRenderer<'_, '_> {
                             InputEvent::Change if textarea.emit_on_change => false,
                             _ => return,
                         };
+                        if input.update(cx, |input, cx| {
+                            input.marked_text_range(window, cx).is_some()
+                        }) {
+                            return;
+                        }
                         let action = textarea.action.clone();
                         let value = input.read(cx).value();
                         if submit {
@@ -2498,6 +2500,12 @@ impl PluginRenderer<'_, '_> {
                                 cx,
                             );
                         } else {
+                            if matches!(event, InputEvent::Change) {
+                                if textarea.pending_echoes.len() == MAX_PENDING_TEXTAREA_ECHOES {
+                                    textarea.pending_echoes.pop_front();
+                                }
+                                textarea.pending_echoes.push_back(value.clone());
+                            }
                             view.plugin_action(
                                 &plugin,
                                 &action,
@@ -2523,6 +2531,7 @@ impl PluginRenderer<'_, '_> {
                     action: action_id.clone(),
                     declared: value.clone(),
                     revision: *revision,
+                    pending_echoes: VecDeque::new(),
                     submit_on_enter,
                     emit_on_change,
                     allow_images,
@@ -2553,20 +2562,39 @@ impl PluginRenderer<'_, '_> {
         input.action.clone_from(action_id);
         input.emit_on_change = emit_on_change;
         input.allow_images = allow_images;
-        if !allow_images || input.revision != *revision {
+        let revision_changed = input.revision != *revision;
+        if !allow_images || revision_changed {
             input.attachments.clear();
         }
-        if input.revision != *revision
-            || (input.declared != *value && input.state.read(self.cx).value().as_str() != value)
-        {
-            input.state.update(self.cx, |state, cx| {
-                state.set_value(value.clone(), self.window, cx);
-            });
+        if !emit_on_change {
+            input.pending_echoes.clear();
         }
-        if input.declared != *value {
+        if revision_changed || input.declared != *value {
+            let echo = if revision_changed {
+                None
+            } else {
+                input
+                    .pending_echoes
+                    .iter()
+                    .position(|sent| sent.as_str() == value)
+            };
+            if let Some(index) = echo {
+                input.pending_echoes.drain(..=index);
+            } else {
+                input.pending_echoes.clear();
+                if revision_changed || input.state.read(self.cx).value().as_str() != value {
+                    input.state.update(self.cx, |state, cx| {
+                        state.set_value(value.clone(), self.window, cx);
+                        if revision_changed && matches!(node, UiNode::ChatComposer(_)) {
+                            let end = state.text().len();
+                            state.set_selected_range(end..end, cx);
+                        }
+                    });
+                }
+            }
             input.declared.clone_from(value);
+            input.revision = *revision;
         }
-        input.revision = *revision;
         let textarea = if matches!(node, UiNode::ChatComposer(_)) {
             super::chat::composer::editor(&input.state)
         } else {

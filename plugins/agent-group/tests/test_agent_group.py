@@ -5570,6 +5570,60 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual((submitted["method"], submitted["params"]["session_id"], submitted["params"]["mode"]),
                          ("core.submit_follow_up", "lead", "steer"))
 
+    def test_composer_declares_only_initial_restored_and_cleared_values(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        self.plugin.select_group(group_id)
+        first_topic = self.plugin.topic_id
+
+        def composer():
+            return find_ui(self.render()["main_view"], key=ui.COMPOSER_KEY)
+
+        first = composer()
+        self.action(first["action_id"], value="话题一的草稿")
+        self.plugin.group_changed(group_id)
+        self.assertEqual(composer(), first)
+
+        second_topic = store.create_topic(group_id)["id"]
+        self.plugin.select_group(group_id, second_topic)
+        second = composer()
+        self.assertEqual((second["value"], second["revision"]), ("", first["revision"] + 1))
+        self.action(second["action_id"], value="话题二的草稿")
+
+        self.plugin.select_group(group_id, first_topic)
+        restored = composer()
+        self.assertEqual((restored["value"], restored["revision"]),
+                         ("话题一的草稿", second["revision"] + 1))
+        self.action(restored["action_id"], value="话题一的草稿，补充说明")
+        self.plugin.group_changed(group_id)
+        self.assertEqual(composer(), restored)
+
+        self.action(restored["action_id"], trigger="submit", value="话题一的草稿，补充说明")
+        cleared = composer()
+        self.assertEqual((cleared["value"], cleared["revision"]), ("", restored["revision"] + 1))
+        message, = store.list_messages(group_id, topic_id=first_topic)
+        self.assertEqual(message["content"], "话题一的草稿，补充说明")
+        self.plugin.select_group(group_id, second_topic)
+        self.assertEqual(composer()["value"], "话题二的草稿")
+        self.plugin.select_group(group_id, first_topic)
+        self.assertEqual(composer()["value"], "")
+
+    def test_background_group_unread_updates_sidebar_and_rail(self):
+        store = self.plugin.store
+        current = store.create_group("当前群", "ws")
+        background = store.create_group("后台群", "ws")
+        self.plugin.select_group(current["id"])
+        self.render()
+
+        self.plugin.received(background["id"], background["topic_id"])
+        self.plugin.flush_render()
+        badge, sidebar = self.frames()
+        self.assertEqual((badge["method"], badge["params"]),
+                         ("ui.set_badge", {"target": "rail", "count": 1, "dot": False}))
+        self.assertEqual((sidebar["method"], sidebar["params"]["slot"]), ("ui.render", "left_sidebar"))
+        row = find_ui(sidebar["params"]["root"], key=f"group-{background['id']}")
+        self.assertEqual(find_ui(row, kind="badge")["label"], "1")
+
     def test_composer_draft_mentions_patch_only_when_button_shape_changes(self):
         store = self.plugin.store
         group_id = store.create_group("发布群", "ws")["id"]

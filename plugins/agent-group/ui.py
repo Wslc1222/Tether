@@ -636,7 +636,7 @@ def build_main_header(
 
 def build_main_view(
     group, members=(), messages=(), *, member_states=None,
-    controls=(), composer_revision=0, composer_draft="", reply_to=None,
+    controls=(), composer_revision=0, composer_initial_value="", reply_to=None,
     referenced_messages=None, expanded_messages=(), earlier_count=0, has_later=False, active_control_index=0,
     executions=None, topics=(), topic_states=None, earlier_message=None, reading_revision=0,
     view_mode="all", member_filter=None, hidden_replies=0, activity=(), pinned_streaming=(), queue_items=(),
@@ -743,7 +743,7 @@ def build_main_view(
         verb = "回复" if reply_target else "发给"
         placeholder = f"{verb} {recipient_name}，输入 @ 提及成员…"
     composer = {
-        "kind": "chat_composer", "key": COMPOSER_KEY, "input_key": COMPOSER_KEY, "value": composer_draft,
+        "kind": "chat_composer", "key": COMPOSER_KEY, "input_key": COMPOSER_KEY, "value": composer_initial_value,
         "action_id": f"send:{group['id']}:{group['topic_id']}",
         "placeholder": placeholder, "rows": 1, "max_rows": 5,
         "submit_on_enter": True, "emit_on_change": True, "revision": composer_revision, "allow_images": True,

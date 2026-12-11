@@ -248,7 +248,7 @@ entry = "dist/index.html"
 - `textarea.borderless: true` 隐藏编辑器自身的背景、边框和焦点环，由外层 `box` 提供输入区域的样式。
 - `textarea.completions` 接收触发组数组。每组包含 `trigger`、可选 `title` 和 `items`。候选包含待插入的 `value`、显示用的 `label`，以及可选的 `detail`、`badge` 和 `tone`。输入框聚焦、无选区且输入法未在组字时，光标前以行首或空白字符分隔的触发词可打开候选。候选浮层贴在输入框上方，上方放不下一项时可贴在下方。候选按 `value`、`label`、`detail` 进行不区分大小写的匹配，完整匹配和前缀匹配优先于模糊匹配。
 - 候选打开时，上下方向键移动选中项，Escape 关闭本次补全。Enter、Tab 或点击接受候选，将光标所在词原位替换为 `trigger` 和 `value`，并在文本末尾自动补一个空格。用于接受候选的 Enter 由补全处理，不会提交输入框。输入变化仍遵循 `emit_on_change`。
-- `textarea.value` 或可选的无符号 64 位整数 `revision` 发生变化时，`ui.render` 和 `ui.render_patch` 都会将声明值同步到编辑器。两者保持相同时保留本地编辑。提交后可递增 `revision` 并发送 `value: ""`，即使上一次声明值也是空字符串，也会清空编辑器。
+- `textarea.value` 或可选的无符号 64 位整数 `revision` 发生变化时，`ui.render` 和 `ui.render_patch` 都可同步声明值。两者保持相同时保留本地编辑。启用 `emit_on_change` 时只上报已上屏文本。同一 `revision` 内，变化后的声明值如果匹配最近尚未确认的编辑事件，宿主会确认该事件及此前的事件并保留当前编辑、光标和组字。插件主动设置曾上报过的值时应递增 `revision`，以明确覆盖本地编辑。提交后递增 `revision` 并声明 `value: ""` 可清空编辑器，即使上一次声明值也是空字符串。
 - `button.include_input_keys` 接收键名数组。数组非空时，点击会读取同插件、同槽位当前渲染的 `input` 或 `textarea` 的实时字符串值，按 `key` 匹配并略过未找到的键。`ui.action.payload` 的 `inputs` 对象保存这些值。原载荷为对象时以采集结果覆盖其 `inputs` 字段，省略原载荷或传 null 时只发送 `inputs`，为其他类型时原载荷放入 `value` 字段。省略此属性或传空数组时直接使用原载荷。
 - `textarea.allow_images` 默认 `false`。启用后，聚焦时可用 Cmd+V 粘贴图片，也可拖入本地图片文件。输入框上方显示可删除的缩略图。每个输入框可附 6 张图片，单张最大 20 MiB。声明的 `revision` 变化时清空附件。
 - `button.pick_images_for_key: "draft"` 打开系统文件选择器，选中的图片追加到同插件、同槽位中 `key: "draft"` 且允许图片的输入框。此按钮可省略 `action_id`。同时提供两字段时点击由宿主处理。

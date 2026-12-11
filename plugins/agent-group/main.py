@@ -99,6 +99,7 @@ class AgentGroupPlugin:
         self.control_index = 0
         self.reply_to_msg_id = None
         self.composer_revision = 0
+        self.composer_initial_value = ""
         self.composer_draft = ""
         self.composer_busy = False
         self.composer_actions_dirty = False
@@ -180,7 +181,8 @@ class AgentGroupPlugin:
     def group_changed(self, group_id=None):
         # 侧栏也反映未读和后台接力状态。
         self.needs_render = True
-        self.dirty_slots.update(("main_view", "main_header", "right_panel"))
+        if group_id is None or group_id == self.group_id:
+            self.dirty_slots.update(("main_view", "main_header", "right_panel"))
 
     def message_changed(self, group_id, message_id):
         if self.visible and group_id == self.group_id and message_id in self.displayed:
@@ -340,6 +342,7 @@ class AgentGroupPlugin:
                 self.reply_to_msg_id = None
                 self.composer_draft = ""
                 self._reset_main_page(new_context=True)
+            self.composer_initial_value = self.composer_draft
         if topic_id and self.visible:
             self.store.mark_topic_read(topic_id)
             self.clear_session_unread(group_id, topic_id=topic_id)
@@ -550,7 +553,8 @@ class AgentGroupPlugin:
                 group, members, [self.display_message(message) for message in messages],
                 member_states=member_states,
                 controls=controls, active_control_index=self.control_index,
-                composer_revision=self.composer_revision, composer_draft=self.composer_draft, reply_to=reply_to,
+                composer_revision=self.composer_revision, composer_initial_value=self.composer_initial_value,
+                reply_to=reply_to,
                 recipient_name=execution_name(recipient, recipient_slot) if recipient else None,
                 reply_target=reply_target, recipient_busy=self.composer_busy, follow_up_mode=self.settings["follow_up_mode"],
                 referenced_messages=references, expanded_messages=self.expanded_messages,
@@ -1370,6 +1374,7 @@ class AgentGroupPlugin:
                 )
                 self.reply_to_msg_id = None
                 self.composer_revision += 1
+                self.composer_initial_value = ""
                 self.composer_draft = ""
                 self._reset_main_page()
             elif action == "set_view_mode":

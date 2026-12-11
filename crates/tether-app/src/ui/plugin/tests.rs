@@ -2205,6 +2205,176 @@ for line in sys.stdin:
 }
 
 #[gpui_kit::test]
+fn textarea_preserves_edits_and_ime_across_delayed_plugin_echoes(cx: &mut TestAppContext) {
+    use gpui_kit::{EntityInputHandler as _, Focusable as _};
+
+    let directory = tempfile::tempdir().unwrap();
+    let plugin = directory.path().join("echo-test");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "echo-test"
+name = "输入回声测试"
+version = "1"
+entry = "python3 main.py"
+slots = ["main_view"]
+[entries.rail]
+target = "main_view"
+icon = "file"
+label = "输入回声测试"
+sidebar_mode = "none"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("main.py"),
+        r#"
+import json
+import sys
+
+draft = {"kind": "chat_composer", "key": "composer", "input_key": "draft",
+         "action_id": "edit", "value": "", "revision": 0}
+count = 0
+
+def render(event, **params):
+    print(json.dumps({"event": event, "params": {"slot": "main_view", **params}}), flush=True)
+
+def receipt(value):
+    return {"kind": "text", "key": "receipt", "value": f"{count} · {value}"}
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    event = frame.get("event")
+    if event == "host.init":
+        render("ui.render", root={"kind": "column", "children": [receipt("开始"), draft]})
+    elif event == "ui.action":
+        params = frame["params"]
+        if params["action_id"] == "edit":
+            count += 1
+            render("ui.render_patch", key="receipt", node=receipt(params["payload"]["value"]))
+        elif params["action_id"] == "render":
+            draft.update(params["payload"])
+            render("ui.render", root={"kind": "column", "children": [receipt(f"已渲染 [{draft['value']}]"), draft]})
+    elif event == "host.shutdown":
+        break
+"#,
+    )
+    .unwrap();
+    let handle = start_panel_fixture(
+        cx,
+        directory.path(),
+        View::Plugin("echo-test".into()),
+        px(900.),
+    );
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "0 · 开始");
+    let editor = handle
+        .read_with(&visual, |view, _| {
+            view.plugins.cards["echo-test"].widgets[&super::Surface::Slot(PluginSlot::MainView)]
+                .textareas["key/draft"]
+                .state
+                .clone()
+        })
+        .unwrap();
+    let render = |visual: &mut VisualTestContext, payload, receipt: &str| {
+        handle
+            .update(visual, |view, _, cx| {
+                view.plugin_action(
+                    "echo-test",
+                    "render",
+                    payload,
+                    ("slot", Some(PluginSlot::MainView)),
+                    |_| {},
+                    cx,
+                );
+            })
+            .unwrap();
+        wait_for_plugin_text(visual, receipt);
+    };
+    let editor_state = |visual: &mut VisualTestContext| {
+        editor.update_in(visual, |input, window, cx| {
+            (
+                input.value(),
+                input.cursor(),
+                input.marked_text_range(window, cx),
+            )
+        })
+    };
+
+    click(&mut visual, "plugin-node:textarea");
+    visual.simulate_input("前");
+    wait_for_plugin_text(&mut visual, "1 · 前");
+    visual.simulate_input("言");
+    wait_for_plugin_text(&mut visual, "2 · 前言");
+    render(&mut visual, json!({"value": "前"}), "2 · 已渲染 [前]");
+    assert_eq!(
+        editor_state(&mut visual),
+        ("前言".into(), "前言".len(), None)
+    );
+
+    editor.update_in(&mut visual, |input, window, cx| {
+        input.set_selected_range("前".len().."前".len(), cx);
+        input.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+    });
+    let preedit = editor_state(&mut visual);
+    assert_eq!(preedit.0, "前ni言");
+    assert!(preedit.1 > 0);
+    assert_eq!(preedit.2, Some(1..3));
+    render(
+        &mut visual,
+        json!({"value": "前言", "placeholder": "继续输入", "rows": 2, "max_rows": 4}),
+        "2 · 已渲染 [前言]",
+    );
+    assert_eq!(editor_state(&mut visual), preedit);
+    editor.update_in(&mut visual, |input, window, cx| {
+        assert!(input.focus_handle(cx).is_focused(window));
+        input.replace_text_in_range(None, "你", window, cx);
+    });
+    wait_for_plugin_text(&mut visual, "3 · 前你言");
+    assert_eq!(
+        editor_state(&mut visual),
+        ("前你言".into(), "前你".len(), None)
+    );
+
+    render(
+        &mut visual,
+        json!({"value": "插件新值"}),
+        "3 · 已渲染 [插件新值]",
+    );
+    assert_eq!(editor_state(&mut visual).0, "插件新值");
+    editor.update_in(&mut visual, |input, window, cx| {
+        input.set_selected_range(0..input.text().len(), cx);
+        input.replace_text_in_range(None, "恢复的草稿", window, cx);
+    });
+    wait_for_plugin_text(&mut visual, "4 · 恢复的草稿");
+    editor.update_in(&mut visual, |input, window, cx| {
+        input.replace_text_in_range(None, "多余的字", window, cx);
+    });
+    wait_for_plugin_text(&mut visual, "5 · 恢复的草稿多余的字");
+    render(
+        &mut visual,
+        json!({"value": "恢复的草稿", "revision": 1}),
+        "5 · 已渲染 [恢复的草稿]",
+    );
+    assert_eq!(
+        editor_state(&mut visual),
+        ("恢复的草稿".into(), "恢复的草稿".len(), None)
+    );
+    editor.update_in(&mut visual, |input, window, cx| {
+        input.replace_text_in_range(None, "继续", window, cx);
+    });
+    wait_for_plugin_text(&mut visual, "6 · 恢复的草稿继续");
+    render(
+        &mut visual,
+        json!({"value": "", "revision": 2}),
+        "6 · 已渲染 []",
+    );
+    assert_eq!(editor_state(&mut visual), ("".into(), 0, None));
+}
+
+#[gpui_kit::test]
 fn chat_composer_completes_the_focused_token_without_submitting(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     use gpui_kit::{EntityInputHandler as _, Focusable as _};
