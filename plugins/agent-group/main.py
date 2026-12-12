@@ -857,13 +857,16 @@ class AgentGroupPlugin:
                 self.panel_group_settings = {"workspace_id": group["workspace_id"]}
         self.panel_revision += 1
 
+    @staticmethod
+    def default_member_model(runner):
+        models = runner.get("detected_models", ())
+        default = runner.get("default_model")
+        return models[0] if models and default not in models else default
+
     def blank_member_form(self):
         available = [runner for runner in self.runners.values() if runner["available"]]
         runner = next((item for item in available if item.get("detected_models")), available[0] if available else {})
-        models = runner.get("detected_models", ())
-        model = runner.get("default_model")
-        if models and model not in models:
-            model = models[0]
+        model = self.default_member_model(runner)
         return {
             "runner_id": runner.get("id"), "model": model,
             "thinking_level": ui.member_max_thinking_level(runner, model, None),
@@ -918,40 +921,48 @@ class AgentGroupPlugin:
         if member_id and (not current or current["group_id"] != group_id):
             raise ValueError("该成员已移除，请返回成员列表后重试")
 
-        runner_id = form["runner_id"]
+        changes = {key: form[key] for key in MEMBER_CONFIG_FIELDS}
+        changes.update(display_name=inputs["mf_display_name"], role_prompt=inputs["mf_role_prompt"])
+        self.apply_member_changes(group_id, current, changes, from_panel=True)
+        if self.panel_member_form is form:
+            self.panel_member_form = None
+
+    def apply_member_changes(self, group_id, current, patch, *, from_panel=False, strict_idle=False):
+        changes = {key: current[key] for key in MEMBER_CONFIG_FIELDS | {"display_name"}} if current else {}
+        changes.update(patch)
+        runner_id = changes["runner_id"]
         runner = self.runners.get(runner_id, {})
-        model = form["model"]
-        thinking = form["thinking_level"]
-        levels = ui.member_thinking_levels(runner, model)
-        service_tier = form["service_tier"]
+        if current and runner_id != current["runner_id"] and "model" not in patch:
+            changes["model"] = self.default_member_model(runner)
+        model = changes["model"]
         same_runner_model = current and (runner_id, model) == (current["runner_id"], current["model"])
-        same_config = same_member_selection(form, current)
-        if not same_config:
+        if current and not same_runner_model:
+            if "thinking_level" not in patch:
+                changes["thinking_level"] = ui.member_max_thinking_level(runner, model, current["thinking_level"])
+            if "service_tier" not in patch and ui.is_service_tier_unavailable(runner, model, current["service_tier"]):
+                changes["service_tier"] = None
+
+        thinking = changes["thinking_level"]
+        levels = ui.member_thinking_levels(runner, model)
+        # 表单总是提交全部字段，MCP 显式指定的选项即使与旧值相同也需要校验。
+        explicit = set() if from_panel else patch.keys() & MEMBER_SELECTION_FIELDS
+        if not same_member_selection(changes, current) or explicit:
             if not runner.get("available"):
                 raise ValueError("请选择可用的执行器")
-            if not same_runner_model and ui.is_model_unavailable(runner, model):
+            if (not same_runner_model or "model" in explicit) and ui.is_model_unavailable(runner, model):
+                raise ValueError(ui.UNAVAILABLE_MODEL_MESSAGE)
+            if "model" in explicit and model and not runner.get("detected_models") and model != runner.get("default_model"):
                 raise ValueError(ui.UNAVAILABLE_MODEL_MESSAGE)
             if thinking and thinking not in levels:
                 raise ValueError("所选模型不支持该思考档位")
-            if ui.is_service_tier_unavailable(runner, model, service_tier):
+            if ui.is_service_tier_unavailable(runner, model, changes["service_tier"]):
                 raise ValueError(ui.UNAVAILABLE_SERVICE_TIER_MESSAGE)
-        if levels and not thinking:
+        if levels and not thinking and (from_panel or explicit):
             raise ValueError(ui.MISSING_MAX_THINKING_MESSAGE)
 
-        changes = {
-            "display_name": inputs["mf_display_name"],
-            "runner_id": runner_id,
-            "model": model,
-            "thinking_level": thinking,
-            "service_tier": service_tier,
-            "role_prompt": inputs["mf_role_prompt"],
-            "is_lead": form["is_lead"],
-            "permission_mode": form["permission_mode"],
-            "max_concurrency": form["max_concurrency"],
-        }
-        def validate_idle():
-            if not current:
-                return
+        sessions_reset = False
+        if current:
+            member_id = current["id"]
             changed = {key for key, value in changes.items() if value != current[key]}
             maximum = changes["max_concurrency"]
             instances_kept = changed <= {"max_concurrency"} and min(maximum, current["max_concurrency"]) > 1
@@ -960,26 +971,26 @@ class AgentGroupPlugin:
                 previous_lead = self.store.get_group(group_id)["lead_member_id"]
                 if previous_lead:
                     affected.append(self.store.get_member(previous_lead))
-            busy = changed and any(
-                (not instances_kept or execution.get("instance_slot") > maximum)
-                and self.orchestrator.member_state(execution, live=True)["status"] != "idle"
-                for execution in self.orchestrator.group_executions(
-                    group_id, affected, all_topics=True, include_unused=True,
-                )
+            executions = self.orchestrator.group_executions(
+                group_id, affected, all_topics=True, include_unused=True,
             )
-            if busy:
+            if (strict_idle or changed) and any(
+                (strict_idle or not instances_kept or execution.get("instance_slot") > maximum)
+                and self.orchestrator.member_state(execution, live=True)["status"] != "idle"
+                for execution in executions
+            ):
                 raise ValueError("该成员有受影响的实例正在运行或等待处理，请先停止对应实例")
 
-        validate_idle()
-
-        if current:
-            session_options = {key: changes[key] for key in ("thinking_level", "service_tier", "permission_mode")}
-            options_changed = any(value != current[key] for key, value in session_options.items())
+            bound_before = {
+                execution["session_id"] for execution in executions
+                if execution["id"] == member_id and execution["session_id"]
+            }
+            options_changed = changed & {"thinking_level", "service_tier", "permission_mode"}
             delegation_updates = []
             session_updates = []
             if same_runner_model and options_changed:
-                for execution in self.orchestrator.group_executions(group_id, [current], all_topics=True):
-                    if not (execution_id := execution.get("instance_id")):
+                for execution in executions:
+                    if execution["id"] != member_id or not (execution_id := execution.get("instance_id")):
                         continue
                     if thinking != current["thinking_level"]:
                         delegated = ui.clamp_thinking_level(execution["delegated_thinking_level"], thinking, levels)
@@ -987,17 +998,37 @@ class AgentGroupPlugin:
                     if (session_id := execution["session_id"]) in self.sessions:
                         session_updates.append(session_id)
 
-            self.store.update_member(member_id, delegation_updates=delegation_updates, **changes)
+            member = self.store.update_member(member_id, delegation_updates=delegation_updates, **changes)
+            changed_fields = sorted(key for key in changes if member[key] != current[key])
+            if not from_panel and not changed_fields:
+                return {"member": member, "changed_fields": [], "sessions_reset": False}
+
+            # 存储层已刷新全话题绑定，缩容时槽位编号变化不代表会话被重置。
+            bound_after = {
+                sid for sid in bound_before if (binding := self.store.session_bindings.get(sid))
+                and binding[1] == member_id
+            }
+            sessions_reset = bool(bound_before - bound_after)
             for session_id in session_updates:
-                self.orchestrator.sync_session_options(session_id)
+                if session_id in bound_after:
+                    self.orchestrator.sync_session_options(session_id)
             self.orchestrator.member_changed(member_id, group_id)
+            if not from_panel and group_id == self.group_id and self.panel_member_form:
+                if any(item["id"] == self.panel_member_form.get("id") for item in affected):
+                    self.panel_member_form = None
+                    self.panel_revision += 1
         else:
-            self.store.add_member(group_id, **changes)
+            member = self.store.add_member(group_id, **changes)
+            changed_fields = sorted(changes)
         if group_id == self.group_id:
             self.dirty_slots.add("popover")
-        if self.panel_member_form is form:
-            self.panel_member_form = None
         self.sync_session_tags()
+        self.group_changed(group_id)
+        return {
+            "member": member,
+            "changed_fields": changed_fields,
+            "sessions_reset": sessions_reset,
+        }
 
     def save_group_settings(self, group_id, inputs):
         settings = self.panel_group_settings

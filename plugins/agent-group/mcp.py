@@ -2,7 +2,11 @@
 
 import json
 
-from store import IMAGE_EXTENSIONS, OPEN_RUNS, execution_member, execution_name, message_text
+import ui
+from store import (
+    IMAGE_EXTENSIONS, MEMBER_CONFIG_FIELDS, MEMBER_PERMISSION_MODES, OPEN_RUNS,
+    execution_member, execution_name, message_text,
+)
 
 
 GROUPS_URI = "agent-group://groups"
@@ -38,6 +42,24 @@ TOOLS = [
     _tool("list_groups", "列出群聊。", {
         "include_archived": {"type": "boolean", "default": False},
     }),
+    _tool("list_runners", "列出执行器、模型及各模型支持的思考和速度档位。", {
+        "include_unavailable": {"type": "boolean", "default": False},
+    }),
+    _tool("update_member", "按 member_id 或成员显示名局部更新群成员配置，影响所有话题。"
+          "切换执行器或模型会重置该成员的会话。请先用 list_runners 查询可选值。", {
+        "group_id": GROUP_ID,
+        "member_id": {"type": "string", "minLength": 1},
+        "member_name": {"type": "string", "minLength": 1, "description": "当前显示名，不含槽位后缀"},
+        "display_name": {"type": "string", "minLength": 1, "maxLength": 32},
+        "runner_id": {"type": "string", "minLength": 1},
+        "model": {"type": ["string", "null"], "minLength": 1, "description": "null 跟随执行器默认模型"},
+        "thinking_level": {"type": ["string", "null"], "minLength": 1, "description": "最大思考程度"},
+        "service_tier": {"type": ["string", "null"], "minLength": 1, "description": "null 跟随默认速度"},
+        "role_prompt": {"type": "string"},
+        "is_lead": {"type": "boolean"},
+        "permission_mode": {"enum": list(MEMBER_PERMISSION_MODES)},
+        "max_concurrency": {"type": "integer", "minimum": 1, "maximum": 5},
+    }, ("group_id",)),
     _tool("get_group", "查看群聊配置、成员和接力状态。", {
         "group_id": GROUP_ID, "topic_id": TOPIC_ID,
     }, ("group_id",)),
@@ -185,18 +207,67 @@ def _resolve_topic(store, group, tool, args, caller_topic, *, is_brain):
     return group["active_topic_id"]
 
 
+def _runner_info(runner):
+    info = {key: runner.get(key) for key in (
+        "id", "display_name", "available", "default_model", "default_thinking_level", "default_service_tier",
+    )}
+    for key in ("detected_models", "thinking_levels", "service_tiers"):
+        info[key] = runner.get(key, [])
+    for key in ("model_thinking_levels", "model_service_tiers", "model_default_service_tiers"):
+        info[key] = runner.get(key, {})
+    info["models"] = [{
+        "id": model,
+        "is_default": model == info["default_model"],
+        "thinking_levels": list(ui.member_thinking_levels(runner, model)),
+        "default_thinking_level": ui.member_max_thinking_level(runner, model, None),
+        "service_tiers": list(ui.member_service_tiers(runner, model)),
+        "default_service_tier": ui.member_default_service_tier(runner, model),
+    } for model in info["detected_models"]]
+    return info
+
+
+def _update_member(app, group, args):
+    if group["archived"]:
+        raise ValueError("已归档群聊不能修改成员配置")
+    member_id = args.get("member_id")
+    name = args.get("member_name", "").casefold()
+    if not member_id and not name:
+        raise ValueError("请指定 member_id 或 member_name")
+    members = app.store.list_members(group["id"])
+    by_id = next((member for member in members if member["id"] == member_id), None)
+    by_name = next((member for member in members if member["display_name"].casefold() == name), None)
+    if (member_id and not by_id) or (name and not by_name):
+        raise KeyError("在群聊中未找到该成员")
+    if by_id and by_name and by_id is not by_name:
+        raise ValueError("member_id 与 member_name 必须指向同一成员")
+    patch = {key: args[key] for key in args.keys() & (MEMBER_CONFIG_FIELDS | {"display_name"})}
+    if not patch:
+        raise ValueError("请至少指定一个要修改的成员字段")
+    if "max_concurrency" in patch:
+        # JSON Schema integer 也接受 2.0 这样的整数值。
+        patch["max_concurrency"] = int(patch["max_concurrency"])
+    return app.apply_member_changes(group["id"], by_id or by_name, patch, strict_idle=True)
+
+
 def call_tool(app, params, reply=None):
     tool = params["tool_name"]
     if tool not in TOOL_NAMES:
         raise KeyError("未找到群聊工具")
     args = params["arguments"]
     store = app.store
-    if tool == "list_groups":
+    if tool == "list_runners":
+        result = {"runners": [
+            _runner_info(runner) for runner in app.runners.values()
+            if runner["available"] or args.get("include_unavailable")
+        ]}
+    elif tool == "list_groups":
         result = {"groups": store.list_groups(args.get("include_archived", False))}
     else:
         group = store.get_group(args["group_id"])
         if group is None:
             raise KeyError("未找到群聊")
+        if tool == "update_member":
+            return _tool_result(_update_member(app, group, args))
         group_id = group["id"]
         caller = params.get("caller")
         is_brain = caller in app.brains and caller not in app.runners

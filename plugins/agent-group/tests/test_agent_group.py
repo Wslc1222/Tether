@@ -2641,7 +2641,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(
             [tool["name"] for tool in self.frames()[0]["params"]["tools"]],
             [
-                "list_groups", "get_group", "read_group_messages", "search_group_messages",
+                "list_groups", "list_runners", "update_member", "get_group",
+                "read_group_messages", "search_group_messages",
                 "post_group_message", "start_new_topic", "stop_group_relay", "stop_member",
                 "list_topics", "create_topic", "archive_topic", "reopen_topic",
             ],
@@ -4387,6 +4388,214 @@ class ProtocolTests(unittest.TestCase):
                              ("已有第一段第二段",))
             self.assertEqual(store.get_message(msg_id)["content"], "已有第一段第二段")
             self.assertIsNone(self.plugin.wait_seconds())
+
+    def test_mcp_lists_available_runners_and_normalizes_model_options(self):
+        runner = self.plugin.runners["runner"]
+        runner.update(default_model="model", detected_models=["model", "mini"], binary_path="/private",
+                      model_thinking_levels={"model": ["high", "low"], "mini": []},
+                      model_default_service_tiers={"model": "priority"}, model_service_tiers={"mini": []})
+        self.plugin.runners["offline"] = {"id": "offline", "display_name": "离线", "available": False}
+        catalog, _ = self.mcp_call("list_runners")
+        item, = catalog["runners"]
+        self.assertNotIn("binary_path", item)
+        self.assertEqual(item["model_thinking_levels"], runner["model_thinking_levels"])
+        self.assertEqual(item["models"], [
+            {"id": "model", "is_default": True, "thinking_levels": ["low", "high"],
+             "default_thinking_level": "high", "service_tiers": SPEED_TIERS, "default_service_tier": "priority"},
+            {"id": "mini", "is_default": False, "thinking_levels": [],
+             "default_thinking_level": None, "service_tiers": [], "default_service_tier": None},
+        ])
+        all_runners, _ = self.mcp_call("list_runners", include_unavailable=True)
+        self.assertEqual([item["id"] for item in all_runners["runners"]], ["runner", "offline"])
+        self.assertEqual(all_runners["runners"][1]["models"], [])
+
+    def test_mcp_member_patch_adapts_options_and_resets_bound_topics_in_another_group(self):
+        store = self.plugin.store
+        other = store.create_group("前台", "ws")["id"]
+        self.plugin.select_group(other)
+        local = store.add_member(other, "Dev", "runner")
+        self.plugin.open_member_form(local)
+        self.plugin.runners["runner"].update(detected_models=["model", "mini"],
+                                             model_thinking_levels={"mini": ["low", "medium"]},
+                                             model_service_tiers={"mini": []})
+        self.plugin.runners["alt"] = {"id": "alt", "available": True, "default_model": "retired",
+                                      "detected_models": ["basic", "other"]}
+        group_id = store.create_group("后台", "ws")["id"]
+        member = store.add_member(group_id, "Dev", "runner", model="model", thinking_level="high",
+                                  service_tier="priority")
+        store.update_member(member["id"], session_id="first")
+        store.create_topic(group_id)
+        store.update_member(member["id"], session_id="second")
+        result, _ = self.mcp_call("update_member", caller="local-runner", group_id=group_id, member_name="dEV",
+                                  model="mini", is_lead=True, max_concurrency=3, role_prompt="负责开发")
+        self.assertTrue(result["sessions_reset"])
+        self.assertEqual(result["changed_fields"], [
+            "is_lead", "max_concurrency", "model", "role_prompt", "service_tier", "thinking_level",
+        ])
+        self.assertEqual(result["member"]["thinking_level"], "medium")
+        self.assertIsNone(result["member"]["service_tier"])
+        self.assertEqual(store.get_group(group_id)["lead_member_id"], member["id"])
+        for sid in ("first", "second"):
+            self.assertIsNone(store.member_for_session(sid))
+        self.assertEqual(self.plugin.panel_member_form, local)
+        self.assertEqual(store.get_member(local["id"]), local)
+        instance = store.get_or_create_instance(member["id"], 2)
+        store.update_instance(instance["id"], session_id="slot")
+        args = {"group_id": group_id, "member_id": member["id"]}
+        switched, _ = self.mcp_call("update_member", **args, runner_id="alt")
+        self.assertTrue(switched["sessions_reset"])
+        self.assertIsNone(store.member_for_session("slot"))
+        self.assertEqual(switched["member"]["model"], "basic")
+        self.assertIsNone(switched["member"]["thinking_level"])
+        self.assertEqual(switched["member"]["role_prompt"], "负责开发")
+        self.plugin.runners["alt"]["default_model"] = "other"
+        default, _ = self.mcp_call("update_member", **args, model=None)
+        self.assertIsNone(default["member"]["model"])
+        self.assertFalse(default["sessions_reset"])
+        unchanged, _ = self.mcp_call("update_member", **args, member_name="DEV", model=None)
+        self.assertEqual(unchanged["changed_fields"], [])
+
+    def test_mcp_member_options_sync_existing_sessions_and_invalidate_open_form(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        self.plugin.runners["runner"]["thinking_levels"] = ["low", "high", "xhigh"]
+        member = store.add_member(group_id, "开发", "runner", model="model", thinking_level="xhigh")
+        for sid in ("first", "second"):
+            if sid == "second":
+                store.create_topic(group_id)
+            bound = store.update_member(member["id"], session_id=sid)
+            store.update_execution(bound, delegated_thinking_level="high")
+            self.plugin.sessions[sid] = {"id": sid, "runner_id": "runner", "status": "idle", "model": "model",
+                                         "thinking_level": "high"}
+        self.plugin.select_group(group_id)
+        self.plugin.open_member_form(member)
+        revision = self.plugin.panel_revision
+        self.plugin.dirty_slots.clear()
+        options = {"thinking_level": "low", "service_tier": "priority", "permission_mode": "read_only"}
+        result, frames = self.mcp_call("update_member", group_id=group_id, member_id=member["id"], **options)
+        self.assertFalse(result["sessions_reset"])
+        self.assertEqual(result["changed_fields"], sorted(options))
+        self.assertCountEqual([frame["params"] for frame in frames if frame.get("method") == "core.update_session"],
+                              [dict(options, session_id=sid) for sid in ("first", "second")])
+        for sid in ("first", "second"):
+            self.assertIsNone(store.member_for_session(sid)["delegated_thinking_level"])
+        self.assertIsNone(self.plugin.panel_member_form)
+        self.assertEqual(self.plugin.panel_revision, revision + 1)
+        self.assertTrue({"popover", "right_panel", "main_view"} <= self.plugin.dirty_slots)
+
+    def test_mcp_member_patch_rejects_invalid_selection_and_identifiers(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        member = store.add_member(group_id, "Dev", "runner", model="retired", thinking_level="high",
+                                  max_concurrency=2)
+        store.add_member(group_id, "QA", "runner")
+        args = {"group_id": group_id, "member_id": member["id"]}
+        result, _ = self.mcp_call("update_member", **args, role_prompt="开发", display_name="Code")
+        self.assertEqual(result["changed_fields"], ["display_name", "role_prompt"])
+        for error, message, arguments in [
+            (KeyError, "未找到群聊", dict(args, group_id="missing", is_lead=True)),
+            (ValueError, "member_id", {"group_id": group_id, "role_prompt": "缺少成员"}),
+            (ValueError, "同一成员", dict(args, member_name="QA", is_lead=True)),
+            (ValueError, "至少指定", args),
+            (KeyError, "未找到该成员", {"group_id": group_id, "member_name": "Code-1", "is_lead": True}),
+            (KeyError, "未找到该成员", dict(args, member_id="missing", is_lead=True)),
+            (ValueError, "执行器", dict(args, runner_id="missing")),
+            (ValueError, "模型不可用", dict(args, model="retired")),
+            (ValueError, "模型不可用", dict(args, model="missing")),
+            (ValueError, "思考档位", dict(args, model="model", thinking_level="ultra")),
+            (ValueError, "最大思考", dict(args, model="model", thinking_level=None)),
+            (ValueError, "速度档位", dict(args, model="model", service_tier="missing")),
+        ]:
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(error, message):
+                mcp.call_tool(self.plugin, {"tool_name": "update_member", "arguments": arguments})
+        self.assertEqual(store.get_member(member["id"]), result["member"])
+        store.update_group(group_id, archived=True)
+        with self.assertRaisesRegex(ValueError, "已归档群聊不能修改成员配置"):
+            mcp.call_tool(self.plugin, {"tool_name": "update_member", "arguments": dict(args, is_lead=True)})
+
+    def test_mcp_rejects_busy_self_and_replacement_of_busy_lead_in_another_topic(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        lead = store.add_member(group_id, "规划", "runner", is_lead=True, thinking_level="high")
+        dev = store.add_member(group_id, "开发", "runner", thinking_level="high")
+        store.update_member(lead["id"], session_id="busy")
+        store.create_topic(group_id)
+        relay = self.plugin.orchestrator
+        for pending in (self.plugin.sessions, relay.host_queues, relay.approvals, relay.questions):
+            pending["busy"] = [{"id": "q"}] if pending is relay.host_queues else {"status": "running"}
+            for change in ({"member_name": "规划", "role_prompt": "新角色"}, {"member_id": dev["id"], "is_lead": True}):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "正在运行或等待处理"):
+                    mcp.call_tool(self.plugin, {"tool_name": "update_member", "caller": "busy",
+                                                "arguments": dict(change, group_id=group_id)})
+            del pending["busy"]
+        self.assertEqual(store.get_group(group_id)["lead_member_id"], lead["id"])
+        self.assertEqual(store.get_member(lead["id"])["role_prompt"], "")
+
+    def test_mcp_replacing_lead_invalidates_previous_lead_form(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        old = store.add_member(group_id, "A", "runner", is_lead=True, thinking_level="high")
+        new = store.add_member(group_id, "B", "runner", thinking_level="high")
+        self.plugin.select_group(group_id)
+        self.plugin.open_member_form(old)
+        revision = self.plugin.panel_revision
+        result, _ = self.mcp_call("update_member", group_id=group_id, member_id=new["id"], is_lead=True)
+        self.assertEqual(result["changed_fields"], ["is_lead"])
+        self.assertIsNone(self.plugin.panel_member_form)
+        self.assertEqual(self.plugin.panel_revision, revision + 1)
+        self.action("save_member", slot="right_panel", group_id=group_id,
+                    inputs={"mf_display_name": "A", "mf_role_prompt": "过期输入"})
+        self.assertEqual(store.get_group(group_id)["lead_member_id"], new["id"])
+        self.assertFalse(store.get_member(old["id"])["is_lead"])
+
+    def test_mcp_concurrency_change_requires_idle_retained_slots_across_topics(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        member = store.add_member(group_id, "开发", "runner", max_concurrency=2)
+        slot = store.get_or_create_instance(member["id"], 1)
+        store.update_instance(slot["id"], session_id="busy")
+        store.create_topic(group_id)
+        self.plugin.sessions["busy"] = {"status": "running"}
+        with self.assertRaisesRegex(ValueError, "正在运行或等待处理"):
+            mcp.call_tool(self.plugin, {"tool_name": "update_member", "arguments": {
+                "group_id": group_id, "member_id": member["id"], "max_concurrency": 3,
+            }})
+        self.assertEqual(store.get_member(member["id"])["max_concurrency"], 2)
+
+    def test_mcp_shrinking_concurrency_reports_only_removed_session_bindings(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        member = store.add_member(group_id, "开发", "runner", max_concurrency=3)
+        for slot, sid in ((1, "kept"), (3, "removed")):
+            instance = store.get_or_create_instance(member["id"], slot)
+            store.update_instance(instance["id"], session_id=sid)
+        store.create_topic(group_id)
+        args = {"group_id": group_id, "member_id": member["id"]}
+        result, _ = self.mcp_call("update_member", **args, max_concurrency=2)
+        self.assertTrue(result["sessions_reset"])
+        self.assertIsNone(store.member_for_session("removed"))
+        store.get_or_create_instance(member["id"], 2)
+        result, _ = self.mcp_call("update_member", **args, max_concurrency=1)
+        self.assertFalse(result["sessions_reset"])
+        self.assertEqual(store.member_for_session("kept")["id"], member["id"])
+
+    def test_mcp_normalized_noop_preserves_unsaved_member_form(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        member = store.add_member(group_id, "B", "runner", thinking_level="high")
+        self.plugin.select_group(group_id)
+        self.plugin.open_member_form(member)
+        form = self.plugin.panel_member_form
+        form["permission_mode"] = "read_only"
+        revision = self.plugin.panel_revision
+        self.plugin.dirty_slots.clear()
+        result, _ = self.mcp_call("update_member", group_id=group_id, member_name="B", display_name=" B ")
+        self.assertEqual(result["changed_fields"], [])
+        self.assertFalse(result["sessions_reset"])
+        self.assertIs(self.plugin.panel_member_form, form)
+        self.assertEqual(form["permission_mode"], "read_only")
+        self.assertEqual(self.plugin.panel_revision, revision)
+        self.assertNotIn("right_panel", self.plugin.dirty_slots)
 
     def test_mcp_pages_reads_and_matches_caller_before_routing(self):
         group_id = self.plugin.store.create_group("研发", "ws")["id"]

@@ -1922,6 +1922,73 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
 }
 
 #[tokio::test]
+async fn both_mcp_targets_can_discover_models_and_update_members() {
+    let group = AgentGroup::start().await;
+    let group_id = group.create_group().await;
+    for (target, name) in [
+        (ToolTarget::Brains, "成员 A"),
+        (ToolTarget::Runners, "成员 B"),
+    ] {
+        let catalog = group
+            .tool(
+                target,
+                "list_runners",
+                json!({"include_unavailable": false}),
+            )
+            .await;
+        let runner = catalog["runners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|runner| runner["id"] == RUNNER)
+            .unwrap();
+        let model = &runner["models"][0];
+        assert_eq!(model["id"], "test-model");
+        assert_eq!(model["thinking_levels"], json!(["high", "xhigh"]));
+        let updated = group
+            .tool(
+                target,
+                "update_member",
+                json!({
+                    "group_id": group_id, "member_name": name, "runner_id": RUNNER,
+                    "model": model["id"], "thinking_level": "xhigh", "service_tier": null,
+                    "permission_mode": null, "max_concurrency": 2.0
+                }),
+            )
+            .await;
+        assert_eq!(updated["sessions_reset"], false);
+        assert_eq!(updated["member"]["display_name"], name);
+        assert_eq!(updated["member"]["max_concurrency"], 2);
+        let state = group.group_state(&group_id).await;
+        let saved = state["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|member| member["id"] == updated["member"]["id"])
+            .unwrap();
+        assert_eq!(saved["thinking_level"], "xhigh");
+        assert_eq!(saved["model"], model["id"]);
+        assert!(saved["service_tier"].is_null());
+
+        let tool = group
+            .runtime
+            .brain_tools
+            .get_for(target, "agent-group.update_member")
+            .unwrap();
+        let schema = Value::Object((*tool.input_schema).clone());
+        let validator = jsonschema::draft202012::new(&schema).unwrap();
+        for invalid in [
+            json!({"group_id": group_id, "member_name": name, "max_concurrency": 6}),
+            json!({"group_id": group_id, "member_name": name, "model": ""}),
+            json!({"group_id": group_id, "member_name": name, "role_prompt": "", "topic_id": "t"}),
+        ] {
+            assert!(!validator.is_valid(&invalid));
+        }
+    }
+    group.finish().await;
+}
+
+#[tokio::test]
 async fn mcp_tools_and_resources_are_callable_by_both_targets() {
     let mut group = AgentGroup::start().await;
     let group_id = group.create_group().await;
