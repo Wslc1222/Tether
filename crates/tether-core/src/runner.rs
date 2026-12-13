@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -206,6 +206,24 @@ impl PermissionMode {
             Self::FullAccess => "full_access",
         }
     }
+}
+
+/// 不关联现有会话的单轮纯文本请求。
+#[derive(Debug, Clone)]
+pub struct TextCompletionRequest {
+    pub workspace_path: PathBuf,
+    pub prompt: String,
+    pub model: Option<String>,
+    pub thinking_level: Option<String>,
+    pub service_tier: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextCompletionResult {
+    pub text: String,
+    pub model: Option<String>,
 }
 
 /// 发起或续接一次本地 CLI 执行的统一请求。
@@ -496,6 +514,58 @@ pub trait AgentRunner: Send + Sync {
     ) -> Result<RunnerOutcome, RunnerError> {
         self.run(request, control.cancellation(), emit)
     }
+    /// 默认沿用独立、只读、可取消的轮次。原生会话的持久化由具体执行器控制。
+    fn complete_text(
+        &self,
+        request: TextCompletionRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<TextCompletionResult, RunnerError> {
+        cancellation.with_timeout(request.timeout, || {
+            let mut model = request.model.clone();
+            let mut text = String::new();
+            let outcome = self.run(
+                RunnerRequest {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    session_id: uuid::Uuid::new_v4().to_string(),
+                    external_session_id: None,
+                    workspace_path: request.workspace_path,
+                    access_mode: AccessMode::ReadOnly,
+                    permission_mode: PermissionMode::ReadOnly,
+                    prompt: request.prompt,
+                    images: Vec::new(),
+                    model: request.model,
+                    thinking_level: request.thinking_level,
+                    service_tier: request.service_tier,
+                    env: request.env,
+                },
+                cancellation,
+                &mut |event| {
+                    match event {
+                        RunnerEvent::Progress(SessionEventKind::AssistantDelta { text: delta }) => {
+                            text.push_str(&delta)
+                        }
+                        RunnerEvent::ResolvedOptions {
+                            model: Some(actual),
+                            ..
+                        } => model = Some(actual),
+                        RunnerEvent::QuestionRequested(_) | RunnerEvent::ApprovalRequested(_) => {
+                            return Err(RunnerError::Runtime("文本生成不支持交互请求".into()))
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                },
+            )?;
+            let RunnerOutcome::Completed { summary, .. } = outcome else {
+                return Err(RunnerError::Runtime("文本生成已取消".into()));
+            };
+            if text.trim().is_empty() {
+                text = summary;
+            }
+            Ok(TextCompletionResult { text, model })
+        })
+    }
+
     /// 生成“一键在系统终端接管”命令，不强迫用户在 App 内完成所有重度终端操作。
     fn terminal_handoff_command(&self, external_session_id: &str) -> Option<String>;
 }

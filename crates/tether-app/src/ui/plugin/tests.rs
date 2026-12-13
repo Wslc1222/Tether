@@ -14,6 +14,8 @@ fn plugin_icon_resolves_bundled_rail_icons() {
         ("smartphone", AppIcon::Smartphone),
         ("square-kanban", AppIcon::SquareKanban),
         ("pencil", AppIcon::Pencil),
+        ("archive", AppIcon::Archive),
+        ("clock", AppIcon::Clock),
         ("pin", AppIcon::Pin),
         ("pin-off", AppIcon::PinOff),
         ("reply", AppIcon::Reply),
@@ -209,6 +211,119 @@ fn wait_for_plugin_text(visual: &mut VisualTestContext, label: &str) {
         assert!(Instant::now() < deadline, "插件未显示「{label}」");
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[gpui_kit::test]
+fn tab_strip_routes_actions_and_keeps_add_next_to_the_scroll_view(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseDownEvent, MouseUpEvent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("docs");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "docs"
+name = "文档"
+version = "1"
+entry = "python3 main.py"
+slots = ["main_view", "main_header"]
+[entries.rail]
+icon = "blocks"
+label = "文档"
+target = "main_view"
+sidebar_mode = "none"
+"#,
+    )
+    .unwrap();
+    fs::write(plugin.join("main.py"), r#"
+import json, sys
+def render(slot, root):
+    print(json.dumps({"event":"ui.render","params":{"slot":slot,"root":root}}), flush=True)
+items = [{"id":"a","label":"文档 A","closable":True,"payload":{"id":"stale","folder":1}},
+         {"id":"b","label":"文档 B","closable":True,"payload":[2]}]
+strip = dict(kind="tab_strip",key="docs",items=items,active_id="a",select_action_id="select",
+             rename_action_id="rename",close_action_id="close",add_action_id="add",add_payload=[3],
+             tab_max_width=135)
+actions = []
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame.get("event") == "ui.action":
+        p = frame["params"]
+        action, payload = p["action_id"], p["payload"]
+        assert p["slot"] == "main_header" and p["source"] == "slot"
+        assert payload == {"select":{"id":"b"},"rename":{"id":"b"},"close":{"id":"a","folder":1},"add":[3]}[action]
+        actions.append(action)
+        if action == "select":
+            strip["active_id"] = payload["id"]
+        if action == "add":
+            items.extend(dict(id=str(i),label="这是一个很长的文档标题"*3,closable=True) for i in range(20))
+            strip["active_id"] = "19"
+    elif frame.get("event") != "host.init":
+        continue
+    render("main_header",dict(kind="box",direction="row",children=[strip,dict(kind="text",value="工具")]))
+    render("main_view",dict(kind="text",value=",".join(actions) or "就绪"))
+"#).unwrap();
+    let window = start_panel_fixture(cx, dir.path(), View::Plugin("docs".into()), px(980.));
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    wait_for_plugin_text(&mut visual, "就绪");
+    let b = visual.debug_bounds("plugin-tab:b").unwrap();
+    let add = visual.debug_bounds("plugin-tab-strip:add").unwrap();
+    let header = visual.debug_bounds("plugin-main-header").unwrap();
+    assert_eq!(b.size.height, px(28.));
+    assert!((b.center().y - header.center().y).abs() <= px(1.));
+    assert!((0.0..=8.0).contains(&f32::from(add.left() - b.right())));
+    assert!(add.right() + px(100.) < header.right());
+    let click_b = |visual: &mut VisualTestContext, click_count| {
+        let position = visual.debug_bounds("plugin-tab:b").unwrap().center();
+        visual.simulate_event(MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            click_count,
+            ..Default::default()
+        });
+        visual.simulate_event(MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            click_count,
+            ..Default::default()
+        });
+    };
+    // 首击立即切换，刻意等到已重绘为激活项才发送同一连击的第二击。
+    click_b(&mut visual, 1);
+    wait_for_plugin_text(&mut visual, "select");
+    click_b(&mut visual, 2);
+    // 新一轮双击才应重命名。第三击及上轮第二击都不应进入动作序列。
+    click_b(&mut visual, 1);
+    click_b(&mut visual, 2);
+    wait_for_plugin_text(&mut visual, "select,rename");
+    click_b(&mut visual, 3);
+    let a = visual.debug_bounds("plugin-tab:a").unwrap();
+    visual.simulate_mouse_move(a.center(), None, Default::default());
+    draw(&mut visual);
+    let close = visual.debug_bounds("plugin-tab-close:a").unwrap();
+    visual.simulate_mouse_move(close.center(), None, Default::default());
+    click(&mut visual, "plugin-tab-close:a");
+    wait_for_plugin_text(&mut visual, "select,rename,close");
+    click(&mut visual, "plugin-tab-strip:add");
+    wait_for_plugin_text(&mut visual, "select,rename,close,add");
+    draw(&mut visual);
+    let viewport = visual.debug_bounds("plugin-tab-strip:viewport").unwrap();
+    let pinned = visual.debug_bounds("plugin-tab-strip:add").unwrap();
+    let last = visual.debug_bounds("plugin-tab:19").unwrap();
+    assert!(last.size.width <= px(135.) && last.right() <= viewport.right() + px(1.));
+    assert!(viewport.right() <= pinned.left() && pinned.right() <= header.right());
+    assert!(pinned.left() > add.left() + px(100.));
+    visual.simulate_event(ScrollEvent {
+        position: viewport.center(),
+        delta: ScrollDelta::Pixels(point(px(220.), px(0.))),
+        touch_phase: TouchPhase::Moved,
+        ..Default::default()
+    });
+    draw(&mut visual);
+    assert!(visual.debug_bounds("plugin-tab:19").unwrap().left() > last.left());
+    assert_eq!(visual.debug_bounds("plugin-tab-strip:add").unwrap(), pinned);
 }
 
 #[gpui_kit::test]
@@ -2646,6 +2761,7 @@ for line in sys.stdin:
                 workspace_id: "work".into(),
                 runner_id: "settings-runner".into(),
                 origin: SessionOrigin::Local,
+                title_customized: false,
                 has_brain_prompt: false,
                 external_session_id: None,
                 model: None,
@@ -5731,6 +5847,7 @@ fn chat_message_shares_copy_disclosures_and_turn_projection_across_slots(cx: &mu
                 runner_id: "fixture".into(),
                 title: id.into(),
                 origin: SessionOrigin::Local,
+                title_customized: false,
                 has_brain_prompt: false,
                 status: SessionStatus::Completed,
                 external_session_id: None,

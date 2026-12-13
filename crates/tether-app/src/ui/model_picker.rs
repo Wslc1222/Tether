@@ -108,8 +108,13 @@ impl ModelPicker<'_> {
             .copied()
             .find(|runner| current == Some(runner.id.as_str()))
             .or_else(|| runners.first().copied());
-        let branding = current.or_else(|| runner.map(|runner| runner.id.as_str()));
         let model = self.selection.model.as_deref();
+        // 未指定执行器和模型时，菜单的初始焦点不代表已选执行器。
+        let branding = if self.allow_default && model.is_none() {
+            current
+        } else {
+            current.or_else(|| runner.map(|runner| runner.id.as_str()))
+        };
         let model_title = model
             .map(|model| runner.map_or(model, |runner| runner.model_display_name(model)))
             .unwrap_or(self.placeholder);

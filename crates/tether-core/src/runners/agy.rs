@@ -2,7 +2,8 @@ use super::{find_binary, shell_quote, ModelOptions};
 use crate::{
     process::CliProcess, proxy::child_proxy_environment, AgentRunner, CancellationToken,
     RunnerAccountInfo, RunnerBrand, RunnerControl, RunnerError, RunnerEvent, RunnerInfo,
-    RunnerOutcome, RunnerRequest, RunnerSlashCommand, RunnerSlashInvocation,
+    RunnerOutcome, RunnerRequest, RunnerSlashCommand, RunnerSlashInvocation, TextCompletionRequest,
+    TextCompletionResult,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -112,6 +113,15 @@ impl AgentRunner for AgyRunner {
         Some(account::probe())
     }
 
+    fn complete_text(
+        &self,
+        request: TextCompletionRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<TextCompletionResult, RunnerError> {
+        let binary = binary_path().ok_or_else(|| RunnerError::BinaryNotFound(self.id().into()))?;
+        complete_text_with_binary(&binary, request, cancellation)
+    }
+
     fn run(
         &self,
         request: RunnerRequest,
@@ -138,6 +148,39 @@ impl AgentRunner for AgyRunner {
             shell_quote(external_session_id)
         ))
     }
+}
+
+fn complete_text_with_binary(
+    binary: &Path,
+    request: TextCompletionRequest,
+    cancellation: &CancellationToken,
+) -> Result<TextCompletionResult, RunnerError> {
+    let mut command = Command::new(binary);
+    // print 模式下需要人工确认的工具会被拒绝。单次设置不改变用户的全局权限。
+    command
+        .args([
+            "--print",
+            "--output-format",
+            "text",
+            "--mode",
+            "plan",
+            "--sandbox",
+            "--disable-slash-commands",
+            "--settings",
+            r#"{"toolPermission":"strict"}"#,
+            "--print-timeout",
+        ])
+        .arg(format!("{}ms", request.timeout.as_millis().max(1)));
+    if let Some(model) = &request.model {
+        command.arg("--model").arg(model);
+    }
+    if let Some(level) = &request.thinking_level {
+        command.arg("--effort").arg(level);
+    }
+    Ok(TextCompletionResult {
+        text: CliProcess::complete_text(command, &request, cancellation)?,
+        model: request.model,
+    })
 }
 
 fn binary_path() -> Option<PathBuf> {

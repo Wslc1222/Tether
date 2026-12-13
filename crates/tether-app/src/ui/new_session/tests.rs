@@ -673,6 +673,7 @@ fn initializes_draft_from_most_recent_updated_local_session_with_a_model(cx: &mu
                 title: id.into(),
                 workspace_id: workspace.id.clone(),
                 runner_id: runner.id.clone(),
+                title_customized: false,
                 has_brain_prompt: matches!(origin, SessionOrigin::Brain { .. }),
                 origin,
                 status: SessionStatus::Idle,

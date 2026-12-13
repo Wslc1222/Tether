@@ -5,6 +5,7 @@ mod message;
 mod rpc;
 mod settings;
 mod surfaces;
+mod tab_strip;
 mod timeline;
 pub(super) use surfaces::{append_plugin_menu, plugin_icon};
 
@@ -120,6 +121,12 @@ enum Surface {
 }
 
 impl Surface {
+    fn clickable(self, element: Stateful<Div>) -> Stateful<Div> {
+        element.when(self == Self::Slot(PluginSlot::MainHeader), |el| {
+            el.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        })
+    }
+
     fn origin(self) -> (&'static str, Option<PluginSlot>) {
         match self {
             Self::Slot(slot) => ("slot", Some(slot)),
@@ -1487,6 +1494,7 @@ impl PluginRenderer<'_, '_> {
             | UiNode::Input { .. }
             | UiNode::Switch { .. }
             | UiNode::Segmented { .. } => self.render_control(node, path),
+            UiNode::TabStrip(strip) => self.tab_strip(strip, path),
             UiNode::ModelPicker { .. } => self.model_picker(node, path),
         };
         match motion {
@@ -1861,6 +1869,7 @@ impl PluginRenderer<'_, '_> {
                 self.window,
                 self.cx,
             )
+            .map(|el| self.slot.clickable(el))
             .on_click(self.cx.listener(move |view, _, _, cx| {
                 view.plugin_action(&plugin, &action, payload.clone(), slot.origin(), |_| {}, cx);
             }));
@@ -2009,6 +2018,7 @@ impl PluginRenderer<'_, '_> {
                 self.window,
                 self.cx,
             )
+            .map(|el| self.slot.clickable(el))
             .on_click(self.cx.listener(move |view, _, _, cx| {
                 view.plugin_action(&plugin, &action, payload.clone(), slot.origin(), |_| {}, cx);
             }));
@@ -2224,6 +2234,7 @@ impl PluginRenderer<'_, '_> {
                             self.window,
                             self.cx,
                         )
+                        .map(|el| self.slot.clickable(el))
                         .on_click(self.cx.listener(
                             move |view, _, _, cx| {
                                 view.plugin_action(
@@ -2895,6 +2906,7 @@ impl PluginRenderer<'_, '_> {
                     )
                     .role(Role::Button)
                     .aria_label(label.clone())
+                    .map(|el| self.slot.clickable(el))
                     .on_click(self.cx.listener(move |view, _, _, cx| {
                         cx.stop_propagation();
                         view.plugin_action(&plugin, &action, payload.clone(), origin, |_| {}, cx);
@@ -3182,6 +3194,7 @@ impl PluginRenderer<'_, '_> {
                             .font_medium()
                             .text_color(color),
                     )
+                    .map(|el| self.slot.clickable(el))
                     .on_click(self.cx.listener(move |view, _, _, cx| {
                         if let Some(action) = &action {
                             view.plugin_action(
@@ -4387,4 +4400,69 @@ fn render_logs(
                 .min_w_0()
                 .font_family(theme.mono_font_family.clone())
         }))
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::{
+        json, Palette, PluginRenderer, PluginSlot, PluginWidgets, Surface, TetherWindow, View,
+    };
+    use gpui_kit::{
+        px, size, AppContext, Context, Entity, IntoElement, MouseButton, MouseDownEvent,
+        PlatformInput, Render, TestAppContext, VisualTestContext, Window,
+    };
+
+    #[gpui_kit::test]
+    fn clickable_box_claims_mouse_down_only_in_the_header(cx: &mut TestAppContext) {
+        struct Fixture(Entity<TetherWindow>, PluginSlot);
+        impl Render for Fixture {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.0.update(cx, |view, cx| {
+                    let node = serde_json::from_value(json!({
+                        "kind":"box", "width":96, "height":28, "action_id":"toggle",
+                        "children":[{"kind":"text","value":"成员"}]
+                    }))
+                    .unwrap();
+                    PluginRenderer {
+                        plugin: "fixture",
+                        slot: Surface::Slot(self.1),
+                        fixed_main: false,
+                        markdown_workspace: None,
+                        thumbnails: &view.thumbnails,
+                        console: &view.state,
+                        right_panel_triggers: &view.plugins.right_panel_triggers,
+                        popover_triggers: &view.plugins.popover_triggers,
+                        widgets: &mut PluginWidgets::default(),
+                        window,
+                        surface_background: Palette::current(cx).canvas_bg,
+                        cx,
+                        primary_foreground: None,
+                        stretch_width: true,
+                    }
+                    .root(&node)
+                })
+            }
+        }
+        cx.update(gpui_kit::init);
+        for slot in [PluginSlot::MainHeader, PluginSlot::MainView] {
+            let handle = cx.open_window(size(px(400.), px(160.)), |window, cx| {
+                Fixture(
+                    cx.new(|cx| TetherWindow::loading(window, cx, View::Command, false)),
+                    slot,
+                )
+            });
+            let mut visual = VisualTestContext::from_window(handle.into(), cx);
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let position = visual.debug_bounds("plugin-node:box").unwrap().center();
+            let event = MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            };
+            let result = visual
+                .update(|window, cx| window.dispatch_event(PlatformInput::MouseDown(event), cx));
+            assert_eq!(result.default_prevented, slot == PluginSlot::MainHeader);
+        }
+    }
 }

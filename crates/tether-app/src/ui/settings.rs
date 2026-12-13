@@ -13,7 +13,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tether_core::{FollowUpMode, PermissionMode};
+use tether_core::{FollowUpMode, PermissionMode, TitleGenerationConfig};
 
 use crate::{
     icons::AppIcon,
@@ -21,7 +21,9 @@ use crate::{
 };
 
 use super::{
+    model_picker::ModelPicker,
     motion::quiet_button,
+    new_session::DraftOptions,
     palette::{Palette, RADIUS_CONTROL},
     settings_card, status_dot,
     toast::ToastKind,
@@ -132,7 +134,9 @@ impl TetherWindow {
             .child(divider())
             .child(self.motion_settings(window, cx))
             .child(divider())
-            .child(self.notification_settings(window, cx));
+            .child(self.notification_settings(window, cx))
+            .child(divider())
+            .child(self.title_generation_settings(window, cx));
         let runners = settings_card(palette)
             .child(
                 Label::new(SettingsSection::Runners.title())
@@ -226,12 +230,13 @@ impl TetherWindow {
         let palette = Palette::current(cx);
         let slider = super::motion::SegmentSlider::new("permissions", true, window, cx);
         let segments = [
-            (PermissionMode::CliDefault, "跟随 CLI 原生"),
-            (PermissionMode::ReadOnly, "只读"),
-            (PermissionMode::AutoExecute, "自动执行"),
-            (PermissionMode::FullAccess, "完全访问"),
+            PermissionMode::CliDefault,
+            PermissionMode::ReadOnly,
+            PermissionMode::AutoExecute,
+            PermissionMode::FullAccess,
         ]
-        .map(|(mode, label)| {
+        .map(|mode| {
+            let label = permission_label(mode);
             let selected = mode == self.permission_mode;
             let id = serialize_permission_mode(mode);
             segment_button(
@@ -310,6 +315,16 @@ impl TetherWindow {
                 } else {
                     ("不可用", palette.text_secondary)
                 };
+                let path = runner
+                    .binary_path
+                    .as_deref()
+                    .map(display_path)
+                    .filter(|path| !path.is_empty());
+                let subtitle = match (path, runner.detected_models.len()) {
+                    (path, 0) => path,
+                    (Some(path), count) => Some(format!("{path} · {count} 个模型")),
+                    (None, count) => Some(format!("{count} 个模型")),
+                };
                 v_flex()
                     .id(SharedString::from(row_id.clone()))
                     .debug_selector(move || row_id.clone())
@@ -342,19 +357,12 @@ impl TetherWindow {
                                 ),
                             ),
                     )
-                    .children(runner.binary_path.as_ref().map(|path| {
-                        Label::new(display_path(path))
+                    .children(subtitle.map(|text| {
+                        Label::new(text)
                             .truncate()
                             .text_xs()
                             .text_color(palette.text_secondary)
                     }))
-                    .when(runner.available, |el| {
-                        el.child(
-                            Label::new(format!("{} 个模型", runner.detected_models.len()))
-                                .text_xs()
-                                .text_color(palette.text_secondary),
-                        )
-                    })
             }))
     }
 
@@ -373,16 +381,24 @@ impl TetherWindow {
             (
                 "完全磁盘访问权限",
                 permissions.map(|permissions| permissions.disk.label()),
+                permissions.is_some_and(|p| p.disk == DiskAccess::Authorized),
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
             ),
             (
                 "系统通知权限",
                 permissions.map(|permissions| permissions.notifications.label()),
+                #[cfg(target_os = "macos")]
+                permissions.is_some_and(|p| {
+                    p.notifications == crate::notifications::NotificationAccess::Authorized
+                }),
+                #[cfg(not(target_os = "macos"))]
+                false,
                 "x-apple.systempreferences:com.apple.preference.notifications",
             ),
             (
                 "App 管理",
                 Some("允许更新或安装 /Applications/ 中的应用（请在系统设置中确认开启）"),
+                false,
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles",
             ),
         ];
@@ -414,7 +430,7 @@ impl TetherWindow {
             .children(
                 rows.into_iter()
                     .enumerate()
-                    .map(|(index, (label, detail, url))| {
+                    .map(|(index, (label, detail, granted, url))| {
                         h_flex()
                             .id(("settings-system-permission-row", index))
                             .justify_between()
@@ -429,8 +445,11 @@ impl TetherWindow {
                             .child(
                                 Button::new(url)
                                     .debug_selector(move || url.into())
-                                    .ghost()
-                                    .small()
+                                    .when_else(
+                                        granted,
+                                        |button| button.ghost().xsmall(),
+                                        |button| button.outline().small(),
+                                    )
                                     .label("前往设置")
                                     .accessibility_label(format!("前往系统设置管理{label}"))
                                     .disabled(!cfg!(target_os = "macos"))
@@ -596,6 +615,146 @@ impl TetherWindow {
             .child(segmented_control(palette, &slider, segments).flex_shrink_0())
     }
 
+    fn save_title_generation(&mut self, config: TitleGenerationConfig, cx: &mut Context<Self>) {
+        let Some(runtime) = &self.runtime else { return };
+        match runtime.set_title_generation_config(config) {
+            Ok(config) => {
+                self.state.title_generation = config;
+                cx.notify();
+            }
+            Err(error) => self.toast(ToastKind::Warning, format!("保存标题设置失败：{error}"), cx),
+        }
+    }
+
+    fn title_generation_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let palette = Palette::current(cx);
+        let config = &self.state.title_generation;
+        let slider = super::motion::SegmentSlider::new("title-generation", true, window, cx);
+        let segments = [
+            (true, "开启", "title-auto-on"),
+            (false, "关闭", "title-auto-off"),
+        ]
+        .map(|(enabled, label, id)| {
+            let button = Button::new(id)
+                .label(label)
+                .disabled(self.runtime.is_none())
+                .accessibility_label(format!("{label}自动生成会话标题"))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.save_title_generation(
+                        TitleGenerationConfig {
+                            enabled,
+                            ..view.state.title_generation.clone()
+                        },
+                        cx,
+                    );
+                }));
+            segment_button(
+                button,
+                id,
+                enabled == config.enabled,
+                &slider,
+                palette,
+                window,
+                cx,
+            )
+            .debug_selector(move || id.into())
+        });
+        let selection = DraftOptions {
+            runner_id: config.runner_id.clone(),
+            model: config.model.clone(),
+            thinking_level: config.thinking_level.clone(),
+            service_tier: config.service_tier.clone(),
+        };
+        let follows_session = selection == DraftOptions::default();
+        let picker = ModelPicker {
+            key: "title-model-picker".into(),
+            selection,
+            state: self.title_picker.clone(),
+            console: &self.state,
+            allow_runner_switch: true,
+            allow_default: true,
+            disabled: self.runtime.is_none(),
+            full_width: false,
+            placeholder: if config.runner_id.is_some() {
+                "执行器默认模型"
+            } else {
+                "跟随当前会话模型"
+            },
+            composer: None,
+            right_panel_triggers: None,
+            popover_triggers: None,
+        }
+        .render(
+            |view, selection, cx| {
+                view.save_title_generation(
+                    TitleGenerationConfig {
+                        enabled: view.state.title_generation.enabled,
+                        runner_id: selection.runner_id,
+                        model: selection.model,
+                        thinking_level: selection.thinking_level,
+                        service_tier: selection.service_tier,
+                    },
+                    cx,
+                );
+            },
+            window,
+            cx,
+        );
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(160.))
+                            .gap(px(3.))
+                            .child(Label::new("自动生成会话标题").text_sm().font_semibold())
+                            .child(
+                                Label::new(
+                                    "新会话发送首条消息时自动生成标题，不覆盖手动重命名的标题。",
+                                )
+                                .text_xs()
+                                .text_color(palette.text_secondary),
+                            ),
+                    )
+                    .child(segmented_control(palette, &slider, segments).flex_shrink_0()),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Label::new("标题生成模型")
+                            .text_sm()
+                            .font_semibold()
+                            .flex_1()
+                            .min_w(px(96.)),
+                    )
+                    .when(!follows_session, |row| {
+                        row.child(
+                            Button::new("title-model-reset")
+                                .ghost()
+                                .small()
+                                .debug_selector(|| "title-model-reset".into())
+                                .label("跟随当前会话")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.save_title_generation(
+                                        TitleGenerationConfig {
+                                            enabled: view.state.title_generation.enabled,
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
+                    .child(picker),
+            )
+    }
+
     fn notification_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let slider = super::motion::SegmentSlider::new("notifications", true, window, cx);
@@ -740,6 +899,15 @@ fn segment_button(
         cx,
     );
     slider.segment(button, selected)
+}
+
+pub(super) fn permission_label(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::CliDefault => "跟随 CLI 原生",
+        PermissionMode::ReadOnly => "只读",
+        PermissionMode::AutoExecute => "自动执行",
+        PermissionMode::FullAccess => "完全访问",
+    }
 }
 
 fn display_path(path: &Path) -> String {

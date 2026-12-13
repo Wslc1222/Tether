@@ -54,23 +54,29 @@ impl TetherWindow {
                     .disabled(self.plugins.scan == 0 || pending.is_some())
                     .on_click(cx.listener(|view, _, _, cx| view.choose_plugin_archive(cx))),
             )
-            .child(OverlayTrigger::wrap(
-                Button::new("preview-plugin-panel")
-                    .ghost()
-                    .small()
-                    .label(if self.plugin_panel_open {
-                        "关闭右侧面板"
-                    } else {
-                        "预览右侧面板"
-                    })
-                    .toggled(self.plugin_panel_open)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.plugins.panel_plugin = None;
-                        view.set_plugin_panel_open(!view.plugin_panel_open, cx);
-                    }))
-                    .into_any_element(),
-                &self.plugins.right_panel_triggers,
-            ))
+            .when(
+                self.plugin_panel_open || self.plugins.right_panel_target(&self.view).is_some(),
+                |toolbar| {
+                    toolbar.child(OverlayTrigger::wrap(
+                        Button::new("preview-plugin-panel")
+                            .debug_selector(|| "preview-plugin-panel".into())
+                            .ghost()
+                            .small()
+                            .label(if self.plugin_panel_open {
+                                "关闭右侧面板"
+                            } else {
+                                "预览右侧面板"
+                            })
+                            .toggled(self.plugin_panel_open)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.plugins.panel_plugin = None;
+                                view.set_plugin_panel_open(!view.plugin_panel_open, cx);
+                            }))
+                            .into_any_element(),
+                        &self.plugins.right_panel_triggers,
+                    ))
+                },
+            )
             .child(
                 Button::new("open-plugin-dir")
                     .ghost()
@@ -199,22 +205,15 @@ impl TetherWindow {
         let snapshot = &card.snapshot;
         let manifest = &snapshot.manifest;
         let id = manifest.id.clone();
-        let logs_key = SharedString::from(format!("plugin-logs:{id}"));
-        let logs_motion = crate::ui::motion::presence(
-            logs_key.clone(),
-            card.logs_open,
-            cx.theme().motion_tokens().duration_normal,
-            window,
+        let details = window.use_keyed_state(
+            SharedString::from(format!("plugin-details:{id}")),
             cx,
+            |_, _| false,
         );
-        let chevron = crate::ui::motion::chevron(
-            SharedString::from(format!("plugin-logs-chevron:{id}")),
-            card.logs_open,
-            window,
-            cx,
-        );
+        let expanded = *details.read(cx);
         let theme = cx.theme();
         let (status, color, problem) = match &snapshot.state {
+            PluginState::Crashed { message } => ("已崩溃", theme.danger, Some(message)),
             _ if card.frontend_only() => {
                 if snapshot.enabled {
                     ("主视图网页 · 就绪", theme.success, None)
@@ -224,70 +223,76 @@ impl TetherWindow {
             }
             PluginState::Running => ("运行中", theme.success, None),
             PluginState::Stopped => ("已停止", theme.muted_foreground, None),
-            PluginState::Crashed { message } => ("已崩溃", theme.danger, Some(message)),
         };
         let pending = self.plugins.pending.as_ref();
         let operation = PluginOperation::SetEnabled(id.clone(), !snapshot.enabled);
         let label = operation.label();
-        let slots = manifest
-            .slots
-            .iter()
-            .map(|slot| match slot {
-                PluginSlot::LeftSidebar => "左侧栏",
-                PluginSlot::MainView => "主视图",
-                PluginSlot::MainHeader => "主顶栏",
-                PluginSlot::Popover => "浮卡",
-                PluginSlot::RightPanel => "右侧面板",
-                PluginSlot::SettingsSection => "设置",
-                PluginSlot::Modal => "弹窗",
-            })
-            .collect::<Vec<_>>();
-        v_flex()
+        let row = v_flex()
             .id(SharedString::from(id.clone()))
-            .p_4()
-            .gap_2()
+            .p_3()
+            .gap_1()
             .child(
                 h_flex()
-                    .flex_wrap()
                     .justify_between()
-                    .gap_3()
+                    .gap_2()
                     .child(
-                        v_flex()
+                        h_flex()
                             .min_w_0()
-                            .gap_1()
+                            .gap_2()
                             .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .children(manifest.icon.as_deref().and_then(plugin_icon).map(
-                                        |icon| {
-                                            Icon::new(icon)
-                                                .size(px(17.))
-                                                .text_color(Palette::current(cx).text_secondary)
-                                        },
-                                    ))
-                                    .child(
-                                        Label::new(manifest.name.clone()).min_w_0().font_semibold(),
-                                    )
-                                    .child(
-                                        h_flex().gap_1p5().child(status_dot(color)).child(
-                                            Label::new(status)
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground),
-                                        ),
-                                    ),
+                                Icon::new(
+                                    manifest
+                                        .icon
+                                        .as_deref()
+                                        .and_then(plugin_icon)
+                                        .unwrap_or(AppIcon::Blocks),
+                                )
+                                .size(px(17.))
+                                .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                Label::new(manifest.name.clone())
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_semibold(),
                             )
                             .child(
                                 Label::new(format!("v{}", manifest.version))
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .font_features(tabular_numbers())
                                     .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1p5()
+                                    .child(status_dot(color))
+                                    .child(
+                                        Label::new(status)
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground),
+                                    ),
                             ),
                     )
                     .child(
                         h_flex()
-                            .flex_wrap()
+                            .flex_shrink_0()
                             .gap_2()
+                            .child(
+                                Button::new("plugin-details")
+                                    .debug_selector(|| format!("plugin-details:{}", manifest.id))
+                                    .ghost()
+                                    .small()
+                                    .label(if expanded { "收起" } else { "详情" })
+                                    .toggled(expanded)
+                                    .on_click(move |_, _, cx| {
+                                        details.update(cx, |open, cx| {
+                                            *open = !*open;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
                             .child(
                                 Button::new("plugin-lifecycle")
                                     .debug_selector(|| format!("plugin-enabled:{}", manifest.id))
@@ -330,61 +335,113 @@ impl TetherWindow {
                             .build(window, cx)
                     })
             }))
-            .when(!slots.is_empty(), |row| {
-                row.child(
-                    Label::new(format!("槽位 · {}", slots.join("、")))
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
+            .when(problem.is_none(), |row| {
+                row.children(
+                    manifest
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(|text| {
+                            Label::new(text.to_owned())
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .line_clamp(2)
+                        }),
                 )
+            });
+        if !expanded {
+            return row;
+        }
+
+        let logs_key = SharedString::from(format!("plugin-logs:{id}"));
+        let logs_motion = crate::ui::motion::presence(
+            logs_key.clone(),
+            card.logs_open,
+            cx.theme().motion_tokens().duration_normal,
+            window,
+            cx,
+        );
+        let chevron = crate::ui::motion::chevron(
+            SharedString::from(format!("plugin-logs-chevron:{id}")),
+            card.logs_open,
+            window,
+            cx,
+        );
+        let theme = cx.theme();
+        let slots = manifest
+            .slots
+            .iter()
+            .map(|slot| match slot {
+                PluginSlot::LeftSidebar => "左侧栏",
+                PluginSlot::MainView => "主视图",
+                PluginSlot::MainHeader => "主顶栏",
+                PluginSlot::Popover => "浮卡",
+                PluginSlot::RightPanel => "右侧面板",
+                PluginSlot::SettingsSection => "设置",
+                PluginSlot::Modal => "弹窗",
             })
-            .child(
-                Label::new(format!(
-                    "执行器 {} · 大脑 {} · MCP {}",
-                    manifest.runners.len(),
-                    manifest.brains.len(),
-                    if manifest.mcp.is_some() {
-                        "已声明"
-                    } else {
-                        "无"
-                    }
-                ))
-                .text_xs()
-                .font_features(tabular_numbers())
-                .text_color(theme.muted_foreground),
+            .collect::<Vec<_>>();
+        let mut capabilities = Vec::new();
+        if !manifest.runners.is_empty() {
+            capabilities.push(format!("执行器 {}", manifest.runners.len()));
+        }
+        if !manifest.brains.is_empty() {
+            capabilities.push(format!("大脑 {}", manifest.brains.len()));
+        }
+        if manifest.mcp.is_some() {
+            capabilities.push("MCP 已声明".into());
+        }
+        row.when(!slots.is_empty(), |row| {
+            row.child(
+                Label::new(format!("槽位 · {}", slots.join("、")))
+                    .text_xs()
+                    .text_color(theme.muted_foreground),
             )
-            .child(
-                v_flex()
-                    .items_start()
-                    .gap_2()
-                    .child(
-                        Button::new("plugin-logs-toggle")
-                            .ghost()
-                            .small()
-                            .accessibility_label("最近日志")
-                            .child(chevron.size(px(13.)))
-                            .child(Label::new("最近日志").text_sm())
-                            .toggled(card.logs_open)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if let Some(card) = view.plugins.cards.get_mut(&id) {
-                                    card.logs_open = !card.logs_open;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .when(logs_motion.should_render(), |logs| {
-                        logs.child(crate::ui::motion::reveal(
-                            logs_key,
-                            logs_motion.progress,
-                            render_logs(
-                                "plugin-logs",
-                                snapshot.logs.iter().rev().map(|entry| {
-                                    format!("[{}] {}", entry.level, entry.message).into()
-                                }),
-                                cx,
-                            ),
-                        ))
-                    }),
+        })
+        .when(!capabilities.is_empty(), |row| {
+            row.child(
+                Label::new(capabilities.join(" · "))
+                    .text_xs()
+                    .font_features(tabular_numbers())
+                    .text_color(theme.muted_foreground),
             )
+        })
+        .child(
+            v_flex()
+                .items_start()
+                .gap_2()
+                .child(
+                    Button::new("plugin-logs-toggle")
+                        .ghost()
+                        .small()
+                        .accessibility_label("最近日志")
+                        .child(chevron.size(px(13.)))
+                        .child(Label::new("最近日志").text_sm())
+                        .toggled(card.logs_open)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(card) = view.plugins.cards.get_mut(&id) {
+                                card.logs_open = !card.logs_open;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .when(logs_motion.should_render(), |logs| {
+                    logs.child(crate::ui::motion::reveal(
+                        logs_key,
+                        logs_motion.progress,
+                        render_logs(
+                            "plugin-logs",
+                            snapshot
+                                .logs
+                                .iter()
+                                .rev()
+                                .map(|entry| format!("[{}] {}", entry.level, entry.message).into()),
+                            cx,
+                        ),
+                    ))
+                }),
+        )
     }
 
     fn choose_plugin_archive(&mut self, cx: &mut Context<Self>) {

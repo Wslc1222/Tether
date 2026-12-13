@@ -472,6 +472,11 @@ mod macos {
                 view.toggle_web_sessions(cx);
                 assert!(view.session_list_visible());
 
+                view.show_view(View::Plugins, window, cx);
+                assert!(!view.session_list_visible());
+                assert!(view.locate_active_session(cx));
+                assert_eq!(view.view, View::Plugins);
+                assert!(view.session_list_visible());
                 assert_eq!(view.state.active().unwrap().session.id, initial_session.id);
                 view.select_session(&session.id, window, cx);
                 assert_eq!(view.view, View::Command);
@@ -669,6 +674,39 @@ fn settings_anchors_align_cards_and_permissions_sync_both_ways(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn plugin_management_hides_out_of_scope_preview_and_toggles_details(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::texts;
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(1000.), px(800.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Plugins, false);
+        view.load_test_right_panel(window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    for (step, expanded) in [false, true, false].into_iter().enumerate() {
+        if step > 0 {
+            let toggle = visual.debug_bounds("plugin-details:panel").unwrap();
+            visual.simulate_click(toggle.center(), Default::default());
+        }
+        visual.update(|window, cx| {
+            gpui_kit::base::test_support::begin_frame(window);
+            window.draw(cx).clear(cx);
+            let visible = texts(window);
+            let has = |label: &str| {
+                visible
+                    .iter()
+                    .any(|entry| entry.visible() && entry.text() == label)
+            };
+            assert!(has("测试面板"));
+            assert_eq!(has("槽位 · 右侧面板"), expanded);
+            assert_eq!(has("最近日志"), expanded);
+            assert!(!has("执行器 0 · 大脑 0 · MCP 无"));
+        });
+        assert!(visual.debug_bounds("preview-plugin-panel").is_none());
+    }
+}
+
+#[gpui_kit::test]
 fn settings_sections_render_runner_rows_with_a_matching_accessibility_tree(
     cx: &mut TestAppContext,
 ) {
@@ -686,6 +724,7 @@ fn settings_sections_render_runner_rows_with_a_matching_accessibility_tree(
                 id: format!("test-runner-{index}"),
                 display_name: name.into(),
                 available: index == 0,
+                binary_path: (index == 0).then(|| "/bin/test-runner".into()),
                 detected_models: vec!["test-model".into()],
                 ..Default::default()
             })
@@ -707,7 +746,11 @@ fn settings_sections_render_runner_rows_with_a_matching_accessibility_tree(
     }
     visual.update(|window, _| {
         let visible = texts(window);
-        for text in names.into_iter().chain(["可用", "不可用", "1 个模型"]) {
+        for text in
+            names
+                .into_iter()
+                .chain(["可用", "不可用", "/bin/test-runner · 1 个模型", "1 个模型"])
+        {
             assert!(
                 visible
                     .iter()
@@ -730,4 +773,88 @@ fn settings_sections_render_runner_rows_with_a_matching_accessibility_tree(
             }
         }
     });
+}
+
+#[gpui_kit::test]
+fn title_settings_follow_runtime_updates_and_save_picker_choices(cx: &mut TestAppContext) {
+    use crate::state::ConsoleState;
+    use gpui_kit::base::test_support::texts;
+    use std::sync::Arc;
+    use tether_core::{RunnerInfo, SqliteStore, TetherRuntime, TitleGenerationConfig};
+
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let enabled = TitleGenerationConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    runtime
+        .set_title_generation_config(enabled.clone())
+        .unwrap();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(1024.), px(800.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Settings, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        assert_eq!(view.state.title_generation, enabled);
+        let mut info = RunnerInfo {
+            id: "test".into(),
+            display_name: "测试执行器".into(),
+            available: true,
+            detected_models: vec!["light".into()],
+            thinking_levels: vec!["low".into(), "high".into()],
+            ..Default::default()
+        };
+        super::new_session::tests::add_test_speed_tiers(&mut info);
+        view.state.runners = vec![info];
+        view.runtime = Some(runtime.clone());
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let click = |visual: &mut VisualTestContext, selector| {
+        let target = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("找不到 {selector}"));
+        visual.simulate_click(target.center(), Default::default());
+    };
+    visual.update(|window, _| {
+        for label in ["自动生成会话标题", "标题生成模型", "跟随当前会话模型"]
+        {
+            assert!(
+                texts(window)
+                    .iter()
+                    .any(|text| text.visible() && text.text() == label),
+                "{label}"
+            );
+        }
+    });
+    click(&mut visual, "title-auto-off");
+    assert_eq!(
+        runtime.title_generation_config(),
+        TitleGenerationConfig::default()
+    );
+    click(&mut visual, "title-auto-on");
+    click(&mut visual, "model-picker");
+    click(&mut visual, "model-picker-model:light");
+    click(&mut visual, "model-picker");
+    click(&mut visual, "model-picker-speed:priority");
+    click(&mut visual, "model-picker-thinking:high");
+    let chosen = runtime.title_generation_config();
+    assert!(chosen.enabled);
+    assert_eq!(chosen.runner_id.as_deref(), Some("test"));
+    assert_eq!(chosen.model.as_deref(), Some("light"));
+    assert_eq!(chosen.thinking_level.as_deref(), Some("high"));
+    assert_eq!(chosen.service_tier.as_deref(), Some("priority"));
+    click(&mut visual, "title-model-reset");
+    assert_eq!(runtime.title_generation_config(), enabled);
+    assert!(visual.debug_bounds("title-model-reset").is_none());
+
+    let events = runtime.subscribe();
+    runtime.set_title_generation_config(chosen.clone()).unwrap();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.sync_events(events.try_iter(), window, cx);
+            assert_eq!(view.state.title_generation, chosen);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("title-model-reset").is_some());
 }

@@ -110,7 +110,7 @@ class AgentGroupPlugin:
         self.current_limit = PAGE_SIZE
         self.current_byte_capped = False
         self.oldest_displayed = None
-        self.displayed = set()
+        self.displayed = {}
         self.view_mode = "all"
         self.member_filter = None
         self.expanded_messages = set()
@@ -243,6 +243,26 @@ class AgentGroupPlugin:
 
     def session_tags_changed(self):
         self.session_tags_dirty = True
+
+    def generate_topic_title(self, group_id, topic_id, text):
+        # 宿主异步生成，回包和手动重命名在同一事件循环中串行处理。
+        def generated(ok, result, _error):
+            title = result.get("title") if ok and isinstance(result, dict) else None
+            if not isinstance(title, str) or not title.strip():
+                return
+            if self.store.apply_generated_title(group_id, topic_id, title.strip()):
+                self.session_tags_changed()
+                self.needs_render = True
+                if group_id == self.group_id:
+                    self.dirty_slots.add("main_header")
+
+        def configured(ok, result, _error):
+            if ok and isinstance(result, dict) and result.get("enabled") is True:
+                self.rpc("core.generate_session_title", {
+                    "text": text, "apply": False, "max_chars": 20,
+                }, generated)
+
+        self.rpc("core.get_title_generation_config", {}, configured)
 
     def sync_session_tags(self):
         self.session_tags_dirty = False
@@ -506,7 +526,12 @@ class AgentGroupPlugin:
                 )
 
             visible = {message["id"]: message for message in (*messages, *pinned_streaming)}
-            self.displayed = set(visible)
+            # 流式补丁沿用整页渲染的相邻关系，置顶回复区单独计算。
+            self.displayed = {
+                message["id"]: section[index - 1]["id"] if index else None
+                for section in (messages, pinned_streaming)
+                for index, message in enumerate(section)
+            }
             references = {
                 reply_id: visible.get(reply_id) or self.store.get_message(reply_id)
                 for reply_id in {message["reply_to_msg_id"] for message in visible.values()} - {None}
@@ -561,7 +586,7 @@ class AgentGroupPlugin:
                 earlier_count=earlier_count, has_later=self.before_id is not None,
                 reading_revision=self.reading_revision,
                 executions=executions,
-                topics=topics, topic_states=topic_states, earlier_message=earlier_message, hidden_replies=hidden_replies,
+                topic_states=topic_states, earlier_message=earlier_message, hidden_replies=hidden_replies,
                 view_mode=self.view_mode, member_filter=self.member_filter, activity=activity, queue_items=queue_items,
                 pinned_streaming=[self.display_message(message) for message in pinned_streaming],
             )
@@ -582,7 +607,7 @@ class AgentGroupPlugin:
             root = ui.build_main_header(
                 group, members,
                 workspace_name=self.workspaces.get(group["workspace_id"], {}).get("name", "") if group else "",
-                active=bool(topic_states.get(topic_id, (None, False))[0]),
+                topics=topics, topic_states=topic_states,
                 active_count=sum(
                     state["status"] in {"running", "waiting"} and state["status_hint"] != "排队中"
                     for state in member_states.values()
@@ -734,6 +759,7 @@ class AgentGroupPlugin:
                 card = ui.build_message_card(
                     self.display_message(message), member, quoted, state,
                     expanded=message_id in self.expanded_messages,
+                    previous_id=self.displayed.get(message_id),
                 )
                 self.send_render("ui.render_patch", {"slot": "main_view", "key": card["key"], "node": card})
 
@@ -1257,10 +1283,15 @@ class AgentGroupPlugin:
         elif self.group_id and payload.get("group_id", self.group_id) == self.group_id:
             group_id = self.group_id
             topic_id = self.topic_id
-            if action == "select_topic":
-                self.select_group(group_id, payload["topic_id"])
-                return
-            if payload.get("topic_id", topic_id) != topic_id:
+            if action in {"select_topic", "rename_topic", "archive_topic"}:
+                topic_id = payload.get("topic_id", payload.get("id", topic_id))
+                topic = self.store.get_topic(topic_id)
+                if not topic or topic["group_id"] != group_id or topic["status"] != "active":
+                    return
+                if action == "select_topic":
+                    self.select_group(group_id, topic_id)
+                    return
+            elif payload.get("topic_id", topic_id) != topic_id:
                 return
             if action == "toggle_right_panel":
                 self.set_right_panel(not self.right_panel_visible)
@@ -1268,9 +1299,10 @@ class AgentGroupPlugin:
                 result = self.orchestrator.start_new_topic(group_id)
                 self.select_group(group_id, result["topic_id"])
             elif action == "rename_topic":
-                topic = self.store.get_topic(topic_id)
-
                 def rename(values):
+                    target = self.store.get_topic(topic_id)
+                    if not target or target["group_id"] != group_id or target["status"] != "active":
+                        return
                     self.store.update_topic(topic_id, title=values["title"])
                     self.sync_session_tags()
                     self.group_changed(group_id)

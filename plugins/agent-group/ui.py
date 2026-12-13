@@ -147,16 +147,18 @@ def build_left_sidebar(groups, workspaces, selected_group_id, active_group_ids, 
         "children": [
             _row([
                 _text("群聊", "label"),
-                _button("新建群聊", "new_group", icon="plus", tone="ghost", size="xs"),
+                _row([
+                    _button(f"成员模版 ({template_count})", "open_member_templates",
+                            icon="layers", tone="ghost", size="xs"),
+                    _button("新建群聊", "new_group", icon="plus", tone="ghost", size="xs"),
+                ], gap="xs", wrap=False),
             ], key="sidebar-header", justify="between", wrap=False),
-            _button(f"成员模版 ({template_count})", "open_member_templates", icon="layers",
-                    icon_only=False, tone="ghost", size="xs", full_width=True),
             *sections,
         ],
     }
 
 
-def build_message_card(message, member=None, reply_to=None, member_state=None, *, expanded=False):
+def build_message_card(message, member=None, reply_to=None, member_state=None, *, expanded=False, previous_id=None):
     message_id = message["id"]
     sender_type = message["sender_type"]
     card = {"kind": "chat_message", "key": f"msg-{message_id}"}
@@ -180,18 +182,20 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
     )
     quoted_id = message["reply_to_msg_id"]
     directions = []
+    prefix = f"{sender} " if sender_type == "user" else ""
     if mentions := message["mentions"]:
         targets = "全体成员" if "all" in mentions else _preview(
             "、".join(mentions[:3]) + ("…" if len(mentions) > 3 else ""), 66,
         )
-        directions.append(f"{sender} → {targets}")
+        directions.append(f"{prefix}→ {targets}")
     if quoted_id:
         origin = reply_to["sender_name"] if reply_to else f"消息 #{quoted_id}"
-        directions.append(f"{sender} ↩ {origin}")
-        quote = _message_preview(reply_to) if reply_to else f"消息 #{quoted_id}"
-        if reply_to and reply_to["sender_type"] != "user":
-            quote = f"{origin} · {quote}"
-        card["reply_to"] = {"label": quote}
+        directions.append(f"{prefix}↩ {origin}")
+        if quoted_id != previous_id:
+            quote = _message_preview(reply_to) if reply_to else origin
+            if reply_to and reply_to["sender_type"] != "user":
+                quote = f"{origin} · {quote}"
+            card["reply_to"] = {"label": quote}
     if directions:
         card["directions"] = directions
 
@@ -385,6 +389,7 @@ def _build_message_list(
             references.get(message["reply_to_msg_id"]),
             member_states.get(execution_key(sender_id, message.get("instance_slot"))),
             expanded=message["id"] in expanded_messages,
+            previous_id=all_messages[index - 1]["id"] if index and index != len(messages) else None,
         ))
         previous_is_ai = is_ai
         previous_date = message_date
@@ -553,7 +558,7 @@ def _build_filter_bar(group_payload, members, activity, view_mode, member_filter
                     f"查看 {name} 的原会话", "open_session", payload={"session_id": session_id},
                     icon="external-link", tone="ghost", size="xs",
                 ))
-            if status in {"running", "waiting"}:
+            if status == "running" and hint != "停止中":
                 actions.append(_button(
                     f"停止 {name}", "stop_member", payload=target, icon="square", tone="danger", size="xs",
                 ))
@@ -589,7 +594,7 @@ def build_composer_send_actions(group, recipient_busy, follow_up_mode):
 
 
 def build_main_header(
-    group, members=(), *, workspace_name="", active=False, active_count=0, popover_visible=False,
+    group, members=(), *, workspace_name="", topics=(), topic_states=None, active_count=0, popover_visible=False,
 ):
     root = {
         "kind": "box", "key": "group-header", "direction": "row", "align": "center",
@@ -611,34 +616,65 @@ def build_main_header(
             for index, member in enumerate(members[:3])
         ], gap="none", wrap=False))
     overview.append(_text(f"{len(members)} 成员", "caption", "muted", truncate=True))
-    header_left = _row([
-        _text(group["name"], "title", truncate=True),
-        {"kind": "badge", "label": workspace_name or "工作区已移除",
-         "tone": "muted", "icon": "folder-closed"},
-    ], grow=True, wrap=False)
+    title = {
+        "kind": "box", "key": "group-title", "max_width": 152, "fit_content": True,
+        "tooltip": f"{group['name']} · {workspace_name or '工作区已移除'}",
+        "children": [_text(group["name"], "title", truncate=True)],
+    }
+    topic_states = topic_states or {}
+    items = []
+    for topic in topics:
+        topic_id = topic["id"]
+        tone, _ = topic_states.get(topic_id, (None, False))
+        status = {"warning": "待审批或待回答", "info": "运行中"}.get(tone)
+        selected = topic_id == group["topic_id"]
+        unread = 0 if selected else topic["unread_count"]
+        tooltip = " · ".join(filter(None, (
+            topic["title"], status, f"{unread} 条未读" if unread else None,
+            "双击重命名" if selected else None,
+        )))
+        item = {
+            "id": topic_id, "label": topic["title"], "tooltip": tooltip,
+            "closable": True, "close_icon": "close", "close_tooltip": "归档话题",
+            "payload": {"group_id": group["id"], "topic_id": topic_id},
+        }
+        if tone:
+            item.update(dot_tone=tone, dot_pulse=tone == "info")
+        if unread:
+            item.update(badge=str(unread), badge_tone="danger")
+        items.append(item)
+    tabs = {
+        "kind": "tab_strip", "key": "topic-tabs", "grow": True, "items": items,
+        "active_id": group["topic_id"], "select_action_id": "select_topic",
+        "close_action_id": "archive_topic", "rename_action_id": "rename_topic",
+        "add_action_id": "new_topic", "add_tooltip": "新建并行话题", "add_payload": group_payload,
+    }
     header_right = [_button(
-        "历史话题", "open_history", payload=group_payload, icon="history", tone="ghost", size="xs",
-    ), quota_button]
-    if active:
+        "历史话题", "open_history", payload=group_payload, icon="clock", tone="ghost", size="xs",
+    )]
+    if topic_states.get(group["topic_id"], (None, False))[0]:
         overview.append({"kind": "dot", "tone": "info", "size": 6, "pulse": True})
         header_right.append(_button(
             "停止话题" if active_count >= 2 else "停止", "stop_group", payload=group_payload,
             icon="square", icon_only=active_count < 2, tone="danger", size="xs",
         ))
+    header_right.append(quota_button)
     header_right.append({
         "kind": "box", "key": "member-overview", "direction": "row",
         "align": "center", "gap": "xs", "surface": "inset", "radius": "full", "padding_x": "sm", "padding_y": "xs",
         "action_id": "toggle_right_panel", "payload": group_payload, "right_panel_trigger": True,
         "children": overview,
     })
-    return {**root, "children": [header_left, _row(header_right, gap="xs", wrap=False)]}
+    return {**root, "children": [
+        title, {"kind": "divider", "orientation": "vertical"}, tabs, _row(header_right, gap="xs", wrap=False),
+    ]}
 
 
 def build_main_view(
     group, members=(), messages=(), *, member_states=None,
     controls=(), composer_revision=0, composer_initial_value="", reply_to=None,
     referenced_messages=None, expanded_messages=(), earlier_count=0, has_later=False, active_control_index=0,
-    executions=None, topics=(), topic_states=None, earlier_message=None, reading_revision=0,
+    executions=None, topic_states=None, earlier_message=None, reading_revision=0,
     view_mode="all", member_filter=None, hidden_replies=0, activity=(), pinned_streaming=(), queue_items=(),
     recipient_name=None, reply_target=False, recipient_busy=False, follow_up_mode="steer",
 ):
@@ -816,44 +852,7 @@ def build_main_view(
         composer["completions"] = [{"trigger": "@", "title": "提及群成员", "items": items}]
 
     topic_states = topic_states or {}
-    tabs = []
-    for topic in topics:
-        topic_id, title = topic["id"], topic["title"]
-        selected = topic_id == group["topic_id"]
-        payload = {**group_payload, "topic_id": topic_id}
-        tone, _ = topic_states.get(topic_id, (None, False))
-        status = {"warning": "待审批或待回答", "info": "运行中"}.get(tone)
-        unread = topic["unread_count"] if not selected else 0
-        tooltip = " · ".join(filter(None, (title, status, f"{unread} 条未读" if unread else None)))
-        contents = []
-        if tone:
-            contents.append({"kind": "dot", "tone": tone, "size": 6, "pulse": tone == "info"})
-        contents.append(_button(
-            _preview(title, 18), "select_topic", payload=payload, tooltip=tooltip,
-            tone="secondary" if selected else "ghost", icon_only=False, size="xs",
-        ))
-        if unread:
-            contents.append({"kind": "badge", "label": str(unread), "tone": "danger"})
-        if selected:
-            contents.extend([
-                _button("重命名话题", "rename_topic", payload=payload, icon="pencil", tone="ghost", size="xs"),
-                _button("归档话题", "archive_topic", payload=payload, icon="archive", tone="ghost", size="xs"),
-            ])
-        tabs.append({
-            "kind": "box", "key": f"topic-tab-{topic_id}", "direction": "row",
-            "align": "center", "fit_content": True, "wrap": False, "gap": "xs", "padding_x": "xs",
-            "min_width": 148 if selected else 100,
-            "radius": "sm", **({"surface": "inset"} if selected else {}), "children": contents,
-        })
-    children = [{
-        "kind": "box", "key": "topic-tab-bar", "direction": "row", "align": "center",
-        "padding_x": "sm", "padding_y": "xs", "gap": "sm", "wrap": False,
-        "children": [
-            {"kind": "scroll", "key": "topic-tabs", "direction": "horizontal", "grow": True,
-             "children": tabs},
-            _button("新建并行话题", "new_topic", payload=group_payload, icon="plus", tone="ghost", size="xs"),
-        ],
-    }, {"kind": "divider"}]
+    children = []
     if sum(writable for _, writable in topic_states.values()) >= 2:
         children.append({
             "kind": "box", "key": "topic-workspace-conflict", "padding_x": "md", "padding_y": "xs",

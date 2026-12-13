@@ -1203,3 +1203,52 @@ fn maps_thread_usage_and_account_notifications_before_thread_start() {
         Some(3)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn ephemeral_exec_reads_only_the_last_message_and_removes_output_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let binary = super::super::executable(
+        directory.path(),
+        "codex",
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > args
+while [ "$1" != "-o" ]; do shift; done
+printf '%s' "$2" > path
+cat > prompt
+printf '%s' "$TEST_MARK" > "$2"
+echo "unrelated stdout"
+"#,
+    );
+    let request = super::super::completion_request(directory.path());
+    let result =
+        complete_text_with_binary(&binary, request.clone(), &CancellationToken::default()).unwrap();
+    assert_eq!(result.text, "ok");
+    assert_eq!(result.model, request.model);
+    let read = |file| fs::read_to_string(directory.path().join(file)).unwrap();
+    assert_eq!(read("prompt"), request.prompt);
+    let path = read("path");
+    assert!(!Path::new(&path).exists());
+    assert_eq!(
+        read("args").lines().collect::<Vec<_>>(),
+        [
+            "exec",
+            "--ephemeral",
+            "--sandbox",
+            "read-only",
+            "--skip-git-repo-check",
+            "--color",
+            "never",
+            "--model",
+            "test-model",
+            "-c",
+            r#"model_reasoning_effort="low""#,
+            "-c",
+            r#"service_tier="priority""#,
+            "-o",
+            &path,
+            "-",
+        ]
+    );
+}

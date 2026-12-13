@@ -319,6 +319,7 @@ fn sidebar_session(id: &str, workspace: &str, title: &str) -> Session {
         title: title.into(),
         workspace_id: workspace.into(),
         runner_id: "test-runner".into(),
+        title_customized: false,
         has_brain_prompt: false,
         origin: SessionOrigin::Local,
         status: SessionStatus::Completed,
@@ -606,12 +607,29 @@ fn session_badges_keep_the_brain_to_runner_chain_in_the_header_and_reveal_sideba
         (
             visual.debug_bounds(sidebar_icons).unwrap(),
             visual.debug_bounds(sidebar_title).unwrap(),
-            visual.debug_bounds("session-metadata").unwrap().size.width,
+            visual
+                .debug_bounds("session-metadata")
+                .map(|bounds| bounds.size.width),
         )
     };
     let (icons, title, metadata_width) = bounds(&mut visual);
     assert_eq!(icons.size.width, px(13.5));
-    assert_eq!(metadata_width, px(29.5));
+    assert_eq!(metadata_width, None);
+    assert!(visual.debug_bounds("session-permission").is_none());
+    handle
+        .update(&mut visual, |view, _, cx| {
+            view.state.active_mut().unwrap().session.permission_mode =
+                Some(tether_core::PermissionMode::CliDefault);
+            cx.notify();
+        })
+        .unwrap();
+    assert_eq!(bounds(&mut visual).2, None);
+    assert!(visual.debug_bounds("session-permission").is_some());
+    visual.update(|window, _| {
+        assert!(texts(window)
+            .iter()
+            .any(|entry| entry.visible() && entry.text() == "跟随 CLI 原生"))
+    });
     assert!(visual.debug_bounds(sidebar_brain).is_none());
     assert!(visual.debug_bounds("session-source-arrow").is_none());
 
@@ -643,7 +661,9 @@ fn session_badges_keep_the_brain_to_runner_chain_in_the_header_and_reveal_sideba
     assert_eq!(brain_title, title);
     assert!(visual.debug_bounds(sidebar_brain).is_none());
     assert!(visual.debug_bounds("session-source-arrow").is_some());
-    assert!(metadata_width > px(49.));
+    assert!(visual.debug_bounds("session-permission").is_some());
+    let brain_width = metadata_width.unwrap();
+    assert!(brain_width > px(49.));
     visual.simulate_mouse_move(brain_title.center(), None, Default::default());
     let (_, hovered_title, _) = bounds(&mut visual);
     let brain = visual.debug_bounds(sidebar_brain).unwrap();
@@ -682,7 +702,7 @@ fn session_badges_keep_the_brain_to_runner_chain_in_the_header_and_reveal_sideba
         .unwrap();
     let (sidebar_bounds, _, metadata_width) = bounds(&mut visual);
     assert_eq!(sidebar_bounds, icons);
-    assert!(metadata_width > px(49.) && metadata_width <= px(220.));
+    assert_eq!(metadata_width, Some(brain_width));
     assert!(visual.debug_bounds("session-source-arrow").is_some());
 }
 
@@ -710,6 +730,7 @@ fn sidebar_workspace_spacing_and_session_content_are_consistent(cx: &mut TestApp
                 title: "侧栏会话标题".into(),
                 workspace_id: workspace_id.into(),
                 runner_id: "test-runner".into(),
+                title_customized: false,
                 has_brain_prompt: false,
                 origin: SessionOrigin::Local,
                 status: SessionStatus::Completed,
@@ -807,6 +828,7 @@ fn sidebar_session_actions_copy_ids_and_restore_composer(cx: &mut TestAppContext
                 title: "侧栏会话标题".repeat(6),
                 workspace_id: "work".into(),
                 runner_id: "test-runner".into(),
+                title_customized: false,
                 has_brain_prompt: false,
                 origin: SessionOrigin::Local,
                 status: SessionStatus::Completed,
@@ -2498,6 +2520,7 @@ fn timeline_discloses_brain_prompts_and_mixed_process_items_independently(cx: &m
         title: "会话".into(),
         workspace_id: workspace.id,
         runner_id: "test-runner".into(),
+        title_customized: false,
         has_brain_prompt: true,
         origin: SessionOrigin::Brain {
             brain_id: "test-brain".into(),
@@ -2688,6 +2711,7 @@ fn minimap_test_runtime(sessions: &[(&str, i64)]) -> Arc<TetherRuntime> {
                 title: id.into(),
                 workspace_id: workspace.id.clone(),
                 runner_id: "test-runner".into(),
+                title_customized: false,
                 has_brain_prompt: turns > 1 || matches!(id, "long-one" | "long-image"),
                 origin: SessionOrigin::Local,
                 status: SessionStatus::Completed,
@@ -3593,6 +3617,7 @@ fn brain_web_clears_sidebar_session_highlight_until_returning_to_command(cx: &mu
             workspace_id: "work".into(),
             title: "当前会话".into(),
             runner_id: "test-runner".into(),
+            title_customized: false,
             has_brain_prompt: false,
             origin: SessionOrigin::Local,
             status: SessionStatus::Completed,
@@ -3653,6 +3678,7 @@ fn session_indicator_rules_cover_all_four_states_mutually_exclusively() {
         workspace_id: "work".into(),
         title: id.into(),
         runner_id: "test-runner".into(),
+        title_customized: false,
         has_brain_prompt: false,
         origin: SessionOrigin::Local,
         status,
@@ -3786,6 +3812,7 @@ fn sidebar_session_rows_render_single_status_dot_for_running_failed_and_complete
                 workspace_id: "work".into(),
                 title: id.into(),
                 runner_id: "test-runner".into(),
+                title_customized: false,
                 has_brain_prompt: false,
                 origin: SessionOrigin::Local,
                 status,
@@ -4085,5 +4112,129 @@ fn leaving_command_releases_visible_thumbnails_into_the_offscreen_lru(cx: &mut T
                 assert!(evicted > 0, "{target:?} 没有淘汰超出预算的缩略图");
             })
             .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn sidebar_title_generation_reports_success_empty_content_conflicts_and_deletion(
+    cx: &mut TestAppContext,
+) {
+    struct EditingRunner {
+        runtime: std::sync::Weak<TetherRuntime>,
+        delete: bool,
+    }
+
+    impl AgentRunner for EditingRunner {
+        fn id(&self) -> &'static str {
+            "test-runner"
+        }
+
+        fn detect(&self) -> RunnerInfo {
+            RunnerInfo {
+                id: self.id().into(),
+                available: true,
+                ..Default::default()
+            }
+        }
+
+        fn run(
+            &self,
+            _: RunnerRequest,
+            _: &CancellationToken,
+            _: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+        ) -> Result<RunnerOutcome, RunnerError> {
+            let runtime = self.runtime.upgrade().unwrap();
+            if self.delete {
+                runtime.delete_session("target").unwrap();
+            } else {
+                runtime
+                    .update_session(
+                        "target",
+                        tether_core::SessionUpdate {
+                            title: Some("新手动标题".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
+            Ok(RunnerOutcome::Completed {
+                summary: "过期标题".into(),
+                changed_files: Vec::new(),
+            })
+        }
+
+        fn terminal_handoff_command(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    let runtime = minimap_test_runtime(&[("empty", 0), ("target", 1)]);
+    let (send, calls) = mpsc::channel();
+    runtime.register_runner(Arc::new(TestRunner(send)));
+    let events = runtime.subscribe();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(900.), px(680.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime.clone());
+        view.focus_composer(window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let generate = |visual: &mut VisualTestContext, selector| {
+        let pos = visual.debug_bounds(selector).unwrap().center();
+        visual.simulate_mouse_down(pos, MouseButton::Right, Default::default());
+        visual.simulate_mouse_up(pos, MouseButton::Right, Default::default());
+        let target = visual.update(|window, _| {
+            snapshots(window)
+                .into_iter()
+                .find(|item| item.visible() && item.label() == Some("生成标题"))
+                .unwrap()
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(target, Default::default());
+        visual.run_until_parked();
+    };
+    generate(&mut visual, "session-row:target");
+    let request = calls.try_recv().unwrap();
+    assert!(request.prompt.contains("第 1 轮指令"));
+    assert!(visual.update(|window, _| snapshots(window)
+        .iter()
+        .any(|item| item.label() == Some("已更新标题：完成，关闭提示"))));
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.sync_events(events.try_iter(), window, cx);
+            assert!(view.generating_titles.is_empty());
+            assert_eq!(view.state.active().unwrap().session.id, "empty");
+            let updated = view
+                .state
+                .sessions
+                .iter()
+                .find(|row| row.session.id == "target")
+                .unwrap();
+            assert_eq!(updated.session.title, "完成");
+            assert!(!updated.session.title_customized);
+        })
+        .unwrap();
+    generate(&mut visual, "session-row:empty");
+    assert!(calls.try_recv().is_err());
+    assert!(visual.update(|window, _| snapshots(window)
+        .iter()
+        .any(|item| item.label() == Some("会话还没有可用于生成标题的消息，关闭提示"))));
+
+    // 暂不消费运行时事件，确认提示依据实际存储状态而非侧栏缓存。
+    for (delete, message) in [
+        (false, "标题已在生成期间更新，已保留当前标题，关闭提示"),
+        (true, "会话已删除，未更新标题，关闭提示"),
+    ] {
+        runtime.register_runner(Arc::new(EditingRunner {
+            runtime: Arc::downgrade(&runtime),
+            delete,
+        }));
+        generate(&mut visual, "session-row:target");
+        assert!(visual.update(|window, _| snapshots(window)
+            .iter()
+            .any(|item| item.label() == Some(message))));
     }
 }

@@ -58,6 +58,8 @@ pub fn run() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(820.), px(540.))),
+                    // 透明标题栏中的控件需要先于 AppKit 收到完整的鼠标连击序列。
+                    app_owns_titlebar_drag: cfg!(target_os = "macos"),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Tether".into()),
                         appears_transparent: cfg!(target_os = "macos"),
@@ -70,12 +72,76 @@ pub fn run() {
                 |window, cx| {
                     palette::sync(window, cx);
                     window.observe_window_appearance(palette::sync).detach();
-                    cx.new(|cx| TetherWindow::new(window, cx, notifications, notification_actions))
+                    let content = cx.new(|cx| {
+                        TetherWindow::new(window, cx, notifications, notification_actions)
+                    });
+                    #[cfg(target_os = "macos")]
+                    let content = cx.new(|_| MacWindowChrome {
+                        content,
+                        gesture: TitlebarGesture::default(),
+                    });
+                    content
                 },
             )
             .expect("无法打开 Tether 窗口");
             cx.activate(true);
         });
+}
+
+#[cfg(target_os = "macos")]
+struct MacWindowChrome {
+    content: Entity<TetherWindow>,
+    gesture: TitlebarGesture,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct TitlebarGesture {
+    draggable: bool,
+    first_press_blank: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl TitlebarGesture {
+    fn press(&mut self, event: &MouseDownEvent, default_prevented: bool) -> bool {
+        // 控件可能在首击后移动，只有两次都按在顶栏空白区才执行系统双击动作。
+        let blank = event.position.y < px(40.) && !default_prevented;
+        let double_click = event.click_count == 2 && self.first_press_blank && blank;
+        self.first_press_blank = event.click_count == 1 && blank;
+        self.draggable = self.first_press_blank;
+        double_click
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Render for MacWindowChrome {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|chrome, event: &MouseDownEvent, window, _| {
+                    if chrome.gesture.press(event, window.default_prevented()) {
+                        window.titlebar_double_click();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|chrome, _, _, _| chrome.gesture.draggable = false),
+            )
+            .on_mouse_move(cx.listener(|chrome, event: &MouseMoveEvent, window, cx| {
+                if std::mem::take(&mut chrome.gesture.draggable)
+                    && event.pressed_button == Some(MouseButton::Left)
+                {
+                    chrome.gesture.first_press_blank = false;
+                    base::TextSelection::end(window, cx);
+                    cx.stop_active_drag(window);
+                    window.start_window_move();
+                }
+            }))
+            .child(self.content.clone())
+    }
 }
 
 fn set_app_menus(cx: &App) {
@@ -124,6 +190,27 @@ mod tests {
         OsAction, OwnedMenuItem, PlatformInput, Render, TestAppContext, Window,
     };
     use std::{ffi::OsStr, path::Path};
+
+    #[test]
+    fn titlebar_double_click_requires_two_blank_presses() {
+        let mut gesture = super::TitlebarGesture::default();
+        let press = |click_count| gpui_kit::MouseDownEvent {
+            position: gpui_kit::point(px(640.), px(20.)),
+            button: gpui_kit::MouseButton::Left,
+            click_count,
+            ..Default::default()
+        };
+        // 首击关闭停靠面板后，同一坐标变成空白区。
+        assert!(!gesture.press(&press(1), true));
+        assert!(!gesture.draggable);
+        assert!(!gesture.press(&press(2), false));
+        assert!(!gesture.press(&press(1), false));
+        assert!(gesture.draggable);
+        assert!(!gesture.press(&press(2), true));
+        assert!(!gesture.press(&press(1), false));
+        assert!(gesture.press(&press(2), false));
+        assert!(!gesture.press(&press(3), false));
+    }
 
     #[gpui_kit::test]
     fn edit_menu_keeps_textarea_paste_single_and_consumed(cx: &mut TestAppContext) {

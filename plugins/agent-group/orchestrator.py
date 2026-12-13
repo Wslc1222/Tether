@@ -518,6 +518,8 @@ class Orchestrator:
             self.store.reopen_topic(group_id, topic_id, select=False)
         if sender_type in HUMAN_SENDERS and topic["title_auto"]:
             self.app.session_tags_changed()
+            if prompt_text := content.strip():
+                self.app.generate_topic_title(group_id, topic_id, prompt_text)
         if turn is not None and turn.started and not turn.cancelled:
             turn.posted_to_group = True
             if targets:

@@ -985,6 +985,39 @@
     {
       "if": {
         "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.get_title_generation_config"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.get_title_generation_config"}}}
+        ]
+      },
+      "then": {"properties": {"params": {"type": "object"}}}
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.set_title_generation_config"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.set_title_generation_config"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {"params": {"$ref": "#/$defs/SetTitleGenerationConfig"}}
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.generate_session_title"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.generate_session_title"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {"params": {"$ref": "#/$defs/TitleGenerationRequest"}}
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
           {"required": ["method"], "properties": {"method": {"const": "core.set_permission_mode"}}},
           {"required": ["event"], "properties": {"event": {"const": "core.set_permission_mode"}}}
         ]
@@ -1660,6 +1693,18 @@
     {
       "if": {
         "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "core.title_generation_config_updated"}}},
+          {"required": ["event"], "properties": {"event": {"const": "core.title_generation_config_updated"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {"params": {"$ref": "#/$defs/TitleGenerationConfig"}}
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
           {"required": ["method"], "properties": {"method": {"const": "core.permission_mode_updated"}}},
           {"required": ["event"], "properties": {"event": {"const": "core.permission_mode_updated"}}}
         ]
@@ -1746,6 +1791,26 @@
         "description": {"type": ["string", "null"]}
       },
       "required": ["id", "label"]
+    },
+    "TabStripTone": {"enum": ["info", "warning", "success", "danger", "accent", "muted", null]},
+    "TabStripItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label"],
+      "properties": {
+        "id": {"type": "string", "pattern": "\\S"},
+        "label": {"type": "string"},
+        "icon": {"type": ["string", "null"]},
+        "tooltip": {"type": ["string", "null"]},
+        "dot_tone": {"$ref": "#/$defs/TabStripTone"},
+        "dot_pulse": {"type": ["boolean", "null"], "default": false},
+        "badge": {"type": ["string", "null"]},
+        "badge_tone": {"$ref": "#/$defs/TabStripTone", "default": "danger"},
+        "closable": {"type": ["boolean", "null"], "default": false},
+        "close_icon": {"type": ["string", "null"], "default": "close"},
+        "close_tooltip": {"type": ["string", "null"], "default": "关闭"},
+        "payload": {}
+      }
     },
     "UiNode": {
       "$comment": "递归分支先匹配 kind，再校验子节点。各分支原有的 kind 约束保持一致。",
@@ -2262,6 +2327,25 @@
           },
           "additionalProperties": false,
           "required": ["kind", "options", "action_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "tab_strip"},
+            "key": {"type": ["string", "null"]},
+            "items": {"type": "array", "items": {"$ref": "#/$defs/TabStripItem"}, "uniqueItems": true, "description": "标签 id 在同一栏中必须唯一，由宿主校验。"},
+            "active_id": {"type": ["string", "null"]},
+            "select_action_id": {"type": "string", "pattern": "\\S"},
+            "close_action_id": {"type": ["string", "null"], "pattern": "\\S"},
+            "rename_action_id": {"type": ["string", "null"], "pattern": "\\S"},
+            "add_action_id": {"type": ["string", "null"], "pattern": "\\S"},
+            "add_tooltip": {"type": ["string", "null"], "default": "新建"},
+            "add_payload": {},
+            "grow": {"type": ["boolean", "null"], "default": true},
+            "tab_max_width": {"type": ["number", "null"], "minimum": 80, "maximum": 480, "default": 200}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "items", "select_action_id"]
         },
         {
           "type": "object",
@@ -2853,6 +2937,59 @@
       },
       "additionalProperties": false,
       "required": ["id", "session_id", "request_id", "timestamp_ms", "kind"]
+    },
+    "TitleGenerationOptions": {
+      "type": "object",
+      "properties": {
+        "runner_id": {"type": ["string", "null"]},
+        "model": {"type": ["string", "null"]},
+        "thinking_level": {"type": ["string", "null"]},
+        "service_tier": {"type": ["string", "null"]}
+      }
+    },
+    "SetTitleGenerationConfig": {
+      "$ref": "#/$defs/TitleGenerationOptions",
+      "properties": {"enabled": {"type": "boolean"}},
+      "required": ["enabled"]
+    },
+    "TitleGenerationConfig": {
+      "description": "core.get_title_generation_config 和 core.set_title_generation_config 的结果，也是 controls 主题下 core.title_generation_config_updated 的完整 params。",
+      "$ref": "#/$defs/SetTitleGenerationConfig",
+      "required": ["runner_id", "model", "thinking_level", "service_tier"]
+    },
+    "TitleGenerationRequest": {
+      "$ref": "#/$defs/TitleGenerationOptions",
+      "properties": {
+        "session_id": {"type": ["string", "null"]},
+        "text": {"type": ["string", "null"]},
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"role": {"type": "string"}, "text": {"type": "string"}},
+            "required": ["role", "text"]
+          }
+        },
+        "prompt": {"type": ["string", "null"]},
+        "max_chars": {"type": ["integer", "null"], "minimum": 1, "default": 28},
+        "apply": {"type": "boolean", "default": false}
+      },
+      "anyOf": [
+        {"required": ["session_id"], "properties": {"session_id": {"type": "string"}}},
+        {"required": ["text"], "properties": {"text": {"type": "string", "pattern": "\\S"}}},
+        {"required": ["messages"], "properties": {"messages": {"contains": {"properties": {"text": {"pattern": "\\S"}}}}}}
+      ]
+    },
+    "GeneratedTitle": {
+      "description": "core.generate_session_title 的结果。applied 表示标题是否已写回会话。",
+      "type": "object",
+      "properties": {
+        "title": {"type": "string", "minLength": 1},
+        "applied": {"type": "boolean"},
+        "runner_id": {"type": "string"},
+        "model": {"type": ["string", "null"]}
+      },
+      "required": ["title", "applied", "runner_id", "model"]
     },
     "PermissionMode": {
       "enum": ["cli_default", "read_only", "auto_execute", "full_access"]

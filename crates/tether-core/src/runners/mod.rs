@@ -173,3 +173,16 @@ fn binary_detection_accepts_only_executable_files() {
     let path = executable(directory.path(), name, "#!/bin/sh\nexit 0\n");
     assert_eq!(find_binary(name, Some(path.clone())), Some(path));
 }
+
+#[cfg(all(test, unix))]
+fn completion_request(path: &Path) -> crate::TextCompletionRequest {
+    crate::TextCompletionRequest {
+        workspace_path: path.to_owned(),
+        prompt: "第一行\n第二行".into(),
+        model: Some("test-model".into()),
+        thinking_level: Some("low".into()),
+        service_tier: Some("fast".into()),
+        env: BTreeMap::from([("TEST_MARK".into(), "ok".into())]),
+        timeout: std::time::Duration::from_secs(5),
+    }
+}

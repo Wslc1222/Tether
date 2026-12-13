@@ -469,6 +469,45 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
         self.click_from(action_id, MainView, None).await;
     }
 
+    async fn topic_action(&self, field: &str, topic: &Value) {
+        let header = self
+            .wait_view(MainHeader, |view| {
+                keyed(view, "topic-tabs").is_some_and(|strip| {
+                    strip["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|item| item["id"] == *topic)
+                        && (field == "select_action_id" || strip["active_id"] == *topic)
+                })
+            })
+            .await;
+        let strip = keyed(&header, "topic-tabs").unwrap();
+        let payload = if field == "add_action_id" {
+            strip["add_payload"].clone()
+        } else {
+            let item = strip["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == *topic)
+                .unwrap();
+            let mut payload = item["payload"].clone();
+            payload["id"] = topic.clone();
+            payload
+        };
+        self.host
+            .dispatch_action_from(
+                PLUGIN,
+                strip[field].as_str().unwrap(),
+                payload,
+                "slot",
+                Some(MainHeader),
+            )
+            .await
+            .unwrap();
+    }
+
     async fn click_from(&self, action_id: &str, slot: PluginSlot, inputs: Option<Value>) {
         let view = self
             .wait_view(slot, |view| action(view, action_id).is_some())
@@ -953,7 +992,7 @@ async fn empty_main_header_can_toggle_quota_popover() {
     let header = group
         .wait_view(MainHeader, |header| has_text(header, "智能体群聊"))
         .await;
-    assert!(action(&header, "new_topic").is_none());
+    assert!(keyed(&header, "topic-tabs").is_none());
     assert_eq!(
         action(&header, "toggle_quota_popover").unwrap()["popover_trigger"],
         true
@@ -988,12 +1027,20 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
 
     let view = group.wait_main(|view| action(view, "send").is_some()).await;
     assert!(keyed(&view, "group-header").is_none());
+    assert!(keyed(&view, "topic-tab-bar").is_none());
+    assert!(keyed(&view, "topic-tabs").is_none());
     let header = group
         .wait_view(MainHeader, |header| {
             action(header, "toggle_right_panel").is_some()
         })
         .await;
     assert_eq!(header["key"], "group-header");
+    let strip = keyed(&header, "topic-tabs").unwrap();
+    assert_eq!(strip["kind"], "tab_strip");
+    assert_eq!(strip["items"][0]["id"], strip["active_id"]);
+    assert_eq!(strip["items"][0]["closable"], true);
+    assert_eq!(strip["rename_action_id"], "rename_topic");
+    assert_eq!(action(&header, "open_history").unwrap()["icon"], "clock");
     assert_eq!(header["direction"], "row");
     assert!(header.get("height").is_none());
     assert_eq!(header["padding_x"], "md");
@@ -1830,7 +1877,7 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
     active.delta(REPORT);
     let streaming = group.wait_main(|view| has_text(view, REPORT)).await;
     assert!(has_text(&streaming, "你 → 成员 A"));
-    assert!(has_text(&streaming, "成员 A ↩ 你"));
+    assert!(has_text(&streaming, "↩ 你"));
     assert!(find_node(&streaming, &|node| node["label"] == "1 进行中").is_some());
     assert!(action(&streaming, "toggle_message").is_none());
     group
@@ -2399,10 +2446,9 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
             action(status, "open_session").unwrap()["payload"]["session_id"],
             *session
         );
-        assert_eq!(
-            action(status, "stop_member").unwrap()["payload"],
-            chip["payload"]
-        );
+        let stop = action(status, "stop_member").unwrap();
+        assert_eq!(stop["label"], format!("停止 执行者-{slot}"));
+        assert_eq!(stop["payload"], chip["payload"]);
     }
     let header = group
         .wait_view(MainHeader, |header| {
@@ -2434,10 +2480,8 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         })
         .await;
     let first_row = keyed(&panel, &format!("panel-instance-{member_id}#1")).unwrap();
-    assert_eq!(
-        action(first_row, "stop_member").unwrap()["payload"]["instance_slot"],
-        1
-    );
+    let stop = action(first_row, "stop_member").unwrap();
+    assert_eq!(stop["payload"]["instance_slot"], 1);
     let chip = keyed(filters, &format!("filter-member-{member_id}#1")).unwrap();
     group.click_node(chip, MainView, None).await;
     let focused = group
@@ -2448,9 +2492,8 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         })
         .await;
     let status = keyed(&focused, &format!("member-status-{member_id}#1")).unwrap();
-    let stop = action(status, "stop_member").unwrap();
-    assert_eq!(stop["label"], "停止 执行者-1");
-    group.click_node(stop, MainView, None).await;
+    assert!(action(status, "stop_member").is_none());
+    group.click_node(stop, RightPanel, None).await;
     group
         .wait_main(|view| {
             has_text(view, "已停止")
@@ -2508,7 +2551,7 @@ async fn parallel_topics_isolate_turns_and_archive_only_the_selected_topic() {
         .wait_main(|view| has_text(view, "旧话题历史回复"))
         .await;
 
-    group.click("new_topic").await;
+    group.topic_action("add_action_id", &old_topic).await;
     let parallel = group
         .wait_main(|view| {
             action(view, "send").is_some_and(|button| button["payload"]["topic_id"] != old_topic)
@@ -2560,11 +2603,8 @@ async fn parallel_topics_isolate_turns_and_archive_only_the_selected_topic() {
         SessionStatus::Running
     );
 
-    let switch = find_node(&current, &|node| {
-        node["action_id"] == "select_topic" && node["payload"]["topic_id"] == old_topic
-    })
-    .unwrap();
-    group.click_node(switch, MainView, None).await;
+    assert!(keyed(&current, "topic-tabs").is_none());
+    group.topic_action("select_action_id", &old_topic).await;
     group
         .wait_main(|view| has_text(view, "旧话题历史回复"))
         .await;
@@ -2574,7 +2614,7 @@ async fn parallel_topics_isolate_turns_and_archive_only_the_selected_topic() {
         .lock()
         .unwrap()
         .push_back(("停止此话题的任务并归档？", json!({})));
-    group.click("archive_topic").await;
+    group.topic_action("close_action_id", &old_topic).await;
     timeout(WAIT, async {
         while group
             .runtime

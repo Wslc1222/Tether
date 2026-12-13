@@ -41,7 +41,16 @@ for line in sys.stdin:
     elif method == "runner.run_turn":
         req = p["request"]
         ids = dict(runner_id=p["runner_id"], session_id=req["session_id"], request_id=req["request_id"])
-        if req["prompt"] == "controls":
+        if req["prompt"].startswith("提炼标题"):
+            assert req["permission_mode"] == "read_only" and not req["external_session_id"]
+            assert req["model"] == "dynamic" and req["thinking_level"] == "low" and req["service_tier"] == "priority"
+            assert "assistant: 已定位" in req["prompt"] and "user: 修复问题" in req["prompt"]
+            # 生成尚未结束，宿主仍须能处理执行器插件发出的内核请求。
+            send(id="config", method="core.get_title_generation_config", params={})
+            reply = json.loads(sys.stdin.readline())
+            assert reply["id"] == "config" and reply["result"]["enabled"] is False, reply
+            turn(ids, "completed", summary="标题：修复问题并回归")
+        elif req["prompt"] == "controls":
             assert req["thinking_level"] == "high"
             assert req["service_tier"] == "priority"
             turn(ids, "resolved_options", thinking_level=req["thinking_level"], service_tier="priority")
@@ -149,6 +158,12 @@ account = call("refresh_account", runner_id=rid)
 assert account["runner_id"] == rid and account["message"] == "测试账号"
 assert account in call("list_accounts")
 assert call("set_permission_mode", mode="read_only")["mode"] == call("get_permission_mode") == "read_only"
+config = dict(enabled=False,runner_id=rid,model="dynamic",thinking_level="high",service_tier="priority")
+assert call("set_title_generation_config", **config) == call("get_title_generation_config") == config
+generated = call("generate_session_title", **sid, messages=[dict(role="assistant",text="已定位")],
+                 text="修复问题", prompt="提炼标题", max_chars=4, thinking_level="low")
+assert generated == dict(title="修复问题", applied=False, runner_id=rid, model="dynamic"), generated
+assert call("get_session", **sid)["title"] == session["title"]
 assert call("session_usage", **sid) is None and call("all_session_usages") == {}
 
 request = call("send_prompt", **sid, prompt="controls", thinking_level=" high ", service_tier=" priority ")["request_id"]

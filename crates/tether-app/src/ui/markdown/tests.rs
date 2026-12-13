@@ -483,6 +483,7 @@ fn saved_visualize_directive_renders_a_card_and_copies_the_html_fragment(cx: &mu
         title: "交互组件".into(),
         workspace_id: "work".into(),
         runner_id: "test-runner".into(),
+        title_customized: false,
         has_brain_prompt: false,
         origin: SessionOrigin::Local,
         status: SessionStatus::Completed,

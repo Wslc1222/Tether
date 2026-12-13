@@ -2224,3 +2224,437 @@ fn obsolete_runner_registration_cannot_remove_replacement_or_interrupt_active_wo
     next.finish.send(Finish::Success).unwrap();
     wait_status(&events, &session.id, SessionStatus::Completed);
 }
+
+#[test]
+fn title_settings_are_normalized_broadcast_and_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("settings.db");
+    let runtime = TetherRuntime::new(SqliteStore::open(&db).unwrap()).unwrap();
+    assert_eq!(
+        runtime.title_generation_config(),
+        TitleGenerationConfig::default()
+    );
+    let events = runtime.subscribe();
+    let saved = runtime
+        .set_title_generation_config(TitleGenerationConfig {
+            enabled: true,
+            runner_id: Some("  mock ".into()),
+            model: Some(" \t ".into()),
+            thinking_level: Some(" low ".into()),
+            service_tier: Some(" fast ".into()),
+        })
+        .unwrap();
+    assert_eq!(saved.runner_id.as_deref(), Some("mock"));
+    assert_eq!(saved.model, None);
+    assert_eq!(saved.thinking_level.as_deref(), Some("low"));
+    assert_eq!(saved.service_tier.as_deref(), Some("fast"));
+    assert!(
+        matches!(events.try_recv().unwrap(), RuntimeEvent::TitleGenerationConfigUpdated { config } if config == saved)
+    );
+    drop(runtime);
+    let restored = TetherRuntime::new(SqliteStore::open(&db).unwrap()).unwrap();
+    assert_eq!(restored.title_generation_config(), saved);
+    restored
+        .set_title_generation_config(Default::default())
+        .unwrap();
+    drop(restored);
+    let reset = TetherRuntime::new(SqliteStore::open(db).unwrap()).unwrap();
+    assert!(!reset.title_generation_config().enabled);
+}
+
+#[test]
+fn generates_titles_from_text_messages_and_session_with_option_precedence() {
+    struct SummaryRunner(mpsc::Sender<RunnerRequest>);
+    impl AgentRunner for SummaryRunner {
+        fn id(&self) -> &str {
+            "brief"
+        }
+        fn detect(&self) -> RunnerInfo {
+            RunnerInfo {
+                id: self.id().into(),
+                available: true,
+                default_model: Some("default".into()),
+                ..Default::default()
+            }
+        }
+        fn run(
+            &self,
+            request: RunnerRequest,
+            _: &CancellationToken,
+            _: &mut dyn FnMut(RunnerEvent) -> Result<(), RunnerError>,
+        ) -> Result<RunnerOutcome, RunnerError> {
+            self.0.send(request).unwrap();
+            Ok(RunnerOutcome::Completed {
+                summary: "\n### **标题：**「转码🦀工具。」\n解释".into(),
+                changed_files: Vec::new(),
+            })
+        }
+        fn terminal_handoff_command(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+    let (runtime, calls) = runtime();
+    let (send, titles) = mpsc::channel();
+    runtime.register_runner(Arc::new(SummaryRunner(send)));
+    runtime.set_runner_env("EXAMPLE", "yes");
+    assert!(matches!(
+        runtime.generate_session_title(Default::default()),
+        Err(RuntimeError::EmptyPrompt)
+    ));
+    let generated = runtime
+        .generate_session_title(TitleGenerationRequest {
+            text: Some("请优化转码".into()),
+            max_chars: Some(3),
+            apply: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(generated.title, "转码🦀");
+    assert!(!generated.applied);
+    assert_eq!(generated.runner_id, "brief");
+    assert_eq!(generated.model.as_deref(), Some("default"));
+    let request = titles.try_recv().unwrap();
+    assert!(request.prompt.contains("请优化转码"));
+    assert_eq!(request.env["EXAMPLE"], "yes");
+    assert!(!request.workspace_path.exists());
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(dir.path(), AccessMode::AutoExecute)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+    runtime
+        .send_prompt(&session.id, "你", "实际会话正文")
+        .unwrap();
+    calls
+        .recv_timeout(WAIT)
+        .unwrap()
+        .finish
+        .send(Finish::Success)
+        .unwrap();
+    wait_status(&events, &session.id, SessionStatus::Completed);
+    let before = runtime
+        .update_session(
+            &session.id,
+            SessionUpdate {
+                unread: Some(true),
+                title: Some("手工标题".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(before.title_customized);
+
+    runtime
+        .set_title_generation_config(TitleGenerationConfig {
+            runner_id: Some("brief".into()),
+            model: Some("config-model".into()),
+            thinking_level: Some("low".into()),
+            service_tier: Some("default".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let events = runtime.subscribe();
+    let generated = runtime
+        .generate_session_title(TitleGenerationRequest {
+            session_id: Some(session.id.clone()),
+            apply: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(generated.title, "转码🦀工具");
+    assert!(generated.applied);
+    let request = titles.try_recv().unwrap();
+    assert!(request
+        .prompt
+        .contains("user: 实际会话正文\nassistant: 已读取"));
+    assert!(!request.prompt.contains("README.md"));
+    assert!(!request.prompt.contains("检查工作区"));
+    assert_eq!(request.model.as_deref(), Some("config-model"));
+    assert_eq!(request.thinking_level.as_deref(), Some("low"));
+    assert_eq!(request.service_tier.as_deref(), Some("default"));
+    let RuntimeEvent::SessionUpserted(after) = events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(after.title, generated.title);
+    assert!(!after.title_customized);
+    assert!(after.unread);
+    assert_eq!(after.last_attention_at_ms, before.last_attention_at_ms);
+    assert_eq!(after.external_session_id, before.external_session_id);
+
+    let preview = runtime
+        .generate_session_title(TitleGenerationRequest {
+            messages: vec![TitleGenerationMessage {
+                role: "成员".into(),
+                text: "群聊消息".into(),
+            }],
+            model: Some(" override ".into()),
+            thinking_level: Some("medium".into()),
+            service_tier: Some("fast".into()),
+            prompt: Some("概括讨论".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!preview.applied);
+    let request = titles.try_recv().unwrap();
+    assert!(request.prompt.starts_with("概括讨论"));
+    assert!(request.prompt.contains("成员: 群聊消息"));
+    assert_eq!(request.model.as_deref(), Some("override"));
+    assert_eq!(request.thinking_level.as_deref(), Some("medium"));
+    assert_eq!(request.service_tier.as_deref(), Some("fast"));
+
+    let id = session.id.clone();
+    let worker = runtime.clone();
+    let preview = thread::spawn(move || {
+        worker.generate_session_title(TitleGenerationRequest {
+            session_id: Some(id),
+            runner_id: Some("mock".into()),
+            ..Default::default()
+        })
+    });
+    let call = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(call.request.model, before.model);
+    assert_eq!(call.request.thinking_level, before.thinking_level);
+    assert_eq!(call.request.service_tier, before.service_tier);
+    call.finish.send(Finish::Success).unwrap();
+    let result = preview.join().unwrap().unwrap();
+    assert_eq!(result.model.as_deref(), Some("resolved-model"));
+    assert_eq!(result.title, "已读取");
+    assert!(!result.applied);
+    assert!(events.try_recv().is_err());
+
+    runtime
+        .set_title_generation_config(Default::default())
+        .unwrap();
+    assert!(runtime.unregister_runner(&runtime.runner("mock").unwrap()));
+    let request = TitleGenerationRequest {
+        session_id: Some(session.id),
+        ..Default::default()
+    };
+    let fallback = runtime.generate_session_title(request.clone()).unwrap();
+    assert_eq!(fallback.runner_id, "brief");
+    assert_eq!(fallback.model.as_deref(), Some("default"));
+    assert!(matches!(
+        runtime.generate_session_title(TitleGenerationRequest {
+            runner_id: Some("mock".into()),
+            ..request
+        }),
+        Err(RuntimeError::RunnerNotRegistered(_))
+    ));
+}
+
+#[test]
+fn explicit_title_only_replaces_edits_that_predate_generation() {
+    let (runtime, calls) = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = runtime
+        .add_workspace(dir.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+    let rename = |title: &str| {
+        runtime
+            .update_session(
+                &session.id,
+                SessionUpdate {
+                    title: Some(title.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    rename("原手动标题");
+    for edit in [Some("新手动标题"), Some("新手动标题"), None] {
+        let worker = runtime.clone();
+        let id = session.id.clone();
+        let generation = thread::spawn(move || {
+            worker.generate_session_title(TitleGenerationRequest {
+                session_id: Some(id),
+                text: Some("正文".into()),
+                apply: true,
+                ..Default::default()
+            })
+        });
+        let call = calls.recv_timeout(WAIT).unwrap();
+        if let Some(title) = edit {
+            rename(title);
+        }
+        let cursor = runtime
+            .list_session_changes(0, 100, None)
+            .unwrap()
+            .next_cursor;
+        let events = runtime.subscribe();
+        call.finish.send(Finish::Success).unwrap();
+        let result = generation.join().unwrap().unwrap();
+        let saved = runtime.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(result.title, "已读取");
+        assert_eq!(result.applied, edit.is_none());
+        assert_eq!(saved.title, edit.unwrap_or("已读取"));
+        assert_eq!(saved.title_customized, edit.is_some());
+        assert_eq!(
+            runtime
+                .list_session_changes(cursor, 100, None)
+                .unwrap()
+                .changes
+                .len(),
+            usize::from(result.applied)
+        );
+        assert_eq!(
+            matches!(events.try_recv(), Ok(RuntimeEvent::SessionUpserted(_))),
+            result.applied,
+        );
+    }
+}
+
+#[test]
+fn automatic_title_runs_concurrently_once_and_respects_late_edits_and_deletion() {
+    for case in [
+        "normal",
+        "renamed",
+        "regenerated",
+        "deleted",
+        "failed",
+        "customized",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("title.db");
+        let runtime = TetherRuntime::new(SqliteStore::open(&db).unwrap()).unwrap();
+        let (send, calls) = mpsc::channel();
+        runtime.register_runner(Arc::new(MockRunner(send, false, false)));
+        let workspace = runtime
+            .add_workspace(dir.path(), AccessMode::AutoExecute)
+            .unwrap();
+        let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
+        runtime
+            .set_title_generation_config(TitleGenerationConfig {
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let rename = || {
+            runtime
+                .update_session(
+                    &session.id,
+                    SessionUpdate {
+                        title: Some(" 人工命名 ".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        if case == "customized" {
+            rename();
+        }
+        let events = runtime.subscribe();
+        let id = runtime.send_prompt(&session.id, "你", "首次提问").unwrap();
+        let mut main = calls.recv_timeout(WAIT).unwrap();
+        if case != "customized" {
+            let mut title = calls.recv_timeout(WAIT).unwrap();
+            if title.request.request_id == id {
+                std::mem::swap(&mut main, &mut title);
+            }
+            assert_eq!(main.request.request_id, id);
+            assert_ne!(title.request.session_id, session.id);
+            assert!(title.request.external_session_id.is_none());
+            assert_eq!(title.request.access_mode, AccessMode::ReadOnly);
+            assert_eq!(title.request.permission_mode, PermissionMode::ReadOnly);
+            assert_eq!(title.request.model, session.model);
+            assert!(title.request.prompt.contains("首次提问"));
+            if case == "renamed" {
+                rename();
+            }
+            if case == "regenerated" {
+                let worker = runtime.clone();
+                let id = session.id.clone();
+                let explicit = thread::spawn(move || {
+                    worker.generate_session_title(TitleGenerationRequest {
+                        session_id: Some(id),
+                        max_chars: Some(2),
+                        apply: true,
+                        ..Default::default()
+                    })
+                });
+                calls
+                    .recv_timeout(WAIT)
+                    .unwrap()
+                    .finish
+                    .send(Finish::Success)
+                    .unwrap();
+                let result = explicit.join().unwrap().unwrap();
+                assert!(result.applied);
+                assert_eq!(result.title, "已读");
+            }
+            if case == "deleted" {
+                main.finish.send(Finish::Success).unwrap();
+                wait_status(&events, &session.id, SessionStatus::Completed);
+                runtime.delete_session(&session.id).unwrap();
+            }
+            title
+                .finish
+                .send(if case == "failed" {
+                    Finish::Fail
+                } else {
+                    Finish::Success
+                })
+                .unwrap();
+            if case == "normal" {
+                next_event(&events, |event| {
+                    matches!(event,
+                        RuntimeEvent::SessionUpserted(s) if s.title == "已读取" && !s.title_customized && s.status == SessionStatus::Running
+                    )
+                });
+            }
+        }
+        if case != "deleted" {
+            main.finish.send(Finish::Success).unwrap();
+            wait_status(&events, &session.id, SessionStatus::Completed);
+            runtime.send_prompt(&session.id, "你", "再次提问").unwrap();
+            let second = calls.recv_timeout(WAIT).unwrap();
+            assert_eq!(second.request.session_id, session.id);
+            second.finish.send(Finish::Success).unwrap();
+            wait_status(&events, &session.id, SessionStatus::Completed);
+        }
+        // 所有工作线程退出才会释放 MockRunner，避免依赖休眠判定没有多余调用。
+        drop(runtime);
+        assert!(matches!(
+            calls.recv_timeout(WAIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        let store = SqliteStore::open(db).unwrap();
+        let saved = store.get_session(&session.id).unwrap();
+        if case == "deleted" {
+            assert!(saved.is_none());
+            continue;
+        }
+        let saved = saved.unwrap();
+        assert_eq!(saved.status, SessionStatus::Completed);
+        assert_eq!(
+            saved.title_customized,
+            matches!(case, "renamed" | "customized")
+        );
+        assert_eq!(
+            saved.title,
+            match case {
+                "normal" => "已读取",
+                "regenerated" => "已读",
+                "failed" => &session.title,
+                _ => "人工命名",
+            }
+        );
+        let history = store.list_session_events(&session.id).unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| matches!(e.kind, SessionEventKind::Prompt { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| matches!(e.kind, SessionEventKind::Completed { .. }))
+                .count(),
+            2
+        );
+    }
+}

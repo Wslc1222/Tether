@@ -11,7 +11,8 @@ use std::{
 use tempfile::NamedTempFile;
 use tether_core::{
     AccessMode, ApprovalDecision, FollowUpMode, ImageAttachment, PermissionMode, SessionOrigin,
-    SessionUpdate, StoreError, TetherRuntime, UserQuestionAnswer, UserQuestionResponse,
+    SessionUpdate, StoreError, TetherRuntime, TitleGenerationRequest, UserQuestionAnswer,
+    UserQuestionResponse,
 };
 
 fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
@@ -33,6 +34,7 @@ fn runtime_err(error: tether_core::RuntimeError) -> RpcError {
         | RuntimeError::QuestionNotPending { .. }
         | RuntimeError::ApprovalNotPending { .. } => "not_found",
         RuntimeError::SessionBusy(_) | RuntimeError::WorkspaceBusy(_) => "busy",
+        RuntimeError::NoAvailableRunner => "unavailable",
         RuntimeError::EmptyPrompt
         | RuntimeError::EmptyWorkspaceGroupName
         | RuntimeError::InvalidWorkspaceOrder
@@ -42,7 +44,12 @@ fn runtime_err(error: tether_core::RuntimeError) -> RpcError {
         | RuntimeError::WorkspacePathChanged(_)
         | RuntimeError::InvalidAttachment(_) => "invalid_params",
         RuntimeError::ImagesNotSupported(_) => "unsupported",
-        _ => "internal_error",
+        RuntimeError::TitleGeneration(_)
+        | RuntimeError::Storage(_)
+        | RuntimeError::WorkspacePath { .. }
+        | RuntimeError::SessionNotRunning(_)
+        | RuntimeError::Worker(_)
+        | RuntimeError::InvalidRunnerEvent => "internal_error",
     };
     RpcError::new(code, error.to_string())
 }
@@ -251,6 +258,29 @@ pub(crate) fn dispatch_core(
         }
 
         // ---- 会话 ----
+        "core.get_title_generation_config" => to_value(runtime.title_generation_config()),
+        "core.set_title_generation_config" => {
+            // 持久化配置允许缺省字段，RPC 整体替换配置时必须显式指定开关。
+            if params.get("enabled").is_none() {
+                return Err(RpcError::invalid_params("缺少 enabled"));
+            }
+            to_value(
+                runtime
+                    .set_title_generation_config(parse(params)?)
+                    .map_err(runtime_err)?,
+            )
+        }
+        "core.generate_session_title" => {
+            let request: TitleGenerationRequest = parse(params)?;
+            if request.max_chars == Some(0) {
+                return Err(RpcError::invalid_params("max_chars 必须大于 0"));
+            }
+            to_value(
+                runtime
+                    .generate_session_title(request)
+                    .map_err(runtime_err)?,
+            )
+        }
         "core.list_sessions" => to_value(runtime.list_sessions().map_err(runtime_err)?),
         "core.list_session_changes" => {
             #[derive(Default, Deserialize)]

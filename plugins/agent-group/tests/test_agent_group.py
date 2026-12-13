@@ -656,6 +656,9 @@ class RelayHost:
     def received(self, group_id, topic_id):
         pass
 
+    def generate_topic_title(self, group_id, topic_id, text):
+        pass
+
     def session_tags_changed(self):
         pass
 
@@ -2648,11 +2651,23 @@ class ProtocolTests(unittest.TestCase):
             ],
         )
 
-    def frames(self):
-        frames = [json.loads(line) for line in self.output.getvalue().splitlines()]
+    def frames(self, *, include_title_config=False):
+        lines = self.output.getvalue().splitlines()
         self.output.seek(0)
         self.output.truncate()
+        frames = []
+        for line in lines:
+            frame = json.loads(line)
+            if not include_title_config and frame.get("method") == "core.get_title_generation_config":
+                self.reply(frame, {"enabled": False})
+            else:
+                frames.append(frame)
         return frames
+
+    def title_config_request(self):
+        request, = [f for f in self.frames(include_title_config=True)
+                    if f.get("method") == "core.get_title_generation_config"]
+        return request
 
     def reply(self, request, result):
         self.plugin.handle_frame({"id": request["id"], "ok": True, "result": result})
@@ -2669,6 +2684,15 @@ class ProtocolTests(unittest.TestCase):
         node = find_ui(root, action_id=action_id)
         self.assertFalse(node.get("disabled"))
         self.action(action_id, slot=slot, **{**node.get("payload", {}), **payload})
+
+    def tab_action(self, header, action, topic_id=None):
+        strip = find_ui(header, kind="tab_strip", key="topic-tabs")
+        if action == "add":
+            payload = strip["add_payload"]
+        else:
+            item = next(item for item in strip["items"] if item["id"] == (topic_id or strip["active_id"]))
+            payload = {**item["payload"], "id": item["id"]}
+        self.action(strip[f"{action}_action_id"], slot="main_header", **payload)
 
     def open_history(self, title="研发"):
         self.render()
@@ -2701,7 +2725,7 @@ class ProtocolTests(unittest.TestCase):
         group = self.plugin.store.create_group("协作组", "ws")
         self.plugin.select_group(group["id"])
         header = self.render()["main_header"]
-        buttons = header["children"][1]["children"]
+        buttons = header["children"][-1]["children"]
         self.assertEqual(buttons[0]["action_id"], "open_history")
         self.assertEqual(buttons[1], {
             "kind": "button", "action_id": "toggle_quota_popover", "label": "额度面板",
@@ -2992,7 +3016,13 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(copied[key], member[key], key)
 
         roots = self.render()
-        self.assertEqual(find_ui(roots["left_sidebar"], action_id="open_member_templates")["label"], "成员模版 (2)")
+        sidebar = roots["left_sidebar"]
+        header = find_ui(sidebar, key="sidebar-header")
+        templates = find_ui(header, action_id="open_member_templates")
+        self.assertTrue(templates["icon_only"])
+        self.assertEqual(templates["tooltip"], "成员模版 (2)")
+        self.assertTrue(find_ui(header, action_id="new_group"))
+        self.assertEqual([n for n in walk_ui(sidebar) if n.get("action_id") == "open_member_templates"], [templates])
         self.click(roots["right_panel"], "add_member", slot="right_panel")
         roots = self.render()
         self.click(roots["right_panel"], "open_member_templates", slot="right_panel")
@@ -3402,10 +3432,17 @@ class ProtocolTests(unittest.TestCase):
         main, header = roots["main_view"], roots["main_header"]
         self.assertEqual((main["key"], main["kind"], main["grow"], main["gap"]),
                          ("main-root", "column", True, "none"))
-        topics, topic_divider, filters, filter_divider, scroll, dock = main["children"]
-        self.assertEqual((topics["key"], topic_divider["kind"]), ("topic-tab-bar", "divider"))
-        self.assertEqual(topics["children"][0]["direction"], "horizontal")
-        self.assertEqual(topics["children"][1]["action_id"], "new_topic")
+        filters, filter_divider, scroll, dock = main["children"]
+        self.assertFalse(any(node.get("key") in {"topic-tab-bar", "topic-tabs"} for node in walk_ui(main)))
+        strip = find_ui(header, key="topic-tabs", kind="tab_strip")
+        self.assertEqual(strip["active_id"], self.plugin.topic_id)
+        self.assertEqual([strip[f"{verb}_action_id"] for verb in ("select", "rename", "close", "add")],
+                         ["select_topic", "rename_topic", "archive_topic", "new_topic"])
+        self.assertEqual(strip["add_tooltip"], "新建并行话题")
+        item, = strip["items"]
+        self.assertEqual(item["id"], self.plugin.topic_id)
+        self.assertTrue(item["closable"])
+        self.assertEqual((item["close_icon"], item["close_tooltip"]), ("close", "归档话题"))
         self.assertEqual((filters["key"], filter_divider["kind"]), ("chat-filter-bar", "divider"))
         self.assertEqual(find_ui(filters, key="view-all")["tone"], "secondary")
         self.assertEqual(find_ui(filters, key="view-main")["tone"], "ghost")
@@ -3419,7 +3456,9 @@ class ProtocolTests(unittest.TestCase):
         overview = find_ui(header, key="member-overview")
         self.assertEqual((overview["padding_x"], overview["padding_y"]), ("sm", "xs"))
         self.assertEqual(find_ui(header, value="研发")["style"], "title")
-        self.assertEqual(find_ui(header, label="工作区")["icon"], "folder-closed")
+        self.assertEqual(find_ui(header, key="group-title")["tooltip"], "研发 · 工作区")
+        history = find_ui(header, action_id="open_history")
+        self.assertEqual((history["icon"], history["icon_only"]), ("clock", True))
         overview = find_ui(header, action_id="toggle_right_panel")
         self.assertTrue(overview["right_panel_trigger"])
         first, second = [node for node in walk_ui(overview) if node["kind"] == "avatar"]
@@ -3480,9 +3519,11 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(member_card["sender"]["subtitle"], "high")
         self.assertEqual(member_card["sender"]["badges"], [{"label": "Lead", "tone": "accent"}])
         self.assertEqual(find_ui(member_card, action_id="open_session")["payload"]["session_id"], "arch-session")
-        self.assertIn("架构师 ↩ 你", member_card["directions"])
+        self.assertEqual(member_card["directions"], ["↩ 你"])
+        self.assertNotIn("reply_to", member_card)
         brain_card = find_ui(flow, key=f"msg-{brain['id']}")
-        self.assertEqual(brain_card["reply_to"]["label"], "架构师 · 先补固定底栏")
+        self.assertEqual(brain_card["directions"], ["↩ 架构师"])
+        self.assertNotIn("reply_to", brain_card)
         own_reply = find_ui(flow, key=f"msg-{followup['id']}")
         self.assertEqual(own_reply["reply_to"]["label"], "请总结")
 
@@ -3556,11 +3597,13 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(composer["active_control_index"], 0)
         self.action(composer["next_control_action_id"], **composer["next_control_payload"])
         first = self.plugin.topic_id
-        self.click(self.render()["main_view"], "new_topic")
-        main = self.render()["main_view"]
-        self.assertNotIn("controls", find_ui(main, kind="chat_composer"))
-        self.assertTrue(find_ui(find_ui(main, key=f"topic-tab-{first}"), kind="dot", tone="warning"))
-        self.click(find_ui(main, key=f"topic-tab-{first}"), "select_topic")
+        self.tab_action(self.render()["main_header"], "add")
+        roots = self.render()
+        self.assertNotIn("controls", find_ui(roots["main_view"], kind="chat_composer"))
+        tab = find_ui(roots["main_header"], key="topic-tabs")["items"][0]
+        self.assertEqual(tab["dot_tone"], "warning")
+        self.assertIn("待审批", tab["tooltip"])
+        self.tab_action(roots["main_header"], "select", first)
         composer = find_ui(self.render()["main_view"], kind="chat_composer")
         self.assertEqual(composer["active_control_index"], 0)
 
@@ -3638,6 +3681,8 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(find_ui(status, action_id="filter_member")["tone"], "ghost")
             self.assertEqual(find_ui(status, action_id="open_session")["payload"]["session_id"],
                              f"session-{'a' if member_id == a else 'b'}")
+        stops = [node["payload"]["member_id"] for node in walk_ui(filters) if node.get("action_id") == "stop_member"]
+        self.assertEqual(stops, [a])
         self.click(find_ui(filters, key=f"member-status-{a}"), "stop_member")
         removed, cancelled = self.frames()
         self.assertEqual((removed["method"], removed["params"]),
@@ -3653,8 +3698,7 @@ class ProtocolTests(unittest.TestCase):
         main = roots["main_view"]
         self.assertEqual(find_ui(roots["main_header"], action_id="stop_group")["label"], "停止")
         stops = [node for node in walk_ui(main) if node.get("action_id") == "stop_member"]
-        self.assertEqual([node["payload"] for node in stops],
-                         [{"group_id": group_id, "topic_id": self.plugin.topic_id, "member_id": b}])
+        self.assertEqual(stops, [])
 
         self.plugin.handle_frame({"event": "core.approval_updated", "params": {
             "session_id": "session-b", "approval": None,
@@ -3934,7 +3978,7 @@ class ProtocolTests(unittest.TestCase):
         group_id, sid, request_id = self.start_bound_group_turn()
         store = self.plugin.store
         first = self.plugin.topic_id
-        self.click(self.render()["main_view"], "new_topic")
+        self.tab_action(self.render()["main_header"], "add")
         second = self.plugin.topic_id
         self.assertNotEqual(first, second)
         self.session_event(sid, request_id, "assistant_delta", text="旧话题回复")
@@ -3942,10 +3986,11 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.unread_updates(), [])
         self.assertEqual(store.get_topic(first)["unread_count"], 1)
         self.assertEqual(store.get_topic(second)["unread_count"], 0)
-        main = self.render()["main_view"]
-        first_tab = find_ui(main, key=f"topic-tab-{first}")
-        self.assertEqual(find_ui(first_tab, kind="badge", tone="danger")["label"], "1")
-        self.click(first_tab, "select_topic")
+        header = self.render()["main_header"]
+        first_tab = find_ui(header, key="topic-tabs")["items"][0]
+        self.assertEqual((first_tab["badge_tone"], first_tab["badge"]), ("danger", "1"))
+        self.assertIn("1 条未读", first_tab["tooltip"])
+        self.tab_action(header, "select", first)
         update, = self.unread_updates()
         self.assertEqual(update["params"], {"session_id": sid, "unread": False, "unread_request_id": request_id})
         self.assertEqual(store.get_topic(first)["unread_count"], 0)
@@ -4235,7 +4280,8 @@ class ProtocolTests(unittest.TestCase):
         full_render = self.frames()
         root = next(frame["params"]["root"] for frame in full_render if frame["params"].get("slot") == "main_view")
         cross_card = find_ui(root, key=f"msg-{cross['id']}")
-        self.assertIn("架构 ↩ 你", cross_card["directions"])
+        self.assertEqual(cross_card["directions"], ["↩ 你"])
+        self.assertEqual(cross_card["reply_to"]["label"], "更早的消息")
         self.plugin.store.update_message(msg_id, content="初稿", tool_hint="读取文件")
         self.plugin.message_changed(group_id, msg_id)
         self.plugin.flush_render()
@@ -4246,6 +4292,7 @@ class ProtocolTests(unittest.TestCase):
         patch = self.frames()[0]
         self.assertEqual((patch["method"], patch["params"]["key"]), ("ui.render_patch", f"msg-{msg_id}"))
         self.assertIn("读取文件", json.dumps(patch, ensure_ascii=False))
+        self.assertNotIn("reply_to", patch["params"]["node"])
         self.assertFalse(any(node.get("accent_bar") for node in walk_ui(patch["params"]["node"])))
         self.reply(patch, {})
         for content in ("中间内容", "最新内容"):
@@ -4759,6 +4806,103 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.poll_watchdog()
         self.assertIsNone(self.plugin.wait_seconds())
 
+    def test_first_prompt_generates_title_without_blocking_follow_up(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        self.plugin.select_group(group_id)
+        topic_id = self.plugin.topic_id
+        prompt = "请帮我分析一下最近群聊侧栏布局和消息渲染的问题"
+        self.action("send", value=prompt)
+        config = self.title_config_request()
+        self.assertEqual(config["params"], {})
+        tabs = find_ui(self.render()["main_header"], kind="tab_strip")
+        self.assertEqual(tabs["items"][0]["label"], prompt[:18])
+        self.reply(config, {"enabled": True})
+        request, = self.frames()
+        self.assertEqual(request["method"], "core.generate_session_title")
+        self.assertEqual(request["params"], {"text": prompt, "apply": False, "max_chars": 20})
+        self.action("send", value="再看看筛选条")
+        self.assertFalse(any(f.get("method") == "core.get_title_generation_config"
+                             for f in self.frames(include_title_config=True)))
+        self.assertEqual(store.list_messages(group_id)[-1]["content"], "再看看筛选条")
+        self.render()
+        self.reply(request, {"title": "群聊界面优化", "applied": False})
+        roots = self.render()
+        self.assertIn("left_sidebar", roots)
+        self.assertEqual(find_ui(roots["main_header"], kind="tab_strip")["items"][0]["label"], "群聊界面优化")
+        self.assertFalse(store.get_topic(topic_id)["title_custom"])
+
+    def test_brain_first_post_generates_topic_title_once_and_respects_manual_rename(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        for rename in (False, True):
+            with self.subTest(rename=rename):
+                topic_id = store.create_topic(group_id)["id"]
+                self.plugin.select_group(group_id, topic_id)
+                prompt = "分析最近的构建失败"
+                self.plugin.handle_frame({"id": "brain-post", "method": "mcp.call_tool", "params": {
+                    "tool_name": "post_group_message", "caller": "brain",
+                    "arguments": {"group_id": group_id, "topic_id": topic_id, "content": prompt},
+                }})
+                frames = self.frames(include_title_config=True)
+                response, = [f for f in frames if f.get("id") == "brain-post"]
+                self.assertEqual(response["result"]["structured_content"]["message"]["sender_type"], "brain")
+                config, = [f for f in frames if f.get("method") == "core.get_title_generation_config"]
+                self.reply(config, {"enabled": True})
+                request, = self.frames()
+                self.assertEqual(request["method"], "core.generate_session_title")
+                self.assertEqual(request["params"], {"text": prompt, "apply": False, "max_chars": 20})
+                if rename:
+                    self.tab_action(self.render()["main_header"], "rename", topic_id)
+                    dialog, = self.frames()
+                    self.reply(dialog, {"submitted": True, "values": {"title": "手动标题"}})
+                self.reply(request, {"title": "构建排障", "applied": False})
+                self.action("send", value="继续检查日志")
+                self.assertEqual(store.list_messages(group_id, topic_id=topic_id)[-1]["sender_type"], "user")
+                self.assertFalse(any(f.get("method") in {"core.get_title_generation_config", "core.generate_session_title"}
+                                     for f in self.frames(include_title_config=True)))
+                topic = store.get_topic(topic_id)
+                self.assertEqual(topic["title"], "手动标题" if rename else "构建排障")
+                self.assertEqual(topic["title_custom"], rename)
+
+    def test_manual_topic_name_wins_over_pending_generation(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        self.plugin.select_group(group_id)
+        self.action("send", value="请检查")
+        config = self.title_config_request()
+        self.reply(config, {"enabled": True})
+        request, = self.frames()
+        self.tab_action(self.render()["main_header"], "rename")
+        dialog, = self.frames()
+        self.reply(dialog, {"submitted": True, "values": {"title": "人工命名"}})
+        self.reply(request, {"title": "迟到的标题"})
+        topic = store.get_topic(self.plugin.topic_id)
+        self.assertTrue(topic["title_custom"])
+        self.assertEqual(topic["title"], "人工命名")
+
+    def test_topic_title_silently_falls_back_when_disabled_unsupported_or_failed(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        for case in ("disabled", "unsupported", "failed", "empty"):
+            with self.subTest(case=case):
+                topic_id = store.create_topic(group_id)["id"]
+                self.plugin.select_group(group_id, topic_id)
+                self.action("send", value="检查界面")
+                config = self.title_config_request()
+                if case == "unsupported":
+                    self.plugin.handle_frame({"id": config["id"], "ok": False, "error": {"code": "not_found"}})
+                else:
+                    self.reply(config, {"enabled": case != "disabled"})
+                if case in ("failed", "empty"):
+                    request, = self.frames()
+                    if case == "failed":
+                        self.plugin.handle_frame({"id": request["id"], "ok": False, "error": {"code": "failed"}})
+                    else:
+                        self.reply(request, {"title": "  "})
+                self.assertEqual(self.frames(), [])
+                self.assertEqual(store.get_topic(topic_id)["title"], "检查界面")
+
     def test_topic_tabs_preserve_draft_paging_and_filter_and_rename(self):
         store = self.plugin.store
         group_id = store.create_group("研发", "ws")["id"]
@@ -4770,23 +4914,24 @@ class ProtocolTests(unittest.TestCase):
         self.action("filter_member", member_id=member["id"])
         self.plugin.before_id = message["id"] + 1
         self.plugin.reply_to_msg_id = message["id"]
-        main = self.render()["main_view"]
+        roots = self.render()
+        main = roots["main_view"]
         composer = find_ui(main, key=ui.COMPOSER_KEY)
         self.action(composer["action_id"], value="保留的草稿")
         anchor = find_ui(main, key="chat_scroll")["anchor_key"]
-        self.click(main, "new_topic")
+        self.tab_action(roots["main_header"], "add")
         second = self.plugin.topic_id
         self.assertIsNone(self.plugin.reply_to_msg_id)
         self.assertIsNone(self.plugin.before_id)
-        main = self.render()["main_view"]
+        roots = self.render()
+        main = roots["main_view"]
         self.assertEqual(find_ui(main, key=ui.COMPOSER_KEY)["value"], "")
-        self.click(main, "rename_topic")
+        self.tab_action(roots["main_header"], "rename")
         dialog = next(frame for frame in self.frames() if frame.get("method") == "ui.show_dialog")
         self.reply(dialog, {"submitted": True, "values": {"title": "自定义标题"}})
         store.append_message(group_id, "brain", "大脑", "不覆盖手动标题")
         self.assertEqual(store.get_topic(second)["title"], "自定义标题")
-        main = self.render()["main_view"]
-        self.click(find_ui(main, key=f"topic-tab-{first}"), "select_topic")
+        self.tab_action(self.render()["main_header"], "select", first)
         main = self.render()["main_view"]
         self.assertEqual(self.plugin.member_filter, (member["id"], None))
         self.assertEqual(self.plugin.before_id, message["id"] + 1)
@@ -4794,12 +4939,60 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(find_ui(main, key="chat_scroll")["anchor_key"], anchor)
         self.assertEqual(find_ui(main, key=ui.COMPOSER_KEY)["value"], "保留的草稿")
 
+    def test_inactive_tab_rename_and_archive_preserve_current_topic_and_draft(self):
+        store = self.plugin.store
+        group = store.create_group("研发", "ws")
+        other = store.create_group("其他群", "ws")
+        first = group["topic_id"]
+        current = store.create_topic(group["id"])["id"]
+        self.plugin.select_group(group["id"])
+        self.plugin.composer_draft = "保留草稿"
+        revision = self.plugin.composer_revision
+        self.tab_action(self.render()["main_header"], "rename", first)
+        dialog = next(frame for frame in self.frames() if frame.get("method") == "ui.show_dialog")
+        self.assertEqual(dialog["params"]["fields"][0]["default"], store.get_topic(first)["title"])
+        title = "跨工作区联调与异常恢复流程设计评审及后续跟踪"
+        self.reply(dialog, {"submitted": True, "values": {"title": title}})
+        header = self.render()["main_header"]
+        strip = find_ui(header, key="topic-tabs")
+        self.assertEqual(strip["active_id"], current)
+        self.assertEqual(strip["items"][0]["label"], title)
+        self.assertEqual(strip["items"][0]["tooltip"], title)
+        self.assertIn("双击重命名", strip["items"][1]["tooltip"])
+        self.tab_action(header, "close", first)
+        self.assertEqual(store.get_topic(first)["status"], "archived")
+        strip = find_ui(self.render()["main_header"], key="topic-tabs")
+        self.assertEqual([item["id"] for item in strip["items"]], [current])
+        self.assertEqual(strip["active_id"], current)
+        self.assertEqual((self.plugin.topic_id, self.plugin.composer_revision), (current, revision))
+        self.assertEqual(self.plugin.composer_draft, "保留草稿")
+        for topic_id in (first, other["topic_id"], "missing"):
+            for action in ("rename_topic", "archive_topic", "select_topic"):
+                self.action(action, slot="main_header", group_id=group["id"], topic_id=topic_id)
+        self.assertEqual(self.frames(), [])
+        self.assertEqual(self.plugin.topic_id, current)
+        self.assertEqual(store.get_topic(other["topic_id"])["status"], "active")
+
+    def test_rename_dialog_cannot_change_topic_archived_before_submit(self):
+        store = self.plugin.store
+        group = store.create_group("研发", "ws")
+        self.plugin.select_group(group["id"])
+        topic = store.get_topic(self.plugin.topic_id)
+        self.tab_action(self.render()["main_header"], "rename")
+        dialog = next(frame for frame in self.frames() if frame.get("method") == "ui.show_dialog")
+        self.mcp_call("archive_topic", group_id=group["id"], topic_id=topic["id"])
+        self.reply(dialog, {"submitted": True, "values": {"title": "过期修改"}})
+        archived = store.get_topic(topic["id"])
+        self.assertEqual(archived["status"], "archived")
+        self.assertEqual(archived["title"], topic["title"])
+        self.assertNotEqual(self.plugin.topic_id, topic["id"])
+
     def test_archive_running_topic_confirms_and_history_reuses_bound_session(self):
         group_id, sid, request_id = self.start_bound_group_turn()
         store = self.plugin.store
         old = self.plugin.topic_id
         active = next(iter(self.plugin.orchestrator.turns.values()))
-        self.click(self.render()["main_view"], "archive_topic")
+        self.tab_action(self.render()["main_header"], "close")
         dialog, = self.frames()
         self.assertEqual(dialog["params"]["submit_label"], "停止并归档")
         self.assertEqual(store.get_topic(old)["status"], "active")
@@ -4841,7 +5034,7 @@ class ProtocolTests(unittest.TestCase):
             store.append_message(group_id, "user", "你", f"长历史 {index:02d} " + "长" * 2000)
         store.append_message(group_id, "member", "开发", "最近完成的记录")
         store.append_message(group_id, "member", "开发", "失败记录不恢复", status="failed")
-        self.click(self.render()["main_view"], "archive_topic")
+        self.tab_action(self.render()["main_header"], "close")
         active = self.plugin.topic_id
         self.assertNotEqual(active, old)
         store.append_message(group_id, "user", "你", "另一话题独有内容")
@@ -4872,7 +5065,7 @@ class ProtocolTests(unittest.TestCase):
         store.update_member(member["id"], session_id="old-topic-session")
         store.update_topic(topic_id, title="旧版验收")
         self.plugin.select_group(group_id)
-        self.click(self.render()["main_view"], "archive_topic")
+        self.tab_action(self.render()["main_header"], "close")
         self.assertNotEqual(self.plugin.topic_id, topic_id)
         self.plugin.sync_session_tags()
         request = next(frame for frame in self.frames() if frame.get("method") == "ui.set_session_tags")
@@ -4903,9 +5096,11 @@ class ProtocolTests(unittest.TestCase):
         prompt, = self.frames()
         self.reply(prompt, {"request_id": "second-request"})
         second_run = second_post["relay_run_id"]
-        main = self.render()["main_view"]
-        self.assertTrue(find_ui(main, key="topic-workspace-conflict"))
-        self.assertTrue(find_ui(find_ui(main, key=f"topic-tab-{first}"), kind="dot", tone="info"))
+        roots = self.render()
+        self.assertTrue(find_ui(roots["main_view"], key="topic-workspace-conflict"))
+        tab = find_ui(roots["main_header"], key="topic-tabs")["items"][0]
+        self.assertEqual((tab["id"], tab["dot_tone"], tab["dot_pulse"]), (first, "info", True))
+        self.assertIn("运行中", tab["tooltip"])
 
         posted, _ = self.mcp_call("post_group_message", caller=sid, group_id=group_id, content="第一话题进度")
         self.assertEqual(posted["message"]["topic_id"], first)
@@ -5300,6 +5495,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(card["content"], "开启新话题")
         self.assertNotIn(legacy_content, json.dumps(roots, ensure_ascii=False))
 
+        store.append_message(group_id, "system", "系统", "另一条通知")
         posted, _ = self.mcp_call("post_group_message", group_id=group_id, content="已收到", reply_to_msg_id=separator)
         main = self.render()["main_view"]
         reply = find_ui(main, key=f"msg-{posted['message']['id']}")
@@ -5686,8 +5882,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(find_ui(wave, kind="badge", label="1 进行中"))
         flow = find_ui(main, key="chat_scroll")["items"]
         self.assertEqual(flow[flow.index(wave) + 1]["key"], f"msg-{user['id']}")
-        self.assertIn("规划者 → 执行者、验收者", find_ui(main, key=f"msg-{dispatch['id']}")["directions"])
-        self.assertIn("执行者 ↩ 规划者", find_ui(main, key=f"msg-{report['id']}")["directions"])
+        self.assertIn("→ 执行者、验收者", find_ui(main, key=f"msg-{dispatch['id']}")["directions"])
+        self.assertIn("↩ 规划者", find_ui(main, key=f"msg-{report['id']}")["directions"])
         self.assertTrue(find_ui(find_ui(main, key=f"member-status-{worker['id']}"), kind="dot", tone="danger"))
         for row in (dispatch, short, failed, stream):
             self.assertEqual(find_ui(main, key=f"msg-{row['id']}")["content"], row["content"])

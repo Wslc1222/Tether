@@ -470,6 +470,8 @@ for line in sys.stdin:
             assert p["workspaces"][0]["group_id"]==workspace_groups[0]["id"], p
         elif name=="core.permission_mode_updated":
             assert p=={"mode":"full_access"}, p
+        elif name=="core.title_generation_config_updated":
+            assert p==dict(enabled=True,runner_id="test",model=None,thinking_level=None,service_tier=None), p
         seen.append(name)
 "#,
     );
@@ -565,6 +567,13 @@ for line in sys.stdin:
             RuntimeEvent::PermissionModeUpdated {
                 mode: tether_core::PermissionMode::FullAccess,
             },
+            RuntimeEvent::TitleGenerationConfigUpdated {
+                config: tether_core::TitleGenerationConfig {
+                    enabled: true,
+                    runner_id: Some("test".into()),
+                    ..Default::default()
+                },
+            },
             RuntimeEvent::RequestPersistenceFailed {
                 session_id: sid.clone(),
                 request_id: "r".into(),
@@ -610,6 +619,7 @@ for line in sys.stdin:
                 "core.question_updated",
                 "core.approval_updated",
                 "core.permission_mode_updated",
+                "core.title_generation_config_updated",
             ]);
         }
         if sessions {

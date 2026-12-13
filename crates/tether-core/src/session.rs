@@ -25,6 +25,8 @@ pub enum SessionStatus {
 pub struct Session {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub title_customized: bool,
     pub workspace_id: String,
     pub runner_id: String,
     pub origin: SessionOrigin,
@@ -63,6 +65,7 @@ impl Session {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             title,
+            title_customized: false,
             workspace_id: workspace_id.into(),
             runner_id: runner_id.into(),
             has_brain_prompt: matches!(origin, SessionOrigin::Brain { .. }),

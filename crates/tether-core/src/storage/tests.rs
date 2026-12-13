@@ -17,6 +17,7 @@ fn session(id: &str, workspace_id: &str) -> Session {
     Session {
         id: id.into(),
         title: "新会话".into(),
+        title_customized: false,
         workspace_id: workspace_id.into(),
         runner_id: "codex".into(),
         has_brain_prompt: true,
@@ -383,6 +384,8 @@ fn migrates_legacy_workspace_order_and_backfills_terminal_attention() {
         )
         .replace(",\n    last_attention_at_ms INTEGER", "")
         .replace("    service_tier TEXT,\n", "")
+        .replace("    title_customized INTEGER NOT NULL DEFAULT 0,\n", "")
+        .replace("    title_revision INTEGER NOT NULL DEFAULT 0,\n", "")
         .replace("    permission_mode TEXT,\n", "");
     db.execute_batch(&legacy).unwrap();
     db.execute_batch(
@@ -406,6 +409,8 @@ fn migrates_legacy_workspace_order_and_backfills_terminal_attention() {
         [("a".into(), None, 0), ("z".into(), None, 1)]
     );
     let mut old = store.get_session("old").unwrap().unwrap();
+    assert!(!old.title_customized);
+    assert_eq!(store.title_revision("old").unwrap(), 0);
     assert_eq!(old.service_tier, None);
     assert_eq!(old.permission_mode, None);
     assert_eq!(old.last_attention_at_ms, Some(10));
@@ -415,6 +420,7 @@ fn migrates_legacy_workspace_order_and_backfills_terminal_attention() {
     let cursor = store.list_session_changes(0, 10, None).unwrap().next_cursor;
     old.service_tier = Some("priority".into());
     assert!(store.update_session(&old).unwrap());
+    assert_eq!(store.title_revision("old").unwrap(), 0);
     let page = store.list_session_changes(cursor, 10, None).unwrap();
     let [change] = page.changes.as_slice() else {
         panic!("仅修改档位也应产生一条会话变更");

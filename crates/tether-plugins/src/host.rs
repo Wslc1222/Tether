@@ -780,6 +780,13 @@ impl PluginHost {
                     || json!({ "mode": mode }),
                 );
             }
+            RuntimeEvent::TitleGenerationConfigUpdated { config } => {
+                self.broadcast_topic(
+                    &["controls"],
+                    "core.title_generation_config_updated",
+                    || json!(config),
+                );
+            }
             RuntimeEvent::RequestPersistenceFailed {
                 session_id,
                 request_id,

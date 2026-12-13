@@ -32,7 +32,7 @@ use gpui_kit::{
 };
 use tether_core::{
     FollowUpMode, FollowUpOutcome, QueuedPrompt, RunnerInfo, Session, SessionEvent,
-    SessionEventKind, SessionOrigin, SessionStatus,
+    SessionEventKind, SessionOrigin, SessionStatus, TitleGenerationRequest,
 };
 
 use crate::{
@@ -1052,6 +1052,55 @@ impl TetherWindow {
             })
     }
 
+    fn generate_session_title(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        if !self.generating_titles.insert(id.to_owned()) {
+            return;
+        }
+        self.toast(ToastKind::Info, "正在生成标题…", cx);
+        let session_id = id.to_owned();
+        let generation = cx.background_spawn(async move {
+            let result = runtime.generate_session_title(TitleGenerationRequest {
+                session_id: Some(session_id.clone()),
+                apply: true,
+                ..Default::default()
+            })?;
+            if !result.applied && runtime.get_session(&session_id)?.is_none() {
+                return Err(tether_core::RuntimeError::SessionNotFound(session_id));
+            }
+            Ok(result)
+        });
+        let id = id.to_owned();
+        cx.spawn(async move |view, cx| {
+            let result = generation.await;
+            let _ = view.update(cx, |view, cx| {
+                view.generating_titles.remove(&id);
+                match result {
+                    Ok(result) if result.applied => view.toast(
+                        ToastKind::Success,
+                        format!("已更新标题：{}", result.title),
+                        cx,
+                    ),
+                    Ok(_) => {
+                        view.toast(ToastKind::Info, "标题已在生成期间更新，已保留当前标题", cx)
+                    }
+                    Err(tether_core::RuntimeError::SessionNotFound(_)) => {
+                        view.toast(ToastKind::Warning, "会话已删除，未更新标题", cx)
+                    }
+                    Err(tether_core::RuntimeError::EmptyPrompt) => {
+                        view.toast(ToastKind::Warning, "会话还没有可用于生成标题的消息", cx)
+                    }
+                    Err(error) => {
+                        view.toast(ToastKind::Warning, format!("无法更新标题：{error}"), cx)
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn session_actions(
         &self,
         session: &Session,
@@ -1065,9 +1114,11 @@ impl TetherWindow {
             .filter(|id| !id.is_empty());
         let runner_id = session.runner_id.clone();
         let disabled = self.runtime.is_none() || session.status == SessionStatus::Running;
+        let generating = self.generating_titles.contains(&session.id);
+        let generation_disabled = self.runtime.is_none() || generating;
         let entries = self.plugin_menu_entries(false);
         let menu_key = SharedString::from(format!(
-            "session-menu:{id}:{disabled}:{runner_id}:{external_id:?}:{entries:?}"
+            "session-menu:{id}:{disabled}:{generating}:{generation_disabled}:{runner_id}:{external_id:?}:{entries:?}"
         ));
         let view = cx.weak_entity();
         let menu_id = id.clone();
@@ -1108,6 +1159,20 @@ impl TetherWindow {
                                 },
                             )
                         };
+                        let generate = PopupMenuItem::new(if generating {
+                            "正在生成标题…"
+                        } else {
+                            "生成标题"
+                        })
+                        .icon(Icon::new(AppIcon::Sparkles))
+                        .disabled(generation_disabled)
+                        .on_click({
+                            let (view, id) = (view.clone(), id.clone());
+                            move |_, _, cx| {
+                                let _ = view
+                                    .update(cx, |view, cx| view.generate_session_title(&id, cx));
+                            }
+                        });
                         let delete = PopupMenuItem::new("删除会话")
                             .icon(Icon::new(AppIcon::Trash2))
                             .disabled(disabled)
@@ -1147,7 +1212,7 @@ impl TetherWindow {
                             };
                             let has_above = has_plugin_entries || external_id.is_some();
                             let menu = if has_above { menu.separator() } else { menu };
-                            menu.item(delete)
+                            menu.item(generate).item(delete)
                         });
                         window
                             .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
@@ -1194,7 +1259,7 @@ impl TetherWindow {
             .into_any_element()
     }
 
-    fn has_brain_source(session: &Session) -> bool {
+    pub(super) fn has_brain_source(session: &Session) -> bool {
         session.has_brain_prompt || matches!(session.origin, SessionOrigin::Brain { .. })
     }
 
@@ -1213,11 +1278,7 @@ impl TetherWindow {
 
     pub(super) fn session_metadata(&self, session: &Session, cx: &App) -> Stateful<Div> {
         let palette = Palette::current(cx);
-        let mut label = self.session_badge_label(session);
-        if let Some(model) = &session.model {
-            label.push_str(" · ");
-            label.push_str(model);
-        }
+        let label = self.session_badge_label(session);
         h_flex()
             .id("session-metadata")
             .debug_selector(|| "session-metadata".into())
@@ -1231,29 +1292,18 @@ impl TetherWindow {
             .gap(px(6.))
             .rounded(RADIUS_CONTROL)
             .bg(palette.soft_bg)
-            .when(Self::has_brain_source(session), |row| {
-                row.child(Self::brain_badge_icon(px(13.5), cx)).child(
-                    div()
-                        .debug_selector(|| "session-source-arrow".into())
-                        .flex_shrink_0()
-                        .child(
-                            Icon::new(AppIcon::ArrowRight)
-                                .size(px(11.))
-                                .text_color(palette.text_secondary),
-                        ),
-                )
-            })
-            .child(self.runner_icon(&session.runner_id, px(13.5), cx))
-            .when_some(session.model.clone(), |row, model| {
-                row.child(Label::new("·").text_color(palette.text_secondary))
+            .child(Self::brain_badge_icon(px(13.5), cx))
+            .child(
+                div()
+                    .debug_selector(|| "session-source-arrow".into())
+                    .flex_shrink_0()
                     .child(
-                        Label::new(model)
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.5))
+                        Icon::new(AppIcon::ArrowRight)
+                            .size(px(11.))
                             .text_color(palette.text_secondary),
-                    )
-            })
+                    ),
+            )
+            .child(self.runner_icon(&session.runner_id, px(13.5), cx))
     }
 
     pub(super) fn draft(

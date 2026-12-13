@@ -292,6 +292,8 @@ pub(crate) struct TetherWindow {
     session_draft: Option<SessionDraft>,
     last_draft_options: Option<DraftOptions>,
     composer_picker: PickerState,
+    title_picker: PickerState,
+    generating_titles: HashSet<String>,
     model_picker: Option<OpenModelPicker>,
     workspace_path: Entity<InputState>,
     show_workspace_path: bool,
@@ -604,6 +606,8 @@ impl TetherWindow {
             session_draft: None,
             last_draft_options: None,
             composer_picker: PickerState::default(),
+            title_picker: PickerState::default(),
+            generating_titles: HashSet::new(),
             model_picker: None,
             workspace_path,
             show_workspace_path: false,
@@ -1039,12 +1043,12 @@ impl TetherWindow {
             return true;
         }
         match &self.view {
-            View::Settings => false,
+            View::Settings | View::Plugins => false,
             View::Plugin(id) => {
                 self.plugins.sidebar_mode(id) == tether_plugins::SidebarMode::Sessions
             }
             View::BrainWeb => !self.web_sessions_collapsed,
-            View::Command | View::Plugins => true,
+            View::Command => true,
         }
     }
 
@@ -1555,7 +1559,19 @@ impl TetherWindow {
                             .min_w_0()
                             .truncate(),
                     )
-                    .children(session.map(|row| self.session_metadata(&row.session, cx)))
+                    .children(
+                        session
+                            .filter(|row| Self::has_brain_source(&row.session))
+                            .map(|row| self.session_metadata(&row.session, cx)),
+                    )
+                    .children(
+                        session
+                            .and_then(|row| row.session.permission_mode)
+                            .map(|mode| {
+                                pill(settings::permission_label(mode), cx)
+                                    .debug_selector(|| "session-permission".into())
+                            }),
+                    )
                     .children(
                         workspace.map(|workspace| pill(workspace.name.clone(), cx).max_w(px(180.))),
                     ),

@@ -22,10 +22,12 @@ pub use runner::{
     PendingApproval, PendingUserQuestion, PermissionMode, RunnerApprovalRequest, RunnerBrand,
     RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerQuestionRequest,
     RunnerRequest, RunnerSlashCommand, RunnerSlashCommandKind, RunnerSlashInvocation, RunnerSteer,
-    ServiceTierOption, UserQuestion, UserQuestionAnswer, UserQuestionOption, UserQuestionResponse,
+    ServiceTierOption, TextCompletionRequest, TextCompletionResult, UserQuestion,
+    UserQuestionAnswer, UserQuestionOption, UserQuestionResponse,
 };
 pub use runtime::{
-    FollowUpMode, FollowUpOutcome, QueuedPrompt, RuntimeError, SessionUpdate, TetherRuntime,
+    FollowUpMode, FollowUpOutcome, GeneratedTitle, QueuedPrompt, RuntimeError, SessionUpdate,
+    TetherRuntime, TitleGenerationConfig, TitleGenerationMessage, TitleGenerationRequest,
 };
 pub use session::{
     is_brain_prompt_sender, is_local_prompt_sender, Session, SessionChange, SessionChangeKind,

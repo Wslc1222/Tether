@@ -1,8 +1,8 @@
 use crate::RunnerError;
 use std::{
-    io,
+    io::{self, Read, Write},
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -21,6 +21,31 @@ struct Execution {
 impl CancellationToken {
     pub fn is_cancelled(&self) -> bool {
         self.0.lock().unwrap().cancelled
+    }
+
+    /// 与普通轮次共用取消路径，包括阻塞在管道读写上的 CLI。
+    pub(crate) fn with_timeout<T>(
+        &self,
+        timeout: Duration,
+        run: impl FnOnce() -> Result<T, RunnerError>,
+    ) -> Result<T, RunnerError> {
+        if self.is_cancelled() {
+            return Err(RunnerError::Runtime("文本生成已取消".into()));
+        }
+        let (done, wait) = mpsc::channel::<()>();
+        let cancellation = self.clone();
+        let timer = thread::Builder::new().spawn(move || {
+            if wait.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
+                cancellation.cancel();
+            }
+        })?;
+        let result = run();
+        drop(done);
+        timer.join().expect("文本生成计时线程异常");
+        if self.is_cancelled() {
+            return Err(RunnerError::Runtime("文本生成已取消或超时".into()));
+        }
+        result
     }
 
     pub fn cancel(&self) {
@@ -89,6 +114,37 @@ impl<'a> CliProcess<'a> {
             stdin,
             stdout,
         }))
+    }
+
+    pub(crate) fn complete_text(
+        mut command: Command,
+        request: &crate::TextCompletionRequest,
+        cancellation: &'a CancellationToken,
+    ) -> Result<String, RunnerError> {
+        command
+            .current_dir(&request.workspace_path)
+            .envs(crate::proxy::child_proxy_environment())
+            .envs(&request.env)
+            .stdin(Stdio::piped());
+        cancellation.with_timeout(request.timeout, || {
+            let mut process = Self::spawn(command, cancellation, Duration::ZERO)?
+                .ok_or_else(|| RunnerError::Runtime("文本生成已取消".into()))?;
+            let mut stdin = process.stdin.take().expect("已配置 stdin 管道");
+            let mut stdout = process.stdout.take().expect("已配置 stdout 管道");
+            let mut text = String::new();
+            thread::scope(|scope| -> io::Result<()> {
+                let writer = scope.spawn(move || stdin.write_all(request.prompt.as_bytes()));
+                stdout.read_to_string(&mut text)?;
+                writer.join().expect("文本生成输入线程异常")
+            })?;
+            let status = process
+                .wait_for_exit(request.timeout)?
+                .ok_or_else(|| RunnerError::Runtime("文本生成超时".into()))?;
+            if !status.success() {
+                return Err(RunnerError::Runtime(format!("文本生成失败: {status}")));
+            }
+            Ok(text)
+        })
     }
 
     /// 关闭 stdin，给 CLI 时间完成正常退出。超时后由 Drop 终止并回收进程。

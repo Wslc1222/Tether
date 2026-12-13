@@ -330,3 +330,65 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
     );
     assert!(now.elapsed() < Duration::from_secs(2));
 }
+
+#[cfg(unix)]
+#[test]
+fn print_mode_uses_stdin_and_noninteractive_plan_options() {
+    let directory = tempfile::tempdir().unwrap();
+    let binary = super::super::executable(
+        directory.path(),
+        "agy",
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > args
+cat > prompt
+echo "标题 $TEST_MARK"
+"#,
+    );
+    let request = super::super::completion_request(directory.path());
+    let result =
+        complete_text_with_binary(&binary, request.clone(), &CancellationToken::default()).unwrap();
+    assert_eq!(result.text.trim(), "标题 ok");
+    assert_eq!(result.model, request.model);
+    assert_eq!(
+        fs::read_to_string(directory.path().join("prompt")).unwrap(),
+        request.prompt
+    );
+    let args = fs::read_to_string(directory.path().join("args")).unwrap();
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        [
+            "--print",
+            "--output-format",
+            "text",
+            "--mode",
+            "plan",
+            "--sandbox",
+            "--disable-slash-commands",
+            "--settings",
+            r#"{"toolPermission":"strict"}"#,
+            "--print-timeout",
+            "5000ms",
+            "--model",
+            "test-model",
+            "--effort",
+            "low",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn print_timeout_closes_blocked_pipes_and_kills_descendants() {
+    let directory = tempfile::tempdir().unwrap();
+    let binary = super::super::executable(directory.path(), "agy", "#!/bin/sh\nsleep 10 & wait\n");
+    let mut request = super::super::completion_request(directory.path());
+    request.prompt = "x".repeat(1024 * 1024);
+    request.timeout = Duration::from_millis(150);
+    let start = Instant::now();
+    let token = CancellationToken::default();
+    let error = complete_text_with_binary(&binary, request, &token).unwrap_err();
+    assert!(token.is_cancelled());
+    assert!(error.to_string().contains("超时"));
+    assert!(start.elapsed() < Duration::from_secs(3));
+}

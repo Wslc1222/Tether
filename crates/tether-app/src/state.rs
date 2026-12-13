@@ -6,7 +6,8 @@ use std::{
 use tether_core::{
     is_brain_prompt_sender, ImageAttachment, PendingApproval, PendingUserQuestion, QueuedPrompt,
     RunnerBrand, RunnerInfo, RuntimeError, RuntimeEvent, Session, SessionEvent, SessionEventKind,
-    SessionOrigin, SessionStatus, StoreError, TetherRuntime, Workspace, WorkspaceGroup,
+    SessionOrigin, SessionStatus, StoreError, TetherRuntime, TitleGenerationConfig, Workspace,
+    WorkspaceGroup,
 };
 
 use crate::icons::register_runner_icon;
@@ -185,6 +186,7 @@ pub(crate) struct ConsoleState {
     pub(crate) workspace_groups: Vec<WorkspaceGroup>,
     pub(crate) sessions: Vec<SessionTimeline>,
     pub(crate) runners: Vec<RunnerInfo>,
+    pub(crate) title_generation: TitleGenerationConfig,
     pub(crate) runner_brands: BTreeMap<String, RunnerBrand>,
     pub(crate) detecting: bool,
     selected_session: Option<String>,
@@ -213,6 +215,7 @@ impl ConsoleState {
                 })
                 .collect(),
             runner_brands: runtime.runner_brands(),
+            title_generation: runtime.title_generation_config(),
             ..Self::default()
         };
         for (id, brand) in &state.runner_brands {
@@ -418,6 +421,11 @@ impl ConsoleState {
         app_active: bool,
     ) -> Result<bool, RuntimeError> {
         match event {
+            RuntimeEvent::TitleGenerationConfigUpdated { config } => {
+                let changed = self.title_generation != config;
+                self.title_generation = config;
+                return Ok(changed);
+            }
             RuntimeEvent::PermissionModeUpdated { .. } => {}
             RuntimeEvent::RunnerListUpdated(runners) => {
                 for runner in &runners {
@@ -456,6 +464,7 @@ impl ConsoleState {
                         .is_none_or(|row| {
                             let old = &row.session;
                             old.title != session.title
+                                || old.title_customized != session.title_customized
                                 || old.workspace_id != session.workspace_id
                                 || old.runner_id != session.runner_id
                                 || old.origin != session.origin

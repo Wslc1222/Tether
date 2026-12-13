@@ -199,6 +199,100 @@ pub enum ProgressVariant {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TabStripItem {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dot_tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dot_pulse: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge_tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TabStrip {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub items: Vec<TabStripItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_id: Option<String>,
+    pub select_action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rename_action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grow: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_max_width: Option<f32>,
+}
+
+impl TabStrip {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if std::iter::once(&self.select_action_id)
+            .chain(self.close_action_id.iter())
+            .chain(self.rename_action_id.iter())
+            .chain(self.add_action_id.iter())
+            .any(|action| action.trim().is_empty())
+        {
+            return Err("tab_strip 动作 ID 不能为空");
+        }
+        if self
+            .tab_max_width
+            .is_some_and(|width| !(80.0..=480.0).contains(&width))
+        {
+            return Err("tab_strip.tab_max_width 必须在 80 到 480 之间");
+        }
+        let mut ids = std::collections::HashSet::new();
+        for item in &self.items {
+            if item.id.trim().is_empty() || !ids.insert(&item.id) {
+                return Err("tab_strip 标签 ID 不能为空或重复");
+            }
+            for tone in item.dot_tone.iter().chain(&item.badge_tone) {
+                if !matches!(
+                    tone.as_str(),
+                    "info" | "warning" | "success" | "danger" | "accent" | "muted"
+                ) {
+                    return Err("tab_strip 状态点或角标颜色无效");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_tab_strip<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Box<TabStrip>, D::Error> {
+    let strip = Box::<TabStrip>::deserialize(deserializer)?;
+    strip.validate().map_err(serde::de::Error::custom)?;
+    Ok(strip)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UiNode {
     /// 通用弹性容器（参考 ChatKit Box），支持层级表面、内边距、圆角、对齐、尺寸与点击事件。
@@ -755,6 +849,7 @@ pub enum UiNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         full_width: Option<bool>,
     },
+    TabStrip(#[serde(deserialize_with = "deserialize_tab_strip")] Box<TabStrip>),
     ModelPicker {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
@@ -785,6 +880,7 @@ pub enum UiNode {
 impl UiNode {
     pub fn key(&self) -> Option<&str> {
         match self {
+            Self::TabStrip(strip) => strip.key.as_deref(),
             Self::ChatComposer(composer) => composer.key.as_deref(),
             Self::ChatMessage(message) => message.key.as_deref(),
             Self::ChatTimeline(timeline) => timeline.key.as_deref(),

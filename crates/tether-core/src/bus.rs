@@ -24,6 +24,9 @@ pub enum RuntimeEvent {
     PermissionModeUpdated {
         mode: PermissionMode,
     },
+    TitleGenerationConfigUpdated {
+        config: crate::TitleGenerationConfig,
+    },
     RunnerListUpdated(Vec<RunnerInfo>),
     QueueUpdated {
         session_id: String,

@@ -1,7 +1,8 @@
 use crate::{
     session::is_brain_prompt_sender, AccessMode, PermissionMode, Session, SessionChange,
     SessionChangeKind, SessionChangesPage, SessionEvent, SessionEventKind, SessionEventsPage,
-    SessionOrigin, SessionStatus, SessionUsage, Workspace, WorkspaceGroup,
+    SessionOrigin, SessionStatus, SessionUsage, TitleGenerationConfig, TitleGenerationMessage,
+    Workspace, WorkspaceGroup,
 };
 use rusqlite::{params, types::Type, Connection, OptionalExtension, Row};
 use serde::de::{value::StrDeserializer, DeserializeOwned};
@@ -41,6 +42,10 @@ pub struct SqliteStore {
 }
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS runtime_settings (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS workspace_groups (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
@@ -58,6 +63,8 @@ CREATE TABLE IF NOT EXISTS workspaces (
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY NOT NULL,
     title TEXT NOT NULL,
+    title_customized INTEGER NOT NULL DEFAULT 0,
+    title_revision INTEGER NOT NULL DEFAULT 0,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     runner_id TEXT NOT NULL,
     origin TEXT NOT NULL,
@@ -109,10 +116,10 @@ CREATE INDEX IF NOT EXISTS session_changes_workspace_seq
 const WORKSPACE_COLUMNS: &str = "id, name, path, access_mode, default_runner, group_id, sort_order";
 const SESSION_COLUMNS: &str = "id, title, workspace_id, runner_id, origin, status,
     external_session_id, model, thinking_level, unread, created_at_ms, updated_at_ms,
-    last_attention_at_ms, service_tier, permission_mode";
+    last_attention_at_ms, service_tier, permission_mode, title_customized";
 const SESSION_COLUMNS_S: &str = "s.id, s.title, s.workspace_id, s.runner_id, s.origin, s.status,
     s.external_session_id, s.model, s.thinking_level, s.unread, s.created_at_ms, s.updated_at_ms,
-    s.last_attention_at_ms, s.service_tier, s.permission_mode";
+    s.last_attention_at_ms, s.service_tier, s.permission_mode, s.title_customized";
 
 impl SqliteStore {
     /// 默认使用 `$XDG_DATA_HOME/tether/tether.db` 或 `~/.local/share/tether/tether.db`。
@@ -206,6 +213,28 @@ impl SqliteStore {
         if !has_permission_mode {
             transaction.execute("ALTER TABLE sessions ADD COLUMN permission_mode TEXT", [])?;
         }
+        let has_title_customized: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'title_customized')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_title_customized {
+            transaction.execute(
+                "ALTER TABLE sessions ADD COLUMN title_customized INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        let has_title_revision: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'title_revision')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_title_revision {
+            transaction.execute(
+                "ALTER TABLE sessions ADD COLUMN title_revision INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         let has_brain_prompt_column: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions')
                            WHERE name = 'has_brain_prompt')",
@@ -266,6 +295,30 @@ impl SqliteStore {
         transaction.commit()?;
 
         Ok(Self { db })
+    }
+
+    pub(crate) fn title_generation_config(&self) -> Result<TitleGenerationConfig, StoreError> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT value FROM runtime_settings WHERE key = 'title_generation'",
+                [],
+                |row| read_json(row, 0),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn set_title_generation_config(
+        &self,
+        config: &TitleGenerationConfig,
+    ) -> Result<(), StoreError> {
+        self.db.execute(
+            "INSERT INTO runtime_settings (key, value) VALUES ('title_generation', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [serde_json::to_string(config)?],
+        )?;
+        Ok(())
     }
 
     pub fn create_workspace(&self, workspace: &Workspace) -> Result<(), StoreError> {
@@ -482,9 +535,18 @@ impl SqliteStore {
     }
 
     pub fn update_session(&self, session: &Session) -> Result<bool, StoreError> {
+        self.update_session_with_title_edit(session, false)
+    }
+
+    pub(crate) fn update_session_with_title_edit(
+        &self,
+        session: &Session,
+        title_edited: bool,
+    ) -> Result<bool, StoreError> {
         struct SessionSnapshot {
             workspace_id: String,
             title: String,
+            title_customized: bool,
             status: String,
             external_session_id: Option<String>,
             model: Option<String>,
@@ -498,13 +560,14 @@ impl SqliteStore {
         let previous = transaction
             .query_row(
                 "SELECT workspace_id, title, status, external_session_id, model, thinking_level,
-                        updated_at_ms, last_attention_at_ms, service_tier, permission_mode
+                        updated_at_ms, last_attention_at_ms, service_tier, permission_mode, title_customized
                  FROM sessions WHERE id = ?1",
                 [&session.id],
                 |row| {
                     Ok(SessionSnapshot {
                         workspace_id: row.get(0)?,
                         title: row.get(1)?,
+                        title_customized: row.get(10)?,
                         status: row.get(2)?,
                         external_session_id: row.get(3)?,
                         model: row.get(4)?,
@@ -520,8 +583,18 @@ impl SqliteStore {
         let Some(previous) = previous else {
             return Ok(false);
         };
+        let title_changed = previous.title != session.title
+            || previous.title_customized != session.title_customized;
+        // 即使用户重新提交了相同标题，也要让此前发起的生成失效。
+        if title_edited || title_changed {
+            transaction.execute(
+                "UPDATE sessions SET title = ?2, title_customized = ?3,
+                 title_revision = title_revision + 1 WHERE id = ?1",
+                params![session.id, session.title, session.title_customized],
+            )?;
+        }
         let updated = write_session_update(&transaction, session)?;
-        let substantive_changed = previous.title != session.title
+        let substantive_changed = title_changed
             || previous.status != status_text(session.status)
             || previous.external_session_id != session.external_session_id
             || previous.model != session.model
@@ -539,6 +612,48 @@ impl SqliteStore {
                 session
                     .updated_at_ms
                     .max(session.last_attention_at_ms.unwrap_or(0)),
+            )?;
+        }
+        transaction.commit()?;
+        Ok(updated)
+    }
+
+    pub(crate) fn title_revision(&self, session_id: &str) -> Result<i64, StoreError> {
+        Ok(self.db.query_row(
+            "SELECT title_revision FROM sessions WHERE id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// 仅在生成期间没有其他标题写入时提交，自动生成还需保护已有的手动标题。
+    pub(crate) fn apply_generated_title(
+        &self,
+        session_id: &str,
+        title: &str,
+        expected_revision: i64,
+        automatic: bool,
+    ) -> Result<Option<Session>, StoreError> {
+        let transaction = self.db.unchecked_transaction()?;
+        let updated = transaction
+            .query_row(
+                &format!(
+                    "UPDATE sessions SET title = ?2, title_customized = 0,
+                 title_revision = title_revision + 1
+                 WHERE id = ?1 AND title_revision = ?3 AND (NOT ?4 OR title_customized = 0)
+                 RETURNING {SESSION_COLUMNS}, has_brain_prompt"
+                ),
+                params![session_id, title, expected_revision, automatic],
+                read_session,
+            )
+            .optional()?;
+        if let Some(session) = &updated {
+            record_session_change(
+                &transaction,
+                session_id,
+                &session.workspace_id,
+                SessionChangeKind::Updated,
+                now_ms(),
             )?;
         }
         transaction.commit()?;
@@ -709,6 +824,58 @@ impl SqliteStore {
             insert_event(&self.db, event, false)?;
         }
         Ok(())
+    }
+
+    /// 只读最近六条提示及对应正文，避免把工具、思考摘要和附件路径传入标题模型。
+    pub(crate) fn title_messages(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<TitleGenerationMessage>, StoreError> {
+        let mut query = self.db.prepare_cached(
+            "SELECT json_extract(kind, '$.type'), COALESCE(json_extract(kind, '$.text'), json_extract(kind, '$.summary'))
+             FROM session_events WHERE session_id = ?1 AND sequence >= COALESCE((
+                 SELECT sequence FROM session_events WHERE session_id = ?1
+                   AND json_extract(kind, '$.type') = 'prompt'
+                 ORDER BY sequence DESC LIMIT 1 OFFSET 5
+             ), 0) AND json_extract(kind, '$.type') IN ('prompt', 'assistant_delta', 'completed')
+             ORDER BY sequence",
+        )?;
+        let mut rows = query.query([session_id])?;
+        let mut messages: Vec<TitleGenerationMessage> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let kind: String = row.get(0)?;
+            let text: String = row.get(1)?;
+            let role = if kind == "prompt" {
+                "user"
+            } else {
+                "assistant"
+            };
+            if let Some(last) = messages
+                .last_mut()
+                .filter(|m| m.role == "assistant" && role == "assistant")
+            {
+                // 流式正文优先，只有未发送正文时才使用完成摘要。
+                if kind == "assistant_delta" && last.text.len() < 8192 {
+                    last.text.push_str(&text);
+                }
+            } else {
+                messages.push(TitleGenerationMessage {
+                    role: role.into(),
+                    text,
+                });
+            }
+        }
+        Ok(messages)
+    }
+
+    pub(crate) fn has_prompt(&self, session_id: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM session_events
+             WHERE session_id = ?1 AND json_extract(kind, '$.type') = 'prompt')",
+            )?
+            .query_row([session_id], |row| row.get(0))?)
     }
 
     pub(crate) fn latest_request_id(&self, session_id: &str) -> Result<Option<String>, StoreError> {
@@ -960,10 +1127,11 @@ fn read_session_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<Session> {
     Ok(Session {
         id: row.get(offset)?,
         title: row.get(offset + 1)?,
+        title_customized: row.get(offset + 15)?,
         workspace_id: row.get(offset + 2)?,
         runner_id: row.get(offset + 3)?,
         has_brain_prompt: matches!(origin, SessionOrigin::Brain { .. })
-            || row.get::<_, bool>(offset + 15)?,
+            || row.get::<_, bool>(offset + 16)?,
         origin,
         status: read_enum(row, offset + 5)?,
         external_session_id: row.get(offset + 6)?,
@@ -1006,13 +1174,12 @@ fn read_session_change(row: &Row<'_>) -> rusqlite::Result<SessionChange> {
 fn write_session_update(db: &Connection, session: &Session) -> Result<bool, StoreError> {
     Ok(db
         .prepare_cached(
-            "UPDATE sessions SET title = ?2, status = ?3, external_session_id = ?4,
-         model = ?5, thinking_level = ?6, unread = ?7, updated_at_ms = ?8,
-         last_attention_at_ms = ?9, service_tier = ?10, permission_mode = ?11 WHERE id = ?1",
+            "UPDATE sessions SET status = ?2, external_session_id = ?3,
+         model = ?4, thinking_level = ?5, unread = ?6, updated_at_ms = ?7,
+         last_attention_at_ms = ?8, service_tier = ?9, permission_mode = ?10 WHERE id = ?1",
         )?
         .execute(params![
             session.id,
-            session.title,
             status_text(session.status),
             session.external_session_id,
             session.model,
@@ -1030,7 +1197,7 @@ fn insert_session(db: &Connection, session: &Session) -> Result<(), StoreError> 
     db.execute(
         &format!(
             "INSERT INTO sessions ({SESSION_COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
         ),
         params![
             session.id,
@@ -1048,6 +1215,7 @@ fn insert_session(db: &Connection, session: &Session) -> Result<(), StoreError> 
             session.last_attention_at_ms,
             session.service_tier,
             session.permission_mode.map(PermissionMode::as_str),
+            session.title_customized,
         ],
     )?;
     Ok(())

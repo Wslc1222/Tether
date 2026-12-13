@@ -189,6 +189,125 @@ fn webview_entry_must_be_a_file_inside_the_plugin_directory() {
 }
 
 #[tokio::test]
+async fn webview_configures_title_generation_and_applies_a_plugin_runner_title() {
+    let temp = tempfile::tempdir().unwrap();
+    write_frontend(temp.path(), "frontend");
+    let manifest = write_plugin(
+        temp.path(),
+        "provider",
+        r#"
+import json, sys
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame.get("event") == "host.shutdown":
+        break
+    if frame.get("event") == "runner.run_turn":
+        p = frame["params"]
+        req = p["request"]
+        event = dict(type="completed", summary="会话新标题")
+        if req["model"] == "broken":
+            event = dict(type="failed", message="生成失败")
+        print(json.dumps(dict(event="runner.turn_event", params=dict(runner_id=p["runner_id"],
+            session_id=req["session_id"], request_id=req["request_id"], event=event))), flush=True)
+"#,
+    );
+    let source = fs::read_to_string(&manifest).unwrap();
+    fs::write(manifest, format!("{source}\n[[runners]]\nid='title'\n")).unwrap();
+    let runtime = runtime();
+    let host = discover(runtime.clone(), temp.path(), [temp.path()]);
+    host.set_active_webview(Some("frontend")).unwrap();
+    let call = |method: &'static str, params| host.call_webview_rpc("frontend", method, params);
+    let generate = "core.generate_session_title";
+    for (method, params, code) in [
+        (
+            "core.set_title_generation_config",
+            json!({}),
+            "invalid_params",
+        ),
+        (generate, json!({"text":"  "}), "invalid_params"),
+        (
+            generate,
+            json!({"text":"正文","max_chars":0}),
+            "invalid_params",
+        ),
+        (generate, json!({"text":"正文"}), "unavailable"),
+        (
+            generate,
+            json!({"text":"正文","runner_id":"missing"}),
+            "not_found",
+        ),
+    ] {
+        assert_eq!(call(method, params).await.unwrap_err().code, code);
+    }
+
+    call("events.subscribe", json!({"topics":["controls"]}))
+        .await
+        .unwrap();
+    let updates = runtime.subscribe();
+    let mut events = host.subscribe_webview_events();
+    let config = call(
+        "core.set_title_generation_config",
+        json!({
+            "enabled":true, "runner_id":" provider.title ", "model":" m ", "thinking_level":" "
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        config,
+        json!({
+            "enabled":true, "runner_id":"provider.title", "model":"m", "thinking_level":null, "service_tier":null
+        })
+    );
+    assert_eq!(
+        call("core.get_title_generation_config", json!({}))
+            .await
+            .unwrap(),
+        config
+    );
+    host.push_runtime_event(updates.try_recv().unwrap());
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.event, "core.title_generation_config_updated");
+    assert_eq!(event.params, config);
+
+    host.start_plugin("provider").await.unwrap();
+    let workspace = runtime
+        .add_workspace(temp.path(), tether_core::AccessMode::ReadOnly)
+        .unwrap();
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            "provider.title",
+            tether_core::SessionOrigin::Local,
+            "原标题",
+            None,
+            None,
+        )
+        .unwrap();
+    let params = json!({"session_id":session.id,"text":"正文","apply":true});
+    let result = timeout(WAIT, call(generate, params))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result,
+        json!({"title":"会话新标题","applied":true,"runner_id":"provider.title","model":"m"})
+    );
+    assert_eq!(
+        runtime.get_session(&session.id).unwrap().unwrap().title,
+        "会话新标题"
+    );
+    assert_eq!(
+        call(generate, json!({"text":"正文","model":"broken"}))
+            .await
+            .unwrap_err()
+            .code,
+        "internal_error"
+    );
+    assert!(host.stop_all().await.is_empty());
+}
+
+#[tokio::test]
 async fn frontend_init_rpc_and_live_events_use_the_shared_protocol() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("plugins");

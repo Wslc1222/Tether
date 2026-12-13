@@ -60,6 +60,70 @@ fn all_ui_nodes_round_trip_with_stable_wire_names() {
 }
 
 #[test]
+fn tab_strip_is_a_patchable_leaf_with_validated_actions_and_items() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let frame = |node: &Value| {
+        json!({"event":"ui.render_patch","params":{
+            "slot":"main_header","key":"docs","node":node
+        }})
+    };
+    let empty = json!({"kind":"tab_strip","key":"docs","items":[],"select_action_id":"select"});
+    let wire = json!({
+        "kind":"tab_strip","key":"docs","active_id":"a","grow":true,"tab_max_width":200.0,
+        "select_action_id":"select","rename_action_id":"rename","close_action_id":"close",
+        "add_action_id":"add","add_tooltip":"新文档","add_payload":[1],
+        "items":[{"id":"a","label":"文档","icon":"file-text","tooltip":"文档 A",
+            "dot_tone":"info","dot_pulse":true,"badge":"1","badge_tone":"danger",
+            "closable":true,"close_icon":"archive","close_tooltip":"归档","payload":{"folder":2}}]
+    });
+    let mut root: UiNode =
+        serde_json::from_value(json!({"kind":"row","children":[empty]})).unwrap();
+    for node in [&wire, &empty] {
+        validator.validate(&frame(node)).unwrap();
+        let strip: UiNode = serde_json::from_value(node.clone()).unwrap();
+        assert_eq!(strip.key(), Some("docs"));
+        assert_eq!(serde_json::to_value(&strip).unwrap(), *node);
+        assert!(root.patch_by_key("docs", strip));
+        let mut count = 0;
+        root.visit(&mut |_| count += 1);
+        assert_eq!(count, 2);
+        assert_eq!(serde_json::to_value(&root).unwrap()["children"][0], *node);
+    }
+    for (field, value) in [
+        ("items", json!([{"id":"","label":"空"}])),
+        (
+            "items",
+            json!([{"id":"a","label":"一","dot_tone":"unknown"}]),
+        ),
+        ("items", json!([{"id":"a","label":"一","x":1}])),
+        (
+            "items",
+            json!([{"id":"a","label":"一"},{"id":"a","label":"一"}]),
+        ),
+        ("select_action_id", json!("")),
+        ("rename_action_id", json!(" ")),
+        ("tab_max_width", json!(79)),
+        ("tab_max_width", json!(481)),
+        ("unexpected", json!(true)),
+    ] {
+        let mut invalid = wire.clone();
+        invalid[field] = value;
+        assert!(!validator.is_valid(&frame(&invalid)), "{invalid}");
+        assert!(serde_json::from_value::<UiNode>(invalid).is_err());
+    }
+    let mut duplicate = wire;
+    duplicate["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"a","label":"二"}));
+    assert!(serde_json::from_value::<UiNode>(duplicate).is_err());
+}
+
+#[test]
 fn legacy_v3_app_frames_keep_the_strict_four_field_shape() {
     let old_schema = json!({
         "type":"object",

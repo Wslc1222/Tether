@@ -5,8 +5,8 @@ use crate::{
     ContextUsage, ImageAttachment, PermissionMode, RunnerAccountInfo, RunnerApprovalRequest,
     RunnerBrand, RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome,
     RunnerQuestionRequest, RunnerRequest, RunnerSlashCommand, RunnerSlashInvocation, RunnerSteer,
-    ServiceTierOption, SessionEventKind, SessionUsage, TokenBreakdown, UserQuestion,
-    UserQuestionOption, UserQuestionResponse,
+    ServiceTierOption, SessionEventKind, SessionUsage, TextCompletionRequest, TextCompletionResult,
+    TokenBreakdown, UserQuestion, UserQuestionOption, UserQuestionResponse,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -132,6 +132,15 @@ impl AgentRunner for CodexRunner {
         Some(info)
     }
 
+    fn complete_text(
+        &self,
+        request: TextCompletionRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<TextCompletionResult, RunnerError> {
+        let binary = binary_path().ok_or_else(|| RunnerError::BinaryNotFound(self.id().into()))?;
+        complete_text_with_binary(&binary, request, cancellation)
+    }
+
     fn run(
         &self,
         request: RunnerRequest,
@@ -204,6 +213,43 @@ impl AgentRunner for CodexRunner {
             shell_quote(external_session_id)
         ))
     }
+}
+
+fn complete_text_with_binary(
+    binary: &Path,
+    request: TextCompletionRequest,
+    cancellation: &CancellationToken,
+) -> Result<TextCompletionResult, RunnerError> {
+    let mut command = Command::new(binary);
+    let output = tempfile::NamedTempFile::new()?;
+    command.args([
+        "exec",
+        "--ephemeral",
+        "--sandbox",
+        "read-only",
+        "--skip-git-repo-check",
+        "--color",
+        "never",
+    ]);
+    if let Some(model) = &request.model {
+        command.arg("--model").arg(model);
+    }
+    if let Some(level) = &request.thinking_level {
+        command
+            .arg("-c")
+            .arg(format!("model_reasoning_effort={}", json!(level)));
+    }
+    if let Some(tier) = &request.service_tier {
+        command
+            .arg("-c")
+            .arg(format!("service_tier={}", json!(codex_service_tier(tier))));
+    }
+    command.arg("-o").arg(output.path()).arg("-");
+    CliProcess::complete_text(command, &request, cancellation)?;
+    Ok(TextCompletionResult {
+        text: fs::read_to_string(output.path())?,
+        model: request.model,
+    })
 }
 
 fn binary_path() -> Option<PathBuf> {

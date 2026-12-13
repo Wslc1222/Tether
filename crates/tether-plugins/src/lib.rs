@@ -32,7 +32,8 @@ pub use rpc::{RpcError, RpcFrame, RpcId};
 pub use runner::{ControlResponse, PluginTurnEvent};
 pub use ui::{
     BadgeState, DialogSpec, KeyValueItem, ListItem, ModalSize, PluginSlot, RichBlockOutput,
-    RightPanelMode, SelectOption, SetModalParams, SetRightPanelParams, StatusItem, TabItem, UiNode,
+    RightPanelMode, SelectOption, SetModalParams, SetRightPanelParams, StatusItem, TabItem,
+    TabStrip, TabStripItem, UiNode,
 };
 
 pub const PROTOCOL_VERSION: u32 = 3;

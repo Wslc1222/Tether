@@ -554,6 +554,15 @@ class Store:
                          {"title", "title_auto", "title_custom"})
         return self.get_topic(topic_id)
 
+    def apply_generated_title(self, group_id: str, topic_id: str, title: str) -> bool:
+        with self.connection:
+            return self.connection.execute(
+                """UPDATE group_topics SET title = ?
+                   WHERE id = ? AND group_id = ? AND title_custom = 0 AND status = 'active'
+                     AND EXISTS (SELECT 1 FROM groups WHERE id = group_topics.group_id AND archived = 0)""",
+                (title, topic_id, group_id),
+            ).rowcount == 1
+
     def select_topic(self, group_id: str, topic_id: str) -> None:
         topic = self.get_topic(topic_id)
         if topic is None or topic["group_id"] != group_id or topic["status"] != "active":

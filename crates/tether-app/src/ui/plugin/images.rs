@@ -489,6 +489,7 @@ impl PluginRenderer<'_, '_> {
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .role(Role::Button)
                     .aria_label(format!("打开图片 {name}"))
+                    .map(|el| self.slot.clickable(el))
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         cx.open_with_system(&path);

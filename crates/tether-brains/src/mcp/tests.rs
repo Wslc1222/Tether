@@ -372,6 +372,7 @@ fn test_session(id: &str, workspace_id: &str) -> Session {
     Session {
         id: id.into(),
         title: "测试会话".into(),
+        title_customized: false,
         workspace_id: workspace_id.into(),
         runner_id: "synthetic".into(),
         has_brain_prompt: false,

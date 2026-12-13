@@ -94,6 +94,7 @@ entry = "dist/index.html"
 | --- | --- |
 | 工作区 | `core.list_workspaces`、`core.add_workspace`、`core.remove_workspace`、`core.set_workspace_access_mode`、`core.set_workspace_default_runner`、`core.list_workspace_groups`、`core.create_workspace_group`、`core.rename_workspace_group`、`core.delete_workspace_group`、`core.move_workspace`、`core.reorder_workspaces`、`core.reorder_workspace_groups` |
 | 会话 | `core.list_sessions`、`core.list_session_changes`、`core.get_session`、`core.create_session`、`core.update_session`、`core.delete_session` |
+| 会话标题 | `core.get_title_generation_config`、`core.set_title_generation_config`、`core.generate_session_title` |
 | 历史与用量 | `core.list_session_events`、`core.session_timeline`、`core.session_usage`、`core.all_session_usages` |
 | 轮次与队列 | `core.send_prompt`、`core.submit_follow_up`、`core.list_queue`、`core.remove_queued`、`core.resume_queue`、`core.cancel_session`、`core.cancel_request` |
 | 用户控制 | `core.list_pending_questions`、`core.answer_question`、`core.list_pending_approvals`、`core.respond_approval` |
@@ -106,6 +107,15 @@ entry = "dist/index.html"
 `core.list_runner_commands({runner_id,workspace_id,session_id?})` 查询指定工作区和可选现有会话的斜杠命令目录。每项包含 `name`（省略开头的 `/`）、`description`、`source` 及 `kind`（`command` 或 `skill`，默认 `command`）。
 
 `list_session_changes` 按递增游标分页返回新增、更新或删除的会话变更，支持可选 `cursor`（默认 0）、`limit`（1–100，默认 50）与 `workspace_id`。创建会话传入 `workspace_id`、`runner_id`、`title`，可同时传 `origin`、`external_session_id`、`model`、`thinking_level`、`service_tier`。更新时将 `title`、`model`、`thinking_level`、`service_tier`、`unread` 中需要修改的字段与 `session_id` 平铺。省略模型或档位字段时沿用现值，传 null 或空白字符串时清除。运行中的会话禁止更新模型和档位。会话摘要和 `core.session_updated` 携带可空的 `service_tier`。
+
+子进程和主视图 WebView 均可调用标题接口。`host.init` 快照保持原有结构，初始配置通过 `core.get_title_generation_config({})` 读取。`core.set_title_generation_config({enabled,runner_id?,model?,thinking_level?,service_tier?})` 整体替换并持久化配置。布尔值 `enabled` 必填，其余四项为可空字符串，去除首尾空白后保存，省略、传 null 或空白字符串均清除该项。两个方法均返回生效的 `TitleGenerationConfig`，包含全部五个字段。
+
+`enabled` 默认关闭。开启后，首条有正文的提示可触发自动生成，手动改名的会话受保护。`core.get_session` 返回的 `title_customized` 表示是否手动改名。`core.generate_session_title({session_id?,text?,messages?,runner_id?,model?,thinking_level?,service_tier?,prompt?,max_chars?,apply?})` 显式生成标题，不受开关限制，也不占用会话轮次。
+
+- `messages` 是按顺序排列的 `{role,text}` 字符串对象数组，`text` 会追加为一条用户消息。未提供消息和有效正文时，按 `session_id` 读取最近的会话内容。`prompt` 自定义生成指令，`max_chars` 为正整数，默认 28。
+- 优先采用请求指定的执行器，其次是配置的执行器。两者均未指定时优先使用会话执行器，再回退到可用执行器。模型和档位依次采用请求、匹配的配置、同一执行器的会话设置和执行器默认值。
+- 返回 `GeneratedTitle` 对象 `{title,applied,runner_id,model}`，其中 `model` 可为 null。`apply` 默认 false。传入 `session_id` 且 `apply: true` 时可覆盖手动标题，成功写回后 `applied` 为 true，并通过 `core.session_updated` 同步新标题。
+- 无有效内容或参数格式错误返回 `invalid_params`，会话或指定的执行器未找到返回 `not_found`，无可用执行器返回 `unavailable`，模型调用失败或生成结果为空返回 `internal_error`。
 
 `PermissionMode` 支持 `cli_default`（跟随 CLI 原生）、`read_only`（只读）、`auto_execute`（自动执行）、`full_access`（完全访问）。`core.get_permission_mode` 和 `core.set_permission_mode({mode})` 读取和设置全局默认权限。`full_access` 在 Codex 中允许访问工作区外文件和网络，执行免审批。agy 沿用 `auto_execute` 的行为。系统权限由 macOS 管理，插件可用 `app.open_url({url})` 打开 `x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles` 引导用户确认「App 管理」授权。
 
@@ -130,7 +140,7 @@ entry = "dist/index.html"
 | `usage` | `core.usage_updated`。宿主能读取该会话时还向 `sessions` 订阅者推送更新后的摘要 |
 | `accounts`、`runners`、`workspaces` | 分别为 `core.account_updated`、`core.runners_updated`、`core.workspace_changed` |
 | `queues` | `core.queue_updated`、`core.queue_start_failed` |
-| `controls` | `core.question_updated`、`core.approval_updated`、`core.permission_mode_updated`。全局默认权限实际改变时发送 `{"mode": "<PermissionMode>"}`。 |
+| `controls` | `core.question_updated`、`core.approval_updated`、`core.permission_mode_updated`、`core.title_generation_config_updated`。全局默认权限实际改变时发送 `{"mode": "<PermissionMode>"}`。每次成功保存标题配置后，标题事件的 `params` 直接使用与 `core.get_title_generation_config` 返回值相同的五字段对象。 |
 | `brains`、`mcp_audit` | 分别为 `brains.status_changed`、`brains.mcp_audit` |
 
 ## 执行器、大脑与宿主
@@ -225,7 +235,10 @@ entry = "dist/index.html"
 - `ui.render({slot,root})` 替换已声明槽位的整棵树。`ui.render_patch({slot,key,node})` 替换首次匹配的子树，替换节点必须带相同的 key。找不到节点时返回 `not_found`。
 - 声明 `modal` 的插件可调用 `ui.set_modal({open,title?,size?})`。打开时关闭浮卡，并在窗口中央展示调用方的 `modal` 槽位。窗口同一时间展示一个插件弹窗。`sm`、`md`、`lg` 的目标宽度分别为 420、540、680px，随窗口缩小，最大高度为视口的 82%，内容可滚动。默认尺寸为 `md`，标题缺省或为空白时取插件名。未声明槽位返回 `forbidden`。传 `open: false` 只关闭调用方的弹窗。
 - 关闭按钮、遮罩、Escape、视图切换和插件停止、重启或禁用都会关闭弹窗。弹窗可见性变化会发送 `ui.slot_state`。弹窗内的下拉层可先关闭，`ui.show_dialog` 可叠在弹窗上方并优先响应 Escape。
-- 42 个原语使用蛇形 `kind`。布局包括 `box`（通用弹性容器，支持 `direction`、`surface`、`padding`、`gap`、`radius`、`border`、`accent_bar`、`align`、`justify`、`grow`、`fit_content`、宽高与点击）、`row`、`column`、`grid`、`scroll`、`chat_timeline`、`collapsible`、`list`、`card`、`section`、`tabs`、`divider`、`spacer`（支持 `size = "flex"`）。内容包括 `text`、`badge`、`dot`、`icon`、`alert`、`avatar`、`spinner`、`skeleton`、`kbd`、`link`、`stat`、`progress`、`key_value`、`markdown`、`image`、`code`、`table`、`log_list`、`empty_state`、`chat_message`。交互包括 `button`（支持 `primary`/`secondary`/`success`/`warning`/`info`/`danger`/`ghost`、`icon`、`size`、`full_width`）、`checkbox`、`input`、`textarea`、`chat_composer`、`select`、`switch`、`segmented`、`model_picker`。
+- 43 个原语使用蛇形 `kind`。布局包括 `box`（通用弹性容器，支持 `direction`、`surface`、`padding`、`gap`、`radius`、`border`、`accent_bar`、`align`、`justify`、`grow`、`fit_content`、宽高与点击）、`row`、`column`、`grid`、`scroll`、`chat_timeline`、`collapsible`、`list`、`card`、`section`、`tabs`、`tab_strip`、`divider`、`spacer`（支持 `size = "flex"`）。内容包括 `text`、`badge`、`dot`、`icon`、`alert`、`avatar`、`spinner`、`skeleton`、`kbd`、`link`、`stat`、`progress`、`key_value`、`markdown`、`image`、`code`、`table`、`log_list`、`empty_state`、`chat_message`。交互包括 `button`（支持 `primary`/`secondary`/`success`/`warning`/`info`/`danger`/`ghost`、`icon`、`size`、`full_width`）、`checkbox`、`input`、`textarea`、`chat_composer`、`select`、`switch`、`segmented`、`model_picker`。
+- `tab_strip` 渲染单行浏览器式标签栏，可用于 `main_header` 等槽位。必填 `items` 数组可为空，必填 `select_action_id` 指定切换动作。可选 `key` 用于整栏补丁，`active_id` 由插件控制当前项，`grow` 默认 true，`tab_max_width` 默认 200px，范围 80 至 480px。标签溢出时横向滚动。可选 `add_action_id` 在标签末尾显示固定于滚动区外的新建按钮，提示 `add_tooltip` 默认「新建」，点击发送 `add_payload`，省略时发送 null。
+- 每项必填栏内唯一的非空字符串 `id` 和标题 `label`，可选左侧 `icon`、`tooltip`（默认完整标题）、状态点 `dot_tone`、呼吸效果 `dot_pulse`（默认 false）、角标 `badge` 和 `badge_tone`（默认 danger）。两种 tone 均支持 info、warning、success、danger、accent、muted。仅当该项 `closable` 为 true（默认 false）且栏配置了 `close_action_id` 时才提供关闭按钮，`close_icon` 默认 close，`close_tooltip` 默认「关闭」。
+- 单击非激活标签立即发送 `select_action_id`。仅双击当前激活标签时，第二击发送可选的 `rename_action_id`。从非激活标签开始的连击只切换一次，第三击及后续点击不重复派发重命名。关闭仅发送 `close_action_id`。动作 ID 均须为非空字符串。三种动作均保留该项对象型 `payload` 的原字段并覆写 `id` 为标签 ID，其他载荷仅发送 `{"id": 标签 ID}`。标签项不含子节点，遍历及按键更新将整栏视为一个节点。
 - `model_picker` 以执行器元数据联动选择执行器、模型、思考档位和服务档位。必填字符串 `action_id` 指定动作。可选字符串 `key` 用于按键更新，`runner_id`、`model`、`thinking_level`、`service_tier` 指定当前值，`placeholder` 指定未选择时的文案。`allow_runner_switch` 默认 `true`，`allow_default`、`disabled`、`full_width` 默认 `false`。布尔属性省略或传 null 时使用默认值。`allow_default` 允许由执行器决定模型和档位，`disabled` 禁用选择，`full_width` 让控件填满可用宽度。
 - `model_picker` 的选择变更以一次 `ui.action` 原子派发。普通槽位的 `source` 为 `"slot"`，富内容节点的 `source` 为 `"rich_block"`。载荷同时包含 `{runner_id, model, thinking_level, service_tier}`，未选择的值为 null。使用默认模型时仍可独立设置思考档位和速度档位，`model` 保持 null。节点提供对象类型的 `payload` 时保留其原字段并覆写这四个字段，其余类型使用四字段载荷。
 - `box` 设置 `max_width` 且省略 `width` 时，默认填满可用空间，最大为 `max_width`。`fit_content: true` 按内容确定宽度，显式宽度及宽度上下限继续生效。父容器可通过 `align: "center"` 居中子容器，用于宽度受限的阅读区。`accent_bar: true` 在容器左侧显示 3px 宽的竖条，优先使用 `tone`，缺省使用主题强调色。

@@ -423,6 +423,50 @@ fn motion_preferences_and_node_fields_match_the_v3_wire_schema() {
 }
 
 #[test]
+fn title_generation_frames_and_results_match_the_v3_wire_schema() {
+    use serde_json::{json, Value};
+    use tether_core::{GeneratedTitle, TitleGenerationConfig};
+
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let frames = jsonschema::draft202012::new(&schema).unwrap();
+    let config = TitleGenerationConfig::default();
+    for frame in [
+        json!({"id":1,"method":"core.get_title_generation_config","params":{}}),
+        json!({"id":2,"method":"core.set_title_generation_config","params":{"enabled":true}}),
+        json!({"event":"core.title_generation_config_updated","params":config}),
+        json!({"id":3,"method":"core.generate_session_title","params":{"session_id":"s","apply":true}}),
+        json!({"id":4,"method":"core.generate_session_title","params":{
+            "messages":[{"role":"assistant","text":"已完成"}],"prompt":"概括","max_chars":12,
+            "runner_id":"r","model":"m","thinking_level":"low","service_tier":"default"
+        }}),
+    ] {
+        frames.validate(&frame).unwrap();
+    }
+    for frame in [
+        json!({"id":1,"method":"core.set_title_generation_config","params":{"model":"m"}}),
+        json!({"event":"core.title_generation_config_updated","params":{"config":config}}),
+        json!({"event":"core.title_generation_config_updated","params":{"enabled":true}}),
+        json!({"id":2,"method":"core.generate_session_title","params":{"messages":[{"text":"缺少角色"}]}}),
+        json!({"id":3,"method":"core.generate_session_title","params":{"text":"正文","max_chars":0}}),
+        json!({"id":4,"method":"core.generate_session_title","params":{"apply":true}}),
+    ] {
+        assert!(!frames.is_valid(&frame), "{frame}");
+    }
+    let result = jsonschema::draft202012::new(&json!({
+        "$defs":schema["$defs"], "$ref":"#/$defs/GeneratedTitle"
+    }))
+    .unwrap();
+    let title = GeneratedTitle {
+        title: "新标题".into(),
+        applied: false,
+        runner_id: "r".into(),
+        model: None,
+    };
+    result.validate(&json!(title)).unwrap();
+    assert!(!result.is_valid(&json!({"title":"仅有标题"})));
+}
+
+#[test]
 fn workspace_and_native_interaction_contracts_are_synced() {
     for (source, methods) in [
         (
@@ -436,6 +480,9 @@ fn workspace_and_native_interaction_contracts_are_synced() {
                 "core.reorder_workspaces",
                 "core.reorder_workspace_groups",
                 "core.list_runner_commands",
+                "core.get_title_generation_config",
+                "core.set_title_generation_config",
+                "core.generate_session_title",
             ][..],
         ),
         (
@@ -453,6 +500,7 @@ fn workspace_and_native_interaction_contracts_are_synced() {
                 "ui.open_file",
                 "core.workspace_changed",
                 "core.permission_mode_updated",
+                "core.title_generation_config_updated",
             ][..],
         ),
         (PLUGIN_RUNNER_SRC, &["runner.list_commands"][..]),

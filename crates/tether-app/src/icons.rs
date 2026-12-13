@@ -61,6 +61,7 @@ declare_icons!(
         Close,
     ],
     extra: [
+        Archive,
         ArrowUpDown,
         Blocks,
         Brain,

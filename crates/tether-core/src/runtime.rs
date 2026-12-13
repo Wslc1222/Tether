@@ -24,6 +24,10 @@ use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
+mod title;
+pub use title::{
+    GeneratedTitle, TitleGenerationConfig, TitleGenerationMessage, TitleGenerationRequest,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionUpdate {
@@ -130,6 +134,10 @@ pub enum RuntimeError {
     WorkspaceBusy(String),
     #[error("Runner 未注册: {0}")]
     RunnerNotRegistered(String),
+    #[error("没有可用的标题生成执行器")]
+    NoAvailableRunner,
+    #[error("生成标题失败: {0}")]
+    TitleGeneration(#[from] RunnerError),
     #[error("会话不存在: {0}")]
     SessionNotFound(String),
     #[error("会话已有运行中的请求: {0}")]
@@ -189,6 +197,7 @@ struct AccountCache {
 struct RuntimeState {
     usages: HashMap<String, SessionUsage>,
     store: SqliteStore,
+    title_generation: TitleGenerationConfig,
     permission_mode: PermissionMode,
     runner_env: BTreeMap<String, String>,
     active: HashMap<String, ActiveRequest>,
@@ -244,6 +253,7 @@ impl TetherRuntime {
             brain_tools: Arc::default(),
             inner: Arc::new(RuntimeInner {
                 state: Mutex::new(RuntimeState {
+                    title_generation: store.title_generation_config()?,
                     store,
                     usages,
                     permission_mode: PermissionMode::default(),
@@ -513,6 +523,37 @@ impl TetherRuntime {
                 .publish(RuntimeEvent::AccountUpdated(entry.info.clone()));
         }
         entry.info.clone()
+    }
+
+    pub fn title_generation_config(&self) -> TitleGenerationConfig {
+        self.inner.state.lock().unwrap().title_generation.clone()
+    }
+
+    pub fn set_title_generation_config(
+        &self,
+        mut config: TitleGenerationConfig,
+    ) -> Result<TitleGenerationConfig, RuntimeError> {
+        config.runner_id = normalize_selection(config.runner_id);
+        config.model = normalize_selection(config.model);
+        config.thinking_level = normalize_selection(config.thinking_level);
+        config.service_tier = normalize_selection(config.service_tier);
+        let mut state = self.inner.state.lock().unwrap();
+        state.store.set_title_generation_config(&config)?;
+        state.title_generation = config.clone();
+        self.inner
+            .bus
+            .publish(RuntimeEvent::TitleGenerationConfigUpdated {
+                config: config.clone(),
+            });
+        Ok(config)
+    }
+
+    /// 显式调用不受自动生成开关限制。生成期间不占用会话轮次。
+    pub fn generate_session_title(
+        &self,
+        request: TitleGenerationRequest,
+    ) -> Result<GeneratedTitle, RuntimeError> {
+        self.generate_title(request, None)
     }
 
     pub fn permission_mode(&self) -> PermissionMode {
@@ -865,11 +906,14 @@ impl TetherRuntime {
         {
             return Err(RuntimeError::SessionBusy(session_id.into()));
         }
-        if let Some(title) = update.title {
-            let trimmed = title.trim();
-            if !trimmed.is_empty() {
-                session.title = trimmed.to_owned();
-            }
+        let title = update
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        if let Some(title) = title {
+            title.clone_into(&mut session.title);
+            session.title_customized = true;
         }
         if let Some(model) = update.model {
             session.model = model.filter(|value| !value.trim().is_empty());
@@ -900,7 +944,9 @@ impl TetherRuntime {
         if let Some(unread) = unread_update {
             session.unread = unread;
         }
-        state.store.update_session(&session)?;
+        state
+            .store
+            .update_session_with_title_edit(&session, title.is_some())?;
         self.inner
             .bus
             .publish(RuntimeEvent::SessionUpserted(session.clone()));
@@ -1361,6 +1407,28 @@ impl TetherRuntime {
             })
             .map_err(RuntimeError::Worker)?;
 
+        // 在首条 Prompt 写入前固定版本，避免后台线程启动时读到更晚的标题。
+        let title_request = if state.title_generation.enabled
+            && !session.title_customized
+            && !text.trim().is_empty()
+            && matches!(state.store.has_prompt(&session_id), Ok(false))
+        {
+            state
+                .store
+                .title_revision(&session_id)
+                .ok()
+                .map(|revision| {
+                    let request = TitleGenerationRequest {
+                        session_id: Some(session_id.clone()),
+                        text: Some(text.clone()),
+                        apply: true,
+                        ..Default::default()
+                    };
+                    (request, revision)
+                })
+        } else {
+            None
+        };
         session.has_brain_prompt |= is_brain_prompt_sender(&sender);
         let started_at = Instant::now();
         self.record_event(
@@ -1400,6 +1468,14 @@ impl TetherRuntime {
             },
         );
         let _ = start.send(());
+        if let Some((request, revision)) = title_request {
+            let runtime = self.clone();
+            let _ = thread::Builder::new()
+                .name("tether-title".into())
+                .spawn(move || {
+                    let _ = runtime.generate_title(request, Some(revision));
+                });
+        }
         Ok(request_id)
     }
 
