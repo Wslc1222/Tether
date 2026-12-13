@@ -290,7 +290,7 @@ pub(crate) struct TetherWindow {
     view: View,
     rail_order: Vec<RailItem>,
     rail_scroll: ScrollHandle,
-    open_session_tabs: Vec<String>,
+    draft_return_session: Option<String>,
     session_draft: Option<SessionDraft>,
     parked_drafts: HashMap<String, SessionDraft>,
     last_draft_options: Option<DraftOptions>,
@@ -482,7 +482,6 @@ impl TetherWindow {
 
     fn restore_startup_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.state.active().map(|row| row.session.id.clone()) {
-            self.open_session_tab(&id);
             if self.view == View::Command {
                 self.open_unread_session(cx);
             }
@@ -607,7 +606,7 @@ impl TetherWindow {
             view,
             rail_order: DEFAULT_RAIL_ORDER.map(RailItem::BuiltIn).to_vec(),
             rail_scroll: ScrollHandle::new(),
-            open_session_tabs: Vec::new(),
+            draft_return_session: None,
             session_draft: None,
             parked_drafts: HashMap::new(),
             last_draft_options: None,
@@ -732,7 +731,6 @@ impl TetherWindow {
             runners_changed |= matches!(&event, RuntimeEvent::RunnerListUpdated(_));
             workspaces_changed |= matches!(&event, RuntimeEvent::WorkspaceChanged);
             if let RuntimeEvent::SessionDeleted(id) = &event {
-                self.open_session_tabs.retain(|tab| tab != id);
                 if let Some(row) = self
                     .state
                     .active()
@@ -920,16 +918,13 @@ impl TetherWindow {
             }
         }
         if workspaces_changed {
-            if self.draft_workspace().is_none() {
-                self.session_draft = None;
-            }
+            self.prune_workspace_drafts(crate::attachments::directory().ok().as_deref());
             let workspace_exists = |id: &String| {
                 self.state
                     .workspaces
                     .iter()
                     .any(|workspace| workspace.id == *id)
             };
-            self.parked_drafts.retain(|id, _| workspace_exists(id));
             let session_exists =
                 |id: &String| self.state.sessions.iter().any(|row| row.session.id == *id);
             let draft_exists = |id: &String| {
@@ -970,7 +965,6 @@ impl TetherWindow {
             }
             self.workspace_session_limits
                 .retain(|id, _| workspace_exists(id));
-            self.open_session_tabs.retain(session_exists);
             self.session_turn_limits.retain(|id, _| session_exists(id));
             self.session_viewports.retain(|id, _| session_exists(id));
             let anchor_count = self.session_reading_anchors.len();
@@ -1543,7 +1537,7 @@ impl TetherWindow {
             .flex_shrink_0()
             .border_b_1()
             .border_color(palette.hairline)
-            .child(self.session_tabs(window, cx))
+            .child(self.session_tab(window, cx))
             .children(
                 session
                     .filter(|row| Self::has_brain_source(&row.session))

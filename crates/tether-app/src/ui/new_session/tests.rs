@@ -215,7 +215,7 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
     handle
         .update(cx, |view, window, cx| {
             let row = view.state.active().unwrap();
-            assert_eq!(view.open_session_tabs, [row.session.id.as_str()]);
+            assert!(view.draft_return_session.is_none());
             assert_eq!(row.session.title, "中文".repeat(30));
             assert_eq!(row.session.workspace_id, workspace.id);
             assert!(view.session_draft.is_none());
@@ -711,7 +711,7 @@ fn initializes_draft_from_most_recent_updated_local_session_with_a_model(cx: &mu
 }
 
 #[gpui_kit::test]
-fn new_session_tabs_keep_text_images_and_submission_in_their_workspace(cx: &mut TestAppContext) {
+fn sidebar_drafts_keep_text_images_and_submission_in_their_workspace(cx: &mut TestAppContext) {
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let (sent, calls) = mpsc::channel();
     let runner = Arc::new(TestRunner(sent));
@@ -756,9 +756,9 @@ fn new_session_tabs_keep_text_images_and_submission_in_their_workspace(cx: &mut 
         let center = visual.debug_bounds(selector).unwrap().center();
         visual.simulate_click(center, Default::default());
     };
-    let tab_a = format!("plugin-tab:{}", a.id).leak();
-    let tab_b = format!("plugin-tab:{}", b.id).leak();
-    click(&mut visual, "plugin-tab-strip:add");
+    let row_a = format!("session-row:{}", a.id).leak();
+    let row_b = format!("session-row:{}", b.id).leak();
+    click(&mut visual, "new-session");
     visual.simulate_input("QA draft for A");
     let draft_a = handle
         .update(&mut visual, |view, _, _| {
@@ -770,8 +770,8 @@ fn new_session_tabs_keep_text_images_and_submission_in_their_workspace(cx: &mut 
         })
         .unwrap();
 
-    click(&mut visual, tab_b);
-    click(&mut visual, "plugin-tab-strip:add");
+    click(&mut visual, row_b);
+    click(&mut visual, "new-session");
     let draft_b = handle
         .update(&mut visual, |view, window, cx| {
             view.sync_events(
@@ -800,8 +800,8 @@ fn new_session_tabs_keep_text_images_and_submission_in_their_workspace(cx: &mut 
                 .insert(draft_b.clone(), vec![image_b.clone()]);
         })
         .unwrap();
-    click(&mut visual, tab_a);
-    click(&mut visual, "plugin-tab-strip:add");
+    click(&mut visual, row_a);
+    click(&mut visual, "new-session");
     handle
         .update(&mut visual, |view, window, cx| {
             assert_eq!(view.composer_id(), Some(draft_a.as_str()));
@@ -830,8 +830,8 @@ fn new_session_tabs_keep_text_images_and_submission_in_their_workspace(cx: &mut 
     );
     assert_eq!(call.prompt, "QA draft for A");
     assert_eq!(call.images, [image]);
-    click(&mut visual, tab_b);
-    click(&mut visual, "plugin-tab-strip:add");
+    click(&mut visual, row_b);
+    click(&mut visual, "new-session");
     handle
         .update(&mut visual, |view, window, cx| {
             view.sync_events(events.try_iter(), window, cx);
@@ -847,6 +847,7 @@ fn new_session_tabs_keep_text_images_and_submission_in_their_workspace(cx: &mut 
     handle
         .read_with(&visual, |view, _| {
             assert!(view.session_draft.is_none());
+            assert_eq!(view.state.active().unwrap().session.id, b.id);
             assert!(!view.parked_drafts.contains_key(&b.workspace_id));
             assert!(!view.drafts.contains_key(&draft_b));
             assert!(!view.draft_images.contains_key(&draft_b));

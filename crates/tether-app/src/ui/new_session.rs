@@ -118,6 +118,9 @@ impl TetherWindow {
         else {
             return;
         };
+        if let Some(row) = self.state.active() {
+            self.draft_return_session = Some(row.session.id.clone());
+        }
         self.activate_workspace_draft(workspace_id, cx);
         self.state.clear_selection();
         self.set_view(View::Command, window, cx);
@@ -276,7 +279,7 @@ impl TetherWindow {
         });
         self.open_session_menu = None;
         self.state.select_created(session);
-        self.open_session_tab(&id);
+        self.draft_return_session = None;
         let result = self
             .state
             .submit_prompt_with_images(&runtime, text, &mut images);

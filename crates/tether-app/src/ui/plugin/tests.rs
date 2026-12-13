@@ -262,7 +262,8 @@ for line in sys.stdin:
             strip["active_id"] = "19"
     elif frame.get("event") != "host.init":
         continue
-    render("main_header",dict(kind="box",direction="row",children=[strip,dict(kind="text",value="工具")]))
+    tools = "工具与文档操作" if len(items) > 2 else "工具"
+    render("main_header",dict(kind="box",direction="row",children=[strip,dict(kind="text",value=tools)]))
     render("main_view",dict(kind="text",value=",".join(actions) or "就绪"))
 "#).unwrap();
     let window = start_panel_fixture(cx, dir.path(), View::Plugin("docs".into()), px(980.));
@@ -308,6 +309,8 @@ for line in sys.stdin:
     wait_for_plugin_text(&mut visual, "select,rename,close");
     click(&mut visual, "plugin-tab-strip:add");
     wait_for_plugin_text(&mut visual, "select,rename,close,add");
+    // 切换激活项时，右侧控件同时变宽；标签应按新视口重新定位。
+    visual.update(|window, cx| window.simulate_next_frame(cx));
     draw(&mut visual);
     let viewport = visual.debug_bounds("plugin-tab-strip:viewport").unwrap();
     let pinned = visual.debug_bounds("plugin-tab-strip:add").unwrap();
