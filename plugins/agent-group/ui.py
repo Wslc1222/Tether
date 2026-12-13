@@ -594,7 +594,7 @@ def build_composer_send_actions(group, recipient_busy, follow_up_mode):
 
 
 def build_main_header(
-    group, members=(), *, workspace_name="", topics=(), topic_states=None, active_count=0, popover_visible=False,
+    group, members=(), *, topics=(), topic_states=None, active_count=0, popover_visible=False,
 ):
     root = {
         "kind": "box", "key": "group-header", "direction": "row", "align": "center",
@@ -616,11 +616,6 @@ def build_main_header(
             for index, member in enumerate(members[:3])
         ], gap="none", wrap=False))
     overview.append(_text(f"{len(members)} 成员", "caption", "muted", truncate=True))
-    title = {
-        "kind": "box", "key": "group-title", "max_width": 152, "fit_content": True,
-        "tooltip": f"{group['name']} · {workspace_name or '工作区已移除'}",
-        "children": [_text(group["name"], "title", truncate=True)],
-    }
     topic_states = topic_states or {}
     items = []
     for topic in topics:
@@ -665,9 +660,7 @@ def build_main_header(
         "action_id": "toggle_right_panel", "payload": group_payload, "right_panel_trigger": True,
         "children": overview,
     })
-    return {**root, "children": [
-        title, {"kind": "divider", "orientation": "vertical"}, tabs, _row(header_right, gap="xs", wrap=False),
-    ]}
+    return {**root, "children": [tabs, _row(header_right, gap="xs", wrap=False)]}
 
 
 def build_main_view(

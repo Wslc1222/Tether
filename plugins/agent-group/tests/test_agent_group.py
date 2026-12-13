@@ -2759,7 +2759,7 @@ class ProtocolTests(unittest.TestCase):
     def test_main_header_refreshes_after_clearing_selected_group(self):
         group = self.plugin.store.create_group("研发", "ws")
         self.plugin.select_group(group["id"])
-        self.assertEqual(find_ui(self.render()["main_header"], value="研发")["style"], "title")
+        self.assertEqual(self.render()["main_header"]["children"][0]["kind"], "tab_strip")
         self.plugin.select_group(None)
         roots = self.render()
         self.assertEqual(find_ui(roots["main_header"], value="智能体群聊")["style"], "title")
@@ -3434,7 +3434,12 @@ class ProtocolTests(unittest.TestCase):
                          ("main-root", "column", True, "none"))
         filters, filter_divider, scroll, dock = main["children"]
         self.assertFalse(any(node.get("key") in {"topic-tab-bar", "topic-tabs"} for node in walk_ui(main)))
-        strip = find_ui(header, key="topic-tabs", kind="tab_strip")
+        strip, actions = header["children"]
+        self.assertEqual((strip["kind"], strip["key"]), ("tab_strip", "topic-tabs"))
+        self.assertEqual(actions["kind"], "row")
+        self.assertEqual(header["padding_x"], filters["padding_x"])
+        self.assertFalse(any(node.get("key") == "group-title" or node.get("value") == "研发"
+                             for node in walk_ui(header)))
         self.assertEqual(strip["active_id"], self.plugin.topic_id)
         self.assertEqual([strip[f"{verb}_action_id"] for verb in ("select", "rename", "close", "add")],
                          ["select_topic", "rename_topic", "archive_topic", "new_topic"])
@@ -3455,9 +3460,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertFalse({"padding", "height", "min_height"} & header.keys())
         overview = find_ui(header, key="member-overview")
         self.assertEqual((overview["padding_x"], overview["padding_y"]), ("sm", "xs"))
-        self.assertEqual(find_ui(header, value="研发")["style"], "title")
-        self.assertEqual(find_ui(header, key="group-title")["tooltip"], "研发 · 工作区")
-        history = find_ui(header, action_id="open_history")
+        history = find_ui(actions, action_id="open_history")
         self.assertEqual((history["icon"], history["icon_only"]), ("clock", True))
         overview = find_ui(header, action_id="toggle_right_panel")
         self.assertTrue(overview["right_panel_trigger"])

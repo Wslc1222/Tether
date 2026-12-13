@@ -1035,8 +1035,13 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         })
         .await;
     assert_eq!(header["key"], "group-header");
-    let strip = keyed(&header, "topic-tabs").unwrap();
+    assert!(keyed(&header, "group-title").is_none());
+    assert!(!has_text(&header, GROUP));
+    assert_eq!(header["children"].as_array().unwrap().len(), 2);
+    let strip = &header["children"][0];
+    assert_eq!(strip["key"], "topic-tabs");
     assert_eq!(strip["kind"], "tab_strip");
+    assert_eq!(header["children"][1]["kind"], "row");
     assert_eq!(strip["items"][0]["id"], strip["active_id"]);
     assert_eq!(strip["items"][0]["closable"], true);
     assert_eq!(strip["rename_action_id"], "rename_topic");

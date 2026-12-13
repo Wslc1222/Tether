@@ -605,9 +605,7 @@ class AgentGroupPlugin:
             self.send_render("ui.render", {"slot": "left_sidebar", "root": root})
         if header_visible:
             root = ui.build_main_header(
-                group, members,
-                workspace_name=self.workspaces.get(group["workspace_id"], {}).get("name", "") if group else "",
-                topics=topics, topic_states=topic_states,
+                group, members, topics=topics, topic_states=topic_states,
                 active_count=sum(
                     state["status"] in {"running", "waiting"} and state["status_hint"] != "排队中"
                     for state in member_states.values()
