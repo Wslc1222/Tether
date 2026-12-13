@@ -86,6 +86,40 @@ entry = "dist/index.html"
 
 宿主在页面根元素上同步 `--tether-*` CSS 变量、`html.light` 或 `html.dark`，以及 `html[data-motion="crisp"|"lively"]`。亮暗主题变化时，宿主在 `window` 派发 `themechange` 事件，`event.detail.theme` 为 `light` 或 `dark`。动画偏好变化时，插件 WebView 和对话内 HTML 预览均在 `window` 派发 `motionchange`，`event.detail` 包含 `motion_mode` 和 `reduce_motion`。布局和样式可使用 `--tether-duration-fast`、`--tether-duration-normal`、`--tether-duration-slow`、`--tether-ease-enter`、`--tether-ease-exit` 和 `--tether-ease-move`。清爽档的三个时长为 `0ms`。
 
+## 远程插件宿主（Remote Surface）
+
+仅受信任的桥接插件可在清单顶层设置 `remote_surface = true`（默认 `false`，必须提供顶层 `entry`）。只有此类插件的子进程能调用 `plugins.*`，其他调用方收到 `forbidden`。接收事件还须在清单或 `events.subscribe` 中显式订阅 `plugins`，通配符 `*` 不含此主题。桥接方须限制客户端访问，隔离不同插件的网页，保持本地资源和 CSP 边界，禁止直接向网页开放宿主级 `plugins.*`。
+
+V1 共用一个插件进程、视图树和应用上下文。各端的选择、动作和补丁会相互影响。可选的 `surface_id` 默认为 `"default"`，以调用方插件 ID 隔离。桌面与各远端分别持有槽位，只有首个挂载和最后一次卸载向目标发送 `ui.slot_state`。客户端断开或重新握手时，桥接方必须调用 `plugins.release_surface` 释放旧视口，未挂载槽位的视口也要释放。桥接进程停止、退出或崩溃时宿主自动释放其全部视口。
+
+| RPC 与参数 | 行为和结果 |
+| --- | --- |
+| `plugins.list({})` | 返回 `{plugins:[PluginRemoteSummary]}`。摘要包含 `id, name, version, description, icon, enabled, state, error_message, has_entry, slots, entries, webview, right_panel_width, right_panel_scope, popover_size, popover_scope, rail_badge, header_badges, status_items, session_tags`。状态为 `stopped / running / crashed`。不含启动命令、日志、设置值或密钥。 |
+| `plugins.get_views({plugin_id,slots?,ensure_started?})` | 返回 `{plugin_id,views,rail_badge,header_badges,status_items}`，views 按槽位名映射到 UiNode。省略 slots 取全部，ensure_started 默认 false，启用时按需启动已启用的插件。启动后首帧可通过事件异步到达。 |
+| `plugins.set_slot_visible({plugin_id,slot,visible,surface_id?})` | 仅接受目标声明的槽位。显示时按需启动已启用的插件，返回 `{visible,merged_visible}`。 |
+| `plugins.dispatch_action({plugin_id,action_id,payload?,source?,slot?,surface_id?})` | 与桌面一样投递 ui.action。source 默认 slot，payload 默认 null。返回 `{ok:true}`。 |
+| `plugins.respond_dialog({request_id,submitted,values?,surface_id?})` | 回复当前调用方和视口的待处理表单。values 是对象，默认 `{}`。成功返回 `{ok:true}`，归属不符、已经处理或过期返回 `not_found`。 |
+| `plugins.release_surface({surface_id})` | 撤销该视口的槽位、WebView、动作来源和面板状态，取消所有待处理表单。允许单向事件或 RPC，返回 `{ok:true}`。 |
+| `plugins.set_context({active_workspace_id?,active_session_id?})` | 省略保留原值，null 清除，字符串替换。变更通过 app.changed 同步，后续桌面上下文更新也会覆盖共享值。返回 `{ok:true}`。 |
+| `plugins.read_local_image({plugin_id,path})` | 返回 `{mime_type,data_base64,filename}`。允许当前视图 image.path 或 chat_message.images[].path 引用的文件，以及该插件数据、缓存或已授权工作区目录内的文件。相对路径按当前工作区解析。规范化后校验，限 10 MiB 内的 PNG、JPEG、WebP、GIF、BMP、SVG 常规文件，越界返回 forbidden。 |
+| `plugins.webview_init({plugin_id})` | 对应 WebView 初始化载荷。远端初始化及 settings.updated 均删除 secret 设置键。 |
+| `plugins.webview_activate({plugin_id,surface_id?})` | 激活已启用且声明 webview 的插件，从清单初始化订阅。plugin_id 为 null 时注销。返回 `{active_plugin_id}`。 |
+| `plugins.webview_rpc({plugin_id,method,params?,surface_id?})` | 复用 WebView RPC，返回内层结果。events.subscribe 只替换该远程视口的订阅。禁止转发 app.secrets_* 与 plugins.*。 |
+| `plugins.read_asset({plugin_id,path})` | 返回 `{mime_type,data_base64}`。仅 WebView 插件目录内不超过 4 MiB 的常规文件，禁止绝对路径、父目录、NUL 和越界链接。 |
+
+每个插件记录最近一次成功派发动作的来源（Unknown、Desktop、Remote）。远端动作在尚未挂载槽位时即可打开面板。明确的桌面动作优先使用桌面状态，面板和表单仅在桌面处理，即使手机仍挂载该插件。初始化、插件退出或原远端视口释放后恢复 Unknown，此时才按挂载判断归属。若最近来源为远端，或来源未知且仅有远端挂载，`app.get_state` 使用对应视口的 `right_panel`、`command_tabs`、`popover` 和 `modal`，其他字段沿用宿主基础状态。桌面不可用时以缓存的应用和动效状态为基础。面板指令与槽位可见性共同更新远端状态。多端仅挂载且没有明确远端动作来源时，读取状态和表单按调用方及视口 ID 排序选择首个适用视口。
+
+远程控制时，`ui.show_dialog` 接受与桌面相同的 DialogSpec 或 `{dialog:DialogSpec}`，格式错误返回 `invalid_params`，不会投递表单。字段 default 可以省略或为 null。boolean 接受布尔值，number 接受有限数值，text、textarea、select、runner、workspace、brain 接受字符串。select 必须提供非空 options，label 和 value 均不能是空白，value 必须唯一，除 null 外的默认项须匹配其中一个 value。必填文本的初值允许为空字符串。宿主定向发送 `kind="dialog"` 和 `params={request_id,dialog}`，等待归属视口调用 `plugins.respond_dialog`，向原插件返回 `{submitted,values}`。视口释放、桥接进程退出或等待满 10 分钟时，原插件收到 `{"submitted":false,"values":{}}`。远程控制期间不会在桌面弹出同一表单。
+
+明确的远端动作调用 `app.navigate({view,plugin_id?,session_id?})` 时，只向发起视口发送 `kind="navigate"`，成功返回 `{}`。内置视图为 `command`、`plugins`、`settings`、`brain_web`。传 `plugin` 时使用 plugin_id，缺省取调用插件自身。也接受裸插件 ID 和 `plugin:<id>`，统一规范化为 `plugin:<id>`。目标须存在、启用并声明 main_view，否则返回 `not_found`。事件外层 plugin_id 是调用插件，内层 params 为 `{view,plugin_id,session_id}`，其中 plugin_id 是目标插件 ID（内置视图为 null），缺省 session_id 为 null。其余来源沿用桌面导航。
+
+事件及其 params 如下。
+
+- `plugins.changed` 携带 `{plugin_id,change,plugin}`。change 为 enabled、state、badge、status_items 或 session_tags，plugin 为上述摘要。
+- `plugins.view_updated` 携带 `{plugin_id,slot,root}`。成功的补丁只投递 `plugins.view_patched`，载荷为 `{plugin_id,slot,key,node}`。缺失基线时可用 get_views 重新取得快照。
+- `plugins.surface_event` 携带 `{plugin_id,surface_id,kind,params}`。kind 为 modal、right_panel、popover、command_tab、dialog、navigate 或 toast。明确的远端动作只投递给发起视口，`app.toast` 也遵循该规则。没有明确远端来源的 toast 使用 surface_id 为 null 的广播。远程来源或来源未知且仅远端挂载时不在桌面打开浮层。有远程目标时桌面返回 unavailable 按成功处理。
+- `plugins.webview_event` 携带 `{plugin_id,surface_id,event,params}`，仅定向发给对应桥接方。桌面与远端 WebView 订阅互相独立，子进程 webview.post_message 在任一端投递成功时返回 `{delivered:true}`。
+
 ## 内核调用与订阅
 
 下表列出全部内核方法。插件可以操作同一内核中的任意会话，包括由本地用户、其他插件或大脑创建的会话。
@@ -131,7 +165,7 @@ entry = "dist/index.html"
 
 问答按 `session_id + question_id` 提交 `answers`，传 null 表示关闭。审批按 `session_id + approval_id` 提交 `option_id`，传 null 表示拒绝。
 
-清单 `subscribe` 设置初始主题。`events.subscribe({topics})` 整体替换订阅，空数组停止推送主题事件，`*` 接收全部。初始化快照独立于订阅。
+清单 `subscribe` 设置初始主题。`events.subscribe({topics})` 整体替换订阅，空数组停止推送主题事件，`*` 接收除 `motion` 和 `plugins` 外的主题。初始化快照独立于订阅。
 
 | 主题 | 推送事件 |
 | --- | --- |
@@ -184,7 +218,7 @@ entry = "dist/index.html"
 
 `app.secrets_set({key,value})`、`app.secrets_get({key})`、`app.secrets_delete({key})`、`app.secrets_list({})` 按插件 ID 隔离运行时密钥；读取返回 `{value}`，枚举返回 `{keys}`。托管设置 `[[settings]]` 支持文本、多行文本、数字、开关、选项、执行器、工作区和大脑。密钥值交给密钥存储，设置文件记录普通设置与运行时密钥的键名。插件应避免向 `app.log` 或 stderr 输出密钥。
 
-`app.log({level,message})` 进入插件日志。其余 `app.*`（如内置面板调用的 `app.toast`）以及 `ui.show_dialog`、`ui.pick_path`、`ui.set_right_panel`、`ui.set_popover`、`ui.set_modal` 交给 `HostBridge::call_app`。具体桌面动作由注入的桥接实现决定，默认桥接返回 `unavailable`。
+`app.log({level,message})` 进入插件日志。除远程视口路由外，其余 `app.*`（如内置面板调用的 `app.toast`）以及 `ui.show_dialog`、`ui.pick_path`、`ui.set_right_panel`、`ui.set_command_tab`、`ui.set_popover`、`ui.set_modal` 交给 `HostBridge::call_app`。具体桌面动作由注入的桥接实现决定，默认桥接返回 `unavailable`。
 
 桌面宿主的 `app.open_url({url})` 仅接受 `http`、`https`、`mailto` 和 `x-apple.systempreferences` 协议。使用其他协议时返回 `invalid_params`。
 
@@ -206,11 +240,25 @@ entry = "dist/index.html"
 
 ## GPUI 视图与微型入口
 
-七个槽位是 `left_sidebar`、`main_view`、`main_header`、`popover`、`right_panel`、`settings_section` 和 `modal`。`entries.rail.target` 指向主区或右侧面板。`sidebar_mode` 可取 `plugin`、`sessions`、`none`，缺省时有 `left_sidebar` 槽位即使用插件侧栏，否则使用会话列表。`main_layout` 和 `hide_host_header` 仅在 `target = "main_view"` 时允许配置。默认布局 `scroll` 由宿主提供外层滚动，`fixed` 让主内容铺满视口并由内部 `scroll` 节点管理滚动。`hide_host_header = true` 隐藏宿主的插件标题栏，配合 `fixed` 时同时移除外层内边距。省略或设为 `false` 时保留原有内边距，并在未声明 `main_header` 时显示宿主标题栏。`menus.session` 和 `menus.message` 可声明上下文菜单。
+八个槽位是 `left_sidebar`、`main_view`、`main_header`、`command_tab`、`popover`、`right_panel`、`settings_section` 和 `modal`。`entries.rail.target` 指向主区或右侧面板。`sidebar_mode` 可取 `plugin`、`sessions`、`none`，缺省时有 `left_sidebar` 槽位即使用插件侧栏，否则使用会话列表。`main_layout` 和 `hide_host_header` 仅在 `target = "main_view"` 时允许配置。默认布局 `scroll` 由宿主提供外层滚动，`fixed` 让主内容铺满视口并由内部 `scroll` 节点管理滚动。`hide_host_header = true` 隐藏宿主的插件标题栏，配合 `fixed` 时同时移除外层内边距。省略或设为 `false` 时保留原有内边距，并在未声明 `main_header` 时显示宿主标题栏。`menus.session` 和 `menus.message` 可声明上下文菜单。
 
 `main_header` 需要同时声明 `main_view` 和 `entries.rail.target = "main_view"`。该槽位随插件自己的主视图显示和隐藏，并接收对应的 `ui.slot_state`。宿主在主列顶部提供 40px 高、带底部分割线的通栏，内容由 `ui.render` 或 `ui.render_patch` 管理。槽位内容应能放入通栏高度，声明式内容可自行设置水平内边距。首帧到达前显示插件标题，混合 WebView 的紧凑提示在顶栏右侧显示。顶栏内的 `popover_trigger` 和 `right_panel_trigger` 参与宿主点击判定，动作以 `slot: "main_header"` 派发。该槽位可与 `hide_host_header = true` 和 `main_layout = "fixed"` 一起使用，主内容区的外层内边距仍由这两个字段控制。纯前端 WebView 插件继续只声明 `main_view`，混合 WebView 插件可通过子进程渲染 `main_header`。
 
-右侧面板贴齐窗口右缘，宽 280px，和窗口等高。扣除左侧导航、当前可见的次级侧栏和右侧面板后，主区至少剩 640px 时自动使用 `docked`，其余宽度使用 `overlay`。覆盖模式可通过点击面板、关联菜单和触发区之外的位置或按 Escape 收起。
+仅声明 `right_panel` 的插件可设置清单顶层整数 `right_panel_width`，范围 280 到 720px，缺省 280px。右侧面板贴齐窗口右缘，和窗口等高。左边缘可拖拽调宽，宿主在运行期间按插件记忆宽度，窗口较窄时限制实际宽度。声明了该槽位的插件的顶栏 `action` 按钮也计入面板触发区。扣除左侧导航、当前可见的次级侧栏和右侧面板后，主区至少剩 640px 时自动使用 `docked`，其余宽度使用 `overlay`。覆盖模式可通过点击面板、关联菜单和触发区之外的位置或按 Escape 收起。
+
+声明 `command_tab` 的插件可调用 `ui.set_command_tab({open, title?, icon?, badge?, badge_tone?, focus?})`。未声明时返回 `forbidden`。每个插件在指挥台会话标签后可打开一个铺满主区的声明式标签页。`open: true` 打开或更新，标题默认插件名，图标用宿主图标名，角标为字符串，颜色沿用 `tab_strip`。`focus` 默认 true，切至指挥台并激活该页，false 只更新标签。`open: false` 或点击关闭按钮移除标签。关闭当前页、选择会话标签或从侧栏选择会话后回到会话内容。可见性变化沿用 `ui.slot_state({slot:"command_tab",visible})`。桌面 `app.get_state({})` 的 `command_tabs` 按打开顺序返回 `{plugin_id,title,active}` 数组。
+
+`diff_editor` 为原生文本对比控件。必填 `path`（非空路径，只用于标识和语言推断）、`original` 和 `modified`（可为空的字符串）。可选 `key`、`language`、`revision`（非负整数）、`mode`（默认 `split`）、`read_only`（默认 false）、`soft_wrap`（默认 false）、`grow`（默认 true）。双栏左侧只读，右侧编辑，空白行用于对齐。`unified` 仅展示可编辑全文，删除处在行号旁提示。只读且修改后为空的删除文件显示标红原文。同一插件在不同槽位使用相同 `key` 时共享编辑器，跨槽位移动和切换模式保留本地编辑、光标、滚动位置及撤销历史。同帧同时展示时，第二个槽位使用独立实例。未指定 `key` 的控件只在当前槽位按节点位置复用。
+
+同一编辑器的 `revision` 应跨槽位、跨文件单调递增。当两帧都有版本号时，较旧帧仅应用 `mode`、`soft_wrap` 和 `grow` 等布局属性，保留最新文档、已保存基准和动作载荷。同路径同版本的重绘不会覆盖本地编辑，也不会重复确认。切换路径时加载新文档。
+
+可选 `sync_mode` 决定如何应用新版本。插件应在保存成功或主动重载时递增 `revision`。
+
+- `auto`（默认）加载新版本的 `original` 和 `modified`，清除脏状态。
+- `save_ack` 在同路径版本递增时确认保存。插件应回传实际写入的 `modified`。宿主更新已保存基准和原文，保留工作副本、光标、滚动和撤销历史，并立即向 `change_action_id` 报告一次新版本的脏状态，即使布尔值未变。需要据此切换工作区时，应等待匹配该路径和版本的 `dirty: false`。
+- `reset` 用于放弃草稿并强制重载。新版本总是以 `modified` 替换工作副本并清除脏状态，即使它与此前某次保存请求的内容完全相同。
+
+可选 `save_action_id` 在编辑区 Cmd+S 时派发 `ui.action`，槽位来源为 `source: "slot"`，载荷覆写 `path`、`content`（修改后的全文）、`revision`。可选 `change_action_id` 在相对已保存基准的脏状态翻转时立即派发，保存确认时也按新版本立即派发，覆写 `path`、`dirty`（布尔值）、`revision`。两者保留对象 `payload` 的其他字段，非对象按空对象处理，未给版本时发送 null。宿主不读取或写入该路径，插件负责保存。编辑后仅差异计算防抖约 100ms，后台计算超过预算或变更行过多时可省略词级高亮。可用图标包括 `file-diff`、`maximize-2`、`panel-right`、`columns-2` 和 `rows-2`。
 
 清单可设 `right_panel_scope = ["own_main_view", "command"]`。数组中任一项匹配即可。`own_main_view` 对应本插件的主视图，`command` 对应会话指挥台，`all` 对应除大脑网页外的全部视图。缺省或空数组时，有 `main_view` 槽位的插件默认仅在自己的主视图显示，其余插件默认仅在会话指挥台显示。切换视图时关闭面板并清除选中的插件，返回时保持收起。
 
@@ -235,7 +283,7 @@ entry = "dist/index.html"
 - `ui.render({slot,root})` 替换已声明槽位的整棵树。`ui.render_patch({slot,key,node})` 替换首次匹配的子树，替换节点必须带相同的 key。找不到节点时返回 `not_found`。
 - 声明 `modal` 的插件可调用 `ui.set_modal({open,title?,size?})`。打开时关闭浮卡，并在窗口中央展示调用方的 `modal` 槽位。窗口同一时间展示一个插件弹窗。`sm`、`md`、`lg` 的目标宽度分别为 420、540、680px，随窗口缩小，最大高度为视口的 82%，内容可滚动。默认尺寸为 `md`，标题缺省或为空白时取插件名。未声明槽位返回 `forbidden`。传 `open: false` 只关闭调用方的弹窗。
 - 关闭按钮、遮罩、Escape、视图切换和插件停止、重启或禁用都会关闭弹窗。弹窗可见性变化会发送 `ui.slot_state`。弹窗内的下拉层可先关闭，`ui.show_dialog` 可叠在弹窗上方并优先响应 Escape。
-- 43 个原语使用蛇形 `kind`。布局包括 `box`（通用弹性容器，支持 `direction`、`surface`、`padding`、`gap`、`radius`、`border`、`accent_bar`、`align`、`justify`、`grow`、`fit_content`、宽高与点击）、`row`、`column`、`grid`、`scroll`、`chat_timeline`、`collapsible`、`list`、`card`、`section`、`tabs`、`tab_strip`、`divider`、`spacer`（支持 `size = "flex"`）。内容包括 `text`、`badge`、`dot`、`icon`、`alert`、`avatar`、`spinner`、`skeleton`、`kbd`、`link`、`stat`、`progress`、`key_value`、`markdown`、`image`、`code`、`table`、`log_list`、`empty_state`、`chat_message`。交互包括 `button`（支持 `primary`/`secondary`/`success`/`warning`/`info`/`danger`/`ghost`、`icon`、`size`、`full_width`）、`checkbox`、`input`、`textarea`、`chat_composer`、`select`、`switch`、`segmented`、`model_picker`。
+- 44 个原语使用蛇形 `kind`。布局包括 `box`（通用弹性容器，支持 `direction`、`surface`、`padding`、`gap`、`radius`、`border`、`accent_bar`、`align`、`justify`、`grow`、`fit_content`、宽高与点击）、`row`、`column`、`grid`、`scroll`、`chat_timeline`、`collapsible`、`list`、`card`、`section`、`tabs`、`tab_strip`、`divider`、`spacer`（支持 `size = "flex"`）。内容包括 `text`、`badge`、`dot`、`icon`、`alert`、`avatar`、`spinner`、`skeleton`、`kbd`、`link`、`stat`、`progress`、`key_value`、`markdown`、`image`、`code`、`table`、`log_list`、`empty_state`、`chat_message`。交互包括 `button`（支持 `primary`/`secondary`/`success`/`warning`/`info`/`danger`/`ghost`、`icon`、`size`、`full_width`）、`checkbox`、`input`、`textarea`、`diff_editor`、`chat_composer`、`select`、`switch`、`segmented`、`model_picker`。
 - `tab_strip` 渲染单行浏览器式标签栏，可用于 `main_header` 等槽位。必填 `items` 数组可为空，必填 `select_action_id` 指定切换动作。可选 `key` 用于整栏补丁，`active_id` 由插件控制当前项，`grow` 默认 true，`tab_max_width` 默认 200px，范围 80 至 480px。标签溢出时横向滚动。可选 `add_action_id` 在标签末尾显示固定于滚动区外的新建按钮，提示 `add_tooltip` 默认「新建」，点击发送 `add_payload`，省略时发送 null。
 - 每项必填栏内唯一的非空字符串 `id` 和标题 `label`，可选左侧 `icon`、`tooltip`（默认完整标题）、状态点 `dot_tone`、呼吸效果 `dot_pulse`（默认 false）、角标 `badge` 和 `badge_tone`（默认 danger）。两种 tone 均支持 info、warning、success、danger、accent、muted。仅当该项 `closable` 为 true（默认 false）且栏配置了 `close_action_id` 时才提供关闭按钮，`close_icon` 默认 close，`close_tooltip` 默认「关闭」。
 - 单击非激活标签立即发送 `select_action_id`。仅双击当前激活标签时，第二击发送可选的 `rename_action_id`。从非激活标签开始的连击只切换一次，第三击及后续点击不重复派发重命名。关闭仅发送 `close_action_id`。动作 ID 均须为非空字符串。三种动作均保留该项对象型 `payload` 的原字段并覆写 `id` 为标签 ID，其他载荷仅发送 `{"id": 标签 ID}`。标签项不含子节点，遍历及按键更新将整栏视为一个节点。
@@ -263,10 +311,10 @@ entry = "dist/index.html"
 - `textarea.completions` 接收触发组数组。每组包含 `trigger`、可选 `title` 和 `items`。候选包含待插入的 `value`、显示用的 `label`，以及可选的 `detail`、`badge` 和 `tone`。输入框聚焦、无选区且输入法未在组字时，光标前以行首或空白字符分隔的触发词可打开候选。候选浮层贴在输入框上方，上方放不下一项时可贴在下方。候选按 `value`、`label`、`detail` 进行不区分大小写的匹配，完整匹配和前缀匹配优先于模糊匹配。
 - 候选打开时，上下方向键移动选中项，Escape 关闭本次补全。Enter、Tab 或点击接受候选，将光标所在词原位替换为 `trigger` 和 `value`，并在文本末尾自动补一个空格。用于接受候选的 Enter 由补全处理，不会提交输入框。输入变化仍遵循 `emit_on_change`。
 - `textarea.value` 或可选的无符号 64 位整数 `revision` 发生变化时，`ui.render` 和 `ui.render_patch` 都可同步声明值。两者保持相同时保留本地编辑。启用 `emit_on_change` 时只上报已上屏文本。同一 `revision` 内，变化后的声明值如果匹配最近尚未确认的编辑事件，宿主会确认该事件及此前的事件并保留当前编辑、光标和组字。插件主动设置曾上报过的值时应递增 `revision`，以明确覆盖本地编辑。提交后递增 `revision` 并声明 `value: ""` 可清空编辑器，即使上一次声明值也是空字符串。
-- `button.include_input_keys` 接收键名数组。数组非空时，点击会读取同插件、同槽位当前渲染的 `input` 或 `textarea` 的实时字符串值，按 `key` 匹配并略过未找到的键。`ui.action.payload` 的 `inputs` 对象保存这些值。原载荷为对象时以采集结果覆盖其 `inputs` 字段，省略原载荷或传 null 时只发送 `inputs`，为其他类型时原载荷放入 `value` 字段。省略此属性或传空数组时直接使用原载荷。
+- `button.include_input_keys` 接收键名数组。数组非空时，点击会按 `key` 优先读取同插件、同槽位当前渲染的 `input` 或 `textarea`，也可跨槽位读取同插件共享 `diff_editor` 可编辑侧的实时全文。覆盖保存时可用 `include_input_keys: ["workspace-diff-editor"]` 取得冲突后继续编辑的内容。未找到的键会被略过。`ui.action.payload` 的 `inputs` 对象保存这些值。原载荷为对象时以采集结果覆盖其 `inputs` 字段，省略原载荷或传 null 时只发送 `inputs`，为其他类型时原载荷放入 `value` 字段。省略此属性或传空数组时直接使用原载荷。
 - `textarea.allow_images` 默认 `false`。启用后，聚焦时可用 Cmd+V 粘贴图片，也可拖入本地图片文件。输入框上方显示可删除的缩略图。每个输入框可附 6 张图片，单张最大 20 MiB。声明的 `revision` 变化时清空附件。
 - `button.pick_images_for_key: "draft"` 打开系统文件选择器，选中的图片追加到同插件、同槽位中 `key: "draft"` 且允许图片的输入框。此按钮可省略 `action_id`。同时提供两字段时点击由宿主处理。
-- 图片对象格式为 `{"media_type":"image/png","data_base64":"<标准 Base64>","filename":"图.png","width":640,"height":480,"path":"/本地/图.png"}`，仅 `media_type` 和 `data_base64` 必填。宿主生成的对象可直接传给 `core.send_prompt` 和 `core.submit_follow_up` 的 `images`。两种 RPC 同时兼容旧的 `{path,mime_type,name?}`。新对象提供现有文件路径时复用该文件，缺少可用路径时保存 Base64 图片。插件传回内容较大的图片帧时，`core.send_prompt`、`core.submit_follow_up`、`ui.render` 和 `ui.render_patch` 的 NDJSON 行上限为 162 MiB，其余操作沿用 2 MiB。
+- 图片对象格式为 `{"media_type":"image/png","data_base64":"<标准 Base64>","filename":"图.png","width":640,"height":480,"path":"/本地/图.png"}`，仅 `media_type` 和 `data_base64` 必填。宿主生成的对象可直接传给 `core.send_prompt` 和 `core.submit_follow_up` 的 `images`。两种 RPC 同时兼容旧的 `{path,mime_type,name?}`。新对象提供现有文件路径时复用该文件，缺少可用路径时保存 Base64 图片。插件传回内容较大的图片帧时，`core.send_prompt`、`core.submit_follow_up`、`plugins.dispatch_action`、`ui.render` 和 `ui.render_patch` 的 NDJSON 行上限为 162 MiB，其余操作沿用 2 MiB。超限请求返回 `payload_too_large`。为使宿主在丢弃超长行时仍能识别请求，发送方应把 id 和 method 放在大载荷之前。
 - Enter 提交有图片时发出 `{"value":"","trigger":"submit","images":[<图片对象>]}`，允许空文本。按钮采集有图片的输入框时发出 `{"inputs":{"draft":""},"input_images":{"draft":[<图片对象>]}}`。宿主只将有附件的键放进 `input_images`，无附件时省略该字段。原载荷中同名的 `input_images` 会被采集值替换，已有的 `images` 字段按原载荷透传。
 - `chat_composer` 复用指挥台输入框和行内控制卡。必填 `input_key`、`value` 和 `action_id`，可选 `key` 定位整棵节点。按钮用 `input_key` 采集草稿和图片或打开图片选择器。`placeholder`、`rows`、`max_rows`、`submit_on_enter`、`emit_on_change`、`revision`、`completions`、`allow_images` 及动作载荷沿用 `textarea`。同一插件槽位内为各输入框使用不同的输入键，并在需要保留草稿的刷新中保持该键稳定。
 - `reply_to` 提供 `label`、`cancel_action_id` 和可选 `cancel_payload`。`queue` 提供 `title`、可选的头部 `resume` 动作与 `items`。队列项提供 `id`、`preview`、`remove_action_id`，可选 `target`、无符号 32 位整数 `image_count`、`paused_hint`、`resume` 和 `remove_payload`。`resume` 接收 `{label, action_id, payload?}`。

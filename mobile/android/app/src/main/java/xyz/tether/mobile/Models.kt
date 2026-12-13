@@ -61,10 +61,15 @@ data class Workspace(
 data class WorkspaceGroup(val id: String, val name: String, @SerialName("sort_order") val sortOrder: Long = 0)
 
 @Serializable
+data class ServiceTier(val id: String, val label: String)
+
+@Serializable
 data class RunnerInfo(
     val id: String,
     @SerialName("display_name") val displayName: String,
     val available: Boolean,
+    @SerialName("service_tiers") val serviceTiers: List<ServiceTier> = emptyList(),
+    @SerialName("model_service_tiers") val modelServiceTiers: Map<String,List<ServiceTier>> = emptyMap(),
     @SerialName("binary_path") val binaryPath: String? = null,
     @SerialName("detected_models") val detectedModels: List<String> = emptyList(),
     @SerialName("default_model") val defaultModel: String? = null,
@@ -247,6 +252,7 @@ sealed interface SessionEventKind {
 
 @Serializable
 data class Snapshot(
+    val plugins: List<PluginSummary> = emptyList(),
     val workspaces: List<Workspace> = emptyList(),
     @SerialName("workspace_groups") val workspaceGroups: List<WorkspaceGroup> = emptyList(),
     val sessions: List<Session> = emptyList(),

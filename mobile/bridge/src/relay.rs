@@ -11,7 +11,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
 use url::Url;
 
-const MAX_WIRE_BYTES: usize = 9 * 1024 * 1024; // 6 MiB in Base64 plus the JSON envelope.
+const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024; // 中继接收上限。
+const MAX_INCOMING_BYTES: usize = MAX_WIRE_BYTES + 4096; // 中继转给宿主时会补充 conn_id。
 const OUTGOING_CAPACITY: usize = 64;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -81,8 +82,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub(crate) async fn run(config: Config, incoming: mpsc::Sender<Event>) {
     let endpoint = config.endpoint();
     let websocket = WebSocketConfig::default()
-        .max_message_size(Some(MAX_WIRE_BYTES))
-        .max_frame_size(Some(MAX_WIRE_BYTES));
+        .max_message_size(Some(MAX_INCOMING_BYTES))
+        .max_frame_size(Some(MAX_INCOMING_BYTES));
     let mut retry = Duration::from_secs(1);
 
     while !incoming.is_closed() {
@@ -194,13 +195,31 @@ async fn serve(
     }
 }
 
-async fn send(socket: &mut Socket, frame: Value) -> bool {
+async fn send(socket: &mut Socket, mut frame: Value) -> bool {
+    // 按带中继信封的实际 UTF-8 字节数计量，Base64 后的文件可能超过单帧上限。
+    let mut text = frame.to_string();
+    if text.len() > MAX_WIRE_BYTES {
+        let payload = &mut frame["payload"];
+        let message = "响应超过中继 8 MiB 单帧上限";
+        match payload["type"].as_str() {
+            Some("rpc.res") => {
+                *payload = json!({"type":"rpc.res","id":payload["id"],"ok":false,
+                    "error":{"code":"payload_too_large","message":message}});
+            }
+            Some("event") if payload["seq"] == 0 => {
+                *payload = json!({"type":"event","seq":0,"event":"plugins.surface_event",
+                    "data":{"plugin_id":payload["data"]["plugin_id"],"kind":"toast","params":{"message":message}}});
+            }
+            Some("auth.ok") => payload["missed_events"] = json!([]),
+            _ => return false,
+        }
+        text = frame.to_string();
+        if text.len() > MAX_WIRE_BYTES {
+            return false;
+        }
+    }
     matches!(
-        timeout(
-            IO_TIMEOUT,
-            socket.send(Message::Text(frame.to_string().into()))
-        )
-        .await,
+        timeout(IO_TIMEOUT, socket.send(Message::Text(text.into()))).await,
         Ok(Ok(()))
     )
 }

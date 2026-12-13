@@ -1383,6 +1383,40 @@ impl TetherWindow {
         }
     }
 
+    pub(super) fn activate_command_tab(
+        &mut self,
+        id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if id.is_some() && self.view != View::Command {
+            self.set_view(View::Command, window, cx);
+        }
+        if self.plugins.active_command_tab.as_deref() != id {
+            self.plugins.active_command_tab = id.map(str::to_owned);
+            if id.is_some() {
+                window.blur(cx);
+            } else if self.view == View::Command {
+                self.open_unread_session(cx);
+                self.focus_composer(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_command_tab(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.plugins.command_tabs.retain(|tab| tab.plugin_id != id);
+        if self.plugins.active_command_tab.as_deref() == Some(id) {
+            self.activate_command_tab(None, window, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn session_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = Palette::current(cx);
         let tab = if let Some(row) = self.state.active() {
@@ -1442,6 +1476,16 @@ impl TetherWindow {
                 badge: None,
                 close: Some((AppIcon::Close, "取消新会话")),
             }
+        } else if !self.plugins.command_tabs.is_empty() {
+            Tab {
+                id: "session:empty",
+                label: self.view.title(),
+                tooltip: self.view.title().into(),
+                icon: None,
+                dot: None,
+                badge: None,
+                close: None,
+            }
         } else {
             return div()
                 .flex_1()
@@ -1450,9 +1494,26 @@ impl TetherWindow {
                 .child(self.view.title())
                 .into_any_element();
         };
+        let active_id = self.plugins.active_command_tab.as_deref().unwrap_or(tab.id);
+        let mut items = vec![tab];
+        items.extend(self.plugins.command_tabs.iter().map(|item| Tab {
+            id: &item.plugin_id,
+            label: &item.title,
+            tooltip: item.title.clone(),
+            icon: Some(item.icon.unwrap_or(AppIcon::Blocks)),
+            dot: None,
+            badge: item.badge.as_deref().map(|text| {
+                (
+                    text,
+                    super::plugin::tone_color(item.badge_tone.as_deref(), cx)
+                        .unwrap_or(palette.status_error),
+                )
+            }),
+            close: Some((AppIcon::Close, "关闭标签页")),
+        }));
         TabStrip {
-            active_id: Some(tab.id),
-            items: vec![tab],
+            active_id: Some(active_id),
+            items,
             add_tooltip: None,
             grow: true,
             max_width: 200.,
@@ -1462,7 +1523,29 @@ impl TetherWindow {
             window,
             cx,
             |view, event, window, cx| {
-                let TabAction::Close(id) = event else { return };
+                let id = match event {
+                    TabAction::Select(id) => {
+                        let plugin = view
+                            .plugins
+                            .command_tabs
+                            .iter()
+                            .any(|tab| tab.plugin_id == id);
+                        view.activate_command_tab(plugin.then_some(id), window, cx);
+                        return;
+                    }
+                    TabAction::Close(id)
+                        if view
+                            .plugins
+                            .command_tabs
+                            .iter()
+                            .any(|tab| tab.plugin_id == id) =>
+                    {
+                        view.close_command_tab(id, window, cx);
+                        return;
+                    }
+                    TabAction::Close(id) => id,
+                    _ => return,
+                };
                 if view.session_draft.take_if(|draft| draft.id == id).is_none() {
                     return;
                 }
@@ -1960,7 +2043,9 @@ impl TetherWindow {
         }
         .render(cx);
         let view = cx.entity().downgrade();
-        let toast = self.toast_element(false, window, cx);
+        let toast = (!self.open_overlays.contains("plugin-right-panel"))
+            .then(|| self.toast_element(false, window, cx))
+            .flatten();
         v_flex()
             .flex_1()
             .min_h_0()

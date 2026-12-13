@@ -1842,7 +1842,7 @@ fn local_message_supports_drag_selection_and_copies_its_original_text_on_hover(
         })
         .unwrap();
     let runtime = Arc::new(TetherRuntime::new(store).unwrap());
-    let handle = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         use gpui_kit::{AppContext, Bounds, WindowBounds, WindowOptions};
         gpui_kit::init(cx);
         gpui_kit::open_window(
@@ -1854,7 +1854,7 @@ fn local_message_supports_drag_selection_and_copies_its_original_text_on_hover(
                 ..Default::default()
             },
             cx,
-            |window, cx| {
+            move |window, cx| {
                 cx.new(|cx| {
                     let mut view = TetherWindow::loading(window, cx, View::Command, false);
                     view.state = ConsoleState::load(&runtime).unwrap();
@@ -1864,9 +1864,8 @@ fn local_message_supports_drag_selection_and_copies_its_original_text_on_hover(
                 })
             },
         )
-        .unwrap()
-        .0
     });
+    let (handle, _) = cx.foreground_executor().block_test(opening).unwrap();
     let mut visual = VisualTestContext::from_window(handle, cx);
     let draw =
         |visual: &mut VisualTestContext| visual.update(|window, cx| window.draw(cx).clear(cx));
@@ -4411,5 +4410,63 @@ fn sidebar_title_generation_reports_success_empty_content_conflicts_and_deletion
         assert!(visual.update(|window, _| snapshots(window)
             .iter()
             .any(|item| item.label() == Some(message))));
+    }
+}
+
+#[gpui_kit::test]
+fn command_tab_return_clears_only_unread_and_restores_composer(cx: &mut TestAppContext) {
+    let runtime = minimap_test_runtime(&[("many", 7)]);
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(1160.), px(660.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.select_session("many", window, cx);
+        view.draft("many", window, cx)
+            .update(cx, |input, cx| input.set_value("保留的草稿", window, cx));
+        view.plugins
+            .command_tabs
+            .push(crate::ui::plugin::CommandTab {
+                plugin_id: "review".into(),
+                title: "审阅".into(),
+                icon: None,
+                badge: None,
+                badge_tone: None,
+            });
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    for (selector, unread) in [
+        ("plugin-tab:many", false),
+        ("plugin-tab:many", true),
+        ("plugin-tab-close:review", true),
+    ] {
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.activate_command_tab(Some("review"), window, cx);
+                assert!(!view.conversation_visible());
+                view.state.active_mut().unwrap().session.unread = unread;
+                view.session_reading_anchors
+                    .insert("many".into(), ReadingAnchor::Turn("many-2-prompt".into()));
+            })
+            .unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let position = visual.debug_bounds(selector).unwrap().center();
+        visual.simulate_click(position, Default::default());
+        handle
+            .update(&mut visual, |view, window, cx| {
+                assert!(view.conversation_visible());
+                assert!(!view.state.active().unwrap().session.unread);
+                let expected = if unread {
+                    ReadingAnchor::Latest
+                } else {
+                    ReadingAnchor::Turn("many-2-prompt".into())
+                };
+                assert_eq!(view.session_reading_anchors["many"], expected);
+                let input = view.draft("many", window, cx);
+                assert_eq!(input.read(cx).value(), "保留的草稿");
+                assert!(input.read(cx).focus_handle(cx).is_focused(window));
+            })
+            .unwrap();
     }
 }

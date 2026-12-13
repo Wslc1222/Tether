@@ -48,7 +48,8 @@ fn bundled_manifest_is_valid_and_discoverable() {
     assert_eq!(manifest.protocol_version, 3);
     assert_eq!(manifest.entry.as_deref(), Some("./tether-mobile-bridge"));
     assert_eq!(manifest.activation, ActivationMode::Startup);
-    assert_eq!(manifest.subscribe, ["*"]);
+    assert!(manifest.remote_surface);
+    assert_eq!(manifest.subscribe, ["*", "plugins"]);
     assert_eq!(
         manifest.slots,
         [PluginSlot::Popover, PluginSlot::SettingsSection]

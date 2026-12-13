@@ -7,6 +7,7 @@ use std::{
 
 pub(crate) const QUERIES: &[&str] = &[
     "brains.list",
+    "plugins.list",
     "core.list_pending_approvals",
     "core.list_pending_questions",
     "core.all_session_usages",
@@ -92,6 +93,7 @@ pub(crate) struct Snapshot {
     runners: Vec<Value>,
     accounts: Vec<Value>,
     brains: Vec<Value>,
+    plugins: Vec<Value>,
     brain_statuses: Vec<Value>,
     pending_approvals: Vec<Value>,
     pending_questions: Vec<Value>,
@@ -110,6 +112,7 @@ impl Default for Snapshot {
             runners: Vec::new(),
             accounts: Vec::new(),
             brains: Vec::new(),
+            plugins: Vec::new(),
             brain_statuses: Vec::new(),
             pending_approvals: Vec::new(),
             pending_questions: Vec::new(),
@@ -143,6 +146,7 @@ impl Snapshot {
             }
             "core.question_updated" => Some("core.list_pending_questions"),
             "core.approval_updated" => Some("core.list_pending_approvals"),
+            "plugins.changed" => Some("plugins.list"),
             "brains.status_changed" => Some("brains.list"),
             _ => None,
         }
@@ -169,8 +173,13 @@ impl Snapshot {
         }
     }
 
-    pub(crate) fn apply_query(&mut self, method: &str, result: Value) {
+    pub(crate) fn apply_query(&mut self, method: &str, mut result: Value) {
         match method {
+            "plugins.list" => {
+                if let Some(Value::Array(plugins)) = result.get_mut("plugins").map(Value::take) {
+                    self.plugins = plugins;
+                }
+            }
             "brains.list" => {
                 #[derive(Deserialize)]
                 struct BrainsList {
@@ -311,6 +320,11 @@ impl Snapshot {
                     }
                 }
             }
+            "plugins.changed" => {
+                if let Some(id) = params["plugin_id"].as_str() {
+                    replace_entry(&mut self.plugins, "id", id, &params["plugin"]);
+                }
+            }
             "brains.status_changed" => {
                 let status = &params["status"];
                 if let Some(id) = status["brain_id"].as_str() {
@@ -443,6 +457,7 @@ impl Snapshot {
             "runners": self.runners,
             "accounts": self.accounts,
             "brains": self.brains,
+            "plugins": self.plugins,
             "brain_statuses": self.brain_statuses,
             "pending_approvals": self.pending_approvals,
             "pending_questions": self.pending_questions,

@@ -375,6 +375,7 @@ impl TetherWindow {
             .map(|slot| match slot {
                 PluginSlot::LeftSidebar => "左侧栏",
                 PluginSlot::MainView => "主视图",
+                PluginSlot::CommandTab => "指挥台标签页",
                 PluginSlot::MainHeader => "主顶栏",
                 PluginSlot::Popover => "浮卡",
                 PluginSlot::RightPanel => "右侧面板",

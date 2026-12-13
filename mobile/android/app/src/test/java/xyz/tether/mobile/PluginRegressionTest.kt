@@ -1,0 +1,163 @@
+package xyz.tether.mobile
+
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import kotlinx.serialization.json.*
+import org.junit.Assert.*
+import org.junit.Test
+
+class PluginRegressionTest {
+    private fun obj(json: String) = WireJson.parseToJsonElement(json).jsonObject
+
+    @Test fun surfacesBeforeFirstMountAreOrderedAndDoNotAdvanceFeed() {
+        var state = SessionState(latestSeq = 32)
+        for (kind in listOf("right_panel","command_tab","popover","modal","dialog")) {
+            state = SessionReducer.apply(state,AppFrame.Event(0,"plugins.surface_event",
+                obj("""{"plugin_id":"board","kind":"$kind","params":{"open":true}}""")))
+        }
+        assertTrue(state.pluginViews.isEmpty())
+        assertEquals(32L,state.latestSeq)
+        assertEquals(listOf("right_panel","command_tab","popover","modal","dialog"),state.pendingSurfaces.map { it.kind })
+    }
+
+    @Test fun quickAddSendsOneValueOnlyOnConfirmation() {
+        val node = obj("""{"kind":"input","action_id":"quick_add","key":"quick","emit_on_change":true}""")
+        val draft = mutableMapOf<String,PluginDraft>().activeDraft("quick",node)
+        val actions = listOf("a","ab","abc").mapNotNull { draft.change(TextFieldValue(it),node) } + draft.submit(node)
+        assertEquals(listOf(obj("""{"value":"abc"}""")),actions)
+    }
+
+    @Test fun textareaSearchEmitsWhileTypingAndComposerCanSuppressChanges() {
+        val draft = PluginDraft()
+        val search = obj("""{"kind":"textarea","submit_on_enter":true}""")
+        assertEquals(obj("""{"value":"src"}"""),draft.change(TextFieldValue("src"),search))
+        val composer = search.merge { put("emit_on_change",false) }
+        assertNull(draft.change(TextFieldValue("draft"),composer))
+        assertEquals(obj("""{"value":"draft","trigger":"submit"}"""),draft.submit(composer))
+    }
+
+    private fun spec(rev: Int,mode: String,modified: String,slot: String = "right_panel") = obj(
+        """{"key":"editor","revision":$rev,"path":"a.txt","sync_mode":"$mode","modified":"$modified",
+        "payload":{"doc_id":22,"slot":"$slot","dirty":false},"change_action_id":"changed"}"""
+    )
+
+    @Test fun savingDoesNotLoseTypingAndConflictUsesLatestSharedText() {
+        val editors = PluginEditors()
+        val panel = editors.document("p",spec(1,"auto","base"))
+        assertTrue(panel.edit(TextFieldValue("saved"))!!.flag("dirty"))
+        val tabSpec = spec(1,"auto","base","command_tab")
+        val tab = editors.document("p",tabSpec)
+        assertSame(panel,tab)
+        assertNull(tab.sync(tabSpec))
+        val edited = TextFieldValue("saved+",TextRange(2))
+        assertNull(tab.edit(edited))
+        val ack = spec(2,"save_ack","saved","command_tab")
+        assertEquals(obj("""{"doc_id":22,"path":"a.txt","slot":"command_tab","revision":2,"dirty":true}"""),tab.sync(ack))
+        assertEquals(edited,tab.field)
+        assertNull(tab.sync(ack))
+        assertNull(panel.sync(spec(1,"reset","old")))
+        assertEquals("command_tab",panel.payload().str("slot"))
+        panel.edit(TextFieldValue("after conflict"))
+        assertEquals("after conflict",editors.collectInputs("p",listOf("editor"),emptyMap(),mapOf("editor" to panel)).str("editor"))
+        assertNotSame(panel,editors.document("other",tabSpec))
+    }
+
+    @Test fun cleanAckReportsNewRevisionAndResetDiscardsWork() {
+        val doc = PluginDocument(spec(1,"auto","A"))
+        doc.edit(TextFieldValue("B"))
+        val ack = doc.sync(spec(2,"save_ack","B"))!!
+        assertEquals(JsonPrimitive(false),ack["dirty"])
+        assertEquals(2,ack.num("revision"))
+        doc.edit(TextFieldValue("C"))
+        doc.sync(spec(3,"reset","B"))
+        assertFalse(doc.dirty)
+        assertEquals("B",doc.field.text)
+        doc.edit(TextFieldValue("D"))
+        doc.sync(spec(4,"auto","E"))
+        assertEquals("E",doc.field.text)
+        assertFalse(doc.dirty)
+    }
+
+    @Test fun dialogValidatesRequiredFieldsAndFiniteNumbers() {
+        val form = PluginForm(obj("""{"request_id":"r","dialog":{"title":"编辑","fields":[
+            {"key":"name","label":"名称","kind":"multiline","required":true},
+            {"key":"n","label":"次数","kind":"number"},
+            {"key":"ok","kind":"boolean"},{"key":"w","kind":"workspace","default":"ws"}]}}"""))
+        form.values["name"] = JsonPrimitive("  ")
+        assertNull(form.response(true))
+        form.values["name"] = JsonPrimitive("demo")
+        for (bad in listOf("NaN","Infinity","invalid")) {
+            form.values["n"] = JsonPrimitive(bad)
+            assertNull(form.response(true))
+        }
+        form.values["n"] = JsonPrimitive("2.5")
+        assertEquals(obj("""{"request_id":"r","submitted":true,"values":{"name":"demo","n":2.5,"ok":false,"w":"ws"}}"""),
+            form.response(true))
+        assertEquals(obj("""{"request_id":"r","submitted":false,"values":{}}"""),form.response(false))
+    }
+
+    @Test fun confirmationDialogHasEmptyValues() {
+        val form = PluginForm(obj("""{"request_id":"remove","dialog":{"title":"删除？"}}"""))
+        assertEquals(obj("""{"request_id":"remove","submitted":true,"values":{}}"""),form.response(true))
+    }
+
+    @Test fun completionsReplaceWholeWordWithoutDuplicateWhitespace() {
+        assertEquals(TextFieldValue("@alice ",TextRange(7)),completionText(TextFieldValue("@a",TextRange(2)),"@alice"))
+        assertEquals(TextFieldValue("x @bob tail",TextRange(7)),
+            completionText(TextFieldValue("x @old tail",TextRange(4)),"@bob"))
+        assertEquals("/run\nnext",completionText(TextFieldValue("/r\nnext",TextRange(2)),"/run").text)
+    }
+
+    @Test fun tabRequiresExplicitActiveIdAndKeepsItemPayload() {
+        val item = obj("""{"id":"t","payload":{"id":"old","group":"g"}}""")
+        assertFalse(obj("""{"kind":"tab_strip"}""").activeTab(item))
+        assertTrue(obj("""{"active_id":"t"}""").activeTab(item))
+        assertEquals(obj("""{"id":"t","group":"g"}"""),item.tabPayload())
+        assertEquals("↵",obj("""{"kind":"kbd","keys":"↵"}""").keyCaption())
+    }
+
+    @Test fun moveIsRestrictedToSameSlotAndType() {
+        val slot = PluginSlot("p","main_view")
+        val drag = PluginDrag(slot,obj("""{"drag_type":"task","drag_payload":{"id":7}}"""))
+        val target = obj("""{"drop_accept":"task","drop_action_id":"move","drop_payload":{"before":9}}""")
+        assertNull(drag.drop(slot.copy(id="other"),target))
+        assertNull(drag.drop(slot.copy(slot="modal"),target))
+        assertNull(drag.drop(slot,target.merge { put("drop_accept","other") }))
+        assertEquals(obj("""{"drag":{"id":7},"drop":{"before":9}}"""),drag.drop(slot,target))
+        assertEquals(JsonNull,drag.drop(slot,JsonObject(target - "drop_payload"))!!["drop"])
+    }
+
+    @Test fun distinctWebOriginsAndAndroidAppearance() {
+        val origin = pluginOrigin("a_b")
+        assertTrue(origin.matches(Regex("https://[0-9a-f]{48}\\.tether-plugin\\.local/")))
+        assertNotEquals(origin,pluginOrigin("a-b"))
+        assertNotEquals(origin,pluginOrigin("A_B"))
+        val init = obj("""{"app":{"theme":"dark","active_view":"x"},"plugin_id":"p"}""")
+        val theme = obj("""{"theme":"light","motion_mode":"crisp","reduce_motion":true,"css":"..."}""")
+        assertEquals(obj("""{"app":{"theme":"light","motion_mode":"crisp","reduce_motion":true,"active_view":"x"},"plugin_id":"p"}"""),
+            init.androidTheme(theme))
+    }
+
+    @Test fun inputActionChangesInvalidatePriorMemberDraft() {
+        val drafts = mutableMapOf<String,PluginDraft>()
+        val a = obj("""{"kind":"input","action_id":"name:1"}""")
+        val b = obj("""{"kind":"input","action_id":"name:2"}""")
+        val first = drafts.activeDraft("name",a)
+        first.change(TextFieldValue("old"),a)
+        assertSame(first,drafts.activeDraft("name",a))
+        assertEquals("",drafts.activeDraft("name",b).field.text)
+    }
+
+    @Test fun unrelatedUpdatesKeepJumpUntilMatchingTimelineIsReplaced() {
+        val event = PluginEvent("p",slot = "main_view",
+            node = obj("""{"kind":"chat_timeline","key":"other","anchor_key":"a","items":[]}"""))
+        assertFalse(event.invalidatesJump("chat","a","m"))
+        assertFalse(event.copy(node = obj("""{"kind":"chat_message","key":"m"}""")).invalidatesJump("chat","a","m"))
+        val timeline = obj("""{"kind":"chat_timeline","key":"chat","anchor_key":"a","items":[{"key":"m"}]}""")
+        assertFalse(event.copy(root = timeline).invalidatesJump("chat","a","m"))
+        assertTrue(event.copy(root = timeline).invalidatesJump("chat","a","absent"))
+        assertTrue(event.copy(node = timeline.merge {
+            put("minimap",JsonArray(listOf(obj("""{"id":"m","loaded":false}"""))))
+        }).invalidatesJump("chat","a","m"))
+    }
+}

@@ -103,6 +103,8 @@ internal const val PHOTO_LIMIT = 5
 fun SessionDetail(
     sessionId: String,
     endpoint: SessionEndpoint,
+    pluginActions: @Composable () -> Unit = {},
+    pluginFooter: @Composable () -> Unit = {},
     onMenu: () -> Unit,
     onNewSession: () -> Unit,
     onDeleted: () -> Unit,
@@ -199,6 +201,7 @@ fun SessionDetail(
             pendingCount = (state.pendingSessionIds - sessionId).size,
             usage = usage,
         ) {
+            pluginActions()
             IconButton(onClick = onNewSession, enabled = connected) {
                 Box(
                     Modifier.size(36.dp).clip(RoundedCornerShape(11.dp)).background(palette.insetBg),
@@ -275,6 +278,7 @@ fun SessionDetail(
                 }
             }
         }
+        pluginFooter()
         ConversationComposer(
             draft = draft,
             onDraft = { draft = it },

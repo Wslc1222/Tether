@@ -797,6 +797,63 @@ fn frame_schema_validates_modal_control_and_slot_operations() {
 }
 
 #[test]
+fn command_tab_and_diff_editor_match_the_wire_schema() {
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let frames = jsonschema::draft202012::new(&schema).unwrap();
+    for (params, valid) in [
+        (
+            json!({"open":true,"title":"Diff","focus":false,"badge_tone":"accent"}),
+            true,
+        ),
+        (json!({"open":false}), true),
+        (json!({"open":true,"plugin_id":"other"}), false),
+        (json!({"title":"Diff"}), false),
+        (json!({"open":true,"badge_tone":"purple"}), false),
+    ] {
+        assert_eq!(
+            frames.is_valid(&json!({"id":1,"method":"ui.set_command_tab","params":params})),
+            valid
+        );
+        assert_eq!(
+            serde_json::from_value::<tether_plugins::SetCommandTabParams>(params).is_ok(),
+            valid
+        );
+    }
+    let node = json!({"kind":"diff_editor","key":"diff","path":"a.rs","original":"","modified":""});
+    let UiNode::DiffEditor(editor) = serde_json::from_value(node.clone()).unwrap() else {
+        panic!()
+    };
+    assert!(editor.grow && !editor.read_only && !editor.soft_wrap);
+    assert_eq!(editor.sync_mode, tether_plugins::DiffEditorSyncMode::Auto);
+    for (key, value, valid) in [
+        ("sync_mode", json!("auto"), true),
+        ("sync_mode", json!("save_ack"), true),
+        ("sync_mode", json!("reset"), true),
+        ("sync_mode", json!("ack"), false),
+        ("mode", json!("unified"), true),
+        ("revision", json!(0), true),
+        ("path", json!(" "), false),
+        ("mode", json!("other"), false),
+        ("revision", json!(-1), false),
+        ("unknown", json!(true), false),
+    ] {
+        let mut root = node.clone();
+        root[key] = value;
+        assert_eq!(
+            frames.is_valid(
+                &json!({"event":"ui.render","params":{"slot":"command_tab","root":root}})
+            ),
+            valid,
+            "{key}"
+        );
+        assert_eq!(serde_json::from_value::<UiNode>(root).is_ok(), valid);
+    }
+}
+
+#[test]
 fn frame_schema_validates_right_panel_control() {
     let schema = serde_json::from_str(include_str!(
         "../../../schemas/plugin-protocol-v3.schema.json"

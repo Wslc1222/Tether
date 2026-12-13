@@ -13,7 +13,7 @@ pub(super) use surfaces::{append_plugin_menu, plugin_icon};
 mod tests;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{btree_map::Entry, BTreeMap, HashMap, HashSet, VecDeque},
     io,
     ops::Range,
@@ -59,6 +59,7 @@ use crate::{
 };
 
 use super::{
+    diff_editor::{DiffAction, DiffView},
     icon_button,
     markdown::RenderCache,
     model_picker::{ModelPicker, PickerState},
@@ -80,6 +81,9 @@ pub(super) struct PluginsState {
     cards: BTreeMap<String, PluginCard>,
     install_root: Option<std::path::PathBuf>,
     pub(super) panel_plugin: Option<String>,
+    pub(super) panel_widths: HashMap<String, Pixels>,
+    pub(super) command_tabs: Vec<CommandTab>,
+    pub(super) active_command_tab: Option<String>,
     pub(super) exiting_panel: Option<String>,
     pub(super) right_panel_triggers: OverlayTriggers,
     visible: std::collections::BTreeSet<(String, PluginSlot)>,
@@ -98,6 +102,17 @@ pub(super) struct PluginsState {
     popover_was_dockable: Option<bool>,
     pub(super) popover_triggers: OverlayTriggers,
 }
+
+pub(super) struct CommandTab {
+    pub(super) plugin_id: String,
+    pub(super) title: String,
+    pub(super) icon: Option<AppIcon>,
+    pub(super) badge: Option<String>,
+    pub(super) badge_tone: Option<String>,
+}
+
+#[derive(Clone)]
+struct ResizeRightPanel;
 
 pub(super) struct PluginPopoverState {
     pub(super) plugin_id: String,
@@ -182,8 +197,21 @@ struct PluginCard {
     startup_enabled: bool,
     snapshot: Arc<PluginSnapshot>,
     widgets: BTreeMap<Surface, PluginWidgets>,
+    shared_diffs: SharedDiffs,
     logs_open: bool,
     settings: settings::PluginSettingsForm,
+}
+
+struct PluginDiff {
+    editor: Entity<DiffView>,
+    surface: Rc<Cell<Surface>>,
+    _subscription: Subscription,
+}
+
+#[derive(Default)]
+struct SharedDiffs {
+    editors: HashMap<SharedString, PluginDiff>,
+    mounted: HashSet<SharedString>,
 }
 
 #[derive(Default)]
@@ -195,6 +223,7 @@ struct PluginWidgets {
     scrolls: HashMap<SharedString, crate::ui::chat::timeline::ChatViewport>,
     timeline_views: HashMap<SharedString, timeline::TimelineCache>,
     textareas: HashMap<SharedString, PluginTextarea>,
+    diffs: HashMap<SharedString, PluginDiff>,
     questions: HashMap<(String, String), composer::PluginQuestion>,
     message_disclosures: HashMap<SharedString, Rc<RefCell<HashSet<String>>>>,
     selects: HashMap<SharedString, SelectChoice>,
@@ -675,7 +704,7 @@ impl TetherWindow {
                 // host.init 可以早于首次目录快照，等待清单以判断槽位是否可用。
                 let needs_catalog = matches!(
                     call.method.as_str(),
-                    "ui.set_right_panel" | "ui.set_modal" | "ui.set_popover"
+                    "ui.set_right_panel" | "ui.set_command_tab" | "ui.set_modal" | "ui.set_popover"
                 );
                 let catalog = if needs_catalog && discovery.borrow().scan == 0 {
                     discovery
@@ -740,6 +769,26 @@ impl TetherWindow {
     ) {
         let rescanned = self.plugins.scan != catalog.scan;
         self.plugins.sync(catalog);
+        self.plugins.command_tabs.retain(|tab| {
+            self.plugins.cards.get(&tab.plugin_id).is_some_and(|card| {
+                card.snapshot.enabled
+                    && card.running()
+                    && card
+                        .snapshot
+                        .manifest
+                        .slots
+                        .contains(&PluginSlot::CommandTab)
+            })
+        });
+        if self.plugins.active_command_tab.as_ref().is_some_and(|id| {
+            !self
+                .plugins
+                .command_tabs
+                .iter()
+                .any(|tab| &tab.plugin_id == id)
+        }) {
+            self.activate_command_tab(None, window, cx);
+        }
         if self.plugins.modal.as_ref().is_some_and(|modal| {
             rescanned
                 || !self
@@ -866,7 +915,8 @@ slots = ["right_panel"]
         v_flex()
             .id("plugin-right-panel")
             .debug_selector(|| "plugin-right-panel".into())
-            .w(px(PLUGIN_PANEL_WIDTH))
+            .relative()
+            .w(self.right_panel_width(window))
             .flex_shrink_0()
             .border_l_1()
             .border_color(palette.hairline)
@@ -911,6 +961,31 @@ slots = ["right_panel"]
                             .text_color(palette.text_secondary)
                             .into_any_element()
                     })),
+            )
+            .child(
+                div()
+                    .id("resize-plugin-panel")
+                    .debug_selector(|| "resize-plugin-panel".into())
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(5.))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|style| style.bg(palette.accent.opacity(0.35)))
+                    .on_drag(ResizeRightPanel, |_, _, _, cx| cx.new(|_| Empty))
+                    .on_drag_move(cx.listener(
+                        |view, event: &DragMoveEvent<ResizeRightPanel>, window, cx| {
+                            if let Some(id) = view.plugins.panel_plugin.clone() {
+                                let width = view.clamp_panel_width(
+                                    window.viewport_size().width - event.event.position.x,
+                                    window,
+                                );
+                                view.plugins.panel_widths.insert(id, width);
+                                cx.notify();
+                            }
+                        },
+                    )),
             )
     }
 
@@ -1002,6 +1077,7 @@ slots = ["right_panel"]
             console: &self.state,
             right_panel_triggers: &self.plugins.right_panel_triggers,
             popover_triggers: &self.plugins.popover_triggers,
+            shared_diffs: None,
             widgets: card.widgets.entry(surface).or_default(),
             window,
             surface_background: Palette::current(cx).canvas_bg,
@@ -1077,14 +1153,15 @@ impl PluginCard {
     }
 
     fn fixed_main(&self, slot: PluginSlot) -> bool {
-        slot == PluginSlot::MainView
-            && self
-                .snapshot
-                .manifest
-                .entries
-                .rail
-                .as_ref()
-                .is_some_and(|entry| entry.effective_main_layout() == MainLayout::Fixed)
+        slot == PluginSlot::CommandTab
+            || slot == PluginSlot::MainView
+                && self
+                    .snapshot
+                    .manifest
+                    .entries
+                    .rail
+                    .as_ref()
+                    .is_some_and(|entry| entry.effective_main_layout() == MainLayout::Fixed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1114,6 +1191,7 @@ impl PluginCard {
                 console,
                 right_panel_triggers,
                 popover_triggers,
+                shared_diffs: Some(&mut self.shared_diffs),
                 widgets: self.widgets.entry(Surface::Slot(slot)).or_default(),
                 window,
                 surface_background: match slot {
@@ -1121,7 +1199,9 @@ impl PluginCard {
                         palette.surface_bg
                     }
                     PluginSlot::LeftSidebar | PluginSlot::RightPanel => palette.sidebar_bg,
-                    PluginSlot::MainView | PluginSlot::MainHeader => palette.canvas_bg,
+                    PluginSlot::MainView | PluginSlot::MainHeader | PluginSlot::CommandTab => {
+                        palette.canvas_bg
+                    }
                 },
                 cx,
                 primary_foreground: None,
@@ -1158,6 +1238,35 @@ impl PluginsState {
             RightPanelScope::OwnMainView => matches!(view, View::Plugin(id) if id == plugin),
             RightPanelScope::Command => *view == View::Command,
             RightPanelScope::All => true,
+        })
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        self.popover_triggers.borrow_mut().clear();
+        self.right_panel_triggers.borrow_mut().clear();
+        for card in self.cards.values_mut() {
+            let shared = &mut card.shared_diffs;
+            if shared.editors.len() > RETAINED_WIDGETS_PER_KIND {
+                shared.editors.retain(|key, _| shared.mounted.contains(key));
+            }
+            shared.mounted.clear();
+        }
+    }
+
+    pub(super) fn preferred_panel_width(&self, view: &View) -> Pixels {
+        let Some(id) = self
+            .exiting_panel
+            .as_deref()
+            .or_else(|| self.right_panel_target(view))
+        else {
+            return px(PLUGIN_PANEL_WIDTH);
+        };
+        self.panel_widths.get(id).copied().unwrap_or_else(|| {
+            px(self
+                .cards
+                .get(id)
+                .and_then(|card| card.snapshot.manifest.right_panel_width)
+                .map_or(PLUGIN_PANEL_WIDTH, f32::from))
         })
     }
 
@@ -1206,6 +1315,7 @@ impl PluginsState {
                         || card.snapshot.restart_count != snapshot.restart_count
                     {
                         card.widgets.clear();
+                        card.shared_diffs = SharedDiffs::default();
                     }
                     card.snapshot = snapshot;
                 }
@@ -1215,6 +1325,7 @@ impl PluginsState {
                         blocks: RenderCache::new(PLUGIN_BLOCK_CACHE_CAPACITY, usize::MAX),
                         snapshot,
                         widgets: BTreeMap::new(),
+                        shared_diffs: SharedDiffs::default(),
                         logs_open: false,
                         settings: settings::PluginSettingsForm::default(),
                     });
@@ -1241,14 +1352,6 @@ impl OverlayTrigger {
             triggers: triggers.clone(),
         }
         .into_any()
-    }
-}
-
-impl IntoElement for OverlayTrigger {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -1312,6 +1415,7 @@ struct PluginRenderer<'a, 'cx> {
     console: &'a ConsoleState,
     right_panel_triggers: &'a OverlayTriggers,
     popover_triggers: &'a OverlayTriggers,
+    shared_diffs: Option<&'a mut SharedDiffs>,
     widgets: &'a mut PluginWidgets,
     window: &'a mut Window,
     cx: &'a mut Context<'cx, TetherWindow>,
@@ -1361,6 +1465,7 @@ impl PluginRenderer<'_, '_> {
             expanded,
             scrolls,
             textareas,
+            diffs,
             selects,
             model_pickers,
             switches,
@@ -1387,6 +1492,7 @@ impl PluginRenderer<'_, '_> {
         if matches!(
             node,
             UiNode::Input { .. }
+                | UiNode::DiffEditor(_)
                 | UiNode::Textarea { .. }
                 | UiNode::Tabs { .. }
                 | UiNode::Collapsible { .. }
@@ -1444,6 +1550,51 @@ impl PluginRenderer<'_, '_> {
             UiNode::Scroll { .. } => self.render_scroll(node, path),
             UiNode::Collapsible { .. } => self.render_collapsible(node, path),
             UiNode::Textarea { .. } => self.render_textarea(node, path),
+            UiNode::DiffEditor(spec) => {
+                // 每个插件每帧只挂载一次共享实体。无 key、富内容块和同时出现的第二个槽位用局部实例。
+                let cache = self
+                    .shared_diffs
+                    .as_deref_mut()
+                    .and_then(|shared| {
+                        (spec.key.is_some() && shared.mounted.insert(path.clone()))
+                            .then_some(&mut shared.editors)
+                    })
+                    .unwrap_or(&mut self.widgets.diffs);
+                let diff = cache.entry(path).or_insert_with(|| {
+                    let editor = self.cx.new(|cx| DiffView::new(spec, self.window, cx));
+                    let plugin = self.plugin.to_owned();
+                    let surface = Rc::new(Cell::new(self.slot));
+                    let source = surface.clone();
+                    let subscription =
+                        self.cx
+                            .subscribe(&editor, move |view, _, action: &DiffAction, cx| {
+                                view.plugin_action(
+                                    &plugin,
+                                    &action.id,
+                                    action.payload.clone(),
+                                    source.get().origin(),
+                                    |_| {},
+                                    cx,
+                                );
+                            });
+                    PluginDiff {
+                        editor,
+                        surface,
+                        _subscription: subscription,
+                    }
+                });
+                diff.surface.set(self.slot);
+                let editor = &diff.editor;
+                editor.update(self.cx, |editor, cx| editor.sync(spec, self.window, cx));
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .when(spec.grow || stretch_height, |el| el.flex_1())
+                    .when(!(spec.grow || stretch_height), |el| el.h(px(320.)))
+                    .child(editor.clone())
+                    .into_any_element()
+            }
             UiNode::ChatComposer(composer) => self.render_chat_composer(node, composer, path),
             UiNode::ChatMessage(message) => self.render_chat_message(message, path),
             UiNode::ChatTimeline(timeline) => self.render_chat_timeline(timeline, path),
@@ -3580,11 +3731,10 @@ impl PluginRenderer<'_, '_> {
                         let mut payload = payload.clone();
                         if !input_keys.is_empty() {
                             let mut inputs = serde_json::Map::new();
-                            if let Some(widgets) = view
-                                .plugins
-                                .cards
-                                .get(&plugin)
-                                .and_then(|card| card.widgets.get(&slot))
+                            if let Some((card, widgets)) =
+                                view.plugins.cards.get(&plugin).and_then(|card| {
+                                    card.widgets.get(&slot).map(|widgets| (card, widgets))
+                                })
                             {
                                 for key in &input_keys {
                                     let path = SharedString::from(format!("key/{key}"));
@@ -3603,7 +3753,13 @@ impl PluginRenderer<'_, '_> {
                                             ));
                                             textarea.state.read(cx).value()
                                         }
-                                        None => continue,
+                                        None => {
+                                            let Some(diff) = card.shared_diffs.editors.get(&path)
+                                            else {
+                                                continue;
+                                            };
+                                            diff.editor.read(cx).value(cx)
+                                        }
                                     };
                                     inputs.insert(key.clone(), Value::String(value.to_string()));
                                 }
@@ -4178,14 +4334,6 @@ struct PluginSurfaceTree {
     child: AnyElement,
 }
 
-impl IntoElement for PluginSurfaceTree {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for PluginSurfaceTree {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -4513,6 +4661,7 @@ mod header_tests {
                         console: &view.state,
                         right_panel_triggers: &view.plugins.right_panel_triggers,
                         popover_triggers: &view.plugins.popover_triggers,
+                        shared_diffs: None,
                         widgets: &mut PluginWidgets::default(),
                         window,
                         surface_background: Palette::current(cx).canvas_bg,

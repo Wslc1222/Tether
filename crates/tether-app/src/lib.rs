@@ -51,10 +51,11 @@ pub fn run() {
             component::set_locale("zh-CN");
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            ui::bind_diff_keys(cx);
             set_app_menus(cx);
 
             let bounds = Bounds::centered(None, size(px(1120.), px(720.)), cx);
-            open_window(
+            let opening = open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(820.), px(540.))),
@@ -69,7 +70,7 @@ pub fn run() {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| {
+                move |window, cx| {
                     palette::sync(window, cx);
                     window.observe_window_appearance(palette::sync).detach();
                     let content = cx.new(|cx| {
@@ -82,9 +83,12 @@ pub fn run() {
                     });
                     content
                 },
-            )
-            .expect("无法打开 Tether 窗口");
-            cx.activate(true);
+            );
+            cx.spawn(async move |cx| {
+                opening.await.expect("无法打开 Tether 窗口");
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
 }
 

@@ -9,6 +9,7 @@
     "name": {"type": "string", "pattern": "\\S"},
     "version": {"type": "string", "pattern": "\\S"},
     "protocol_version": {"const": 3},
+    "remote_surface": {"type":"boolean","default":false},
     "entry": {"type": "string", "pattern": "\\S"},
     "webview": {
       "type": "object",
@@ -32,6 +33,7 @@
       "items": {"enum": ["own_main_view", "command", "all"]},
       "description": "浮卡可显示的视图，任一项匹配即可，大脑网页始终排除。省略、null 或空数组时，有 main_view 槽位默认 own_main_view，否则默认 command。"
     },
+    "right_panel_width": {"type": "integer", "minimum": 280, "maximum": 720, "default": 280},
     "right_panel_scope": {
       "type": ["array", "null"],
       "items": {"enum": ["own_main_view", "command", "all"]},
@@ -114,6 +116,14 @@
   "additionalProperties": false,
   "required": ["id", "name", "version", "protocol_version"],
   "allOf": [
+    {
+      "if": {"required": ["remote_surface"], "properties": {"remote_surface": {"const": true}}},
+      "then": {"required": ["entry"]}
+    },
+    {
+      "if": {"required": ["right_panel_width"]},
+      "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "right_panel"}}}}
+    },
     {
       "if": {"properties": {"slots": {"contains": {"const": "popover"}}}, "required": ["slots"]},
       "then": {
@@ -300,7 +310,7 @@
       "required": ["name", "description", "source"],
       "additionalProperties": false
     },
-    "Slot": {"enum": ["left_sidebar", "main_view", "main_header", "popover", "right_panel", "settings_section", "modal"]},
+    "Slot": {"enum": ["left_sidebar", "main_view", "main_header", "command_tab", "popover", "right_panel", "settings_section", "modal"]},
     "HeaderAction": {
       "type": "object",
       "properties": {

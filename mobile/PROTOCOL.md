@@ -66,7 +66,7 @@ Android App ──WSS──▶ tether-relay (/ws/client) ◀──WSS── Mac 
 3. **宿主广播（宿主 → 中继 → 该 host 下全部已连接客户端；或宿主按已认证 conn_id 逐个转发）**：
    - 宿主发给中继：`{"type": "relay.broadcast", "conn_ids": ["c-123"], "payload": { ...应用帧... }}`
    - 中继将 `{"type": "relay.forward", "payload": ...}` 转发给 `conn_ids`（若省略 `conn_ids` 则发给该 `host_id` 下全部客户端）。
-4. **单帧大小上限**：中继与客户端默认支持至少 **8 MiB** WebSocket 帧（用于压缩后截图上传）。
+4. **单帧大小上限**：中继收取的 WebSocket 消息和单帧均不得超过 **8 MiB**（8,388,608 字节），按 UTF-8 编码后含中继信封的完整 JSON 计量。Base64 和信封均占用额度。
 
 ---
 
@@ -151,6 +151,7 @@ tether://pair?relay=wss%3A%2F%2Frelay.example.com&host_id=mac-xxxx&code=A7K9P2&n
     "runners": [],
     "accounts": [],
     "brains": [],
+    "plugins": [],
     "brain_statuses": [],
     "pending_approvals": [],
     "pending_questions": [],
@@ -231,11 +232,12 @@ tether://pair?relay=wss%3A%2F%2Frelay.example.com&host_id=mac-xxxx&code=A7K9P2&n
   - `core.list_runners`、`core.detect_runners`、`core.list_accounts`、`core.refresh_account`
   - `core.get_permission_mode`、`core.set_permission_mode`
   - `brains.list`
+- 已认证连接可调用第 4.6 节列出的十一个 `plugins.*` 方法。
 
 时间线首屏可调用 `core.list_session_events` 并传入 `limit`。向前翻页时传入本页首条事件 `id` 作为 `before_id`。分页响应中的 `events` 按 SQLite 写入顺序排列，`has_older` 指示页前还有事件，指定有效锚点时 `has_newer` 为 `true`。仅传 `session_id` 仍返回完整事件数组。
 
 ### 4.5 实时增量事件（`event`）
-Mac 插件将来自 Tether 宿主的主题事件附加单调递增 `seq` 转发给全部已认证手机：
+Mac 插件为可重放事件分配连续递增的正整数 `seq`，转发给全部已认证手机。第 4.6 节的四类临时事件使用保留值 `0`。
 ```json
 {
   "type": "event",
@@ -266,3 +268,71 @@ Mac 插件将来自 Tether 宿主的主题事件附加单调递增 `seq` 转发�
 ```
 
 客户端收到该事件时，用 `data` 完整替换对应的汇总值和映射。这会反映轻快照之外的会话删除、工作区级联删除及删除最新会话后的最近活动时间。旧客户端按未知事件处理，事件游标继续推进。
+
+### 4.6 远程插件视口
+
+`mobile-bridge` 通过 v3 清单 `remote_surface = true` 和 `subscribe = ["*", "plugins"]` 接入宿主。通配符不包含 `plugins`。手机沿用第 4.4 节的 RPC 信封，参数为 JSON 对象。仅 `auth.hello` 成功后的连接可用，配对和探测不会建立已认证会话。未认证时返回 `unauthorized`，未开放的方法返回 `not_found`，无效参数返回 `invalid_params`。宿主的 `forbidden`、`not_found`、`unavailable` 等错误保留原始 `code` 和 `message`。
+
+#### 快照和摘要
+
+`auth.ok.snapshot.plugins` 和 `mobile.get_snapshot` 的 `result.plugins` 在 full、compact 两种模式下都包含完整摘要数组。旧客户端可忽略新增字段，连接旧桥接时缺省视为空数组。视图树由客户端按需获取。每个摘要包含以下字段。
+
+| 字段 | 类型与语义 |
+| --- | --- |
+| `id`、`name`、`version` | 字符串 |
+| `description`、`icon`、`error_message` | 字符串或 null |
+| `enabled`、`has_entry` | 布尔值 |
+| `state` | stopped、running 或 crashed |
+| `slots`、`entries`、`webview` | v3 槽位名数组、入口对象、WebView 入口对象或 null |
+| `right_panel_width`、`right_panel_scope`、`popover_scope`、`popover_size` | 可空像素宽度、两个可空的作用域数组及 sm、md、lg 之一 |
+| `rail_badge`、`header_badges`、`status_items`、`session_tags` | 可空角标、按 action_id 索引的角标、状态项数组、按 session_id 索引的状态项 |
+
+摘要不包含启动命令、设置值、密钥或日志。UiNode、槽位和状态项沿用 Tether v3 的声明式结构。
+
+#### RPC
+
+| 方法及 params | result 与行为 |
+| --- | --- |
+| `plugins.list({})` | `{plugins:[...摘要]}` |
+| `plugins.get_views({plugin_id,slots?,ensure_started?})` | `{plugin_id,views,rail_badge,header_badges,status_items}`。views 按槽位名映射到 UiNode。省略 slots 返回全部。ensure_started 默认 false，传 true 时按需启动已启用的插件。 |
+| `plugins.set_slot_visible({plugin_id,slot,visible})` | `{visible,merged_visible}`。显示已声明槽位时按需启动已启用插件。各端独立持有引用，merged_visible 表示桌面或任一远端仍可见。 |
+| `plugins.dispatch_action({plugin_id,action_id,payload?,source?,slot?})` | `{ok:true}`。source 默认 slot，payload 和 slot 默认 null。 |
+| `plugins.respond_dialog({request_id,submitted,values?})` | 用当前认证会话回复表单。values 为字段键到值的对象，默认 `{}`。成功返回 `{ok:true}`。其他连接、已结束的请求或过期请求返回 `not_found`。 |
+| `plugins.set_context({active_workspace_id?,active_session_id?})` | `{ok:true}`。省略保留、null 清除、字符串替换。V1 共用宿主上下文和视图树，各端选择会相互影响。 |
+| `plugins.read_local_image({plugin_id,path})` | `{mime_type,data_base64,filename}`。相对路径按当前工作区解析。仅限已渲染图片引用或插件数据、缓存和白名单工作区目录内的图片。宿主上限 10 MiB，另受下文中继限制。 |
+| `plugins.webview_activate({plugin_id})` | `{active_plugin_id}`。每条连接只有一个活跃 WebView，激活时使用目标清单的初始订阅。显式传 null 注销。 |
+| `plugins.webview_init({plugin_id})` | 返回 v3 host.init 的 params。初始化和 settings.updated 均剔除 secret 设置键。 |
+| `plugins.webview_rpc({plugin_id,method,params?})` | 返回内层 WebView RPC 结果。events.subscribe 只替换当前连接的订阅。禁止转发 app.secrets_* 和 plugins.*。 |
+| `plugins.read_asset({plugin_id,path})` | `{mime_type,data_base64}`。仅 WebView 插件目录内不超过 4 MiB 的常规文件。拒绝绝对路径、父目录、NUL 和越界链接。 |
+
+每次认证成功分配递增的 `session_gen`。桥接在 `set_slot_visible`、`webview_activate`、`webview_rpc`、`dispatch_action`、`respond_dialog` 上强制注入内部 `surface_id = "{conn_id}:{session_gen}"`，忽略手机自填的同名字段。收到 `relay.client_disconnected`、设备被吊销或重新配对、同一连接重新握手、中继断开或更换时，桥接只释放旧代次的槽位、活跃 WebView、动作来源、面板状态及待处理表单。迟到的回复不能修改新代次。内部 `plugins.release_surface` 由桥接发送，手机无权调用。桥接进程退出由宿主统一回收。
+
+#### 事件和游标
+
+所有事件均使用 `{type:"event",seq,event,data}` 信封。
+
+| event | data | 投递与重放 |
+| --- | --- | --- |
+| `plugins.changed` | `{plugin_id,change,plugin}`，change 为 enabled、state、badge、status_items 或 session_tags，plugin 为完整摘要 | 更新快照并广播给所有已认证连接。与核心事件共享正整数 seq 和最近 2,000 条的重放缓冲，不改变会话 list_revision。 |
+| `plugins.view_updated` | `{plugin_id,slot,root}` | 仅挂载该插件和槽位的连接，替换整棵树。 |
+| `plugins.view_patched` | `{plugin_id,slot,key,node}` | 仅挂载该插件和槽位的连接，按 key 替换节点。 |
+| `plugins.surface_event` | `{plugin_id,kind,params}` | 定向事件只发给对应代次的已认证连接，即使尚未挂载槽位。桥接剥离内部 surface_id。明确远端动作产生的 toast 只发给发起手机。未定向的 toast 和 command_tab 广播，其他未定向浮层按插件挂载转发。navigate 和 dialog 必须有明确的目标视口。 |
+| `plugins.webview_event` | `{plugin_id,event,params}` | 仅向 surface_id 对应的已认证连接投递。手机不可见内部 surface_id。 |
+
+后四类事件固定 `seq = 0`，按连接实时处理，不参与去重、游标推进或重放。只有正序号事件更新 `latest_seq` 和重连使用的 `since_seq`。客户端重连成功后丢弃旧视图基线，重新挂载可见槽位并调用 `plugins.get_views`，重新激活 WebView。挂载时可先收到首帧。若补丁缺少基线，可重新拉取该槽位。旧客户端忽略零序号事件即可。
+
+动作首次触发 `right_panel`、`command_tab`、`popover` 或 `modal` 时，由最近的动作来源决定接收视口。宿主维护同一视口的面板状态，供插件后续调用 `app.get_state` 判断开关。客户端显示或关闭面板时仍须同步槽位可见性。Mac 主动操作时读取和更新桌面面板，不改变手机面板。只有来源未知时才按挂载关系回退。
+
+`kind="navigate"` 表示插件响应手机动作调用了 `app.navigate`。仅发给该认证代次，外层 plugin_id 表示调用插件。params 中的 view 是 `command`、`plugins`、`settings`、`brain_web` 或 `plugin:<id>`，plugin_id 为目标插件 ID 或 null，session_id 为指定会话 ID 或 null。目标插件必须已启用且提供 main_view。会话标签跳转群聊、任务面板打开会话均使用此事件。
+
+```json
+{"type":"event","seq":0,"event":"plugins.surface_event","data":{"plugin_id":"example","kind":"navigate","params":{"view":"command","plugin_id":null,"session_id":"s1"}}}
+```
+
+`kind="dialog"` 的 `params` 包含字符串 `request_id` 和 v3 表单 `dialog={title,description?,submit_label?,cancel_label?,fields?}`。字段沿用 v3 SettingFieldSpec。宿主投递前校验 default 的类型，允许省略或 null。select 的选项非空、值唯一且非空白，标签非空白，非 null 默认值必须在选项内。提交时回传 `submitted=true` 和字段值，取消时回传 `submitted=false`。原插件收到 `{submitted,values}`。客户端断连、重握手、吊销、桥接退出或等待超过 10 分钟时，宿主自动以 `{"submitted":false,"values":{}}` 结束请求。表单事件不重放。
+
+#### 传输边界
+
+含图片的 `plugins.dispatch_action` 在宿主 NDJSON 通道可使用 162 MiB 大帧。手机仍须遵守中继 8 MiB 单帧上限。
+
+Base64 编码前恰好 6 MiB 的图片会在编码后占满 8 MiB，无法再容纳 JSON 信封。桥接按实际序列化大小检查，超限 RPC 返回同一请求 ID 和 `payload_too_large`，连接保持可用。超限的临时事件改为向原接收方发送 toast。若认证回复因重放记录超限，桥接清空 missed_events，客户端按第 4.2 节从快照恢复。单独的快照也必须能装入一帧。

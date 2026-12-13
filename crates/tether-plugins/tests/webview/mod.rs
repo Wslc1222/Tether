@@ -75,6 +75,7 @@ fn webview_manifests_and_schema_enforce_frontend_constraints() {
     .unwrap();
 
     let mut hybrid = frontend.clone();
+    hybrid["remote_surface"] = json!(true);
     hybrid["entry"] = json!("python3 main.py");
     hybrid["slots"] = json!(["main_view", "right_panel", "left_sidebar"]);
     hybrid["entries"]["rail"]["sidebar_mode"] = json!("plugin");
@@ -95,6 +96,7 @@ fn webview_manifests_and_schema_enforce_frontend_constraints() {
     }
 
     for (key, value) in [
+        ("remote_surface", json!(true)),
         ("webview", json!({"entry": ""})),
         ("webview", json!({"entry": "../outside.html"})),
         ("webview", json!({"entry": "dist/../dist/index.HTmL"})),
@@ -347,17 +349,21 @@ async fn frontend_init_rpc_and_live_events_use_the_shared_protocol() {
             .unwrap(),
         init["snapshot"]["workspaces"]
     );
-    for method in ["app.toast", "brains.list", "ui.show_dialog"] {
+    for (method, params) in [
+        ("app.toast", json!({"message":"测试提示"})),
+        ("brains.list", json!({})),
+        ("ui.show_dialog", json!({})),
+    ] {
         let namespace = if method.starts_with("brains.") {
             "brains"
         } else {
             "app"
         };
         assert_eq!(
-            host.call_webview_rpc("frontend", method, json!({}))
+            host.call_webview_rpc("frontend", method, params.clone())
                 .await
                 .unwrap(),
-            json!([namespace, "frontend", method, {}])
+            json!([namespace, "frontend", method, params])
         );
     }
     assert_eq!(

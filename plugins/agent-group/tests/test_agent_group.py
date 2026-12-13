@@ -2725,6 +2725,25 @@ class ProtocolTests(unittest.TestCase):
         self.slot_visible("popover", True)
         return self.render()["popover"]
 
+    def test_remote_slots_keep_rendering_when_desktop_leaves(self):
+        self.slot_visible("main_view", True)
+        self.slot_visible("main_header", True)
+        self.render()
+        self.plugin.handle_frame({"event": "app.changed", "params": {"app": {"active_view": "command"}}})
+        group = self.plugin.store.create_group("远程协作", "ws")
+        self.plugin.select_group(group["id"])
+        roots = self.render()
+        self.assertIn("main_view", roots)
+        self.assertIn("main_header", roots)
+        self.slot_visible("main_header", False)
+        self.plugin.group_changed()
+        roots = self.render()
+        self.assertIn("main_view", roots)
+        self.assertNotIn("main_header", roots)
+        self.slot_visible("main_view", False)
+        self.plugin.group_changed()
+        self.assertNotIn("main_view", self.render())
+
     def test_view_button_tracks_host_popover_visibility(self):
         group = self.plugin.store.create_group("协作组", "ws")
         self.plugin.select_group(group["id"])

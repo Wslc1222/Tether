@@ -178,6 +178,11 @@ impl TetherWindow {
                     state["motion_mode"] =
                         json!(PluginMotionMode::from_reduced(cx.reduce_motion()));
                     state["reduce_motion"] = json!(cx.reduce_motion());
+                    state["command_tabs"] = Value::Array(self.plugins.command_tabs.iter().map(|tab| json!({
+                        "plugin_id": tab.plugin_id,
+                        "title": tab.title,
+                        "active": self.view == View::Command && self.plugins.active_command_tab.as_ref() == Some(&tab.plugin_id),
+                    })).collect());
                     state["right_panel"] = json!({
                         "open": self.plugin_panel_visible(window),
                         "mode": self.effective_right_panel_mode(window),
@@ -312,6 +317,52 @@ impl TetherWindow {
                         .is_some_and(|popover| popover.plugin_id == plugin)
                     {
                         self.dismiss_plugin_popover(cx);
+                    }
+                }
+                "ui.set_command_tab" => {
+                    let Some(card) = self.plugins.cards.get(&plugin).filter(|card| {
+                        card.snapshot
+                            .manifest
+                            .slots
+                            .contains(&PluginSlot::CommandTab)
+                    }) else {
+                        return Err(RpcError::new("forbidden", "插件未声明 command_tab 槽位"));
+                    };
+                    if !params.is_object() {
+                        return Err(RpcError::invalid_params("指挥台标签参数必须为对象"));
+                    }
+                    let params = tether_plugins::SetCommandTabParams::deserialize(&params)
+                        .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+                    if params.open {
+                        let tab = CommandTab {
+                            plugin_id: plugin.clone(),
+                            title: params
+                                .title
+                                .unwrap_or_else(|| card.snapshot.manifest.name.clone()),
+                            icon: params
+                                .icon
+                                .as_deref()
+                                .or(card.snapshot.manifest.icon.as_deref())
+                                .and_then(plugin_icon),
+                            badge: params.badge,
+                            badge_tone: params.badge_tone,
+                        };
+                        if let Some(old) = self
+                            .plugins
+                            .command_tabs
+                            .iter_mut()
+                            .find(|item| item.plugin_id == plugin)
+                        {
+                            *old = tab;
+                        } else {
+                            self.plugins.command_tabs.push(tab);
+                        }
+                        if params.focus.unwrap_or(true) {
+                            self.activate_command_tab(Some(&plugin), window, cx);
+                        }
+                        cx.notify();
+                    } else {
+                        self.close_command_tab(&plugin, window, cx);
                     }
                 }
                 "ui.set_right_panel" => {

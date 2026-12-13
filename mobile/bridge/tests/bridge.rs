@@ -682,3 +682,501 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         .success());
     timeout(WAIT, host_task).await.unwrap().unwrap();
 }
+
+// 集成环境使用真实 PluginHost、桥接二进制及一个混合插件。模拟中继保留
+// conn_id 信封，检查实时事件确实只发给挂载的连接。
+async fn plugin_rpc(
+    relay: &mut Relay,
+    conn: &str,
+    method: &str,
+    params: Value,
+    events: &mut Vec<Value>,
+) -> Value {
+    phone_send(
+        relay,
+        conn,
+        json!({"type":"rpc.req","id":method,"method":method,"params":params}),
+    )
+    .await;
+    loop {
+        let frame = relay_receive(relay).await;
+        if frame["payload"]["type"] == "event" {
+            events.push(frame);
+            continue;
+        }
+        assert_eq!(frame["conn_id"], conn, "{frame}");
+        assert_eq!(frame["payload"]["id"], method, "{frame}");
+        return frame["payload"].clone();
+    }
+}
+
+async fn start_remote_host(root: &std::path::Path) -> (tether_plugins::PluginHost, Relay, String) {
+    use std::{fs, sync::Arc};
+    use tether_core::{AccessMode, SqliteStore, TetherRuntime};
+    use tether_plugins::{
+        settings::{MemorySecretStore, PluginSecretStore, PluginSettingsStore},
+        PluginHost,
+    };
+    let plugins = root.join("plugins");
+    let bridge = plugins.join("mobile-bridge");
+    fs::create_dir_all(&bridge).unwrap();
+    fs::write(
+        bridge.join("plugin.toml"),
+        include_str!("../../../plugins/mobile-bridge/plugin.toml").replace(
+            "./tether-mobile-bridge",
+            env!("CARGO_BIN_EXE_tether-mobile-bridge"),
+        ),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let memory = Arc::new(MemorySecretStore::default());
+    memory
+        .set(
+            "plugin:mobile-bridge:runtime:host_identity",
+            r#"{"host_id":"mac-demo","host_key":"local"}"#,
+        )
+        .unwrap();
+    memory
+        .set(
+            "plugin:mobile-bridge:runtime:paired_devices",
+            r#"[{"id":"device","name":"test","token":"local"}]"#,
+        )
+        .unwrap();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let workspace = root.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let ws = runtime
+        .add_workspace(&workspace, AccessMode::ReadOnly)
+        .unwrap();
+    let host = PluginHost::discover_in_with_settings(
+        runtime,
+        [plugins],
+        PluginSettingsStore::new(root.join("settings.json"), memory),
+    );
+    assert!(
+        host.discovery_issues().is_empty(),
+        "{:?}",
+        host.discovery_issues()
+    );
+    host.save_plugin_settings(
+        "mobile-bridge",
+        [(
+            "relay_url".into(),
+            json!(format!("ws://{}", listener.local_addr().unwrap())),
+        )]
+        .into(),
+    )
+    .unwrap();
+    host.start_enabled_plugins().await;
+    let (socket, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    let mut relay = accept_async(socket).await.unwrap();
+    relay_send(
+        &mut relay,
+        json!({"type":"relay.host_ready","host_id":"mac-demo"}),
+    )
+    .await;
+    (host, relay, ws.id)
+}
+
+#[tokio::test]
+async fn remote_surfaces_route_live_views_and_replay_only_summaries() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let plugins = root.join("plugins");
+    let demo = plugins.join("demo");
+    fs::create_dir_all(&demo).unwrap();
+    fs::write(
+        demo.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="demo"
+version="1"
+name="混合插件"
+entry="python3 main.py"
+slots=["main_view","settings_section","modal"]
+[entries.rail]
+icon="list"
+label="混合插件"
+target="main_view"
+sidebar_mode="none"
+[webview]
+entry="index.html"
+"#,
+    )
+    .unwrap();
+    fs::write(demo.join("index.html"), "<html>").unwrap();
+    fs::write(demo.join("main.py"),r#"
+import json,sys
+def call(method,**params):
+    print(json.dumps(dict(id=1,method=method,params=params)),flush=True)
+    for line in sys.stdin:
+        f=json.loads(line)
+        if f.get('event')=='ui.slot_state' and not f['params']['visible']:
+            print(json.dumps(dict(event='app.log',params=dict(level='info',message='hidden'))),flush=True)
+        if 'ok' in f:
+            assert f['ok'],f
+            return f['result']
+for line in sys.stdin:
+    f=json.loads(line)
+    e=f.get('event')
+    p=f.get('params',{})
+    if e=='host.shutdown': break
+    if e=='ui.slot_state':
+        if p['visible']:
+            call('ui.render',slot=p['slot'],root=dict(kind='text',key='counter',value='before'))
+        else:
+            call('app.log',level='info',message='hidden')
+    if e=='ui.action':
+        if p['action_id']=='navigate':
+            call('app.navigate',**p['payload'])
+            continue
+        if p['action_id']=='ask':
+            result=call('ui.show_dialog',title='断连取消')
+            assert result==dict(submitted=False,values={}),result
+            call('app.log',level='info',message='cancelled')
+            continue
+        assert p['action_id']=='update' and p['source']=='slot'
+        call('ui.render_patch',slot=p['slot'],key='counter',node=dict(kind='text',key='counter',value='after'))
+        call('ui.set_modal',open=True)
+        call('ui.set_status_items',items=[dict(id='status',label='done')])
+    if e=='webview.message':
+        delivered=call('webview.post_message',payload=p['payload'])['delivered']
+        call('app.log',level='info',message='delivered='+str(delivered))
+"#).unwrap();
+    let (host, mut relay, workspace_id) = start_remote_host(root).await;
+    let workspace = root.join("workspace");
+    fs::write(workspace.join("ok.gif"), b"GIF89a").unwrap();
+    fs::write(root.join("outside.gif"), b"GIF89a").unwrap();
+    let big = workspace.join("large.gif");
+    fs::write(&big, b"GIF89a").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(big)
+        .unwrap()
+        .set_len(6 * 1024 * 1024)
+        .unwrap();
+    let mut events = vec![];
+    let denied = plugin_rpc(&mut relay, "a", "plugins.list", json!({}), &mut events).await;
+    assert_eq!(denied["error"]["code"], "unauthorized");
+    let hello = json!({"type":"auth.hello","device_id":"device","device_token":"local","snapshot_mode":"compact"});
+    for conn in ["a", "b"] {
+        phone_send(&mut relay, conn, hello.clone()).await;
+        let auth = phone_receive(&mut relay, conn).await;
+        assert_eq!(auth["type"], "auth.ok", "{auth}");
+        assert_eq!(auth["snapshot"]["plugins"][0]["id"], "demo");
+    }
+    let rpc = async |relay: &mut Relay, events: &mut Vec<Value>, method: &str, params: Value| {
+        let reply = plugin_rpc(relay, "a", method, params, events).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["result"].clone()
+    };
+    let summary = rpc(&mut relay, &mut events, "plugins.list", json!({})).await;
+    assert_eq!(summary["plugins"].as_array().unwrap().len(), 2);
+    for (payload, expected) in [
+        (
+            json!({"view":"plugin"}),
+            json!({"view":"plugin:demo","plugin_id":"demo","session_id":null}),
+        ),
+        (
+            json!({"view":"command","session_id":"s1"}),
+            json!({"view":"command","plugin_id":null,"session_id":"s1"}),
+        ),
+    ] {
+        rpc(
+            &mut relay,
+            &mut events,
+            "plugins.dispatch_action",
+            json!({"plugin_id":"demo","action_id":"navigate","payload":payload,"surface_id":"b:2"}),
+        )
+        .await;
+        let params = surface_event(&mut relay, &mut events, "navigate").await;
+        assert_eq!(params, expected);
+    }
+    let mount =
+        json!({"plugin_id":"demo","slot":"settings_section","visible":true,"surface_id":"b"});
+    let result = rpc(&mut relay, &mut events, "plugins.set_slot_visible", mount).await;
+    assert_eq!(result["merged_visible"], true);
+    if events.is_empty() {
+        events.push(relay_receive(&mut relay).await);
+    }
+    assert_eq!(events[0]["payload"]["event"], "plugins.view_updated");
+    assert_eq!(events[0]["payload"]["data"]["root"]["value"], "before");
+    let views = rpc(
+        &mut relay,
+        &mut events,
+        "plugins.get_views",
+        json!({"plugin_id":"demo","slots":["settings_section"]}),
+    )
+    .await;
+    assert_eq!(views["views"]["settings_section"]["value"], "before");
+    let web = json!({"plugin_id":"demo","surface_id":"b"});
+    rpc(
+        &mut relay,
+        &mut events,
+        "plugins.webview_activate",
+        web.clone(),
+    )
+    .await;
+    let init = rpc(
+        &mut relay,
+        &mut events,
+        "plugins.webview_init",
+        json!({"plugin_id":"demo"}),
+    )
+    .await;
+    assert_eq!(init["plugin_id"], "demo");
+    let asset = rpc(
+        &mut relay,
+        &mut events,
+        "plugins.read_asset",
+        json!({"plugin_id":"demo","path":"index.html"}),
+    )
+    .await;
+    assert_eq!(
+        asset,
+        json!({"mime_type":"text/html","data_base64":"PGh0bWw+"})
+    );
+    rpc(&mut relay,&mut events,"plugins.webview_rpc",json!({"plugin_id":"demo","surface_id":"b","method":"events.subscribe","params":{"topics":["runners"]}})).await;
+    host.push_runners_updated(vec![]);
+    // 一次 runner 变化同时产生可重放的核心事件和定向的 WebView 事件。
+    while events.len() < 3 {
+        events.push(relay_receive(&mut relay).await);
+    }
+    let core = events
+        .iter()
+        .find(|f| f["payload"]["event"] == "core.runners_updated")
+        .unwrap();
+    let since = core["payload"]["seq"].as_u64().unwrap();
+    rpc(
+        &mut relay,
+        &mut events,
+        "plugins.webview_rpc",
+        json!({"plugin_id":"demo","method":"webview.post_message","params":{"payload":"hello"}}),
+    )
+    .await;
+    while events.len() < 4 {
+        events.push(relay_receive(&mut relay).await);
+    }
+    rpc(
+        &mut relay,
+        &mut events,
+        "plugins.dispatch_action",
+        json!({"plugin_id":"demo","slot":"settings_section","action_id":"update"}),
+    )
+    .await;
+    while events.len() < 7 {
+        events.push(relay_receive(&mut relay).await);
+    }
+    for frame in &events {
+        let e = &frame["payload"];
+        match e["event"].as_str().unwrap() {
+            "plugins.changed" | "core.runners_updated" => {
+                assert_eq!(frame["conn_ids"].as_array().unwrap().len(), 2);
+                assert!(e["seq"].as_u64().unwrap() > 0);
+            }
+            "plugins.webview_event" | "plugins.surface_event" => {
+                assert_eq!(frame["conn_id"], "a");
+                assert!(e["data"].get("surface_id").is_none());
+                assert_eq!(e["seq"], 0);
+            }
+            _ => {
+                assert_eq!(frame["conn_ids"], json!(["a"]));
+                assert_eq!(e["seq"], 0);
+            }
+        }
+    }
+    assert!(events
+        .iter()
+        .any(|f| f["payload"]["data"]["event"] == "core.runners_updated"));
+    assert!(events
+        .iter()
+        .any(|f| f["payload"]["data"]["params"]["payload"] == "hello"));
+    assert!(events
+        .iter()
+        .any(|f| f["payload"]["event"] == "plugins.view_patched"
+            && f["payload"]["data"]["node"]["value"] == "after"));
+    assert!(events
+        .iter()
+        .any(|f| f["payload"]["event"] == "plugins.surface_event"
+            && f["payload"]["data"]["kind"] == "modal"));
+    let full = rpc(&mut relay, &mut events, "mobile.get_snapshot", json!({})).await;
+    assert_eq!(full["latest_seq"], since + 1);
+    assert_eq!(full["plugins"][0]["status_items"][0]["label"], "done");
+    rpc(
+        &mut relay,
+        &mut events,
+        "plugins.set_context",
+        json!({"active_workspace_id":workspace_id}),
+    )
+    .await;
+    let image = rpc(
+        &mut relay,
+        &mut events,
+        "plugins.read_local_image",
+        json!({"plugin_id":"demo","path":"ok.gif"}),
+    )
+    .await;
+    assert_eq!(image["mime_type"], "image/gif");
+    for (path, error) in [
+        ("../outside.gif", "forbidden"),
+        ("large.gif", "payload_too_large"),
+    ] {
+        let result = plugin_rpc(
+            &mut relay,
+            "a",
+            "plugins.read_local_image",
+            json!({"plugin_id":"demo","path":path}),
+            &mut events,
+        )
+        .await;
+        assert_eq!(result["error"]["code"], error);
+    }
+    rpc(&mut relay, &mut events, "mobile.ping", json!({"ts":1})).await;
+    rpc(
+        &mut relay,
+        &mut events,
+        "plugins.dispatch_action",
+        json!({"plugin_id":"demo","action_id":"ask"}),
+    )
+    .await;
+    let dialog = surface_event(&mut relay, &mut events, "dialog").await;
+    assert_eq!(dialog["dialog"]["title"], "断连取消");
+    relay_send(
+        &mut relay,
+        json!({"type":"relay.client_disconnected","conn_id":"a"}),
+    )
+    .await;
+    let wait_log = async |text: &str| {
+        timeout(WAIT, async {
+            while !host
+                .snapshot("demo")
+                .unwrap()
+                .logs
+                .iter()
+                .any(|log| log.message == text)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_log("cancelled").await;
+    wait_log("hidden").await;
+    host.call_webview_rpc(
+        "demo",
+        "webview.post_message",
+        json!({"payload":"disconnect"}),
+    )
+    .await
+    .unwrap();
+    wait_log("delivered=False").await;
+    let mut resume = hello;
+    resume["since_seq"] = json!(since);
+    resume["stream_id"] = full["stream_id"].clone();
+    phone_send(&mut relay, "c", resume).await;
+    let recovered = phone_receive(&mut relay, "c").await;
+    assert_eq!(recovered["missed_events"].as_array().unwrap().len(), 1);
+    assert_eq!(recovered["missed_events"][0]["event"], "plugins.changed");
+    assert_eq!(recovered["missed_events"][0]["seq"], since + 1);
+    assert!(host.stop_all().await.is_empty());
+}
+
+async fn surface_event(relay: &mut Relay, events: &mut Vec<Value>, kind: &str) -> Value {
+    timeout(WAIT, async {
+        loop {
+            if let Some(i) = events.iter().position(|f| {
+                f["payload"]["event"] == "plugins.surface_event"
+                    && f["payload"]["data"]["kind"] == kind
+            }) {
+                let frame = events.remove(i);
+                assert_eq!(frame["type"], "relay.forward");
+                assert_eq!(frame["conn_id"], "a", "{frame}");
+                assert_eq!(frame["payload"]["seq"], 0);
+                assert!(frame["payload"]["data"].get("surface_id").is_none());
+                return frame["payload"]["data"]["params"].clone();
+            }
+            events.push(relay_receive(relay).await);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("未收到 {kind} 事件"))
+}
+
+#[tokio::test]
+async fn real_header_action_toggles_before_mount_and_task_dialog_round_trips() {
+    use std::{fs, path::Path};
+    let tmp = tempfile::tempdir().unwrap();
+    for (plugin, files) in [
+        (
+            "workspace-diff",
+            &["plugin.toml", "main.py", "ui.py", "git_backend.py"][..],
+        ),
+        ("task-board", &["plugin.toml", "main.py"][..]),
+    ] {
+        let dst = tmp.path().join("plugins").join(plugin);
+        fs::create_dir_all(&dst).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins")
+            .join(plugin);
+        for file in files {
+            fs::copy(src.join(file), dst.join(file)).unwrap();
+        }
+    }
+    let (host, mut relay, _) = start_remote_host(tmp.path()).await;
+    let hello = json!({"type":"auth.hello","device_id":"device","device_token":"local"});
+    for conn in ["b", "a"] {
+        phone_send(&mut relay, conn, hello.clone()).await;
+        loop {
+            let f = relay_receive(&mut relay).await;
+            if f["payload"]["type"] == "event" {
+                continue;
+            }
+            assert_eq!(f["payload"]["type"], "auth.ok");
+            break;
+        }
+    }
+    let mut events = vec![];
+    for open in [true, false] {
+        let result=plugin_rpc(&mut relay,"a","plugins.dispatch_action",json!({
+            "plugin_id":"workspace-diff","action_id":"toggle_diff","source":"header_action","surface_id":"b:1"
+        }),&mut events).await;
+        assert_eq!(result["ok"], true, "{result}");
+        let panel = surface_event(&mut relay, &mut events, "right_panel").await;
+        assert_eq!(panel["open"], open);
+    }
+    let result = plugin_rpc(
+        &mut relay,
+        "a",
+        "plugins.dispatch_action",
+        json!({"plugin_id":"task-board","action_id":"new_task"}),
+        &mut events,
+    )
+    .await;
+    assert_eq!(result["ok"], true, "{result}");
+    let dialog = surface_event(&mut relay, &mut events, "dialog").await;
+    assert_eq!(dialog["dialog"]["title"], "新建待办");
+    let params = json!({"request_id":dialog["request_id"],"submitted":true,"values":{"content":"手机创建的任务"},"surface_id":"a:2"});
+    let wrong = plugin_rpc(
+        &mut relay,
+        "b",
+        "plugins.respond_dialog",
+        params.clone(),
+        &mut events,
+    )
+    .await;
+    assert_eq!(wrong["error"]["code"], "not_found");
+    let reply = plugin_rpc(
+        &mut relay,
+        "a",
+        "plugins.respond_dialog",
+        params,
+        &mut events,
+    )
+    .await;
+    assert_eq!(reply["result"]["ok"], true);
+    let toast = surface_event(&mut relay, &mut events, "toast").await;
+    assert_eq!(toast["message"], "已添加到「待办」");
+    assert!(host.stop_all().await.is_empty());
+}

@@ -508,7 +508,7 @@ fn saved_visualize_directive_renders_a_card_and_copies_the_html_fragment(cx: &mu
         },
     }).unwrap();
     let runtime = Arc::new(TetherRuntime::new(store).unwrap());
-    let handle = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::init(cx);
         gpui_kit::open_window(
             WindowOptions {
@@ -519,7 +519,7 @@ fn saved_visualize_directive_renders_a_card_and_copies_the_html_fragment(cx: &mu
                 ..Default::default()
             },
             cx,
-            |window, cx| {
+            move |window, cx| {
                 cx.new(|cx| {
                     let mut view = TetherWindow::loading(window, cx, View::Command, false);
                     view.state = ConsoleState::load(&runtime).unwrap();
@@ -529,9 +529,8 @@ fn saved_visualize_directive_renders_a_card_and_copies_the_html_fragment(cx: &mu
                 })
             },
         )
-        .unwrap()
-        .0
     });
+    let (handle, _) = cx.foreground_executor().block_test(opening).unwrap();
     cx.run_until_parked();
     let mut visual = VisualTestContext::from_window(handle, cx);
     let draw = |visual: &mut VisualTestContext| {

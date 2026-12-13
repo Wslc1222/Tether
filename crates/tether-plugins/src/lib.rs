@@ -31,9 +31,9 @@ pub use manifest::{
 pub use rpc::{RpcError, RpcFrame, RpcId};
 pub use runner::{ControlResponse, PluginTurnEvent};
 pub use ui::{
-    BadgeState, DialogSpec, KeyValueItem, ListItem, ModalSize, PluginSlot, RichBlockOutput,
-    RightPanelMode, SelectOption, SetModalParams, SetRightPanelParams, StatusItem, TabItem,
-    TabStrip, TabStripItem, UiNode,
+    BadgeState, DialogSpec, DiffEditor, DiffEditorMode, DiffEditorSyncMode, KeyValueItem, ListItem,
+    ModalSize, PluginSlot, RichBlockOutput, RightPanelMode, SelectOption, SetCommandTabParams,
+    SetModalParams, SetRightPanelParams, StatusItem, TabItem, TabStrip, TabStripItem, UiNode,
 };
 
 pub const PROTOCOL_VERSION: u32 = 3;

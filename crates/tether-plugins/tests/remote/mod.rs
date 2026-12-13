@@ -1,0 +1,675 @@
+use super::*;
+use serde_json::Value;
+use tether_plugins::settings::{MemorySecretStore, PluginSettingsStore};
+
+// 从测试驱动真实 NDJSON 子进程，按响应截取此前收到的事件。
+const PROBE: &str = r#"
+import json, sys
+events=[]
+for line in sys.stdin:
+    f=json.loads(line)
+    event=f.get("event")
+    if event=="host.shutdown": break
+    if event=="ui.action" and f["params"]["source"]=="probe":
+        method=f["params"]["action_id"]
+        if method=="crash": sys.exit(3)
+        print(json.dumps(dict(id=1,method=method,params=f["params"]["payload"])),flush=True)
+    elif "ok" in f:
+        with open("result.json","w") as out: json.dump(dict(f,events=events),out)
+        events=[]
+        print(json.dumps(dict(event="app.log",params=dict(level="info",message="ready"))),flush=True)
+    elif event!="host.init": events.append(f)
+"#;
+fn probe(root: &Path, id: &str, options: &str) {
+    let path = write_plugin(root, id, PROBE);
+    let s = fs::read_to_string(&path).unwrap();
+    fs::write(
+        path,
+        format!("{}\n{}", s.split("slots =").next().unwrap(), options),
+    )
+    .unwrap();
+}
+
+async fn call(host: &PluginHost, id: &str, method: &str, params: Value) -> Value {
+    let mut changes = host.subscribe();
+    host.dispatch_action_from(id, method, params, "probe", None)
+        .await
+        .unwrap();
+    wait_change(&mut changes, id, |c| *c == PluginChange::Logs).await;
+    let path = host
+        .snapshot(id)
+        .unwrap()
+        .manifest_path
+        .with_file_name("result.json");
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+fn events<'a>(reply: &'a Value, name: &'a str) -> impl Iterator<Item = &'a Value> {
+    reply["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(move |f| f["event"] == name)
+        .map(|f| &f["params"])
+}
+const BRIDGE: &str = "remote_surface=true\nsubscribe=['plugins']";
+
+#[tokio::test]
+async fn shared_visibility_patch_overlay_and_crash_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    probe(root, "bridge", BRIDGE);
+    probe(
+        root,
+        "target",
+        "activation='on_demand'\nsubscribe=['plugins']\nslots=['settings_section','modal']",
+    );
+    probe(root, "wild", "remote_surface=true\nsubscribe=['*']");
+    let host = PluginHost::discover_in_with_settings_and_bridge(
+        runtime(),
+        [root],
+        PluginSettingsStore::new(
+            root.join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+        Arc::new(TestBridge::default()),
+    );
+    host.start_enabled_plugins().await;
+    assert_eq!(host.snapshot("target").unwrap().state, PluginState::Stopped);
+    for (surface, visible) in [("a", true), ("b", true), ("a", false)] {
+        let reply=call(&host,"bridge","plugins.set_slot_visible",json!({"plugin_id":"target","slot":"settings_section","visible":visible,"surface_id":surface})).await;
+        assert_eq!(
+            reply["result"],
+            json!({"visible":visible,"merged_visible":true}),
+            "{reply}"
+        );
+    }
+    let reply = call(&host, "target", "plugins.list", json!({})).await;
+    assert_eq!(reply["error"]["code"], "forbidden");
+    assert_eq!(
+        events(&reply, "ui.slot_state").collect::<Vec<_>>(),
+        [&json!({"slot":"settings_section","visible":true})]
+    );
+    assert_eq!(events(&reply, "plugins.changed").count(), 0);
+    let node = json!({"kind":"text","key":"a","value":"old"});
+    let patch = json!({"kind":"text","key":"a","value":"new"});
+    for (method, params) in [
+        ("ui.render", json!({"slot":"settings_section","root":node})),
+        (
+            "ui.render_patch",
+            json!({"slot":"settings_section","key":"a","node":patch}),
+        ),
+        ("ui.set_modal", json!({"open":true})),
+    ] {
+        let reply = call(&host, "target", method, params).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        if method == "ui.set_modal" {
+            assert_eq!(reply["result"][0], "app");
+        }
+    }
+    let reply = call(
+        &host,
+        "bridge",
+        "plugins.get_views",
+        json!({"plugin_id":"target"}),
+    )
+    .await;
+    assert_eq!(reply["result"]["views"]["settings_section"], patch);
+    assert_eq!(
+        events(&reply, "plugins.view_updated").collect::<Vec<_>>(),
+        [&json!({"plugin_id":"target","slot":"settings_section","root":node})]
+    );
+    assert_eq!(
+        events(&reply, "plugins.view_patched").next().unwrap()["node"],
+        patch
+    );
+    assert_eq!(events(&reply, "plugins.surface_event").count(), 0);
+    let reply = call(
+        &host,
+        "target",
+        "ui.show_dialog",
+        json!({"title":"来自桌面"}),
+    )
+    .await;
+    assert_eq!(reply["result"][0], "app");
+    let reply = call(&host, "wild", "plugins.list", json!({})).await;
+    assert!(reply["events"].as_array().unwrap().is_empty());
+    host.set_slot_visible("target", PluginSlot::SettingsSection, true)
+        .unwrap();
+    let reply = call(&host, "target", "ui.set_modal", json!({"open":false})).await;
+    assert_eq!(reply["result"][0], "app");
+    host.set_slot_visible("target", PluginSlot::SettingsSection, false)
+        .unwrap();
+    let mut changes = host.subscribe();
+    host.dispatch_action_from("bridge", "crash", Value::Null, "probe", None)
+        .await
+        .unwrap();
+    wait_change(&mut changes, "bridge", |c| {
+        matches!(c, PluginChange::State(PluginState::Crashed { .. }))
+    })
+    .await;
+    let reply = call(&host, "target", "plugins.list", json!({})).await;
+    assert_eq!(
+        events(&reply, "ui.slot_state").collect::<Vec<_>>(),
+        [&json!({"slot":"settings_section","visible":false})]
+    );
+    assert!(host.stop_all().await.is_empty());
+}
+
+#[tokio::test]
+async fn webview_topics_delivery_secrets_and_stop_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    probe(root, "bridge", BRIDGE);
+    probe(
+        root,
+        "target",
+        r#"
+slots=["main_view"]
+[entries.rail]
+icon='list'
+label='test'
+target='main_view'
+sidebar_mode='none'
+[webview]
+entry="index.html"
+[[settings]]
+key="token"
+label="密钥"
+kind="text"
+secret=true
+"#,
+    );
+    fs::write(root.join("target/index.html"), "hello").unwrap();
+    let host = discover(runtime(), root, [root]);
+    assert!(
+        host.discovery_issues().is_empty(),
+        "{:?}",
+        host.discovery_issues()
+    );
+    host.save_plugin_settings("target", [("token".into(), json!("dont-forward"))].into())
+        .unwrap();
+    host.start_enabled_plugins().await;
+    let mut desktop = host.subscribe_webview_events();
+    host.set_active_webview(Some("target")).unwrap();
+    host.call_webview_rpc("target", "events.subscribe", json!({"topics":["runners"]}))
+        .await
+        .unwrap();
+    for surface in ["a", "b"] {
+        let reply = call(
+            &host,
+            "bridge",
+            "plugins.webview_activate",
+            json!({"plugin_id":"target","surface_id":surface}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true);
+    }
+    let reply = call(&host, "bridge", "plugins.list", json!({})).await;
+    assert!(!reply.to_string().contains("dont-forward"));
+    assert!(!reply.to_string().contains("settings_values"));
+    assert_eq!(reply["result"]["plugins"].as_array().unwrap().len(), 2);
+    let reply = call(
+        &host,
+        "bridge",
+        "plugins.webview_init",
+        json!({"plugin_id":"target"}),
+    )
+    .await;
+    assert_eq!(reply["result"]["settings"], json!({}));
+    let reply=call(&host,"bridge","plugins.webview_rpc",json!({"plugin_id":"target","surface_id":"a","method":"events.subscribe","params":{"topics":["runners"]}})).await;
+    assert_eq!(reply["ok"], true);
+    host.push_runners_updated(vec![]);
+    assert_eq!(desktop.try_recv().unwrap().event, "core.runners_updated");
+    host.set_active_webview(None).unwrap();
+    host.save_plugin_settings("target", [("token".into(), json!("new-secret"))].into())
+        .unwrap();
+    let reply = call(
+        &host,
+        "target",
+        "webview.post_message",
+        json!({"payload":12}),
+    )
+    .await;
+    assert_eq!(reply["result"]["delivered"], true);
+    let reply = call(&host, "bridge", "plugins.list", json!({})).await;
+    let web: Vec<_> = events(&reply, "plugins.webview_event").collect();
+    assert_eq!(web.len(), 5, "{reply}");
+    assert_eq!(web[0]["surface_id"], "a");
+    assert_eq!(web[0]["event"], "core.runners_updated");
+    assert_eq!(web[1]["params"]["settings"], json!({}));
+    assert_eq!(web[3]["params"]["payload"], 12);
+    assert_eq!(web[4]["surface_id"], "b");
+    host.stop_plugin("bridge").await.unwrap();
+    host.start_plugin("bridge").await.unwrap();
+    let reply = call(
+        &host,
+        "target",
+        "webview.post_message",
+        json!({"payload":13}),
+    )
+    .await;
+    assert_eq!(reply["result"]["delivered"], false);
+    assert!(host.stop_all().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn asset_and_image_boundaries() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    probe(root, "bridge", BRIDGE);
+    probe(
+        root,
+        "target",
+        "slots=['main_view','settings_section']\n[entries.rail]
+icon='list'
+label='test'
+target='main_view'
+sidebar_mode='none'
+[webview]\nentry='index.html'",
+    );
+    let dir = root.join("target");
+    fs::write(dir.join("index.html"), "<html>").unwrap();
+    let outside = root.join("outside.gif");
+    fs::write(&outside, b"GIF89a").unwrap();
+    symlink(&outside, dir.join("link.gif")).unwrap();
+    let rt = runtime();
+    let workspace = rt
+        .add_workspace(&dir, tether_core::AccessMode::ReadOnly)
+        .unwrap();
+    let host = discover(rt, root, [root]);
+    host.start_enabled_plugins().await;
+    let reply = call(
+        &host,
+        "bridge",
+        "plugins.set_context",
+        json!({"active_workspace_id":workspace.id}),
+    )
+    .await;
+    assert_eq!(reply["ok"], true);
+    for (method, path) in [
+        ("plugins.read_asset", "../outside.gif"),
+        ("plugins.read_asset", "link.gif"),
+        ("plugins.read_local_image", "link.gif"),
+        ("plugins.read_local_image", "../outside.gif"),
+    ] {
+        let reply = call(
+            &host,
+            "bridge",
+            method,
+            json!({"plugin_id":"target","path":path}),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], "forbidden", "{reply}");
+    }
+    let reply = call(
+        &host,
+        "bridge",
+        "plugins.read_asset",
+        json!({"plugin_id":"target","path":"index.html"}),
+    )
+    .await;
+    assert_eq!(reply["result"]["mime_type"], "text/html");
+    call(
+        &host,
+        "target",
+        "ui.render",
+        json!({"slot":"settings_section","root":{"kind":"image","path":outside}}),
+    )
+    .await;
+    let reply = call(
+        &host,
+        "bridge",
+        "plugins.read_local_image",
+        json!({"plugin_id":"target","path":outside}),
+    )
+    .await;
+    assert_eq!(reply["result"]["mime_type"], "image/gif", "{reply}");
+    assert!(host.stop_all().await.is_empty());
+}
+
+#[tokio::test]
+async fn action_origin_controls_panel_dialog_and_large_image_delivery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    probe(root, "bridge", BRIDGE);
+    probe(root,"target","slots=['main_view','right_panel']\n[entries.rail]\nicon='list'\nlabel='测试'\ntarget='main_view'\nsidebar_mode='none'");
+    probe(root,"disabled","slots=['main_view']\n[entries.rail]\nicon='list'\nlabel='停用'\ntarget='main_view'\nsidebar_mode='none'");
+    fs::write(root.join("target/main script.py"),r#"
+import sys,json
+def request(method,**params):
+    print(json.dumps(dict(id=1,method=method,params=params)),flush=True)
+    for line in sys.stdin:
+        frame=json.loads(line)
+        if 'ok' in frame: return frame.get('result',frame.get('error'))
+for line in sys.stdin:
+    f=json.loads(line)
+    if f.get('event')=='host.shutdown': break
+    if f.get('event')!='ui.action': continue
+    p=f['params']
+    if p['action_id']=='toggle':
+        before=request('app.get_state')
+        opening=not before['right_panel']['open']
+        request('ui.set_right_panel',open=opening,mode='docked')
+        result=request('app.get_state')
+    elif p['action_id']=='image':
+        result=len(p['payload']['images'][0]['data_base64'])
+    elif p['action_id']=='invalid':
+        result=request('ui.show_dialog',dialog=p['payload'] or {'oops':True})
+    elif p['action_id']=='navigate':
+        result=request('app.navigate',**p['payload'])
+    else:
+        result=request('ui.show_dialog',dialog={'title':'测试表单','fields':[]})
+    print(json.dumps(dict(event='app.log',params=dict(level='info',message=json.dumps(result)))),flush=True)
+"#).unwrap();
+    let host = discover(runtime(), root, [root]);
+    host.set_plugin_enabled("disabled", false).unwrap();
+    host.start_enabled_plugins().await;
+    let action = async |name: &str, surface: &str, payload: Value| {
+        let reply = call(
+            &host,
+            "bridge",
+            "plugins.dispatch_action",
+            json!({"plugin_id":"target","action_id":name,"surface_id":surface,"payload":payload}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+    };
+    let result = async |mut changes: broadcast::Receiver<PluginHostEvent>| {
+        wait_change(&mut changes, "target", |change| {
+            *change == PluginChange::Logs
+        })
+        .await;
+        serde_json::from_str::<Value>(
+            &host
+                .snapshot("target")
+                .unwrap()
+                .logs
+                .back()
+                .unwrap()
+                .message,
+        )
+        .unwrap()
+    };
+    for (surface, opening) in [("a", true), ("b", true), ("a", false)] {
+        let changes = host.subscribe();
+        action("toggle", surface, Value::Null).await;
+        let state = result(changes).await;
+        assert_eq!(state["right_panel"]["open"], opening, "{state}");
+        if opening {
+            assert_eq!(state["right_panel"]["mode"], "docked");
+        }
+        let reply = call(&host, "bridge", "plugins.list", json!({})).await;
+        let event = events(&reply, "plugins.surface_event").next().unwrap();
+        assert_eq!(event["surface_id"], surface);
+        assert_eq!(event["params"]["open"], opening);
+    }
+    let changes = host.subscribe();
+    let bytes = 3 * 1024 * 1024;
+    action(
+        "image",
+        "a",
+        json!({"images":[{"media_type":"image/png","data_base64":"A".repeat(bytes)}]}),
+    )
+    .await;
+    assert_eq!(result(changes).await, bytes);
+    let err = call(
+        &host,
+        "bridge",
+        "plugins.list",
+        json!({"extra":"a".repeat(bytes)}),
+    )
+    .await;
+    assert_eq!(err["error"]["code"], "payload_too_large");
+    let changes = host.subscribe();
+    action("invalid", "a", Value::Null).await;
+    assert_eq!(result(changes).await["code"], "invalid_params");
+    for field in [
+        json!({"kind":"boolean","default":"true"}),
+        json!({"kind":"number","default":"5"}),
+        json!({"kind":"text","default":{}}),
+        json!({"kind":"textarea","default":[]}),
+        json!({"kind":"runner","default":false}),
+        json!({"kind":"workspace","default":3}),
+        json!({"kind":"brain","default":1}),
+        json!({"kind":"select","options":[]}),
+        json!({"kind":"select","options":[{"label":"空值","value":" "}]}),
+        json!({"kind":"select","options":[{"label":"甲","value":"a"},{"label":"乙","value":"a"}]}),
+        json!({"kind":"select","options":[{"label":"甲","value":"a"}],"default":"missing"}),
+    ] {
+        let mut field = field;
+        field["key"] = json!("x");
+        field["label"] = json!("字段");
+        let changes = host.subscribe();
+        action("invalid", "a", json!({"title":"测试","fields":[field]})).await;
+        assert_eq!(result(changes).await["code"], "invalid_params");
+    }
+    let frames = call(&host, "bridge", "plugins.list", json!({})).await;
+    assert_eq!(events(&frames, "plugins.surface_event").count(), 0);
+    for view in [
+        "plugin",
+        "plugin:target",
+        "target",
+        "command",
+        "settings",
+        "plugins",
+        "brain_web",
+        "missing",
+        "plugin:bridge",
+        "plugin:disabled",
+    ] {
+        let changes = host.subscribe();
+        action("navigate", "a", json!({"view":view})).await;
+        let response = result(changes).await;
+        let frames = call(&host, "bridge", "plugins.list", json!({})).await;
+        let mut nav = events(&frames, "plugins.surface_event");
+        if matches!(view, "missing" | "plugin:bridge" | "plugin:disabled") {
+            assert_eq!(response["code"], "not_found");
+            assert!(nav.next().is_none());
+        } else {
+            assert_eq!(response, json!({}));
+            let plugin = matches!(view, "plugin" | "plugin:target" | "target");
+            assert_eq!(
+                nav.next().unwrap(),
+                &json!({"plugin_id":"target","surface_id":"a","kind":"navigate",
+                "params":{"view":if plugin{"plugin:target"}else{view},"plugin_id":plugin.then_some("target"),"session_id":null}})
+            );
+        }
+    }
+    host.set_slot_visible("target", PluginSlot::RightPanel, true)
+        .unwrap();
+    for mode in ["submit", "cancel", "release", "exit"] {
+        let changes = host.subscribe();
+        action("dialog", "a", Value::Null).await;
+        let id = timeout(WAIT, async {
+            loop {
+                let reply = call(&host, "bridge", "plugins.list", json!({})).await;
+                if let Some(dialog) =
+                    events(&reply, "plugins.surface_event").find(|e| e["kind"] == "dialog")
+                {
+                    assert_eq!(dialog["surface_id"], "a");
+                    assert_eq!(dialog["params"]["dialog"]["title"], "测试表单");
+                    break dialog["params"]["request_id"].clone();
+                };
+            }
+        })
+        .await
+        .unwrap();
+        let wrong = call(
+            &host,
+            "bridge",
+            "plugins.respond_dialog",
+            json!({"surface_id":"b","request_id":id,"submitted":false}),
+        )
+        .await;
+        assert_eq!(wrong["error"]["code"], "not_found");
+        match mode {
+            "release" => {
+                call(
+                    &host,
+                    "bridge",
+                    "plugins.release_surface",
+                    json!({"surface_id":"a"}),
+                )
+                .await;
+            }
+            "exit" => host.stop_plugin("bridge").await.unwrap(),
+            _ => {
+                let mut params =
+                    json!({"surface_id":"a","request_id":id,"submitted":mode=="submit"});
+                if mode == "submit" {
+                    params["values"] = json!({"name":"ok"});
+                }
+                let reply = call(&host, "bridge", "plugins.respond_dialog", params).await;
+                assert_eq!(reply["result"], json!({"ok":true}));
+            }
+        }
+        let expected = if mode == "submit" {
+            json!({"submitted":true,"values":{"name":"ok"}})
+        } else {
+            json!({"submitted":false,"values":{}})
+        };
+        assert_eq!(result(changes).await, expected);
+    }
+    assert!(host.stop_all().await.is_empty());
+}
+
+#[test]
+fn dialog_schema_requires_routing_and_typed_response_fields() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let mut event = json!({"event":"plugins.surface_event","params":{
+        "plugin_id":"form","surface_id":"phone:2","kind":"dialog",
+        "params":{"request_id":"request","dialog":{"title":"新建","fields":[{"key":"content","kind":"textarea","label":"内容","required":true}]}}
+    }});
+    validator.validate(&event).unwrap();
+    let mut invalid = event.clone();
+    invalid["params"]["params"]["dialog"]["fields"][0]["default"] = json!([]);
+    assert!(!validator.is_valid(&invalid));
+    invalid["params"]["params"]["dialog"]["fields"][0] =
+        json!({"key":"x","kind":"select","label":"选项","options":[]});
+    assert!(!validator.is_valid(&invalid));
+    event["params"]["surface_id"] = Value::Null;
+    assert!(!validator.is_valid(&event));
+    event["params"]["kind"] = json!("navigate");
+    event["params"]["params"] =
+        json!({"view":"plugin:sample","plugin_id":"sample","session_id":null});
+    assert!(!validator.is_valid(&event));
+    event["params"]["surface_id"] = json!("phone:2");
+    validator.validate(&event).unwrap();
+    event["params"]["params"]["view"] = json!("command");
+    assert!(!validator.is_valid(&event));
+    let mut reply = json!({"id":"reply","method":"plugins.respond_dialog","params":{"request_id":"request","submitted":false}});
+    validator.validate(&reply).unwrap();
+    reply["params"]["values"] = json!(["invalid"]);
+    assert!(!validator.is_valid(&reply));
+}
+
+#[tokio::test]
+async fn unknown_action_origin_uses_the_remote_mount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    probe(root, "bridge", BRIDGE);
+    let path = write_plugin(
+        root,
+        "target",
+        r#"
+import json,sys
+for line in sys.stdin:
+    frame=json.loads(line)
+    if frame.get('event')=='host.shutdown': break
+    if frame.get('event')=='ui.slot_state' and frame['params']['visible']:
+        print(json.dumps(dict(id=1,method='ui.set_modal',params=dict(open=True))),flush=True)
+    if frame.get('id')==1:
+        assert frame['result']=={},frame
+        print(json.dumps(dict(event='app.log',params=dict(level='info',message='mounted'))),flush=True)
+"#,
+    );
+    let manifest = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        manifest.replace("\"settings_section\"", "\"settings_section\",\"modal\""),
+    )
+    .unwrap();
+    let host = discover(runtime(), root, [root]);
+    host.start_enabled_plugins().await;
+    let mut changes = host.subscribe();
+    let mount = call(
+        &host,
+        "bridge",
+        "plugins.set_slot_visible",
+        json!({"plugin_id":"target","slot":"settings_section","visible":true,"surface_id":"phone"}),
+    )
+    .await;
+    wait_change(&mut changes, "target", |c| *c == PluginChange::Logs).await;
+    let after = call(&host, "bridge", "plugins.list", json!({})).await;
+    let received = events(&mount, "plugins.surface_event")
+        .chain(events(&after, "plugins.surface_event"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        received,
+        [&json!({"plugin_id":"target","surface_id":"phone","kind":"modal","params":{"open":true}})]
+    );
+    assert!(host.stop_all().await.is_empty());
+}
+
+#[tokio::test]
+async fn desktop_header_opens_its_own_panel_while_phone_has_workspace_diff_open() {
+    struct Desktop(tokio::sync::mpsc::UnboundedSender<(String, Value)>);
+    impl tether_plugins::HostBridge for Desktop {
+        fn call_app(&self, _: &str, method: &str, params: Value) -> tether_plugins::BridgeFuture {
+            self.0.send((method.to_owned(), params)).unwrap();
+            let result = if method == "app.get_state" {
+                json!({"right_panel":{"open":false,"plugin_id":null},"command_tabs":[]})
+            } else {
+                json!({})
+            };
+            Box::pin(async move { Ok(result) })
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let id = "workspace-diff";
+    fs::create_dir(root.join(id)).unwrap();
+    for file in ["plugin.toml", "main.py", "ui.py", "git_backend.py"] {
+        fs::copy(example_root().join(id).join(file), root.join(id).join(file)).unwrap();
+    }
+    probe(root, "bridge", BRIDGE);
+    let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    let host = PluginHost::discover_in_with_settings_and_bridge(
+        runtime(),
+        [root],
+        PluginSettingsStore::new(
+            root.join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+        Arc::new(Desktop(tx)),
+    );
+    host.start_enabled_plugins().await;
+    let mount = call(
+        &host,
+        "bridge",
+        "plugins.set_slot_visible",
+        json!({"plugin_id":id,"slot":"right_panel","visible":true,"surface_id":"phone"}),
+    )
+    .await;
+    assert_eq!(mount["result"]["merged_visible"], true);
+    host.dispatch_action_from(id, "toggle_diff", Value::Null, "header_action", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(WAIT, calls.recv()).await.unwrap().unwrap().0,
+        "app.get_state"
+    );
+    assert_eq!(
+        timeout(WAIT, calls.recv()).await.unwrap().unwrap(),
+        ("ui.set_right_panel".into(), json!({"open":true}))
+    );
+    let reply = call(&host, "bridge", "plugins.list", json!({})).await;
+    assert_eq!(events(&reply, "plugins.surface_event").count(), 0);
+    assert!(host.stop_all().await.is_empty());
+}

@@ -69,6 +69,8 @@ internal fun SessionDrawer(
     connection: EndpointState,
     endpoint: RelayMacEndpoint,
     visible: Boolean,
+    onPlugin: (PluginSummary) -> Unit,
+    sessionTags: @Composable (String) -> Unit,
     currentSessionId: String?,
     currentWorkspaceId: String?,
     initialExpansion: () -> Map<String, Boolean>,
@@ -259,6 +261,18 @@ internal fun SessionDrawer(
         }
 
         LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp)) {
+            val plugins = state.plugins.filter { it.enabled && (it.target != null || it.headers.isNotEmpty()) }
+            if (plugins.isNotEmpty()) item {
+                Text("插件", Modifier.padding(vertical = 8.dp), color = palette.textSecondary)
+                plugins.forEach { p ->
+                    androidx.compose.material3.TextButton({ onPlugin(p) }, Modifier.fillMaxWidth(), enabled = connected) {
+                        Text(pluginGlyph(p.rail?.str("icon") ?: p.icon))
+                        Text(p.rail?.str("label", p.name) ?: p.name, Modifier.weight(1f).padding(start = 10.dp))
+                        PluginBadge(p.railBadge)
+                    }
+                }
+                androidx.compose.material3.HorizontalDivider()
+            }
             if (searching) {
                 val busy = searchLoad?.loading == true || (searchPage == null && searchLoad?.error == null)
                 val stale = searchPage?.needsRefresh(state.listRevision) == true
@@ -273,7 +287,7 @@ internal fun SessionDrawer(
                 }
                 items(searchPage?.ids.orEmpty().mapNotNull(state.sessions::get), key = { "search:${it.id}" }) { session ->
                     DrawerSessionRow(session, session.id == currentSessionId, session.id in pendingIds,
-                        runnerNames[session.runnerId], workspaceNames[session.workspaceId], now) { onOpenSession(session.id) }
+                        runnerNames[session.runnerId], workspaceNames[session.workspaceId], now, sessionTags) { onOpenSession(session.id) }
                 }
                 if (searchLoad?.error != null || searchPage?.hasMore == true || (busy && searchPage != null)) item(key = "search-more") {
                     DrawerPageButton(
@@ -371,7 +385,7 @@ internal fun SessionDrawer(
                             ?.filter { it.workspaceId == id && filter.matches(it, pendingIds) } ?: seed
                         items(visibleSessions, key = { "session:$id:${it.id}" }) { session ->
                             DrawerSessionRow(session, session.id == currentSessionId, session.id in pendingIds,
-                                runnerNames[session.runnerId], null, now) { onOpenSession(session.id) }
+                                runnerNames[session.runnerId], null, now, sessionTags) { onOpenSession(session.id) }
                         }
                         val remaining = (total - visibleSessions.size).coerceAtLeast(0)
                         val hasMore = page?.hasMore == true || remaining > 0
@@ -472,6 +486,7 @@ private fun DrawerSessionRow(
     runner: String?,
     workspace: String?,
     now: Long,
+    sessionTags: @Composable (String) -> Unit,
     onClick: () -> Unit,
 ) {
     val palette = TetherPalette
@@ -500,6 +515,7 @@ private fun DrawerSessionRow(
         }
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(relativeSessionTime(session.displayTimestamp, now), style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+            sessionTags(session.id)
             if (statusColor != palette.textSecondary) StatusDot(statusColor)
         }
     }

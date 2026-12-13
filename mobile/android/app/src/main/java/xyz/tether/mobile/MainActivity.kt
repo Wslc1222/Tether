@@ -135,7 +135,11 @@ class MainActivity : ComponentActivity() {
         var restoreAttempt by remember(hostKey) { mutableStateOf(0) }
         val state = connection.sessionState
 
+        val plugins = remember(hostKey) { MobilePlugins(endpoint, hostKey, scope, onError) }
+        val forms = plugins.dialogs.bind(connection)
+
         fun openSession(key: String, id: String) {
+            plugins.leave()
             selectionHost = key
             detailId = id
             resolvedTarget = true
@@ -146,6 +150,7 @@ class MainActivity : ComponentActivity() {
         }
 
         fun newSession(workspaceId: String?) {
+            plugins.leave()
             selectionHost = hostKey
             detailId = null
             resolvedTarget = true
@@ -171,6 +176,7 @@ class MainActivity : ComponentActivity() {
                 if (host == null) {
                     onError("此通知对应的主机已移除，请重新配对。")
                 } else {
+                    plugins.leave()
                     app.connect(host)
                     selectionHost = host.key
                     detailId = target.sessionId
@@ -297,6 +303,33 @@ class MainActivity : ComponentActivity() {
                         val workspace = state.sessions[currentDetail]?.workspaceId
                         val onMenu = { scope.launch { drawer.open() }; Unit }
                         val otherPending = (state.pendingSessionIds - currentDetail).size
+                        val activePlugin = state.plugins.find { it.enabled && it.id == plugins.active }
+                        val contextWorkspace = if (currentDetail != null) workspace
+                            else draftWorkspace ?: state.workspaces.firstOrNull()?.id
+                        plugins.Surfaces(connection, contextWorkspace, currentDetail, forms) { target ->
+                            plugins.leave()
+                            navigate(if (target == PluginDestination.Settings) HomePage.Settings else HomePage.Conversation)
+                            when (target) {
+                                PluginDestination.Settings -> Unit
+                                is PluginDestination.MainView -> {
+                                    if (state.plugins.any { it.id == target.pluginId && it.enabled && "main_view" in it.slots })
+                                        plugins.active = target.pluginId
+                                    else onError("目标插件主视图不可用")
+                                }
+                                is PluginDestination.Command -> target.sessionId?.let { id ->
+                                    plugins.runRpc {
+                                        val session = endpoint.findSession(id,hostKey)
+                                        if (session == null) onError("目标会话不存在")
+                                        else openSession(hostKey,session.id)
+                                    }
+                                }
+                            }
+                        }
+                        LaunchedEffect(drawerActive, hostKey) {
+                            if (drawerActive && state.plugins.isNotEmpty() && connection.phase == ConnectionPhase.CONNECTED)
+                                plugins.runRpc { endpoint.refreshPlugins(hostKey) }
+                        }
+                        BackHandler(activePlugin != null && !drawerActive) { plugins.leave() }
                         ModalNavigationDrawer(
                             drawerState = drawer,
                             gesturesEnabled = drawer.isOpen,
@@ -312,6 +345,8 @@ class MainActivity : ComponentActivity() {
                                             connection = connection,
                                             endpoint = endpoint,
                                             visible = drawerActive,
+                                            sessionTags = { plugins.StatusItems(state.plugins,it) },
+                                            onPlugin = { plugins.open(it); scope.launch { drawer.close() } },
                                             currentSessionId = currentDetail,
                                             currentWorkspaceId = workspace ?: draftWorkspace,
                                             initialExpansion = { app.drawerExpansion(hostKey) },
@@ -326,48 +361,55 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                         ) {
-                            when {
-                                restoring || restoreError != null || (connection.phase == ConnectionPhase.CONNECTED &&
-                                    (selectionHost != hostKey || !resolvedTarget)) -> Column(Modifier.fillMaxSize()) {
-                                    ConversationHeader("会话", onMenu = onMenu, pendingCount = otherPending)
-                                    ConnectionBanner(connection, onReconnect)
-                                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                        val error = restoreError
-                                        if (error == null) CircularProgressIndicator()
-                                        else Column(
-                                            Modifier.padding(20.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                        ) {
-                                            Text(error, color = TetherPalette.textSecondary, style = MaterialTheme.typography.bodyMedium)
-                                            TextButton(
-                                                enabled = connection.phase == ConnectionPhase.CONNECTED,
-                                                onClick = { restoreAttempt++ },
-                                            ) { Text("重试打开会话") }
+                            Column(Modifier.fillMaxSize()) {
+                                if (activePlugin == null) plugins.CommandTabs(state.plugins)
+                                when {
+                                    activePlugin != null -> plugins.PluginHostScreen(activePlugin, connection, onMenu)
+                                    restoring || restoreError != null || (connection.phase == ConnectionPhase.CONNECTED &&
+                                        (selectionHost != hostKey || !resolvedTarget)) -> Column(Modifier.fillMaxSize()) {
+                                        ConversationHeader("会话", onMenu = onMenu, pendingCount = otherPending)
+                                        ConnectionBanner(connection, onReconnect)
+                                        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                            val error = restoreError
+                                            if (error == null) CircularProgressIndicator()
+                                            else Column(
+                                                Modifier.padding(20.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                            ) {
+                                                Text(error, color = TetherPalette.textSecondary, style = MaterialTheme.typography.bodyMedium)
+                                                TextButton(
+                                                    enabled = connection.phase == ConnectionPhase.CONNECTED,
+                                                    onClick = { restoreAttempt++ },
+                                                ) { Text("重试打开会话") }
+                                            }
                                         }
                                     }
-                                }
-                                currentDetail != null -> savedContent.SaveableStateProvider("conversation:$hostKey:$currentDetail") {
-                                    SessionDetail(
-                                        sessionId = currentDetail,
-                                        endpoint = endpoint,
-                                        onMenu = onMenu,
-                                        onNewSession = { newSession(workspace) },
-                                        onDeleted = { newSession(workspace) },
-                                        onOpenSession = { openSession(hostKey, it) },
-                                        onRetry = onReconnect,
-                                        onError = onError,
-                                    )
-                                }
-                                else -> savedContent.SaveableStateProvider("draft:$hostKey") {
-                                    key(draftVersion) {
-                                        NewSessionHome(
+                                    currentDetail != null -> savedContent.SaveableStateProvider("conversation:$hostKey:$currentDetail") {
+                                        SessionDetail(
+                                            sessionId = currentDetail,
+                                            pluginFooter = { plugins.StatusItems(state.plugins) },
+                                            pluginActions = { plugins.HeaderActions(state.plugins, null) },
                                             endpoint = endpoint,
-                                            initialWorkspaceId = draftWorkspace,
                                             onMenu = onMenu,
-                                            onPending = { openSession(hostKey, it) },
-                                            onCreated = { openSession(hostKey, it) },
+                                            onNewSession = { newSession(workspace) },
+                                            onDeleted = { newSession(workspace) },
+                                            onOpenSession = { openSession(hostKey, it) },
                                             onRetry = onReconnect,
+                                            onError = onError,
                                         )
+                                    }
+                                    else -> savedContent.SaveableStateProvider("draft:$hostKey") {
+                                        key(draftVersion) {
+                                            NewSessionHome(
+                                                endpoint = endpoint,
+                                                initialWorkspaceId = draftWorkspace,
+                                                onWorkspaceSelected = { draftWorkspace = it },
+                                                onMenu = onMenu,
+                                                onPending = { openSession(hostKey, it) },
+                                                onCreated = { openSession(hostKey, it) },
+                                                onRetry = onReconnect,
+                                            )
+                                        }
                                     }
                                 }
                             }

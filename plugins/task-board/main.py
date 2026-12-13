@@ -373,6 +373,7 @@ class TaskBoardPlugin:
         }
         self.active_workspace_id: str | None = None
         self.main_view_visible = False
+        self.main_slot_visible = None
         self.main_view_dirty = True
 
         self.view_mode: str = "kanban"
@@ -1696,7 +1697,7 @@ class TaskBoardPlugin:
 
     def _update_app_state(self, app_state: dict[str, Any]) -> None:
         self.active_workspace_id = app_state.get("active_workspace_id")
-        if "active_view" in app_state:
+        if "active_view" in app_state and self.main_slot_visible is None:
             self._set_main_view_visible(app_state["active_view"] in (PLUGIN_ID, f"plugin:{PLUGIN_ID}"))
 
     # ---- 帧分发入口 ----
@@ -1748,7 +1749,8 @@ class TaskBoardPlugin:
 
         if event == "ui.slot_state":
             if params.get("slot") == "main_view":
-                self._set_main_view_visible(bool(params.get("visible")))
+                self.main_slot_visible = bool(params.get("visible"))
+                self._set_main_view_visible(self.main_slot_visible)
             return True
 
         if event == "settings.updated":

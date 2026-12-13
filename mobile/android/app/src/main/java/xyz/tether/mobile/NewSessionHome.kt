@@ -59,6 +59,7 @@ import kotlinx.coroutines.launch
 internal fun NewSessionHome(
     endpoint: SessionEndpoint,
     initialWorkspaceId: String?,
+    onWorkspaceSelected: (String) -> Unit,
     onMenu: () -> Unit,
     onPending: (String) -> Unit,
     onCreated: (String) -> Unit,
@@ -150,7 +151,7 @@ internal fun NewSessionHome(
                         enabled = canConfigure,
                         label = Workspace::name,
                         optionDetail = Workspace::path,
-                        onSelect = { workspaceId = it.id; runnerId = null },
+                        onSelect = { workspaceId = it.id; onWorkspaceSelected(it.id); runnerId = null },
                     )
                 }
                 HorizontalDivider(color = palette.hairline)

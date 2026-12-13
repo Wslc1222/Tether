@@ -2,6 +2,7 @@
 mod brain_web;
 mod bridge;
 mod chat;
+mod diff_editor;
 mod markdown;
 mod model_picker;
 mod motion;
@@ -88,6 +89,14 @@ const CHROME_TOP: f32 = 40.;
 const RAIL_WIDTH: f32 = 52.;
 const SIDEBAR_WIDTH: f32 = 236.;
 const PLUGIN_PANEL_WIDTH: f32 = 280.;
+
+pub(crate) fn bind_diff_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        "cmd-s",
+        diff_editor::SaveDiff,
+        Some("EditableDiff"),
+    )]);
+}
 const DEFAULT_RAIL_ORDER: [BuiltInRailView; 3] = [
     BuiltInRailView::Command,
     BuiltInRailView::BrainWeb,
@@ -994,6 +1003,7 @@ impl TetherWindow {
                 self.persist_sidebar_collapse();
             }
             if self.view == View::Command
+                && self.plugins.active_command_tab.is_none()
                 && self.state.active().is_none()
                 && self.session_draft.is_none()
             {
@@ -1023,11 +1033,13 @@ impl TetherWindow {
     }
 
     fn conversation_visible(&self) -> bool {
-        self.view == View::Command && self.state.active().is_some()
+        self.view == View::Command
+            && self.plugins.active_command_tab.is_none()
+            && self.state.active().is_some()
     }
 
     fn composer_id(&self) -> Option<&str> {
-        if self.view != View::Command {
+        if self.view != View::Command || self.plugins.active_command_tab.is_some() {
             return None;
         }
         self.state
@@ -1146,8 +1158,21 @@ impl TetherWindow {
         left_chrome + width + px(12. + 640.)
     }
 
+    fn clamp_panel_width(&self, width: Pixels, window: &Window) -> Pixels {
+        // 即使覆盖显示也为主区顶栏和面板开关预留空间。
+        let available = window.viewport_size().width - self.left_chrome_width() - px(180.);
+        width.clamp(
+            px(PLUGIN_PANEL_WIDTH),
+            available.clamp(px(PLUGIN_PANEL_WIDTH), px(720.)),
+        )
+    }
+
+    fn right_panel_width(&self, window: &Window) -> Pixels {
+        self.clamp_panel_width(self.plugins.preferred_panel_width(&self.view), window)
+    }
+
     fn effective_right_panel_mode(&self, window: &Window) -> RightPanelMode {
-        if window.viewport_size().width - self.left_chrome_width() - px(PLUGIN_PANEL_WIDTH)
+        if window.viewport_size().width - self.left_chrome_width() - self.right_panel_width(window)
             >= px(640.)
         {
             RightPanelMode::Docked
@@ -1162,6 +1187,9 @@ impl TetherWindow {
 
     fn show_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         let returning = view != self.view;
+        if view == View::Command {
+            self.plugins.active_command_tab = None;
+        }
         self.set_view(view.clone(), window, cx);
         if view == View::Command {
             if let Some(id) = self.state.active().map(|row| row.session.id.clone()) {
@@ -1637,8 +1665,7 @@ impl Render for TetherWindow {
                 cx.reduce_motion(),
             ));
         }
-        self.plugins.popover_triggers.borrow_mut().clear();
-        self.plugins.right_panel_triggers.borrow_mut().clear();
+        self.plugins.begin_frame();
         if let Some(picker) = &self.model_picker {
             picker.begin_frame();
         }
@@ -1652,11 +1679,12 @@ impl Render for TetherWindow {
                 .right_panel_target(&self.view)
                 .map(str::to_owned);
         }
+        let panel_width = self.right_panel_width(window);
         let overlay_mode = self.effective_right_panel_mode(window) == RightPanelMode::Overlay;
         let panel_sample = motion::presence(
             "right-panel-layer",
             show_panel && overlay_mode,
-            if overlay_mode {
+            if overlay_mode && !cx.has_active_drag() {
                 cx.theme().motion_tokens().duration_normal
             } else {
                 Duration::ZERO
@@ -1667,14 +1695,14 @@ impl Render for TetherWindow {
         let overlay_panel = panel_sample.should_render();
         self.set_overlay_open("plugin-right-panel", overlay_panel, cx);
         let docked_target = if show_panel && !overlay_mode {
-            px(PLUGIN_PANEL_WIDTH)
+            panel_width
         } else {
             px(0.)
         };
         let docked_width = gpui_kit::base::motion::spring(
             "right-panel-docked-width",
             docked_target,
-            if showing_web || overlay_mode {
+            if showing_web || overlay_mode || cx.has_active_drag() {
                 gpui_kit::base::motion::Spring::new(Duration::ZERO)
             } else {
                 cx.theme().motion_tokens().spring_move
@@ -1682,11 +1710,18 @@ impl Render for TetherWindow {
             window,
             cx,
         )
-        .clamp(px(0.), px(PLUGIN_PANEL_WIDTH));
+        .clamp(px(0.), panel_width);
         if !show_panel && !overlay_panel && docked_width <= px(0.1) {
             self.plugins.exiting_panel = None;
         }
         self.sync_plugin_visibility(show_panel);
+        // 右栏退场动画可能和标签页同帧显示，此时优先把共享编辑器交给标签页。
+        let command_tab = self
+            .plugins
+            .active_command_tab
+            .clone()
+            .filter(|_| self.view == View::Command)
+            .map(|id| self.plugin_surface(&id, tether_plugins::PluginSlot::CommandTab, window, cx));
         let panel = (show_panel
             || (self.plugins.exiting_panel.is_some() && (overlay_panel || docked_width > px(0.1))))
         .then(|| self.plugin_panel(window, cx));
@@ -1697,8 +1732,8 @@ impl Render for TetherWindow {
             _ => None,
         };
         let header_inset = overlay_panel && header.is_some();
-        let header = header
-            .map(|header| header.when(header_inset, |header| header.mr(px(PLUGIN_PANEL_WIDTH))));
+        let header =
+            header.map(|header| header.when(header_inset, |header| header.mr(panel_width)));
         let popover_margin_top = px(if header.is_some() {
             6.
         } else {
@@ -1738,7 +1773,7 @@ impl Render for TetherWindow {
                             .absolute()
                             .top_0()
                             .bottom_0()
-                            .right(px(-PLUGIN_PANEL_WIDTH * (1. - panel_sample.progress)))
+                            .right(-panel_width * (1. - panel_sample.progress))
                             .occlude()
                             .on_mouse_down_out(cx.listener(
                                 move |view, event: &MouseDownEvent, _, cx| {
@@ -1805,15 +1840,38 @@ impl Render for TetherWindow {
                 .then(|| self.session_list(window, cx).into_any_element()),
         };
         let has_composer = self.composer_id().is_some() && self.runtime.is_some();
-        let toast = (!has_composer && !showing_web)
-            .then(|| self.toast_element(false, window, cx))
-            .flatten();
+        let (toast, panel_toast) = if showing_web {
+            (None, None)
+        } else if overlay_panel.is_some() {
+            // 覆盖面板延迟绘制，提示也要在同一层级排到面板之后。
+            let toast = self.toast_element(false, window, cx).map(|toast| {
+                deferred(
+                    div()
+                        .absolute()
+                        .right(px(21.))
+                        .bottom_6()
+                        .occlude()
+                        .child(toast),
+                )
+                .with_priority(1)
+            });
+            (None, toast)
+        } else {
+            (
+                (!has_composer)
+                    .then(|| self.toast_element(false, window, cx))
+                    .flatten(),
+                None,
+            )
+        };
         let modal = self.plugin_modal(window, cx);
         let dialog = self
             .plugin_dialog(window, cx)
             .map(|dialog| deferred(dialog).with_priority(5));
         let body = match self.view {
-            View::Command => self.conversation(window, cx).into_any_element(),
+            View::Command => command_tab
+                .unwrap_or_else(|| self.conversation(window, cx))
+                .into_any_element(),
             #[cfg(target_os = "macos")]
             View::BrainWeb => self.brain_web_view(window, cx).into_any_element(),
             #[cfg(not(target_os = "macos"))]
@@ -1929,6 +1987,7 @@ impl Render for TetherWindow {
             )
             .children(docked_panel)
             .children(overlay_panel)
+            .children(panel_toast)
             .children(overlay_popover)
             .children(modal)
             .children(dialog);

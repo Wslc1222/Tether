@@ -196,6 +196,15 @@ sealed interface AppFrame {
     @Serializable
     @SerialName("event")
     data class Event(val seq: Long, val event: String, val data: JsonObject) : AppFrame {
+        // 视口事件（含 navigate 和 dialog）仅在当前连接有效，不参与 Feed 重放。
+        val isLivePluginEvent: Boolean get() = seq == 0L && when (event) {
+            "plugins.view_updated", "plugins.view_patched",
+            "plugins.surface_event", "plugins.webview_event" -> true
+            else -> false
+        }
+
+        fun acceptsAfter(cursor: Long) = isLivePluginEvent || seq > cursor
+
         val payload: EventPayload by lazy(LazyThreadSafetyMode.NONE) {
             when (event) {
                 "mobile.summary_updated" -> deserializeData<MobileSummaryUpdated>()
@@ -210,6 +219,8 @@ sealed interface AppFrame {
                 "core.question_updated" -> deserializeData<QuestionUpdated>()
                 "brains.status_changed" -> deserializeData<BrainStatusChanged>()
                 // Queue updates have no Android surface. Their sequences still advance the cursor.
+                "plugins.changed", "plugins.view_updated", "plugins.view_patched",
+                "plugins.surface_event", "plugins.webview_event" -> deserializeData<PluginEvent>()
                 else -> EventPayload.Ignored
             }
         }

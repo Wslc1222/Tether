@@ -1,0 +1,17 @@
+protocol_version = 3
+id = "workspace-diff"
+name = "工作区 Diff"
+version = "1.0.0"
+entry = "python3 -B main.py"
+description = "查看当前工作区相对 HEAD 的文件变更，直接编辑并用 ⌘S 保存。"
+icon = "file-diff"
+subscribe = ["workspaces", "sessions"]
+slots = ["right_panel", "command_tab"]
+right_panel_width = 480
+right_panel_scope = ["command"]
+
+[[entries.header_actions]]
+id = "toggle_diff"
+icon = "file-diff"
+label = "工作区 Diff"
+mode = "action"

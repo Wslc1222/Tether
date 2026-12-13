@@ -23,6 +23,8 @@ pub struct PluginManifest {
     pub version: String,
     /// 可选启动命令；纯声明网页大脑或纯前端 WebView 插件可省略。
     pub entry: Option<String>,
+    #[serde(default)]
+    pub remote_surface: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webview: Option<PluginWebViewSpec>,
     pub description: Option<String>,
@@ -36,6 +38,8 @@ pub struct PluginManifest {
     pub popover_size: PopoverSize,
     #[serde(default)]
     pub slots: Vec<PluginSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_panel_width: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub right_panel_scope: Option<Vec<RightPanelScope>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -454,6 +458,13 @@ pub(crate) fn read_manifest(
     if slots.len() != manifest.slots.len() {
         return Err(ManifestError::Invalid("slots 不能重复"));
     }
+    if let Some(width) = manifest.right_panel_width {
+        if !slots.contains(&PluginSlot::RightPanel) || !(280..=720).contains(&width) {
+            return Err(ManifestError::Invalid(
+                "right_panel_width 需要声明 right_panel 槽位，且宽度必须在 280 到 720 之间",
+            ));
+        }
+    }
     if slots.contains(&PluginSlot::MainHeader)
         && (!slots.contains(&PluginSlot::MainView)
             || !manifest
@@ -725,6 +736,9 @@ pub(crate) fn read_manifest(
         }
     }
 
+    if manifest.remote_surface && manifest.entry.is_none() {
+        return Err(ManifestError::Invalid("remote_surface 需要声明 entry"));
+    }
     let argv = match &manifest.entry {
         Some(entry) => {
             let args = shlex::split(entry)
@@ -873,6 +887,19 @@ label = "示例"
 target = "main_view"
 sidebar_mode = "plugin"
 "#;
+
+    #[test]
+    fn right_panel_width_requires_slot_and_inclusive_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugin.toml");
+        for width in [279, 280, 720, 721] {
+            let source = format!("right_panel_width = {width}\n{MANIFEST}");
+            fs::write(&path, &source).unwrap();
+            assert_eq!(read_manifest(&path).is_ok(), (280..=720).contains(&width));
+            fs::write(&path, source.replace("\"right_panel\", ", "")).unwrap();
+            assert!(read_manifest(&path).is_err());
+        }
+    }
 
     #[test]
     fn validates_v3_manifest_without_permissions() {

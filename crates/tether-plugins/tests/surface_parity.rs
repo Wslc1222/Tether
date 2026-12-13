@@ -326,6 +326,18 @@ fn brain_manager_public_methods_are_exposed_or_explicitly_exempt() {
 #[test]
 fn ui_node_variants_are_synced_in_schema_and_contract() {
     let kinds = extract_ui_enum_variants(UI_SRC, "UiNode");
+    let slots = extract_ui_enum_variants(UI_SRC, "PluginSlot");
+    let architecture = include_str!("../../../ARCHITECTURE.md");
+    assert!(architecture.contains(&format!(
+        "{} 个槽位复用 {} 个 GPUI 原语",
+        slots.len(),
+        kinds.len()
+    )));
+    let inventory = PLUGIN_CONTRACT_DOC
+        .lines()
+        .find(|line| line.contains("个原语使用蛇形"))
+        .expect("缺少声明式 UI 原语总表");
+    assert!(inventory.contains(&format!("{} 个原语", kinds.len())));
     let missing_in_schema: Vec<_> = kinds
         .iter()
         .filter(|kind| !PROTOCOL_SCHEMA_SRC.contains(&format!("\"const\": \"{kind}\"")))
@@ -339,7 +351,7 @@ fn ui_node_variants_are_synced_in_schema_and_contract() {
 
     let missing_in_doc: Vec<_> = kinds
         .iter()
-        .filter(|kind| !PLUGIN_CONTRACT_DOC.contains(&format!("`{kind}`")))
+        .filter(|kind| !inventory.contains(&format!("`{kind}`")))
         .cloned()
         .collect();
     assert!(
@@ -556,5 +568,29 @@ fn plugin_slots_are_synced_in_both_schemas_and_contract() {
             PLUGIN_CONTRACT_DOC.contains(&format!("`{slot}`")),
             "PLUGIN_CONTRACT.md 缺少 {slot} 槽位说明"
         );
+    }
+}
+
+#[test]
+fn remote_surface_methods_and_events_match_schema_and_contract() {
+    let remote = include_str!("../src/host/remote.rs");
+    let surfaces = include_str!("../src/host/remote/surface.rs");
+    let names: BTreeSet<_> = [remote, surfaces, PLUGIN_PROCESS_SRC]
+        .into_iter()
+        .flat_map(|source| source.split('"'))
+        .filter(|name| {
+            name.starts_with("plugins.")
+                && name.len() > "plugins.".len()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || matches!(c, '.' | '_'))
+        })
+        .collect();
+    for name in names {
+        assert!(
+            PROTOCOL_SCHEMA_SRC.contains(&format!("\"{name}\"")),
+            "Schema 缺少 {name}"
+        );
+        assert!(PLUGIN_CONTRACT_DOC.contains(name), "契约缺少 {name}");
     }
 }

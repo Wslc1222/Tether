@@ -4,12 +4,18 @@ use tether_plugins::{SelectOption, TabItem};
 use super::{
     active_tab_index, initial_panel_open, selected_option, selection_payload, SelectChoice,
 };
+use crate::test_support::painted_bounds;
 
 #[test]
 fn plugin_icon_resolves_bundled_rail_icons() {
     use crate::icons::AppIcon;
 
     for (name, icon) in [
+        ("file-diff", AppIcon::FileDiff),
+        ("maximize-2", AppIcon::Maximize2),
+        ("panel-right", AppIcon::PanelRight),
+        ("columns-2", AppIcon::Columns2),
+        ("rows-2", AppIcon::Rows2),
         ("messages-square", AppIcon::MessagesSquare),
         ("smartphone", AppIcon::Smartphone),
         ("square-kanban", AppIcon::SquareKanban),
@@ -4030,7 +4036,7 @@ sidebar_mode = "none"
         plugins: BTreeMap::from([("selectable-ui".into(), Arc::new(snapshot))]),
         ..Default::default()
     };
-    let (handle, view) = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::init(cx);
         gpui_kit::open_window(
             WindowOptions {
@@ -4041,7 +4047,7 @@ sidebar_mode = "none"
                 ..Default::default()
             },
             cx,
-            |window, cx| {
+            move |window, cx| {
                 cx.new(|cx| {
                     let mut view = TetherWindow::loading(
                         window,
@@ -4056,8 +4062,8 @@ sidebar_mode = "none"
                 })
             },
         )
-        .unwrap()
     });
+    let (handle, view) = cx.foreground_executor().block_test(opening).unwrap();
     let mut visual = VisualTestContext::from_window(handle, cx);
     draw(&mut visual);
     let bubble = visual.debug_bounds("plugin-node:box").unwrap();
@@ -4420,15 +4426,16 @@ sidebar_mode = "plugin"
             assert!(bubble.size.width * 2. < reference.size.width);
             assert!(wrapped.size.width <= px(200.).scale(scale));
             assert!(wrapped.size.height > bubble.size.height);
-            assert!(quads.iter().any(|quad| {
-                let bounds = quad.bounds.intersect(&quad.content_mask.bounds);
+            let stripe = painted_bounds(quads.iter().filter(|quad| {
                 quad.background == palette.status_warning.into()
-                    && bounds.origin == bubble.origin
-                    && bounds.size.height == bubble.size.height
-                    && bounds.size.width == px(2.).scale(scale)
+                    && quad.bounds.origin == bubble.origin
                     && quad.corner_radii.top_left == px(6.).scale(scale)
                     && quad.corner_radii.bottom_left == px(6.).scale(scale)
-            }));
+            }))
+            .expect("短消息应显示圆角状态条");
+            assert_eq!(stripe.origin, bubble.origin);
+            assert_eq!(stripe.size.height, bubble.size.height);
+            assert_eq!(stripe.size.width, px(2.).scale(scale));
             assert!(quads.iter().any(|quad| {
                 let bounds = quad.bounds;
                 quad.background == rgb(on_primary).into()
@@ -4764,13 +4771,12 @@ for line in sys.stdin:
                     && quad.background == palette.inset_bg.into()
                     && quad.corner_radii.top_left == px(6.).scale(scale)
             }));
-            assert!(
-                quads.iter().any(|quad| {
-                    quad.bounds == button.scale(scale)
-                        && quad.content_mask.bounds == thumb.scale(scale)
-                }),
-                "缩略图子元素应裁切在自己的容器内"
-            );
+            let painted = painted_bounds(quads.iter().filter(|quad| {
+                quad.bounds == button.scale(scale) && quad.background == palette.surface_bg.into()
+            }))
+            .expect("移除图片按钮应可见");
+            assert_eq!(painted, button.scale(scale));
+            assert_eq!(painted.intersect(&thumb.scale(scale)), painted);
         }
     });
     for button in remove.into_iter().rev() {
@@ -5791,11 +5797,9 @@ hide_host_header = true
                 assert_eq!(bounds.intersect(&viewport), bounds, "{label} 被窗口裁切");
                 assert_eq!(bounds.intersect(&frame), bounds, "{label} 超出输入框");
                 let painted = bounds.scale(scale);
-                assert!(
-                    quads.iter().any(|quad| {
-                        quad.bounds == painted
-                            && quad.content_mask.bounds.intersect(&painted) == painted
-                    }),
+                assert_eq!(
+                    painted_bounds(quads.iter().filter(|quad| quad.bounds == painted)),
+                    Some(painted),
                     "{label} 被祖先滚动区裁切"
                 );
             }
@@ -6593,4 +6597,379 @@ for line in sys.stdin:
             assert!((bounds("0%").center().y - medium.center().y).abs() <= px(1.));
         });
     }
+}
+
+#[gpui_kit::test]
+fn command_tab_hosts_diff_and_panel_drag_keeps_plugin_width(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        crate::ui::bind_diff_keys(cx);
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let plugin = directory.path().join("review");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "review"
+name = "审阅"
+version = "1"
+entry = "python3 main.py"
+activation = "startup"
+slots = ["command_tab", "right_panel"]
+right_panel_width = 360
+[[entries.header_actions]]
+id = "toggle"
+icon = "file-diff"
+label = "切换审阅"
+mode = "action"
+"#,
+    )
+    .unwrap();
+    fs::write(plugin.join("main.py"),r#"
+import json, sys
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+def render(label, slot="command_tab"):
+    panel = slot == "right_panel"
+    root = dict(kind="column",grow=True,children=[
+        dict(kind="text",value=label),
+        dict(kind="diff_editor",key="file",path="hello.rs",original="let n = 1;",modified="let n = 2;",
+             mode="unified" if panel else "split",grow=not panel,
+             revision=3,save_action_id="save",change_action_id="change",payload=dict(path="old",extra=1))])
+    send(event="ui.render",params=dict(slot=slot,root=root))
+visible = False
+tabs = 0
+for line in sys.stdin:
+    frame = json.loads(line)
+    event = frame.get("event")
+    p = frame.get("params",{})
+    if event == "host.init":
+        send(id=1,method="ui.set_command_tab",params=dict(open=True,title="Diff",icon="file-diff",badge="3",badge_tone="accent"))
+    elif event == "ui.slot_state":
+        if p["slot"] == "right_panel":
+            visible = p["visible"]
+            if visible:
+                render("文件面板","right_panel")
+        elif p["slot"] == "command_tab":
+            tabs += 1
+            if p["visible"]:
+                render(f"进入审阅 {tabs}")
+    elif event == "ui.action":
+        if p["action_id"] == "toggle":
+            send(id=2,method="ui.set_right_panel",params=dict(open=not visible))
+            render("面板切换")
+        else:
+            assert p["source"] == "slot"
+            expected = dict(path="hello.rs",extra=1,revision=3)
+            if p["slot"] == "right_panel":
+                if p["action_id"] == "save":
+                    assert p["payload"] == dict(expected,content="x"),p
+                    render("右栏保存了标签页草稿","right_panel")
+                else:
+                    assert p["payload"] == dict(expected,dirty=False),p
+                    render("右栏撤销了标签页编辑","right_panel")
+                continue
+            assert p["slot"] == "command_tab"
+            if p["action_id"] == "change":
+                assert p["payload"] == dict(expected,dirty=True),p
+                render("有修改")
+            else:
+                assert p["payload"] == dict(expected,content="x"),p
+                render("已保存")
+    elif event == "host.shutdown":
+        break
+"#).unwrap();
+    let handle = start_panel_fixture(cx, directory.path(), View::Command, px(1100.));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "进入审阅 1");
+    let call = |visual: &mut VisualTestContext, method, params| {
+        plugin_call(handle, visual, "review", method, params)
+            .try_recv()
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        call(&mut visual, "app.get_state", json!({}))["command_tabs"],
+        json!([{"plugin_id":"review","title":"Diff","active":true}])
+    );
+    assert!(visual.debug_bounds("plugin-command-tab").is_some());
+    click(&mut visual, "diff-modified");
+    visual.simulate_keystrokes("cmd-a");
+    visual.simulate_input("x");
+    // 不推进测试时钟，插件必须在 Diff 防抖到期前看到脏状态。
+    wait_for_plugin_text(&mut visual, "有修改");
+    visual.simulate_keystrokes("cmd-s");
+    wait_for_plugin_text(&mut visual, "已保存");
+
+    let viewport = visual.debug_bounds("plugin-tab-strip:viewport").unwrap();
+    let position = point(viewport.left() + px(20.), viewport.center().y);
+    visual.simulate_click(position, Default::default());
+    draw(&mut visual);
+    assert!(visual.debug_bounds("plugin-command-tab").is_none());
+    call(
+        &mut visual,
+        "ui.set_command_tab",
+        json!({"open":true,"focus":false}),
+    );
+    assert_eq!(
+        call(&mut visual, "app.get_state", json!({}))["command_tabs"],
+        json!([{"plugin_id":"review","title":"审阅","active":false}])
+    );
+    click(&mut visual, "plugin-tab:review");
+    wait_for_plugin_text(&mut visual, "进入审阅 3");
+    click(&mut visual, "plugin-header-action:review:toggle");
+    wait_for_plugin_text(&mut visual, "文件面板");
+    let editor = handle
+        .update(&mut visual, |view, _, _| {
+            let card = &view.plugins.cards["review"];
+            let tab = &card.shared_diffs.editors["key/file"].editor;
+            let panel = &card.widgets[&super::Surface::Slot(PluginSlot::RightPanel)].diffs
+                ["key/file"]
+                .editor;
+            assert_ne!(tab.entity_id(), panel.entity_id());
+            tab.entity_id()
+        })
+        .unwrap();
+    assert_eq!(
+        visual
+            .debug_bounds("plugin-right-panel")
+            .unwrap()
+            .size
+            .width,
+        px(360.)
+    );
+    let drag = |visual: &mut VisualTestContext, x| {
+        draw(visual);
+        let start = visual.debug_bounds("resize-plugin-panel").unwrap().center();
+        let end = point(px(x), start.y);
+        visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(
+            start - point(px(12.), px(0.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        visual.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        draw(visual);
+        visual
+            .debug_bounds("plugin-right-panel")
+            .unwrap()
+            .size
+            .width
+    };
+    let limit = drag(&mut visual, 1.);
+    assert!(limit > px(360.) && limit < px(720.));
+    assert_eq!(drag(&mut visual, 1050.), px(280.));
+    assert_eq!(drag(&mut visual, 700.), px(400.));
+    click(&mut visual, "plugin-header-action:review:toggle");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while visual.debug_bounds("plugin-right-panel").is_some() {
+        visual.run_until_parked();
+        draw(&mut visual);
+        assert!(Instant::now() < deadline);
+    }
+    visual.simulate_resize(size(px(1800.), px(600.)));
+    call(&mut visual, "ui.set_right_panel", json!({"open":true}));
+    draw(&mut visual);
+    assert_eq!(
+        visual
+            .debug_bounds("plugin-right-panel")
+            .unwrap()
+            .size
+            .width,
+        px(400.)
+    );
+    assert_eq!(drag(&mut visual, 10.), px(720.));
+    visual.simulate_resize(size(px(1647.), px(600.)));
+    draw(&mut visual);
+    assert_eq!(
+        call(&mut visual, "app.get_state", json!({}))["right_panel"]["mode"],
+        "overlay"
+    );
+    visual.simulate_resize(size(px(1648.), px(600.)));
+    draw(&mut visual);
+    assert_eq!(
+        call(&mut visual, "app.get_state", json!({}))["right_panel"]["mode"],
+        "docked"
+    );
+    call(&mut visual, "ui.set_right_panel", json!({"open":false}));
+    click(&mut visual, "plugin-tab-close:review");
+    draw(&mut visual);
+    assert_eq!(
+        call(&mut visual, "app.get_state", json!({}))["command_tabs"],
+        json!([])
+    );
+    assert!(visual.debug_bounds("plugin-command-tab").is_none());
+    call(&mut visual, "ui.set_right_panel", json!({"open":true}));
+    wait_for_plugin_text(&mut visual, "文件面板");
+    handle
+        .update(&mut visual, |view, _, _| {
+            let current = &view.plugins.cards["review"].shared_diffs.editors["key/file"];
+            assert_eq!(current.editor.entity_id(), editor);
+            assert!(current.surface.get() == super::Surface::Slot(PluginSlot::RightPanel));
+        })
+        .unwrap();
+    assert!(visual.debug_bounds("diff-original").is_none());
+    click(&mut visual, "diff-modified");
+    visual.simulate_keystrokes("cmd-s");
+    wait_for_plugin_text(&mut visual, "右栏保存了标签页草稿");
+    visual.simulate_keystrokes("cmd-z");
+    wait_for_plugin_text(&mut visual, "右栏撤销了标签页编辑");
+    call(&mut visual, "ui.set_right_panel", json!({"open":false}));
+    call(&mut visual, "ui.set_command_tab", json!({"open":true}));
+    wait_for_plugin_text(&mut visual, "进入审阅 5");
+    click(&mut visual, "diff-modified");
+    visual.simulate_keystrokes("cmd-shift-z");
+    wait_for_plugin_text(&mut visual, "有修改");
+    call(&mut visual, "ui.set_command_tab", json!({"open":false}));
+    draw(&mut visual);
+    assert!(visual.debug_bounds("plugin-command-tab").is_none());
+}
+
+#[gpui_kit::test]
+fn stale_panel_reuses_acknowledged_tab_and_collects_live_diff(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        crate::ui::bind_diff_keys(cx);
+    });
+    let root = tempfile::tempdir().unwrap();
+    let plugin = root.path().join("review");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "review"
+name = "审阅"
+version = "1"
+entry = "python3 main.py"
+activation = "startup"
+slots = ["command_tab", "right_panel"]
+right_panel_width = 520
+"#,
+    )
+    .unwrap();
+    fs::write(plugin.join("main.py"),r#"
+import json, sys
+def send(**frame):
+    print(json.dumps(frame),flush=True)
+def render(slot,revision,modified):
+    panel = slot == "right_panel"
+    editor = dict(kind="diff_editor",key="file",path="a.rs",original="initial",
+                  revision=revision,modified=modified,save_action_id="save",change_action_id="change",
+                  payload=dict(epoch=revision),sync_mode="auto" if revision==1 else "save_ack",
+                  mode="unified" if panel else "split", grow=not panel)
+    children = [dict(kind="text",key="status",value="文件面板" if panel else "审阅标签"),editor]
+    if panel:
+        children.append(dict(kind="button",label="覆盖保存",action_id="overwrite",
+                             include_input_keys=["file"],payload=dict(source="panel")))
+    send(event="ui.render",params=dict(slot=slot,root=dict(kind="column",grow=True,children=children)))
+def status(slot,value):
+    send(event="ui.render_patch",params=dict(slot=slot,key="status",node=dict(kind="text",key="status",value=value)))
+for line in sys.stdin:
+    frame = json.loads(line)
+    p = frame.get("params",{})
+    if frame.get("event") == "host.init":
+        render("right_panel",1,"initial")
+        render("command_tab",1,"initial")
+        send(id=1,method="ui.set_right_panel",params=dict(open=True))
+    elif frame.get("event") == "ui.action":
+        action, payload = p["action_id"],p["payload"]
+        if action == "save":
+            assert p["slot"]=="command_tab" and payload["content"]=="x",p
+            render("command_tab",2,payload["content"])
+        elif action == "change" and payload["revision"]==2:
+            assert payload["epoch"]==2,p
+            status(p["slot"],"有新编辑" if payload["dirty"] else "已确认")
+        elif action == "overwrite":
+            assert payload == dict(source="panel",inputs=dict(file="xy")),p
+            status("right_panel","已取实时全文")
+    elif frame.get("event")=="host.shutdown":
+        break
+"#).unwrap();
+    let handle = start_panel_fixture(cx, root.path(), View::Command, px(1366.));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let set = |visual: &mut VisualTestContext, method, open| {
+        plugin_call(handle, visual, "review", method, json!({"open":open}))
+            .try_recv()
+            .unwrap()
+            .unwrap();
+        draw(visual);
+    };
+    wait_for_plugin_text(&mut visual, "文件面板");
+    set(&mut visual, "ui.set_right_panel", false);
+    set(&mut visual, "ui.set_command_tab", true);
+    wait_for_plugin_text(&mut visual, "审阅标签");
+    click(&mut visual, "diff-modified");
+    visual.simulate_keystrokes("cmd-a");
+    visual.simulate_input("x");
+    visual.simulate_keystrokes("cmd-s");
+    wait_for_plugin_text(&mut visual, "已确认");
+    visual.simulate_input("y");
+    wait_for_plugin_text(&mut visual, "有新编辑");
+    // 两槽位同时显示。右栏自己的旧快照和第二个临时编辑器都不能代替主编辑器的全文。
+    set(&mut visual, "ui.set_right_panel", true);
+    wait_for_plugin_text(&mut visual, "文件面板");
+    let pos = visual.update(|window, _| {
+        snapshots(window)
+            .into_iter()
+            .find(|item| item.visible() && item.label() == Some("覆盖保存"))
+            .unwrap()
+            .bounds()
+            .center()
+    });
+    visual.simulate_click(pos, Default::default());
+    wait_for_plugin_text(&mut visual, "已取实时全文");
+    set(&mut visual, "ui.set_command_tab", false);
+    handle
+        .update(&mut visual, |view, _, cx| {
+            let shared = &view.plugins.cards["review"].shared_diffs.editors["key/file"];
+            assert!(shared.surface.get() == super::Surface::Slot(PluginSlot::RightPanel));
+            assert_eq!(shared.editor.read(cx).value(cx).as_ref(), "xy");
+        })
+        .unwrap();
+    click(&mut visual, "diff-modified");
+    visual.simulate_keystrokes("cmd-z");
+    wait_for_plugin_text(&mut visual, "已确认");
+    visual.simulate_keystrokes("cmd-shift-z");
+    wait_for_plugin_text(&mut visual, "有新编辑");
+}
+
+#[gpui_kit::test]
+fn overlay_toast_is_clickable_above_the_right_panel(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let handle = cx.open_window(size(px(1366.), px(720.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, true);
+        view.load_test_right_panel(window, cx);
+        view.plugins.panel_widths.insert("panel".into(), px(520.));
+        view.toast(crate::ui::toast::ToastKind::Warning, "请先保存当前文件", cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    draw(&mut visual);
+    let panel = visual.debug_bounds("plugin-right-panel").unwrap();
+    let position = visual.update(|window, _| {
+        snapshots(window)
+            .into_iter()
+            .find(|item| item.label() == Some("请先保存当前文件，关闭提示"))
+            .unwrap()
+            .bounds()
+            .center()
+    });
+    assert!(panel.contains(&position));
+    visual.simulate_click(position, Default::default());
+    draw(&mut visual);
+    handle
+        .update(&mut visual, |view, window, _| {
+            assert_eq!(
+                view.effective_right_panel_mode(window),
+                RightPanelMode::Overlay
+            );
+            assert!(view.plugin_panel_visible(window));
+            assert!(view.toast.is_none());
+        })
+        .unwrap();
 }

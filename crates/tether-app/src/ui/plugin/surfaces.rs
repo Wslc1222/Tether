@@ -164,6 +164,20 @@ impl TetherWindow {
                             .child(button)
                             .children(header_badge)
                             .children(popover.then(|| self.plugin_popover_trigger()))
+                            .when(
+                                !popover
+                                    && card
+                                        .snapshot
+                                        .manifest
+                                        .slots
+                                        .contains(&PluginSlot::RightPanel),
+                                |el| {
+                                    el.child(super::OverlayTrigger::wrap(
+                                        div().absolute().inset_0().into_any_element(),
+                                        &self.plugins.right_panel_triggers,
+                                    ))
+                                },
+                            )
                     })
             })
             .collect();
@@ -998,11 +1012,12 @@ impl TetherWindow {
                 .as_ref()
                 .is_some_and(|card| card.snapshot.manifest.webview.is_some());
         let fixed = webview || card.as_ref().is_some_and(|card| card.fixed_main(slot));
-        let hide_header = slot == PluginSlot::MainView
-            && card
-                .as_ref()
-                .and_then(|card| card.snapshot.manifest.entries.rail.as_ref())
-                .is_some_and(|entry| entry.hides_host_header());
+        let hide_header = slot == PluginSlot::CommandTab
+            || slot == PluginSlot::MainView
+                && card
+                    .as_ref()
+                    .and_then(|card| card.snapshot.manifest.entries.rail.as_ref())
+                    .is_some_and(|entry| entry.hides_host_header());
         let content = if webview {
             let enabled = card.is_some_and(|card| card.snapshot.enabled);
             Some(if !enabled {
@@ -1100,7 +1115,9 @@ impl TetherWindow {
                 )
             })
         };
-        let content_id = if sidebar {
+        let content_id = if slot == PluginSlot::CommandTab {
+            "plugin-command-tab"
+        } else if sidebar {
             "plugin-sidebar-scroll"
         } else if webview {
             "plugin-main-webview"
@@ -1146,6 +1163,10 @@ impl TetherWindow {
         for (id, card) in self.plugins.cards.iter().filter(|(_, c)| c.rail_enabled()) {
             for &slot in &card.snapshot.manifest.slots {
                 let show = match slot {
+                    PluginSlot::CommandTab => {
+                        self.view == View::Command
+                            && self.plugins.active_command_tab.as_ref() == Some(id)
+                    }
                     PluginSlot::RightPanel => {
                         panel
                             && self

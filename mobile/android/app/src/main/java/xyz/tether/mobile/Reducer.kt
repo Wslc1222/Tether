@@ -46,6 +46,10 @@ data class TimelineWindow(
 )
 
 data class SessionState(
+    val plugins: List<PluginSummary> = emptyList(),
+    val pluginGenerations: Map<String,Long> = emptyMap(),
+    val pluginViews: Map<PluginSlot, kotlinx.serialization.json.JsonObject> = emptyMap(),
+    val pendingSurfaces: List<PluginEvent> = emptyList(),
     val latestSeq: Long = 0,
     val streamId: String? = null,
     val snapshotGeneration: Long = 0,
@@ -133,6 +137,7 @@ object SessionReducer {
             latestSeq = latestSeq,
             streamId = streamId,
             snapshotGeneration = current.snapshotGeneration + 1,
+            plugins = snapshot.plugins,
             workspaces = snapshot.workspaces,
             workspaceGroups = snapshot.workspaceGroups,
             sessions = sessions,
@@ -168,7 +173,9 @@ object SessionReducer {
             replay.fold(current, ::apply)
         }
         val snapshot = auth.snapshot
-        return recovered.copy(
+        return recovered.withPlugins(snapshot.plugins).copy(
+            pluginViews = emptyMap(),
+            pendingSurfaces = emptyList(),
             permissionMode = snapshot.permissionMode,
             sessionTotal = snapshot.sessionTotal,
             listRevision = snapshot.listRevision,
@@ -226,7 +233,8 @@ object SessionReducer {
     }
 
     fun apply(current: SessionState, frame: AppFrame.Event): SessionState {
-        if (frame.seq <= current.latestSeq) return current
+        if (!frame.acceptsAfter(current.latestSeq)) return current
+        if (frame.isLivePluginEvent) return current.pluginEvent(frame.event, frame.payload as PluginEvent)
         val next = when (val event = frame.payload) {
             is MobileSummaryUpdated -> current.copy(
                 listRevision = event.listRevision,
@@ -303,6 +311,7 @@ object SessionReducer {
                 else current.questions + (event.sessionId to event.question),
             )
             is BrainStatusChanged -> current.copy(brainStatuses = current.brainStatuses.upsert(event.status, BrainStatus::brainId))
+            is PluginEvent -> current.pluginEvent(frame.event, event)
             EventPayload.Ignored -> current
         }
         if (next.hasAuthoritativeSummary) return next.copy(latestSeq = frame.seq)

@@ -1,3 +1,5 @@
+mod surface;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
@@ -100,6 +102,7 @@ enum MobileFrame {
 pub(crate) struct Target {
     conn_id: String,
     socket: u64,
+    session_gen: u64,
 }
 
 enum DeviceWrite {
@@ -140,6 +143,10 @@ impl SnapshotReply {
 }
 
 enum Call {
+    Mount {
+        target: Target,
+        request: std::sync::Arc<surface::Request>,
+    },
     NavigateSettings,
     LoadIdentity,
     SaveIdentity(Identity),
@@ -183,7 +190,9 @@ pub(crate) struct Bridge {
     relay_task: Option<JoinHandle<()>>,
     outgoing: Option<mpsc::Sender<Value>>,
     socket: u64,
+    session_gen: u64,
     authenticated: HashMap<String, String>,
+    surfaces: HashMap<String, surface::Surface>,
 }
 
 impl Default for Bridge {
@@ -223,7 +232,9 @@ impl Default for Bridge {
             relay_task: None,
             outgoing: None,
             socket: 0,
+            session_gen: 0,
             authenticated: HashMap::new(),
+            surfaces: HashMap::new(),
         }
     }
 }
@@ -319,7 +330,14 @@ impl Bridge {
                 }
             }
             "host.shutdown" => return true,
-            _ if event.starts_with("core.") || event.starts_with("brains.") => {
+            "plugins.view_updated"
+            | "plugins.view_patched"
+            | "plugins.surface_event"
+            | "plugins.webview_event" => self.live_plugin_event(event, params),
+            _ if event.starts_with("core.")
+                || event.starts_with("brains.")
+                || event == "plugins.changed" =>
+            {
                 let list_changed = self.snapshot.apply_event(&event, &params);
                 self.publish_event(event, params);
                 if list_changed {
@@ -345,6 +363,7 @@ impl Bridge {
 
     fn call_finished(&mut self, call: Call, reply: Result<Value, Error>) {
         match call {
+            Call::Mount { target, request } => self.mount_finished(target, request, reply),
             Call::NavigateSettings => {
                 if reply.is_ok() {
                     self.outbox
@@ -480,7 +499,7 @@ impl Bridge {
                     "missed_events": self.feed.missed(since_seq, stream_id.as_deref())
                 });
                 if self.forward(&target, response) {
-                    self.authenticated.insert(target.conn_id, device_id);
+                    self.authenticate_surface(target.conn_id, device_id);
                     self.render();
                 }
             }
@@ -530,6 +549,9 @@ impl Bridge {
 
     fn clear_socket(&mut self) {
         self.outgoing = None;
+        for conn in self.surfaces.keys().cloned().collect::<Vec<_>>() {
+            self.disconnect(&conn);
+        }
         self.authenticated.clear();
         self.snapshot_waiters.clear();
     }
@@ -549,16 +571,13 @@ impl Bridge {
             relay::Event::ClientDisconnected { conn_id } => {
                 self.snapshot_waiters
                     .retain(|reply| reply.target().conn_id != conn_id);
-                if self.authenticated.remove(&conn_id).is_some() {
+                if self.disconnect(&conn_id) {
                     self.render();
                 }
             }
             relay::Event::Forward { conn_id, payload } => {
                 if self.outgoing.is_some() {
-                    let target = Target {
-                        conn_id,
-                        socket: self.socket,
-                    };
+                    let target = self.target(conn_id);
                     self.mobile_frame(target, payload);
                 }
             }
@@ -584,7 +603,7 @@ impl Bridge {
                 self.snapshot_waiters.retain(|reply| {
                     !matches!(reply, SnapshotReply::Hello { target: queued, .. } if queued.conn_id == target.conn_id)
                 });
-                if self.authenticated.remove(&target.conn_id).is_some() {
+                if self.disconnect(&target.conn_id) {
                     self.render();
                 }
                 if self.valid_device_token(&device_id, &device_token) {
@@ -679,11 +698,8 @@ impl Bridge {
             .filter_map(|(conn_id, id)| (id == device_id).then_some(conn_id.clone()))
             .collect::<Vec<_>>();
         for conn_id in connections {
-            self.authenticated.remove(&conn_id);
-            let target = Target {
-                conn_id,
-                socket: self.socket,
-            };
+            let target = self.target(conn_id);
+            self.disconnect(&target.conn_id);
             self.auth_error(&target, "invalid_device_token", "手机令牌已被吊销");
         }
     }
@@ -741,9 +757,36 @@ impl Bridge {
                     Err(Error::new("invalid_params", "图片参数无效")),
                 ),
             },
-            _ if method.starts_with("core.") || method == "brains.list" => {
+            _ if method.starts_with("plugins.") && !params.is_object() => self.rpc_result(
+                &target,
+                id,
+                Err(Error::new("invalid_params", "插件 RPC 需要对象参数")),
+            ),
+            "plugins.set_slot_visible" | "plugins.webview_activate" => {
+                self.mount(target, id, &method, params)
+            }
+            _ if method.starts_with("core.")
+                || matches!(
+                    method.as_str(),
+                    "brains.list"
+                        | "plugins.list"
+                        | "plugins.get_views"
+                        | "plugins.dispatch_action"
+                        | "plugins.respond_dialog"
+                        | "plugins.set_context"
+                        | "plugins.read_local_image"
+                        | "plugins.webview_init"
+                        | "plugins.webview_rpc"
+                        | "plugins.read_asset"
+                ) =>
+            {
                 if let Some(fields) = params.as_object_mut() {
                     match method.as_str() {
+                        "plugins.webview_rpc"
+                        | "plugins.dispatch_action"
+                        | "plugins.respond_dialog" => {
+                            fields.insert("surface_id".into(), json!(target.surface_id()));
+                        }
                         "core.create_session" => {
                             fields
                                 .entry("origin")
@@ -782,6 +825,10 @@ impl Bridge {
     fn is_authenticated(&self, target: &Target) -> bool {
         self.outgoing.is_some()
             && self.socket == target.socket
+            && self
+                .surfaces
+                .get(&target.conn_id)
+                .is_some_and(|s| s.session_gen == target.session_gen)
             && self
                 .authenticated
                 .get(&target.conn_id)

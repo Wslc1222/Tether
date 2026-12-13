@@ -84,6 +84,7 @@ class AgentGroupPlugin:
         self.brains = {}
         self.active_workspace_id = None
         self.visible = False
+        self.slot_visibility = {}
         self.right_panel_visible = False
         self.panel_tab = "members"
         self.panel_member_form = None
@@ -284,7 +285,7 @@ class AgentGroupPlugin:
 
     def update_app(self, state):
         self.active_workspace_id = state.get("active_workspace_id")
-        if "active_view" in state:
+        if "active_view" in state and "main_view" not in self.slot_visibility:
             self.set_visible(state["active_view"] == "plugin:agent-group")
 
     def set_visible(self, visible):
@@ -424,7 +425,7 @@ class AgentGroupPlugin:
 
     def render_views(self, sidebar):
         main_visible = self.visible and "main_view" in self.dirty_slots
-        header_visible = self.visible and "main_header" in self.dirty_slots
+        header_visible = self.slot_visibility.get("main_header", self.visible) and "main_header" in self.dirty_slots
         panel_visible = self.right_panel_visible and "right_panel" in self.dirty_slots
         popover_visible = self.popover_visible and "popover" in self.dirty_slots
         show_filters = popover_visible and self.popover_page == "filters"
@@ -707,7 +708,7 @@ class AgentGroupPlugin:
         if self.render_requests:
             return
         refresh_main = self.visible and "main_view" in self.dirty_slots
-        refresh_header = self.visible and "main_header" in self.dirty_slots
+        refresh_header = self.slot_visibility.get("main_header", self.visible) and "main_header" in self.dirty_slots
         refresh_panel = self.right_panel_visible and "right_panel" in self.dirty_slots
         if (self.needs_render or refresh_main or refresh_header or refresh_panel
                 or (self.popover_visible and "popover" in self.dirty_slots)
@@ -1491,7 +1492,12 @@ class AgentGroupPlugin:
                 self.update_app(params["app"])
             elif event == "ui.slot_state":
                 if params["slot"] in ("main_view", "main_header"):
-                    self.set_visible(params["visible"])
+                    slot = params["slot"]
+                    self.slot_visibility[slot] = params["visible"]
+                    if slot == "main_view":
+                        self.set_visible(params["visible"])
+                    elif params["visible"]:
+                        self.dirty_slots.add(slot)
                 elif params["slot"] == "right_panel":
                     if self.right_panel_visible != params["visible"]:
                         self.right_panel_visible = params["visible"]

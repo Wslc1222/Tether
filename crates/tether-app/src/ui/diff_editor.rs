@@ -1,0 +1,933 @@
+//! 声明式 Diff 编辑器。占位行只参与布局，不进入编辑、复制和保存的文本。
+use std::{
+    ops::Range,
+    path::Path,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{
+    base::h_flex,
+    component::input::{
+        Editor, EditorState, GutterDecoration, GutterDecorationCollection, InputEvent,
+        LineDecoration, LineDecorationCollection, LineDecorationProvider, RangeDecoration,
+        RangeDecorationCollection, RangeDecorationStyle, Spacer, SpacerProvider,
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+use serde_json::{json, Value};
+use similar::{ChangeTag, DiffTag, TextDiff};
+use tether_plugins::{DiffEditor, DiffEditorMode, DiffEditorSyncMode};
+
+use super::palette::Palette;
+
+actions!(tether, [SaveDiff]);
+
+pub(super) struct DiffAction {
+    pub id: String,
+    pub payload: Value,
+}
+
+#[derive(Default)]
+struct Marks {
+    lines: Vec<usize>,
+    words: Vec<Range<usize>>,
+    bars: Vec<Range<usize>>,
+}
+
+#[derive(Default)]
+struct Changes {
+    sides: [Marks; 2],
+    deletions: Vec<usize>,
+    pairs: Vec<[Option<usize>; 2]>,
+}
+
+impl Changes {
+    fn between(original: &str, modified: &str) -> Self {
+        // 行级和词级共用一次后台计算预算，大块替换只标记整行。
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let mut config = TextDiff::configure();
+        config.deadline(deadline);
+        let diff = config.diff_lines(original, modified);
+        let inline = diff
+            .ops()
+            .iter()
+            .filter(|op| op.tag() != DiffTag::Equal)
+            .map(|op| op.old_range().len().max(op.new_range().len()))
+            .sum::<usize>()
+            <= 512;
+        let lines = [diff.old_slices(), diff.new_slices()];
+        let mut changes = Self::default();
+        let mut offsets = [0, 0];
+        for op in diff.ops() {
+            let ranges = [op.old_range(), op.new_range()];
+            let starts = offsets;
+            let changed = op.tag() != DiffTag::Equal;
+            for i in 0..ranges[0].len().max(ranges[1].len()) {
+                let pair = ranges.each_ref().map(|range| range.clone().nth(i));
+                changes.pairs.push(pair);
+                if changed && i == ranges[1].len() {
+                    changes.deletions.push(offsets[1]);
+                }
+                if inline && changed && Instant::now() < deadline {
+                    if let [Some(a), Some(b)] = pair {
+                        let words = config.diff_unicode_words(
+                            lines[0][a].trim_end_matches(['\r', '\n']),
+                            lines[1][b].trim_end_matches(['\r', '\n']),
+                        );
+                        let mut at = offsets;
+                        for word in words.iter_all_changes() {
+                            let len = word.value().len();
+                            let side = match word.tag() {
+                                ChangeTag::Equal => {
+                                    at[0] += len;
+                                    at[1] += len;
+                                    continue;
+                                }
+                                ChangeTag::Insert => 1,
+                                ChangeTag::Delete => 0,
+                            };
+                            changes.sides[side].words.push(at[side]..at[side] + len);
+                            at[side] += len;
+                        }
+                    }
+                }
+                for (side, row) in pair.into_iter().enumerate() {
+                    if let Some(row) = row {
+                        offsets[side] += lines[side][row].len();
+                        if changed {
+                            changes.sides[side].lines.push(row);
+                        }
+                    }
+                }
+            }
+            if changed {
+                for (side, marks) in changes.sides.iter_mut().enumerate() {
+                    if offsets[side] > starts[side] {
+                        marks.bars.push(starts[side]..offsets[side]);
+                    }
+                }
+            }
+        }
+        changes
+    }
+}
+
+struct Bands {
+    changes: Rc<Changes>,
+    side: usize,
+    background: Hsla,
+}
+
+impl LineDecorationProvider for Bands {
+    fn line_decorations(&self, rows: Range<usize>, _: &App) -> Vec<LineDecoration> {
+        let marked = &self.changes.sides[self.side].lines;
+        let start = marked.partition_point(|row| *row < rows.start);
+        marked[start..]
+            .iter()
+            .take_while(|row| **row < rows.end)
+            .map(|&row| LineDecoration::new(row).with_background(self.background))
+            .collect()
+    }
+}
+
+struct Alignment {
+    editors: [WeakEntity<EditorState>; 2],
+    changes: Rc<Changes>,
+    side: usize,
+    wrap: bool,
+}
+
+impl SpacerProvider for Alignment {
+    fn spacers(&self, lines: Range<usize>, cx: &App) -> Vec<Spacer> {
+        let [Some(left), Some(right)] = self.editors.each_ref().map(WeakEntity::upgrade) else {
+            return vec![];
+        };
+        let maps = [left.read(cx).display_map(), right.read(cx).display_map()];
+        let mut spaces = Vec::new();
+        let mut next = 0;
+        let mut gap = 0;
+        let color = Palette::current(cx).text_secondary.opacity(0.07);
+        for pair in &self.changes.pairs {
+            if let Some(line) = pair[self.side] {
+                if gap > 0 && lines.contains(&line) {
+                    spaces.push(Spacer::above(line, gap).with_background(color));
+                }
+                gap = 0;
+                next = line + 1;
+            }
+            let height = |side: usize| {
+                pair[side].map_or(0, |row| {
+                    if self.wrap && row < maps[side].buffer_line_count() {
+                        maps[side]
+                            .visible_wrap_row_count_for_buffer_line(row)
+                            .max(1)
+                    } else {
+                        1
+                    }
+                })
+            };
+            gap += height(1 - self.side).saturating_sub(height(self.side));
+        }
+        if gap > 0 {
+            if lines.contains(&next) {
+                spaces.push(Spacer::above(next, gap).with_background(color));
+            } else if next > 0 && lines.contains(&(next - 1)) {
+                spaces.push(Spacer::below(next - 1, gap).with_background(color));
+            }
+        }
+        spaces
+    }
+}
+
+struct Pane {
+    state: Entity<EditorState>,
+    lines: LineDecorationCollection,
+    bars: GutterDecorationCollection,
+    words: RangeDecorationCollection,
+    scroll_y: f64,
+}
+
+pub(super) struct DiffView {
+    spec: DiffEditor,
+    panes: [Pane; 2],
+    dirty: bool,
+    width: Pixels,
+    dark: bool,
+    saved_baseline: String,
+    generation: u64,
+    calculation: Option<Task<()>>,
+    changes: Rc<Changes>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<DiffAction> for DiffView {}
+
+fn language(spec: &DiffEditor) -> String {
+    if let Some(name) = &spec.language {
+        return name.clone();
+    }
+    let path = Path::new(&spec.path);
+    let extension = path
+        .extension()
+        .or_else(|| path.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "rs" => "rust",
+        "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "ts" | "mts" | "cts" => "typescript",
+        "py" => "python",
+        "rb" => "ruby",
+        "sh" | "zsh" => "bash",
+        "md" | "mdx" => "markdown",
+        "yml" => "yaml",
+        "h" => "c",
+        "cc" | "hpp" | "cxx" => "cpp",
+        "cs" => "csharp",
+        "kt" => "kotlin",
+        "htm" => "html",
+        "txt" => "text",
+        _ => return extension,
+    }
+    .to_owned()
+}
+
+impl DiffView {
+    pub(super) fn new(spec: &DiffEditor, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let language = language(spec);
+        let changes = Rc::new(Changes::default());
+        let panes = [0, 1].map(|side| {
+            let value = [&spec.original, &spec.modified][side];
+            let state = cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language(language.clone())
+                    .line_number(true)
+                    .folding(false)
+                    .soft_wrap(spec.soft_wrap)
+                    .scroll_bounce(false)
+                    .gutter_decorations_width(px(3.))
+                    .default_value(value.clone())
+            });
+            let (lines, bars, words) = state.update(cx, |state, cx| {
+                (
+                    state.create_line_decorations_collection(
+                        Rc::new(Bands {
+                            changes: changes.clone(),
+                            side,
+                            background: transparent_black(),
+                        }),
+                        cx,
+                    ),
+                    state.create_gutter_decorations_collection(vec![], cx),
+                    state.create_range_decorations_collection(vec![], cx),
+                )
+            });
+            Pane {
+                state,
+                lines,
+                bars,
+                words,
+                scroll_y: 0.,
+            }
+        });
+        let mut subscriptions =
+            vec![
+                cx.subscribe(&panes[1].state, |view, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        view.report_dirty(false, cx);
+                        view.recompute(Duration::from_millis(100), cx);
+                    }
+                }),
+            ];
+        for (side, pane) in panes.iter().enumerate() {
+            subscriptions.push(cx.observe(&pane.state, move |view, _, cx| {
+                view.sync_scroll(side, cx);
+            }));
+        }
+        let mut view = Self {
+            spec: spec.clone(),
+            panes,
+            dirty: false,
+            width: px(0.),
+            dark: Palette::current(cx).is_dark,
+            saved_baseline: spec.modified.clone(),
+            generation: 0,
+            calculation: None,
+            changes,
+            _subscriptions: subscriptions,
+        };
+        view.recompute(Duration::ZERO, cx);
+        view
+    }
+
+    pub(super) fn value(&self, cx: &App) -> SharedString {
+        self.panes[1].state.read(cx).value()
+    }
+
+    fn report_dirty(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+        let dirty = self.panes[1].state.read(cx).text() != &self.saved_baseline;
+        if confirmed || dirty != self.dirty {
+            self.dirty = dirty;
+            if let Some(id) = &self.spec.change_action_id {
+                self.dispatch(id, "dirty", json!(dirty), cx);
+            }
+        }
+    }
+
+    fn recompute(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
+        // Rope 快照可共享底层文本，转字符串、分行与比对都留给后台。
+        let [before, after] = self
+            .panes
+            .each_ref()
+            .map(|pane| pane.state.read(cx).text().clone());
+        let executor = cx.background_executor().clone();
+        let timer = (!delay.is_zero()).then(|| executor.timer(delay));
+        self.calculation = Some(cx.spawn(async move |view, cx| {
+            if let Some(timer) = timer {
+                timer.await;
+            }
+            let changes = executor
+                .spawn(async move { Changes::between(&before.to_string(), &after.to_string()) })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                if view.generation == generation {
+                    view.changes = Rc::new(changes);
+                    view.decorate(cx);
+                }
+            });
+        }));
+    }
+
+    fn sync_scroll(&mut self, side: usize, cx: &mut Context<Self>) {
+        let y = self.panes[side].state.read(cx).scroll_y_f64();
+        if self.panes[side].scroll_y == y {
+            return;
+        }
+        self.panes[side].scroll_y = y;
+        let peer = &self.panes[1 - side].state;
+        if self.split() && peer.read(cx).scroll_y_f64() != y {
+            peer.update(cx, |state, cx| state.set_scroll_y_f64(y, cx));
+        }
+    }
+
+    fn deleted(&self) -> bool {
+        self.spec.mode == Some(DiffEditorMode::Unified)
+            && self.spec.read_only
+            && self.saved_baseline.is_empty()
+            && !self.spec.original.is_empty()
+    }
+
+    fn split(&self) -> bool {
+        self.spec.mode.unwrap_or_default() == DiffEditorMode::Split
+    }
+
+    pub(super) fn sync(&mut self, spec: &DiffEditor, window: &mut Window, cx: &mut Context<Self>) {
+        let dark = Palette::current(cx).is_dark;
+        if self.spec == *spec && self.dark == dark {
+            return;
+        }
+        // 两个槽位的声明树独立缓存，切回旧槽位只能采用它的布局。
+        let stale = matches!((spec.revision, self.spec.revision), (Some(next), Some(current)) if next < current);
+        let same_path = self.spec.path == spec.path;
+        let confirmed = same_path
+            && spec.sync_mode == DiffEditorSyncMode::SaveAck
+            && spec.revision > self.spec.revision;
+        let reset = !stale && !confirmed && (!same_path || self.spec.revision != spec.revision);
+        if reset || confirmed {
+            self.saved_baseline.clone_from(&spec.modified);
+        }
+        if reset {
+            self.dirty = false;
+        }
+        let baseline_changed = !stale && self.spec.original != spec.original;
+        let work_y = self.panes[1].state.read(cx).scroll_y_f64();
+        let realign = !reset
+            && (baseline_changed || !self.split())
+            && spec.mode.unwrap_or_default() == DiffEditorMode::Split;
+        let wrap_changed = self.spec.soft_wrap != spec.soft_wrap;
+        let update_language = !stale && (self.spec.language != spec.language || !same_path);
+        let repaint = reset
+            || baseline_changed
+            || wrap_changed
+            || self.dark != dark
+            || self.spec.mode != spec.mode
+            || (!stale && self.spec.read_only != spec.read_only);
+        for (side, pane) in self.panes.iter_mut().enumerate() {
+            let replace = reset || (side == 0 && baseline_changed);
+            if replace || wrap_changed || update_language {
+                pane.state.update(cx, |state, cx| {
+                    if replace {
+                        let value = if side == 0 {
+                            &spec.original
+                        } else {
+                            &spec.modified
+                        };
+                        if reset {
+                            state.set_value(value.clone(), window, cx);
+                        } else {
+                            // 同一文档的原文更新仅影响左侧只读编辑器。
+                            state.replace_all(value.clone(), window, cx);
+                        }
+                        // 原文重载归零时不能反向带动工作副本滚回顶部。
+                        pane.scroll_y = state.scroll_y_f64();
+                    }
+                    if wrap_changed {
+                        state.set_soft_wrap(spec.soft_wrap, window, cx);
+                    }
+                    if update_language {
+                        state.set_highlighter(language(spec), cx);
+                    }
+                });
+            }
+        }
+        if realign {
+            self.panes[0]
+                .state
+                .update(cx, |state, cx| state.set_scroll_y_f64(work_y, cx));
+        }
+        if stale {
+            self.spec.mode = spec.mode;
+            self.spec.soft_wrap = spec.soft_wrap;
+            self.spec.grow = spec.grow;
+        } else {
+            self.spec = spec.clone();
+        }
+        self.dark = dark;
+        if confirmed {
+            self.report_dirty(true, cx);
+        }
+        if reset {
+            self.changes = Rc::new(Changes::default());
+        }
+        if reset || baseline_changed {
+            self.recompute(Duration::ZERO, cx);
+        }
+        if repaint {
+            self.decorate(cx);
+        }
+    }
+
+    fn decorate(&self, cx: &mut Context<Self>) {
+        let palette = Palette::current(cx);
+        let colors = [palette.status_error, palette.status_ok];
+        let editors = self.panes.each_ref().map(|pane| pane.state.downgrade());
+        for (side, marks) in self.changes.sides.iter().enumerate() {
+            let pane = &self.panes[side];
+            let color = colors[side];
+            pane.lines.set_provider(
+                Rc::new(Bands {
+                    changes: self.changes.clone(),
+                    side,
+                    background: color.opacity(if self.dark { 0.16 } else { 0.11 }),
+                }),
+                cx,
+            );
+            let mut bars: Vec<_> = marks
+                .bars
+                .iter()
+                .cloned()
+                .map(|range| GutterDecoration::new(range).with_color(color))
+                .collect();
+            if side == 1 && !self.split() {
+                bars.extend(
+                    self.changes
+                        .deletions
+                        .iter()
+                        .map(|&at| GutterDecoration::new(at..at).with_color(colors[0])),
+                );
+            }
+            pane.bars.set(bars, cx);
+            pane.words.set(
+                marks
+                    .words
+                    .iter()
+                    .cloned()
+                    .map(|range| {
+                        RangeDecoration::new(range)
+                            .with_style(RangeDecorationStyle::Fill)
+                            .with_color(color.opacity(0.28))
+                    })
+                    .collect(),
+                cx,
+            );
+            let provider = self.split().then(|| {
+                Rc::new(Alignment {
+                    editors: editors.clone(),
+                    changes: self.changes.clone(),
+                    side,
+                    wrap: self.spec.soft_wrap,
+                }) as Rc<dyn SpacerProvider>
+            });
+            pane.state
+                .update(cx, |state, cx| state.set_spacer_provider(provider, cx));
+        }
+        cx.notify();
+    }
+
+    fn dispatch(&self, id: &str, field: &str, value: Value, cx: &mut Context<Self>) {
+        let mut payload = self
+            .spec
+            .payload
+            .as_ref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        payload.insert("path".into(), json!(self.spec.path));
+        payload.insert("revision".into(), json!(self.spec.revision));
+        payload.insert(field.into(), value);
+        cx.emit(DiffAction {
+            id: id.to_owned(),
+            payload: Value::Object(payload),
+        });
+    }
+}
+
+impl Render for DiffView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let split = self.split();
+        let deleted = self.deleted();
+        let pane = |side: usize| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .debug_selector(move || {
+                    if side == 0 {
+                        "diff-original".into()
+                    } else {
+                        "diff-modified".into()
+                    }
+                })
+                .child(
+                    Editor::new(&self.panes[side].state)
+                        .bordered(false)
+                        .appearance(false)
+                        .readonly(side == 0 || self.spec.read_only)
+                        .h_full(),
+                )
+        };
+        let mut row = h_flex().size_full().min_h_0().overflow_hidden();
+        if split || deleted {
+            row = row.child(pane(0));
+        }
+        if split {
+            row = row.child(
+                div()
+                    .w(px(1.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(Palette::current(cx).hairline),
+            );
+            // 键盘跟随光标、延迟偏移在布局中才生效，GPUI 绘制期间不会再次触发 observe。
+            let view = cx.weak_entity();
+            row = row.relative().child(
+                canvas(
+                    move |bounds, _, cx| {
+                        cx.defer(move |cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                for side in 0..2 {
+                                    view.sync_scroll(side, cx);
+                                }
+                                if view.spec.soft_wrap && view.width != bounds.size.width {
+                                    view.width = bounds.size.width;
+                                    view.panes[0]
+                                        .state
+                                        .update(cx, |state, cx| state.refresh_spacers(cx));
+                                }
+                            });
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+        if !deleted {
+            row = row.child(pane(1).when(
+                !self.spec.read_only && self.spec.save_action_id.is_some(),
+                |el| {
+                    el.key_context("EditableDiff").on_action(cx.listener(
+                        |view, _: &SaveDiff, _, cx| {
+                            if let Some(id) = &view.spec.save_action_id {
+                                view.dispatch(id, "content", json!(view.value(cx).as_ref()), cx);
+                            }
+                        },
+                    ))
+                },
+            ));
+        }
+        row
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        json, px, size, Changes, DiffEditor, DiffEditorMode, DiffView, TestAppContext,
+        VisualTestContext,
+    };
+
+    #[test]
+    fn changed_words_use_full_utf8_offsets_and_deleted_rows_use_boundaries() {
+        let old = "起点\nlet x = 10;\n删除\n保留\n";
+        let new = "起点\nlet x = 20;\n保留\n新增\n";
+        let diff = Changes::between(old, new);
+        assert_eq!(diff.sides[0].lines, [1, 2]);
+        assert_eq!(diff.sides[1].lines, [1, 3]);
+        assert_eq!(&old[diff.sides[0].words[0].clone()], "10");
+        assert_eq!(&new[diff.sides[1].words[0].clone()], "20");
+        assert_eq!(diff.deletions, [new.find("保留").unwrap()]);
+        assert_eq!(diff.pairs[2], [Some(2), None]);
+        assert_eq!(diff.pairs[4], [None, Some(3)]);
+    }
+
+    #[gpui_kit::test]
+    fn diff_modes_keep_edits_and_align_both_directions(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let tail = (0..100).map(|i| format!("// {i}\n")).collect::<String>();
+        let mut spec: DiffEditor = serde_json::from_value(json!({
+            "path":"demo.rs","original":format!("a\nb\nc\n{tail}"),
+            "modified":format!("a\nc\nd\n{tail}"),"revision":1
+        }))
+        .unwrap();
+        let handle = cx.open_window(size(px(820.), px(400.)), |window, cx| {
+            DiffView::new(&spec, window, cx)
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        let draw =
+            |visual: &mut VisualTestContext| visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        draw(&mut visual);
+        let [left, right] = handle
+            .update(&mut visual, |view, _, cx| {
+                let [left, right] = view.panes.each_ref().map(|pane| pane.state.clone());
+                assert!(left.read(cx).context_menu_capabilities().is_readonly());
+                assert!(left.read(cx).display_map().is_spacer_row(3));
+                assert!(right.read(cx).display_map().is_spacer_row(1));
+                assert_eq!(right.read(cx).language_name().as_ref(), "rust");
+                [left, right]
+            })
+            .unwrap();
+        for (src, dst, y) in [(&left, &right, -120.), (&right, &left, -260.)] {
+            visual.update(|_, cx| src.update(cx, |state, cx| state.set_scroll_y_f64(y, cx)));
+            for _ in 0..3 {
+                draw(&mut visual);
+            }
+            visual.update(|_, cx| assert_eq!(dst.read(cx).scroll_y_f64(), y));
+        }
+        spec.mode = Some(DiffEditorMode::Unified);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.sync(&spec, window, cx);
+                assert!(view.panes[1].bars.get_ranges(cx).contains(&(2..2)));
+                right.update(cx, |state, cx| state.focus(window, cx));
+            })
+            .unwrap();
+        draw(&mut visual);
+        assert!(visual.debug_bounds("diff-original").is_none());
+        visual.update(|_, cx| right.update(cx, |state, cx| state.set_scroll_y_f64(-420., cx)));
+        draw(&mut visual);
+        spec.mode = Some(DiffEditorMode::Split);
+        handle
+            .update(&mut visual, |view, window, cx| view.sync(&spec, window, cx))
+            .unwrap();
+        draw(&mut visual);
+        visual.update(|_, cx| assert_eq!(left.read(cx).scroll_y_f64(), -420.));
+        spec.mode = Some(DiffEditorMode::Unified);
+        handle
+            .update(&mut visual, |view, window, cx| view.sync(&spec, window, cx))
+            .unwrap();
+        draw(&mut visual);
+        visual.simulate_keystrokes("cmd-a");
+        visual.simulate_input("edited");
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(120));
+        visual.run_until_parked();
+        spec.modified = "echo".into();
+        handle
+            .update(&mut visual, |view, window, cx| {
+                assert!(view.dirty);
+                assert_eq!(view.panes[1].words.get_ranges(cx), vec![0.."edited".len()]);
+                let cursor = right.read(cx).cursor();
+                view.sync(&spec, window, cx);
+                assert_eq!(right.read(cx).value().as_ref(), "edited");
+                assert_eq!(right.read(cx).cursor(), cursor);
+                spec.mode = Some(DiffEditorMode::Split);
+                view.sync(&spec, window, cx);
+                assert!(!view.panes[1]
+                    .bars
+                    .get_ranges(cx)
+                    .iter()
+                    .any(|range| range.is_empty()));
+                assert_eq!(right.read(cx).value().as_ref(), "edited");
+                spec.mode = Some(DiffEditorMode::Unified);
+                spec.revision = Some(2);
+                view.sync(&spec, window, cx);
+                assert_eq!(right.read(cx).value().as_ref(), "echo");
+                spec.path = "deleted.py".into();
+                spec.read_only = true;
+                spec.modified.clear();
+                view.sync(&spec, window, cx);
+                assert_eq!(left.read(cx).value().as_ref(), spec.original);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, _, cx| {
+                assert_eq!(
+                    view.panes[0].bars.get_ranges(cx),
+                    vec![0..spec.original.len()]
+                );
+            })
+            .unwrap();
+        draw(&mut visual);
+        assert!(visual.debug_bounds("diff-original").is_some());
+        assert!(visual.debug_bounds("diff-modified").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn save_echo_preserves_typing_cursor_scroll_and_undo(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+        cx.update(gpui_kit::init);
+        cx.update(crate::ui::bind_diff_keys);
+        let text = "line\n".repeat(100);
+        let mut spec: DiffEditor = serde_json::from_value(json!({
+            "path":"test.txt", "original":text, "modified":text, "revision":1,
+            "save_action_id":"save", "change_action_id":"change"
+        }))
+        .unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let handle = cx.open_window(size(px(820.), px(400.)), |window, cx| {
+            let view = DiffView::new(&spec, window, cx);
+            let events = events.clone();
+            cx.subscribe_self(move |_, action: &super::DiffAction, _| {
+                events
+                    .borrow_mut()
+                    .push((action.id.clone(), action.payload.clone()));
+            })
+            .detach();
+            view
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        let draw =
+            |visual: &mut VisualTestContext| visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        let right = handle
+            .update(&mut visual, |view, window, cx| {
+                let right = view.panes[1].state.clone();
+                right.update(cx, |state, cx| state.focus(window, cx));
+                right
+            })
+            .unwrap();
+        draw(&mut visual);
+        visual.simulate_input("x");
+        // 不推进测试时钟。首次输入、撤销和重做必须立即翻转 dirty。
+        visual.simulate_keystrokes("cmd-z");
+        visual.simulate_keystrokes("cmd-shift-z");
+        assert_eq!(
+            events
+                .borrow()
+                .iter()
+                .map(|(_, p)| p["dirty"].as_bool())
+                .collect::<Vec<_>>(),
+            [Some(true), Some(false), Some(true)]
+        );
+        visual.simulate_keystrokes("cmd-s cmd-s");
+        assert_eq!(events.borrow()[3].0, "save");
+        assert_eq!(events.borrow()[4].1["content"], format!("x{text}"));
+        visual.simulate_input("y");
+        draw(&mut visual);
+        visual.update(|_, cx| right.update(cx, |state, cx| state.set_scroll_y_f64(-200., cx)));
+        draw(&mut visual);
+        draw(&mut visual);
+        let mut stale = spec.clone();
+        stale.mode = Some(DiffEditorMode::Unified);
+        stale.path = "old.py".into();
+        stale.original = "old".into();
+        stale.modified = "wrong".into();
+        stale.read_only = true;
+        stale.sync_mode = super::DiffEditorSyncMode::Reset;
+        spec.sync_mode = super::DiffEditorSyncMode::SaveAck;
+        spec.payload = Some(json!({"workspace":"current","dirty":false,"revision":1}));
+        spec.modified = format!("x{text}");
+        spec.original = spec.modified.clone();
+        for revision in [2, 3] {
+            spec.revision = Some(revision);
+            let before = events.borrow().len();
+            handle
+                .update(&mut visual, |view, window, cx| {
+                    view.sync(&spec, window, cx);
+                    view.sync(&spec, window, cx);
+                    assert_eq!(view.spec.revision, Some(revision));
+                    assert_eq!(view.saved_baseline, spec.modified);
+                    assert_eq!(view.panes[0].state.read(cx).value().as_ref(), spec.original);
+                    assert!(view.dirty);
+                })
+                .unwrap();
+            visual.run_until_parked();
+            draw(&mut visual);
+            draw(&mut visual);
+            visual.update(|_, cx| {
+                assert_eq!(right.read(cx).value().as_ref(), format!("xy{text}"));
+                assert_eq!(right.read(cx).cursor(), 2);
+                assert_eq!(right.read(cx).scroll_y_f64(), -200.);
+            });
+            assert_eq!(events.borrow().len(), before + 1);
+            assert_eq!(
+                events.borrow().last().unwrap().1,
+                json!({"workspace":"current","path":"test.txt","revision":revision,"dirty":true})
+            );
+        }
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.sync(&stale, window, cx);
+                assert!(!view.split());
+                assert!(!view.spec.read_only);
+                assert_eq!(view.spec.path, spec.path);
+                assert_eq!(view.spec.revision, spec.revision);
+                assert_eq!(view.spec.original, spec.original);
+                assert_eq!(view.spec.modified, spec.modified);
+                assert_eq!(view.spec.payload, spec.payload);
+                assert_eq!(view.saved_baseline, spec.modified);
+                assert!(view.dirty);
+                assert_eq!(right.read(cx).cursor(), 2);
+                assert_eq!(right.read(cx).value().as_ref(), format!("xy{text}"));
+            })
+            .unwrap();
+        // 按钮保存没有对应的 Cmd+S，也必须确认并立即报告干净状态。
+        let before = events.borrow().len();
+        spec.revision = Some(4);
+        spec.modified = format!("xy{text}");
+        handle
+            .update(&mut visual, |view, window, cx| view.sync(&spec, window, cx))
+            .unwrap();
+        assert_eq!(events.borrow().len(), before + 1);
+        assert_eq!(
+            events.borrow().last().unwrap().1,
+            json!({"workspace":"current","path":"test.txt","revision":4,"dirty":false})
+        );
+        visual.simulate_keystrokes("cmd-z");
+        visual.update(|_, cx| assert_ne!(right.read(cx).value().as_ref(), spec.modified));
+        assert_eq!(events.borrow().last().unwrap().1["dirty"], true);
+        visual.simulate_keystrokes("cmd-s");
+        // 保存失败后继续输入。显式重载的正文恰好等于失败请求，也必须丢弃后续草稿。
+        spec.modified = events.borrow().last().unwrap().1["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        visual.simulate_input("z");
+        spec.revision = Some(5);
+        spec.sync_mode = super::DiffEditorSyncMode::Reset;
+        handle
+            .update(&mut visual, |view, window, cx| {
+                assert_ne!(right.read(cx).value().as_ref(), spec.modified);
+                view.sync(&spec, window, cx);
+                assert!(!view.dirty);
+                assert_eq!(right.read(cx).value().as_ref(), spec.modified);
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn large_replacements_are_async_and_presentation_reuses_the_result(cx: &mut TestAppContext) {
+        use gpui_kit::component::{Theme, ThemeMode};
+        use std::rc::Rc;
+        cx.update(gpui_kit::init);
+        let mut spec: DiffEditor = serde_json::from_value(json!({
+            "path":"large.txt", "original":"before\n".repeat(20_000),
+            "modified":"after\n".repeat(20_000),"revision":0
+        }))
+        .unwrap();
+        let handle = cx.open_window(size(px(960.), px(400.)), |window, cx| {
+            let view = DiffView::new(&spec, window, cx);
+            assert!(view.changes.pairs.is_empty());
+            view
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, window, cx| {
+                let computed = view.changes.clone();
+                let generation = view.generation;
+                for side in &computed.sides {
+                    assert_eq!(side.lines.len(), 20_000);
+                    assert!(side.words.is_empty());
+                }
+                spec.mode = Some(DiffEditorMode::Unified);
+                view.sync(&spec, window, cx);
+                let mode = if view.dark {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                };
+                Theme::change(mode, None, cx);
+                view.sync(&spec, window, cx);
+                assert!(Rc::ptr_eq(&computed, &view.changes));
+                assert_eq!(generation, view.generation);
+                spec.original = "one\ntwo\n".into();
+                spec.modified = "one\n".into();
+                spec.revision = Some(1);
+                view.sync(&spec, window, cx);
+                assert!(view.changes.pairs.is_empty());
+                spec.modified = spec.original.clone();
+                spec.revision = Some(2);
+                view.sync(&spec, window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, _, _| {
+                assert_eq!(view.changes.pairs.len(), 2);
+                assert!(view.changes.sides[0].lines.is_empty());
+            })
+            .unwrap();
+    }
+}

@@ -7,6 +7,7 @@ use tether_brains::BrainDescriptor;
 use tether_core::FollowUpMode;
 
 use crate::notifications::{NotificationAction, NotificationManager, WebNotificationEvent};
+use crate::test_support::painted_bounds;
 
 use super::{
     bridge::BridgeState,
@@ -339,12 +340,14 @@ fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAp
             window.draw(cx).clear(cx);
             let bounds = badge.scale(window.scale_factor());
             let color = Hsla::from(rgb(color));
-            assert!(window.painted_quads().iter().any(|quad| {
-                quad.bounds == bounds
-                    && quad.background == color.into()
-                    && quad.content_mask.bounds.contains(&bounds.origin)
-                    && quad.content_mask.bounds.contains(&bounds.bottom_right())
-            }));
+            assert_eq!(
+                painted_bounds(
+                    window.painted_quads().iter().filter(|quad| {
+                        quad.bounds == bounds && quad.background == color.into()
+                    })
+                ),
+                Some(bounds)
+            );
         });
     }
     visual.simulate_click(badge.center(), Default::default());

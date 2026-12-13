@@ -75,7 +75,7 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 - **生命周期**。启动期加载已启用的 `startup` 插件并注册大脑描述符。`on_demand` 插件在动作或富内容请求时按需启动。ZIP 导入完成后默认为停用，启停选择持久化，重启生效。
 - **数据与控制**。子进程以当前用户身份运行，stdin/stdout 交换 v3 Request、Response、Event 三种 NDJSON 帧。初始化快照包含工作区、工作区分组、会话、执行器和账号。`RuntimeEvent` 按主题推送，流式事件需订阅 `session_events` 或 `*`。
 - **扩展边界**。插件执行器映射到 `AgentRunner` 的动态探测、命令发现、轮次、插话、取消、问答、审批、额度及终端接管。MCP 工具和资源可面向大脑与执行器注册。`HostBridge` 接收清单中的大脑描述符，转发大脑调用和桌面操作。
-- **设置与呈现**。托管表单由清单描述，普通值写入配置文件，密钥交给密钥存储。七个槽位复用 43 个 GPUI 原语，支持整树渲染和按 key 更新。插件还可提供会话标签、轮次注释、角标与富内容节点。
+- **设置与呈现**。托管表单由清单描述，普通值写入配置文件，密钥交给密钥存储。8 个槽位复用 44 个 GPUI 原语，支持整树渲染和按 key 更新。插件还可提供会话标签、轮次注释、角标与富内容节点。
 - **主视图 WebView 扩展**。默认使用路线 1 的声明式 UI。插件以 `[webview]` 声明本地 HTML 入口后，WebView 独占 `main_view`，其他槽位继续使用声明式 UI。纯前端插件可省略子进程入口。WebView 和子进程复用 v3 初始化载荷及公共 RPC，各自维护主题订阅，混合插件可用 `webview.post_message` 双向通信。
 
 | 入口或槽位 | 界面落点 |
@@ -84,7 +84,8 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 | `main_header` | 插件主区顶部的声明式通栏，跨越停靠浮卡和主内容。 |
 | `entries.header_actions`、`popover` | 会话顶栏动作或浮卡入口。 |
 | `entries.composer_footer` | 输入框下方的状态胶囊。 |
-| `right_panel` | 窗口右侧可收起的插件面板。 |
+| `command_tab` | 指挥台内可关闭的插件标签页，激活时占用会话主区。 |
+| `right_panel` | 窗口右侧可收起、拖拽调宽的插件面板。 |
 | `settings_section` | 插件托管设置表单下方的自定义视图。 |
 | `modal` | 由 `ui.set_modal` 控制的居中弹窗，支持可滚动内容与叠加确认框。 |
 
@@ -120,7 +121,7 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 
 - **最左导航栏**。顶部三个固定槽默认依次放置「指挥台」「大脑网页」「插件」，可拖拽重排并持久化。底部「设置」固定。「大脑桥接」位于设置页内。
 - **左侧次级侧栏**。位于最左导航栏与主区之间。指挥台使用按工作区分组的会话列表，大脑网页可收起列表。设置页在这里呈现设置分区导航，主区呈现选中的设置内容。插件主区使用 `main_view`；`sidebar_mode = "plugin"` 时次级侧栏显示 `left_sidebar`，`sessions` 保留会话列表，`none` 收起。省略该字段时按清单是否声明 `left_sidebar` 选择插件侧栏或会话列表。
-- **主区**。指挥台包含会话顶栏、消息时间线和输入框，时间线左侧的轮次缩略条与滚动联动，点击可定位轮次并按需展开分页历史。大脑网页使用单行工具栏，提供大脑切换、前进后退、刷新、在浏览器中打开等操作。可用的网页精简模式由描述符启用。
+- **主区**。指挥台包含会话顶栏、消息时间线和输入框，时间线左侧的轮次缩略条与滚动联动，点击可定位轮次并按需展开分页历史。插件可在顶栏打开辅助标签页，切回会话时恢复草稿和阅读位置，有未读消息时定位最新消息。大脑网页使用单行工具栏，提供大脑切换、前进后退、刷新、在浏览器中打开等操作。可用的网页精简模式由描述符启用。
 - **顶栏**。指挥台顶栏、大脑网页工具栏、最左导航栏顶边与右侧插件面板顶栏均使用 `CHROME_TOP = 40px`。插件页的工具栏和设置页的各区块位于各自的滚动内容中。
 - **右侧插件面板**。默认收起，可从「插件」页展开。进入大脑网页时自动隐藏。
 
@@ -128,7 +129,7 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 
 | 对应模块 | 参考项目或依赖 | 采用方式 |
 | --- | --- | --- |
-| `tether-app` 原生 UI | [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)（原 `gpui-component`） | 直接依赖 `gpui-kit = "=0.10.0"`，提供 GPUI 与通用 UI 组件。测试使用同版本 `gpui-component` 的 `test-support`。 |
+| `tether-app` 原生 UI | [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)（原 `gpui-component`） | 直接依赖 `gpui-kit = "=0.13.0"` 并启用 `syntect`，提供 GPUI 与通用 UI 组件。测试使用同版本 `gpui-component` 的 `test-support`。 |
 | `tether-app` 对话区 | [labcoder/gpui-ai](https://github.com/labcoder/gpui-ai) | 参考流式正文、思考摘要、工具调用与输入框交互。 |
 | `tether-app` 与 `tether-plugins` | [bytesbay/pi-gpui](https://github.com/bytesbay/pi-gpui) | 参考分组会话侧栏、流式会话区和外部插件通信。 |
 | 多 Agent 与终端接管 | [zeronsh/zeron](https://github.com/zeronsh/zeron)、[iAmCorey/Wake](https://github.com/iAmCorey/Wake)、[penso/arbor](https://github.com/penso/arbor) | 参考多工作区会话状态、运行指示与在系统终端恢复会话的交互。 |

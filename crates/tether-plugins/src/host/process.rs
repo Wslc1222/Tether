@@ -1,4 +1,4 @@
-use super::{PluginChange, PluginState, PluginView, WebViewEvents, LOG_MESSAGE_BYTES};
+use super::{PluginChange, PluginState, PluginView, LOG_MESSAGE_BYTES};
 use crate::{
     bridge::HostBridge,
     core_rpc::dispatch_core,
@@ -71,7 +71,6 @@ impl PluginChild {
     pub(super) async fn supervise(
         mut self,
         dispatcher: RpcDispatcher,
-        webviews: Arc<WebViewEvents>,
         (init, inbox, rpc, runners, mcp): (
             RpcFrame,
             mpsc::Receiver<RpcFrame>,
@@ -111,9 +110,12 @@ impl PluginChild {
             (exit, write_error)
         };
         let view = dispatcher.view.clone();
+        let remote = dispatcher
+            .manifest
+            .remote_surface
+            .then(|| (dispatcher.host.clone(), dispatcher.manifest.id.clone()));
         let ctx = ProcessContext {
             dispatcher,
-            webviews,
             rpc: rpc.clone(),
             runners: runners.clone(),
             mcp: mcp.clone(),
@@ -125,6 +127,11 @@ impl PluginChild {
             drain_after_exit(&exited, read_stderr(stderr, &mut tail)),
         );
         rpc.close();
+        if let Some((host, id)) = remote {
+            if let Some(inner) = host.upgrade() {
+                super::PluginHost(inner).disconnect(&id, None);
+            }
+        }
         drop(mcp);
         drop(runners);
         if let Some(Err(error)) = stdout {
@@ -166,6 +173,8 @@ impl Drop for PluginChild {
 
 #[derive(Clone)]
 pub(super) struct RpcDispatcher {
+    pub(super) webview_origin: Option<super::remote::ActionOrigin>,
+    pub(super) host: std::sync::Weak<super::HostInner>,
     pub(super) manifest: Arc<PluginManifest>,
     pub(super) view: Arc<PluginView>,
     pub(super) runtime: Arc<TetherRuntime>,
@@ -176,7 +185,6 @@ pub(super) struct RpcDispatcher {
 #[derive(Clone)]
 struct ProcessContext {
     dispatcher: RpcDispatcher,
-    webviews: Arc<WebViewEvents>,
     rpc: Arc<RpcClient>,
     runners: Arc<RegisteredRunners>,
     mcp: Arc<RegisteredMcp>,
@@ -232,6 +240,54 @@ async fn read_stderr(mut stderr: ChildStderr, tail: &mut Vec<u8>) {
     }
 }
 
+// 超长行按块丢弃。只解析顶层请求头，避免为返回错误而缓存整条图片载荷。
+fn oversized_request_id(prefix: &[u8]) -> Option<RpcId> {
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+    struct Header<'a>(&'a mut Option<RpcId>);
+    impl<'de> Visitor<'de> for Header<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("RPC 请求头")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut id = None;
+            let mut method = false;
+            while let Some(field) = map.next_key::<String>()? {
+                match field.as_str() {
+                    "id" => id = Some(map.next_value()?),
+                    "method" => {
+                        map.next_value::<String>()?;
+                        method = true;
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                if method && id.is_some() {
+                    *self.0 = id;
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut id = None;
+    let _ = serde_json::Deserializer::from_slice(prefix).deserialize_map(Header(&mut id));
+    id
+}
+
+// 同一桥接进程按到达顺序完成所有权变更，避免断连回收早于先前已发出的挂载。
+fn ordered_surface_call(method: &str) -> bool {
+    matches!(
+        method,
+        "plugins.dispatch_action"
+            | "plugins.set_slot_visible"
+            | "plugins.webview_activate"
+            | "plugins.release_surface"
+            | "plugins.respond_dialog"
+    )
+}
+
 async fn read_stdout(stdout: ChildStdout, ctx: ProcessContext) -> io::Result<()> {
     let mut stdout = BufReader::new(stdout);
     let mut line = Vec::new();
@@ -250,6 +306,15 @@ async fn read_stdout(stdout: ChildStdout, ctx: ProcessContext) -> io::Result<()>
                 ctx.dispatcher
                     .view
                     .log("error", "插件 NDJSON 行超过 162 MiB");
+                if let Some(id) = oversized_request_id(&line) {
+                    let _ = ctx
+                        .rpc
+                        .send_frame(RpcFrame::err(
+                            id,
+                            RpcError::new("payload_too_large", "插件 NDJSON 行超过 162 MiB"),
+                        ))
+                        .await;
+                }
             }
             discarding = !line.ends_with(b"\n");
             line = Vec::new();
@@ -271,9 +336,23 @@ async fn read_stdout(stdout: ChildStdout, ctx: ProcessContext) -> io::Result<()>
             };
             if !matches!(
                 method,
-                "core.send_prompt" | "core.submit_follow_up" | "ui.render" | "ui.render_patch"
+                "core.send_prompt"
+                    | "core.submit_follow_up"
+                    | "ui.render"
+                    | "ui.render_patch"
+                    | "plugins.dispatch_action"
             ) {
-                ctx.dispatcher.view.log("error", "插件 NDJSON 行超过 2 MiB");
+                if let Ok(RpcFrame::Request { id, .. }) = frame {
+                    let _ = ctx
+                        .rpc
+                        .send_frame(RpcFrame::err(
+                            id,
+                            RpcError::new("payload_too_large", "插件 NDJSON 行超过 2 MiB"),
+                        ))
+                        .await;
+                } else {
+                    ctx.dispatcher.view.log("error", "插件 NDJSON 行超过 2 MiB");
+                }
                 continue;
             }
         }
@@ -289,22 +368,31 @@ async fn read_stdout(stdout: ChildStdout, ctx: ProcessContext) -> io::Result<()>
             Ok(RpcFrame::Event { event, params }) => {
                 if !ctx.stop.is_cancelled() {
                     let ctx = ctx.clone();
-                    tokio::spawn(async move {
+                    let ordered = ordered_surface_call(&event);
+                    let dispatch = async move {
                         if let Err(error) = handle_method(&ctx, &event, params).await {
                             ctx.dispatcher.view.log(
                                 "warning",
                                 format!("事件 {event} 处理失败：{}", error.message),
                             );
                         }
-                    });
+                    };
+                    if ordered {
+                        dispatch.await;
+                    } else {
+                        tokio::spawn(dispatch);
+                    }
                 }
             }
             Ok(RpcFrame::Request { id, method, params }) => {
                 if !ctx.stop.is_cancelled() {
-                    let ctx = ctx.clone();
-                    tokio::spawn(async move {
-                        dispatch_request(ctx, id, method, params).await;
-                    });
+                    let ordered = ordered_surface_call(&method);
+                    let dispatch = dispatch_request(ctx.clone(), id, method, params);
+                    if ordered {
+                        dispatch.await;
+                    } else {
+                        tokio::spawn(dispatch);
+                    }
                 }
             }
             Err(_) => ctx.dispatcher.view.log("error", "无效的插件 JSON-RPC 帧"),
@@ -343,10 +431,25 @@ async fn handle_method(
     params: Value,
 ) -> Result<Value, RpcError> {
     match method {
+        _ if method.starts_with("plugins.") => {
+            if !ctx.dispatcher.manifest.remote_surface {
+                return Err(RpcError::new("forbidden", "清单未声明 remote_surface"));
+            }
+            let host = ctx
+                .dispatcher
+                .host
+                .upgrade()
+                .ok_or_else(|| RpcError::unavailable("宿主已退出"))?;
+            super::PluginHost(host)
+                .remote_rpc(&ctx.dispatcher.manifest.id, &ctx.rpc, method, params)
+                .await
+        }
         // ---- 事件主题订阅 ----
         "events.subscribe" => {
             let SubscribeParams { topics } = parse(params)?;
-            ctx.dispatcher.view.data.lock().unwrap().topics = topics.clone();
+            let mut data = ctx.dispatcher.view.data.lock().unwrap();
+            data.topics = topics.clone();
+            ctx.dispatcher.view.webviews.subscribe_remote(&data);
             Ok(json!({ "topics": topics }))
         }
 
@@ -441,6 +544,16 @@ async fn handle_method(
             ctx.dispatcher
                 .view
                 .update(PluginChange::Render(p.slot), |data| {
+                    ctx.dispatcher
+                        .view
+                        .webviews
+                        .publish("plugins.view_updated", || {
+                            json!({
+                                "plugin_id": ctx.dispatcher.manifest.id,
+                                "slot": p.slot,
+                                "root": p.root
+                            })
+                        });
                     data.snapshot.views.insert(p.slot, p.root);
                 });
             Ok(json!({ "ok": true }))
@@ -465,8 +578,25 @@ async fn handle_method(
             ctx.dispatcher
                 .view
                 .update(PluginChange::Render(p.slot), |data| {
-                    if let Some(root) = data.snapshot.views.get_mut(&p.slot) {
-                        patched = root.patch_by_key(&p.key, p.node);
+                    if let Some(node) = data
+                        .snapshot
+                        .views
+                        .get_mut(&p.slot)
+                        .and_then(|root| root.find_by_key_mut(&p.key))
+                    {
+                        *node = p.node;
+                        patched = true;
+                        ctx.dispatcher
+                            .view
+                            .webviews
+                            .publish("plugins.view_patched", || {
+                                json!({
+                                    "plugin_id": ctx.dispatcher.manifest.id,
+                                    "slot": p.slot,
+                                    "key": p.key,
+                                    "node": node
+                                })
+                            });
                     }
                 });
             if patched {
@@ -483,7 +613,7 @@ async fn handle_method(
                 return Err(RpcError::invalid_params("插件未声明 webview"));
             }
             let payload = webview_message_payload(params)?;
-            let delivered = ctx.webviews.notify(
+            let delivered = ctx.dispatcher.view.webviews.notify(
                 Some(&ctx.dispatcher.manifest.id),
                 &[],
                 "webview.message",
@@ -619,6 +749,9 @@ pub(super) async fn dispatch_shared(
             }
             Ok(json!({ "ok": true }))
         }
+        "ui.set_command_tab" if !ctx.manifest.slots.contains(&PluginSlot::CommandTab) => {
+            Err(RpcError::new("forbidden", "插件未声明 command_tab 槽位"))
+        }
         "ui.set_right_panel" if !ctx.manifest.slots.contains(&PluginSlot::RightPanel) => {
             Err(RpcError::unavailable("插件未声明 right_panel 槽位"))
         }
@@ -646,13 +779,38 @@ pub(super) async fn dispatch_shared(
                     .ok_or_else(|| RpcError::invalid_params("未找到本插件对应的浮卡动作"))?;
                 params.action_id = Some(action.id.clone());
             }
-            ctx.bridge
-                .call_app(&ctx.manifest.id, method, json!(params))
-                .await
+            ctx.surface_event(method, "popover", json!(params)).await
         }
-        "ui.show_dialog" | "ui.pick_path" | "ui.set_right_panel" | "ui.set_modal" => {
-            ctx.bridge.call_app(&ctx.manifest.id, method, params).await
+        "ui.set_command_tab" | "ui.set_right_panel" | "ui.set_modal" | "app.toast" => {
+            if !params.is_object() {
+                return Err(RpcError::invalid_params("浮层参数必须为对象"));
+            }
+            let kind = match method {
+                "ui.set_command_tab" => {
+                    parse::<crate::ui::SetCommandTabParams>(params.clone())?;
+                    "command_tab"
+                }
+                "ui.set_right_panel" => {
+                    parse::<crate::ui::SetRightPanelParams>(params.clone())?;
+                    "right_panel"
+                }
+                "ui.set_modal" => {
+                    parse::<crate::ui::SetModalParams>(params.clone())?;
+                    "modal"
+                }
+                _ => {
+                    if !params["message"].is_string() {
+                        return Err(RpcError::invalid_params("缺少 message"));
+                    }
+                    "toast"
+                }
+            };
+            ctx.surface_event(method, kind, params).await
         }
+        "app.get_state" => ctx.app_state(params).await,
+        "app.navigate" => ctx.navigate(params).await,
+        "ui.show_dialog" => ctx.show_dialog(params).await,
+        "ui.pick_path" => ctx.bridge.call_app(&ctx.manifest.id, method, params).await,
 
         // ---- 宿主运行时密钥与日志 ----
         "app.log" => {
@@ -714,5 +872,23 @@ pub(super) async fn dispatch_shared(
         }
 
         _ => Err(RpcError::not_found(format!("未知方法 {method}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn oversized_header_retains_only_top_level_request_ids() {
+        assert_eq!(
+            oversized_request_id(
+                br#"{"id":"r1","method":"plugins.dispatch_action","params":{"payload":"..."#
+            ),
+            Some(RpcId::String("r1".into()))
+        );
+        assert_eq!(
+            oversized_request_id(br#"{"event":"ui.render","params":{"id":42,"method":"inner""#),
+            None
+        );
     }
 }

@@ -293,7 +293,7 @@ private fun TimelineEntryRow(entry: TimelineEntry, runnerId: String, runnerName:
 }
 
 @Composable
-private fun TimelineSteps(steps: List<TimelineEntry>, running: Boolean, runnerId: String) {
+internal fun TimelineSteps(steps: List<TimelineEntry>, running: Boolean, runnerId: String) {
     val palette = TetherPalette
     val shape = RoundedCornerShape(12.dp)
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -386,7 +386,7 @@ private val codeToken = Regex(
 )
 
 @Composable
-private fun MarkdownText(text: String) {
+internal fun MarkdownText(text: String) {
     val palette = LocalTetherPalette.current
     val blocks = remember(text) {
         buildList {

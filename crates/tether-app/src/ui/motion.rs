@@ -285,14 +285,6 @@ struct LoopElement {
     clock: Option<Rc<LoopClock>>,
 }
 
-impl IntoElement for LoopElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for LoopElement {
     type RequestLayoutState = ();
     type PrepaintState = ();

@@ -1,0 +1,277 @@
+package xyz.tether.mobile
+
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.*
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.*
+import kotlinx.serialization.json.*
+
+import android.graphics.BitmapFactory
+import android.util.Base64
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+
+internal class PluginDraft(val inputAction: String? = null) {
+    fun change(next: TextFieldValue, node: JsonObject): JsonObject? =
+        if (edit(next,inputAction == null && node.flag("emit_on_change",true)))
+            buildJsonObject { put("value",next.text) } else null
+
+    fun submit(node: JsonObject) = buildJsonObject {
+        put("value",field.text)
+        if (inputAction == null && node.flag("submit_on_enter")) {
+            put("trigger","submit")
+            if (images.isNotEmpty()) put("images",JsonArray(images.toList()))
+        }
+    }
+
+    var field by mutableStateOf(TextFieldValue())
+    val images = mutableStateListOf<JsonObject>()
+    private var revision: JsonElement? = null
+    private var declared: String? = null
+    private val pending = mutableListOf<String>()
+
+    fun sync(value: String, version: JsonElement?) {
+        if (version == revision && declared == value) return
+        declared = value
+        if (version != revision) {
+            images.clear()
+            revision = version
+        } else {
+            val ack = pending.indexOf(value)
+            if (ack >= 0) {
+                pending.subList(0,ack+1).clear()
+                return
+            }
+        }
+        pending.clear()
+        field = TextFieldValue(value,TextRange(value.length))
+    }
+
+    fun edit(next: TextFieldValue, emit: Boolean): Boolean {
+        val changed = next.composition == null && (field.composition != null || next.text != field.text)
+        field = next
+        if (changed && emit) pending.add(next.text)
+        return changed && emit
+    }
+}
+
+internal data class PluginImageKey(val plugin: String, val workspace: String?, val path: String)
+
+private fun decodeImage(data: String): android.graphics.Bitmap? {
+    val bytes = Base64.decode(data,Base64.DEFAULT)
+    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes,0,bytes.size,options)
+    options.inJustDecodeBounds = false
+    options.inSampleSize = 1
+    while (maxOf(options.outWidth,options.outHeight) / options.inSampleSize > 1280)
+        options.inSampleSize *= 2
+    return BitmapFactory.decodeByteArray(bytes,0,bytes.size,options)
+}
+
+private suspend fun MobilePlugins.localImage(key: PluginImageKey): android.graphics.Bitmap? {
+    images.get(key)?.let { return it }
+    // Compose 主线程持有请求表，多个缩略图共用同一次 RPC 和解码。
+    val result = imageRequests.getOrPut(key) {
+        scope.async(start = CoroutineStart.LAZY) {
+            val bitmap = runCatching {
+                val data = call("read_local_image",key.plugin) { put("path",key.path) }.jsonObject
+                withContext(Dispatchers.IO) { decodeImage(data.str("data_base64")) }
+            }.getOrNull()
+            if (bitmap != null) images.put(key,bitmap)
+            imageRequests.remove(key)
+            bitmap
+        }
+    }
+    return result.await()
+}
+
+@Composable
+internal fun PluginUi.PluginImage(n: JsonObject) {
+    val cacheKey = PluginImageKey(slot.id,host.workspaceId,n.str("path"))
+    val encoded = n.str("data_base64",n.str("data_url").substringAfter(','))
+    val bitmap by produceState<android.graphics.Bitmap?>(null,cacheKey,encoded) {
+        value = null
+        value = if (encoded.isEmpty()) host.localImage(cacheKey)
+            else withContext(Dispatchers.IO) { runCatching { decodeImage(encoded) }.getOrNull() }
+    }
+    bitmap?.let { Image(it.asImageBitmap(),n.str("alt"),Modifier.sizeIn(maxWidth = 280.dp,maxHeight = 200.dp)) }
+        ?: Text(n.str("alt","图片"))
+}
+
+@Composable
+private fun PluginUi.imagePicker(key: String): () -> Unit {
+    val resolver = LocalContext.current.contentResolver
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        val draft = drafts[key]?.takeIf { key in mountedInputs } ?: return@rememberLauncherForActivityResult
+        host.runRpc {
+            uris.take(6 - draft.images.size).forEach { uri ->
+                val image = withContext(Dispatchers.IO) {
+                    val data = encodeUploadImage(resolver,uri)
+                    val bytes = Base64.decode(data,Base64.DEFAULT)
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes,0,bytes.size,bounds)
+                    buildJsonObject {
+                        put("media_type","image/jpeg"); put("data_base64",data)
+                        put("filename","image-${System.currentTimeMillis()}.jpg")
+                        put("width",bounds.outWidth); put("height",bounds.outHeight)
+                    }
+                }
+                draft.images.add(image)
+            }
+        }
+    }
+    return { picker.launch("image/*") }
+}
+
+@Composable
+internal fun PluginUi.PluginButton(n: JsonObject) {
+    val pick = n.str("pick_images_for_key")
+    val picker = if (pick.isNotBlank()) imagePicker(pick) else null
+    val label = n.str("label",n.str("tooltip"))
+    val action = {
+        val keys = n.arr("include_input_keys").map { it.jsonPrimitive.content }
+        when {
+            picker != null -> picker()
+            keys.isEmpty() -> fire(n)
+            else -> {
+                val fields = drafts.filterKeys { it in keys && it in mountedInputs }
+                val pictures = fields.filterValues { it.images.isNotEmpty() }
+                send(n.str("action_id"),buildJsonObject {
+                    when(val original = n["payload"]) {
+                        null,JsonNull -> Unit
+                        is JsonObject -> original.forEach { (k,v) -> if (k != "input_images") put(k,v) }
+                        else -> put("value",original)
+                    }
+                    put("inputs", host.editors.collectInputs(slot.id,keys,fields,mountedEditors))
+                    if (pictures.isNotEmpty()) putJsonObject("input_images") {
+                        pictures.forEach { (k,v) -> put(k,JsonArray(v.images.toList())) }
+                    }
+                })
+            }
+        }
+    }
+    val glyph = n.str("icon").takeIf { it.isNotBlank() }?.let(::pluginGlyph).orEmpty()
+    val caption = if (n.flag("icon_only") && glyph.isNotEmpty() && glyph != "◇") glyph else glyph + label
+    val enabled = !n.flag("disabled")
+    val m = if (n.flag("full_width")) Modifier.fillMaxWidth() else Modifier
+    if (n.str("tone") == "primary") Button(action,m,enabled,contentPadding = PaddingValues(10.dp)) { Text(caption) }
+    else TextButton(action,m,enabled,contentPadding = PaddingValues(5.dp)) { Text(caption,color = tone(n.str("tone","accent"))) }
+}
+
+internal fun completionText(field: TextFieldValue, replacement: String): TextFieldValue {
+    val end = field.selection.end
+    val start = field.text.take(end).indexOfLast { it.isWhitespace() } + 1
+    var stop = end
+    while (stop < field.text.length && !field.text[stop].isWhitespace()) stop++
+    val insert = if (stop == field.text.length) "$replacement " else replacement
+    return TextFieldValue(field.text.replaceRange(start,stop,insert),TextRange(start + replacement.length + 1))
+}
+
+internal fun MutableMap<String,PluginDraft>.activeDraft(key: String, node: JsonObject): PluginDraft {
+    val action = node.str("action_id").takeIf { node.str("kind") == "input" }
+    return get(key)?.takeIf { it.inputAction == action } ?: PluginDraft(action).also { put(key,it) }
+}
+
+@Composable
+internal fun PluginUi.Editor(n: JsonObject) {
+    val single = n.str("kind") == "input"
+    val action = n.str("action_id")
+    val key = n.str("input_key",n.str("key",action))
+    val draft = drafts.activeDraft(key,n)
+    DisposableEffect(this,key,draft,n.flag("allow_images")) {
+        mountedInputs.add(key)
+        if (!n.flag("allow_images")) draft.images.clear()
+        onDispose { mountedInputs.remove(key) }
+    }
+    draft.sync(n.str("value"),n["revision"])
+    val field = draft.field
+    var focused by remember { mutableStateOf(false) }
+    val submit = n.flag("submit_on_enter")
+    val rows = if (single) 1 else n.num("rows",3).coerceAtLeast(1)
+    fun change(next: TextFieldValue) {
+        draft.change(next,n)?.let { send(action,it) }
+    }
+    val end = field.selection.end
+    val word = field.text.take(end).takeLastWhile { !it.isWhitespace() }
+    var dismissed by remember(field,draft) { mutableStateOf(false) }
+    var highlight by remember(word) { mutableIntStateOf(0) }
+    val group = if (!single && focused && field.selection.collapsed && field.composition == null && !dismissed)
+        n.nodes("completions").firstOrNull { word.startsWith(it.str("trigger")) } else null
+    val trigger = group?.str("trigger").orEmpty()
+    val query = word.removePrefix(trigger)
+    val items = group?.nodes("items").orEmpty().filter { o ->
+        listOf("value","label","detail").any { o.str(it).contains(query,true) }
+    }.sortedByDescending { it.str("value").startsWith(query,true) }
+    val selected = highlight.coerceAtMost(items.lastIndex)
+    fun accept(item: JsonObject) {
+        change(completionText(field,trigger + item.str("value")))
+    }
+    fun confirm() {
+        if (selected >= 0) accept(items[selected]) else send(action,draft.submit(n))
+    }
+    Column {
+        if (n.flag("allow_images")) {
+            Row(Modifier.widthIn(max = LocalConfiguration.current.screenWidthDp.dp).horizontalScroll(rememberScrollState())) {
+                draft.images.forEach { image ->
+                    Box(Modifier.size(66.dp).clickable { draft.images.remove(image) }) { PluginImage(image); Text("×") }
+                }
+                if (n.str("kind") != "chat_composer" || n.nodes("leading_actions").none { it.str("pick_images_for_key") == key })
+                    TextButton(imagePicker(key)) { Text("＋图片") }
+            }
+        }
+        if (items.isNotEmpty()) androidx.compose.ui.window.Popup(
+            alignment = Alignment.BottomStart,offset = androidx.compose.ui.unit.IntOffset(0,-140),
+            onDismissRequest = { dismissed = true }
+        ) {
+            Surface(shadowElevation = 6.dp) {
+                val list = androidx.compose.foundation.lazy.rememberLazyListState()
+                LaunchedEffect(selected) { list.scrollToItem(selected) }
+                androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 192.dp),state = list) {
+                    items(items.size) { i ->
+                        val item = items[i]
+                        TextButton({ accept(item) },Modifier.background(if (i == selected) TetherPalette.accentSoft else Color.Transparent)) {
+                            Text(item.str("label")+" "+item.str("badge")+" "+item.str("detail"))
+                        }
+                    }
+                }
+            }
+        }
+        OutlinedTextField(field,::change,Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent {
+            if (it.type != KeyEventType.KeyDown || field.composition != null) return@onPreviewKeyEvent false
+            when {
+                selected >= 0 && it.key == Key.DirectionDown -> highlight = (selected + 1) % items.size
+                selected >= 0 && it.key == Key.DirectionUp -> highlight = (selected + items.size - 1) % items.size
+                selected >= 0 && it.key == Key.Escape -> dismissed = true
+                selected >= 0 && (it.key == Key.Tab || it.key == Key.Enter) -> confirm()
+                single && it.key == Key.Enter && (it.isShiftPressed || it.isMetaPressed || it.isCtrlPressed) -> Unit
+                it.key == Key.Enter && !it.isShiftPressed && (single || submit || it.isMetaPressed) -> confirm()
+                else -> return@onPreviewKeyEvent false
+            }
+            true
+        },placeholder = { Text(n.str("placeholder"),maxLines = 1) },
+            label = n["label"]?.let { { Text(n.str("label")) } },
+            singleLine = single,minLines = rows,maxLines = if (single) 1 else n.num("max_rows",rows).coerceAtLeast(rows),
+            keyboardOptions = KeyboardOptions(imeAction = when {
+                single -> ImeAction.Done
+                submit -> ImeAction.Send
+                else -> ImeAction.Default
+            }),
+            keyboardActions = KeyboardActions(onSend = { confirm() },onDone = { confirm() }))
+    }
+}

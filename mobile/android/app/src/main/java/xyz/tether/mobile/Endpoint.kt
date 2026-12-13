@@ -27,6 +27,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -116,6 +117,7 @@ enum class ConnectionPhase {
 }
 
 data class EndpointState(
+    val authentication: Long = 0,
     val sessionState: SessionState = SessionState(),
     val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED,
     val hostKey: String? = null,
@@ -169,6 +171,7 @@ class RelayMacEndpoint(
     private var connectionJob: Job? = null
     private var link: RelaySocket? = null
     private var generation = 0L
+    private var authentication = 0L
     private var timelineGeneration = 0L
 
     init {
@@ -350,6 +353,7 @@ class RelayMacEndpoint(
                                     sessionPageRequests.resetHost(host.key)
                                 }
                                 _state.value = _state.value.copy(
+                                    authentication = ++authentication,
                                     phase = ConnectionPhase.CONNECTED,
                                     hostInfo = payload.hostInfo,
                                     sessionState = recovered,
@@ -371,7 +375,7 @@ class RelayMacEndpoint(
                             }
                             is AppFrame.Event -> {
                                 val current = _state.value.sessionState
-                                if (_state.value.phase != ConnectionPhase.CONNECTED || payload.seq <= current.latestSeq) continue
+                                if (_state.value.phase != ConnectionPhase.CONNECTED || !payload.acceptsAfter(current.latestSeq)) continue
                                 val updated = SessionReducer.apply(current, payload)
                                 _state.value = _state.value.copy(sessionState = updated)
                                 if (current.runners != updated.runners || current.pendingCount != updated.pendingCount) {
@@ -776,7 +780,43 @@ class RelayMacEndpoint(
         return key
     }
 
-    private suspend fun rpc(
+    // 定向事件没有 Feed 序号，浮层在首个槽位挂载前也要能消费这些指令。
+    internal fun consumeSurfaces(host: String?, count: Int) {
+        val current = _state.value
+        if (current.hostKey != host) return
+        val state = current.sessionState
+        _state.value = current.copy(sessionState = state.copy(pendingSurfaces = state.pendingSurfaces.drop(count)))
+    }
+
+    internal suspend fun refreshPlugins(host: String?) {
+        val data = rpc("plugins.list", host).jsonObject
+        val plugins = WireJson.decodeFromJsonElement<List<PluginSummary>>(data.arr("plugins"))
+        val current = _state.value
+        _state.value = current.copy(sessionState = current.sessionState.withPlugins(plugins))
+    }
+
+    internal suspend fun loadPluginViews(host: String?, slot: PluginSlot) {
+        val initial = _state.value.sessionState
+        val before = initial.pluginViews[slot]
+        val result = rpc("plugins.get_views", host, buildJsonObject {
+            put("plugin_id", slot.id)
+            put("slots", JsonArray(listOf(JsonPrimitive(slot.slot))))
+            put("ensure_started", true)
+        }).jsonObject
+        val state = _state.value.sessionState
+        if (initial.pluginRun(slot.id) != state.pluginRun(slot.id)) return
+        val root = result.obj("views")?.obj(slot.slot)
+        val views = if (root != null && before === state.pluginViews[slot])
+            state.pluginViews + (slot to root) else state.pluginViews
+        _state.value = _state.value.copy(sessionState = state.copy(pluginViews = views,
+            plugins = state.plugins.map { p -> if (p.id != slot.id) p else p.copy(
+                railBadge = if ("rail_badge" in result) result.obj("rail_badge") else p.railBadge,
+                headerBadges = result.obj("header_badges") ?: p.headerBadges,
+                statusItems = result["status_items"] as? JsonArray ?: p.statusItems,
+            ) }))
+    }
+
+    internal suspend fun rpc(
         method: String,
         expectedHostKey: String?,
         params: JsonObject = buildJsonObject {},
@@ -785,7 +825,11 @@ class RelayMacEndpoint(
         val socket = checkNotNull(link) { "中继连接已断开" }
         val id = UUID.randomUUID().toString()
         val request = AppFrame.RpcRequest(id, method, params)
-        val text = withContext(Dispatchers.Default) { WireJson.encodeToString<RelayFrame>(RelayFrame.Forward(request)) }
+        // 保持挂载和卸载的发出顺序，避免后台编码调度颠倒同一视口的操作。
+        val frame = RelayFrame.Forward(request)
+        val text = if (method == "plugins.set_slot_visible" || method == "plugins.webview_activate") {
+            WireJson.encodeToString<RelayFrame>(frame)
+        } else withContext(Dispatchers.Default) { WireJson.encodeToString<RelayFrame>(frame) }
         requireConnected(hostKey)
         check(link === socket) { "中继连接已切换" }
         val response = CompletableDeferred<JsonElement>()
@@ -803,7 +847,7 @@ class RelayMacEndpoint(
     }
 }
 
-private class RemoteCallException(val code: String, message: String) : IOException(message)
+internal class RemoteCallException(val code: String, message: String) : IOException(message)
 
 private data class RelayPing(val ts: Long, val startedAt: Long)
 

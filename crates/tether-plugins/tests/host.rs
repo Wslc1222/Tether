@@ -13,6 +13,7 @@ const HELLO: &str = "hello-status";
 const WAIT: Duration = Duration::from_secs(5);
 
 mod install;
+mod remote;
 mod webview;
 
 #[tokio::test]
@@ -366,6 +367,12 @@ for line in sys.stdin:
             assert frame["ok"] and frame["result"] == ["app", plugin_id, "ui.set_right_panel", params], frame
         else:
             assert not frame["ok"] and frame["error"]["code"] == "unavailable", frame
+        emit(id=2, method="ui.set_command_tab", params=dict(open=True))
+    elif frame.get("id") == 2:
+        if plugin_id == "with-panel":
+            assert frame["ok"] and frame["result"][2] == "ui.set_command_tab", frame
+        else:
+            assert not frame["ok"] and frame["error"]["code"] == "forbidden", frame
         emit(event="app.log", params=dict(level="info", message="right-panel checked"))
     elif frame.get("event") == "host.shutdown":
         break
@@ -375,7 +382,7 @@ for line in sys.stdin:
             let source = fs::read_to_string(&manifest).unwrap();
             fs::write(
                 &manifest,
-                source.replace("\"settings_section\"", "\"right_panel\""),
+                source.replace("\"settings_section\"", "\"right_panel\", \"command_tab\""),
             )
             .unwrap();
         }

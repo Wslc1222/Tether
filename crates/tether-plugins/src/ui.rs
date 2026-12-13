@@ -19,6 +19,7 @@ pub enum PluginSlot {
     LeftSidebar,
     MainView,
     MainHeader,
+    CommandTab,
     Popover,
     RightPanel,
     SettingsSection,
@@ -32,6 +33,35 @@ pub enum ModalSize {
     #[default]
     Md,
     Lg,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetCommandTabParams {
+    pub open: bool,
+    pub title: Option<String>,
+    pub icon: Option<String>,
+    pub badge: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_badge_tone")]
+    pub badge_tone: Option<String>,
+    pub focus: Option<bool>,
+}
+
+fn deserialize_badge_tone<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<String>, D::Error> {
+    let tone = Option::<String>::deserialize(de)?;
+    if tone.as_deref().is_some_and(|tone| !valid_tab_tone(tone)) {
+        return Err(serde::de::Error::custom("command_tab 角标颜色无效"));
+    }
+    Ok(tone)
+}
+
+fn valid_tab_tone(tone: &str) -> bool {
+    matches!(
+        tone,
+        "info" | "warning" | "success" | "danger" | "accent" | "muted"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,10 +302,7 @@ impl TabStrip {
                 return Err("tab_strip 标签 ID 不能为空或重复");
             }
             for tone in item.dot_tone.iter().chain(&item.badge_tone) {
-                if !matches!(
-                    tone.as_str(),
-                    "info" | "warning" | "success" | "danger" | "accent" | "muted"
-                ) {
+                if !valid_tab_tone(tone) {
                     return Err("tab_strip 状态点或角标颜色无效");
                 }
             }
@@ -290,6 +317,66 @@ fn deserialize_tab_strip<'de, D: serde::Deserializer<'de>>(
     let strip = Box::<TabStrip>::deserialize(deserializer)?;
     strip.validate().map_err(serde::de::Error::custom)?;
     Ok(strip)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffEditorMode {
+    #[default]
+    Split,
+    Unified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffEditorSyncMode {
+    #[default]
+    Auto,
+    SaveAck,
+    Reset,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiffEditor {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(deserialize_with = "diff_path")]
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub original: String,
+    pub modified: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<DiffEditorMode>,
+    #[serde(default)]
+    pub sync_mode: DiffEditorSyncMode,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub soft_wrap: bool,
+    #[serde(default = "diff_grow")]
+    pub grow: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_action_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_action_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+fn diff_grow() -> bool {
+    true
+}
+
+fn diff_path<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let path = String::deserialize(de)?;
+    if path.trim().is_empty() {
+        return Err(serde::de::Error::custom("diff_editor.path 不能为空"));
+    }
+    Ok(path)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -839,6 +926,7 @@ pub enum UiNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allow_images: Option<bool>,
     },
+    DiffEditor(DiffEditor),
     ChatComposer(ChatComposer),
     ChatMessage(Box<ChatMessage>),
     ChatTimeline(Box<ChatTimeline>),
@@ -901,6 +989,7 @@ impl UiNode {
     pub fn key(&self) -> Option<&str> {
         match self {
             Self::TabStrip(strip) => strip.key.as_deref(),
+            Self::DiffEditor(editor) => editor.key.as_deref(),
             Self::ChatComposer(composer) => composer.key.as_deref(),
             Self::ChatMessage(message) => message.key.as_deref(),
             Self::ChatTimeline(timeline) => timeline.key.as_deref(),
@@ -1008,7 +1097,7 @@ impl UiNode {
         true
     }
 
-    fn find_by_key_mut(&mut self, target_key: &str) -> Option<&mut UiNode> {
+    pub(crate) fn find_by_key_mut(&mut self, target_key: &str) -> Option<&mut UiNode> {
         if self.key() == Some(target_key) {
             return Some(self);
         }

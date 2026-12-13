@@ -6,7 +6,8 @@ entry = "./tether-mobile-bridge"
 activation = "startup"
 description = "通过中继将配对手机连接到这台 Mac。"
 icon = "smartphone"
-subscribe = ["*"]
+remote_surface = true
+subscribe = ["*", "plugins"]
 slots = ["popover", "settings_section"]
 popover_size = "sm"
 

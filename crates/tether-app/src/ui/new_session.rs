@@ -121,6 +121,7 @@ impl TetherWindow {
         if let Some(row) = self.state.active() {
             self.draft_return_session = Some(row.session.id.clone());
         }
+        self.plugins.active_command_tab = None;
         self.activate_workspace_draft(workspace_id, cx);
         self.state.clear_selection();
         self.set_view(View::Command, window, cx);

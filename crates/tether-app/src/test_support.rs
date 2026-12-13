@@ -3,6 +3,7 @@ use std::{
     time::Duration,
 };
 
+use gpui_kit::{Bounds, Quad, ScaledPixels};
 use tether_core::{
     AccessMode, AgentRunner, CancellationToken, PendingUserQuestion, RunnerControl, RunnerError,
     RunnerEvent, RunnerInfo, RunnerOutcome, RunnerQuestionRequest, RunnerRequest, RuntimeEvent,
@@ -10,6 +11,16 @@ use tether_core::{
 };
 
 pub(crate) const WAIT: Duration = Duration::from_secs(3);
+
+// GPUI 将圆角矩形拆成中心和边缘分片，每片都有独立的裁切范围。
+pub(crate) fn painted_bounds<'a>(
+    quads: impl Iterator<Item = &'a Quad>,
+) -> Option<Bounds<ScaledPixels>> {
+    quads
+        .map(|quad| quad.bounds.intersect(&quad.content_mask.bounds))
+        .filter(|bounds| !bounds.is_empty())
+        .reduce(|a, b| a.union(&b))
+}
 
 struct QuestionRunner {
     questions: Vec<UserQuestion>,

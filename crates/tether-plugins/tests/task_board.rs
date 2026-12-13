@@ -1030,6 +1030,7 @@ fn task_board_unread_tracks_active_session_changes_and_removes_cleared_tasks() {
             session_updated(active("会话改名", "other", "running")),
             deleted.clone(),
             visible(true),
+            json!({"event":"app.changed","params":{"app":{"theme":"dark","active_view":"command"}}}),
             session_updated(active("会话改名", "other", "running")),
             visible(false),
             deleted,
