@@ -1754,14 +1754,21 @@ impl PluginRenderer<'_, '_> {
         let is_row = direction.as_deref() == Some("row");
         let is_primary = surface.as_deref() == Some("primary");
         let is_lane = surface.as_deref() == Some("lane");
-        let lane_tone = (is_lane && matches!(tone.as_deref(), Some("warning" | "danger")))
+        let lane_tone = is_lane
             .then(|| tone_color(tone.as_deref(), self.cx))
             .flatten();
         let background = if is_primary {
             Some(palette.accent)
         } else {
-            surface_color(surface.as_deref(), palette)
-                .map(|bg| lane_tone.map_or(bg, |tint| bg.blend(tint.opacity(0.06))))
+            surface_color(surface.as_deref(), palette).map(|bg| {
+                lane_tone.map_or(bg, |tint| {
+                    if palette.is_dark {
+                        palette.canvas_bg.blend(tint.opacity(0.06))
+                    } else {
+                        bg.blend(tint.opacity(0.10))
+                    }
+                })
+            })
         };
         let foreground = self.primary_foreground;
         let inherited_background = self.surface_background;
@@ -1853,7 +1860,8 @@ impl PluginRenderer<'_, '_> {
                 )
             })
             .when(border.unwrap_or(is_lane), |el| {
-                el.border_1().border_color(palette.hairline)
+                el.border_1()
+                    .border_color(lane_tone.map_or(palette.hairline, |c| c.opacity(0.22)))
             });
         container = apply_flex_alignment(container, align.as_deref(), justify.as_deref());
         if let Some(action) = action_id.clone() {

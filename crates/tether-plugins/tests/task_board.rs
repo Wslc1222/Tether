@@ -826,10 +826,15 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
     ] {
         let lane = lane(board, status);
         assert_eq!(lane["kind"], "box");
-        assert_eq!(lane["surface"], "lane");
         assert_eq!(lane["grow"], true);
-        assert_eq!(lane["border"], false);
-        assert!(lane.get("tone").is_none());
+        let group = objects(main_views[8])
+            .find(|node| node["key"] == format!("list-group-box-{status}"))
+            .unwrap();
+        for region in [lane, group] {
+            assert_eq!(region["surface"], "lane");
+            assert_eq!(region["border"], true);
+            assert_eq!(region["tone"], tone);
+        }
         let status_dot = objects(lane).find(|node| node["kind"] == "dot").unwrap();
         assert_eq!(status_dot["tone"], tone);
         assert_eq!(status_dot["pulse"], status == "in_progress");

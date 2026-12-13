@@ -4248,10 +4248,12 @@ sidebar_mode = "plugin"
                             "columns": 4,
                             "min_column_width": 160,
                             "children": [
-                                {"kind": "box", "surface": "surface", "padding": "sm", "radius": "md", "border": true, "children": [{"kind": "text", "value": "列 1"}]},
-                                {"kind": "box", "surface": "surface", "padding": "sm", "radius": "md", "border": true, "children": [{"kind": "text", "value": "列 2"}]},
-                                {"kind": "box", "surface": "surface", "padding": "sm", "radius": "md", "border": true, "children": [{"kind": "text", "value": "列 3"}]},
-                                {"kind": "box", "surface": "surface", "padding": "sm", "radius": "md", "border": true, "children": [{"kind": "text", "value": "列 4"}]}
+                                {"kind":"box","surface":"lane","tone":"muted","padding":"sm","children":[{"kind":"text","value":"泳道·待办"}]},
+                                {"kind":"box","surface":"lane","tone":"info","padding":"sm","border":true,"children":[{"kind":"text","value":"泳道·进行中"}]},
+                                {"kind":"box","surface":"lane","tone":"warning","padding":"sm","children":[{"kind":"text","value":"泳道·待确认"}]},
+                                {"kind":"box","surface":"lane","tone":"success","padding":"sm","children":[{"kind":"text","value":"泳道·已完成"}]},
+                                {"kind":"box","surface":"lane","tone":"danger","padding":"sm","children":[{"kind":"text","value":"泳道·失败"}]},
+                                {"kind":"box","surface":"lane","tone":"accent","padding":"sm","border":false,"children":[{"kind":"text","value":"泳道·选中"}]}
                             ]
                         }
                     ]
@@ -4305,7 +4307,7 @@ sidebar_mode = "plugin"
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
     });
-    let handle = cx.open_window(size(px(1120.), px(720.)), |window, cx| {
+    let handle = cx.open_window(size(px(1120.), px(800.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Plugin("extended-ui".into()), true);
         view.state = ConsoleState::load(&runtime).unwrap();
         view.runtime = Some(runtime);
@@ -4383,6 +4385,31 @@ sidebar_mode = "plugin"
                     .unwrap_or_else(|| panic!("「{label}」缺少 {color:?} 背景"))
                     .bounds
             };
+            let (base, opacity) = match mode {
+                ThemeMode::Light => (palette.soft_bg, 0.10),
+                ThemeMode::Dark => (palette.canvas_bg, 0.06),
+            };
+            for (label, tint, bordered) in [
+                ("泳道·待办", palette.text_secondary, true),
+                ("泳道·进行中", palette.tool_verb, true),
+                ("泳道·待确认", palette.status_warning, true),
+                ("泳道·已完成", palette.status_ok, true),
+                ("泳道·失败", palette.status_error, true),
+                ("泳道·选中", palette.accent, false),
+            ] {
+                let bounds = quad_at_text(label, base.blend(tint.opacity(opacity)));
+                let mut edges = quads
+                    .iter()
+                    .filter(|quad| quad.bounds == bounds && quad.border_widths.left.0 > 0.);
+                if bordered {
+                    assert!(
+                        edges.any(|quad| quad.border_color == tint.opacity(0.22)),
+                        "{label}"
+                    );
+                } else {
+                    assert!(edges.next().is_none(), "{label}");
+                }
+            }
             let bubble = quad_at_text("短消息", rgb(primary).into());
             let wrapped = quad_at_text(long_message.as_str(), rgb(primary).into());
             let reference = quad_at_text("宽度参考", palette.inset_bg);
