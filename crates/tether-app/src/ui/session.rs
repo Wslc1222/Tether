@@ -57,6 +57,7 @@ use super::{
     reading_position::ReadingAnchor,
     slash_composer::SlashAction,
     status_dot,
+    tab_strip::{Tab, TabAction, TabStrip},
     toast::ToastKind,
     TetherWindow, View, CHROME_TOP, SIDEBAR_WIDTH,
 };
@@ -1352,6 +1353,152 @@ impl TetherWindow {
             .clone()
     }
 
+    pub(super) fn open_session_tab(&mut self, id: &str) {
+        if !self.open_session_tabs.iter().any(|tab| tab == id) {
+            self.open_session_tabs.push(id.to_owned());
+        }
+    }
+
+    fn close_session_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let next = if self
+            .session_draft
+            .as_ref()
+            .is_some_and(|draft| draft.id == id)
+        {
+            self.session_draft = None;
+            self.drafts.remove(id);
+            // 新会话尚未提交，只清理导入时生成的附件副本。
+            if let (Some(images), Ok(directory)) =
+                (self.draft_images.remove(id), attachments::directory())
+            {
+                for image in images {
+                    if image.path.parent() == Some(directory.as_path()) {
+                        let _ = fs::remove_file(image.path);
+                    }
+                }
+            }
+            self.open_session_tabs.last()
+        } else {
+            let Some(index) = self.open_session_tabs.iter().position(|tab| tab == id) else {
+                return;
+            };
+            self.open_session_tabs.remove(index);
+            if self.state.active().is_none_or(|row| row.session.id != id) {
+                cx.notify();
+                return;
+            }
+            // 关闭标签不删除会话，也不清理其输入和阅读位置。
+            self.open_session_tabs
+                .get(index)
+                .or_else(|| self.open_session_tabs.last())
+        };
+        if let Some(next) = next.cloned() {
+            self.select_session(&next, window, cx);
+        } else if self.state.active().is_some() {
+            self.begin_session(window, cx);
+        } else {
+            self.set_view(View::Command, window, cx);
+        }
+    }
+
+    pub(super) fn session_tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let palette = Palette::current(cx);
+        let mut active_id = self.state.active().map(|row| row.session.id.as_str());
+        let mut items = Vec::with_capacity(self.open_session_tabs.len() + 1);
+        for id in &self.open_session_tabs {
+            let Some(row) = self.state.sessions.iter().find(|row| row.session.id == *id) else {
+                continue;
+            };
+            let session = &row.session;
+            let workspace = self
+                .state
+                .workspaces
+                .iter()
+                .find(|w| w.id == session.workspace_id)
+                .map_or("工作区已移除", |w| w.name.as_str());
+            let source = if Self::has_brain_source(session) {
+                self.session_badge_label(session)
+            } else {
+                format!(
+                    "本地 · {}",
+                    self.state.runner_display_name(&session.runner_id)
+                )
+            };
+            let permission = super::settings::permission_label(
+                session.permission_mode.unwrap_or(self.permission_mode),
+            );
+            let (status, dot) = match session_indicator(
+                session,
+                row.pending_question.is_some(),
+                row.pending_approval.is_some(),
+            ) {
+                Some(SessionIndicator::WaitingQuestion) => {
+                    (" · 待回答", Some((palette.status_warning, false)))
+                }
+                Some(SessionIndicator::WaitingApproval) => {
+                    (" · 待审批", Some((palette.status_warning, false)))
+                }
+                Some(SessionIndicator::Running) => (" · 运行中", Some((palette.tool_verb, true))),
+                _ => ("", None),
+            };
+            items.push(Tab {
+                id,
+                label: &session.title,
+                tooltip: format!(
+                    "{} · {workspace} · {source} · {permission}{status}",
+                    session.title
+                ),
+                icon: None,
+                dot,
+                badge: (session.unread && active_id != Some(id))
+                    .then_some(("未读", palette.status_error)),
+                close: Some((AppIcon::Close, "关闭标签")),
+            });
+        }
+        if active_id.is_none() {
+            if let Some((draft, workspace)) =
+                self.session_draft.as_ref().zip(self.draft_workspace())
+            {
+                active_id = Some(&draft.id);
+                items.push(Tab {
+                    id: &draft.id,
+                    label: "新会话",
+                    tooltip: format!("新会话 · {}", workspace.name),
+                    icon: None,
+                    dot: None,
+                    badge: None,
+                    close: Some((AppIcon::Close, "取消新会话")),
+                });
+            }
+        }
+        if self.state.workspaces.is_empty() && items.is_empty() {
+            return div()
+                .flex_1()
+                .text_sm()
+                .font_semibold()
+                .child(self.view.title())
+                .into_any_element();
+        }
+        TabStrip {
+            items,
+            active_id,
+            add_tooltip: Some("新建会话"),
+            grow: true,
+            max_width: 200.,
+        }
+        .render(
+            "session-tabs".into(),
+            window,
+            cx,
+            |view, event, window, cx| match event {
+                TabAction::Select(id) => view.select_session(id, window, cx),
+                TabAction::Close(id) => view.close_session_tab(id, window, cx),
+                TabAction::Add => view.begin_session(window, cx),
+                TabAction::Rename(_) => {}
+            },
+        )
+    }
+
     pub(super) fn select_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(runtime) = &self.runtime else {
             return;
@@ -1364,6 +1511,7 @@ impl TetherWindow {
                 return;
             }
         };
+        self.open_session_tab(id);
         if let Some(workspace_id) = self
             .state
             .active()

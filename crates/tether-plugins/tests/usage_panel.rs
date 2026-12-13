@@ -210,7 +210,7 @@ async fn capsules_open_switch_and_close_paginated_popover() {
         ("context", "上下文 34%", "context"),
         ("cache", "缓存 60%", "cache"),
         ("perf", "48 tok/s · 首响 0.9s", "perf"),
-        ("account", "5 小时 42%", "quota"),
+        ("account", "5 小时 剩 58%", "quota"),
     ]) {
         assert_eq!(item.id, id);
         assert_eq!(item.label, label);
@@ -258,9 +258,9 @@ async fn capsules_open_switch_and_close_paginated_popover() {
     assert!(panel.view("性能 · 3/4").await.0.is_empty());
 
     for (action, page) in [
-        ("page_next", "额度 · 测试执行器 · 4/4"),
+        ("page_next", "额度 · 4/4"),
         ("page_next", "上下文 · 1/4"),
-        ("page_prev", "额度 · 测试执行器 · 4/4"),
+        ("page_prev", "额度 · 4/4"),
     ] {
         panel.action(action, None).await;
         panel.root(page).await;
@@ -404,132 +404,168 @@ async fn performance_page_displays_durations_rates_reasoning_and_missing_values(
 }
 
 #[tokio::test]
-async fn quota_pages_group_runners_split_windows_and_refresh_the_visible_runner() {
+async fn quota_groups_all_windows_and_refreshes_available_runners_on_one_page() {
     let mut panel = Panel::start(
-        json!([{"id": "session", "runner_id": "agy", "model": "gemini-pro"}]),
-        json!([{"id": "codex", "display_name": "Codex"}, {"id": "agy", "display_name": "Antigravity"}]),
+        json!([{"id":"session","runner_id":"agy","model":"gemini-pro"}]),
         json!([
-            {"runner_id": "agy", "state": "ok", "plan": {"label": "Pro"}, "limits": [
-                {"label": "Claude / GPT · 主要额度", "window_minutes": 300, "used_percent": 0},
-                {"label": "Claude / GPT · 次要额度", "window_minutes": 10080, "used_percent": 20},
-                {"label": "Gemini · 主要额度", "window_minutes": 300, "used_percent": 5},
-            ]},
-            {"runner_id": "codex", "state": "ok", "limits": [
-                {"label": "窗口 A", "used_percent": 1},
-                {"label": "窗口 B", "used_percent": 2},
-                {"label": "窗口 C", "used_percent": 3},
-                {"label": "窗口 D", "used_percent": 4},
-            ]},
+            {"id":"codex","display_name":"Codex","available":true},
+            {"id":"agy","display_name":"Antigravity","available":true},
+            {"id":"offline","display_name":"离线执行器","available":false}
         ]),
-    ).await;
+        json!([
+            {"runner_id":"agy","state":"ok","plan":{"label":"Pro"},"limits":[
+                {"label":"Claude / GPT · 主要额度","window_minutes":300,"used_percent":0},
+                {"label":"Claude / GPT · 次要额度","window_minutes":10080,"used_percent":20},
+                {"label":"Gemini Pro · 主要额度","window_minutes":300,"used_percent":5},
+                {"label":"Gemini Flash","used_percent":40}
+            ]},
+            {"runner_id":"codex","state":"ok","limits":[
+                {"label":"GPT","window_minutes":300,"used_percent":80},
+                {"label":"GPT","window_minutes":10080,"used_percent":95},
+                {"label":"已用完","reached":true},
+                {"label":"未上报"}
+            ]}
+        ]),
+    )
+    .await;
     panel.visibility(true).await;
-    let (items, _) = panel.view("上下文 · 1/7").await;
-    assert_eq!(items[0].label, "Gemini · 5 小时 5%");
+    let (items, _) = panel.view("上下文 · 1/4").await;
+    assert_eq!(items[0].label, "Gemini Pro · 5 小时 剩 95%");
+    assert!(items[0]
+        .tooltip
+        .as_deref()
+        .unwrap()
+        .contains("Claude / GPT · 每周 剩余 80%"));
     panel.action("open_panel", Some("quota")).await;
-    panel.root("额度 · Antigravity (2/2) · 5/7").await;
+    let root = panel.root("额度 · 4/4").await;
     panel.popover(true).await;
-    panel.action("page_prev", None).await;
-    for (index, (page, expected, plan)) in [
-        (
-            "额度 · Antigravity (1/2) · 4/7",
-            &["Claude / GPT · 5 小时", "Claude / GPT · 7 天"][..],
-            true,
-        ),
-        (
-            "额度 · Antigravity (2/2) · 5/7",
-            &["Gemini · 5 小时"][..],
-            true,
-        ),
-        (
-            "额度 · Codex (1/2) · 6/7",
-            &["窗口 A", "窗口 B", "窗口 C"][..],
-            false,
-        ),
-        ("额度 · Codex (2/2) · 7/7", &["窗口 D"][..], false),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if index > 0 {
-            panel.action("page_next", None).await;
-        }
-        let root = panel.root(page).await;
-        let progress = nodes(&root, "progress");
-        assert_eq!(
-            progress
-                .into_iter()
-                .map(|node| node["label"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            expected
-        );
-        assert_eq!(
-            row(&root, "套餐"),
-            &if plan { json!("Pro") } else { Value::Null }
-        );
-        let refresh = nodes(&root, "button")[1];
-        assert_eq!(refresh["action_id"], "refresh_accounts");
-        assert_eq!(refresh["icon"], "refresh-cw");
-        assert_eq!(refresh["icon_only"], true);
-        if index == 0 {
-            assert!(nodes(&root, "text")
-                .iter()
-                .any(|node| node["value"] == "尚未使用（未开始计时）"));
-        }
+    let groups = nodes(&root, "column");
+    assert_eq!(groups.len(), 3);
+    assert_eq!(nodes(groups[0], "text")[0]["value"], "Antigravity");
+    assert_eq!(nodes(groups[0], "badge")[0]["label"], "Pro");
+    assert_eq!(nodes(groups[1], "text")[0]["value"], "Codex");
+    let rings = nodes(&root, "progress");
+    assert_eq!(rings.len(), 8);
+    for (ring, (label, remaining, field, color)) in rings.iter().zip([
+        ("Claude / GPT 5 小时", 100, "color", "#D97757"),
+        ("Claude / GPT 每周", 80, "color", "#D97757"),
+        ("Gemini Pro", 95, "color", "#6366F1"),
+        ("Gemini Flash", 60, "color", "#3B82F6"),
+        ("GPT 5 小时", 20, "tone", "neutral"),
+        ("GPT 每周", 5, "tone", "neutral"),
+        ("已用完", 0, "tone", "danger"),
+    ]) {
+        assert_eq!(ring["variant"], "circle");
+        assert_eq!(ring["size"], "sm");
+        assert_eq!(ring["label"], label);
+        assert_eq!(ring["value_label"], format!("{remaining}%"));
+        assert_eq!(ring["value"], f64::from(remaining) / 100.);
+        assert_eq!(ring[field], color);
+        assert!(ring["tooltip"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("剩余 {remaining}%")));
     }
+    assert_eq!(rings[0]["caption"], "未计时");
+    assert_eq!(rings[7]["value_label"], "—");
+    assert!(rings[7]["value"].is_null());
+    let refresh = nodes(&root, "button")[1];
+    assert_eq!(refresh["action_id"], "refresh_accounts");
+    assert_eq!(refresh["icon"], "refresh-cw");
+    assert_eq!(refresh["icon_only"], true);
     panel.action("refresh_accounts", None).await;
-    let RpcFrame::Request { id, method, params } = panel.receive_frame().await else {
-        panic!("额度刷新必须发送带响应的请求");
-    };
-    assert_eq!(method, "core.refresh_account");
-    assert_eq!(params, json!({"runner_id": "codex"}));
+    let mut requests = Vec::new();
+    for runner in ["codex", "agy"] {
+        let RpcFrame::Request { id, method, params } = panel.receive_frame().await else {
+            panic!("额度刷新必须发送带响应的请求");
+        };
+        assert_eq!(method, "core.refresh_account");
+        assert_eq!(params, json!({"runner_id":runner}));
+        requests.push((id, runner));
+    }
     assert_eq!(
         panel.receive("app.toast").await["message"],
         "已请求刷新额度"
     );
-    let refreshing = panel.root("额度 · Codex (2/2) · 7/7").await;
-    assert!(nodes(&refreshing, "text")
-        .iter()
-        .any(|node| { node["value"] == "正在刷新额度…" && node["shimmer"] == true }));
-    let mut response =
-        serde_json::to_vec(&RpcFrame::ok(id, json!({"runner_id": "codex"}))).unwrap();
-    response.push(b'\n');
-    panel.input.write_all(&response).await.unwrap();
-    let refreshed = panel.root("额度 · Codex (2/2) · 7/7").await;
-    assert!(nodes(&refreshed, "text")
-        .iter()
-        .all(|node| node["shimmer"] != true));
-    panel.action("open_panel", Some("quota")).await;
-    panel.root("额度 · Antigravity (2/2) · 5/7").await;
-    panel.popover(true).await;
-    panel.action("page_prev", None).await;
-    panel.root("额度 · Antigravity (1/2) · 4/7").await;
-    panel.action("open_panel", Some("quota")).await;
-    panel.root("额度 · Antigravity (2/2) · 5/7").await;
-    panel.popover(true).await;
+    let refreshing = |root: &Value| {
+        nodes(root, "text")
+            .iter()
+            .any(|node| node["value"] == "正在刷新额度…" && node["shimmer"] == true)
+    };
+    assert!(refreshing(&panel.root("额度 · 4/4").await));
+    while let Some((id, runner)) = requests.pop() {
+        let mut response =
+            serde_json::to_vec(&RpcFrame::ok(id, json!({"runner_id":runner}))).unwrap();
+        response.push(b'\n');
+        panel.input.write_all(&response).await.unwrap();
+        assert_eq!(
+            refreshing(&panel.root("额度 · 4/4").await),
+            !requests.is_empty()
+        );
+    }
     panel.action("open_panel", Some("quota")).await;
     panel.popover(false).await;
     panel.visibility(false).await;
     panel
         .send(
             "core.session_updated",
-            json!({"session": {"id": "background", "usage": {
-                "context": {"used_tokens": 10, "window_tokens": 10}
-            }}}),
+            json!({"session":{"id":"background","runner_id":"codex"}}),
         )
         .await;
     panel
         .send(
             "core.session_updated",
-            json!({"session": {
-                "id": "session", "runner_id": "agy", "model": "claude-opus"
-            }}),
+            json!({"session":{"id":"session","runner_id":"agy","model":"claude-opus"}}),
         )
         .await;
-    let items = panel.items().await;
-    assert_eq!(items[0].label, "Claude / GPT · 5 小时 0%");
+    assert_eq!(
+        panel.items().await[0].label,
+        "Claude / GPT · 5 小时 剩 100%"
+    );
     panel.action("open_panel", Some("quota")).await;
     panel.popover(true).await;
     panel.visibility(true).await;
-    panel.root("额度 · Antigravity (1/2) · 4/7").await;
+    panel.root("额度 · 4/4").await;
+    panel.finish().await;
+}
+
+#[tokio::test]
+async fn footer_and_visible_rings_use_remaining_quota_and_inclusive_alert_thresholds() {
+    let mut panel = Panel::start(
+        json!([{"id":"session","runner_id":"codex"}]),
+        json!([]),
+        json!([]),
+    )
+    .await;
+    assert!(panel.items().await.is_empty());
+    panel.action("open_panel", Some("quota")).await;
+    panel.popover(true).await;
+    panel.visibility(true).await;
+    panel.root("额度 · 4/4").await;
+    for (used, reached, remaining, tone) in [
+        (79, false, 21, "muted"),
+        (80, false, 20, "warning"),
+        (94, false, 6, "warning"),
+        (95, false, 5, "danger"),
+        (100, false, 0, "danger"),
+        (10, true, 0, "danger"),
+    ] {
+        panel
+            .send(
+                "core.account_updated",
+                json!({"account":{"runner_id":"codex","state":"ok","limits":[
+                    {"label":"主要额度","window_minutes":300,"used_percent":used,"reached":reached}
+                ]}}),
+            )
+            .await;
+        let (items, root) = panel.view("额度 · 4/4").await;
+        assert_eq!(items[0].id, "account");
+        assert_eq!(items[0].label, format!("5 小时 剩 {remaining}%"));
+        assert_eq!(items[0].tone.as_deref(), Some(tone));
+        assert_eq!(
+            nodes(&root, "progress")[0]["value_label"],
+            format!("{remaining}%")
+        );
+    }
     panel.finish().await;
 }

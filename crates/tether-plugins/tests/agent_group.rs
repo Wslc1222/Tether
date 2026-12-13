@@ -49,6 +49,16 @@ impl HostBridge for AppBridge {
                     serde_json::from_value(params).expect("桌面宿主必须能解析表单");
                 let (title, values) = self.dialog_replies.lock().unwrap().pop_front().unwrap();
                 assert_eq!(dialog.title, title);
+                if title == "新建群聊" {
+                    assert_eq!(
+                        dialog
+                            .fields
+                            .iter()
+                            .map(|field| field.key.as_str())
+                            .collect::<Vec<_>>(),
+                        ["name", "workspace_id"]
+                    );
+                }
                 for field in values.as_object().unwrap().keys() {
                     assert!(
                         dialog.fields.iter().any(|spec| &spec.key == field),
@@ -547,6 +557,13 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             .unwrap();
     }
 
+    async fn open_filters(&self) -> Value {
+        self.click_from("toggle_quota_popover", MainHeader, None)
+            .await;
+        self.wait_view(Popover, |view| has_text(view, "视图筛选"))
+            .await
+    }
+
     async fn select_panel(&self, action_id: &str, value: &str) -> Value {
         self.select_in(RightPanel, action_id, value).await
     }
@@ -650,7 +667,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
     async fn create_group(&self) -> String {
         self.bridge.dialog_replies.lock().unwrap().push_back((
             "新建群聊",
-            json!({"name": GROUP, "description": "内核与群聊对接", "workspace_id": self.workspace_id}),
+            json!({"name": GROUP, "workspace_id": self.workspace_id}),
         ));
         self.click_from("new_group", LeftSidebar, None).await;
         self.expect_panel_calls(&[true]).await;
@@ -722,6 +739,12 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             .await;
         }
 
+        let panel = self
+            .wait_view(RightPanel, |view| has_text(view, "成员 B"))
+            .await;
+        assert!(!panel.to_string().contains("本群累计 Token"));
+        assert!(!panel.to_string().contains("跟随全局"));
+        assert!(has_text(&panel, "合成执行器 · test-model · 最大 high"));
         let group = self.group_state(&group_id).await;
         assert!(group["group"]["lead_member_id"].is_null());
         let members = group["members"].as_array().unwrap();
@@ -858,7 +881,12 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
                             && button["icon"].is_string()
                             && button["icon_only"] == true
                             && (button["label"].as_str().is_none_or(str::is_empty)
-                                || button["tooltip"] != button["label"])
+                                || (button["tooltip"] != button["label"]
+                                    && !(button["action_id"] == "toggle_quota_popover"
+                                        && button["tooltip"].as_str().is_some_and(|tip| {
+                                            tip.starts_with("视图与额度（当前筛选：")
+                                                && tip.ends_with('）')
+                                        }))))
                     })
                     .is_none(),
                     "图标按钮应提供可读的标签和提示：{node}",
@@ -1000,8 +1028,37 @@ async fn empty_main_header_can_toggle_quota_popover() {
     group
         .click_from("toggle_quota_popover", MainHeader, None)
         .await;
+    let filters = group
+        .wait_view(Popover, |view| has_text(view, "视图筛选"))
+        .await;
+    assert_eq!(filters["min_height"], 168.0);
+    assert!(has_text(&filters, "先在左侧选择一个群聊"));
+    for (runner, label, used) in [("agy", "Claude", 5), ("codex", "主要额度", 80)] {
+        group.host.push_account_updated(serde_json::from_value(json!({
+            "runner_id":runner,"state":"ok","limits":[{"id":"limit","label":label,"used_percent":used,"window_minutes":300,"reached":false}]
+        })).unwrap());
+    }
+    group.click_from("quota_page_next", Popover, None).await;
+    let quota = group
+        .wait_view(Popover, |view| keyed(view, "quota-codex").is_some())
+        .await;
+    assert!(has_text(&quota, "额度"));
+    assert!(action(&quota, "refresh_quota").is_some());
+    for (key, style, color, remaining) in [
+        ("quota-agy", "color", "#D97757", "95%"),
+        ("quota-codex", "tone", "neutral", "20%"),
+    ] {
+        let ring = find_node(keyed(&quota, key).unwrap(), &|item| {
+            item["kind"] == "progress"
+        })
+        .unwrap();
+        assert_eq!(ring["variant"], "circle");
+        assert_eq!(ring["value_label"], remaining);
+        assert_eq!(ring[style], color);
+    }
+    group.click_from("quota_page_prev", Popover, None).await;
     group
-        .wait_view(Popover, |view| view["min_height"] == 168.0)
+        .wait_view(Popover, |view| has_text(view, "视图筛选"))
         .await;
     group
         .wait_view(MainHeader, |header| {
@@ -1045,7 +1102,13 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     assert_eq!(strip["items"][0]["id"], strip["active_id"]);
     assert_eq!(strip["items"][0]["closable"], true);
     assert_eq!(strip["rename_action_id"], "rename_topic");
-    assert_eq!(action(&header, "open_history").unwrap()["icon"], "clock");
+    assert!(action(&header, "open_history").is_none());
+    assert_eq!(
+        action(&header, "toggle_quota_popover").unwrap()["label"],
+        "视图与额度"
+    );
+    assert!(keyed(&view, "chat-filter-bar").is_none());
+    assert!(action(&view, "filter_member").is_none());
     assert_eq!(header["direction"], "row");
     assert!(header.get("height").is_none());
     assert_eq!(header["padding_x"], "md");
@@ -1082,25 +1145,37 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     let panel = group.select_panel("switch_panel_tab", "settings").await;
     assert!(keyed(&panel, "panel-member-form").is_none());
     let settings = keyed(&panel, "panel-group-settings").unwrap();
+    assert!(keyed(settings, "gs_desc").is_none());
+    assert_eq!(keyed(settings, "gs_name").unwrap()["value"], GROUP);
     assert_eq!(
-        keyed(settings, "gs_desc").unwrap()["value"],
-        "内核与群聊对接"
+        keyed(settings, "gs_workspace").unwrap()["selected"],
+        group.workspace_id
     );
-    let description = "发布前先评审群聊与内核的对接";
+    assert!(has_text(settings, "历史话题与记录"));
+    for (id, label) in [
+        ("save_group_settings", "保存更改"),
+        ("archive_group", "归档群聊"),
+    ] {
+        let button = action(settings, id).unwrap();
+        assert_eq!(button["label"], label);
+        assert_eq!(button["icon_only"], false);
+    }
+    let renamed = "发布联调";
     group
         .click_from(
             "save_group_settings",
             RightPanel,
-            Some(json!({"gs_name": GROUP, "gs_desc": description})),
+            Some(json!({"gs_name": renamed})),
         )
         .await;
     group
         .wait_view(RightPanel, |panel| {
-            keyed(panel, "gs_desc").is_some_and(|field| field["value"] == description)
+            keyed(panel, "gs_name").is_some_and(|field| field["value"] == renamed)
         })
         .await;
-    let settings = group.group_state(&group_id).await;
-    assert_eq!(settings["group"]["description"], description);
+    let saved = group.group_state(&group_id).await;
+    assert_eq!(saved["group"]["name"], renamed);
+    assert_eq!(saved["group"]["description"], "");
 
     let composer = keyed(&view, "composer_input").unwrap();
     assert_eq!(composer["kind"], "chat_composer");
@@ -1119,7 +1194,8 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     group.send("@成员 A 准备发布说明").await;
     let a = group.next_turn("成员 A").await;
     let a_session = a.request.session_id.clone();
-    assert!(a.request.prompt.contains(description));
+    assert!(a.request.prompt.contains(renamed));
+    assert!(!a.request.prompt.contains("群简介"));
     assert!(a.request.prompt.contains("处理 成员 A 的分工"));
     assert!(
         !a.request.prompt.contains(&old_context),
@@ -1140,7 +1216,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         loop {
             let snapshot = group.host.snapshot(PLUGIN).unwrap();
             if let Some(tag) = snapshot.session_tags.get(&a_session) {
-                assert!(tag.label.starts_with(&format!("{GROUP} · ")));
+                assert!(tag.label.starts_with(&format!("{renamed} · ")));
                 assert!(tag.label.ends_with(" · 成员 A"));
                 assert_eq!(tag.tooltip, Some(format!("群聊：{}", tag.label)));
                 assert_eq!(tag.icon.as_deref(), Some("messages-square"));
@@ -1330,13 +1406,14 @@ async fn parallel_replies_return_to_lead_across_multiple_waves_without_warning_c
         .wait_main_stopped(|view| has_text(view, "三轮核对全部结束"))
         .await;
     assert!(!has_text(&all, "群聊看门狗"));
-    group
-        .click_node(keyed(&all, "view-main").unwrap(), MainView, None)
-        .await;
+    let filters = group.open_filters().await;
+    assert_eq!(keyed(&filters, "view-mode").unwrap()["selected"], "all");
+    let filters = group.select_in(Popover, "set_view_mode", "main").await;
+    assert!(keyed(&filters, "restore-all").is_some());
     let main = group
         .wait_main(|view| {
-            keyed(view, "view-main").is_some_and(|button| button["tone"] == "secondary")
-                && has_text(view, "三轮核对全部结束")
+            has_text(view, "三轮核对全部结束")
+                && keyed(view, "show-collaborative-replies").is_some()
         })
         .await;
     assert!(!has_text(&main, "群聊看门狗"));
@@ -1519,7 +1596,7 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
         .await;
     group
         .wait_view(RightPanel, |view| {
-            has_text(view, "合成执行器 · test-model") && has_text(view, "最大 high")
+            has_text(view, "合成执行器 · test-model · 最大 high")
         })
         .await;
 
@@ -1575,7 +1652,11 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
         .await;
     group
         .wait_view(RightPanel, |view| {
-            has_text(view, "合成执行器 · test-model") && has_text(view, "最大 xhigh · Fast")
+            has_text(view, "合成执行器 · test-model · 最大 xhigh")
+                && find_node(view, &|node| {
+                    node["kind"] == "badge" && node["label"] == "Fast"
+                })
+                .is_some()
         })
         .await;
     let members = group.group_state(&group_id).await;
@@ -1623,7 +1704,7 @@ async fn direct_follow_up_inherits_the_latest_delegation_for_the_same_session() 
         .await;
     group
         .wait_view(RightPanel, |view| {
-            has_text(view, "合成执行器 · test-model") && has_text(view, "最大 xhigh")
+            has_text(view, "合成执行器 · test-model · 最大 xhigh")
         })
         .await;
 
@@ -1687,7 +1768,7 @@ async fn round_robin_bare_delegation_replaces_an_earlier_thinking_override() {
         .await;
     group
         .wait_view(RightPanel, |view| {
-            has_text(view, "执行成员") && has_text(view, "最大 xhigh")
+            has_text(view, "执行成员") && has_text(view, "合成执行器 · test-model · 最大 xhigh")
         })
         .await;
 
@@ -1883,10 +1964,17 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
     let streaming = group.wait_main(|view| has_text(view, REPORT)).await;
     assert!(has_text(&streaming, "你 → 成员 A"));
     assert!(has_text(&streaming, "↩ 你"));
-    assert!(find_node(&streaming, &|node| node["label"] == "1 进行中").is_some());
+    assert!(keyed(&streaming, &a_filter).is_none());
     assert!(action(&streaming, "toggle_message").is_none());
+    let filters = group.open_filters().await;
+    let target = keyed(&filters, &a_filter).unwrap();
+    assert!(has_text(target, "生成中"));
+    group.click_node(target, Popover, None).await;
     group
-        .click_node(keyed(&streaming, &a_filter).unwrap(), MainView, None)
+        .wait_view(MainHeader, |header| {
+            action(header, "toggle_quota_popover")
+                .is_some_and(|button| button["tooltip"] == "视图与额度（当前筛选：成员 A）")
+        })
         .await;
     let busy = group
         .wait_main(|view| keyed(view, "composer-send-alternate").is_some())
@@ -1933,10 +2021,8 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
         "展开全文"
     );
     group.click("toggle_message").await;
-    let expanded = group.wait_main(|view| has_text(view, REPORT)).await;
-    group
-        .click_node(keyed(&expanded, "view-main").unwrap(), MainView, None)
-        .await;
+    group.wait_main(|view| has_text(view, REPORT)).await;
+    group.select_in(Popover, "set_view_mode", "main").await;
     let mainline = group
         .wait_main(|view| keyed(view, "show-collaborative-replies").is_some())
         .await;
@@ -1968,8 +2054,15 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
             && has_text(card, &format!("执行出错: {}", ERROR.replace('\n', " ")))
     })
     .is_some());
-    assert!(has_text(&failure, "· 1 失败"));
-    assert!(find_node(&failure, &|node| node["label"] == "成员 B · 失败").is_some());
+    let b_filter = format!(
+        "filter-member-{}",
+        state["members"][1]["id"].as_str().unwrap()
+    );
+    group
+        .wait_view(Popover, |view| {
+            keyed(view, &b_filter).is_some_and(|chip| has_text(chip, "失败"))
+        })
+        .await;
     group.finish().await;
 }
 
@@ -2186,7 +2279,7 @@ async fn composer_images_reach_the_lead_and_follow_handoffs_and_quotes() {
     group
         .wait_view(RightPanel, |panel| {
             find_node(panel, &|node| {
-                node["kind"] == "text" && node["value"] == "Lead"
+                node["kind"] == "badge" && node["label"] == "Lead"
             })
             .is_some()
         })
@@ -2393,7 +2486,8 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     let card_key = format!("panel-member-{member_id}");
     group
         .wait_view(RightPanel, |view| {
-            keyed(view, &card_key).is_some_and(|card| has_text(card, "跟随全局 · 并发 ×2"))
+            keyed(view, &card_key)
+                .is_some_and(|card| has_text(card, "合成执行器 · test-model · 最大 xhigh · ×2"))
         })
         .await;
     assert_eq!(
@@ -2427,22 +2521,23 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     assert_ne!(first_session, second_session);
     let view = group
         .wait_main(|view| {
-            [1, 2].iter().all(|slot| {
-                keyed(view, &format!("filter-member-{member_id}#{slot}"))
-                    .is_some_and(|chip| chip["label"] == format!("执行者-{slot} · 生成中"))
-            }) && keyed(view, "composer_input").is_some_and(|composer| {
+            keyed(view, "composer_input").is_some_and(|composer| {
                 composer["completions"][0]["items"]
                     .as_array()
                     .is_some_and(|items| items.iter().any(|item| item["value"] == "执行者-2"))
             })
         })
         .await;
-    let filters = keyed(&view, "chat-filter-bar").unwrap();
+    assert!(keyed(&view, "chat-filter-bar").is_none());
+    let popover = group.open_filters().await;
+    let filters = keyed(&popover, "filter-members").unwrap();
     let topic_id = group.group_state(&group_id).await["group"]["topic_id"].clone();
     for (slot, session) in [(1, &first_session), (2, &second_session)] {
         let status = keyed(filters, &format!("member-status-{member_id}#{slot}")).unwrap();
         let chip = keyed(status, &format!("filter-member-{member_id}#{slot}")).unwrap();
         assert_eq!(chip["action_id"], "filter_member");
+        assert!(has_text(chip, &format!("执行者-{slot}")));
+        assert!(has_text(chip, "生成中"));
         assert_eq!(
             chip["payload"],
             json!({"group_id": group_id, "topic_id": topic_id, "member_id": member_id, "instance_slot": slot})
@@ -2488,7 +2583,7 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     let stop = action(first_row, "stop_member").unwrap();
     assert_eq!(stop["payload"]["instance_slot"], 1);
     let chip = keyed(filters, &format!("filter-member-{member_id}#1")).unwrap();
-    group.click_node(chip, MainView, None).await;
+    group.click_node(chip, Popover, None).await;
     let focused = group
         .wait_main(|view| {
             keyed(view, "composer_input").is_some_and(|composer| {
@@ -2496,8 +2591,17 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
             })
         })
         .await;
-    let status = keyed(&focused, &format!("member-status-{member_id}#1")).unwrap();
-    assert!(action(status, "stop_member").is_none());
+    let status_key = format!("member-status-{member_id}#1");
+    assert!(keyed(&focused, &status_key).is_none());
+    let updated = group
+        .wait_view(Popover, |view| {
+            keyed(view, &status_key).is_some_and(|row| has_text(row, "待审批"))
+        })
+        .await;
+    assert_eq!(
+        action(keyed(&updated, &status_key).unwrap(), "stop_member").unwrap()["payload"],
+        stop["payload"]
+    );
     group.click_node(stop, RightPanel, None).await;
     group
         .wait_main(|view| {
@@ -2576,6 +2680,25 @@ async fn parallel_topics_isolate_turns_and_archive_only_the_selected_topic() {
 
     group.send("@成员 A 新话题任务").await;
     let fresh = group.next_turn("成员 A").await;
+    let header = group
+        .wait_view(MainHeader, |view| {
+            keyed(view, "topic-tabs").is_some_and(|tabs| {
+                tabs["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item["dot_tone"] == "info")
+                    .count()
+                    == 2
+            })
+        })
+        .await;
+    assert!(action(&header, "open_history").is_none());
+    let main = group
+        .wait_main(|view| has_text(view, "@成员 A 新话题任务"))
+        .await;
+    assert!(keyed(&main, "topic-workspace-conflict").is_none());
+    assert!(keyed(&main, "chat-filter-bar").is_none());
     assert_ne!(fresh.request.session_id, old_session);
     assert!(fresh.request.prompt.contains("新话题任务"));
     assert!(!fresh.request.prompt.contains("旧话题"));
@@ -2641,7 +2764,9 @@ async fn parallel_topics_isolate_turns_and_archive_only_the_selected_topic() {
         current_topic
     );
 
-    group.click_from("open_history", MainHeader, None).await;
+    let settings = group.select_panel("switch_panel_tab", "settings").await;
+    assert!(has_text(&settings, "共 2 个话题"));
+    group.click_from("open_history", RightPanel, None).await;
     let archived_key = format!("history-topic-{}", old_topic.as_str().unwrap());
     let history = group
         .wait_view(Modal, |view| keyed(view, &archived_key).is_some())

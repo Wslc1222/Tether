@@ -442,15 +442,14 @@ class Orchestrator:
         self.app.group_changed(group_id)
         return topic
 
-    def topic_activity(self, group_id: str, topic_id: str) -> tuple[str | None, bool]:
+    def topic_activity(self, group_id: str, topic_id: str) -> str | None:
         executions = self.group_executions(group_id, topic_id=topic_id, include_unused=True)
-        states = [(execution, self.member_state(execution)) for execution in executions]
-        running = self.store.list_runs(group_id, OPEN_RUNS, topic_id=topic_id)
-        waiting = any(state["status"] == "waiting" for _, state in states)
-        busy = running or any(state["status"] != "idle" for _, state in states)
-        writable = any(execution["can_edit_files"] and state["status"] == "running"
-                       and state["status_hint"] == "生成中" for execution, state in states)
-        return ("warning" if waiting else "info" if busy else None), writable
+        statuses = {self.member_state(execution)["status"] for execution in executions}
+        if "waiting" in statuses:
+            return "warning"
+        if statuses - {"idle"} or self.store.list_runs(group_id, OPEN_RUNS, topic_id=topic_id):
+            return "info"
+        return None
 
     def post_message(
         self,

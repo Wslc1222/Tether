@@ -669,7 +669,11 @@ pub enum UiNode {
         variant: Option<ProgressVariant>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "progress_value"
+        )]
         value: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
@@ -677,6 +681,22 @@ pub enum UiNode {
         value_label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tone: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "progress_color"
+        )]
+        color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tooltip: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "progress_size"
+        )]
+        size: Option<String>,
     },
     KeyValue {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1036,6 +1056,43 @@ fn deserialize_drag_payload<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Value>, D::Error> {
     Value::deserialize(deserializer).map(Some)
+}
+
+fn progress_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    let value = Option::<f64>::deserialize(deserializer)?;
+    if value.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v)) {
+        return Err(serde::de::Error::custom(
+            "progress.value 必须是 0 到 1 之间的有限数值",
+        ));
+    }
+    Ok(value)
+}
+
+fn progress_color<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let color = Option::<String>::deserialize(deserializer)?;
+    if let Some(value) = &color {
+        if !value
+            .strip_prefix('#')
+            .is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(serde::de::Error::custom("progress.color 必须为 #RRGGBB"));
+        }
+    }
+    Ok(color)
+}
+
+fn progress_size<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let size = Option::<String>::deserialize(deserializer)?;
+    if !matches!(size.as_deref(), None | Some("sm" | "md")) {
+        return Err(serde::de::Error::custom("progress.size 必须为 sm 或 md"));
+    }
+    Ok(size)
 }
 
 fn grid_columns<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {

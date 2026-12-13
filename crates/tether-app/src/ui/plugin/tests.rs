@@ -6505,3 +6505,89 @@ for i in range(1, 34):
     draw(&mut visual);
     assert!((anchor_top(&mut visual) - before_switch).abs() <= px(1.));
 }
+
+#[gpui_kit::test]
+fn progress_rings_center_values_and_stack_captions_in_both_themes(cx: &mut TestAppContext) {
+    use gpui_kit::component::{Theme, ThemeMode};
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("indicators");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "indicators"
+name = "指标"
+version = "1"
+entry = "python3 main.py"
+slots = ["main_view"]
+[entries.rail]
+icon = "gauge"
+label = "指标"
+target = "main_view"
+sidebar_mode = "none"
+"#,
+    )
+    .unwrap();
+    fs::write(plugin.join("main.py"), r##"
+import json, sys
+for line in sys.stdin:
+    if json.loads(line).get("event") == "host.init":
+        root = {"kind":"grid","columns":3,"children":[
+            {"kind":"progress","variant":"circle","label":"同步比例","value":0.95,"value_label":"95%",
+             "color":"#D97757","tone":"neutral","size":"sm","caption":"3小时后重置","tooltip":"本周同步比例 95%"},
+            {"kind":"progress","variant":"circle","label":"当日额度","value":0,"value_label":"0%",
+             "tone":"neutral","caption":"明日重置"},
+            {"kind":"progress","variant":"circle","label":"读取中","tone":"info","value_label":"—"}
+        ]}
+        print(json.dumps({"event":"ui.render","params":{"slot":"main_view","root":root}}), flush=True)
+"##).unwrap();
+    let handle = start_panel_fixture(cx, dir.path(), View::Plugin("indicators".into()), px(840.));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "同步比例");
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        visual.update(|window, cx| {
+            Theme::change(mode, None, cx);
+            super::Palette::current(cx).apply(cx);
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                super::tone_color(Some("neutral"), cx),
+                Some(super::Palette::current(cx).text_primary)
+            );
+            assert_eq!(
+                super::progress_color("#D97757"),
+                gpui_kit::rgb(0xD97757).into()
+            );
+        });
+        let small = visual.debug_bounds("plugin-progress-ring:sm").unwrap();
+        let medium = visual.debug_bounds("plugin-progress-ring:md").unwrap();
+        assert_eq!(small.size, size(px(40.), px(40.)));
+        assert_eq!(medium.size, size(px(48.), px(48.)));
+        visual.update(|window, _| {
+            let texts = texts(window);
+            let bounds = |label: &str| {
+                texts
+                    .iter()
+                    .find(|entry| entry.visible() && entry.text() == label)
+                    .unwrap_or_else(|| panic!("未显示 {label}"))
+                    .bounds()
+            };
+            for (value, label, caption) in [
+                ("95%", "同步比例", "3小时后重置"),
+                ("0%", "当日额度", "明日重置"),
+            ] {
+                let value = bounds(value);
+                let label = bounds(label);
+                let caption = bounds(caption);
+                assert!(value.bottom() < label.top() && label.bottom() <= caption.top());
+                assert!((value.center().x - label.center().x).abs() <= px(1.));
+                assert!((value.center().x - caption.center().x).abs() <= px(1.));
+            }
+            assert!(bounds("95%").right() < bounds("0%").left());
+            assert!(bounds("0%").right() < bounds("—").left());
+            assert!((bounds("95%").center().x - small.center().x).abs() <= px(1.));
+            assert!((bounds("95%").center().y - small.center().y).abs() <= px(1.));
+            assert!((bounds("0%").center().y - medium.center().y).abs() <= px(1.));
+        });
+    }
+}

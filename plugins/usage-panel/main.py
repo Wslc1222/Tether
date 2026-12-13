@@ -11,7 +11,7 @@ MISSING = "未提供"
 SUMMARY = "usage_summary"
 REFRESH = "refresh_accounts"
 GENERIC_LIMIT_LABELS = {"主要额度", "次要额度", "额度窗口"}
-SESSION_PANELS = {"context": "上下文", "cache": "缓存", "perf": "性能"}
+PANELS = {"context": "上下文", "cache": "缓存", "perf": "性能", "quota": "额度"}
 
 
 def notify(event, **params):
@@ -125,12 +125,11 @@ def duration(minutes):
 def limit_label(limit):
     minutes = limit.get("window_minutes")
     label = (limit.get("label") or "").strip()
-    if " · " in label:
-        group, suffix = label.split(" · ", 1)
-        if suffix in GENERIC_LIMIT_LABELS and minutes:
-            return f"{group} · {duration(minutes)}"
-        return label
-    return duration(minutes) if minutes else label or "额度窗口"
+    group, _, suffix = label.rpartition(" · ")
+    if minutes and (not suffix or suffix in GENERIC_LIMIT_LABELS or suffix == duration(minutes)):
+        window = "每周" if minutes == 10080 else duration(minutes)
+        return f"{group} · {window}" if group else window
+    return label or "额度窗口"
 
 
 def label_tokens(text):
@@ -153,12 +152,17 @@ def pick_footer_limit(limits, model):
     return limits[0]
 
 
-def limit_value(limit):
+def remaining_percent(limit):
     if limit.get("reached"):
-        return "已触顶"
-    percent = limit.get("used_percent")
-    if percent is not None:
-        return f"{percent:.0f}%"
+        return 0.0
+    used = limit.get("used_percent")
+    return max(0.0, min(100.0, 100.0 - used)) if used is not None else None
+
+
+def limit_summary(limit):
+    remaining = remaining_percent(limit)
+    if remaining is not None:
+        return f"剩余 {percent_label(remaining)}"
     used, total = limit.get("used"), limit.get("limit")
     if used is not None or total is not None:
         value = f"{compact(used)} / {compact(total)}"
@@ -250,7 +254,13 @@ def performance_panel(usage):
     ]
 
 
-def quota_panel(account, limits):
+def quota_panel(runner_id, name, account):
+    heading = [text(name, "label")]
+    plan = (account.get("plan") or {}).get("label")
+    if plan:
+        heading.append({"kind": "badge", "label": plan, "tone": "muted"})
+    items = [{"kind": "box", "direction": "row", "align": "center", "gap": "xs",
+              "children": heading}]
     state = account.get("state")
     if state != "ok":
         status = {
@@ -258,31 +268,65 @@ def quota_panel(account, limits):
             "signed_out": "未登录",
             "error": account.get("message") or "获取额度失败",
         }.get(state, "尚未获取")
-        return [text(status, "caption", "warning" if state == "error" else "muted")]
+        return [*items, text(status, "caption", "warning" if state == "error" else "muted")]
 
-    plan_label = (account.get("plan") or {}).get("label")
-    items = [key_value(("套餐", plan_label))] if plan_label else []
+    limits = account.get("limits")
     if not limits:
         return [*items, text(f"额度{MISSING}", "caption", "muted")]
     now = time.time() * 1000
-    for limit in limits:
-        percent = limit.get("used_percent")
+    rings = []
+    labels = [limit_label(limit) for limit in limits]
+    groups = [label.split(" · ", 1)[0] for label in labels]
+    for limit, label, group in zip(limits, labels, groups):
+        remaining = remaining_percent(limit)
         resets = limit.get("resets_at_ms")
         if resets is None:
-            reset_label = f"重置时间{MISSING}"
-            if percent == 0 and not limit.get("reached"):
-                reset_label = "尚未使用（未开始计时）"
+            caption, reset_label = "重置未知", f"重置时间{MISSING}"
+            if remaining == 100:
+                caption, reset_label = "未计时", "尚未使用（未开始计时）"
         elif resets > now:
-            reset_label = f"{duration(math.ceil((resets - now) / 60_000))}后重置"
+            minutes = math.ceil((resets - now) / 60_000)
+            reset_label = f"{duration(minutes)}后重置"
+            if minutes >= 24 * 60:
+                minutes -= minutes % 60
+            caption = duration(minutes).replace(" ", "") + "后"
         else:
-            reset_label = "已到重置时间"
-        items.append({
-            "kind": "column", "gap": "xs", "children": [
-                progress(limit_label(limit), limit_value(limit), percent,
-                         "danger" if limit.get("reached") else risk(percent)),
-                text(reset_label, "caption", "muted"),
-            ],
-        })
+            caption, reset_label = "已到期", "已到重置时间"
+
+        short = group
+        if groups.count(group) > 1:
+            minutes = limit.get("window_minutes")
+            if label == group and minutes:
+                window = "每周" if minutes == 10080 else duration(minutes)
+                short = f"{group} {window}"
+                label = f"{group} · {window}"
+            else:
+                short = label.replace(" · ", " ")
+        ring = {
+            "kind": "progress", "variant": "circle", "size": "sm",
+            "label": short,
+            "value_label": percent_label(remaining) if remaining is not None else "—",
+            "caption": caption, "tooltip": f"{label} · {limit_summary(limit)} · {reset_label}",
+        }
+        if remaining is not None:
+            ring["value"] = remaining / 100.0
+        brand = label.lower()
+        if limit.get("reached"):
+            ring["tone"] = "danger"
+        elif any(word in brand for word in ("claude", "anthropic", "sonnet", "opus", "haiku")):
+            ring["color"] = "#D97757"
+        elif "gemini" in brand or "google" in brand:
+            ring["color"] = "#3B82F6" if "flash" in brand else "#6366F1"
+        elif runner_id == "codex" or any(word in brand for word in ("codex", "openai", "gpt")):
+            ring["tone"] = "neutral"
+        else:
+            ring["tone"] = "accent"
+        rings.append(ring)
+    wide_labels = len(set(groups)) < len(groups)
+    items.append({
+        "kind": "grid", "columns": 2 if len(rings) in (1, 2, 4) or wide_labels else 3,
+        "gap": "xs", "min_column_width": 76, "children": rings,
+    })
     return items
 
 
@@ -294,7 +338,7 @@ class UsagePanel:
         self.accounts = {}
         self.settings = {}
         self.popover_visible = False
-        self.page = ("context", None, 0)
+        self.page = "context"
         self.refresh_requests = {}
         self.refresh_sequence = 0
 
@@ -338,41 +382,27 @@ class UsagePanel:
             return
         elif event == "ui.action":
             action = params["action_id"]
-            session = self.sessions.get(self.active_session_id) or {}
             if action == "open_panel":
                 panel = (params.get("payload") or {}).get("panel")
-                pages = self.pages(session)
-                target = next((page for page in pages if page[0] == panel), None)
-                if target is None:
+                if panel not in PANELS:
                     return
-                if panel == "quota":
-                    runner_id = session.get("runner_id")
-                    account = self.accounts.get(runner_id) or {}
-                    limit = pick_footer_limit(account.get("limits"), session.get("model"))
-                    if limit is not None:
-                        target = next((
-                            page for page, (_, limits) in pages.items()
-                            if page[:2] == ("quota", runner_id)
-                            and any(window is limit for window in limits)
-                        ), target)
-                if self.popover_visible and self.page == target:
+                if self.popover_visible and self.page == panel:
                     notify("ui.set_popover", open=False, action_id=SUMMARY)
                     return
-                self.page = target
+                self.page = panel
                 if self.popover_visible:
                     self.render_popover()
                 notify("ui.set_popover", open=True, action_id=SUMMARY)
                 return
             if action in ("page_prev", "page_next"):
-                pages = list(self.pages(session))
+                pages = list(PANELS)
                 step = -1 if action == "page_prev" else 1
                 self.page = pages[(pages.index(self.page) + step) % len(pages)]
                 if self.popover_visible:
                     self.render_popover()
                 return
             elif action == REFRESH:
-                runner_id = self.page[1] or session.get("runner_id")
-                runner_ids = [runner_id] if runner_id else [
+                runner_ids = [
                     runner_id for runner_id, runner in self.runners.items() if runner.get("available")
                 ]
                 if not runner_ids:
@@ -399,28 +429,6 @@ class UsagePanel:
         self.render()
         if self.popover_visible:
             self.render_popover()
-
-    def pages(self, session):
-        pages = {(panel, None, 0): (title, []) for panel, title in SESSION_PANELS.items()}
-        active_runner = session.get("runner_id")
-        runner_ids = dict.fromkeys(
-            ([active_runner] if active_runner else []) + list(self.runners) + list(self.accounts)
-        )
-        for runner_id in runner_ids:
-            account = self.accounts.get(runner_id) or {}
-            limits = (account.get("limits") or []) if account.get("state") == "ok" else []
-            page_size = 2 if (account.get("plan") or {}).get("label") else 3
-            count = max(1, (len(limits) + page_size - 1) // page_size)
-            name = (self.runners.get(runner_id) or {}).get("display_name") or runner_id
-            for index in range(count):
-                title = f"额度 · {name}"
-                if count > 1:
-                    title += f" ({index + 1}/{count})"
-                start = index * page_size
-                pages["quota", runner_id, index] = (title, limits[start:start + page_size])
-        if not runner_ids:
-            pages["quota", None, 0] = ("额度", [])
-        return pages
 
     def render(self):
         session = self.sessions.get(self.active_session_id) or {}
@@ -460,36 +468,29 @@ class UsagePanel:
             limits = account.get("limits")
             if account.get("state") == "ok" and limits:
                 limit = pick_footer_limit(limits, session.get("model"))
-                label, value = limit_label(limit), limit_value(limit)
-                if len(limits) > 1:
-                    tooltip = " · ".join(
-                        f"{limit_label(entry)} {limit_value(entry)}" for entry in limits
-                    )
-                else:
-                    tooltip = f"{label}套餐额度 · {value}"
-                item("account", f"{label} {value}", tooltip, panel="quota",
-                     tone="danger" if limit.get("reached") else risk(limit.get("used_percent")))
+                remaining = remaining_percent(limit)
+                tone = "muted"
+                if remaining is not None and remaining <= 20:
+                    tone = "danger" if remaining <= 5 else "warning"
+                value = f"剩 {percent_label(remaining)}" if remaining is not None else limit_summary(limit)
+                tooltip = " · ".join(
+                    f"{limit_label(entry)} {limit_summary(entry)}" for entry in limits
+                )
+                item("account", f"{limit_label(limit)} {value}", tooltip, panel="quota", tone=tone)
         notify("ui.set_status_items", items=items)
 
     def render_popover(self):
         session = self.sessions.get(self.active_session_id) or {}
         usage = session.get("usage") or {}
         warn = self.settings.get("warn_context_percent", 80)
-        pages = self.pages(session)
-        group, runner_id, _ = self.page
-        if self.page not in pages:
-            first_runner_page = (group, runner_id, 0)
-            self.page = first_runner_page if first_runner_page in pages else next(
-                page for page in pages if page[0] == group
-            )
-        title, limits = pages[self.page]
-        position = list(pages).index(self.page) + 1
+        title = PANELS[self.page]
+        position = list(PANELS).index(self.page) + 1
         prev_button = {"kind": "button", "label": "‹", "action_id": "page_prev",
                        "tone": "ghost", "size": "xs", "tooltip": "上一页"}
         next_button = {"kind": "button", "label": "›", "action_id": "page_next",
                        "tone": "ghost", "size": "xs", "tooltip": "下一页"}
         right = [next_button]
-        if group == "quota":
+        if self.page == "quota":
             right.insert(0, {"kind": "button", "label": "刷新额度", "action_id": REFRESH,
                              "icon": "refresh-cw", "icon_only": True, "tone": "ghost", "size": "xs"})
         header = {
@@ -497,21 +498,34 @@ class UsagePanel:
             "children": [
                 {"kind": "box", "direction": "row", "width": 48, "children": [prev_button]},
                 {"kind": "box", "grow": True, "children": [
-                    {**text(f"{title} · {position}/{len(pages)}", "caption"), "align": "center"},
+                    {**text(f"{title} · {position}/{len(PANELS)}", "caption"), "align": "center"},
                 ]},
                 {"kind": "box", "direction": "row", "justify": "end", "gap": "none",
                  "width": 48, "children": right},
             ],
         }
-        if group == "quota":
-            runner_id = self.page[1]
-            content = (quota_panel(self.accounts.get(runner_id) or {}, limits)
-                       if runner_id else [text("暂无执行器", "caption", "muted")])
-            if runner_id in self.refresh_requests.values():
+        if self.page == "quota":
+            active_runner = session.get("runner_id")
+            runner_ids = dict.fromkeys(
+                ([active_runner] if active_runner else []) + list(self.runners) + list(self.accounts)
+            )
+            # 浮卡由宿主统一纵向滚动，避免嵌套滚动区。
+            content = []
+            for runner_id in runner_ids:
+                if content:
+                    content.append({"kind": "divider"})
+                name = self.runners.get(runner_id, {}).get("display_name") or runner_id
+                content.append({
+                    "kind": "column", "gap": "xs",
+                    "children": quota_panel(runner_id, name, self.accounts.get(runner_id, {})),
+                })
+            if not runner_ids:
+                content.append(text("暂无执行器", "caption", "muted"))
+            if self.refresh_requests:
                 content.insert(0, {**text("正在刷新额度…", "caption", "muted"), "shimmer": True})
-        elif group == "context":
+        elif self.page == "context":
             content = context_panel(usage, warn)
-        elif group == "cache":
+        elif self.page == "cache":
             content = cache_panel(usage)
         else:
             content = performance_panel(usage)

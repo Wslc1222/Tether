@@ -97,30 +97,51 @@ impl TetherWindow {
         if self.runtime.is_none() {
             return;
         }
-        let new_draft = self.session_draft.is_none();
-        if new_draft {
-            let Some(workspace_id) = workspace_id
-                .or_else(|| {
-                    self.state
-                        .active()
-                        .map(|row| row.session.workspace_id.as_str())
-                })
-                .or_else(|| {
-                    self.state
-                        .workspaces
-                        .first()
-                        .map(|workspace| workspace.id.as_str())
-                })
-            else {
-                return;
-            };
-            self.session_draft = Some(SessionDraft {
-                id: Uuid::new_v4().to_string(),
-                workspace_id: workspace_id.into(),
-                options: DraftOptions::default(),
-            });
+        let Some(workspace_id) = workspace_id
+            .map(str::to_owned)
+            .or_else(|| {
+                self.state
+                    .active()
+                    .map(|row| row.session.workspace_id.clone())
+            })
+            .or_else(|| {
+                self.session_draft
+                    .as_ref()
+                    .map(|draft| draft.workspace_id.clone())
+            })
+            .or_else(|| {
+                self.state
+                    .workspaces
+                    .first()
+                    .map(|workspace| workspace.id.clone())
+            })
+        else {
+            return;
+        };
+        self.activate_workspace_draft(workspace_id, cx);
+        self.state.clear_selection();
+        self.set_view(View::Command, window, cx);
+        self.focus_composer(window, cx);
+    }
+
+    fn activate_workspace_draft(&mut self, workspace_id: String, cx: &App) {
+        // 文本编辑器和附件都以草稿 ID 为键，切换工作区时一起保留，不能改写原草稿的归属。
+        if let Some(draft) = self.session_draft.take() {
+            self.parked_drafts.insert(draft.workspace_id.clone(), draft);
         }
-        if new_draft || self.state.active().is_some() {
+        let parked = self.parked_drafts.remove(&workspace_id);
+        // 从已有会话新建时，空草稿继续沿用最近一次模型选择。
+        let use_defaults = parked.as_ref().is_none_or(|draft| {
+            self.state.active().is_some()
+                && self.drafts[&draft.id].read(cx).value().is_empty()
+                && self.draft_images.get(&draft.id).is_none_or(Vec::is_empty)
+        });
+        let mut draft = parked.unwrap_or_else(|| SessionDraft {
+            id: Uuid::new_v4().to_string(),
+            workspace_id,
+            options: DraftOptions::default(),
+        });
+        if use_defaults {
             let options = self.last_draft_options.get_or_insert_with(|| {
                 self.state
                     .sessions
@@ -133,14 +154,12 @@ impl TetherWindow {
                     .map(DraftOptions::from)
                     .unwrap_or_default()
             });
-            self.session_draft.as_mut().unwrap().options = options.clone();
-        }
-        if let Some(workspace_id) = workspace_id {
-            self.session_draft.as_mut().unwrap().workspace_id = workspace_id.into();
-        }
-        if new_draft || workspace_id.is_some() {
-            let runner = self
-                .draft_workspace()
+            draft.options.clone_from(options);
+            if let Some(runner) = self
+                .state
+                .workspaces
+                .iter()
+                .find(|workspace| workspace.id == draft.workspace_id)
                 .and_then(|workspace| workspace.default_runner.as_ref())
                 .filter(|id| {
                     self.state
@@ -148,15 +167,12 @@ impl TetherWindow {
                         .iter()
                         .any(|runner| runner.available && runner.id == **id)
                 })
-                .cloned();
-            if let Some(runner) = runner {
-                self.session_draft.as_mut().unwrap().options.runner_id = Some(runner);
+            {
+                draft.options.runner_id = Some(runner.clone());
             }
         }
+        self.session_draft = Some(draft);
         self.validate_draft_options();
-        self.state.clear_selection();
-        self.set_view(View::Command, window, cx);
-        self.focus_composer(window, cx);
     }
 
     pub(super) fn draft_workspace(&self) -> Option<&Workspace> {
@@ -260,6 +276,7 @@ impl TetherWindow {
         });
         self.open_session_menu = None;
         self.state.select_created(session);
+        self.open_session_tab(&id);
         let result = self
             .state
             .submit_prompt_with_images(&runtime, text, &mut images);
@@ -406,10 +423,8 @@ impl TetherWindow {
             choices,
             false,
             |view, value, cx| {
-                if let Some(draft) = &mut view.session_draft {
-                    draft.workspace_id = value;
-                    cx.notify();
-                }
+                view.activate_workspace_draft(value, cx);
+                cx.notify();
             },
             cx,
         ))

@@ -13,6 +13,7 @@ mod session;
 mod settings;
 mod sidebar_collapse;
 mod slash_composer;
+mod tab_strip;
 mod toast;
 mod workspace;
 
@@ -32,7 +33,7 @@ use std::{
 use gpui_kit::{
     base::{
         async_util::{unbounded, Receiver},
-        h_flex, v_flex, Placement, StyledExt,
+        h_flex, v_flex, Placement,
     },
     component::{
         button::{Button, ButtonVariants},
@@ -289,7 +290,9 @@ pub(crate) struct TetherWindow {
     view: View,
     rail_order: Vec<RailItem>,
     rail_scroll: ScrollHandle,
+    open_session_tabs: Vec<String>,
     session_draft: Option<SessionDraft>,
+    parked_drafts: HashMap<String, SessionDraft>,
     last_draft_options: Option<DraftOptions>,
     composer_picker: PickerState,
     title_picker: PickerState,
@@ -479,6 +482,7 @@ impl TetherWindow {
 
     fn restore_startup_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.state.active().map(|row| row.session.id.clone()) {
+            self.open_session_tab(&id);
             if self.view == View::Command {
                 self.open_unread_session(cx);
             }
@@ -603,7 +607,9 @@ impl TetherWindow {
             view,
             rail_order: DEFAULT_RAIL_ORDER.map(RailItem::BuiltIn).to_vec(),
             rail_scroll: ScrollHandle::new(),
+            open_session_tabs: Vec::new(),
             session_draft: None,
+            parked_drafts: HashMap::new(),
             last_draft_options: None,
             composer_picker: PickerState::default(),
             title_picker: PickerState::default(),
@@ -726,6 +732,7 @@ impl TetherWindow {
             runners_changed |= matches!(&event, RuntimeEvent::RunnerListUpdated(_));
             workspaces_changed |= matches!(&event, RuntimeEvent::WorkspaceChanged);
             if let RuntimeEvent::SessionDeleted(id) = &event {
+                self.open_session_tabs.retain(|tab| tab != id);
                 if let Some(row) = self
                     .state
                     .active()
@@ -914,13 +921,7 @@ impl TetherWindow {
         }
         if workspaces_changed {
             if self.draft_workspace().is_none() {
-                if let Some(draft) = &mut self.session_draft {
-                    if let Some(workspace) = self.state.workspaces.first() {
-                        draft.workspace_id.clone_from(&workspace.id);
-                    } else {
-                        self.session_draft = None;
-                    }
-                }
+                self.session_draft = None;
             }
             let workspace_exists = |id: &String| {
                 self.state
@@ -928,12 +929,14 @@ impl TetherWindow {
                     .iter()
                     .any(|workspace| workspace.id == *id)
             };
+            self.parked_drafts.retain(|id, _| workspace_exists(id));
             let session_exists =
                 |id: &String| self.state.sessions.iter().any(|row| row.session.id == *id);
             let draft_exists = |id: &String| {
                 self.session_draft
-                    .as_ref()
-                    .is_some_and(|draft| draft.id == *id)
+                    .iter()
+                    .chain(self.parked_drafts.values())
+                    .any(|draft| draft.id == *id)
                     || session_exists(id)
             };
             if self
@@ -967,6 +970,7 @@ impl TetherWindow {
             }
             self.workspace_session_limits
                 .retain(|id, _| workspace_exists(id));
+            self.open_session_tabs.retain(session_exists);
             self.session_turn_limits.retain(|id, _| session_exists(id));
             self.session_viewports.retain(|id, _| session_exists(id));
             let anchor_count = self.session_reading_anchors.len();
@@ -1528,53 +1532,30 @@ impl TetherWindow {
             })
     }
 
-    fn header(&self, cx: &Context<Self>) -> Div {
+    fn header(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
-        let session = self.state.active().filter(|_| self.conversation_visible());
-        let workspace = self.draft_workspace().filter(|_| session.is_none());
-        let title = if let Some(row) = session {
-            row.session.title.clone()
-        } else if workspace.is_some() {
-            "新会话".into()
-        } else {
-            self.view.title().into()
-        };
+        let session = self.state.active();
         h_flex()
             .debug_selector(|| "command-header".into())
             .h(px(CHROME_TOP))
-            .gap(px(14.))
-            .px_5()
+            .gap(px(8.))
+            .px(px(12.))
             .flex_shrink_0()
             .border_b_1()
             .border_color(palette.hairline)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(14.))
-                    .child(
-                        Label::new(title)
-                            .text_size(px(14.))
-                            .font_semibold()
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .children(
-                        session
-                            .filter(|row| Self::has_brain_source(&row.session))
-                            .map(|row| self.session_metadata(&row.session, cx)),
-                    )
-                    .children(
-                        session
-                            .and_then(|row| row.session.permission_mode)
-                            .map(|mode| {
-                                pill(settings::permission_label(mode), cx)
-                                    .debug_selector(|| "session-permission".into())
-                            }),
-                    )
-                    .children(
-                        workspace.map(|workspace| pill(workspace.name.clone(), cx).max_w(px(180.))),
-                    ),
+            .child(self.session_tabs(window, cx))
+            .children(
+                session
+                    .filter(|row| Self::has_brain_source(&row.session))
+                    .map(|row| self.session_metadata(&row.session, cx)),
+            )
+            .children(
+                session
+                    .and_then(|row| row.session.permission_mode)
+                    .map(|mode| {
+                        pill(settings::permission_label(mode), cx)
+                            .debug_selector(|| "session-permission".into())
+                    }),
             )
             .children(session.and_then(|row| {
                 let entries = self.plugin_menu_entries(false);
@@ -1717,7 +1698,7 @@ impl Render for TetherWindow {
         .then(|| self.plugin_panel(window, cx));
         let popover = self.plugin_popover(window, cx);
         let header = match &self.view {
-            View::Command => Some(self.header(cx)),
+            View::Command => Some(self.header(window, cx)),
             View::Plugin(id) => self.plugin_main_header(&id.clone(), window, cx),
             _ => None,
         };

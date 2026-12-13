@@ -215,6 +215,7 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
     handle
         .update(cx, |view, window, cx| {
             let row = view.state.active().unwrap();
+            assert_eq!(view.open_session_tabs, [row.session.id.as_str()]);
             assert_eq!(row.session.title, "中文".repeat(30));
             assert_eq!(row.session.workspace_id, workspace.id);
             assert!(view.session_draft.is_none());
@@ -705,6 +706,150 @@ fn initializes_draft_from_most_recent_updated_local_session_with_a_model(cx: &mu
             assert_eq!(options.runner_id.as_deref(), Some("test-runner"));
             assert_eq!(options.model.as_deref(), Some("test-model"));
             assert_eq!(options.thinking_level.as_deref(), Some("high"));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn new_session_tabs_keep_text_images_and_submission_in_their_workspace(cx: &mut TestAppContext) {
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let (sent, calls) = mpsc::channel();
+    let runner = Arc::new(TestRunner(sent));
+    let info = runner.detect();
+    runtime.register_runner(runner);
+    let root = tempfile::tempdir().unwrap();
+    let [a, b] = ["A", "B"].map(|name| {
+        let path = root.path().join(name);
+        fs::create_dir(&path).unwrap();
+        let ws = runtime.add_workspace(path, AccessMode::ReadOnly).unwrap();
+        runtime
+            .create_session(
+                &ws.id,
+                "test-runner",
+                SessionOrigin::Local,
+                name,
+                Some("test-model".into()),
+                Some("high".into()),
+            )
+            .unwrap()
+    });
+    let image = ImageAttachment {
+        path: root.path().join("A.png"),
+        mime_type: "image/png".into(),
+        name: Some("A.png".into()),
+    };
+    fs::write(&image.path, b"\x89PNG\r\n\x1a\n").unwrap();
+    let events = runtime.subscribe();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(1100.), px(650.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state.runners = vec![info];
+        view.runtime = Some(runtime.clone());
+        view.select_session(&b.id, window, cx);
+        view.select_session(&a.id, window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let click = |visual: &mut VisualTestContext, selector: &'static str| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let center = visual.debug_bounds(selector).unwrap().center();
+        visual.simulate_click(center, Default::default());
+    };
+    let tab_a = format!("plugin-tab:{}", a.id).leak();
+    let tab_b = format!("plugin-tab:{}", b.id).leak();
+    click(&mut visual, "plugin-tab-strip:add");
+    visual.simulate_input("QA draft for A");
+    let draft_a = handle
+        .update(&mut visual, |view, _, _| {
+            let draft = view.session_draft.as_ref().unwrap();
+            assert_eq!(draft.workspace_id, a.workspace_id);
+            view.draft_images
+                .insert(draft.id.clone(), vec![image.clone()]);
+            draft.id.clone()
+        })
+        .unwrap();
+
+    click(&mut visual, tab_b);
+    click(&mut visual, "plugin-tab-strip:add");
+    let draft_b = handle
+        .update(&mut visual, |view, window, cx| {
+            view.sync_events(
+                std::iter::once(tether_core::RuntimeEvent::WorkspaceChanged),
+                window,
+                cx,
+            );
+            let draft = view.session_draft.as_ref().unwrap();
+            assert_eq!(draft.workspace_id, b.workspace_id);
+            assert_ne!(draft.id, draft_a);
+            assert!(view.drafts[&draft.id].read(cx).value().is_empty());
+            assert!(!view.draft_images.contains_key(&draft.id));
+            draft.id.clone()
+        })
+        .unwrap();
+    visual.simulate_input("QA draft for B");
+    let image_b = ImageAttachment {
+        path: root.path().join("B.png"),
+        name: Some("B.png".into()),
+        ..image.clone()
+    };
+    fs::copy(&image.path, &image_b.path).unwrap();
+    handle
+        .update(&mut visual, |view, _, _| {
+            view.draft_images
+                .insert(draft_b.clone(), vec![image_b.clone()]);
+        })
+        .unwrap();
+    click(&mut visual, tab_a);
+    click(&mut visual, "plugin-tab-strip:add");
+    handle
+        .update(&mut visual, |view, window, cx| {
+            assert_eq!(view.composer_id(), Some(draft_a.as_str()));
+            assert_eq!(
+                view.drafts[&draft_a].read(cx).value().as_ref(),
+                "QA draft for A"
+            );
+            assert_eq!(
+                view.draft_images[&draft_a].as_slice(),
+                std::slice::from_ref(&image)
+            );
+            view.submit_prompt(window, cx);
+            assert!(!view.drafts.contains_key(&draft_a));
+            assert!(!view.draft_images.contains_key(&draft_a));
+            assert!(!view.parked_drafts.contains_key(&a.workspace_id));
+            assert_eq!(
+                view.state.active().unwrap().session.workspace_id,
+                a.workspace_id
+            );
+        })
+        .unwrap();
+    let call = calls.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(
+        call.workspace_path,
+        root.path().join("A").canonicalize().unwrap()
+    );
+    assert_eq!(call.prompt, "QA draft for A");
+    assert_eq!(call.images, [image]);
+    click(&mut visual, tab_b);
+    click(&mut visual, "plugin-tab-strip:add");
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.sync_events(events.try_iter(), window, cx);
+            assert_eq!(view.composer_id(), Some(draft_b.as_str()));
+            assert_eq!(
+                view.drafts[&draft_b].read(cx).value().as_ref(),
+                "QA draft for B"
+            );
+            assert_eq!(view.draft_images[&draft_b], [image_b]);
+        })
+        .unwrap();
+    click(&mut visual, format!("plugin-tab-close:{draft_b}").leak());
+    handle
+        .read_with(&visual, |view, _| {
+            assert!(view.session_draft.is_none());
+            assert!(!view.parked_drafts.contains_key(&b.workspace_id));
+            assert!(!view.drafts.contains_key(&draft_b));
+            assert!(!view.draft_images.contains_key(&draft_b));
         })
         .unwrap();
 }

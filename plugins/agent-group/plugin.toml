@@ -25,7 +25,7 @@ hide_host_header = true
 [[entries.header_actions]]
 id = "quota_summary"
 icon = "gauge"
-label = "额度面板"
+label = "视图与额度"
 mode = "popover"
 
 [mcp]

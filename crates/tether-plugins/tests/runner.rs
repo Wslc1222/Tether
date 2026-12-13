@@ -2,7 +2,7 @@ use std::{fs, sync::Arc, time::Duration};
 use tether_core::{AccessMode, SessionOrigin, SqliteStore, TetherRuntime};
 use tether_plugins::{
     settings::{MemorySecretStore, PluginSettingsStore},
-    PluginHost, PluginState,
+    PluginHost, PluginState, UiNode,
 };
 
 // 执行器只处理宿主交付的工作。第二个插件通过 core.* 操作由宿主创建的会话。
@@ -35,7 +35,8 @@ for line in sys.stdin:
         send(id=frame["id"], ok=True, result=[
             dict(name="inspect", description="检查", source="工作区", kind="skill")])
     elif method == "runner.probe_account":
-        send(id=frame["id"], ok=True, result=dict(runner_id="local", state="ok", message="测试账号", limits=[]))
+        send(id=frame["id"], ok=True, result=dict(runner_id="local", state="ok", message="测试账号",
+             limits=[dict(id="day",label="每日",used_percent=80,reached=False)]))
     elif method == "runner.terminal_handoff":
         send(id=frame["id"], ok=True, result={"command":"demo resume " + p["external_session_id"]})
     elif method == "runner.run_turn":
@@ -317,10 +318,28 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
         loop {
             let snap = host.snapshot("usage-panel").unwrap();
             if let Some(tree) = snap.views.get(&tether_plugins::PluginSlot::Popover) {
-                if serde_json::to_string(tree)
-                    .unwrap()
-                    .contains("额度 · 测试执行器")
-                {
+                let mut quota_page = false;
+                let mut runner_heading = false;
+                let mut remaining_ring = false;
+                tree.visit(&mut |node| match node {
+                    UiNode::Text { value, .. } if value == "额度 · 4/4" => quota_page = true,
+                    UiNode::Text { value, .. } if value == "测试执行器" => {
+                        runner_heading = true
+                    }
+                    UiNode::Progress {
+                        variant: Some(tether_plugins::ui::ProgressVariant::Circle),
+                        value_label: Some(value),
+                        ..
+                    } if value == "20%" => remaining_ring = true,
+                    _ => {}
+                });
+                if quota_page {
+                    assert!(runner_heading && remaining_ring);
+                    assert!(snap
+                        .status_items
+                        .iter()
+                        .any(|item| item.label == "每日 剩 20%"
+                            && item.tone.as_deref() == Some("warning")));
                     break;
                 }
             }

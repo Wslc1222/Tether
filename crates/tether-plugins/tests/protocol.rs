@@ -60,6 +60,52 @@ fn all_ui_nodes_round_trip_with_stable_wire_names() {
 }
 
 #[test]
+fn progress_style_matches_the_wire_schema() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let frame = |node: &Value| json!({"event":"ui.render","params":{"slot":"popover","root":node}});
+    let ring = json!({
+        "kind":"progress", "variant":"circle", "label":"本周", "value":0.95, "value_label":"95%",
+        "tone":"neutral", "color":"#D9775a", "caption":"3小时后重置", "tooltip":"本周剩余 95%", "size":"sm"
+    });
+    for node in [
+        ring.clone(),
+        json!({"kind":"progress","size":"md","tone":"neutral"}),
+        json!({"kind":"progress","variant":"circle","value_label":"等待"}),
+    ] {
+        validator.validate(&frame(&node)).unwrap();
+        let parsed: UiNode = serde_json::from_value(node.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), node);
+    }
+    for value in [json!(-0.01), json!(1.01)] {
+        let node = json!({"kind":"progress", "value": value});
+        assert!(!validator.is_valid(&frame(&node)));
+        assert!(serde_json::from_value::<UiNode>(node).is_err());
+    }
+    // json! 会把非有限值转成 null，直接验证原始输入。
+    assert!(serde_json::from_str::<UiNode>(r#"{"kind":"progress","value":NaN}"#).is_err());
+    for (field, value) in [
+        ("color", "123456"),
+        ("color", "#abc"),
+        ("color", "#12345678"),
+        ("color", "#GG1122"),
+        ("color", "#+12345"),
+        ("color", "#123456\n"),
+        ("size", "xl"),
+        ("size", ""),
+        ("unknown", "x"),
+    ] {
+        let mut node = ring.clone();
+        node[field] = json!(value);
+        assert!(!validator.is_valid(&frame(&node)), "{node}");
+        assert!(serde_json::from_value::<UiNode>(node).is_err());
+    }
+}
+
+#[test]
 fn tab_strip_is_a_patchable_leaf_with_validated_actions_and_items() {
     let schema: Value = serde_json::from_str(include_str!(
         "../../../schemas/plugin-protocol-v3.schema.json"

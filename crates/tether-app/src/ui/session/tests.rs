@@ -3889,6 +3889,109 @@ fn test_format_copyable_session_id() {
 }
 
 #[gpui_kit::test]
+fn command_tabs_switch_close_and_restore_without_deleting_sessions(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseDownEvent, MouseUpEvent, PlatformInput};
+    let runtime = minimap_test_runtime(&[("first", 1), ("second", 1), ("third", 1)]);
+    let feed = runtime.subscribe();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(1160.), px(660.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime.clone());
+        view.state.select(&runtime, "first").unwrap();
+        view.restore_startup_session(window, cx);
+        assert_eq!(view.open_session_tabs, ["first"]);
+        view.select_session("second", window, cx);
+        view.open_notification(NotificationAction::OpenSession("third".into()), window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let click = |visual: &mut VisualTestContext, selector: &'static str| {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let position = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("未显示 {selector}"))
+            .center();
+        let down = visual.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            )
+        });
+        assert!(down.default_prevented, "{selector} 不应触发标题栏手势");
+        visual.simulate_event(MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        });
+    };
+    let check = |visual: &mut VisualTestContext, tabs: &[&str], active: Option<&str>| {
+        handle
+            .read_with(visual, |view, _| {
+                assert_eq!(view.open_session_tabs, tabs);
+                assert_eq!(
+                    view.state.active().map(|row| row.session.id.as_str()),
+                    active
+                );
+            })
+            .unwrap();
+    };
+    check(&mut visual, &["first", "second", "third"], Some("third"));
+    click(&mut visual, "plugin-tab:second");
+    check(&mut visual, &["first", "second", "third"], Some("second"));
+    click(&mut visual, "plugin-tab-close:second");
+    check(&mut visual, &["first", "third"], Some("third"));
+    assert!(runtime.get_session("second").unwrap().is_some());
+    click(&mut visual, "plugin-tab-close:third");
+    check(&mut visual, &["first"], Some("first"));
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let sidebar = visual.debug_bounds("session-row:second").unwrap();
+    visual.simulate_click(sidebar.center(), Default::default());
+    check(&mut visual, &["first", "second"], Some("second"));
+
+    click(&mut visual, "plugin-tab-strip:add");
+    check(&mut visual, &["first", "second"], None);
+    let draft_id = handle
+        .read_with(&visual, |view, _| {
+            assert_eq!(view.draft_workspace().unwrap().id, "workspace");
+            view.session_draft.as_ref().unwrap().id.clone()
+        })
+        .unwrap();
+    click(&mut visual, format!("plugin-tab-close:{draft_id}").leak());
+    check(&mut visual, &["first", "second"], Some("second"));
+    runtime.delete_session("first").unwrap();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            assert!(!view.drafts.contains_key(&draft_id));
+            view.sync_events(feed.try_iter(), window, cx);
+        })
+        .unwrap();
+    check(&mut visual, &["second"], Some("second"));
+    click(&mut visual, "plugin-tab-close:second");
+    check(&mut visual, &[], None);
+    assert_eq!(runtime.list_sessions().unwrap().len(), 2);
+    let empty_draft = handle
+        .read_with(&visual, |view, _| {
+            assert!(view.draft_workspace().is_some());
+            view.session_draft.as_ref().unwrap().id.clone()
+        })
+        .unwrap();
+    click(
+        &mut visual,
+        format!("plugin-tab-close:{empty_draft}").leak(),
+    );
+    handle
+        .read_with(&visual, |view, _| assert!(view.composer_id().is_none()))
+        .unwrap();
+}
+
+#[gpui_kit::test]
 fn deleted_sessions_and_removed_workspaces_only_clear_their_ui_state(cx: &mut TestAppContext) {
     let runtime = minimap_test_runtime(&[("deleted", 1), ("orphaned", 1)]);
     let (started, _) = std::sync::mpsc::channel();
@@ -3915,6 +4018,7 @@ fn deleted_sessions_and_removed_workspaces_only_clear_their_ui_state(cx: &mut Te
         view.runtime = Some(runtime.clone());
         view.state.select(&runtime, &kept.id).unwrap();
         for id in ["deleted", "orphaned", &kept.id] {
+            view.open_session_tab(id);
             view.draft(id, window, cx);
             view.draft_images.insert(id.into(), Vec::new());
             view.expanded_events
@@ -3941,6 +4045,7 @@ fn deleted_sessions_and_removed_workspaces_only_clear_their_ui_state(cx: &mut Te
     window
         .update(cx, |view, window, cx| {
             view.sync_events(feed.try_iter(), window, cx);
+            assert_eq!(view.open_session_tabs, [kept.id.as_str()]);
             assert!(!view.drafts.contains_key("orphaned"));
             assert!(!view.draft_images.contains_key("orphaned"));
             assert!(!view.expanded_events.contains_key("event-orphaned"));
@@ -4237,4 +4342,58 @@ fn sidebar_title_generation_reports_success_empty_content_conflicts_and_deletion
             .iter()
             .any(|item| item.label() == Some(message))));
     }
+}
+
+#[gpui_kit::test]
+fn overflowing_tabs_reveal_selection_after_source_and_permission_badges_appear(
+    cx: &mut TestAppContext,
+) {
+    let runtime = minimap_test_runtime(&[("one", 1), ("two", 1), ("three", 1), ("brain", 2)]);
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        for row in &mut view.state.sessions {
+            row.session.title = "长标题工作区会话".repeat(4);
+            if row.session.id == "brain" {
+                row.session.permission_mode = Some(tether_core::PermissionMode::CliDefault);
+            }
+        }
+        for id in ["one", "two", "three", "brain", "one"] {
+            view.select_session(id, window, cx);
+        }
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let settle = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        })
+    };
+    settle(&mut visual);
+    let previous = visual.debug_bounds("plugin-tab-strip:viewport").unwrap();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.select_session("brain", window, cx)
+        })
+        .unwrap();
+    settle(&mut visual);
+    let viewport = visual.debug_bounds("plugin-tab-strip:viewport").unwrap();
+    let selected = visual.debug_bounds("plugin-tab:brain").unwrap();
+    assert!(previous.size.width > viewport.size.width);
+    assert!(
+        selected.left() >= viewport.left() && selected.right() <= viewport.right() + px(1.),
+        "{selected:?} / {viewport:?}"
+    );
+    visual.simulate_event(ScrollEvent {
+        position: viewport.center(),
+        delta: ScrollDelta::Pixels(point(px(120.), px(0.))),
+        touch_phase: TouchPhase::Moved,
+        ..Default::default()
+    });
+    settle(&mut visual);
+    assert!(visual.debug_bounds("plugin-tab:brain").unwrap().right() > viewport.right());
 }

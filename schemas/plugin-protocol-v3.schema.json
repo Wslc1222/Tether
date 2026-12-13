@@ -2133,6 +2133,10 @@
             "value": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"type": "null"}]},
             "label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "value_label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "color": {"type": ["string", "null"], "pattern": "^#[0-9A-Fa-f]{6}$", "maxLength": 7},
+            "caption": {"type": ["string", "null"]},
+            "tooltip": {"type": ["string", "null"]},
+            "size": {"enum": ["sm", "md", null], "default": "md"},
             "tone": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "key": {"type": ["string", "null"]}
           },

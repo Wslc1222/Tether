@@ -245,7 +245,8 @@ entry = "dist/index.html"
 - `box.padding_x` 和 `box.padding_y` 分别覆盖水平和垂直内边距，未设置的轴沿用 `padding`。启用 `accent_bar` 时，在实际左内边距上额外留出 7px。`divider.orientation` 默认 `horizontal`，设为 `vertical` 时绘制 1px 宽的分割线，在横排中拉伸至容器的内容高度。
 - `skeleton` 接受可选的 `key`、`width`、`height`、`radius`、`lines` 和 `secondary`。宽、高、圆角以像素计，`height` 是每行高度，`lines` 默认 1，`secondary: true` 使用更浅的占位底色。
 - `text.shimmer: true` 为非选择文本启用扫光。 `badge.pulse: true` 显示呼吸状态点，`dot.pulse: true` 为点启用相同的呼吸效果。循环动效按 24 FPS 采样，清爽档显示静态状态。
-- `progress.variant` 默认 `bar`，`circle` 显示环形进度。省略 `value` 显示未确定进度。
+- 通用语义色 `tone: "neutral"` 跟随主题主文字色，浅色主题为深炭色，深色主题为亮白色。
+- `progress.variant` 默认 `bar`，`circle` 显示居中的圆环卡片。`value` 范围为 0 至 1，省略或传 null 时显示未定态脉冲。可选 `color` 仅接受 `#RRGGBB` 六位十六进制颜色，优先于 `tone`。圆环的 `size` 可选 `sm`（40px）或默认的 `md`（48px），`value_label` 显示在环心，`label` 位于圆环下方。两种进度样式都支持底部辅助文案 `caption` 和整块悬停提示 `tooltip`。
 - `box`、`card`、`alert` 和 `section` 支持 `enter: "none" | "fade" | "slide_up"`，默认 `none`。宿主在节点首次出现时播放入场，插件应为需要跨整树更新保留身份的节点填写稳定 `key`。可通过 `visible` 更新显示状态（默认 `true`），保留节点以完成展开或收起。清爽档直接应用最终状态。
 - `box.surface` 可设为 `primary`。浅色主题背景为强调色 `#235A96`，深色主题背景为 `#73AFE8`。默认前景色为 `on_primary`，浅色主题为 `#FFFFFF`，深色主题为 `#141414`。`text` 和 `icon` 也可通过 `tone: "on_primary"` 显式使用该前景色。
 - `box`、`card` 可设置固定像素高度 `height` 和悬停提示 `tooltip`。`box.surface: "lane"` 配合 `tone: "muted" | "info" | "warning" | "success" | "accent" | "danger"` 使用淡色背景和语义边框，`border: false` 隐藏边框。

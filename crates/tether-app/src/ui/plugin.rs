@@ -3270,74 +3270,142 @@ impl PluginRenderer<'_, '_> {
                 label,
                 value_label,
                 tone,
+                color,
+                caption,
+                tooltip,
+                size,
                 variant,
                 ..
             } => {
+                let palette = Palette::current(self.cx);
                 let circle = *variant == Some(ProgressVariant::Circle);
+                let small = size.as_deref() == Some("sm");
+                let diameter = px(if small { 40. } else { 48. });
                 let label_text = label.clone().unwrap_or_else(|| "进度".into());
-                let color = tone_color(tone.as_deref(), self.cx).unwrap_or(theme.primary);
-                let indicator = match (circle, value) {
-                    (true, Some(value)) => ProgressCircle::new("progress-circle")
-                        .accessibility_label(label_text)
-                        .value((value * 100.) as f32)
-                        .color(color)
-                        .into_any_element(),
-                    (false, Some(value)) => Progress::new("progress-bar")
-                        .accessibility_label(label_text)
-                        .w_full()
-                        .xsmall()
-                        .value((value * 100.) as f32)
-                        .color(color)
-                        .into_any_element(),
-                    (circle, None) => {
-                        let placeholder = if circle {
-                            div().child(ProgressCircle::new("pending-ring").value(36.).color(color))
-                        } else {
-                            div()
-                                .h(px(4.))
-                                .w_full()
-                                .rounded_full()
-                                .bg(color.opacity(0.2))
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(0.35))
-                                        .mx_auto()
-                                        .rounded_full()
-                                        .bg(color),
-                                )
-                        };
-                        base::Progress::new("pending-progress")
-                            .indeterminate(true)
-                            .accessibility_label(label_text)
-                            .child(motion::pulse(placeholder, self.cx))
-                            .into_any_element()
-                    }
-                };
-                v_flex()
+                let color = color
+                    .as_deref()
+                    .map(progress_color)
+                    .or_else(|| tone_color(tone.as_deref(), self.cx))
+                    .unwrap_or(theme.primary);
+                let mut card = v_flex()
                     .id(path)
                     .debug_selector(|| "plugin-node:progress".into())
                     .w_full()
                     .min_w_0()
-                    .gap_1p5()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .gap_2()
-                            .children(
-                                label
-                                    .as_ref()
-                                    .map(|label| Label::new(label.clone()).text_xs().font_medium()),
-                            )
-                            .children(value_label.as_ref().map(|value| {
-                                Label::new(value.clone())
+                    .gap_1p5();
+                let indicator = if circle {
+                    ProgressCircle::new("progress-circle")
+                        .accessibility_label(label_text.clone())
+                        .w(diameter)
+                        .h(diameter)
+                        .value(value.map_or(36., |v| (v * 100.) as f32))
+                        .color(color)
+                        .into_any_element()
+                } else if let Some(value) = value {
+                    Progress::new("progress-bar")
+                        .accessibility_label(label_text.clone())
+                        .w_full()
+                        .xsmall()
+                        .value((value * 100.) as f32)
+                        .color(color)
+                        .into_any_element()
+                } else {
+                    div()
+                        .h(px(4.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(color.opacity(0.2))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(0.35))
+                                .mx_auto()
+                                .rounded_full()
+                                .bg(color),
+                        )
+                        .into_any_element()
+                };
+                let indicator = if value.is_none() {
+                    base::Progress::new("pending-progress")
+                        .indeterminate(true)
+                        .accessibility_label(label_text)
+                        .child(motion::pulse(div().child(indicator), self.cx))
+                        .into_any_element()
+                } else {
+                    indicator
+                };
+                if circle {
+                    card = card
+                        .items_center()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .relative()
+                                .size(diameter)
+                                .flex_shrink_0()
+                                .debug_selector(|| {
+                                    if small {
+                                        "plugin-progress-ring:sm"
+                                    } else {
+                                        "plugin-progress-ring:md"
+                                    }
+                                    .into()
+                                })
+                                .child(indicator)
+                                .when_some(value_label.clone(), |ring, text| {
+                                    ring.child(
+                                        h_flex().absolute().inset_0().justify_center().child(
+                                            Label::new(text)
+                                                .text_size(px(if small { 10. } else { 11. }))
+                                                .font_medium()
+                                                .font_features(tabular_numbers())
+                                                .text_color(palette.text_primary),
+                                        ),
+                                    )
+                                }),
+                        )
+                        .when_some(label.clone(), |el, text| {
+                            el.child(
+                                Label::new(text)
                                     .text_xs()
-                                    .font_features(tabular_numbers())
-                                    .text_color(theme.muted_foreground)
-                            })),
+                                    .font_medium()
+                                    .max_w_full()
+                                    .truncate(),
+                            )
+                        });
+                } else {
+                    card = card
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .gap_2()
+                                .children(
+                                    label.as_ref().map(|label| {
+                                        Label::new(label.clone()).text_xs().font_medium()
+                                    }),
+                                )
+                                .children(value_label.as_ref().map(|value| {
+                                    Label::new(value.clone())
+                                        .text_xs()
+                                        .font_features(tabular_numbers())
+                                        .text_color(theme.muted_foreground)
+                                })),
+                        )
+                        .child(indicator);
+                }
+                card.when_some(caption.clone(), |el, text| {
+                    el.child(
+                        Label::new(text)
+                            .text_size(px(11.))
+                            .text_color(palette.text_secondary)
+                            .max_w_full()
+                            .truncate(),
                     )
-                    .child(indicator)
-                    .into_any_element()
+                })
+                .when_some(tooltip.clone(), |el, tip| {
+                    el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                })
+                .into_any_element()
             }
             UiNode::KeyValue { items, .. } => v_flex()
                 .id(path)
@@ -4265,9 +4333,14 @@ fn apply_flex_alignment(
     }
 }
 
+fn progress_color(color: &str) -> Hsla {
+    rgb(u32::from_str_radix(&color[1..], 16).expect("协议已校验 #RRGGBB")).into()
+}
+
 pub(in crate::ui) fn tone_color(tone: Option<&str>, cx: &App) -> Option<Hsla> {
     let palette = Palette::current(cx);
     match tone {
+        Some("neutral") => Some(palette.text_primary),
         Some("accent") => Some(palette.accent),
         Some("info") => Some(palette.tool_verb),
         Some("muted") => Some(palette.text_secondary),

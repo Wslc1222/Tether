@@ -518,55 +518,86 @@ def build_history_topic(
     return {"kind": "column", "key": "history-topic-view", "gap": "sm", "children": cards}
 
 
-def _build_filter_bar(group_payload, members, activity, view_mode, member_filter):
-    controls = [_row([
-        _button(
-            label, "set_view_mode", key=f"view-{mode}", payload={**group_payload, "mode": mode},
-            tone="secondary" if view_mode == mode else "ghost", size="xs",
-        )
-        for mode, label in (("all", "全部"), ("main", "主线"))
-    ], gap="none", wrap=False)]
-    states = {
-        (member_id, slot): (status, hint, session_id)
-        for member_id, slot, status, hint, session_id in activity
-    }
-    slots_by_member = {}
-    for member_id, slot in states:
-        if slot is not None:
-            slots_by_member.setdefault(member_id, []).append(slot)
-    tones = {"running": "info", "waiting": "warning", "failed": "danger"}
+def _popover(title, content, *, refresh=False):
+    right = []
+    if refresh:
+        right.append(_button("刷新额度", "refresh_quota", icon="refresh-cw", tone="ghost", size="xs"))
+    right.append(_button("›", "quota_page_next", tone="ghost", size="xs", tooltip="下一页"))
+    header = _row([
+        {"kind": "box", "direction": "row", "width": 52, "children": [
+            _button("‹", "quota_page_prev", tone="ghost", size="xs", tooltip="上一页"),
+        ]},
+        {"kind": "box", "grow": True, "children": [_text(title, "label", align="center")]},
+        {"kind": "box", "direction": "row", "justify": "end", "gap": "none", "width": 52, "children": right},
+    ], gap="xs", wrap=False)
+    return {"kind": "box", "min_height": 168, "gap": "sm", "children": [header, *content]}
+
+
+def build_filter_popover(group, members, member_states, queued_keys, latest, view_mode, member_filter):
+    if not group:
+        return _popover("视图筛选", [_text("先在左侧选择一个群聊", "caption", "muted", align="center")])
+    group_payload = {"group_id": group["id"], "topic_id": group["topic_id"]}
+    controls = [{
+        "kind": "segmented", "key": "view-mode", "action_id": "set_view_mode", "full_width": True,
+        "options": [{"value": "all", "label": "全部"}, {"value": "main", "label": "主线"}],
+        "selected": None if member_filter else view_mode,
+    }]
+    if view_mode != "all" or member_filter is not None:
+        controls.append(_button(
+            "恢复全部", "set_view_mode", key="restore-all", payload={**group_payload, "value": "all"},
+            icon="rotate-cw", icon_only=False, size="xs", tone="secondary",
+        ))
+    rows = []
+    tones = {"running": "info", "waiting": "warning", "failed": "danger", "queued": "warning"}
     for member in members:
         member_id = member["id"]
-        for slot in (None, *slots_by_member.get(member_id, ())):
+        maximum = member["max_concurrency"]
+        slots = range(1, maximum + 1) if maximum > 1 else ()
+        for slot in (None, *slots):
             key = execution_key(member_id, slot)
-            status, hint, session_id = states.get((member_id, slot), ("idle", None, None))
+            state = member_states.get(key, {})
+            status, hint = state.get("status", "idle"), state.get("status_hint")
+            if hint == "排队中" or (status == "idle" and key in queued_keys):
+                status, hint = "queued", "排队中"
+            elif status == "idle" and latest.get(key, {}).get("status") == "failed":
+                status, hint = "failed", "失败"
             selected = (member_id, slot) == member_filter
+            if slot is not None and status == "idle" and not selected:
+                continue
             name = execution_name(member, slot)
             target = {**group_payload, "member_id": member_id}
             if slot is not None:
                 target["instance_slot"] = slot
-            actions = []
-            if status in tones:
-                actions.append({"kind": "dot", "tone": tones[status], "size": 5, "pulse": status == "running"})
-            actions.append(_button(
-                f"{_preview(name, 24)} · {hint}" if hint else _preview(name, 24), "filter_member",
-                key=f"filter-member-{key}", payload=target, tone="secondary" if selected else "ghost", size="xs",
-                tooltip=f"{'取消筛选' if selected else '查看'} {name} 的相关消息" + (f" · {hint}" if hint else ""),
-            ))
+            hint = hint or ("全部槽位" if maximum > 1 and slot is None else "空闲")
+            identity = [
+                {"kind": "avatar", "name": name, "size": "xs", "tone": _member_tone(member)},
+                {"kind": "box", "grow": True, "children": [_text(name, "label", truncate=True)]},
+                {"kind": "dot", "tone": tones.get(status, "muted"), "size": 5, "pulse": status == "running"},
+                _text(hint, "caption", "muted"),
+            ]
+            if selected:
+                identity.append({"kind": "icon", "name": "check", "tone": "accent", "size": 13})
+            actions = [{
+                "kind": "box", "key": f"filter-member-{key}", "action_id": "filter_member", "payload": target,
+                "direction": "row", "align": "center", "gap": "xs", "grow": True, "radius": "md",
+                "padding": "xs", "border": False, "children": identity,
+                "tooltip": f"{'取消筛选' if selected else '查看'} {name} 的相关消息 · {hint}",
+                **({"surface": "accent", "tone": "accent"} if selected else {}),
+            }]
+            session_id = state.get("session_id") or latest.get(key, {}).get("session_id")
             if session_id and status != "idle":
                 actions.append(_button(
                     f"查看 {name} 的原会话", "open_session", payload={"session_id": session_id},
                     icon="external-link", tone="ghost", size="xs",
                 ))
-            if status == "running" and hint != "停止中":
+            if status in {"running", "waiting", "queued"} and hint != "停止中":
                 actions.append(_button(
                     f"停止 {name}", "stop_member", payload=target, icon="square", tone="danger", size="xs",
                 ))
-            controls.append(_row(actions, key=f"member-status-{key}", gap="none", wrap=False))
-    return {
-        "kind": "box", "key": "chat-filter-bar", "direction": "row", "align": "center", "wrap": True,
-        "padding_x": "md", "padding_y": "xs", "gap": "xs", "children": controls,
-    }
+            rows.append(_row(actions, key=f"member-status-{key}", gap="none", wrap=False))
+    if rows:
+        controls.append({"kind": "scroll", "key": "filter-members", "max_height": 300, "children": rows})
+    return _popover("视图筛选", controls)
 
 
 def build_composer_send_actions(group, recipient_busy, follow_up_mode):
@@ -595,14 +626,21 @@ def build_composer_send_actions(group, recipient_busy, follow_up_mode):
 
 def build_main_header(
     group, members=(), *, topics=(), topic_states=None, active_count=0, popover_visible=False,
+    view_mode="all", member_filter=None,
 ):
     root = {
         "kind": "box", "key": "group-header", "direction": "row", "align": "center",
         "justify": "between", "padding_x": "md", "padding_y": "none", "gap": "sm", "wrap": False,
     }
+    current_filter = "主线" if view_mode == "main" else None
+    if member_filter is not None:
+        member_id, slot = member_filter
+        member = next(member for member in members if member["id"] == member_id)
+        current_filter = execution_name(member, slot)
     quota_button = _button(
-        "额度面板", "toggle_quota_popover", icon="gauge", size="xs", popover_trigger=True,
-        tone="secondary" if popover_visible else "ghost",
+        "视图与额度", "toggle_quota_popover", icon="gauge", size="xs", popover_trigger=True,
+        tone="secondary" if popover_visible or current_filter else "ghost",
+        tooltip=f"视图与额度（当前筛选：{current_filter}）" if current_filter else "视图与额度",
     )
     if group is None:
         return {**root, "children": [_text("智能体群聊", "title"), quota_button]}
@@ -620,7 +658,7 @@ def build_main_header(
     items = []
     for topic in topics:
         topic_id = topic["id"]
-        tone, _ = topic_states.get(topic_id, (None, False))
+        tone = topic_states.get(topic_id)
         status = {"warning": "待审批或待回答", "info": "运行中"}.get(tone)
         selected = topic_id == group["topic_id"]
         unread = 0 if selected else topic["unread_count"]
@@ -644,10 +682,8 @@ def build_main_header(
         "close_action_id": "archive_topic", "rename_action_id": "rename_topic",
         "add_action_id": "new_topic", "add_tooltip": "新建并行话题", "add_payload": group_payload,
     }
-    header_right = [_button(
-        "历史话题", "open_history", payload=group_payload, icon="clock", tone="ghost", size="xs",
-    )]
-    if topic_states.get(group["topic_id"], (None, False))[0]:
+    header_right = []
+    if topic_states.get(group["topic_id"]):
         overview.append({"kind": "dot", "tone": "info", "size": 6, "pulse": True})
         header_right.append(_button(
             "停止话题" if active_count >= 2 else "停止", "stop_group", payload=group_payload,
@@ -667,8 +703,8 @@ def build_main_view(
     group, members=(), messages=(), *, member_states=None,
     controls=(), composer_revision=0, composer_initial_value="", reply_to=None,
     referenced_messages=None, expanded_messages=(), earlier_count=0, has_later=False, active_control_index=0,
-    executions=None, topic_states=None, earlier_message=None, reading_revision=0,
-    view_mode="all", member_filter=None, hidden_replies=0, activity=(), pinned_streaming=(), queue_items=(),
+    executions=None, earlier_message=None, reading_revision=0,
+    member_filter=None, hidden_replies=0, pinned_streaming=(), queue_items=(),
     recipient_name=None, reply_target=False, recipient_busy=False, follow_up_mode="steer",
 ):
     root = {"kind": "column", "key": "main-root", "grow": True, "gap": "none"}
@@ -712,7 +748,7 @@ def build_main_view(
         timeline_footer.append(_row([
             _button(
                 f"已折叠 {hidden_replies} 条协作回执", "set_view_mode", key="show-collaborative-replies",
-                payload={**group_payload, "mode": "all"}, icon="chevron-down", icon_only=False, tone="ghost", size="xs",
+                payload={**group_payload, "value": "all"}, icon="chevron-down", icon_only=False, tone="ghost", size="xs",
             ),
         ], justify="center"))
     if has_later:
@@ -844,49 +880,7 @@ def build_main_view(
         items.append({"value": "all", "label": "全体成员", "detail": f"依次通知 {len(members)} 位成员"})
         composer["completions"] = [{"trigger": "@", "title": "提及群成员", "items": items}]
 
-    topic_states = topic_states or {}
-    children = []
-    if sum(writable for _, writable in topic_states.values()) >= 2:
-        children.append({
-            "kind": "box", "key": "topic-workspace-conflict", "padding_x": "md", "padding_y": "xs",
-            "children": [_text("多个话题正在使用可写成员，注意同一工作区的文件修改冲突。", "caption", "warning")],
-        })
-    if members:
-        children.extend([_build_filter_bar(group_payload, members, activity, view_mode, member_filter), {"kind": "divider"}])
-    children.extend([timeline, composer])
-    return {**root, "children": children}
-
-
-def _compact(tokens):
-    if tokens is None:
-        return MISSING
-    for divisor, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "k")):
-        if tokens >= divisor:
-            return f"{tokens / divisor:.1f}".rstrip("0").rstrip(".") + suffix
-    return str(tokens)
-
-
-def _quota_risk(percent):
-    if percent is None:
-        return "muted"
-    if percent >= 95:
-        return "danger"
-    return "warning" if percent > 80 else "info"
-
-
-def _progress(label, value, percent, tone):
-    if percent is None:
-        return {
-            "kind": "key_value",
-            "items": [{"key": label, "value": value, "tone": tone}],
-        }
-    return {
-        "kind": "progress",
-        "label": label,
-        "value": max(0, min(1, percent / 100)),
-        "value_label": value,
-        "tone": tone,
-    }
+    return {**root, "children": [timeline, composer]}
 
 
 def _duration(minutes):
@@ -899,85 +893,91 @@ def _duration(minutes):
     ) or "0 分"
 
 
-def _limit_label(limit):
+def _quota_ring(runner_id, limit, now, repeated_pool):
+    label = (limit.get("label") or "额度窗口").strip()
+    pool, _, suffix = label.partition(" · ")
     minutes = limit.get("window_minutes")
-    label = (limit.get("label") or "").strip()
-    if " · " in label:
-        group, suffix = label.split(" · ", 1)
-        if suffix in GENERIC_LIMIT_LABELS and minutes:
-            return f"{group} · {_duration(minutes)}"
-        return label
-    return _duration(minutes) if minutes else label or "额度窗口"
+    window = "每周" if minutes == 10080 else _duration(minutes) if minutes else None
+    if pool in GENERIC_LIMIT_LABELS:
+        short = window or pool
+    elif repeated_pool and (window or suffix):
+        short = f"{pool} · {window or suffix}"
+    else:
+        short = pool
+    full = label
+    if minutes and _duration(minutes) not in label and window not in label:
+        full += f" · {window}"
 
-
-def _limit_value(limit):
+    used = limit.get("used_percent")
+    if used is None and limit.get("used") is not None and limit.get("limit"):
+        used = 100 * limit["used"] / limit["limit"]
     if limit.get("reached"):
-        return "已触顶"
-    percent = limit.get("used_percent")
-    if percent is not None:
-        return f"{percent:.0f}%"
-    used, total = limit.get("used"), limit.get("limit")
-    if used is not None or total is not None:
-        value = f"{_compact(used)} / {_compact(total)}"
-        return f"{value} {limit['unit']}" if limit.get("unit") else value
-    return MISSING
+        remaining = 0.0
+    elif used is not None:
+        remaining = max(0.0, min(100.0, 100.0 - used))
+    else:
+        remaining = None
+    value_label = f"{remaining:.0f}%" if remaining is not None else "—"
 
+    resets = limit.get("resets_at_ms")
+    if resets is None:
+        caption, reset_detail = "未计时", "未开始计时" if remaining == 100 else "未提供重置时间"
+    elif resets <= now:
+        caption, reset_detail = "已到期", "已到重置时间"
+    else:
+        duration = _duration(math.ceil((resets - now) / 60_000))
+        caption = duration.replace(" ", "") + "后"
+        reset_detail = f"{duration}后重置"
 
-def _quota_panel(account, limits):
-    state = account.get("state")
-    if state != "ok":
-        status = {
-            "unsupported": MISSING,
-            "signed_out": "未登录",
-            "error": account.get("message") or "获取额度失败",
-        }.get(state, "尚未获取")
-        return [_text(status, "caption", "warning" if state == "error" else "muted", max_lines=1)]
-
-    plan_label = (account.get("plan") or {}).get("label")
-    items = [{"kind": "key_value", "items": [{"key": "套餐", "value": plan_label}]}] if plan_label else []
-    if not limits:
-        return [*items, _text(f"额度{MISSING}", "caption", "muted", max_lines=1)]
-    now = time.time() * 1000
-    for limit in limits:
-        percent = limit.get("used_percent")
-        resets = limit.get("resets_at_ms")
-        if resets is None:
-            reset_label = f"重置时间{MISSING}"
-            if percent == 0 and not limit.get("reached"):
-                reset_label = "尚未使用（未开始计时）"
-        elif resets > now:
-            reset_label = f"{_duration(math.ceil((resets - now) / 60_000))}后重置"
-        else:
-            reset_label = "已到重置时间"
-        items.append({
-            "kind": "column", "gap": "xs", "children": [
-                _progress(_limit_label(limit), _limit_value(limit), percent,
-                         "danger" if limit.get("reached") else _quota_risk(percent)),
-                _text(reset_label, "caption", "muted", max_lines=1),
-            ],
-        })
-    return items
-
-
-def build_quota_popover(title, position, total, account, limits):
-    header = {
-        "kind": "box", "direction": "row", "align": "center", "gap": "xs",
-        "children": [
-            {"kind": "box", "direction": "row", "width": 48, "children": [
-                _button("‹", "quota_page_prev", tone="ghost", size="xs", tooltip="上一页"),
-            ]},
-            {"kind": "box", "grow": True, "children": [
-                _text(f"{title} · {position}/{total}", "caption", align="center", max_lines=1),
-            ]},
-            {"kind": "box", "direction": "row", "justify": "end", "gap": "none", "width": 48, "children": [
-                _button("刷新额度", "refresh_quota", icon="refresh-cw", tone="ghost", size="xs"),
-                _button("›", "quota_page_next", tone="ghost", size="xs", tooltip="下一页"),
-            ]},
-        ],
+    brand = label.lower()
+    if any(word in brand for word in ("claude", "anthropic", "sonnet", "opus", "haiku")):
+        style = {"color": "#D97757"}
+    elif "gemini" in brand or "google" in brand:
+        style = {"color": "#3B82F6" if "flash" in brand else "#6366F1"}
+    elif runner_id == "codex" or any(word in brand for word in ("codex", "openai", "gpt")):
+        style = {"tone": "neutral"}
+    else:
+        style = {"tone": "accent"}
+    return {
+        "kind": "progress", "variant": "circle", "size": "sm", "label": short,
+        "value": remaining / 100.0 if remaining is not None else None, "value_label": value_label,
+        "caption": caption, "tooltip": f"{full} · 剩余 {value_label} · {reset_detail}", **style,
     }
-    content = (_quota_panel(account, limits) if account is not None
-               else [_text("暂无执行器", "caption", "muted", max_lines=1)])
-    return {"kind": "box", "min_height": 168, "gap": "xs", "children": [header, *content]}
+
+
+def build_quota_popover(members, runners, accounts):
+    runner_ids = dict.fromkeys([*(member["runner_id"] for member in members), *runners, *accounts])
+    now = time.time() * 1000
+    groups = []
+    for runner_id in runner_ids:
+        account = accounts.get(runner_id, {})
+        name = runners.get(runner_id, {}).get("display_name") or runner_id
+        plan = (account.get("plan") or {}).get("label")
+        items = [_text(f"{name} · {plan}" if plan else name, "label", truncate=True)]
+        limits = account.get("limits")
+        state = account.get("state")
+        if state == "ok" and limits:
+            pools = [(limit.get("label") or "").partition(" · ")[0] for limit in limits]
+            counts = Counter(pools)
+            items.append({
+                "kind": "grid", "columns": 1 if len(limits) == 1 else 2 if len(limits) % 2 == 0 else 3,
+                "gap": "xs", "min_column_width": 64,
+                "children": [_quota_ring(runner_id, limit, now, counts[pool] > 1)
+                             for limit, pool in zip(limits, pools)],
+            })
+        else:
+            status = {
+                "unsupported": MISSING, "signed_out": "未登录", "ok": f"额度{MISSING}",
+                "error": account.get("message") or "获取额度失败",
+            }.get(state, "尚未获取")
+            items.append(_text(status, "caption", "warning" if state == "error" else "muted", max_lines=1))
+        groups.append({"kind": "box", "key": f"quota-{runner_id}", "gap": "sm", "padding_y": "sm",
+                       "children": items})
+    if not groups:
+        groups.append(_text("暂无执行器", "caption", "muted"))
+    return _popover("额度", [{
+        "kind": "scroll", "key": "quota-groups", "direction": "vertical", "max_height": 360, "children": groups,
+    }], refresh=True)
 
 
 def _workspace_options(workspaces):
@@ -997,7 +997,6 @@ def group_dialog(workspaces, workspace_id=None):
             {"key": "name", "label": "群名", "kind": "text", "required": True, "default": ""},
             {"key": "workspace_id", "label": "绑定工作区", "kind": "select", "required": True,
              "default": workspace_id, "options": options},
-            {"key": "description", "label": "群简介", "kind": "textarea", "default": ""},
         ],
     }
 
@@ -1233,9 +1232,6 @@ def _build_group_settings(group, workspaces, draft, revision, topic_count):
                 "selected": draft.get("workspace_id", workspace_id),
                 "options": workspace_options, "placeholder": "请选择工作区",
             }),
-            {"kind": "textarea", "key": "gs_desc", "action_id": "gs_desc", "label": "群简介",
-             "value": group["description"], "rows": 3, "max_rows": 5, "emit_on_change": False,
-             "revision": revision},
             *([{
                 "kind": "box", "surface": "inset", "radius": "md", "padding": "sm", "gap": "xs",
                 "children": [
@@ -1246,24 +1242,27 @@ def _build_group_settings(group, workspaces, draft, revision, topic_count):
                     {"kind": "markdown", "key": "group-summary", "content": summary},
                 ],
             }] if summary else []),
-            _row([
-                _button("查看聊天记录", "open_history", payload=payload, icon="messages-square",
-                        icon_only=False, tone="secondary"),
-                _text(f"共 {topic_count} 个话题", "caption", "muted"),
-            ], justify="between", wrap=True),
+            {
+                "kind": "box", "direction": "row", "align": "center", "surface": "surface",
+                "border": True, "padding": "sm", "radius": "md", "gap": "xs",
+                "action_id": "open_history", "payload": payload, "children": [
+                    {"kind": "icon", "name": "messages-square", "tone": "accent", "size": 16},
+                    {"kind": "box", "grow": True, "children": [_text("历史话题与记录", "label", truncate=True)]},
+                    _text(f"共 {topic_count} 个话题", "caption", "muted"),
+                    {"kind": "icon", "name": "chevron-right", "tone": "muted", "size": 14},
+                ],
+            },
+            _button("保存更改", "save_group_settings", payload=payload, icon="check", icon_only=False,
+                    tone="primary", include_input_keys=["gs_name"]),
             {"kind": "divider"},
-            _row([
-                _button("归档此群", "archive_group", payload=payload, icon="folder-closed", tone="danger"),
-                _button("保存更改", "save_group_settings", payload=payload, icon="check", tone="primary",
-                        include_input_keys=["gs_name", "gs_desc"]),
-            ], justify="between", wrap=False),
+            _button("归档群聊", "archive_group", payload=payload, icon="archive", icon_only=False, tone="danger"),
         ],
     }
 
 
 def build_right_panel(
     group, members=(), *, workspaces=None, runners=None, member_states=None, tab="members",
-    member_form=None, group_settings=None, revision=0, token_total=None, context_warn_percent=70, executions=(),
+    member_form=None, group_settings=None, revision=0, context_warn_percent=70, executions=(),
     templates=(), topic_count=0,
 ):
     children = []
@@ -1301,93 +1300,88 @@ def build_right_panel(
         ))
         return panel
 
-    if token_total is not None:
-        children.append(_row([
-            _text("本群累计 Token", "caption", "muted"),
-            _text(f"{token_total:,}", "mono", "muted"),
-        ], key="group-token-total", justify="between"))
-    for index, member in enumerate(members):
+    for member in members:
         member_id = member["id"]
         state = member_states.get(member_id, {})
         name = member["display_name"]
-        session_id = member["session_id"]
-        context = state.get("context_percent")
-        busy = state.get("status") in {"running", "waiting"}
-        maximum = member.get("max_concurrency", 1)
+        maximum = member["max_concurrency"]
         payload = {"group_id": group["id"], "topic_id": group["topic_id"], "member_id": member_id}
-        heading = [
-            {"kind": "avatar", "name": name, "size": "xs", "tone": _member_tone(member)},
-            {"kind": "box", "grow": True, "children": [_text(name, "label", truncate=True)]},
-        ]
-        if member["is_lead"]:
-            heading.append(_text("Lead", "caption", "accent"))
-        if hint := state.get("status_hint"):
-            tone = {"running": "info", "waiting": "warning"}.get(state["status"], "muted")
-            running = state["status"] == "running"
-            heading.extend([
-                {"kind": "dot", "tone": tone, "size": 5, "pulse": running},
-                _text(hint, "caption", "muted", shimmer=running),
-            ])
-        permission_label, permission_tone = PERMISSION_PRESENTATION[member["permission_mode"]]
-        runner = runners.get(member["runner_id"], {})
-        model = member["model"] or state.get("model") or runner.get("default_model")
-        thinking = member_max_thinking_level(runner, model, member["thinking_level"]) or member["thinking_level"]
-        model_summary = f"{runner.get('display_name', member['runner_id'])} · {model or '默认模型'}"
-        card = [_row(heading, gap="xs", wrap=False), _text(model_summary, "mono", "muted", truncate=True)]
-        details = []
-        if thinking:
-            details.append(f"最大 {thinking}")
-        if tier := _service_tier_label(runner, member["model"], member["service_tier"]):
-            details.append(tier)
-        if details:
-            card.append(_text(" · ".join(details), "mono", "muted", max_lines=2))
+        context = state.get("context_percent")
+        status = state.get("status")
+        hint = state.get("status_hint")
+        bottom = []
         if maximum > 1:
             for instance in executions:
                 if instance["id"] != member_id:
                     continue
                 slot = instance["instance_slot"]
                 key = execution_key(member_id, slot)
-                instance_state = member_states.get(key, {})
-                instance_busy = instance_state.get("status") in {"running", "waiting"}
-                busy |= instance_busy
-                if not instance["session_id"] and not instance_busy:
+                instance_state = member_states[key]
+                instance_status = instance_state["status"]
+                busy = instance_status in {"running", "waiting"}
+                if not instance["session_id"] and not busy:
                     continue
-                instance_payload = {**payload, "instance_slot": slot}
-                instance_context = instance_state.get("context_percent")
-                hint, tone = "空闲", "muted"
-                if instance_busy:
-                    hint = instance_state["status_hint"]
-                    tone = "warning" if instance_state["status"] == "waiting" else "info"
-                elif instance_context is not None:
-                    hint = f"上下文 {instance_context:.0f}%"
-                    if instance_context > context_warn_percent:
-                        tone = "warning"
-                card.append(_row([
+                if busy and status != "waiting":
+                    status, hint = instance_status, instance_state["status_hint"]
+                details = []
+                if busy:
+                    details.append(_text(instance_state["status_hint"], "caption",
+                                         "warning" if instance_status == "waiting" else "info"))
+                if (percent := instance_state.get("context_percent")) is not None:
+                    details.append(_text(f"上下文 {percent:.0f}%", "caption",
+                                         "warning" if percent > context_warn_percent else "muted"))
+                bottom.append(_row([
                     {"kind": "box", "grow": True, "children": [
                         _text(execution_name(instance, slot), "caption", "muted", truncate=True),
                     ]},
-                    _text(hint, "caption", tone),
-                    _button("停止" if instance_busy else "重置", "stop_member" if instance_busy else "reset_member",
-                            payload=instance_payload, tone="ghost", size="xs",
-                            icon="square" if instance_busy else "rotate-cw"),
+                    *(details or [_text("空闲", "caption", "muted")]),
+                    _button("停止" if busy else "重置", "stop_member" if busy else "reset_member",
+                            payload={**payload, "instance_slot": slot}, tone="ghost", size="xs",
+                            icon="square" if busy else "rotate-cw"),
                 ], key=f"panel-instance-{key}", gap="xs", wrap=False))
-        elif session_id and context is not None:
-            card.append(_text(f"上下文占用 {context:.0f}%", "caption",
-                              "warning" if context > context_warn_percent else "muted"))
-        access = f"{permission_label} · 并发 ×{maximum}" if maximum > 1 else permission_label
-        actions = [
-            {"kind": "box", "grow": True, "children": [
-                _text(access, "caption", "warning" if permission_tone == "warning" else "muted", truncate=True),
-            ]},
+        elif member["session_id"] and context is not None:
+            bottom.append(_text(f"上下文占用 {context:.0f}%", "caption",
+                                "warning" if context > context_warn_percent else "muted"))
+
+        heading = [
+            {"kind": "avatar", "name": name, "size": "xs", "tone": _member_tone(member)},
+            {"kind": "box", "grow": True, "children": [_text(name, "label", truncate=True)]},
+        ]
+        if member["is_lead"]:
+            heading.append({"kind": "badge", "label": "Lead", "tone": "accent"})
+        if hint:
+            running = status == "running" and hint != "排队中"
+            heading.extend([
+                {"kind": "dot", "tone": "info" if running else "warning", "size": 5, "pulse": running},
+                _text(hint, "caption", "muted", shimmer=running),
+            ])
+        heading.append(_row([
             _button("编辑", "edit_member", payload=payload, icon="pencil", tone="ghost", size="xs"),
             _button("存为模版", "save_member_as_template", payload=payload, icon="copy", tone="ghost", size="xs"),
-            _button("移除", "remove_member", payload=payload, icon="trash-2", tone="ghost", size="xs", disabled=busy),
-        ]
-        card.append(_row(actions, gap="xs", wrap=False))
-        if index:
-            children.append({"kind": "divider", "key": f"panel-divider-{member_id}"})
+            _button("移除", "remove_member", payload=payload, icon="trash-2", tone="ghost", size="xs",
+                    disabled=status in {"running", "waiting"}),
+        ], gap="none", wrap=False))
+
+        runner = runners.get(member["runner_id"], {})
+        model = member["model"] or state.get("model") or runner.get("default_model")
+        thinking = member_max_thinking_level(runner, model, member["thinking_level"]) or member["thinking_level"]
+        metadata = [runner.get("display_name", member["runner_id"]), model or "默认模型"]
+        if thinking:
+            metadata.append(f"最大 {thinking}")
+        if maximum > 1:
+            metadata.append(f"×{maximum}")
+        card = [_row(heading, gap="xs", wrap=False), _text(" · ".join(metadata), "caption", "muted", max_lines=2)]
+        tags = []
+        if member["permission_mode"] is not None:
+            label, tone = PERMISSION_PRESENTATION[member["permission_mode"]]
+            tags.append({"kind": "badge", "label": label, "tone": tone})
+        if tier := _service_tier_label(runner, member["model"], member["service_tier"]):
+            tags.append({"kind": "badge", "label": tier, "tone": "info"})
+        if tags:
+            card.append(_row(tags, gap="xs"))
         children.append({
-            "kind": "column", "key": f"panel-member-{member_id}", "gap": "xs", "children": card,
+            "kind": "box", "key": f"panel-member-{member_id}", "surface": "surface", "border": True,
+            "radius": "md", "padding": "sm", "gap": "xs", "children": [*card, *bottom],
         })
     return panel
 
