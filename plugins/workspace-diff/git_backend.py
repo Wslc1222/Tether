@@ -18,6 +18,7 @@ class Change:
     additions: int
     deletions: int
     old_path: str = ""
+    lines_omitted: bool = False
 
 
 @dataclass(frozen=True)
@@ -85,12 +86,14 @@ def save(workspace: Path, path: str, content: str, *, disk_sha256: str | None,
         name.unlink(missing_ok=True)
 
 
-def new_lines(workspace: Path, path: str) -> int:
+def new_lines(workspace: Path, path: str) -> int | None:
     # 未跟踪文件和没有 HEAD 时的新增文件不在 git diff HEAD 内。
     try:
         target = checked_path(workspace, path)
-        if not target.is_file() or target.stat().st_size > MAX_PREVIEW_BYTES:
+        if not target.is_file():
             return 0
+        if target.stat().st_size > MAX_PREVIEW_BYTES:
+            return None
         data = target.read_bytes()
         if not data or b"\0" in data:
             return 0
@@ -183,7 +186,7 @@ class Repository:
                 if old and old in counts:
                     deleted += counts[old][1]
             old_path = str(Path(old).relative_to(self.prefix)) if old else ""
-            changes.append(Change(path, code, added, deleted, old_path))
+            changes.append(Change(path, code, added or 0, deleted, old_path, lines_omitted=added is None))
         return changes
 
     def preview(self, change: Change) -> Preview:

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import ui
 from git_backend import Change, Repository, checked_path, save
-from ui import PANEL, TAB
+from ui import PANEL, POPOVER, TAB
 
 
 def emit(frame: dict) -> None:
@@ -39,6 +39,8 @@ class WorkspaceDiff:
         self.hint = ""
         self.empty = ""
         self.slot = None
+        self.tab_open: bool = False
+        self.popover_visible = False
         self.modes = {PANEL: "unified", TAB: "split"}
         self.soft_wrap = False
         self.query = ""
@@ -52,6 +54,10 @@ class WorkspaceDiff:
     @property
     def selected_path(self) -> str | None:
         return self.preview.path if self.preview else None
+
+    @property
+    def draft_protected(self) -> bool:
+        return self.dirty or self.awaiting_clean_revision is not None
 
     @property
     def name(self) -> str:
@@ -69,11 +75,31 @@ class WorkspaceDiff:
         self.pending_conflict_content = None
         self.dirty = False
 
+    def select_file(self, path: str) -> bool:
+        if self.selected_path == path:
+            return True
+        if self.draft_protected:
+            notify("app.toast", tone="warning", message="请先按 ⌘S 保存当前文件")
+            return False
+        change = next((item for item in self.changes if item.path == path), None)
+        if not change:
+            return False
+        self.reset_document(self.repo.preview(change))
+        return True
+
     def set_tab(self, focus: bool) -> None:
         notify("ui.set_command_tab", open=True, title=f"Diff · {self.name}", icon="file-diff",
                badge=str(len(self.changes)), badge_tone="accent", focus=focus)
+        self.tab_open = True
 
     def render(self) -> None:
+        if self.popover_visible:
+            root = ui.overview(
+                self.name, self.repo.branch if self.repo else "", self.changes,
+                self.selected_path, self.dirty, self.empty, self.pending_workspace_id is not None,
+                hint=self.hint,
+            )
+            notify("ui.render", slot=POPOVER, root=root)
         if self.slot:
             root = ui.render(
                 self.slot, name=self.name, branch=self.repo.branch if self.repo else "",
@@ -95,43 +121,63 @@ class WorkspaceDiff:
         else:
             self.render()
 
+    def open_panel(self) -> None:
+        if self.popover_visible:
+            self.popover_visible = False
+            self.slot = PANEL
+            self.render()
+        else:
+            self.prepare_slot(PANEL)
+        # 切回会话只隐藏 Diff 标签，后台标签仍须在打开右栏前关闭。
+        if self.tab_open:
+            notify("ui.set_command_tab", open=False)
+            self.tab_open = False
+        notify("ui.set_right_panel", open=True)
+
+    def refresh_changes(self, *, discover: bool = False) -> bool:
+        # 读取全部成功后再替换快照，避免把旧文件与新工作区混用。
+        workspace = self.workspaces.get(self.active_id) if discover else self.workspace
+        repo = self.repo
+        try:
+            if discover:
+                repo = Repository.discover(Path(workspace["path"])) if workspace else None
+            changes = repo.changes() if repo else []
+        except (OSError, ValueError):
+            self.hint = "刷新 Git 状态失败，已保留当前编辑"
+            return False
+        if workspace != self.workspace:
+            self.workspace = workspace
+            self.query = ""
+            self.preview = None
+        self.repo = repo
+        self.changes = changes
+        self.hint = ""
+        self.empty = "当前工作区无改动" if repo else "当前工作区不在 Git 仓库中" if workspace else "请选择工作区"
+        return True
+
     def refresh(self, *, manual: bool = False, opening: bool = False, reload_current: bool = False) -> None:
         self.refresh_at = None
         workspace = self.workspaces.get(self.active_id)
-        if self.dirty or self.awaiting_clean_revision is not None:
+        if self.draft_protected and not reload_current:
             # 两个槽位共享宿主草稿，切换时保持原文件和 revision。
             self.pending_workspace_id = self.active_id if self.active_id != self.loaded_workspace_id else None
             if workspace != self.workspace:
                 self.hint = "请先按 ⌘S 保存当前文件"
-            elif manual:
-                self.changes = self.repo.changes()
-                self.hint = "已刷新列表，保留当前编辑"
+            elif manual or self.popover_visible:
+                if self.refresh_changes() and manual:
+                    self.hint = "已刷新列表，保留当前编辑"
                 if self.slot == TAB:
                     self.set_tab(False)
             elif not opening:
                 self.hint = "可能有外部改动，可刷新列表"
             self.render()
             return
-        if not self.slot and self.pending_workspace_id is None:
+        if not self.slot and not self.popover_visible and self.pending_workspace_id is None:
+            return
+        if not self.refresh_changes(discover=True):
+            self.render()
             return
         self.pending_workspace_id = None
-        self.hint = ""
-        if workspace != self.workspace:
-            self.workspace = workspace
-            self.query = ""
-            self.preview = None
-        self.repo = None
-        self.changes = []
-        self.empty = "请选择工作区"
-        try:
-            if workspace:
-                self.repo = Repository.discover(Path(workspace["path"]))
-                self.empty = "当前工作区不在 Git 仓库中"
-            if self.repo:
-                self.changes = self.repo.changes()
-                self.empty = "工作区暂无变更"
-        except (OSError, ValueError) as error:
-            self.empty = f"无法读取工作区 · {error}"
         selected = self.selected_path
         change = next((item for item in self.changes if item.path == selected), None)
         if (reload_current and selected and not change and self.repo
@@ -168,7 +214,7 @@ class WorkspaceDiff:
         self.revision += 1
         self.sync_mode = "save_ack"
         self.awaiting_clean_revision = self.revision
-        self.changes = self.repo.changes()
+        self.refresh_changes()
         self.render()
         if self.slot == TAB:
             self.set_tab(False)
@@ -185,39 +231,73 @@ class WorkspaceDiff:
             active = params["app"].get("active_workspace_id")
             if active != self.active_id:
                 self.active_id = active
-                self.refresh()
+                if self.popover_visible and not self.slot and not self.draft_protected:
+                    self.refresh_at = time.monotonic() + 0.3
+                else:
+                    self.refresh()
         elif event == "core.workspace_changed":
             self.workspaces = {w["id"]: w for w in params["workspaces"]}
             if self.workspaces.get(self.active_id) != self.workspace:
                 self.refresh()
         elif event == "core.session_updated":
             session = params["session"]
-            if (self.slot and session["workspace_id"] == self.active_id
+            if ((self.slot or self.popover_visible) and session["workspace_id"] == self.active_id
                     and session["status"] in ("completed", "failed", "cancelled")):
                 self.refresh_at = time.monotonic() + 0.3
+        elif event == "ui.slot_state" and params["slot"] == POPOVER:
+            if self.popover_visible != params["visible"]:
+                self.popover_visible = params["visible"]
+                if self.popover_visible:
+                    self.refresh(opening=True)
+                elif not self.slot:
+                    self.refresh_at = None
         elif event == "ui.slot_state" and params["slot"] in self.modes:
             if params["visible"]:
+                if params["slot"] == TAB:
+                    self.tab_open = True
                 if self.slot != params["slot"]:
                     self.prepare_slot(params["slot"])
             elif self.slot == params["slot"]:
                 self.slot = None
-                self.refresh_at = None
+                if not self.popover_visible:
+                    self.refresh_at = None
         elif event == "ui.action":
-            self.action(params["action_id"], params.get("payload") or {})
+            if params["action_id"] == "toggle_diff" and params.get("slot", POPOVER) is None:
+                # 旧版无槽位顶栏动作仍按发起端的面板状态切换。
+                self.toggle_id += 1
+                emit({"id": self.toggle_id, "method": "app.get_state", "params": {}})
+            else:
+                self.action(params["action_id"], params.get("payload") or {})
         elif not event and frame.get("id") == self.toggle_id:
             state = frame.get("result") or {}
             panel = state.get("right_panel") or {}
             opening = not (panel.get("open") and panel.get("plugin_id") == "workspace-diff")
             if opening:
-                self.prepare_slot(PANEL)
-            if any(t["plugin_id"] == "workspace-diff" for t in state.get("command_tabs", [])):
-                notify("ui.set_command_tab", open=False)
-            notify("ui.set_right_panel", open=opening)
+                if any(tab["plugin_id"] == "workspace-diff" for tab in state.get("command_tabs", [])):
+                    self.tab_open = True
+                self.open_panel()
+            else:
+                notify("ui.set_right_panel", open=False)
 
     def action(self, action: str, payload: dict) -> None:
-        if action == "toggle_diff":
-            self.toggle_id += 1
-            emit({"id": self.toggle_id, "method": "app.get_state", "params": {}})
+        if action in ("toggle_diff", "overview.refresh"):
+            self.popover_visible = True
+            self.refresh(opening=True)
+            return
+        if action in ("overview.select", "overview.panel", "overview.tab"):
+            if self.refresh_at is not None:
+                self.refresh(opening=True)
+            if action == "overview.select" and not self.select_file(payload["path"]):
+                return
+            # 使用概览刚读取的快照，先渲染再切换，整个过程不重新加载草稿。
+            if action == "overview.tab":
+                self.popover_visible = False
+                self.slot = TAB
+                self.render()
+                notify("ui.set_popover", open=False)
+                self.set_tab(True)
+            else:
+                self.open_panel()
             return
         # 保存和防抖后的脏状态可能在原槽位隐藏后才到达。
         if action in ("diff.change", "diff.save"):
@@ -255,23 +335,14 @@ class WorkspaceDiff:
             self.set_tab(True)
             notify("ui.set_right_panel", open=False)
         elif action == "diff.panel":
-            self.prepare_slot(PANEL)
-            notify("ui.set_command_tab", open=False)
-            notify("ui.set_right_panel", open=True)
+            self.open_panel()
         elif action == "diff.refresh":
             self.refresh(manual=True)
         elif action == "diff.search":
             self.query = payload["value"]
             self.render()
         elif action == "diff.select":
-            if self.preview and self.preview.path == payload["path"]:
-                return
-            if self.dirty or self.awaiting_clean_revision is not None:
-                notify("app.toast", tone="warning", message="请先按 ⌘S 保存当前文件")
-                return
-            change = next((c for c in self.changes if c.path == payload["path"]), None)
-            if change:
-                self.reset_document(self.repo.preview(change))
+            if self.selected_path != payload["path"] and self.select_file(payload["path"]):
                 self.render()
         elif action == "diff.mode":
             self.modes[self.slot] = "split" if self.modes[self.slot] == "unified" else "unified"
@@ -288,8 +359,6 @@ class WorkspaceDiff:
             content = payload.get("inputs", {}).get(ui.EDITOR_KEY, self.pending_conflict_content)
             self.save_current(content, overwrite=True)
         elif action == "diff.reload" and self.pending_conflict_content is not None:
-            self.pending_conflict_content = None
-            self.dirty = False
             self.refresh(reload_current=True)
 
 

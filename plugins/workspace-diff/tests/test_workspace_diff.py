@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from git_backend import Change, MAX_PREVIEW_BYTES, Repository, new_lines, save
 from main import WorkspaceDiff
-from ui import PANEL, TAB
+from ui import PANEL, POPOVER, TAB
 
 
 def walk(node):
@@ -130,7 +130,7 @@ class WorkspaceDiffTests(unittest.TestCase):
             self.assertIn(warning, previews[name].warning)
             self.assertEqual(previews[name].modified, "")
 
-    def start_plugin(self):
+    def start_plugin(self, slot=PANEL):
         (self.root / "a").write_text("original")
         self.commit()
         (self.root / "a").write_text("modified")
@@ -146,7 +146,8 @@ class WorkspaceDiffTests(unittest.TestCase):
                        {"id": "one", "name": "测试", "path": str(self.root)},
                        {"id": "two", "name": "子目录", "path": str(self.root / "src")},
                    ]})
-        self.event("ui.slot_state", slot=PANEL, visible=True)
+        if slot:
+            self.event("ui.slot_state", slot=slot, visible=True)
 
     def event(self, event, **params):
         self.plugin.handle({"event": event, "params": params})
@@ -229,10 +230,10 @@ class WorkspaceDiffTests(unittest.TestCase):
                 "protocol_version": 3, "app": {"active_workspace_id": "test"},
                 "snapshot": {"workspaces": [{"id": "test", "path": str(self.base)}]},
             }},
-            {"event": "ui.action", "params": {"action_id": "toggle_diff"}},
+            {"event": "ui.action", "params": {"source": "header_action", "slot": None, "action_id": "toggle_diff"}},
             {"id": 1, "ok": True, "result": {"right_panel": {"open": False}, "command_tabs": []}},
             {"event": "ui.slot_state", "params": {"slot": PANEL, "visible": True}},
-            {"event": "ui.action", "params": {"action_id": "toggle_diff"}},
+            {"event": "ui.action", "params": {"source": "header_action", "slot": None, "action_id": "toggle_diff"}},
             {"id": 2, "ok": True, "result": {
                 "right_panel": {"open": True, "plugin_id": "workspace-diff"}, "command_tabs": [],
             }},
@@ -245,9 +246,30 @@ class WorkspaceDiffTests(unittest.TestCase):
         )
         request, rendered, opened, _, closed = map(json.loads, result.stdout.splitlines())
         self.assertEqual(request["method"], "app.get_state")
+        self.assertEqual(rendered["params"]["slot"], PANEL)
         self.assertEqual(opened, {"event": "ui.set_right_panel", "params": {"open": True}})
         self.assertIn("当前工作区不在 Git 仓库中", str(rendered["params"]["root"]))
         self.assertEqual(closed, {"event": "ui.set_right_panel", "params": {"open": False}})
+
+    def test_legacy_toggle_uses_host_tab_list_when_local_tab_unknown(self):
+        self.start_plugin(slot=None)
+        for plugin_id in ("other", "workspace-diff"):
+            with self.subTest(plugin_id=plugin_id):
+                self.event("ui.action", source="header_action", slot=None, action_id="toggle_diff")
+                request = self.frames[-1]
+                start = len(self.frames)
+                self.plugin.handle({"id": request["id"], "ok": True, "result": {
+                    "right_panel": {"open": False},
+                    "command_tabs": [{"plugin_id": plugin_id, "active": False}],
+                }})
+                rendered, *commands = self.frames[start:]
+                self.assertEqual(rendered["params"]["slot"], PANEL)
+                expected = [{"event": "ui.set_right_panel", "params": {"open": True}}]
+                if plugin_id == "workspace-diff":
+                    expected.insert(0, {"event": "ui.set_command_tab", "params": {"open": False}})
+                self.assertEqual(commands, expected)
+                self.assertFalse(self.plugin.tab_open)
+                self.event("ui.slot_state", slot=PANEL, visible=False)
 
     def test_consecutive_saves_and_dirty_after_acknowledgement(self):
         self.start_plugin()
@@ -376,7 +398,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         with (self.root / "large").open("wb") as stream:
             stream.truncate(MAX_PREVIEW_BYTES + 1)
         with patch.object(Path, "open", side_effect=AssertionError("不应打开大文件")):
-            self.assertEqual(new_lines(self.root, "large"), 0)
+            self.assertIsNone(new_lines(self.root, "large"))
 
     def test_document_identity_blocks_stale_events_even_with_same_path(self):
         self.start_plugin()
@@ -511,3 +533,186 @@ class WorkspaceDiffTests(unittest.TestCase):
         change, = [c for c in repo.changes() if c.path == "ignored"]
         self.assertEqual(change, Change("ignored", "M", 2, 1))
         self.assertEqual(repo.preview(change).original, "old\nunchanged\n")
+
+    def test_single_header_opens_command_popover(self):
+        manifest = (Path(__file__).resolve().parents[1] / "plugin.toml").read_text()
+        # Python 3.9 不自带 tomllib，完整清单解析与 Schema 校验由 tether-plugins 执行。
+        config, header = manifest.split("[[entries.header_actions]]")
+        self.assertIn('slots = ["popover", "right_panel", "command_tab"]', config)
+        self.assertIn('popover_size = "md"', config)
+        self.assertIn('popover_scope = ["command"]', config)
+        self.assertIn('mode = "popover"', header)
+        self.assertIn('icon = "file-diff"', header)
+        self.assertIn('label = "工作区 Diff"', header)
+        self.start_plugin(slot=None)
+        self.event("ui.action", source="header_action", slot=POPOVER, action_id="toggle_diff")
+        self.assertEqual([f["event"] for f in self.frames], ["ui.render"])
+        self.assertEqual(self.frames[0]["params"]["slot"], POPOVER)
+        self.assertIsNone(self.plugin.slot)
+        self.assertFalse(self.nodes("diff_editor"))
+        self.assertIn("2 个文件", [n["label"] for n in self.nodes("badge")])
+        values = [(n["value"], n.get("tone")) for n in self.nodes("text")]
+        self.assertIn(("+2", "success"), values)
+        self.assertIn(("−1", "danger"), values)
+        self.assertTrue(self.nodes("scroll")[0]["max_height"] > 0)
+        self.assertTrue({"右侧面板", "放大标签"} <= {b["label"] for b in self.nodes("button")})
+
+    def test_popover_refresh_empty_states_and_session_debounce(self):
+        self.start_plugin(POPOVER)
+        (self.root / "a").write_text("original")
+        (self.root / "src/new").unlink()
+        self.event("core.session_updated", session={"workspace_id": "two", "status": "completed"})
+        self.assertIsNone(self.plugin.refresh_at)
+        self.event("core.session_updated", session={"workspace_id": "one", "status": "completed"})
+        self.assertIsNotNone(self.plugin.refresh_at)
+        self.plugin.refresh()
+        labels = {n["value"] for n in self.nodes("text")}
+        self.assertTrue({"当前工作区无改动", "+0", "−0"} <= labels)
+        self.assertTrue({"右侧面板", "放大标签"} <= {n["label"] for n in self.nodes("button")})
+        (self.root / "src/new").write_text("a\nb\nc\n")
+        self.event("ui.action", action_id="overview.refresh")
+        self.assertIn("+3", [n["value"] for n in self.nodes("text")])
+        self.event("app.changed", app={"active_workspace_id": "two"})
+        self.assertIsNotNone(self.plugin.refresh_at)
+        self.plugin.refresh()
+        self.assertIn("子目录", [n["value"] for n in self.nodes("text")])
+        self.event("core.workspace_changed", workspaces=[{"id": "two", "path": str(self.base)}])
+        self.assertIn("当前工作区不在 Git 仓库中", [n["value"] for n in self.nodes("text")])
+
+    def test_popover_file_prerenders_panel_and_tab_closes_popover(self):
+        self.start_plugin(POPOVER)
+        row = next(node for node in self.nodes("box") if node.get("payload") == {"path": "src/new"})
+        self.event("ui.action", slot=POPOVER, action_id=row["action_id"], payload=row["payload"])
+        rendered, opened = self.frames[-2:]
+        self.assertEqual(rendered["params"]["slot"], PANEL)
+        self.assertEqual(self.nodes("diff_editor")[0]["path"], "src/new")
+        self.assertEqual(opened, {"event": "ui.set_right_panel", "params": {"open": True}})
+        self.event("ui.slot_state", slot=PANEL, visible=False)
+        self.event("ui.slot_state", slot=POPOVER, visible=True)
+        self.event("ui.action", slot=POPOVER, action_id="overview.tab")
+        rendered, closed, opened = self.frames[-3:]
+        self.assertEqual(rendered["params"]["slot"], TAB)
+        self.assertEqual(closed, {"event": "ui.set_popover", "params": {"open": False}})
+        self.assertEqual(opened["event"], "ui.set_command_tab")
+        self.assertTrue(opened["params"]["open"] and opened["params"]["focus"])
+        self.assertEqual(self.nodes("diff_editor")[0]["path"], "src/new")
+
+    def test_popover_protects_hidden_draft_across_navigation(self):
+        self.start_plugin(TAB)
+        before = self.editor_payload()
+        self.event("ui.action", action_id="diff.change", payload=dict(before, dirty=True))
+        preview = self.plugin.preview
+        (self.root / "a").write_text("external\nedit")
+        for action in ("overview.select", "overview.panel", "overview.tab"):
+            self.event("ui.slot_state", slot=self.plugin.slot, visible=False)
+            self.event("ui.slot_state", slot=POPOVER, visible=True)
+            self.assertIsNone(self.plugin.slot)
+            self.assertIn("有未保存草稿", [n["label"] for n in self.nodes("badge")])
+            self.assertTrue(self.nodes("dot"))
+            self.assertIn("+3", [n["value"] for n in self.nodes("text")])
+            self.event("ui.action", action_id="overview.select", payload={"path": "src/new"})
+            self.assertEqual(self.frames[-1]["params"]["message"], "请先按 ⌘S 保存当前文件")
+            self.assertTrue(self.plugin.popover_visible)
+            self.event("ui.action", action_id=action, payload={"path": "a"})
+            self.assertIs(self.plugin.preview, preview)
+            self.assertEqual(self.editor_payload()["revision"], before["revision"])
+            self.assertEqual(self.editor_payload()["doc_id"], before["doc_id"])
+            self.assertTrue(self.plugin.dirty)
+        self.event("ui.slot_state", slot=POPOVER, visible=True)
+        self.assertEqual(self.plugin.slot, TAB)
+        self.event("app.changed", app={"active_workspace_id": "two"})
+        card = next(f["params"]["root"] for f in reversed(self.frames)
+                    if f["params"].get("slot") == POPOVER)
+        self.assertIn("原工作区有未保存草稿", [n.get("label") for n in walk(card)])
+        self.assertIs(self.plugin.preview, preview)
+        self.assertEqual(self.plugin.revision, before["revision"])
+        self.event("ui.action", slot=POPOVER, action_id="overview.panel")
+        rendered, closed, opened = self.frames[-3:]
+        self.assertEqual(rendered["params"]["slot"], PANEL)
+        self.assertEqual(closed, {"event": "ui.set_command_tab", "params": {"open": False}})
+        self.assertEqual(opened, {"event": "ui.set_right_panel", "params": {"open": True}})
+        self.assertEqual(self.editor_payload()["revision"], before["revision"])
+
+    def test_popover_closes_background_tab_before_opening_panel(self):
+        self.start_plugin(TAB)
+        before = self.editor_payload()
+        self.event("ui.action", action_id="diff.change", payload=dict(before, dirty=True))
+        for action in ("overview.panel", "overview.select"):
+            with self.subTest(action=action):
+                self.event("ui.slot_state", slot=TAB, visible=False)
+                self.event("ui.slot_state", slot=POPOVER, visible=True)
+                self.assertIsNone(self.plugin.slot)
+                self.assertTrue(self.plugin.tab_open)
+                self.event("ui.action", slot=POPOVER, action_id=action, payload={"path": "a"})
+                rendered, closed, opened = self.frames[-3:]
+                self.assertEqual(rendered["event"], "ui.render")
+                self.assertEqual(rendered["params"]["slot"], PANEL)
+                self.assertEqual(closed, {"event": "ui.set_command_tab", "params": {"open": False}})
+                self.assertEqual(opened, {"event": "ui.set_right_panel", "params": {"open": True}})
+                self.assertEqual(self.editor_payload(), dict(before, slot=PANEL))
+                self.assertTrue(self.plugin.dirty)
+                self.assertFalse(self.plugin.tab_open)
+                self.event("ui.action", action_id="diff.expand")
+
+    def test_popover_marks_omitted_large_file_and_keeps_real_zero_counts(self):
+        self.start_plugin(POPOVER)
+        (self.root / "large").write_bytes(b"x" * (MAX_PREVIEW_BYTES + 1))
+        (self.root / "empty").touch()
+        self.event("ui.action", action_id="overview.refresh")
+        omitted = [c.path for c in self.plugin.changes if c.lines_omitted]
+        self.assertEqual(omitted, ["large"])
+        rows = {row["payload"]["path"]: list(walk(row)) for row in self.nodes("box")
+                if row.get("action_id") == "overview.select"}
+        self.assertIn("大文件", [n.get("label") for n in rows["large"]])
+        self.assertFalse({"+0", "−0"} & {n.get("value") for n in rows["large"]})
+        self.assertTrue({"+0", "−0"} <= {n.get("value") for n in rows["empty"]})
+        self.assertTrue({"行数不含超过 512 KiB 的新文件", "+2", "−1"} <=
+                        {n["value"] for n in self.nodes("text")})
+
+    def test_git_failure_preserves_dirty_snapshot_and_recovers(self):
+        self.start_plugin(POPOVER)
+        self.event("ui.action", action_id="overview.panel")
+        self.event("ui.action", action_id="diff.change", payload=self.editor_payload(dirty=True))
+        self.event("ui.slot_state", slot=PANEL, visible=False)
+        preview, revision, changes = self.plugin.preview, self.plugin.revision, self.plugin.changes
+        with patch.object(Repository, "changes", side_effect=OSError("Git unavailable")):
+            self.event("ui.slot_state", slot=POPOVER, visible=True)
+            self.event("core.session_updated", session={"workspace_id": "one", "status": "completed"})
+            self.assertIsNotNone(self.plugin.refresh_at)
+            self.plugin.refresh()
+            self.assertIn("刷新 Git 状态失败，已保留当前编辑", [n["value"] for n in self.nodes("text")])
+            self.event("ui.action", action_id="overview.panel")
+            self.event("ui.action", action_id="diff.refresh")
+            self.assertTrue(self.plugin.dirty)
+            self.assertIs(self.plugin.changes, changes)
+            self.assertIs(self.plugin.preview, preview)
+            self.assertEqual(self.plugin.revision, revision)
+        (self.root / "after").write_text("new")
+        self.event("ui.action", action_id="diff.refresh")
+        self.assertIn("after", [c.path for c in self.plugin.changes])
+        self.assertNotIn("失败", self.plugin.hint)
+        self.assertEqual(self.plugin.revision, revision)
+
+    def test_failed_discovery_and_post_save_status_do_not_lose_editor(self):
+        self.start_plugin()
+        before = self.editor_payload()
+        snapshot = self.plugin.changes
+        with patch.object(Repository, "discover", side_effect=OSError("Git unavailable")):
+            self.event("ui.action", action_id="diff.refresh")
+        self.assertIs(self.plugin.changes, snapshot)
+        self.assertEqual(self.editor_payload(), before)
+        with patch.object(Repository, "changes", side_effect=OSError("Git unavailable")):
+            self.event("ui.action", action_id="diff.save", payload=dict(before, content="written"))
+        self.assertIs(self.plugin.changes, snapshot)
+        self.assertEqual(self.nodes("diff_editor")[0]["sync_mode"], "save_ack")
+        self.assertEqual((self.root / "a").read_text(), "written")
+
+    def test_popover_uses_shortest_distinct_path_suffix(self):
+        self.start_plugin(POPOVER)
+        for path in ("src/index.ts", "test/index.ts", "app/a/lib/view.py", "app/b/lib/view.py"):
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("content")
+        self.event("ui.action", action_id="overview.refresh")
+        labels = {n["value"] for n in self.nodes("text")}
+        self.assertTrue({"src/index.ts", "test/index.ts", "a/lib/view.py", "b/lib/view.py", "new"} <= labels)

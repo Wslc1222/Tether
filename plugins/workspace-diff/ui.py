@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
 from git_backend import Change, Preview
 
 PANEL = "right_panel"
 TAB = "command_tab"
+POPOVER = "popover"
 EDITOR_KEY = "workspace-diff-editor"
 TONES = {"M": "warning", "A": "success", "D": "danger", "R": "info", "?": "muted"}
 
@@ -20,15 +22,21 @@ def button(action: str, icon: str, label: str, **options) -> dict:
 
 
 def totals(added: int, deleted: int) -> list[dict]:
-    return [text(f"+{added}", "success"), text(f"−{deleted}", "danger")]
+    return [{"kind": "text", "value": f"+{added}", "style": "caption", "tone": "success"},
+            {"kind": "text", "value": f"−{deleted}", "style": "caption", "tone": "danger"}]
 
 
-def file_list(changes: list[Change], query: str, selected: str, dirty: bool, tab: bool) -> dict:
-    search = query.casefold()
-    visible = [item for item in changes if search in item.path.casefold()]
+def file_rows(visible: list[Change], selected: str | None, dirty: bool, slot: str) -> list[dict]:
     rows = []
+    tab = slot == TAB
+    if slot == POPOVER:
+        # 按路径分量统计后缀，同名时向上取到能区分文件的最短父路径。
+        suffixes = Counter()
+        for item in visible:
+            parts = Path(item.path).parts
+            suffixes.update(parts[i:] for i in range(len(parts)))
     if tab:
-        visible.sort(key=lambda item: (Path(item.path).parent, item.path))
+        visible = sorted(visible, key=lambda item: (Path(item.path).parent, item.path))
     group = None
     for item in visible:
         path = Path(item.path)
@@ -37,19 +45,40 @@ def file_list(changes: list[Change], query: str, selected: str, dirty: bool, tab
             rows.append({"kind": "box", "padding": "xs", "tooltip": str(group),
                          "children": [text(str(group) if group.parts else "根目录", "muted")]})
         active = item.path == selected
+        label = item.path if slot == PANEL else path.name
+        if slot == POPOVER:
+            parts = path.parts
+            start = len(parts) - 1
+            while start > 0 and suffixes[parts[start:]] > 1:
+                start -= 1
+            label = "/".join(parts[start:])
         children = [{"kind": "badge", "label": item.status, "tone": TONES[item.status]},
                     {"kind": "box", "grow": True,
-                     "children": [text(path.name if tab else item.path, "accent" if active else "neutral")]}]
+                     "children": [text(label, "accent" if active else "neutral")]}]
         if active and dirty:
             children.append({"kind": "dot", "tone": "warning", "size": 6})
+        if item.lines_omitted:
+            children.append({"kind": "badge", "label": "大文件", "tone": "muted",
+                             "tooltip": "超过 512 KiB，未统计行数"})
+        else:
+            children.extend(totals(item.additions, item.deletions))
         rows.append({
             "kind": "box", "direction": "row", "align": "center", "gap": "xs",
             "height": 28, "padding_x": "xs", "radius": "sm",
-            "action_id": "diff.select", "payload": {"path": item.path},
+            "action_id": "overview.select" if slot == POPOVER else "diff.select",
+            "payload": {"path": item.path},
             "tooltip": f"{item.old_path} → {item.path}" if item.old_path else item.path,
             **({"surface": "lane", "tone": "accent", "border": False} if active else {}),
-            "children": [*children, *totals(item.additions, item.deletions)],
+            "children": children,
         })
+    return rows
+
+
+def file_list(changes: list[Change], query: str, selected: str, dirty: bool, slot: str) -> dict:
+    search = query.casefold()
+    visible = [item for item in changes if search in item.path.casefold()]
+    rows = file_rows(visible, selected, dirty, slot)
+    tab = slot == TAB
     fallback = "没有匹配的文件" if changes else "工作区暂无变更"
     return {
         "kind": "box", "gap": "xs", **({"width": 240, "min_width": 240} if tab else {}),
@@ -61,6 +90,47 @@ def file_list(changes: list[Change], query: str, selected: str, dirty: bool, tab
              "children": rows or [text(fallback, "muted")]},
         ],
     }
+
+
+def overview(name: str, branch: str, changes: list[Change], selected: str | None,
+             dirty: bool, empty: str, pending: bool, hint: str = "") -> dict:
+    title = [{"kind": "box", "grow": True, "tooltip": name, "children": [
+        {"kind": "text", "value": name, "style": "body", "truncate": True},
+    ]}]
+    if branch:
+        title.append({"kind": "box", "max_width": 92, "tooltip": branch,
+                      "children": [text(branch, "muted")]})
+    title.append(button("overview.refresh", "refresh-cw", "刷新改动"))
+    children = [
+        {"kind": "row", "gap": "xs", "align": "center", "wrap": False, "children": title},
+        {"kind": "row", "gap": "sm", "align": "center", "wrap": True, "children": [
+            {"kind": "badge", "label": f"{len(changes)} 个文件", "tone": "accent"},
+            *totals(sum(c.additions for c in changes), sum(c.deletions for c in changes)),
+        ]},
+    ]
+    if any(c.lines_omitted for c in changes):
+        children.append(text("行数不含超过 512 KiB 的新文件", "muted"))
+    if hint:
+        children.append(text(hint, "warning"))
+    if dirty:
+        children.append({"kind": "badge", "tone": "warning", "dot": True,
+                         "label": "原工作区有未保存草稿" if pending else "有未保存草稿",
+                         "tooltip": selected})
+    if changes:
+        children.append({"kind": "scroll", "key": "overview-files", "max_height": 168,
+                         "children": file_rows(changes, selected, dirty, POPOVER)})
+    else:
+        children.append(text(empty, "muted"))
+    children.extend([
+        {"kind": "divider"},
+        {"kind": "row", "gap": "sm", "justify": "between", "children": [
+            {"kind": "button", "icon": "panel-right", "label": "右侧面板", "size": "xs",
+             "action_id": "overview.panel", "right_panel_trigger": True},
+            {"kind": "button", "icon": "maximize-2", "label": "放大标签", "size": "xs",
+             "action_id": "overview.tab"},
+        ]},
+    ])
+    return {"kind": "column", "gap": "sm", "children": children}
 
 
 def render(slot: str, *, name: str, branch: str, changes: list[Change], preview: Preview | None,
@@ -76,6 +146,8 @@ def render(slot: str, *, name: str, branch: str, changes: list[Change], preview:
             tools.append({"kind": "box", "max_width": 140, "tooltip": branch,
                           "children": [text(branch, "muted")]})
         tools.extend(totals(sum(c.additions for c in changes), sum(c.deletions for c in changes)))
+        if any(c.lines_omitted for c in changes):
+            tools.append({"kind": "badge", "label": "含未统计大文件", "tone": "muted"})
     tools.append(button("diff.mode", "columns-2", "切换到分栏") if mode == "unified"
                  else button("diff.mode", "rows-2", "切换到单栏"))
     if tab:
@@ -110,7 +182,7 @@ def render(slot: str, *, name: str, branch: str, changes: list[Change], preview:
         children.append(text(hint, "warning"))
     children.append({"kind": "divider"})
     if preview:
-        files = file_list(changes, query, preview.path, dirty, tab)
+        files = file_list(changes, query, preview.path, dirty, slot)
         if preview.warning:
             editor = {"kind": "box", "grow": True, "padding": "sm",
                       "children": [text(preview.warning, "muted")]}
