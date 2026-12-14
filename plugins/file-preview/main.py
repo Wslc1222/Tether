@@ -30,7 +30,9 @@ class Plugin:
     def __init__(self):
         self.settings = {}
         self.roots = {}
-        self.active = None
+        self.focus = {}
+        self.tree_workspace_id = None
+        self.inspector = False
         self.slot = None
         self.tabs = {}
         self.current = None
@@ -51,8 +53,30 @@ class Plugin:
         self.document = None
 
     @property
-    def root(self):
-        return self.roots.get(self.active)
+    def tree_root(self):
+        return self.roots.get(self.tree_workspace_id)
+
+    def apply_focus(self, focus, initial=False):
+        previous = self.focus
+        self.focus = focus
+        if not previous and self.current:
+            # 旧版 open_file 可先于初始查询到达。只给省略 context 的标签补一次焦点。
+            waiting = self.tabs[self.current].get("awaiting_focus")
+            for tab in self.tabs.values():
+                if tab.pop("awaiting_focus", False):
+                    tab["workspace_id"] = focus.get("workspace_id")
+            if waiting:
+                self.tree_workspace_id = focus.get("workspace_id")
+                self.refresh()
+                return
+            if initial:
+                return
+        if (previous.get("workspace_id"), previous.get("view")) == (focus.get("workspace_id"), focus["view"]):
+            return
+        old_root = self.tree_root
+        self.tree_workspace_id = focus.get("workspace_id")
+        if self.ready and old_root != self.tree_root:
+            self.post(type="workspace", root=str(self.tree_root) if self.tree_root else None)
 
     def call(self, method, callback=None, **params):
         self.serial += 1
@@ -135,22 +159,27 @@ class Plugin:
                   title=self.current.name if self.current else "文件预览",
                   badge=str(len(self.tabs)) if self.tabs else "", icon="file-text")
 
-    def show(self, slot, moving=False):
+    def show(self, slot, moving=False, inspector=False):
         if slot not in (PANEL, TAB):
             raise ValueError("未知槽位")
         self.slot_op_id += 1
         operation = self.slot_op_id
         target_path = self.current
         previous_slot = self.slot
+        previous_inspector = self.inspector
 
         def response(frame):
-            if operation != self.slot_op_id or self.slot != slot or frame.get("ok"):
+            if operation != self.slot_op_id or self.slot != slot:
+                return
+            if frame.get("ok"):
+                self.visible_op_id = operation
                 return
             if operation == self.visible_op_id:
                 return
             self.moving = False
             if moving and previous_slot:
                 self.slot = previous_slot
+                self.inspector = previous_inspector
                 self.visible_op_id = operation
                 self.post(type="layout", slot=previous_slot)
                 self.notice("无法切换文件预览位置，已恢复原布局")
@@ -166,8 +195,11 @@ class Plugin:
         self.pending_hide = None
         self.moving = moving
         self.slot = slot
+        self.inspector = inspector or self.focus.get("view", "command") != "command" or (moving and previous_inspector)
         if slot == TAB:
             self.tab_header(response)
+        elif self.inspector:
+            self.call("ui.set_right_panel", response, open=True, role="inspector")
         else:
             self.call("ui.set_right_panel", response, open=True)
         if moving:
@@ -178,20 +210,24 @@ class Plugin:
     def toggle(self, frame):
         state = frame.get("result") or {}
         panel = state.get("right_panel") or {}
-        if any(t["plugin_id"] == "file-preview" for t in state.get("command_tabs", [])):
-            self.show(TAB, moving=self.slot == PANEL)
-        elif self.slot == PANEL or (panel.get("open") and panel.get("plugin_id") == "file-preview"):
+        view = self.focus.get("view") or state.get("active_view")
+        if self.slot == PANEL or (panel.get("open") and panel.get("plugin_id") == "file-preview"):
             self.call("ui.set_right_panel", open=False)
             self.slot = None
             self.awaiting_mount_ready = True
             self.release()
+        elif view == "command" and any(
+                t["plugin_id"] == "file-preview" for t in state.get("command_tabs", [])):
+            self.show(TAB)
         else:
-            self.show(PANEL)
+            self.tree_workspace_id = self.focus.get("workspace_id")
+            self.show(PANEL, inspector=view != "command")
 
     def publish(self):
         tab = self.tabs.get(self.current, {})
-        payload = dict(type="state", slot=self.slot or PANEL, root=str(self.root) if self.root else None,
-                       hidden=self.hidden, tabs=[dict(path=str(p), name=p.name, dirty="draft" in t)
+        payload = dict(type="state", slot=self.slot or PANEL, root=str(self.tree_root) if self.tree_root else None,
+                       hidden=self.hidden, tabs=[dict(path=str(p), name=p.name, dirty="draft" in t,
+                                                      workspace_id=t["workspace_id"])
                                                  for p, t in self.tabs.items()],
                        document=self.document, anchor=tab.get("anchor"), draft=tab.get("draft"),
                        syncedSeq=tab.get("syncedSeq", 0))
@@ -223,7 +259,8 @@ class Plugin:
     def read_document(self, path):
         tab = self.tabs[path]
         if path.is_file():
-            doc = preview(path, self.root, self.settings.get("allow_edit", True), tab["revision"])
+            doc = preview(path, self.roots.get(tab["workspace_id"]),
+                          self.settings.get("allow_edit", True), tab["revision"])
         else:
             doc = dict(kind="binary", name=path.name, path=str(path), size=0,
                        read_only=True, warning="文件已移除", dump="")
@@ -256,9 +293,10 @@ class Plugin:
                 return
         self.publish()
 
-    def select(self, path, anchor=None):
+    def select(self, path, workspace_id, anchor=None):
         self.current = path
-        self.tabs.setdefault(path, dict(revision=1))["anchor"] = anchor
+        self.tree_workspace_id = workspace_id
+        self.tabs.setdefault(path, dict(revision=1)).update(workspace_id=workspace_id, anchor=anchor)
 
     def message(self, m):
         action = m["type"]
@@ -278,7 +316,7 @@ class Plugin:
             self.show(m["slot"], moving=True)
         elif action == "browse":
             try:
-                self.post(type="tree", id=m["id"], **browse(self.root, m.get("directory", ""),
+                self.post(type="tree", id=m["id"], **browse(self.tree_root, m.get("directory", ""),
                                                           m.get("query", ""), self.hidden))
             except (OSError, ValueError, RuntimeError) as error:
                 self.post(type="tree", id=m["id"], error=str(error))
@@ -288,7 +326,7 @@ class Plugin:
         elif action in ("open", "select", "close"):
             target = Path(m["path"])
             if action == "open":
-                if not target.is_absolute() or not inside(self.root, target) or not target.is_file():
+                if not target.is_absolute() or not inside(self.tree_root, target) or not target.is_file():
                     raise ValueError("只能从目录树打开工作区内文件")
             elif target not in self.tabs:
                 raise ValueError("标签已关闭")
@@ -298,8 +336,10 @@ class Plugin:
                 del self.tabs[target]
                 if target == path:
                     self.current = next(reversed(self.tabs), None)
+                    self.tree_workspace_id = (self.tabs[self.current]["workspace_id"] if self.current
+                                              else self.focus.get("workspace_id"))
             else:
-                self.select(target)
+                self.select(target, self.tree_workspace_id if action == "open" else self.tabs[target]["workspace_id"])
             self.refresh()
         elif action == "reload" and path and m["path"] == str(path):
             tab = self.tabs[path]
@@ -336,12 +376,14 @@ class Plugin:
             try:
                 if m["revision"] != tab["revision"] or tab.get("conflict"):
                     raise ValueError("文件版本已变更，请重新加载磁盘版本")
-                if tab["read_only"] or not self.settings.get("allow_edit", True):
+                # 非当前标签也可能收到保存消息，必须按最新工作区快照重新查找绑定目录。
+                root = self.roots.get(tab["workspace_id"])
+                if root is None or tab["read_only"] or not self.settings.get("allow_edit", True):
                     raise ValueError("当前文件只读")
                 content = tab["draft"] = m["content"]
                 if tab["encoding"] == "utf-8-sig":
                     content = "\ufeff" + content
-                save(self.root, target, content, tab["digest"])
+                save(root, target, content, tab["digest"])
             except (ValueError, OSError) as error:
                 # 先推进磁盘版本，让保存期间的后续输入能立即同步到冲突草稿。
                 updated = None
@@ -371,7 +413,9 @@ class Plugin:
                 relative = Path(m["src"])
                 try:
                     image = (path.parent / relative).resolve()
-                    root = self.root if inside(self.root, path) else path.parent
+                    root = self.roots.get(self.tabs[path]["workspace_id"])
+                    if not inside(root, path):
+                        root = path.parent
                     if (self.document["kind"] in ("markdown", "notebook") and not relative.is_absolute()
                             and inside(root, image) and image.suffix.lower()[1:] in IMAGES and image.is_file()):
                         self.grant(image, m["id"])
@@ -399,19 +443,40 @@ class Plugin:
             handled = path.is_absolute() and path.is_file()
             emit(dict(id=frame["id"], ok=True, result=dict(handled=handled)))
             if handled:
-                self.select(path.resolve(), parse_anchor(p.get("anchor")))
-                self.show(self.slot or self.settings.get("default_open_slot", PANEL))
-        elif event in ("host.init", "core.workspace_changed", "app.changed", "settings.updated"):
-            previous = self.root
+                # 仅旧宿主省略 context 时沿用焦点，显式空来源必须按只读单文件打开。
+                context = p.get("context", self.focus) or {}
+                self.select(path.resolve(), context.get("workspace_id"), parse_anchor(p.get("anchor")))
+                self.tabs[self.current]["awaiting_focus"] = "context" not in p and not self.focus
+                presentation = p.get("presentation")
+                inspector = (presentation == "inspector"
+                             or context.get("view", "command") != "command"
+                             or self.focus.get("view", "command") != "command")
+                if presentation == "tab":
+                    slot = TAB
+                elif inspector:
+                    slot = PANEL
+                else:
+                    # 普通指挥台的 panel 是建议，已有槽位和用户设置优先。
+                    slot = self.slot or self.settings.get("default_open_slot", PANEL)
+                if self.slot == slot and self.visible_op_id == self.slot_op_id:
+                    self.refresh()
+                else:
+                    self.show(slot, inspector=inspector)
+        elif event == "app.focus_changed":
+            self.apply_focus(p)
+        elif event in ("host.init", "core.workspace_changed", "settings.updated"):
+            if event == "host.init":
+                self.call("app.get_focus_context", lambda reply: self.apply_focus(reply["result"], initial=True)
+                          if reply.get("ok") and not self.focus else None)
+            bound_id = self.tabs.get(self.current, {}).get("workspace_id")
+            previous = self.tree_root, self.roots.get(bound_id)
             if "settings" in p:
                 self.settings = p["settings"]
                 self.hidden = self.settings.get("show_hidden", False)
-            if "app" in p:
-                self.active = p["app"].get("active_workspace_id")
             snapshot = p.get("snapshot", p)
             if "workspaces" in snapshot:
                 self.roots = {w["id"]: Path(w["path"]).resolve() for w in snapshot["workspaces"]}
-            if previous != self.root or "settings" in p:
+            if previous != (self.tree_root, self.roots.get(bound_id)) or "settings" in p:
                 self.refresh()
         elif event == "ui.slot_state" and p["slot"] in (TAB, PANEL):
             if p["visible"]:

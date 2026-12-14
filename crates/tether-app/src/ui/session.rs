@@ -1390,15 +1390,23 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) {
         let changed = self.plugins.active_command_tab.as_deref() != id;
-        if changed {
-            self.plugins.active_command_tab = id.map(str::to_owned);
-        }
         if let Some(id) = id {
+            if let Some(tab) = self
+                .plugins
+                .command_tabs
+                .iter_mut()
+                .find(|tab| tab.plugin_id == id)
+            {
+                tab.return_view = matches!(self.view, View::Plugin(_)).then(|| self.view.clone());
+            }
+            self.plugins.active_command_tab = Some(id.into());
             self.select_webview_slot(id, tether_plugins::PluginSlot::CommandTab, cx);
             // set_view 同步原生页面前，目标标签必须已经可见。
             if self.view != View::Command {
                 self.set_view(View::Command, window, cx);
             }
+        } else {
+            self.plugins.select_session_tab();
         }
         if changed {
             if id.is_some() {
@@ -1417,8 +1425,12 @@ impl TetherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let destination = self.take_tab_return_view(id);
         self.plugins.command_tabs.retain(|tab| tab.plugin_id != id);
-        if self.plugins.active_command_tab.as_deref() == Some(id) {
+        if let Some(destination) = destination {
+            self.plugins.active_command_tab = None;
+            self.set_view(destination, window, cx);
+        } else if self.plugins.active_command_tab.as_deref() == Some(id) {
             self.activate_command_tab(None, window, cx);
         }
         cx.notify();

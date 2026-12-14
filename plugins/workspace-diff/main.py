@@ -24,7 +24,10 @@ def notify(event: str, **params) -> None:
 class WorkspaceDiff:
     def __init__(self):
         self.workspaces = {}
-        self.active_id = None
+        self.focus_view = None
+        self.focus_workspace_id = None
+        self.tab_workspace = None
+        self.tab_from_plugin = False
         self.pending_workspace_id = None
         self.awaiting_clean_revision = None
         self.workspace = None
@@ -46,6 +49,21 @@ class WorkspaceDiff:
         self.query = ""
         self.refresh_at = None
         self.toggle_id = 0
+
+    @property
+    def active_id(self) -> str | None:
+        # 标签页复用指挥台的容器，但文档仍属于放大时正在查看的仓库。
+        if self.slot == TAB and self.tab_workspace:
+            return self.tab_workspace["id"]
+        return self.focus_workspace_id
+
+    @property
+    def target_workspace(self):
+        workspace = self.workspaces.get(self.active_id)
+        if self.slot == TAB and self.tab_workspace and workspace:
+            if workspace["path"] != self.tab_workspace["path"]:
+                return None
+        return workspace
 
     @property
     def loaded_workspace_id(self) -> str | None:
@@ -88,6 +106,10 @@ class WorkspaceDiff:
         return True
 
     def set_tab(self, focus: bool) -> None:
+        if focus:
+            self.tab_workspace = self.workspace
+            self.tab_from_plugin = self.focus_view != "command"
+            self.pending_workspace_id = None
         notify("ui.set_command_tab", open=True, title=f"Diff · {self.name}", icon="file-diff",
                badge=str(len(self.changes)), badge_tone="accent", focus=focus)
         self.tab_open = True
@@ -96,8 +118,8 @@ class WorkspaceDiff:
         if self.popover_visible:
             root = ui.overview(
                 self.name, self.repo.branch if self.repo else "", self.changes,
-                self.selected_path, self.dirty, self.empty, self.pending_workspace_id is not None,
-                hint=self.hint,
+                self.selected_path, self.dirty, self.empty, self.focus_workspace_id != self.loaded_workspace_id,
+                hint=self.hint, inspector=self.focus_view != "command",
             )
             notify("ui.render", slot=POPOVER, root=root)
         if self.slot:
@@ -122,7 +144,15 @@ class WorkspaceDiff:
             self.render()
 
     def open_panel(self) -> None:
-        if self.popover_visible:
+        returning = self.slot == TAB and self.tab_from_plugin
+        if returning and self.focus_view == "command":
+            # 宿主恢复来源视图前，迟到的保存确认不能用旧指挥台焦点重载同名文件。
+            self.focus_workspace_id = self.loaded_workspace_id
+        if self.slot == TAB and not returning and self.focus_workspace_id != self.loaded_workspace_id:
+            self.popover_visible = False
+            self.slot = PANEL
+            self.refresh(opening=True)
+        elif self.popover_visible:
             self.popover_visible = False
             self.slot = PANEL
             self.render()
@@ -132,11 +162,16 @@ class WorkspaceDiff:
         if self.tab_open:
             notify("ui.set_command_tab", open=False)
             self.tab_open = False
-        notify("ui.set_right_panel", open=True)
+            self.tab_workspace = None
+            self.tab_from_plugin = False
+        if not returning and self.focus_view == "command":
+            notify("ui.set_right_panel", open=True)
+        else:
+            notify("ui.set_right_panel", open=True, role="inspector")
 
     def refresh_changes(self, *, discover: bool = False) -> bool:
         # 读取全部成功后再替换快照，避免把旧文件与新工作区混用。
-        workspace = self.workspaces.get(self.active_id) if discover else self.workspace
+        workspace = self.target_workspace if discover else self.workspace
         repo = self.repo
         try:
             if discover:
@@ -157,7 +192,7 @@ class WorkspaceDiff:
 
     def refresh(self, *, manual: bool = False, opening: bool = False, reload_current: bool = False) -> None:
         self.refresh_at = None
-        workspace = self.workspaces.get(self.active_id)
+        workspace = self.target_workspace
         if self.draft_protected and not reload_current:
             # 两个槽位共享宿主草稿，切换时保持原文件和 revision。
             self.pending_workspace_id = self.active_id if self.active_id != self.loaded_workspace_id else None
@@ -194,6 +229,13 @@ class WorkspaceDiff:
             self.set_tab(False)
 
     def save_current(self, content: str, *, overwrite: bool = False) -> None:
+        # 草稿可以跨焦点保留，但原工作区移除或换址后不能再向缓存的目录写入。
+        source = self.workspaces.get(self.loaded_workspace_id)
+        if not source or Path(source["path"]).resolve() != self.repo.workspace:
+            self.hint = "原工作区已移除或路径已变更，无法保存当前草稿"
+            self.render()
+            notify("app.toast", tone="warning", message=self.hint)
+            return
         preview = self.preview
         digest = save(self.repo.workspace, preview.path, content,
                       disk_sha256=preview.disk_sha256, overwrite=overwrite)
@@ -226,18 +268,26 @@ class WorkspaceDiff:
             if params["protocol_version"] != 3:
                 sys.exit("需要 Tether 插件协议 v3")
             self.workspaces = {w["id"]: w for w in params["snapshot"]["workspaces"]}
-            self.active_id = params["app"].get("active_workspace_id")
-        elif event == "app.changed":
-            active = params["app"].get("active_workspace_id")
-            if active != self.active_id:
-                self.active_id = active
-                if self.popover_visible and not self.slot and not self.draft_protected:
+            emit({"id": "focus", "method": "app.get_focus_context", "params": {}})
+        elif event == "app.focus_changed" or (not event and frame.get("id") == "focus"):
+            if not event:
+                if self.focus_view is not None or not frame.get("ok"):
+                    return
+                params = frame["result"]
+            previous_view = self.focus_view
+            self.focus_view = params["view"]
+            previous_id = self.active_id
+            self.focus_workspace_id = params.get("workspace_id")
+            if self.active_id != previous_id:
+                if self.active_id and self.popover_visible and not self.slot and not self.draft_protected:
                     self.refresh_at = time.monotonic() + 0.3
                 else:
                     self.refresh()
+            elif self.popover_visible and (previous_view != self.focus_view or self.slot == TAB):
+                self.render()
         elif event == "core.workspace_changed":
             self.workspaces = {w["id"]: w for w in params["workspaces"]}
-            if self.workspaces.get(self.active_id) != self.workspace:
+            if self.target_workspace != self.workspace:
                 self.refresh()
         elif event == "core.session_updated":
             session = params["session"]
@@ -257,8 +307,16 @@ class WorkspaceDiff:
                     self.tab_open = True
                 if self.slot != params["slot"]:
                     self.prepare_slot(params["slot"])
+                    if self.slot == TAB and self.tab_workspace is None:
+                        self.tab_workspace = self.workspace
             elif self.slot == params["slot"]:
+                was_tab = self.slot == TAB
                 self.slot = None
+                if was_tab:
+                    # 主动切回会话会使宿主的返回目标失效。后台标签仍保留其仓库绑定。
+                    self.tab_from_plugin = False
+                    if self.popover_visible and self.active_id != self.loaded_workspace_id:
+                        self.refresh(opening=True)
                 if not self.popover_visible:
                     self.refresh_at = None
         elif event == "ui.action":
@@ -309,22 +367,24 @@ class WorkspaceDiff:
             if action == "diff.save":
                 self.save_current(payload["content"])
                 return
+            # 切换到没有工作区的视图时，目标 ID 本身就是 None。
+            switching = self.active_id != self.loaded_workspace_id
             if self.awaiting_clean_revision is not None:
                 if payload.get("revision") != self.awaiting_clean_revision:
                     return
                 self.awaiting_clean_revision = None
             elif payload.get("revision") != self.revision:
                 return
-            elif self.dirty == payload["dirty"] and self.pending_workspace_id is None:
+            elif self.dirty == payload["dirty"] and not switching:
                 return
             self.dirty = payload["dirty"]
             if not self.dirty:
                 self.pending_conflict_content = None
                 # 保存确认和撤销到已保存基准都可以完成挂起的工作区切换。
-                if self.pending_workspace_id is not None or self.hint:
+                if switching or self.hint:
                     self.refresh()
                     return
-            elif self.pending_workspace_id is not None:
+            elif switching:
                 self.hint = "请先按 ⌘S 保存当前文件"
             self.render()
             return

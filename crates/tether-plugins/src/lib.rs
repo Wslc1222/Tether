@@ -22,18 +22,19 @@ pub use host::{
     PluginState, PluginWebViewEvent,
 };
 pub use manifest::{
-    ActivationMode, HeaderActionMode, HeaderActionSpec, MainLayout, MenuItemSpec,
-    PluginBrainFieldSpec, PluginBrainSpec, PluginBrainWebNotification, PluginBrainWebPresentation,
-    PluginDiscoveryIssue, PluginEntries, PluginManifest, PluginMcp, PluginMenus, PluginRunnerSpec,
-    PluginWebViewSpec, PopoverSize, RailEntrySpec, RailTarget, RightPanelScope, SettingFieldSpec,
-    SettingKind, SidebarMode,
+    ActivationMode, ContextRequirement, HeaderActionMode, HeaderActionPlacement, HeaderActionSpec,
+    MainLayout, MenuItemSpec, PluginBrainFieldSpec, PluginBrainSpec, PluginBrainWebNotification,
+    PluginBrainWebPresentation, PluginDiscoveryIssue, PluginEntries, PluginManifest, PluginMcp,
+    PluginMenus, PluginRunnerSpec, PluginWebViewSpec, PopoverSize, RailEntrySpec, RailTarget,
+    SettingFieldSpec, SettingKind, SidebarMode,
 };
 pub use rpc::{RpcError, RpcFrame, RpcId};
 pub use runner::{ControlResponse, PluginTurnEvent};
 pub use ui::{
     BadgeState, DialogSpec, DiffEditor, DiffEditorMode, DiffEditorSyncMode, KeyValueItem, ListItem,
-    ModalSize, PluginSlot, RichBlockOutput, RightPanelMode, SelectOption, SetCommandTabParams,
-    SetModalParams, SetRightPanelParams, StatusItem, TabItem, TabStrip, TabStripItem, UiNode,
+    ModalSize, PluginSlot, RichBlockOutput, RightPanelMode, RightPanelRole, SelectOption,
+    SetCommandTabParams, SetModalParams, SetRightPanelParams, StatusItem, TabItem, TabStrip,
+    TabStripItem, UiNode,
 };
 
 pub const PROTOCOL_VERSION: u32 = 3;
@@ -80,6 +81,33 @@ pub struct PluginAppState {
     pub active_workspace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_session_id: Option<String>,
+}
+
+/// 业务焦点随视图变化，独立于键盘焦点和临时浮层。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FocusContext {
+    pub view: String,
+    pub workspace_id: Option<String>,
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub runner_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileContext {
+    pub view: String,
+    pub workspace_id: Option<String>,
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilePresentation {
+    Inspector,
+    Panel,
+    Tab,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

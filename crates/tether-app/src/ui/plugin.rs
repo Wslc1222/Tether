@@ -48,7 +48,7 @@ use tether_core::ImageAttachment;
 use tether_plugins::{
     ui::{CompletionTrigger, ProgressVariant, UiEntrance},
     MainLayout, ModalSize, PluginDiscoveryIssue, PluginSlot, PluginSnapshot, PluginState,
-    RightPanelScope, SelectOption, TabItem, UiNode,
+    SelectOption, TabItem, UiNode,
 };
 
 use crate::{
@@ -61,6 +61,7 @@ use crate::{
 use super::{
     diff_editor::{DiffAction, DiffView},
     icon_button,
+    markdown::FileSource,
     markdown::RenderCache,
     model_picker::{ModelPicker, PickerState},
     motion,
@@ -80,7 +81,9 @@ pub(super) struct PluginsState {
     pub(super) worker: Option<PluginWorker>,
     cards: BTreeMap<String, PluginCard>,
     install_root: Option<std::path::PathBuf>,
+    // panel_plugin 与窗口的 plugin_panel_open 只描述持久辅栏。
     pub(super) panel_plugin: Option<String>,
+    pub(super) inspector: Option<String>,
     pub(super) panel_widths: HashMap<String, Pixels>,
     pub(super) command_tabs: Vec<CommandTab>,
     pub(super) active_command_tab: Option<String>,
@@ -96,7 +99,6 @@ pub(super) struct PluginsState {
     error: Option<SharedString>,
     pending: Option<PluginOperation>,
     pub(super) popover: Option<PluginPopoverState>,
-    exiting_popover: Option<(PluginPopoverState, View)>,
     last_popover: HashMap<View, (String, String)>,
     popover_dismissed_views: HashSet<View>,
     popover_was_dockable: Option<bool>,
@@ -104,6 +106,7 @@ pub(super) struct PluginsState {
 }
 
 pub(super) struct CommandTab {
+    pub(super) return_view: Option<View>,
     pub(super) plugin_id: String,
     pub(super) title: String,
     pub(super) icon: Option<AppIcon>,
@@ -118,6 +121,7 @@ pub(super) struct PluginPopoverState {
     pub(super) plugin_id: String,
     action_id: String,
     pub(super) docked: bool,
+    pub(super) transient: bool,
 }
 
 struct PluginModal {
@@ -198,6 +202,7 @@ struct PluginCard {
     snapshot: Arc<PluginSnapshot>,
     widgets: BTreeMap<Surface, PluginWidgets>,
     shared_diffs: SharedDiffs,
+    panel_scroll: ScrollHandle,
     logs_open: bool,
     settings: settings::PluginSettingsForm,
 }
@@ -221,6 +226,7 @@ struct PluginWidgets {
     tabs: HashMap<SharedString, String>,
     expanded: HashMap<SharedString, bool>,
     scrolls: HashMap<SharedString, crate::ui::chat::timeline::ChatViewport>,
+    panel_scrolls: HashMap<SharedString, ScrollHandle>,
     timeline_views: HashMap<SharedString, timeline::TimelineCache>,
     textareas: HashMap<SharedString, PluginTextarea>,
     diffs: HashMap<SharedString, PluginDiff>,
@@ -781,6 +787,27 @@ impl TetherWindow {
             }
         }
         self.plugins.sync(catalog);
+        if self.plugins.inspector.as_ref().is_some_and(|id| {
+            !self.plugins.cards.get(id).is_some_and(|c| {
+                c.snapshot.enabled
+                    && c.running()
+                    && c.snapshot.manifest.slots.contains(&PluginSlot::RightPanel)
+            })
+        }) {
+            self.dismiss_visible_panel(cx);
+        }
+        if self.plugin_panel_open
+            && self.plugins.panel_plugin.as_ref().is_some_and(|id| {
+                !self.plugins.cards.get(id).is_some_and(|c| {
+                    c.snapshot.enabled
+                        && c.running()
+                        && c.snapshot.manifest.slots.contains(&PluginSlot::RightPanel)
+                })
+            })
+        {
+            self.set_plugin_panel_open(false, cx);
+            self.plugins.panel_plugin = None;
+        }
         self.plugins.command_tabs.retain(|tab| {
             self.plugins.cards.get(&tab.plugin_id).is_some_and(|card| {
                 card.snapshot.enabled
@@ -871,17 +898,82 @@ slots = ["right_panel"]
         );
     }
 
+    // 只有前台标签能消费来源。后台关闭和标题更新都不能打断当前导航。
+    pub(super) fn take_tab_return_view(&mut self, id: &str) -> Option<View> {
+        if self.view != View::Command || self.plugins.active_command_tab.as_deref() != Some(id) {
+            return None;
+        }
+        let tab = self
+            .plugins
+            .command_tabs
+            .iter_mut()
+            .find(|t| t.plugin_id == id)?;
+        let View::Plugin(owner) = tab.return_view.take()? else {
+            return None;
+        };
+        let card = self.plugins.cards.get(&owner)?;
+        (card.snapshot.enabled && card.snapshot.manifest.slots.contains(&PluginSlot::MainView))
+            .then_some(View::Plugin(owner))
+    }
+
+    pub(super) fn file_context(&self, file_source: &FileSource) -> tether_plugins::FileContext {
+        let mut context = tether_plugins::FileContext {
+            view: match &self.view {
+                View::Plugin(id) => format!("plugin:{id}"),
+                view => view.key().to_owned(),
+            },
+            workspace_id: None,
+            session_id: None,
+        };
+        if let FileSource::Session(id) = file_source {
+            if let Some(row) = self
+                .state
+                .sessions
+                .iter()
+                .find(|row| row.session.id == id.as_ref())
+            {
+                context.workspace_id = Some(row.session.workspace_id.clone());
+                context.session_id = Some(row.session.id.clone());
+            }
+        } else if matches!(file_source, FileSource::Unavailable) {
+            return context;
+        } else if let View::Plugin(id) = &self.view {
+            if let Some(focus) = self
+                .plugins
+                .cards
+                .get(id)
+                .and_then(|card| card.snapshot.view_context.as_ref())
+            {
+                context.workspace_id = focus.workspace_id.clone().filter(|id| {
+                    self.state
+                        .workspaces
+                        .iter()
+                        .any(|workspace| workspace.id == *id)
+                });
+                context.session_id = focus.session_id.clone().filter(|id| {
+                    self.state.sessions.iter().any(|row| {
+                        row.session.id == *id
+                            && Some(&row.session.workspace_id) == context.workspace_id.as_ref()
+                    })
+                });
+            }
+        } else if self.view == View::Command {
+            let session = self.state.active().map(|row| &row.session);
+            context.session_id = session.map(|s| s.id.clone());
+            context.workspace_id = session
+                .map(|s| s.workspace_id.clone())
+                .or_else(|| self.draft_workspace().map(|w| w.id.clone()));
+        }
+        context
+    }
+
     fn plugin_markdown_workspace(&self) -> Option<std::path::PathBuf> {
+        let id = self.file_context(&FileSource::Focus).workspace_id?;
         self.state
-            .active()
-            .and_then(|row| {
-                self.state
-                    .workspaces
-                    .iter()
-                    .find(|workspace| workspace.id == row.session.workspace_id)
-            })
-            .or_else(|| self.draft_workspace())
-            .map(|workspace| workspace.path.clone())
+            .workspaces
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| w.path.clone())
     }
 
     pub(super) fn plugin_panel(
@@ -890,12 +982,13 @@ slots = ["right_panel"]
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let workspace = self.plugin_markdown_workspace();
-        let id = if self.plugin_panel_open {
-            self.plugins.panel_plugin.clone()
+        let id = if self.panel_open() {
+            self.plugins.visible_panel_id().map(str::to_owned)
         } else {
             self.plugins.exiting_panel.clone()
         };
         let card = id.as_ref().and_then(|id| self.plugins.cards.get_mut(id));
+        let scroll = card.as_ref().map(|c| c.panel_scroll.clone());
         let title = card
             .as_ref()
             .map_or("插件面板", |card| &card.snapshot.manifest.name)
@@ -974,7 +1067,7 @@ slots = ["right_panel"]
                             .size(px(22.))
                             .text_color(palette.text_secondary)
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.set_plugin_panel_open(false, cx);
+                                view.dismiss_visible_panel(cx);
                             })),
                     ),
             )
@@ -986,7 +1079,11 @@ slots = ["right_panel"]
                     .when_else(
                         webview,
                         |el| el.overflow_hidden(),
-                        |el| el.p_3().overflow_y_scroll(),
+                        |el| {
+                            el.p_3()
+                                .overflow_y_scroll()
+                                .when_some(scroll, |el, scroll| el.track_scroll(&scroll))
+                        },
                     )
                     .child(content.unwrap_or_else(|| {
                         Label::new(placeholder)
@@ -1009,7 +1106,7 @@ slots = ["right_panel"]
                     .on_drag(ResizeRightPanel, |_, _, _, cx| cx.new(|_| Empty))
                     .on_drag_move(cx.listener(
                         |view, event: &DragMoveEvent<ResizeRightPanel>, window, cx| {
-                            if let Some(id) = view.plugins.panel_plugin.clone() {
+                            if let Some(id) = view.plugins.visible_panel_id().map(str::to_owned) {
                                 let width = view.clamp_panel_width(
                                     window.viewport_size().width - event.event.position.x,
                                     window,
@@ -1031,8 +1128,7 @@ slots = ["right_panel"]
 
     pub(super) fn right_panel_menu_open(&self) -> bool {
         self.plugins
-            .panel_plugin
-            .as_deref()
+            .visible_panel_id()
             .is_some_and(|id| self.plugin_slot_menu_open(PluginSlot::RightPanel, id))
     }
 
@@ -1106,6 +1202,7 @@ slots = ["right_panel"]
             slot: surface,
             fixed_main: false,
             markdown_workspace: workspace.as_deref(),
+            file_source: FileSource::Focus,
             thumbnails: &self.thumbnails,
             console: &self.state,
             right_panel_triggers: &self.plugins.right_panel_triggers,
@@ -1220,6 +1317,7 @@ impl PluginCard {
                 slot: Surface::Slot(slot),
                 fixed_main: self.fixed_main(slot),
                 markdown_workspace,
+                file_source: FileSource::Focus,
                 thumbnails,
                 console,
                 right_panel_triggers,
@@ -1246,32 +1344,36 @@ impl PluginCard {
 }
 
 impl PluginsState {
-    pub(super) fn right_panel_allowed(&self, plugin: &str, view: &View) -> bool {
-        *view != View::BrainWeb
-            && self.cards.get(plugin).is_some_and(|card| {
-                let manifest = &card.snapshot.manifest;
-                card.startup_enabled
-                    && manifest.slots.contains(&PluginSlot::RightPanel)
-                    && Self::scope_matches(plugin, view, manifest.effective_right_panel_scopes())
-            })
+    pub(super) fn select_session_tab(&mut self) {
+        self.active_command_tab = None;
+        for tab in &mut self.command_tabs {
+            tab.return_view = None;
+        }
     }
 
-    pub(super) fn popover_allowed(&self, plugin: &str, view: &View) -> bool {
-        *view != View::BrainWeb
-            && self.cards.get(plugin).is_some_and(|card| {
-                let manifest = &card.snapshot.manifest;
-                card.popover_available()
-                    && manifest.slots.contains(&PluginSlot::Popover)
-                    && Self::scope_matches(plugin, view, manifest.effective_popover_scopes())
-            })
-    }
-
-    fn scope_matches(plugin: &str, view: &View, scopes: Vec<RightPanelScope>) -> bool {
-        scopes.into_iter().any(|scope| match scope {
-            RightPanelScope::OwnMainView => matches!(view, View::Plugin(id) if id == plugin),
-            RightPanelScope::Command => *view == View::Command,
-            RightPanelScope::All => true,
+    pub(super) fn right_panel_available(&self, plugin: &str) -> bool {
+        self.cards.get(plugin).is_some_and(|card| {
+            card.startup_enabled
+                && card.snapshot.enabled
+                && card
+                    .snapshot
+                    .manifest
+                    .slots
+                    .contains(&PluginSlot::RightPanel)
         })
+    }
+
+    pub(super) fn right_panel_allowed(&self, plugin: &str, view: &View) -> bool {
+        self.right_panel_available(plugin)
+            && match view {
+                View::Plugin(owner) => owner == plugin,
+                View::Command => !self.cards[plugin]
+                    .snapshot
+                    .manifest
+                    .slots
+                    .contains(&PluginSlot::MainView),
+                _ => false,
+            }
     }
 
     pub(super) fn begin_frame(&mut self) {
@@ -1303,7 +1405,18 @@ impl PluginsState {
         })
     }
 
+    pub(super) fn visible_panel_id(&self) -> Option<&str> {
+        self.inspector.as_deref().or(self.panel_plugin.as_deref())
+    }
+
     pub(super) fn right_panel_target(&self, view: &View) -> Option<&str> {
+        if let Some(id) = self.inspector.as_deref() {
+            return (*view != View::BrainWeb).then_some(id);
+        }
+        self.persistent_panel_target(view)
+    }
+
+    fn persistent_panel_target(&self, view: &View) -> Option<&str> {
         if let Some(id) = self.panel_plugin.as_deref() {
             return self.right_panel_allowed(id, view).then_some(id);
         }
@@ -1348,6 +1461,7 @@ impl PluginsState {
                         || card.snapshot.restart_count != snapshot.restart_count
                     {
                         card.widgets.clear();
+                        card.panel_scroll = ScrollHandle::new();
                         card.shared_diffs = SharedDiffs::default();
                     }
                     card.snapshot = snapshot;
@@ -1359,6 +1473,7 @@ impl PluginsState {
                         snapshot,
                         widgets: BTreeMap::new(),
                         shared_diffs: SharedDiffs::default(),
+                        panel_scroll: ScrollHandle::new(),
                         logs_open: false,
                         settings: settings::PluginSettingsForm::default(),
                     });
@@ -1444,6 +1559,7 @@ struct PluginRenderer<'a, 'cx> {
     slot: Surface,
     fixed_main: bool,
     markdown_workspace: Option<&'a std::path::Path>,
+    file_source: FileSource,
     thumbnails: &'a Rc<RefCell<attachments::ThumbnailCache>>,
     console: &'a ConsoleState,
     right_panel_triggers: &'a OverlayTriggers,
@@ -1497,6 +1613,7 @@ impl PluginRenderer<'_, '_> {
             tabs,
             expanded,
             scrolls,
+            panel_scrolls,
             textareas,
             diffs,
             selects,
@@ -2470,7 +2587,13 @@ impl PluginRenderer<'_, '_> {
             Some(viewport.timeline_scroll.clone())
         } else {
             self.widgets.scrolls.remove(&path);
-            None
+            (self.slot == Surface::Slot(PluginSlot::RightPanel)).then(|| {
+                self.widgets
+                    .panel_scrolls
+                    .entry(path.clone())
+                    .or_default()
+                    .clone()
+            })
         };
         let layout = layout.id(path);
         let layout = if horizontal {
@@ -3663,6 +3786,7 @@ impl PluginRenderer<'_, '_> {
                 &format!("plugin/{}/{:?}/{path}", self.plugin, self.slot),
                 content,
                 self.markdown_workspace,
+                &self.file_source,
                 self.cx,
             )
             .id(path)
@@ -4667,7 +4791,8 @@ fn render_logs(
 #[cfg(test)]
 mod header_tests {
     use super::{
-        json, Palette, PluginRenderer, PluginSlot, PluginWidgets, Surface, TetherWindow, View,
+        json, FileSource, Palette, PluginRenderer, PluginSlot, PluginWidgets, Surface,
+        TetherWindow, View,
     };
     use gpui_kit::{
         px, size, AppContext, Context, Entity, IntoElement, MouseButton, MouseDownEvent,
@@ -4690,6 +4815,7 @@ mod header_tests {
                         slot: Surface::Slot(self.1),
                         fixed_main: false,
                         markdown_workspace: None,
+                        file_source: FileSource::Focus,
                         thumbnails: &view.thumbnails,
                         console: &view.state,
                         right_panel_triggers: &view.plugins.right_panel_triggers,

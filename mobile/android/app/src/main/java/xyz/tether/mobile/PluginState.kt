@@ -18,6 +18,13 @@ internal fun JsonObject.merge(fields: JsonObjectBuilder.() -> Unit) = buildJsonO
 }
 
 @Serializable
+data class PluginViewContext(
+    @SerialName("workspace_id") val workspaceId: String? = null,
+    @SerialName("session_id") val sessionId: String? = null,
+    @SerialName("runner_ids") val runnerIds: List<String> = emptyList(),
+)
+
+@Serializable
 data class PluginSummary(
     val id: String,
     val name: String = "",
@@ -31,10 +38,9 @@ data class PluginSummary(
     val slots: List<String> = emptyList(),
     val entries: JsonObject = JsonObject(emptyMap()),
     val webview: JsonObject? = null,
+    @SerialName("view_context") val viewContext: PluginViewContext? = null,
     @SerialName("right_panel_width") val panelWidth: Int? = null,
-    @SerialName("right_panel_scope") val panelScope: List<String>? = null,
     @SerialName("popover_size") val popoverSize: String? = null,
-    @SerialName("popover_scope") val popoverScope: List<String>? = null,
     @SerialName("rail_badge") val railBadge: JsonObject? = null,
     @SerialName("header_badges") val headerBadges: JsonObject = JsonObject(emptyMap()),
     @SerialName("status_items") val statusItems: JsonArray = JsonArray(emptyList()),
@@ -43,6 +49,39 @@ data class PluginSummary(
     val rail get() = entries.obj("rail")
     val headers get() = entries.nodes("header_actions")
     val target get() = rail?.str("target") ?: listOf("main_view","right_panel","popover","command_tab","modal","left_sidebar","settings_section").firstOrNull { it in slots }
+}
+
+internal data class PluginDrawerEntry(val plugin: PluginSummary, val action: JsonObject? = null)
+
+internal class PluginActions(private val owner: PluginSummary?, command: Set<String> = emptySet()) {
+    // 主视图未上报时没有任何业务能力，不能沿用后台会话。
+    private val context = if (owner == null) command else buildSet {
+        val focus = owner.viewContext
+        if (focus?.workspaceId != null) add("workspace")
+        if (focus?.sessionId != null) add("session")
+        if (!focus?.runnerIds.isNullOrEmpty()) add("runners")
+    }
+
+    fun headers(plugin: PluginSummary): List<JsonObject> {
+        if (!plugin.enabled) return emptyList()
+        return plugin.headers.filter { action ->
+            val requires = action.arr("requires")
+            when {
+                action.str("placement") == "system" -> true
+                "main_view" in plugin.slots && requires.isEmpty() -> owner?.id == plugin.id
+                owner != null && (!owner.enabled || owner.rail?.flag("context_actions") != true) -> false
+                else -> requires.all { it.jsonPrimitive.content in context }
+            }
+        }
+    }
+
+    fun drawerEntry(plugin: PluginSummary): PluginDrawerEntry? {
+        if (!plugin.enabled) return null
+        if (plugin.rail != null || plugin.target == "main_view" || plugin.headers.isEmpty()) {
+            return plugin.target?.let { PluginDrawerEntry(plugin) }
+        }
+        return headers(plugin).firstOrNull()?.let { PluginDrawerEntry(plugin, it) }
+    }
 }
 
 data class PluginSlot(val id: String, val slot: String)

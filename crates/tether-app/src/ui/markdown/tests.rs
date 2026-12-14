@@ -66,7 +66,13 @@ struct TableSample {
 impl Render for TableSample {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
         self.view.update(cx, |_, cx| {
-            super::TetherWindow::markdown("table-sample", &self.source, None, cx)
+            super::TetherWindow::markdown(
+                "table-sample",
+                &self.source,
+                None,
+                &super::FileSource::Focus,
+                cx,
+            )
         })
     }
 }

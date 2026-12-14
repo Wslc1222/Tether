@@ -85,6 +85,12 @@ pub enum RightPanelMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetRightPanelParams {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub role: Option<RightPanelRole>,
     pub open: bool,
     #[serde(
         default,
@@ -92,6 +98,13 @@ pub struct SetRightPanelParams {
         skip_serializing_if = "Option::is_none"
     )]
     pub mode: Option<RightPanelMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightPanelRole {
+    Panel,
+    Inspector,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,7 +119,7 @@ pub struct SetPopoverParams {
     pub action_id: Option<String>,
 }
 
-fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,

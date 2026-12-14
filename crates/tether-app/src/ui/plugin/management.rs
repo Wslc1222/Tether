@@ -55,22 +55,26 @@ impl TetherWindow {
                     .on_click(cx.listener(|view, _, _, cx| view.choose_plugin_archive(cx))),
             )
             .when(
-                self.plugin_panel_open || self.plugins.right_panel_target(&self.view).is_some(),
+                self.panel_open() || self.plugins.right_panel_target(&self.view).is_some(),
                 |toolbar| {
                     toolbar.child(OverlayTrigger::wrap(
                         Button::new("preview-plugin-panel")
                             .debug_selector(|| "preview-plugin-panel".into())
                             .ghost()
                             .small()
-                            .label(if self.plugin_panel_open {
+                            .label(if self.panel_open() {
                                 "关闭右侧面板"
                             } else {
                                 "预览右侧面板"
                             })
-                            .toggled(self.plugin_panel_open)
+                            .toggled(self.panel_open())
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.plugins.panel_plugin = None;
-                                view.set_plugin_panel_open(!view.plugin_panel_open, cx);
+                                if view.panel_open() {
+                                    view.dismiss_visible_panel(cx);
+                                } else {
+                                    view.plugins.panel_plugin = None;
+                                    view.set_plugin_panel_open(true, cx);
+                                }
                             }))
                             .into_any_element(),
                         &self.plugins.right_panel_triggers,

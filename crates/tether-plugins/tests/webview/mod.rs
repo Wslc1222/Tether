@@ -950,3 +950,200 @@ async fn bundled_preview_round_trips_file_anchor_and_layout() {
     }
     host.stop_all().await;
 }
+
+#[tokio::test]
+async fn focus_is_per_main_view_validated_and_only_explicitly_subscribed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_frontend(root, "owner");
+    write_frontend(root, "watch");
+    let manifest = write_plugin(
+        root,
+        "r",
+        r#"
+import sys,json
+for line in sys.stdin:
+    f=json.loads(line)
+    if f.get("event")=="host.shutdown":break
+"#,
+    );
+    let source = fs::read_to_string(&manifest).unwrap();
+    fs::write(manifest, format!("{source}\n[[runners]]\nid='test'")).unwrap();
+    let rt = runtime();
+    let host = discover(rt.clone(), root, [root]);
+    host.start_plugin("r").await.unwrap();
+    let workspace = rt
+        .add_workspace(root, tether_core::AccessMode::ReadOnly)
+        .unwrap();
+    let other = rt
+        .add_workspace(root.join("owner"), tether_core::AccessMode::ReadOnly)
+        .unwrap();
+    let session = rt
+        .create_session(
+            &workspace.id,
+            "r.test",
+            tether_core::SessionOrigin::Local,
+            "活动会话",
+            None,
+            None,
+        )
+        .unwrap();
+    let available: Vec<_> = rt
+        .runners()
+        .into_iter()
+        .filter(|r| r.available)
+        .map(|r| r.id)
+        .collect();
+    let get = || host.call_webview_rpc("watch", "app.get_focus_context", json!({}));
+    let report = |params| host.call_webview_rpc("owner", "app.set_view_context", params);
+    host.set_active_webview(Some("watch")).unwrap();
+    host.call_webview_rpc("watch", "events.subscribe", json!({"topics":["*"]}))
+        .await
+        .unwrap();
+    let mut events = host.subscribe_webview_events();
+    let mut app = PluginAppState {
+        active_view: Some("command".into()),
+        active_workspace_id: Some(workspace.id.clone()),
+        ..Default::default()
+    };
+    host.push_app_state(app.clone());
+    assert_eq!(
+        get().await.unwrap(),
+        json!({"view":"command","workspace_id":workspace.id,"session_id":null,"runner_ids":available})
+    );
+    assert_eq!(events.try_recv().unwrap().event, "app.changed");
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    host.call_webview_rpc("watch", "events.subscribe", json!({"topics":["focus"]}))
+        .await
+        .unwrap();
+    app.active_session_id = Some(session.id.clone());
+    host.push_app_state(app.clone());
+    assert_eq!(events.try_recv().unwrap().event, "app.changed");
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.event, "app.focus_changed");
+    assert_eq!(
+        event.params,
+        json!({"view":"command","session_id":session.id,"workspace_id":workspace.id,"runner_ids":available})
+    );
+    assert_eq!(get().await.unwrap(), event.params);
+    for invalid in [
+        json!({"workspace_id":"gone"}),
+        json!({"session_id":"gone"}),
+        json!({"workspace_id":other.id,"session_id":session.id}),
+    ] {
+        assert!(report(invalid).await.is_err());
+    }
+    let ctx = json!({"workspace_id":other.id,"runner_ids":["r.test"]});
+    report(ctx.clone()).await.unwrap();
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    app.active_view = Some("plugin:owner".into());
+    host.push_app_state(app.clone());
+    assert_eq!(events.try_recv().unwrap().event, "app.changed");
+    let changed = events.try_recv().unwrap();
+    assert_eq!(
+        changed.params,
+        json!({"view":"plugin:owner","workspace_id":other.id,"session_id":null,"runner_ids":["r.test"]})
+    );
+    report(ctx.clone()).await.unwrap();
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    for view in ["settings", "plugins", "brain_web", "plugin:watch"] {
+        host.push_app_state(PluginAppState {
+            active_view: Some(view.into()),
+            ..app.clone()
+        });
+        assert_eq!(
+            get().await.unwrap(),
+            json!({"view":view,"workspace_id":null,"session_id":null,"runner_ids":[]})
+        );
+    }
+    host.push_app_state(app);
+    assert_eq!(get().await.unwrap(), changed.params);
+    host.set_plugin_enabled("owner", false).unwrap();
+    assert!(get().await.unwrap()["workspace_id"].is_null());
+    host.set_plugin_enabled("owner", true).unwrap();
+    assert!(get().await.unwrap()["runner_ids"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(host.stop_all().await.is_empty());
+}
+
+#[tokio::test]
+async fn focus_forgets_deleted_session_and_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_frontend(root, "owner");
+    write_frontend(root, "inactive");
+    let rt = Arc::new(
+        tether_core::TetherRuntime::with_default_runners(
+            tether_core::SqliteStore::open_in_memory().unwrap(),
+        )
+        .unwrap(),
+    );
+    let workspace = rt
+        .add_workspace(root, tether_core::AccessMode::ReadOnly)
+        .unwrap();
+    let make_session = || {
+        rt.create_session(
+            &workspace.id,
+            "codex",
+            tether_core::SessionOrigin::Local,
+            "焦点",
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let session = make_session();
+    let second = make_session();
+    let host = discover(rt.clone(), root, [root]);
+    host.set_active_webview(Some("owner")).unwrap();
+    host.call_webview_rpc("owner", "events.subscribe", json!({"topics":["focus"]}))
+        .await
+        .unwrap();
+    for (plugin, id) in [("owner", &session.id), ("inactive", &second.id)] {
+        host.call_webview_rpc(plugin, "app.set_view_context", json!({"session_id":id}))
+            .await
+            .unwrap();
+    }
+    let app = PluginAppState {
+        active_view: Some("plugin:owner".into()),
+        active_workspace_id: Some(workspace.id.clone()),
+        active_session_id: Some(session.id.clone()),
+        ..Default::default()
+    };
+    host.push_app_state(app.clone());
+    let mut events = host.subscribe_webview_events();
+    let changes = rt.subscribe();
+    let get = || host.call_webview_rpc("owner", "app.get_focus_context", json!({}));
+    rt.delete_session(&session.id).unwrap();
+    host.push_runtime_event(changes.recv_timeout(WAIT).unwrap());
+    let cleared = get().await.unwrap();
+    assert_eq!(cleared["workspace_id"], workspace.id);
+    assert!(cleared["session_id"].is_null());
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.event, "app.focus_changed");
+    assert_eq!(event.params, cleared);
+    host.call_webview_rpc(
+        "owner",
+        "app.set_view_context",
+        json!({"session_id":second.id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(events.try_recv().unwrap().params["session_id"], second.id);
+    rt.remove_workspace(&workspace.id).unwrap();
+    host.push_runtime_event(changes.recv_timeout(WAIT).unwrap());
+    let cleared = get().await.unwrap();
+    assert!(cleared["workspace_id"].is_null() && cleared["session_id"].is_null());
+    assert_eq!(events.try_recv().unwrap().params, cleared);
+    for view in ["plugin:inactive", "command"] {
+        host.push_app_state(PluginAppState {
+            active_view: Some(view.into()),
+            ..app.clone()
+        });
+        let focus = get().await.unwrap();
+        assert!(focus["workspace_id"].is_null() && focus["session_id"].is_null());
+    }
+    host.stop_all().await;
+}

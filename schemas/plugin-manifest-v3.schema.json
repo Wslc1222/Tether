@@ -29,17 +29,7 @@
     "description": {"type": "string"},
     "icon": {"type": "string"},
     "popover_size": {"enum": ["sm", "md", "lg"], "description": "浮卡宽度分别为 260、288 和 340px。"},
-    "popover_scope": {
-      "type": ["array", "null"],
-      "items": {"enum": ["own_main_view", "command", "all"]},
-      "description": "浮卡可显示的视图，任一项匹配即可，大脑网页始终排除。省略、null 或空数组时，有 main_view 槽位默认 own_main_view，否则默认 command。"
-    },
     "right_panel_width": {"type": "integer", "minimum": 280, "maximum": 720, "default": 280},
-    "right_panel_scope": {
-      "type": ["array", "null"],
-      "items": {"enum": ["own_main_view", "command", "all"]},
-      "description": "右侧面板可显示的视图，任一项匹配即可，大脑网页始终排除。省略、null 或空数组时，有 main_view 槽位默认 own_main_view，否则默认 command。"
-    },
     "entries": {
       "type": "object",
       "properties": {
@@ -53,6 +43,7 @@
             "target": {"enum": ["main_view", "right_panel"]},
             "sidebar_mode": {"enum": ["plugin", "sessions", "none"]},
             "main_layout": {"enum": ["scroll", "fixed"], "default": "scroll"},
+            "context_actions": {"type": "boolean", "default": false, "description": "在主视图标题栏接入匹配业务焦点的外部工具。"},
             "hide_host_header": {"type": "boolean", "default": false}
           },
           "additionalProperties": false,
@@ -196,7 +187,7 @@
         "required": ["slots"],
         "properties": {
           "slots": {"contains": {"const": "right_panel"}},
-          "entries": {"properties": {"rail": {"properties": {"main_layout": false, "hide_host_header": false}}}}
+          "entries": {"properties": {"rail": {"properties": {"main_layout": false, "hide_host_header": false, "context_actions": false}}}}
         }
       }
     },
@@ -332,9 +323,13 @@
         "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
         "icon": {"type": "string", "pattern": "\\S"},
         "label": {"type": "string", "pattern": "\\S"},
-        "mode": {"enum": ["action", "popover"]}
+        "mode": {"enum": ["action", "popover"]},
+        "placement": {"enum": ["context","system"],"default":"context"},
+        "requires": {"type": "array", "items": {"enum": ["workspace", "session", "runners"]}, "uniqueItems": true}
       },
       "additionalProperties": false,
+      "if": {"required": ["placement"], "properties": {"placement": {"const": "system"}}},
+      "then": {"properties": {"requires": false}},
       "required": ["id", "icon", "label", "mode"]
     },
     "SelectOption": {

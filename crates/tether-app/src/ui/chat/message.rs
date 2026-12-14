@@ -31,7 +31,7 @@ use crate::{
 
 use super::super::{
     icon_button,
-    markdown::changed_file_target,
+    markdown::{changed_file_target, FileSource},
     palette::{tabular_numbers, RADIUS_CARD, RADIUS_CONTROL, RADIUS_DIALOG, RADIUS_MICRO},
     Palette, TetherWindow, ToastKind,
 };
@@ -62,6 +62,7 @@ pub(in crate::ui) struct Message<'a> {
     pub actions: Vec<AnyElement>,
     pub tags: Vec<AnyElement>,
     pub workspace: Option<&'a Path>,
+    pub file_source: FileSource,
     pub text_focus: Option<FocusHandle>,
 }
 
@@ -90,6 +91,7 @@ impl<'a> Message<'a> {
             actions: Vec::new(),
             tags: Vec::new(),
             workspace: None,
+            file_source: FileSource::Focus,
             text_focus: None,
         }
     }
@@ -155,7 +157,8 @@ impl<'a> Message<'a> {
                             format == ChatContentFormat::Markdown
                         });
                     if markdown {
-                        TetherWindow::markdown(self.id, text, self.workspace, cx).into_any_element()
+                        TetherWindow::markdown(self.id, text, self.workspace, &self.file_source, cx)
+                            .into_any_element()
                     } else {
                         div()
                             .id("message-plain-text")
@@ -264,6 +267,7 @@ impl<'a> Message<'a> {
                 el.child(changed_files(
                     self.changed_files,
                     self.workspace,
+                    &self.file_source,
                     compact,
                     palette,
                     cx,
@@ -423,6 +427,7 @@ pub(in crate::ui) fn sender_header(
 fn changed_files(
     files: &[String],
     workspace: Option<&Path>,
+    file_source: &FileSource,
     compact: bool,
     palette: Palette,
     cx: &Context<TetherWindow>,
@@ -441,6 +446,7 @@ fn changed_files(
             let context_path = full.clone();
             let click_path = full.clone();
             let click_workspace = workspace.map(PathBuf::from);
+            let file_source = file_source.clone();
             let menu_workspace = click_workspace.clone();
             let enabled =
                 workspace.is_some() || Path::new(path).is_absolute() || path.starts_with("file:");
@@ -482,6 +488,7 @@ fn changed_files(
                             view.open_conversation_file(
                                 path,
                                 None,
+                                &file_source,
                                 |cx, path| cx.reveal_path(path),
                                 cx,
                             );
@@ -603,10 +610,12 @@ pub(in crate::ui) fn image_thumbnail(
     index: usize,
     path: &Path,
     alt: Option<&str>,
+    file_source: &FileSource,
     palette: Palette,
     cx: &Context<TetherWindow>,
 ) -> AnyElement {
     let path = path.to_owned();
+    let file_source = file_source.clone();
     let name: SharedString = alt
         .map(str::to_owned)
         .or_else(|| {
@@ -652,6 +661,7 @@ pub(in crate::ui) fn image_thumbnail(
                 view.open_conversation_file(
                     path.clone(),
                     None,
+                    &file_source,
                     |cx, path| cx.open_with_system(path),
                     cx,
                 );
@@ -707,6 +717,7 @@ impl TetherWindow {
                             index,
                             &image.path,
                             image.name.as_deref(),
+                            &FileSource::Focus,
                             palette,
                             cx,
                         )

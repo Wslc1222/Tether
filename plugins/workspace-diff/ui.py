@@ -93,7 +93,7 @@ def file_list(changes: list[Change], query: str, selected: str, dirty: bool, slo
 
 
 def overview(name: str, branch: str, changes: list[Change], selected: str | None,
-             dirty: bool, empty: str, pending: bool, hint: str = "") -> dict:
+             dirty: bool, empty: str, pending: bool, hint: str = "", inspector: bool = False) -> dict:
     title = [{"kind": "box", "grow": True, "tooltip": name, "children": [
         {"kind": "text", "value": name, "style": "body", "truncate": True},
     ]}]
@@ -124,7 +124,7 @@ def overview(name: str, branch: str, changes: list[Change], selected: str | None
     children.extend([
         {"kind": "divider"},
         {"kind": "row", "gap": "sm", "justify": "between", "children": [
-            {"kind": "button", "icon": "panel-right", "label": "右侧面板", "size": "xs",
+            {"kind": "button", "icon": "panel-right", "label": "临时检视" if inspector else "右侧面板", "size": "xs",
              "action_id": "overview.panel", "right_panel_trigger": True},
             {"kind": "button", "icon": "maximize-2", "label": "放大标签", "size": "xs",
              "action_id": "overview.tab"},

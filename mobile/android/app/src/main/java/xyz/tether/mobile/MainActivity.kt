@@ -306,6 +306,11 @@ class MainActivity : ComponentActivity() {
                         val activePlugin = state.plugins.find { it.enabled && it.id == plugins.active }
                         val contextWorkspace = if (currentDetail != null) workspace
                             else draftWorkspace ?: state.workspaces.firstOrNull()?.id
+                        val pluginActions = PluginActions(activePlugin, buildSet {
+                            if (contextWorkspace != null) add("workspace")
+                            if (currentDetail != null && currentDetail in state.sessions) add("session")
+                            if (state.runners.any(RunnerInfo::available)) add("runners")
+                        })
                         plugins.Surfaces(connection, contextWorkspace, currentDetail, forms) { target ->
                             plugins.leave()
                             navigate(if (target == PluginDestination.Settings) HomePage.Settings else HomePage.Conversation)
@@ -346,6 +351,7 @@ class MainActivity : ComponentActivity() {
                                             endpoint = endpoint,
                                             visible = drawerActive,
                                             sessionTags = { plugins.StatusItems(state.plugins,it) },
+                                            pluginActions = pluginActions,
                                             onPlugin = { plugins.open(it); scope.launch { drawer.close() } },
                                             currentSessionId = currentDetail,
                                             currentWorkspaceId = workspace ?: draftWorkspace,
@@ -364,7 +370,7 @@ class MainActivity : ComponentActivity() {
                             Column(Modifier.fillMaxSize()) {
                                 if (activePlugin == null) plugins.CommandTabs(state.plugins)
                                 when {
-                                    activePlugin != null -> plugins.PluginHostScreen(activePlugin, connection, onMenu)
+                                    activePlugin != null -> plugins.PluginHostScreen(activePlugin, connection, pluginActions, onMenu)
                                     restoring || restoreError != null || (connection.phase == ConnectionPhase.CONNECTED &&
                                         (selectionHost != hostKey || !resolvedTarget)) -> Column(Modifier.fillMaxSize()) {
                                         ConversationHeader("会话", onMenu = onMenu, pendingCount = otherPending)
@@ -388,7 +394,7 @@ class MainActivity : ComponentActivity() {
                                         SessionDetail(
                                             sessionId = currentDetail,
                                             pluginFooter = { plugins.StatusItems(state.plugins) },
-                                            pluginActions = { plugins.HeaderActions(state.plugins, null) },
+                                            pluginActions = { plugins.HeaderActions(state.plugins, pluginActions) },
                                             endpoint = endpoint,
                                             onMenu = onMenu,
                                             onNewSession = { newSession(workspace) },

@@ -14,7 +14,10 @@ class ProtocolTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(dir=BASE)
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name)/"A"
+        self.other = Path(temp.name)/"B"
+        self.root.mkdir()
+        self.other.mkdir()
         self.a = self.root/"a.py"
         self.b = self.root/"b.md"
         self.a.write_text("old")
@@ -23,7 +26,12 @@ class ProtocolTests(unittest.TestCase):
                                      stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         self.addCleanup(self.stop)
         self.event("host.init",app={"active_workspace_id":"one"},settings={"default_open_slot":"right_panel"},
-                   snapshot={"workspaces":[dict(id="one",path=str(self.root))]})
+                   snapshot={"workspaces":[dict(id="one",path=str(self.root)),
+                                           dict(id="two",path=str(self.other))]})
+        request = self.read("app.get_focus_context")
+        self.assertEqual(request["params"], {})
+        self.send(id=request["id"], ok=True, result=dict(view="command", workspace_id="one",
+                                                       session_id="a", runner_ids=[]))
 
     def stop(self):
         self.event("host.shutdown")
@@ -51,9 +59,150 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(payload["type"],kind,payload)
         return payload
 
-    def opening(self,path,handled=True):
-        self.send(id="open",method="ui.open_file",params=dict(path=str(path),anchor="L2-L4"))
+    def opening(self,path,handled=True,**params):
+        self.send(id="open",method="ui.open_file",params=dict(path=str(path),anchor="L2-L4",**params))
         self.assertEqual(self.read(),dict(id="open",ok=True,result=dict(handled=handled)))
+
+    def test_consecutive_files_reuse_visible_panel_and_one_toggle_closes_it(self):
+        context = dict(view="command", workspace_id="one")
+        self.opening(self.a, context=context, presentation="panel")
+        self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": True})
+        self.event("ui.slot_state", slot="right_panel", visible=True)
+        self.web("ready")
+        self.assertEqual(self.payload()["document"]["path"], str(self.a))
+        self.opening(self.b, context=context, presentation="panel")
+        # 紧跟文档状态，不能二次请求右栏，也不能将同插件叠为检视器。
+        self.assertEqual(self.payload()["document"]["path"], str(self.b))
+        self.opening(self.a, context=context, presentation="inspector")
+        self.assertEqual(self.payload()["slot"], "right_panel")
+        self.event("ui.action", action_id="toggle_preview")
+        ask = self.read("app.get_state")
+        self.send(id=ask["id"], ok=True, result={
+            "right_panel": {"open": True, "plugin_id": "file-preview"},
+            "command_tabs": [{"plugin_id": "file-preview", "active": False}],
+        })
+        self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": False})
+        self.event("ui.slot_state", slot="right_panel", visible=False)
+        self.opening(self.b, context=context, presentation="panel")
+        self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": True})
+        self.assertEqual(self.payload()["document"]["path"], str(self.b))
+
+    def test_command_panel_hint_respects_tab_preference_and_existing_slot(self):
+        self.event("settings.updated", settings={"default_open_slot": "command_tab"})
+        context = dict(view="command", workspace_id="one")
+        self.opening(self.a, context=context, presentation="panel")
+        self.assertTrue(self.read("ui.set_command_tab")["params"]["focus"])
+        self.event("ui.slot_state", slot="command_tab", visible=True)
+        self.web("ready")
+        self.assertFalse(self.read("ui.set_command_tab")["params"]["focus"])
+        self.assertEqual(self.payload()["slot"], "command_tab")
+        self.opening(self.b, context=context, presentation="panel")
+        self.assertFalse(self.read("ui.set_command_tab")["params"]["focus"])
+        self.assertEqual(self.payload()["document"]["path"], str(self.b))
+        self.opening(self.a, context=context, presentation="inspector")
+        self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": True, "role": "inspector"})
+        self.assertEqual(self.payload()["slot"], "right_panel")
+
+    def test_non_command_panel_hint_overrides_tab_preference(self):
+        self.event("settings.updated", settings={"default_open_slot": "command_tab"})
+        self.opening(self.a, context=dict(view="plugin:owner", workspace_id="one"), presentation="panel")
+        self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": True, "role": "inspector"})
+
+    def test_explicit_empty_source_forces_read_only_even_on_existing_command_tab(self):
+        self.start_panel(self.a)
+        self.assertFalse(self.payload()["document"]["read_only"])
+        self.web("draft", path=str(self.a), revision=1, content="keep")
+        self.opening(self.a, context=dict(view="command", workspace_id=None, session_id=None),
+                     presentation="inspector")
+        state = self.payload()
+        self.assertIsNone(state["root"])
+        self.assertIsNone(state["tabs"][0]["workspace_id"])
+        self.assertTrue(state["document"]["read_only"])
+        self.assertEqual(state["draft"], "keep")
+        self.web("browse", id=12, query="a")
+        self.assertIn("error", self.payload("tree"))
+        self.web("save", path=str(self.a), revision=1, content="blocked")
+        self.assertFalse(self.payload("save.result")["ok"])
+        self.assertEqual(self.a.read_text(), "old")
+
+    def test_source_workspace_is_independent_of_focus_and_preserves_draft(self):
+        other = self.other/"a.py"
+        other.write_text("other")
+        group = dict(view="plugin:agent-group", workspace_id="two", session_id="b")
+        self.opening(other, context=group, presentation="inspector")
+        self.assertEqual(self.read("ui.set_right_panel")["params"]["role"], "inspector")
+        self.web("ready")
+        state = self.payload()
+        self.assertEqual(state["root"], str(self.other))
+        self.assertFalse(state["document"]["read_only"])
+        self.event("app.focus_changed", **group)
+        self.event("app.changed", app={"active_workspace_id": "one"})
+        self.web("browse", id=1, query="a")
+        self.assertEqual([i["path"] for i in self.payload("tree")["items"]], [str(other)])
+        self.web("draft", path=str(other), revision=1, content="draft B")
+        self.event("app.focus_changed", view="command", workspace_id="one")
+        self.assertEqual(self.payload("workspace")["root"], str(self.root))
+        self.web("open", path=str(self.a))
+        state = self.payload()
+        self.assertEqual([t["workspace_id"] for t in state["tabs"]], ["two", "one"])
+        self.web("select", path=str(other))
+        restored = self.payload()
+        self.assertEqual(restored["draft"], "draft B")
+        self.assertEqual(restored["root"], str(self.other))
+        self.assertFalse(restored["document"]["read_only"])
+        self.event("app.focus_changed", view="settings", workspace_id=None)
+        self.assertIsNone(self.payload("workspace")["root"])
+        self.web("save", path=str(other), revision=1, content="draft B")
+        self.assertTrue(self.payload("save.result")["ok"])
+        self.read("app.toast")
+        self.assertIsNone(self.payload()["root"])
+        self.assertEqual(other.read_text(), "draft B")
+        self.assertEqual(self.a.read_text(), "old")
+
+    def test_removed_background_workspace_and_mismatched_source_cannot_save(self):
+        self.start_panel(self.a)
+        self.payload()
+        self.opening(self.b, context=dict(view="plugin:agent-group", workspace_id="two"))
+        self.assertTrue(self.payload()["document"]["read_only"])
+        self.event("core.workspace_changed", workspaces=[dict(id="two", path=str(self.other))])
+        self.web("save", path=str(self.a), revision=1, content="blocked")
+        self.assertFalse(self.payload("save.result")["ok"])
+        self.assertEqual(self.a.read_text(), "old")
+
+    def test_tab_from_missing_source_stays_read_only_after_command_focus_and_shrink(self):
+        self.event("app.focus_changed", view="plugin:owner", workspace_id="two")
+        self.opening(self.a, context=dict(view="plugin:owner", workspace_id=None, session_id=None),
+                     presentation="tab")
+        self.assertTrue(self.read("ui.set_command_tab")["params"]["focus"])
+        self.web("ready")
+        self.assertFalse(self.read("ui.set_command_tab")["params"]["focus"])
+        state = self.payload()
+        self.assertIsNone(state["tabs"][0]["workspace_id"])
+        self.assertTrue(state["document"]["read_only"])
+        self.event("app.focus_changed", view="command", workspace_id="one")
+        self.assertEqual(self.payload("workspace")["root"], str(self.root))
+        self.web("slot", slot="right_panel")
+        self.assertEqual(self.read("ui.set_right_panel")["params"], dict(open=True, role="inspector"))
+        self.assertEqual(self.payload("layout")["slot"], "right_panel")
+        self.web("save", path=str(self.a), revision=1, content="blocked")
+        self.assertFalse(self.payload("save.result")["ok"])
+        self.assertEqual(self.a.read_text(), "old")
+
+    def test_non_command_toggle_and_shrink_use_inspector(self):
+        self.event("app.focus_changed", view="plugin:agent-group", workspace_id="two")
+        self.event("ui.action", action_id="toggle_preview")
+        request = self.read("app.get_state")
+        self.send(id=request["id"], ok=True, result={"command_tabs":[{"plugin_id":"file-preview"}]})
+        self.assertEqual(self.read("ui.set_right_panel")["params"], dict(open=True, role="inspector"))
+        self.web("ready")
+        self.assertEqual(self.payload()["root"], str(self.other))
+        self.web("slot", slot="command_tab")
+        self.read("ui.set_command_tab")
+        self.payload("layout")
+        self.event("app.focus_changed", view="command", workspace_id="one")
+        self.payload("workspace")
+        self.web("slot", slot="right_panel")
+        self.assertEqual(self.read("ui.set_right_panel")["params"], dict(open=True, role="inspector"))
 
     def test_ready_tabs_slots_save(self):
         self.opening(self.root,False)
@@ -207,6 +356,7 @@ class ProtocolTests(unittest.TestCase):
         self.send(id=old["id"],ok=False,error={"code":"unavailable"})
         self.web("ready")
         self.assertEqual(self.payload()["document"]["name"],self.b.name)
+        self.event("ui.slot_state", slot="right_panel", visible=False)
         self.opening(self.a)
         request = self.read("ui.set_right_panel")
         self.payload()

@@ -1,7 +1,9 @@
 use std::{path::Path, process::Stdio, time::Duration};
 
 use serde_json::{json, Value};
-use tether_plugins::{PluginManifest, PluginSlot, PopoverSize, RpcFrame, StatusItem, UiNode};
+use tether_plugins::{
+    ContextRequirement, PluginManifest, PluginSlot, PopoverSize, RpcFrame, StatusItem, UiNode,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -44,11 +46,27 @@ impl Panel {
                 }),
             )
             .await;
+        let RpcFrame::Request { id, method, params } = panel.receive_frame().await else {
+            panic!("启动时应查询当前业务焦点");
+        };
+        assert_eq!(method, "app.get_focus_context");
+        assert_eq!(params, json!({}));
+        let response = RpcFrame::ok(
+            id,
+            json!({
+                "view":"command","workspace_id":"command-ws","session_id":"session","runner_ids":[]
+            }),
+        );
+        panel.write(&response).await;
         panel
     }
 
     async fn send(&mut self, event: &str, params: Value) {
-        let mut bytes = serde_json::to_vec(&RpcFrame::event(event, params)).unwrap();
+        self.write(&RpcFrame::event(event, params)).await;
+    }
+
+    async fn write(&mut self, frame: &RpcFrame) {
+        let mut bytes = serde_json::to_vec(frame).unwrap();
         bytes.push(b'\n');
         self.input.write_all(&bytes).await.unwrap();
     }
@@ -92,6 +110,11 @@ impl Panel {
         assert_eq!(heading["align"], "center");
         assert_eq!(heading["value"], title);
         let buttons = nodes(header, "button");
+        if title == "额度" {
+            assert_eq!(buttons.len(), 1);
+            assert_eq!(buttons[0]["action_id"], "refresh_accounts");
+            return root;
+        }
         for (button, action, label) in [
             (buttons.first().unwrap(), "page_prev", "‹"),
             (buttons.last().unwrap(), "page_next", "›"),
@@ -175,6 +198,11 @@ async fn capsules_open_switch_and_close_paginated_popover() {
     assert_eq!(manifest.popover_size, PopoverSize::Md);
     assert_eq!(manifest.entries.header_actions.len(), 1);
     assert_eq!(manifest.entries.header_actions[0].id, "usage_summary");
+    assert_eq!(
+        manifest.entries.header_actions[0].requires,
+        [ContextRequirement::Runners]
+    );
+    assert!(manifest.subscribe.iter().any(|topic| topic == "focus"));
     let setting = manifest
         .settings
         .iter()
@@ -494,10 +522,9 @@ async fn quota_groups_all_windows_and_refreshes_available_runners_on_one_page() 
     };
     assert!(refreshing(&panel.root("额度 · 4/4").await));
     while let Some((id, runner)) = requests.pop() {
-        let mut response =
-            serde_json::to_vec(&RpcFrame::ok(id, json!({"runner_id":runner}))).unwrap();
-        response.push(b'\n');
-        panel.input.write_all(&response).await.unwrap();
+        panel
+            .write(&RpcFrame::ok(id, json!({"runner_id":runner})))
+            .await;
         assert_eq!(
             refreshing(&panel.root("额度 · 4/4").await),
             !requests.is_empty()
@@ -567,5 +594,75 @@ async fn footer_and_visible_rings_use_remaining_quota_and_inclusive_alert_thresh
             format!("{remaining}%")
         );
     }
+    panel.finish().await;
+}
+
+#[tokio::test]
+async fn group_focus_and_explicit_member_focus_keep_the_command_footer_independent() {
+    let mut panel = Panel::start(
+        json!([
+            {"id":"session","runner_id":"first","usage":{"context":{"used_tokens":12,"window_tokens":100}}},
+            {"id":"member","runner_id":"second","usage":{"context":{"used_tokens":34,"window_tokens":100}}}
+        ]),
+        json!([
+            {"id":"first","display_name":"指挥台","available":false},
+            {"id":"second","display_name":"成员乙","available":true},
+            {"id":"third","display_name":"成员甲","available":false}
+        ]),
+        json!([{"runner_id":"third","state":"ok","plan":{"label":"Pro"},
+                "limits":[{"label":"每周","used_percent":15}]}]),
+    ).await;
+    assert_eq!(panel.items().await[0].label, "上下文 12%");
+    panel.visibility(true).await;
+    assert_eq!(row(&panel.root("上下文 · 1/4").await, "剩余空间"), "88");
+    let mut group = json!({"view":"plugin:agent-group","workspace_id":"group-ws","session_id":null,
+                         "runner_ids":["third","second","third"]});
+    panel.send("app.focus_changed", group.clone()).await;
+    let quota = panel.root("额度").await;
+    let names = |root: &Value| {
+        nodes(root, "column")
+            .into_iter()
+            .map(|card| nodes(card, "text")[0]["value"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&quota), ["成员甲", "成员乙", "指挥台"]);
+    assert_eq!(nodes(&quota, "badge")[0]["label"], "Pro");
+    assert_eq!(nodes(&quota, "progress")[0]["value_label"], "85%");
+    panel.action("refresh_accounts", None).await;
+    let RpcFrame::Request { id, method, params } = panel.receive_frame().await else {
+        panic!("没有刷新额度")
+    };
+    assert_eq!(method, "core.refresh_account");
+    assert_eq!(params, json!({"runner_id":"second"}));
+    panel.receive("app.toast").await;
+    panel.root("额度").await;
+    panel.write(&RpcFrame::ok(id, json!({}))).await;
+    panel.root("额度").await;
+
+    group["session_id"] = json!("member");
+    panel.send("app.focus_changed", group).await;
+    assert_eq!(row(&panel.root("上下文 · 1/4").await, "剩余空间"), "66");
+    panel.send("core.usage_updated",json!({"session_id":"member","usage":{"context":{"used_tokens":47,"window_tokens":100}}})).await;
+    assert_eq!(row(&panel.root("上下文 · 1/4").await, "剩余空间"), "53");
+    panel.action("page_prev", None).await;
+    assert_eq!(
+        names(&panel.root("额度 · 4/4").await),
+        ["成员乙", "成员甲", "指挥台"]
+    );
+    panel
+        .send(
+            "core.session_updated",
+            json!({"session":{"id":"session","runner_id":"first",
+             "usage":{"context":{"used_tokens":72,"window_tokens":100}}}}),
+        )
+        .await;
+    assert_eq!(panel.items().await[0].label, "上下文 72%");
+    panel.send("app.focus_changed",json!({"view":"command","workspace_id":"command-ws","session_id":"session","runner_ids":["third","first"]})).await;
+    assert_eq!(
+        names(&panel.root("额度 · 4/4").await),
+        ["指挥台", "成员甲", "成员乙"]
+    );
+    panel.action("page_next", None).await;
+    assert_eq!(row(&panel.root("上下文 · 1/4").await, "剩余空间"), "28");
     panel.finish().await;
 }

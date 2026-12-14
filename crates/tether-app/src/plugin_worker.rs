@@ -16,8 +16,8 @@ use tether_core::{RuntimeEvent, TetherRuntime};
 #[cfg(target_os = "macos")]
 use tether_plugins::PluginWebViewEvent;
 use tether_plugins::{
-    HostBridge, PluginAppState, PluginDiscoveryIssue, PluginHost, PluginHostEvent,
-    PluginMotionMode, PluginSlot, PluginSnapshot, RichBlockOutput, RpcError,
+    FileContext, FilePresentation, HostBridge, PluginAppState, PluginDiscoveryIssue, PluginHost,
+    PluginHostEvent, PluginMotionMode, PluginSlot, PluginSnapshot, RichBlockOutput, RpcError,
 };
 use tokio::{
     runtime::Builder,
@@ -55,6 +55,7 @@ pub(crate) struct PluginCatalog {
 }
 
 type RequestResult = Result<(), String>;
+type FilePlacement = Box<dyn FnOnce(&str) -> FilePresentation + Send>;
 #[cfg(target_os = "macos")]
 type WebViewReply = oneshot::Sender<Result<Value, RpcError>>;
 
@@ -81,7 +82,13 @@ enum Request {
         String,
         oneshot::Sender<Result<RichBlockOutput, String>>,
     ),
-    OpenFile(PathBuf, Option<String>, oneshot::Sender<bool>),
+    OpenFile(
+        PathBuf,
+        Option<String>,
+        FileContext,
+        FilePlacement,
+        oneshot::Sender<bool>,
+    ),
     Runtime(Box<RuntimeEvent>),
     App(PluginAppState),
     Motion(PluginMotionMode),
@@ -235,10 +242,13 @@ impl PluginWorker {
                                             let _ = reply.send(host.render_rich_block(&plugin, &language, &code).await);
                                         });
                                     }
-                                    Request::OpenFile(path, anchor, reply) => {
+                                    Request::OpenFile(path, anchor, context, presentation, reply) => {
                                         let host = host.clone();
                                         tokio::spawn(async move {
-                                            let _ = reply.send(host.open_file(&path, anchor.as_deref()).await);
+                                            let handled = host.open_file_routed(
+                                                &path, anchor.as_deref(), Some(context), |id| Some(presentation(id)),
+                                            ).await;
+                                            let _ = reply.send(handled);
                                         });
                                     }
                                     Request::SaveSettings(plugin, values, reply) => {
@@ -365,11 +375,17 @@ impl PluginWorker {
         &self,
         path: PathBuf,
         anchor: Option<String>,
+        context: FileContext,
+        presentation: impl FnOnce(&str) -> FilePresentation + Send + 'static,
     ) -> oneshot::Receiver<bool> {
         let (reply, receive) = oneshot::channel();
-        let _ = self
-            .requests
-            .try_send(Request::OpenFile(path, anchor, reply));
+        let _ = self.requests.try_send(Request::OpenFile(
+            path,
+            anchor,
+            context,
+            Box::new(presentation),
+            reply,
+        ));
         receive
     }
 

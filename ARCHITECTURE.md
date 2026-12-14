@@ -82,14 +82,16 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 | --- | --- |
 | `entries.rail`、`left_sidebar`、`main_view` | 导航入口选择插件主区或右侧面板，`sidebar_mode` 决定次级侧栏内容。 |
 | `main_header` | 插件主区顶部的声明式通栏，跨越停靠浮卡和主内容。 |
-| `entries.header_actions`、`popover` | 会话顶栏动作或浮卡入口。 |
+| `entries.header_actions`、`popover` | 业务动作按 `requires` 匹配指挥台及开启 `context_actions` 的主视图顶栏，系统动作在左栏设置上方。临时浮卡不自动停靠或抢占右栏，宿主不再为浮卡翻页。 |
 | `entries.composer_footer` | 输入框下方的状态胶囊。 |
 | `command_tab` | 指挥台内可关闭的插件标签页，激活时占用会话主区。 |
-| `right_panel` | 窗口右侧可收起、拖拽调宽的插件面板。 |
+| `right_panel` | 右侧物理区域容纳持久辅栏和最多一层临时 Inspector，关闭检视器恢复原辅栏。 |
 | `settings_section` | 插件托管设置表单下方的自定义视图。 |
 | `modal` | 由 `ui.set_modal` 控制的居中弹窗，支持可滚动内容与叠加确认框。 |
 
 内置用量面板消费会话用量和账号额度，示例状态面板订阅流式事件。macOS 打包脚本将两者复制进应用资源目录。具体帧、参数和方向见[插件契约](PLUGIN_CONTRACT.md)。
+
+**插件协作。** `tether-plugins` 维护独立于键盘焦点的 `FocusContext`，按主视图保存上报快照，显式 `focus` 订阅只推送有效变化。指挥台沿用会话或草稿来源，其他视图不借用后台会话。文件点击携带来源与呈现建议，消息 `source_turn` 优先，授权仍由宿主单独校验。工作区和会话删除时，前后台视图关联一起失效。外部工具借用右侧单层 Inspector，宿主为从主视图放大的全宽标签记住来源，关闭或缩回时返回仍有效的主视图。临时浮卡及声明式 Inspector 只隐藏底层原生网页，保留 DOM 和授权。
 
 ### 2.5 桌面宿主原生扩展（`tether-app`）
 

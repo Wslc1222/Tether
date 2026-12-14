@@ -16,6 +16,7 @@ const PROTOCOL_SCHEMA_SRC: &str = include_str!("../../../schemas/plugin-protocol
 const MANIFEST_SCHEMA_SRC: &str = include_str!("../../../schemas/plugin-manifest-v3.schema.json");
 const APP_RPC_SRC: &str = include_str!("../../tether-app/src/ui/plugin/rpc.rs");
 const PLUGIN_HOST_SRC: &str = include_str!("../src/host.rs");
+const FOCUS_SRC: &str = include_str!("../src/host/focus.rs");
 const PLUGIN_PROCESS_SRC: &str = include_str!("../src/host/process.rs");
 const PLUGIN_RUNNER_SRC: &str = include_str!("../src/runner.rs");
 
@@ -527,6 +528,14 @@ fn workspace_and_native_interaction_contracts_are_synced() {
                 "core.title_generation_config_updated",
             ][..],
         ),
+        (
+            FOCUS_SRC,
+            &[
+                "app.set_view_context",
+                "app.get_focus_context",
+                "app.focus_changed",
+            ][..],
+        ),
         (PLUGIN_RUNNER_SRC, &["runner.list_commands"][..]),
     ] {
         for method in methods {
@@ -550,9 +559,11 @@ fn workspace_and_native_interaction_contracts_are_synced() {
     }
     for field in [
         "file_handlers",
+        "placement",
+        "context_actions",
+        "requires",
         "supports_commands",
         "commands",
-        "popover_scope",
     ] {
         assert!(MANIFEST_SCHEMA_SRC.contains(&format!("\"{field}\"")));
         assert!(PLUGIN_CONTRACT_DOC.contains(field));

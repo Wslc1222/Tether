@@ -1,3 +1,4 @@
+mod focus;
 mod install;
 mod process;
 mod remote;
@@ -54,6 +55,7 @@ pub struct PluginLog {
 pub struct PluginSnapshot {
     pub manifest: PluginManifest,
     pub manifest_path: PathBuf,
+    pub view_context: Option<crate::FocusContext>,
     /// 用户选择的启用状态（重启生效，不热重载）。
     pub enabled: bool,
     pub state: PluginState,
@@ -87,6 +89,7 @@ pub enum PluginChange {
     Enabled(bool),
     State(PluginState),
     Render(PluginSlot),
+    ViewContext,
     StatusItems,
     SessionTags,
     TurnAnnotations,
@@ -126,6 +129,7 @@ pub struct HostInner {
     issues: Vec<PluginDiscoveryIssue>,
     settings: Arc<PluginSettingsStore>,
     app: Mutex<PluginAppState>,
+    focus: Mutex<crate::FocusContext>,
     motion_mode: Mutex<PluginMotionMode>,
     events: broadcast::Sender<PluginHostEvent>,
     webviews: Arc<WebViewEvents>,
@@ -232,6 +236,12 @@ impl PluginHost {
                 (id, Arc::new(plugin))
             })
             .collect();
+        let runner_ids = runtime
+            .runners()
+            .into_iter()
+            .filter(|r| r.available)
+            .map(|r| r.id)
+            .collect();
         Self(Arc::new(HostInner {
             runtime,
             bridge,
@@ -240,6 +250,11 @@ impl PluginHost {
             issues,
             settings: Arc::new(settings),
             app: Mutex::default(),
+            focus: Mutex::new(crate::FocusContext {
+                view: "command".into(),
+                runner_ids,
+                ..Default::default()
+            }),
             motion_mode: Mutex::default(),
             events,
             webviews,
@@ -586,6 +601,7 @@ impl PluginHost {
     ) -> Result<(), PluginHostError> {
         let plugin = self.plugin(plugin_id)?;
         plugin.set_enabled(self, enabled)?;
+        self.refresh_focus();
         Ok(())
     }
 
@@ -633,6 +649,7 @@ impl PluginHost {
         let plugin = self.plugin(plugin_id)?;
         let mut process = plugin.process.lock().await;
         plugin.set_enabled(self, false)?;
+        self.refresh_focus();
         plugin.stop(plugin_id, &mut process).await
     }
 
@@ -645,6 +662,7 @@ impl PluginHost {
                 errors.insert(id, error);
             }
         }
+        self.refresh_focus();
         errors
     }
 
@@ -653,6 +671,8 @@ impl PluginHost {
         if *previous != app {
             self.broadcast_topic(&[], "app.changed", || json!({ "app": app }));
             *previous = app;
+            drop(previous);
+            self.refresh_focus();
         }
     }
 
@@ -685,6 +705,7 @@ impl PluginHost {
     }
 
     pub fn push_runners_updated(&self, runners: Vec<RunnerInfo>) {
+        self.refresh_focus();
         self.broadcast_topic(
             &["runners"],
             "core.runners_updated",
@@ -769,6 +790,7 @@ impl PluginHost {
             // SessionUpserted 已通过 core.session_updated 发布 unread。
             RuntimeEvent::SessionUnreadUpdated { .. } => {}
             RuntimeEvent::SessionDeleted(session_id) => {
+                self.prune_focus(Some(&session_id), None);
                 self.broadcast_topic(
                     &["sessions"],
                     "core.session_deleted",
@@ -791,10 +813,13 @@ impl PluginHost {
             RuntimeEvent::AccountUpdated(account) => self.push_account_updated(account),
             RuntimeEvent::RunnerListUpdated(runners) => self.push_runners_updated(runners),
             RuntimeEvent::WorkspaceChanged => {
+                let Ok(workspaces) = self.runtime.list_workspaces() else {
+                    return;
+                };
+                self.prune_focus(None, Some(&workspaces));
                 if !self.has_topic_subscriber("workspaces") {
                     return;
                 }
-                let workspaces = self.runtime.list_workspaces().unwrap_or_default();
                 let workspace_groups = self.runtime.list_workspace_groups().unwrap_or_default();
                 self.broadcast_topic(
                     &["workspaces"],
@@ -924,6 +949,28 @@ impl PluginHost {
     }
 
     pub async fn open_file(&self, path: &Path, anchor: Option<&str>) -> bool {
+        self.open_file_with_context(path, anchor, None, None).await
+    }
+
+    pub async fn open_file_with_context(
+        &self,
+        path: &Path,
+        anchor: Option<&str>,
+        context: Option<crate::FileContext>,
+        presentation: Option<crate::FilePresentation>,
+    ) -> bool {
+        self.open_file_routed(path, anchor, context, |_| presentation)
+            .await
+    }
+
+    /// 选定实际处理器后再确定展示位置，避免桌面重复执行扩展名匹配。
+    pub async fn open_file_routed(
+        &self,
+        path: &Path,
+        anchor: Option<&str>,
+        context: Option<crate::FileContext>,
+        presentation_for: impl FnOnce(&str) -> Option<crate::FilePresentation>,
+    ) -> bool {
         if !path.is_absolute() || !path.is_file() {
             return false;
         }
@@ -983,15 +1030,18 @@ impl PluginHost {
         struct OpenFileResult {
             handled: bool,
         }
-        rpc.call(
-            "ui.open_file",
-            json!({ "handler_id": handler_id, "path": path, "anchor": anchor }),
-            Duration::from_secs(3),
-        )
-        .await
-        .ok()
-        .and_then(|value| serde_json::from_value::<OpenFileResult>(value).ok())
-        .is_some_and(|result| result.handled)
+        let mut params = json!({ "handler_id": handler_id, "path": path, "anchor": anchor });
+        if let Some(context) = context {
+            params["context"] = json!(context);
+        }
+        if let Some(presentation) = presentation_for(&plugin_id) {
+            params["presentation"] = json!(presentation);
+        }
+        rpc.call("ui.open_file", params, Duration::from_secs(3))
+            .await
+            .ok()
+            .and_then(|value| serde_json::from_value::<OpenFileResult>(value).ok())
+            .is_some_and(|result| result.handled)
     }
 
     pub fn save_plugin_settings(
@@ -1109,6 +1159,7 @@ impl Plugin {
                     snapshot: PluginSnapshot {
                         manifest,
                         manifest_path,
+                        view_context: None,
                         enabled,
                         state: PluginState::Stopped,
                         views: BTreeMap::new(),
@@ -1149,6 +1200,7 @@ impl Plugin {
             }
             if !enabled {
                 data.opened_files.clear();
+                data.snapshot.view_context = None;
             }
             data.snapshot.enabled = enabled;
             if !enabled {
@@ -1212,6 +1264,7 @@ impl Plugin {
         let rpc = Arc::new(RpcClient::new(sender, &stop));
         if data.started {
             data.snapshot.restart_count += 1;
+            data.snapshot.view_context = None;
         }
         data.started = true;
         data.opened_files.clear();
@@ -1290,7 +1343,11 @@ impl Plugin {
                 return Err(error);
             }
         }
-        if self.view.data.lock().unwrap().snapshot.state != PluginState::Stopped {
+        let needs_cleanup = {
+            let data = self.view.data.lock().unwrap();
+            data.snapshot.state != PluginState::Stopped || data.snapshot.view_context.is_some()
+        };
+        if needs_cleanup {
             self.view.finish(PluginState::Stopped);
         }
         Ok(())
@@ -1399,7 +1456,8 @@ fn subscribes_any(subscriptions: &BTreeSet<String>, topics: &[&str]) -> bool {
     topics.is_empty()
         || topics.iter().any(|topic| {
             subscriptions.contains(*topic)
-                || (!matches!(*topic, "motion" | "plugins") && subscriptions.contains("*"))
+                || (!matches!(*topic, "motion" | "plugins" | "focus")
+                    && subscriptions.contains("*"))
         })
 }
 
@@ -1443,6 +1501,7 @@ impl PluginView {
                 rpc.close();
             }
             data.last_action_origin = remote::ActionOrigin::Unknown;
+            data.snapshot.view_context = None;
             data.snapshot.state = state;
             data.snapshot.pid = None;
             data.snapshot.views.clear();

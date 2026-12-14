@@ -2628,7 +2628,7 @@ class ProtocolTests(unittest.TestCase):
             "settings": {"context_warn_percent": 70.0},
             "app": {"active_view": "plugin:agent-group"},
             "snapshot": {
-                "sessions": [], "accounts": [{"runner_id": "runner", "state": "signed_out"}],
+                "sessions": [],
                 "workspaces": [{"id": "ws", "name": "工作区"}],
                 "runners": [{"id": "runner", "display_name": "执行器", "available": True,
                              "detected_models": ["model"], "thinking_levels": ["high"],
@@ -2639,6 +2639,7 @@ class ProtocolTests(unittest.TestCase):
         self.slot_visible("right_panel", True)
         self.addCleanup(self.plugin.store.close)
         initialization = self.frames()
+        self.initial_context, = [f["params"] for f in initialization if f.get("method") == "app.set_view_context"]
         self.reply(next(frame for frame in initialization if frame["method"] == "brains.list"),
                    {"brains": [{"id": "brain", "display_name": "大脑"}]})
         self.assertEqual(
@@ -2751,33 +2752,33 @@ class ProtocolTests(unittest.TestCase):
         buttons = header["children"][-1]["children"]
         self.assertNotIn("open_history", {node.get("action_id") for node in walk_ui(header)})
         self.assertEqual(buttons[0], {
-            "kind": "button", "action_id": "toggle_quota_popover", "label": "视图与额度",
-            "icon": "gauge", "icon_only": True, "size": "xs", "tooltip": "视图与额度",
+            "kind": "button", "action_id": "toggle_view_options", "label": "群聊视图",
+            "icon": "layers", "icon_only": True, "size": "xs", "tooltip": "群聊视图",
             "popover_trigger": True, "tone": "ghost",
         })
-        self.action("toggle_quota_popover", slot="main_header")
+        self.action("toggle_view_options", slot="main_header")
         self.assertEqual(self.frames(), [{
-            "event": "ui.set_popover", "params": {"open": True, "action_id": "quota_summary"},
+            "event": "ui.set_popover", "params": {"open": True, "action_id": "view_options"},
         }])
 
         self.slot_visible("popover", True)
         roots = self.render()
         self.assertNotIn("main_view", roots)
-        self.assertEqual(find_ui(roots["main_header"], action_id="toggle_quota_popover")["tone"], "secondary")
+        self.assertEqual(find_ui(roots["main_header"], action_id="toggle_view_options")["tone"], "secondary")
         self.assertEqual(roots["popover"]["min_height"], 168)
         self.plugin.handle_frame({"event": "ui.action", "params": {
-            "action_id": "quota_summary", "source": "header_action", "slot": "popover",
+            "action_id": "view_options", "source": "header_action", "slot": "popover",
         }})
         self.assertIn("popover", self.render())
 
-        self.action("toggle_quota_popover", slot="main_header")
+        self.action("toggle_view_options", slot="main_header")
         self.assertEqual(self.frames(), [{
-            "event": "ui.set_popover", "params": {"open": False, "action_id": "quota_summary"},
+            "event": "ui.set_popover", "params": {"open": False, "action_id": "view_options"},
         }])
         self.slot_visible("popover", False)
         roots = self.render()
         self.assertNotIn("popover", roots)
-        self.assertEqual(find_ui(roots["main_header"], action_id="toggle_quota_popover")["tone"], "ghost")
+        self.assertEqual(find_ui(roots["main_header"], action_id="toggle_view_options")["tone"], "ghost")
 
     def test_main_header_refreshes_after_clearing_selected_group(self):
         group = self.plugin.store.create_group("研发", "ws")
@@ -2787,7 +2788,7 @@ class ProtocolTests(unittest.TestCase):
         roots = self.render()
         self.assertEqual(find_ui(roots["main_header"], value="智能体群聊")["style"], "title")
         self.assertEqual([node["action_id"] for node in walk_ui(roots["main_header"]) if "action_id" in node],
-                         ["toggle_quota_popover"])
+                         ["toggle_view_options"])
         self.assertEqual(find_ui(roots["main_view"], value="还没有群聊")["style"], "title")
 
     def test_popover_filters_and_restores_all_with_highlight_when_closed(self):
@@ -2804,123 +2805,91 @@ class ProtocolTests(unittest.TestCase):
         filters = self.render()["popover"]
         self.assertEqual(find_ui(filters, kind="segmented")["selected"], "main")
         self.slot_visible("popover", False)
-        button = find_ui(self.render()["main_header"], action_id="toggle_quota_popover")
-        self.assertEqual((button["tone"], button["tooltip"]), ("secondary", "视图与额度（当前筛选：主线）"))
+        button = find_ui(self.render()["main_header"], action_id="toggle_view_options")
+        self.assertEqual((button["tone"], button["tooltip"]), ("secondary", "群聊视图（当前筛选：主线）"))
 
         row = find_ui(self.open_filters(), key=f"filter-member-{member['id']}")
         self.assertEqual(find_ui(row, kind="avatar")["name"], "规划者")
         self.click(row, "filter_member", slot="popover")
         roots = self.render()
-        self.assertIn("当前筛选：规划者", find_ui(roots["main_header"], action_id="toggle_quota_popover")["tooltip"])
+        self.assertIn("当前筛选：规划者", find_ui(roots["main_header"], action_id="toggle_view_options")["tooltip"])
         self.assertIsNone(find_ui(roots["popover"], kind="segmented")["selected"])
         self.click(find_ui(roots["popover"], label="恢复全部"), "set_view_mode", slot="popover")
         roots = self.render()
         self.assertEqual(find_ui(roots["popover"], kind="segmented")["selected"], "all")
         self.assertIsNone(self.plugin.member_filter)
         self.slot_visible("popover", False)
-        button = find_ui(self.render()["main_header"], action_id="toggle_quota_popover")
-        self.assertEqual((button["tone"], button["tooltip"]), ("ghost", "视图与额度"))
+        button = find_ui(self.render()["main_header"], action_id="toggle_view_options")
+        self.assertEqual((button["tone"], button["tooltip"]), ("ghost", "群聊视图"))
 
-    def test_quota_page_groups_all_runners_and_refreshes_available_accounts(self):
-        group = self.plugin.store.create_group("协作组", "ws")
-        for name in ("规划者", "执行者"):
-            self.plugin.store.add_member(group["id"], name, "agy")
+    def take_context(self):
+        self.plugin.flush_render()
+        contexts = []
+        for frame in self.frames():
+            if frame.get("method") == "app.set_view_context":
+                contexts.append(frame["params"])
+            if frame.get("method") in ("ui.render", "ui.set_badge", "app.set_view_context"):
+                self.reply(frame, {"ok": True})
+        return contexts
+
+    def test_focus_tracks_groups_members_and_workspace_even_when_hidden(self):
+        empty = {"workspace_id": None, "session_id": None, "runner_ids": []}
+        self.assertEqual(self.initial_context, empty)
+        store = self.plugin.store
+        self.slot_visible("main_view", False)
+        self.slot_visible("main_header", False)
+        self.slot_visible("right_panel", False)
+        self.plugin.handle_frame({"event": "core.workspace_changed", "params": {"workspaces": [
+            {"id": "ws", "name": "工作区"}, {"id": "other", "name": "另一个工作区"},
+        ]}})
+        first = store.create_group("研发", "ws")["id"]
+        second = store.create_group("测试", "other")["id"]
+        lead = store.add_member(first, "规划", "runner", is_lead=True)
+        store.update_member(lead["id"], session_id="lead")
+        self.plugin.sessions["lead"] = {"id": "lead", "workspace_id": "ws"}
+        store.add_member(first, "开发", "runner")
+        worker = store.add_member(first, "验收", "other-runner")
+        self.plugin.select_group(first)
+        self.assertEqual(self.take_context(), [dict(empty, workspace_id="ws", runner_ids=["runner", "other-runner"])])
+        self.plugin.group_changed()
+        self.assertEqual(self.take_context(), [])
+        self.plugin.apply_member_changes(first, worker, {"runner_id": "runner", "model": "model",
+                                                       "thinking_level": "high"})
+        self.assertEqual(self.take_context(), [dict(empty, workspace_id="ws", runner_ids=["runner"])])
+        self.plugin.select_group(second)
+        self.assertEqual(self.take_context(), [dict(empty, workspace_id="other")])
+        self.plugin.handle_frame({"event": "core.workspace_changed", "params": {"workspaces": []}})
+        self.assertEqual(self.take_context(), [empty])
+        self.plugin.select_group(first)
+        self.assertEqual(self.take_context(), [dict(empty, runner_ids=["runner"])])
+        self.plugin.select_group(None)
+        self.assertEqual(self.take_context(), [empty])
+
+    def test_view_context_uses_only_explicit_single_session_in_this_topic(self):
+        store = self.plugin.store
+        group = store.create_group("话题", "ws")
+        worker = store.add_member(group["id"], "开发", "runner", max_concurrency=2)
+        slot = store.get_or_create_instance(worker["id"], 1)
+        store.update_instance(slot["id"], session_id="worker")
+        self.plugin.sessions["worker"] = {"id": "worker", "workspace_id": "ws"}
         self.plugin.select_group(group["id"])
-        self.plugin.handle_frame({"event": "core.runners_updated", "params": {"runners": [
-            {"id": "codex", "display_name": "Codex", "available": True},
-            {"id": "agy", "display_name": "Antigravity", "available": True},
-            {"id": "idle", "display_name": "备用", "available": False},
-        ]}})
-        self.plugin.handle_frame({"event": "core.account_updated", "params": {"account": {
-            "runner_id": "agy", "state": "ok", "plan": {"label": "Pro"}, "limits": [
-                {"label": "Gemini Pro · 5 小时", "used_percent": 5, "resets_at_ms": 11_800_000},
-                {"label": "Gemini Flash", "used_percent": 0},
-                {"label": "Claude / GPT · 5 小时", "used_percent": 3, "reached": True},
-            ],
-        }}})
-        self.plugin.handle_frame({"event": "core.account_updated", "params": {"account": {
-            "runner_id": "codex", "state": "ok", "limits": [
-                {"label": "主要额度", "window_minutes": 300, "used_percent": 120},
-                {"label": "次要额度", "window_minutes": 10080, "used_percent": -1},
-            ],
-        }}})
-        self.plugin.handle_frame({"event": "core.account_updated", "params": {"account": {
-            "runner_id": "account-only", "state": "ok", "limits": [{"label": "其他", "used_percent": 40}],
-        }}})
-        self.click(self.open_filters(), "quota_page_next", slot="popover")
-        with patch("ui.time.time", return_value=1000):
-            root = self.render()["popover"]
-        find_ui(root, value="额度")
-        find_ui(root["children"][0], icon="refresh-cw")
-        scroll = find_ui(root, kind="scroll", direction="vertical")
-        self.assertEqual([find_ui(group, style="label")["value"] for group in scroll["children"]],
-                         ["Antigravity · Pro", "Codex", "备用", "runner", "account-only"])
-        grids = [node for node in walk_ui(scroll) if node["kind"] == "grid"]
-        self.assertEqual([grid["columns"] for grid in grids], [3, 2, 1])
-        rings = [ring for grid in grids for ring in grid["children"]]
-        self.assertTrue(all((r["kind"], r["variant"], r["size"]) == ("progress", "circle", "sm") for r in rings))
-        self.assertEqual([(r["label"], r["value"], r["value_label"]) for r in rings], [
-            ("Gemini Pro", 0.95, "95%"), ("Gemini Flash", 1.0, "100%"), ("Claude / GPT", 0.0, "0%"),
-            ("5 小时", 0.0, "0%"), ("每周", 1.0, "100%"), ("其他", 0.6, "60%"),
-        ])
-        self.assertEqual([r["color"] for r in rings[:3]], ["#6366F1", "#3B82F6", "#D97757"])
-        self.assertEqual([r["tone"] for r in rings[3:]], ["neutral", "neutral", "accent"])
-        self.assertEqual(rings[0]["caption"], "3小时后")
-        self.assertEqual(rings[0]["tooltip"], "Gemini Pro · 5 小时 · 剩余 95% · 3 小时后重置")
-        self.assertEqual(rings[1]["caption"], "未计时")
-        self.click(root, "refresh_quota", slot="popover")
-        self.assertEqual(self.frames(), [
-            {"event": "core.refresh_account", "params": {"runner_id": "codex"}},
-            {"event": "core.refresh_account", "params": {"runner_id": "agy"}},
-            {"event": "app.toast", "params": {"message": "已请求刷新额度", "tone": "info"}},
-        ])
-        self.click(root, "quota_page_prev", slot="popover")
-        filters = self.render()["popover"]
-        find_ui(filters, value="视图筛选")
-        self.click(filters, "quota_page_prev", slot="popover")
-        find_ui(self.render()["popover"], value="额度")
-        self.slot_visible("popover", False)
-        find_ui(self.open_filters(), value="视图筛选")
-
-    def test_same_quota_pool_without_suffix_shows_each_window(self):
-        root = ui.build_quota_popover([], {}, {"agy": {"state": "ok", "limits": [
-            {"label": "Claude", "window_minutes": 300, "used_percent": 10},
-            {"label": "Claude", "window_minutes": 10080, "used_percent": 25},
-        ]}})
-        rings = find_ui(root, kind="grid")["children"]
-        self.assertEqual([ring["label"] for ring in rings], ["Claude · 5 小时", "Claude · 每周"])
-
-    def test_quota_windows_keep_distinct_labels_and_handle_missing_percentages(self):
-        root = ui.build_quota_popover([], {}, {"runner": {"state": "ok", "limits": [
-            {"label": "Google Flash · 5 小时", "window_minutes": 300, "used": 2, "limit": 8},
-            {"label": "Google Flash · 7 天", "window_minutes": 10080},
-            {"label": "Anthropic Opus", "reached": True},
-            {"label": "OpenAI GPT", "used_percent": 10},
-        ]}})
-        first, second, third, fourth = find_ui(root, kind="grid")["children"]
-        self.assertEqual((first["label"], first["color"], first["value"]), ("Google Flash · 5 小时", "#3B82F6", .75))
-        self.assertEqual((second["label"], second["value_label"]), ("Google Flash · 每周", "—"))
-        self.assertEqual((third["color"], third["value"]), ("#D97757", 0.0))
-        self.assertEqual(fourth["tone"], "neutral")
-
-    def test_quota_popover_renders_account_status_updates(self):
-        self.click(self.open_filters(), "quota_page_next", slot="popover")
-        self.assertTrue(find_ui(self.render()["popover"], value="未登录"))
-        for state, message, label, tone in [
-            ("unknown", None, "尚未获取", "muted"),
-            ("unsupported", None, "未提供", "muted"),
-            ("signed_out", None, "未登录", "muted"),
-            ("error", None, "获取额度失败", "warning"),
-            ("error", "服务暂不可用", "服务暂不可用", "warning"),
-            ("ok", None, "额度未提供", "muted"),
-        ]:
-            with self.subTest(state=state, message=message):
-                self.plugin.handle_frame({"event": "core.account_updated", "params": {"account": {
-                    "runner_id": "runner", "state": state, "message": message,
-                }}})
-                roots = self.render()
-                self.assertEqual(set(roots), {"popover"})
-                self.assertEqual(find_ui(roots["popover"], value=label)["tone"], tone)
+        context = {"workspace_id": "ws", "session_id": None, "runner_ids": ["runner"]}
+        self.assertEqual(self.take_context(), [context])
+        self.action("filter_member", slot="popover", member_id=worker["id"])
+        self.assertEqual(self.take_context(), [])
+        self.action("filter_member", slot="popover", member_id=worker["id"], instance_slot=1)
+        self.assertEqual(self.take_context(), [dict(context, session_id="worker")])
+        other = store.create_topic(group["id"])
+        self.plugin.select_group(group["id"], other["id"])
+        self.assertEqual(self.take_context(), [context])
+        self.plugin.select_group(group["id"], group["topic_id"])
+        self.assertEqual(self.take_context(), [dict(context, session_id="worker")])
+        self.action("set_view_mode", slot="popover", value="main")
+        self.assertEqual(self.take_context(), [context])
+        self.action("remove_member", slot="right_panel", member_id=worker["id"])
+        dialog = next(f for f in self.frames() if f.get("method") == "ui.show_dialog")
+        self.reply(dialog, {"submitted": True, "values": {}})
+        self.assertEqual(self.take_context(), [dict(context, runner_ids=[])])
 
     def mcp_call(self, tool, caller="brain", **arguments):
         self.plugin.handle_frame({"id": "mcp-reply", "method": "mcp.call_tool", "params": {
@@ -3919,7 +3888,9 @@ class ProtocolTests(unittest.TestCase):
         }}
         self.plugin.handle_frame(frame)
         self.assertEqual(self.plugin.group_id, group_id)
-        navigate, = self.frames()
+        focus, navigate = self.frames()
+        self.assertEqual(focus["method"], "app.set_view_context")
+        self.assertEqual(focus["params"], {"workspace_id": "ws", "session_id": None, "runner_ids": ["runner"]})
         self.assertEqual((navigate["method"], navigate["params"]), ("app.navigate", {"view": "plugin:agent-group"}))
         store.update_group(group_id, archived=True)
         self.plugin.select_group(other)
@@ -5978,7 +5949,7 @@ class ProtocolTests(unittest.TestCase):
         focused = roots["main_view"]
         selected = find_ui(roots["popover"], key=f"filter-member-{slot_key}")
         self.assertEqual(selected["surface"], "accent")
-        self.assertIn("当前筛选：执行者-1", find_ui(roots["main_header"], action_id="toggle_quota_popover")["tooltip"])
+        self.assertIn("当前筛选：执行者-1", find_ui(roots["main_header"], action_id="toggle_view_options")["tooltip"])
         flow = find_ui(focused, key="chat_scroll")
         self.assertTrue(find_ui(flow, content=dispatch["content"]))
         self.assertTrue(find_ui(flow, content="第一行分析\n发现 1 项问题"))

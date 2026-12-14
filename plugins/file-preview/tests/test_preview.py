@@ -4,6 +4,7 @@ import base64
 import io
 import json
 from pathlib import Path
+from unittest.mock import patch
 import sqlite3
 import sys
 import tarfile
@@ -16,6 +17,7 @@ sys.path.insert(0, str(BASE))
 from containers import archive, database, MAX_BYTES, MAX_ENTRIES
 from fs_tree import browse, parse_anchor, save, digest, TEXT_LIMIT
 from previewers import preview
+from main import Plugin
 
 
 class PreviewTests(unittest.TestCase):
@@ -24,6 +26,25 @@ class PreviewTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name) / "project"
         self.root.mkdir()
+
+    def test_toggle_before_first_focus_uses_view_only_from_app_state(self):
+        frames = []
+        with patch("main.emit", frames.append):
+            plugin = Plugin()
+            plugin.handle(dict(event="host.init", params=dict(
+                snapshot={"workspaces": [dict(id="command", path=str(self.root))]},
+                app={"active_workspace_id": "command"})))
+            request = frames.pop()
+            self.assertEqual(request["method"], "app.get_focus_context")
+            plugin.handle(dict(event="ui.action", params={"action_id": "toggle_preview"}))
+            state = frames.pop()
+            plugin.handle(dict(id=state["id"], ok=True,
+                               result=dict(active_view="plugin:owner", active_workspace_id="command")))
+            self.assertEqual(frames[-1]["params"], {"open": True, "role": "inspector"})
+            self.assertIsNone(plugin.tree_root)
+            plugin.handle(dict(event="app.focus_changed", params=dict(view="plugin:owner", workspace_id=None)))
+            plugin.handle(dict(id=request["id"], ok=True, result=dict(view="command", workspace_id="command")))
+            self.assertIsNone(plugin.tree_root)
 
     def put(self, name, data):
         path = self.root / name

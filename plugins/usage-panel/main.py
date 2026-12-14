@@ -1,5 +1,7 @@
 """Tether 用量面板，通过 stdin/stdout 交换 v3 JSON-RPC NDJSON。"""
 
+from __future__ import annotations
+
 import json
 import math
 import re
@@ -8,6 +10,7 @@ import time
 
 
 MISSING = "未提供"
+FOCUS_REQUEST = "initial-focus"
 SUMMARY = "usage_summary"
 REFRESH = "refresh_accounts"
 GENERIC_LIMIT_LABELS = {"主要额度", "次要额度", "额度窗口"}
@@ -16,6 +19,10 @@ PANELS = {"context": "上下文", "cache": "缓存", "perf": "性能", "quota": 
 
 def notify(event, **params):
     print(json.dumps({"event": event, "params": params}, ensure_ascii=False), flush=True)
+
+
+def request(request_id, method, **params):
+    print(json.dumps({"id": request_id, "method": method, "params": params}, ensure_ascii=False), flush=True)
 
 
 def compact(tokens):
@@ -332,7 +339,9 @@ def quota_panel(runner_id, name, account):
 
 class UsagePanel:
     def __init__(self):
+        # 输入区只跟随指挥台，浮卡只读取当前业务焦点。
         self.active_session_id = None
+        self.focus = None
         self.sessions = {}
         self.runners = {}
         self.accounts = {}
@@ -341,6 +350,15 @@ class UsagePanel:
         self.page = "context"
         self.refresh_requests = {}
         self.refresh_sequence = 0
+
+    def handle_reply(self, frame):
+        request_id = frame["id"]
+        if request_id == FOCUS_REQUEST:
+            # 新焦点事件可能先于启动查询回执到达。
+            if self.focus is None:
+                self.handle("app.focus_changed", frame.get("result") or {})
+        elif self.refresh_requests.pop(request_id, None) is not None:
+            self.render_popover()
 
     def handle(self, event, params):
         if event == "host.init":
@@ -352,21 +370,42 @@ class UsagePanel:
             self.runners = {item["id"]: item for item in snapshot.get("runners", [])}
             self.accounts = {item["runner_id"]: item for item in snapshot.get("accounts", [])}
             self.settings = params["settings"]
+            request(FOCUS_REQUEST, "app.get_focus_context")
+            self.render_footer()
+            return
+        elif event == "app.focus_changed":
+            if self.focus != params:
+                self.focus = params
+                self.render_popover()
+            return
         elif event == "app.changed":
             session_id = params["app"].get("active_session_id")
             if session_id == self.active_session_id:
                 return
             self.active_session_id = session_id
-        elif event == "core.session_updated":
-            session = params["session"]
-            self.sessions[session["id"]] = session
-            if session["id"] != self.active_session_id:
-                return
-        elif event == "core.session_deleted":
-            session_id = params["session_id"]
-            self.sessions.pop(session_id, None)
-            if session_id != self.active_session_id:
-                return
+            self.render_footer()
+            return
+        elif event in ("core.session_updated", "core.usage_updated", "core.session_deleted"):
+            if event == "core.session_updated":
+                session = params["session"]
+                session_id = session["id"]
+                if self.sessions.get(session_id) == session:
+                    return
+                self.sessions[session_id] = session
+            else:
+                session_id = params["session_id"]
+                if event == "core.session_deleted":
+                    self.sessions.pop(session_id, None)
+                else:
+                    session = self.sessions.setdefault(session_id, {"id": session_id})
+                    session["usage"] = params["usage"]
+            if session_id == self.active_session_id:
+                self.render_footer()
+            if self.focus and session_id == self.focus.get("session_id"):
+                if event == "core.session_deleted":
+                    self.focus = {**self.focus, "session_id": None}
+                self.render_popover()
+            return
         elif event == "core.runners_updated":
             self.runners = {item["id"]: item for item in params["runners"]}
         elif event == "core.account_updated":
@@ -377,29 +416,28 @@ class UsagePanel:
         elif event == "ui.slot_state":
             if params["slot"] == "popover" and params["visible"] != self.popover_visible:
                 self.popover_visible = params["visible"]
-                if self.popover_visible:
-                    self.render_popover()
+                self.render_popover()
             return
         elif event == "ui.action":
             action = params["action_id"]
             if action == "open_panel":
                 panel = (params.get("payload") or {}).get("panel")
-                if panel not in PANELS:
+                if panel not in PANELS or (self.focus is not None and not self.focus.get("session_id")):
                     return
                 if self.popover_visible and self.page == panel:
                     notify("ui.set_popover", open=False, action_id=SUMMARY)
                     return
                 self.page = panel
-                if self.popover_visible:
-                    self.render_popover()
+                self.render_popover()
                 notify("ui.set_popover", open=True, action_id=SUMMARY)
                 return
             if action in ("page_prev", "page_next"):
+                if not self.focus or not self.focus.get("session_id"):
+                    return
                 pages = list(PANELS)
                 step = -1 if action == "page_prev" else 1
                 self.page = pages[(pages.index(self.page) + step) % len(pages)]
-                if self.popover_visible:
-                    self.render_popover()
+                self.render_popover()
                 return
             elif action == REFRESH:
                 runner_ids = [
@@ -414,23 +452,18 @@ class UsagePanel:
                     self.refresh_sequence += 1
                     request_id = f"refresh-{self.refresh_sequence}"
                     self.refresh_requests[request_id] = runner_id
-                    print(json.dumps({
-                        "id": request_id, "method": "core.refresh_account",
-                        "params": {"runner_id": runner_id},
-                    }, ensure_ascii=False), flush=True)
+                    request(request_id, "core.refresh_account", runner_id=runner_id)
                 notify("app.toast", message="已请求刷新额度", tone="info")
-                if self.popover_visible:
-                    self.render_popover()
+                self.render_popover()
                 return
             else:
                 return
         else:
             return
-        self.render()
-        if self.popover_visible:
-            self.render_popover()
+        self.render_footer()
+        self.render_popover()
 
-    def render(self):
+    def render_footer(self):
         session = self.sessions.get(self.active_session_id) or {}
         usage = session.get("usage") or {}
         account = self.accounts.get(session.get("runner_id")) or {}
@@ -480,35 +513,41 @@ class UsagePanel:
         notify("ui.set_status_items", items=items)
 
     def render_popover(self):
-        session = self.sessions.get(self.active_session_id) or {}
+        if not self.popover_visible or self.focus is None:
+            return
+        session_id = self.focus.get("session_id")
+        session = self.sessions.get(session_id) or {}
         usage = session.get("usage") or {}
         warn = self.settings.get("warn_context_percent", 80)
-        title = PANELS[self.page]
-        position = list(PANELS).index(self.page) + 1
-        prev_button = {"kind": "button", "label": "‹", "action_id": "page_prev",
-                       "tone": "ghost", "size": "xs", "tooltip": "上一页"}
-        next_button = {"kind": "button", "label": "›", "action_id": "page_next",
-                       "tone": "ghost", "size": "xs", "tooltip": "下一页"}
-        right = [next_button]
-        if self.page == "quota":
-            right.insert(0, {"kind": "button", "label": "刷新额度", "action_id": REFRESH,
-                             "icon": "refresh-cw", "icon_only": True, "tone": "ghost", "size": "xs"})
+        page = self.page if session_id else "quota"
+        title = PANELS[page]
+        left, right = [], []
+        if page == "quota":
+            right.append({"kind": "button", "label": "刷新额度", "action_id": REFRESH,
+                          "icon": "refresh-cw", "icon_only": True, "tone": "ghost", "size": "xs"})
+        if session_id:
+            title += f" · {list(PANELS).index(page) + 1}/{len(PANELS)}"
+            left.append({"kind": "button", "label": "‹", "action_id": "page_prev",
+                         "tone": "ghost", "size": "xs", "tooltip": "上一页"})
+            right.append({"kind": "button", "label": "›", "action_id": "page_next",
+                          "tone": "ghost", "size": "xs", "tooltip": "下一页"})
         header = {
             "kind": "box", "direction": "row", "align": "center", "gap": "xs",
             "children": [
-                {"kind": "box", "direction": "row", "width": 48, "children": [prev_button]},
+                {"kind": "box", "direction": "row", "width": 48, "children": left},
                 {"kind": "box", "grow": True, "children": [
-                    {**text(f"{title} · {position}/{len(PANELS)}", "caption"), "align": "center"},
+                    {**text(title, "caption"), "align": "center"},
                 ]},
                 {"kind": "box", "direction": "row", "justify": "end", "gap": "none",
                  "width": 48, "children": right},
             ],
         }
-        if self.page == "quota":
+        if page == "quota":
             active_runner = session.get("runner_id")
-            runner_ids = dict.fromkeys(
-                ([active_runner] if active_runner else []) + list(self.runners) + list(self.accounts)
-            )
+            runner_ids = dict.fromkeys([
+                *([active_runner] if active_runner else []),
+                *self.focus.get("runner_ids", []), *self.runners, *self.accounts,
+            ])
             # 浮卡由宿主统一纵向滚动，避免嵌套滚动区。
             content = []
             for runner_id in runner_ids:
@@ -523,9 +562,9 @@ class UsagePanel:
                 content.append(text("暂无执行器", "caption", "muted"))
             if self.refresh_requests:
                 content.insert(0, {**text("正在刷新额度…", "caption", "muted"), "shimmer": True})
-        elif self.page == "context":
+        elif page == "context":
             content = context_panel(usage, warn)
-        elif self.page == "cache":
+        elif page == "cache":
             content = cache_panel(usage)
         else:
             content = performance_panel(usage)
@@ -549,8 +588,8 @@ def main():
                 break
             if event:
                 panel.handle(event, frame.get("params") or {})
-            elif panel.refresh_requests.pop(frame.get("id"), None) is not None and panel.popover_visible:
-                panel.render_popover()
+            elif "ok" in frame:
+                panel.handle_reply(frame)
         except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError):
             notify("app.log", level="warning", message="忽略无法处理的宿主消息")
 

@@ -229,6 +229,13 @@ impl PluginWebViewHost {
         self.generation == generation && self.page.as_ref().is_some_and(|page| page.id == plugin)
     }
 
+    pub(crate) fn occlude(&mut self) {
+        self.occluded = true;
+        if let Some(native) = &self.native {
+            native.hide();
+        }
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.failed
     }
@@ -1230,13 +1237,21 @@ entry = "index.html"
         let generation = Cell::new(PluginWebViewHost::activate(&host, Some(page())).unwrap());
         let granted_png = RefCell::new(Vec::new());
         let revoked = RefCell::new(Vec::new());
+        let drafts = Rc::new(RefCell::new(Vec::new()));
         let dispatch: Dispatch = {
+            let drafts = drafts.clone();
             let executor = executor.clone();
             let plugins = plugins_host.clone();
             Rc::new(move |plugin, _, request, reply| {
                 reply(match request {
                     PluginWebRequest::Init => plugins.webview_init_payload(&plugin),
                     PluginWebRequest::Invoke(method, params) => {
+                        if method == "webview.post_message" && params["payload"]["type"] == "draft"
+                        {
+                            drafts
+                                .borrow_mut()
+                                .push(params["payload"]["content"].clone());
+                        }
                         executor.block_on(plugins.call_webview_rpc(&plugin, &method, params))
                     }
                 })
@@ -1280,6 +1295,54 @@ entry = "index.html"
                     .then_some(())
             });
         };
+        wait("document.querySelector('article img')?.naturalWidth===12");
+        // 持久右栏编辑时，声明式 Inspector 临时接管右栏，不再有底层 canvas 的 paint。
+        let link = evaluate_editor_script(&view, "document.querySelector('article img').src");
+        evaluate_editor_script(
+            &view,
+            r#"
+            Array.from(document.querySelectorAll('#tools button')).find(b=>b.textContent==='编辑').click();
+            window.field=document.querySelector('textarea');
+            window.field.value='已同步';
+            window.field.dispatchEvent(new Event('input'));
+            'ok'"#,
+        );
+        wait("draftTimer===null");
+        assert_eq!(drafts.borrow().last(), Some(&json!("已同步")));
+        evaluate_editor_script(
+            &view,
+            r#"
+            window.field.value+='和未同步';
+            window.field.dispatchEvent(new Event('input'));
+            window.changedAt=performance.now();
+            'ok'"#,
+        );
+        wait("performance.now()-window.changedAt>=50");
+        assert_eq!(drafts.borrow().len(), 1);
+        assert!(PluginWebViewHost::activate(&host, Some(page())).is_none());
+        host.borrow_mut().occlude();
+        assert!(view.isHidden());
+        assert!(host.borrow().has_grant(id, &link));
+        assert_eq!(paint(&host, &gpui, false, false, &dispatch), view);
+        assert!(!view.isHidden());
+        assert_eq!(
+            evaluate_editor_script(
+                &view,
+                "window.field===document.querySelector('textarea') ? window.field.value : '已重载'"
+            ),
+            "已同步和未同步"
+        );
+        wait("draftTimer===null");
+        assert_eq!(drafts.borrow().last(), Some(&json!("已同步和未同步")));
+        // 还原真实文件内容，继续验证相对图片及跨槽位迁移。
+        evaluate_editor_script(
+            &view,
+            r#"
+            window.field.value=doc.source;
+            window.field.dispatchEvent(new Event('input'));
+            Array.from(document.querySelectorAll('#tools button')).find(b=>b.textContent==='返回预览').click();
+            'ok'"#,
+        );
         wait("document.querySelector('article img')?.naturalWidth===12");
         evaluate_editor_script(&view,"window.originalImage=document.querySelector('article img');document.querySelector('#slot').click();'ok'");
         wait("!document.body.classList.contains('panel') && window.originalImage===document.querySelector('article img')");

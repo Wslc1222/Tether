@@ -37,7 +37,7 @@ function browse(parent=nav,directory="") {
       }
     }
   }
-  if(!state.root) { parent.replaceChildren(el("small","请在指挥台选择工作区")); return; }
+  if(!state.root) { parent.replaceChildren(el("small","当前上下文没有工作区")); return; }
   parent.replaceChildren(el("small","正在读取…"));
   pending.set(++request,{parent,directory});
   send("browse",{directory,query:search.value.trim(),id:request});
@@ -248,6 +248,17 @@ function layout(slot) {
   aside.hidden=panel ? !!doc : innerWidth<=630;
 }
 
+function updateWorkspace(root) {
+  // 焦点切换只刷新目录和搜索，保留正在编辑的文档、选区与媒体。
+  state.root=root;
+  clearTimeout(treeTimer);
+  pending.clear();
+  search.value="";
+  search.disabled=!root;
+  $("#workspace").textContent=root?.split("/").pop() || "工作区";
+  if(!aside.hidden) browse();
+}
+
 function update(data) {
   if(data.document?.source64) data.document.source=decodeText(data.document.source64);
   if(data.draft64) data.draft=decodeText(data.draft64);
@@ -280,10 +291,9 @@ function update(data) {
   parsedDraft=null;
   state=data; doc=data.document; draft=data.draft; dirty=draft!=null;
   if(layoutChanged) layout(data.slot);
-  $("#workspace").textContent=data.root?.split("/").pop() || "工作区";
   $("#hidden").classList.toggle("selected",data.hidden);
   if(panel && doc && !sameFile) aside.hidden=true;
-  if(reload) {search.value="";if(!aside.hidden) browse();}
+  if(reload) updateWorkspace(data.root);
   for(const row of nav.querySelectorAll("button")) row.classList.toggle("selected",row.title===doc?.path);
   tabStrip();
   const path=$("#path"), footer=$("footer");
@@ -372,6 +382,7 @@ if(bridge) {
   bridge.on("webview.message",({payload:m})=>{
     switch(m.type) {
       case "state": update(m);break;
+      case "workspace": updateWorkspace(m.root);break;
       case "layout":
         layout(m.slot);
         if(!aside.hidden) browse();

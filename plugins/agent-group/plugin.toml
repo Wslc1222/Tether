@@ -5,11 +5,9 @@ version = "0.1.0"
 entry = "python3 main.py"
 icon = "messages-square"
 activation = "startup"
-subscribe = ["sessions", "session_events", "queues", "controls", "usage", "runners", "workspaces", "accounts"]
+subscribe = ["sessions", "session_events", "queues", "controls", "usage", "runners", "workspaces"]
 slots = ["left_sidebar", "main_view", "main_header", "right_panel", "modal", "popover"]
 popover_size = "md"
-popover_scope = ["own_main_view"]
-right_panel_scope = ["own_main_view"]
 
 [entries]
 session_tags = true
@@ -21,11 +19,12 @@ target = "main_view"
 sidebar_mode = "plugin"
 main_layout = "fixed"
 hide_host_header = true
+context_actions = true
 
 [[entries.header_actions]]
-id = "quota_summary"
-icon = "gauge"
-label = "视图与额度"
+id = "view_options"
+icon = "layers"
+label = "群聊视图"
 mode = "popover"
 
 [mcp]

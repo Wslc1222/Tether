@@ -4427,6 +4427,7 @@ fn command_tab_return_clears_only_unread_and_restores_composer(cx: &mut TestAppC
         view.plugins
             .command_tabs
             .push(crate::ui::plugin::CommandTab {
+                return_view: None,
                 plugin_id: "review".into(),
                 title: "审阅".into(),
                 icon: None,

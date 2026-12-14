@@ -11,12 +11,11 @@ use gpui_kit::{
 };
 use serde_json::Value;
 use tether_plugins::{
-    ActivationMode, HeaderActionMode, HeaderActionSpec, ModalSize, PluginSlot, PopoverSize,
+    ActivationMode, ContextRequirement, HeaderActionMode, HeaderActionPlacement, HeaderActionSpec,
+    ModalSize, PluginSlot, PopoverSize,
 };
 
-use super::{
-    icon_button, tone_color, PluginCard, PluginPopoverState, PluginsState, Surface, TetherWindow,
-};
+use super::{icon_button, tone_color, PluginCard, PluginPopoverState, Surface, TetherWindow};
 use crate::{
     icons::AppIcon,
     ui::{
@@ -54,31 +53,77 @@ impl PluginCard {
 
     pub(super) fn popover_available(&self) -> bool {
         self.startup_enabled
+            && self.snapshot.enabled
             && (self.running() || self.snapshot.manifest.activation == ActivationMode::OnDemand)
     }
 }
 
-impl PluginsState {
-    fn popover_actions<'a>(
-        &'a self,
-        view: &'a View,
-    ) -> impl Iterator<Item = (&'a String, &'a HeaderActionSpec)> {
-        self.cards
+impl TetherWindow {
+    // 同一个入口的可见性、RPC 打开和自动停靠必须基于同一份业务焦点。
+    fn context_action_allowed(&self, card: &PluginCard, action: &HeaderActionSpec) -> bool {
+        let manifest = &card.snapshot.manifest;
+        if manifest.slots.contains(&PluginSlot::MainView) && action.requires.is_empty() {
+            return matches!(&self.view, View::Plugin(id) if id == &manifest.id);
+        }
+        let runners = match &self.view {
+            View::Command => self.state.runners.iter().any(|runner| runner.available),
+            View::Plugin(id) => {
+                let Some(owner) = self.plugins.cards.get(id).filter(|owner| {
+                    owner.snapshot.enabled
+                        && owner
+                            .snapshot
+                            .manifest
+                            .entries
+                            .rail
+                            .as_ref()
+                            .is_some_and(|rail| rail.context_actions)
+                }) else {
+                    return false;
+                };
+                owner
+                    .snapshot
+                    .view_context
+                    .as_ref()
+                    .is_some_and(|focus| !focus.runner_ids.is_empty())
+            }
+            _ => return false,
+        };
+        if action.requires.is_empty() {
+            return true;
+        }
+        let focus = self.file_context(&super::FileSource::Focus);
+        action.requires.iter().all(|requirement| match requirement {
+            ContextRequirement::Workspace => focus.workspace_id.is_some(),
+            ContextRequirement::Session => focus.session_id.is_some(),
+            ContextRequirement::Runners => runners,
+        })
+    }
+
+    fn overlay_only(&self, plugin: &str, action: &HeaderActionSpec) -> bool {
+        action.placement == HeaderActionPlacement::System
+            || matches!(&self.view, View::Plugin(owner) if owner != plugin)
+    }
+
+    fn automatic_popovers(&self) -> impl Iterator<Item = (&String, &HeaderActionSpec)> {
+        self.plugins
+            .cards
             .iter()
-            .filter(move |(plugin, _)| self.popover_allowed(plugin, view))
-            .flat_map(|(plugin, card)| {
+            .filter(|(_, card)| card.popover_available())
+            .flat_map(move |(plugin, card)| {
                 card.snapshot
                     .manifest
                     .entries
                     .header_actions
                     .iter()
-                    .filter(|action| action.mode == HeaderActionMode::Popover)
+                    .filter(move |action| {
+                        action.mode == HeaderActionMode::Popover
+                            && !self.overlay_only(plugin, action)
+                            && self.context_action_allowed(card, action)
+                    })
                     .map(move |action| (plugin, action))
             })
     }
-}
 
-impl TetherWindow {
     // 新槽位独占同一网页，其他声明式槽位和后台标签保留。
     pub(in crate::ui) fn select_webview_slot(
         &mut self,
@@ -99,13 +144,24 @@ impl TetherWindow {
         {
             self.plugins.active_command_tab = None;
         }
-        if slot != PluginSlot::RightPanel
-            && self.plugin_panel_open
-            && self.plugins.panel_plugin.as_deref() == Some(id)
-            && manifest.webview_owns(PluginSlot::RightPanel)
-        {
-            self.set_plugin_panel_open(false, cx);
+        if slot != PluginSlot::RightPanel && manifest.webview_owns(PluginSlot::RightPanel) {
+            if self.persistent_panel_owner() == Some(id) {
+                self.set_plugin_panel_open(false, cx);
+                self.plugins.panel_plugin = None;
+            }
+            if self.plugins.inspector.as_deref() == Some(id) {
+                self.dismiss_visible_panel(cx);
+            }
         }
+    }
+
+    fn declarative_inspector(&self) -> bool {
+        self.plugins.inspector.as_ref().is_some_and(|id| {
+            self.plugins
+                .cards
+                .get(id)
+                .is_some_and(|card| !card.snapshot.manifest.webview_owns(PluginSlot::RightPanel))
+        })
     }
 
     pub(in crate::ui) fn plugin_webview_target(&self) -> Option<(&str, PluginSlot)> {
@@ -114,14 +170,19 @@ impl TetherWindow {
                 card.snapshot.enabled && card.snapshot.manifest.webview_owns(slot)
             })
         };
-        if self.plugin_panel_open {
-            if let Some(id) = self
-                .plugins
-                .right_panel_target(&self.view)
-                .filter(|id| owns(id, PluginSlot::RightPanel))
-            {
-                return Some((id, PluginSlot::RightPanel));
-            }
+        if let Some(id) = self
+            .plugins
+            .inspector
+            .as_deref()
+            .filter(|id| owns(id, PluginSlot::RightPanel))
+        {
+            return Some((id, PluginSlot::RightPanel));
+        }
+        if let Some(id) = self
+            .persistent_panel_owner()
+            .filter(|id| owns(id, PluginSlot::RightPanel))
+        {
+            return Some((id, PluginSlot::RightPanel));
         }
         let (id, slot) = match &self.view {
             View::Plugin(id) => (id.as_str(), PluginSlot::MainView),
@@ -158,6 +219,10 @@ impl TetherWindow {
                 worker.set_active_webview(id, generation);
             }
         }
+        // 右栏被替换后底层 canvas 不再参与 paint，须主动隐藏原生视图。
+        if self.declarative_inspector() {
+            self.plugin_webview.borrow_mut().occlude();
+        }
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -165,9 +230,11 @@ impl TetherWindow {
         let panel = self
             .plugin_webview_target()
             .is_some_and(|(_, slot)| slot == PluginSlot::RightPanel);
-        self.open_overlays
-            .iter()
-            .any(|key| !panel || key.as_str() != "plugin-right-panel")
+        self.declarative_inspector()
+            || self
+                .open_overlays
+                .iter()
+                .any(|key| !panel || key.as_str() != "plugin-right-panel")
             || self.model_picker.is_some()
             || (self.view == View::Command && self.slash_composer.is_open())
             || self.open_session_menu.is_some()
@@ -175,32 +242,52 @@ impl TetherWindow {
             || self.open_workspace_group_menu.is_some()
     }
 
-    pub(in crate::ui) fn plugin_header_actions(&self, cx: &Context<Self>) -> Option<Div> {
+    pub(in crate::ui) fn plugin_header_actions(
+        &self,
+        placement: HeaderActionPlacement,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let system = placement == HeaderActionPlacement::System;
         let buttons: Vec<_> = self
             .plugins
             .cards
             .values()
             .filter(|card| card.popover_available())
             .flat_map(|card| {
-                let plugin = &card.snapshot.manifest.id;
-                let popover_allowed = self.plugins.popover_allowed(plugin, &View::Command);
-                card.snapshot
-                    .manifest
+                let manifest = &card.snapshot.manifest;
+                let plugin = &manifest.id;
+                let hidden = matches!(&self.view, View::Plugin(owner) if owner == plugin)
+                    && manifest
+                        .entries
+                        .rail
+                        .as_ref()
+                        .is_some_and(|rail| rail.hides_host_header());
+                manifest
                     .entries
                     .header_actions
                     .iter()
                     .filter(move |action| {
-                        action.mode != HeaderActionMode::Popover || popover_allowed
+                        action.placement == placement
+                            && (system || !hidden && self.context_action_allowed(card, action))
                     })
                     .map(move |action| {
                         let plugin = plugin.clone();
                         let id = action.id.clone();
-                        let selector = format!("plugin-header-action:{plugin}:{id}");
+                        let overlay_only = self.overlay_only(&plugin, action);
+                        let selector = if system {
+                            format!("plugin-system-action:{plugin}:{id}")
+                        } else {
+                            format!("plugin-header-action:{plugin}:{id}")
+                        };
                         let popover = action.mode == HeaderActionMode::Popover;
                         let selected = self.plugins.popover.as_ref().is_some_and(|popover| {
                             popover.plugin_id == plugin && popover.action_id == id
                         });
-                        let header_badge = badge(card.snapshot.header_badges.get(&id), cx);
+                        let header_badge =
+                            badge(card.snapshot.header_badges.get(&id), cx).map(|badge| {
+                                let name = format!("plugin-header-badge:{plugin}:{id}");
+                                badge.debug_selector(move || name.clone())
+                            });
                         let button = Button::new(SharedString::from(selector.clone()))
                             .debug_selector(move || selector.clone())
                             .ghost()
@@ -226,12 +313,13 @@ impl TetherWindow {
                             .children(header_badge)
                             .children(popover.then(|| self.plugin_popover_trigger()))
                             .when(
-                                !popover
-                                    && card
-                                        .snapshot
-                                        .manifest
-                                        .slots
-                                        .contains(&PluginSlot::RightPanel),
+                                overlay_only
+                                    || !popover
+                                        && card
+                                            .snapshot
+                                            .manifest
+                                            .slots
+                                            .contains(&PluginSlot::RightPanel),
                                 |el| {
                                     el.child(super::OverlayTrigger::wrap(
                                         div().absolute().inset_0().into_any_element(),
@@ -242,7 +330,14 @@ impl TetherWindow {
                     })
             })
             .collect();
-        (!buttons.is_empty()).then(|| h_flex().gap_1().flex_shrink_0().children(buttons))
+        (!buttons.is_empty()).then(|| {
+            let layout = if system {
+                v_flex().items_center().gap_2()
+            } else {
+                h_flex().gap_1()
+            };
+            layout.flex_shrink_0().children(buttons)
+        })
     }
 
     pub(in crate::ui) fn composer_footer(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
@@ -410,27 +505,45 @@ impl TetherWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.plugins.popover_allowed(plugin, &self.view) {
+        let Some(card) = self
+            .plugins
+            .cards
+            .get(plugin)
+            .filter(|card| card.popover_available())
+        else {
+            return false;
+        };
+        let Some(action) = card
+            .snapshot
+            .manifest
+            .entries
+            .header_actions
+            .iter()
+            .find(|action| action.id == action_id && action.mode == HeaderActionMode::Popover)
+        else {
+            return false;
+        };
+        let transient = self.overlay_only(plugin, action);
+        if self.view == View::BrainWeb
+            || (action.placement == HeaderActionPlacement::Context
+                && !self.context_action_allowed(card, action))
+        {
             return false;
         }
-        let docked = self.popover_can_dock(window, self.plugins.cards[plugin].popover_width());
-        self.set_plugin_panel_open(false, cx);
-        self.plugins.popover_dismissed_views.remove(&self.view);
-        self.plugins
-            .last_popover
-            .insert(self.view.clone(), (plugin.into(), action_id.into()));
-        if self
-            .plugins
-            .popover
-            .as_ref()
-            .is_some_and(|popover| popover.plugin_id == plugin && popover.action_id == action_id)
-        {
-            return true;
+        let docked = !transient && self.popover_can_dock(window, card.popover_width());
+        if !transient {
+            self.plugins.inspector = None;
+            self.set_plugin_panel_open(false, cx);
+            self.plugins.popover_dismissed_views.remove(&self.view);
+            self.plugins
+                .last_popover
+                .insert(self.view.clone(), (plugin.into(), action_id.into()));
         }
         self.plugins.popover = Some(PluginPopoverState {
             plugin_id: plugin.into(),
             action_id: action_id.into(),
             docked,
+            transient,
         });
         self.set_overlay_open("plugin-popover", !docked, cx);
         cx.notify();
@@ -438,7 +551,11 @@ impl TetherWindow {
     }
 
     pub(super) fn dismiss_plugin_popover(&mut self, cx: &mut Context<Self>) -> bool {
+        let transient = self.plugins.popover.as_ref().is_some_and(|p| p.transient);
         if self.close_plugin_popover(cx) {
+            if transient {
+                return true;
+            }
             self.plugins
                 .popover_dismissed_views
                 .insert(self.view.clone());
@@ -448,14 +565,10 @@ impl TetherWindow {
     }
 
     pub(in crate::ui) fn close_plugin_popover(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(popover) = self.plugins.popover.take() else {
+        if self.plugins.popover.take().is_none() {
             return false;
-        };
-        if cx.reduce_motion() || popover.docked {
-            self.set_overlay_open("plugin-popover", false, cx);
-        } else {
-            self.plugins.exiting_popover = Some((popover, self.view.clone()));
         }
+        self.set_overlay_open("plugin-popover", false, cx);
         cx.notify();
         true
     }
@@ -624,6 +737,65 @@ impl TetherWindow {
         )
     }
 
+    pub(in crate::ui) fn panel_open(&self) -> bool {
+        self.plugins.inspector.is_some() || self.plugin_panel_open
+    }
+
+    pub(in crate::ui) fn persistent_panel_owner(&self) -> Option<&str> {
+        if self.plugin_panel_open {
+            self.plugins.persistent_panel_target(&self.view)
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::ui) fn open_inspector(&mut self, plugin: String, cx: &mut Context<Self>) {
+        self.dismiss_plugin_popover(cx);
+        self.plugins.exiting_panel = None;
+        self.select_webview_slot(&plugin, PluginSlot::RightPanel, cx);
+        // 同一个右栏槽位不能同时充当底层辅栏和顶层检视器。
+        let reuse = self.persistent_panel_owner() == Some(plugin.as_str());
+        self.plugins.inspector = (!reuse).then_some(plugin);
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn dismiss_visible_panel(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.plugins.inspector.take().is_some() {
+            if self.plugin_panel_open {
+                let restore = self
+                    .plugins
+                    .persistent_panel_target(&self.view)
+                    .is_some_and(|id| {
+                        let card = &self.plugins.cards[id];
+                        let manifest = &card.snapshot.manifest;
+                        let conflict = match &self.view {
+                            View::Command => {
+                                self.plugins.active_command_tab.as_deref() == Some(id)
+                                    && manifest.webview_owns(PluginSlot::CommandTab)
+                            }
+                            View::Plugin(owner) => {
+                                owner == id && manifest.webview_owns(PluginSlot::MainView)
+                            }
+                            _ => false,
+                        };
+                        card.snapshot.enabled
+                            && !(conflict && manifest.webview_owns(PluginSlot::RightPanel))
+                    });
+                if !restore {
+                    self.plugin_panel_open = false;
+                    self.plugins.panel_plugin = None;
+                }
+            }
+            self.plugins.exiting_panel = None;
+            if !self.plugin_panel_open {
+                self.set_overlay_open("plugin-right-panel", false, cx);
+            }
+            cx.notify();
+            return true;
+        }
+        self.set_plugin_panel_open(false, cx)
+    }
+
     pub(in crate::ui) fn set_plugin_panel_open(
         &mut self,
         open: bool,
@@ -634,11 +806,13 @@ impl TetherWindow {
             self.plugins.exiting_panel = None;
             if let Some(id) = self
                 .plugins
-                .right_panel_target(&self.view)
+                .persistent_panel_target(&self.view)
                 .map(str::to_owned)
             {
                 self.select_webview_slot(&id, PluginSlot::RightPanel, cx);
             }
+        } else if self.plugins.inspector.is_some() {
+            self.plugins.exiting_panel = None;
         } else if cx.reduce_motion() {
             self.set_overlay_open("plugin-right-panel", false, cx);
             self.plugins.exiting_panel = None;
@@ -657,6 +831,24 @@ impl TetherWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.plugins.popover.as_ref().is_some_and(|p| {
+            !self.plugins.cards.get(&p.plugin_id).is_some_and(|card| {
+                card.popover_available()
+                    && card
+                        .snapshot
+                        .manifest
+                        .entries
+                        .header_actions
+                        .iter()
+                        .any(|a| {
+                            a.id == p.action_id
+                                && (a.placement == HeaderActionPlacement::System
+                                    || self.context_action_allowed(card, a))
+                        })
+            })
+        }) {
+            self.close_plugin_popover(cx);
+        }
         let viewport_width = window.viewport_size().width;
         let left_chrome = self.left_chrome_width();
         let cards = &self.plugins.cards;
@@ -665,7 +857,7 @@ impl TetherWindow {
                 >= Self::popover_docking_threshold(left_chrome, cards[plugin].popover_width())
         };
         let dockable = {
-            let mut actions = self.plugins.popover_actions(&self.view).peekable();
+            let mut actions = self.automatic_popovers().peekable();
             if actions.peek().is_some() {
                 actions.any(|(plugin, _)| can_dock(plugin))
             } else {
@@ -690,8 +882,7 @@ impl TetherWindow {
         }
 
         let dockable_actions = || {
-            self.plugins
-                .popover_actions(&self.view)
+            self.automatic_popovers()
                 .filter(|(plugin, _)| can_dock(plugin))
         };
         let preferred = self
@@ -712,27 +903,18 @@ impl TetherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(bool, Stateful<Div>)> {
-        let live = self.plugins.popover.is_some();
-        if live {
-            self.plugins.exiting_popover = None;
-        }
-        let popover = self.plugins.popover.as_ref().or_else(|| {
-            self.plugins
-                .exiting_popover
-                .as_ref()
-                .map(|(popover, _)| popover)
-        });
-        let width = popover
-            .and_then(|popover| self.plugins.cards.get(&popover.plugin_id))
-            .map(PluginCard::popover_width);
-        let docked = live && width.is_some_and(|width| self.popover_can_dock(window, width));
-        if live && !docked && popover.is_some_and(|popover| popover.docked) {
+        let popover = self.plugins.popover.as_ref()?;
+        let plugin = popover.plugin_id.clone();
+        let action_id = popover.action_id.clone();
+        let width = self.plugins.cards.get(&plugin)?.popover_width();
+        let docked = !popover.transient && self.popover_can_dock(window, width);
+        if !docked && popover.docked {
             self.close_plugin_popover(cx);
             return None;
         }
         let sample = super::motion::presence(
             "plugin-popover-layer",
-            live && !docked,
+            !docked,
             if docked {
                 std::time::Duration::ZERO
             } else {
@@ -741,73 +923,23 @@ impl TetherWindow {
             window,
             cx,
         );
-        self.set_overlay_open("plugin-popover", sample.should_render() && !docked, cx);
-        if !live && !sample.should_render() {
-            self.plugins.exiting_popover = None;
-            return None;
-        }
-        let popover = self.plugins.popover.as_ref().or_else(|| {
-            self.plugins
-                .exiting_popover
-                .as_ref()
-                .map(|(popover, _)| popover)
-        })?;
-        let plugin = popover.plugin_id.clone();
-        let action_id = popover.action_id.clone();
-        let width = width?;
-        if let Some(popover) = self.plugins.popover.as_mut() {
-            popover.docked = docked;
-        }
+        self.set_overlay_open("plugin-popover", !docked, cx);
+        self.plugins.popover.as_mut()?.docked = docked;
 
-        let view = self
-            .plugins
-            .exiting_popover
-            .as_ref()
-            .map_or(&self.view, |(_, view)| view);
-        let actions: Vec<_> = self.plugins.popover_actions(view).collect();
-        let Some(index) = actions
-            .iter()
-            .position(|(owner, action)| **owner == plugin && action.id == action_id)
-        else {
-            self.close_plugin_popover(cx);
-            return None;
-        };
-        let count = actions.len();
         let scroll_id = SharedString::from(format!("plugin-popover-scroll:{plugin}:{action_id}"));
         let palette = Palette::current(cx);
-        let navigation = (count > 1).then(|| {
-            [
-                (
-                    (index + count - 1) % count,
-                    "plugin-popover-previous",
-                    "‹",
-                    "上一个浮卡",
-                ),
-                (
-                    (index + 1) % count,
-                    "plugin-popover-next",
-                    "›",
-                    "下一个浮卡",
-                ),
-            ]
-            .map(|(target, selector, glyph, label)| {
-                let (owner, action) = actions[target];
-                let (owner, action) = (owner.clone(), action.id.clone());
-                Button::new(selector)
-                    .debug_selector(move || selector.into())
-                    .ghost()
-                    .size(px(22.))
-                    .p_0()
-                    .text_color(palette.text_secondary)
-                    .child(glyph)
-                    .tooltip(label)
-                    .accessibility_label(label)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.activate_plugin_header_action(&owner, &action, true, window, cx);
-                    }))
-            })
-        });
-        let title = actions[index].1.label.clone();
+        let title = self
+            .plugins
+            .cards
+            .get(&plugin)?
+            .snapshot
+            .manifest
+            .entries
+            .header_actions
+            .iter()
+            .find(|action| action.id == action_id)?
+            .label
+            .clone();
         let workspace = self.plugin_markdown_workspace();
         let card = self.plugins.cards.get_mut(&plugin)?;
         let content = card.render_slot(
@@ -847,21 +979,19 @@ impl TetherWindow {
                         .top(top - px(8. * (1. - progress)))
                         .right(px(12.))
                         .occlude()
-                        .when(live, |card| {
-                            card.on_mouse_down_out(cx.listener(
-                                move |view, event: &MouseDownEvent, _, cx| {
-                                    if viewport.contains(&event.position)
-                                        && !triggers
-                                            .borrow()
-                                            .iter()
-                                            .any(|bounds| bounds.contains(&event.position))
-                                        && !view.plugin_slot_menu_open(PluginSlot::Popover, &plugin)
-                                    {
-                                        view.dismiss_plugin_popover(cx);
-                                    }
-                                },
-                            ))
-                        }),
+                        .on_mouse_down_out(cx.listener(
+                            move |view, event: &MouseDownEvent, _, cx| {
+                                if viewport.contains(&event.position)
+                                    && !triggers
+                                        .borrow()
+                                        .iter()
+                                        .any(|bounds| bounds.contains(&event.position))
+                                    && !view.plugin_slot_menu_open(PluginSlot::Popover, &plugin)
+                                {
+                                    view.dismiss_plugin_popover(cx);
+                                }
+                            },
+                        )),
                     progress,
                 )
             })
@@ -874,7 +1004,6 @@ impl TetherWindow {
                     .px_2()
                     .border_b_1()
                     .border_color(palette.hairline)
-                    .children(navigation.into_iter().flatten())
                     .child(
                         Label::new(title)
                             .flex_1()
@@ -883,19 +1012,6 @@ impl TetherWindow {
                             .text_sm()
                             .font_medium(),
                     )
-                    .when(count > 1, |header| {
-                        header.child(
-                            div()
-                                .debug_selector(|| "plugin-popover-position".into())
-                                .flex_shrink_0()
-                                .child(
-                                    Label::new(format!("{}/{count}", index + 1))
-                                        .font_features(tabular_numbers())
-                                        .text_xs()
-                                        .text_color(palette.text_secondary),
-                                ),
-                        )
-                    })
                     .child(
                         icon_button("close-plugin-popover", AppIcon::Close, "关闭浮卡")
                             .debug_selector(|| "close-plugin-popover".into())
@@ -923,10 +1039,7 @@ impl TetherWindow {
                 point(px(0.), px(0.)),
                 false,
                 cx,
-            ))
-            .when(!live, |card| {
-                card.child(div().absolute().inset_0().occlude())
-            });
+            ));
         Some((docked, card))
     }
 }
@@ -990,6 +1103,7 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let workspace = self.plugin_markdown_workspace();
+        let tools = self.plugin_header_actions(HeaderActionPlacement::Context, cx);
         let webview = self.plugin_webview_target() == Some((id, PluginSlot::MainView));
         let card = self.plugins.cards.get_mut(id)?;
         let manifest = &card.snapshot.manifest;
@@ -1024,12 +1138,15 @@ impl TetherWindow {
             .flex_shrink_0()
             .border_b_1()
             .border_color(palette.hairline);
-        if has_main_header || !hide_header {
+        if has_main_header || !hide_header || tools.is_some() {
             Some(
                 header
                     .debug_selector(|| "plugin-main-header".into())
                     .when(toast.is_some(), |el| el.gap_3())
-                    .when(content.is_none() || toast.is_some(), |el| el.pr_4())
+                    .when(
+                        content.is_none() || toast.is_some() || tools.is_some(),
+                        |el| el.pr_4(),
+                    )
                     .child(match content {
                         Some(content) => v_flex()
                             .flex_1()
@@ -1037,6 +1154,7 @@ impl TetherWindow {
                             .max_h_full()
                             .overflow_hidden()
                             .child(content),
+                        None if hide_header => v_flex().flex_1(),
                         None => v_flex()
                             .flex_1()
                             .min_w_0()
@@ -1045,7 +1163,8 @@ impl TetherWindow {
                     })
                     .children(
                         toast.map(|toast| toast.debug_selector(|| "plugin-header-toast".into())),
-                    ),
+                    )
+                    .children(tools),
             )
         } else {
             toast.map(|toast| {
@@ -1248,11 +1367,8 @@ impl TetherWindow {
                     }
                     PluginSlot::RightPanel => {
                         panel
-                            && self
-                                .plugins
-                                .panel_plugin
-                                .as_ref()
-                                .is_some_and(|selected| selected == id)
+                            && (self.plugins.visible_panel_id() == Some(id.as_str())
+                                || self.plugin_webview_target() == Some((id.as_str(), slot)))
                     }
                     PluginSlot::Popover => self
                         .plugins
@@ -1285,6 +1401,13 @@ impl TetherWindow {
         for (id, slot) in self.plugins.visible.difference(&visible) {
             if let Some(worker) = worker {
                 worker.set_visible(id, *slot, false);
+            }
+            if *slot == PluginSlot::RightPanel
+                && self.plugin_panel_open
+                && self.plugins.inspector.is_some()
+                && self.plugins.panel_plugin.as_ref() == Some(id)
+            {
+                continue;
             }
             if let Some(widgets) = self
                 .plugins

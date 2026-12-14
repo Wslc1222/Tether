@@ -110,6 +110,7 @@ impl PluginChild {
             (exit, write_error)
         };
         let view = dispatcher.view.clone();
+        let host = dispatcher.host.clone();
         let remote = dispatcher
             .manifest
             .remote_surface
@@ -154,6 +155,9 @@ impl PluginChild {
                 view.finish(PluginState::Crashed { message });
             }
             None => view.finish(PluginState::Stopped),
+        }
+        if let Some(inner) = host.upgrade() {
+            super::PluginHost(inner).refresh_focus();
         }
     }
 
@@ -276,11 +280,13 @@ fn oversized_request_id(prefix: &[u8]) -> Option<RpcId> {
     id
 }
 
-// 同一桥接进程按到达顺序完成所有权变更，避免断连回收早于先前已发出的挂载。
+// 按到达顺序应用视口所有权和业务焦点变更，保证后续查询读到最新上报。
 fn ordered_surface_call(method: &str) -> bool {
     matches!(
         method,
-        "plugins.dispatch_action"
+        "app.set_view_context"
+            | "app.get_focus_context"
+            | "plugins.dispatch_action"
             | "plugins.set_slot_visible"
             | "plugins.webview_activate"
             | "plugins.release_surface"
@@ -657,6 +663,13 @@ pub(super) async fn dispatch_shared(
     }
 
     match method {
+        "app.set_view_context" | "app.get_focus_context" => {
+            let inner = ctx
+                .host
+                .upgrade()
+                .ok_or_else(|| RpcError::unavailable("宿主已退出"))?;
+            super::PluginHost(inner).focus_rpc(ctx, method, params)
+        }
         "webview.revoke_file_url" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]

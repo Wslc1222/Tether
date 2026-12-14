@@ -143,10 +143,7 @@ bindAction("copy", "action-feedback", async () => {
     "工作区": "workspace-count", "会话": "session-count", "执行器": "runner-count",
   };
   const text = Object.entries(fields).map(([label, id]) => `${label} · ${byId(id).textContent}`).join("\n");
-  await tether.invoke("app.copy_text", { text }).catch((error) => {
-    if (error.code !== "not_found") throw error;
-    return tether.invoke("app.clipboard_write", { text });
-  });
+  await tether.invoke("app.clipboard_write", { text });
   return "状态摘要已复制。";
 });
 

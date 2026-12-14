@@ -424,11 +424,20 @@ fn reference_links(source: &str) -> HashMap<String, Link> {
         .collect()
 }
 
+// 显式来源失效时，绝对路径仍可打开，但不能借用当前焦点的会话和工作区。
+#[derive(Clone)]
+pub(super) enum FileSource {
+    Focus,
+    Session(SharedString),
+    Unavailable,
+}
+
 impl TetherWindow {
     pub(super) fn markdown(
         message_id: &str,
         text: &str,
         workspace: Option<&std::path::Path>,
+        file_source: &FileSource,
         cx: &Context<Self>,
     ) -> Div {
         let palette = Palette::current(cx);
@@ -436,6 +445,7 @@ impl TetherWindow {
         let view = cx.weak_entity();
         let link_view = view.clone();
         let workspace = workspace.map(PathBuf::from);
+        let file_source = file_source.clone();
         let open_link =
             move |href: &SharedString, event: &ClickEvent, _: &mut Window, cx: &mut App| {
                 let activate = match event {
@@ -455,6 +465,7 @@ impl TetherWindow {
                             view.open_conversation_file(
                                 path,
                                 anchor,
+                                &file_source,
                                 |cx, path| cx.reveal_path(path),
                                 cx,
                             );
@@ -859,11 +870,21 @@ impl TetherWindow {
         &mut self,
         path: PathBuf,
         anchor: Option<String>,
+        file_source: &FileSource,
         fallback: fn(&mut App, &Path),
         cx: &mut Context<Self>,
     ) {
         if let Some(worker) = &self.plugins.worker {
-            let handled = worker.open_file(path.clone(), anchor);
+            let context = self.file_context(file_source);
+            let command = self.view == super::View::Command;
+            let owner = self.persistent_panel_owner().map(str::to_owned);
+            let handled = worker.open_file(path.clone(), anchor, context, move |handler| {
+                if !command || owner.as_deref().is_some_and(|id| id != handler) {
+                    tether_plugins::FilePresentation::Inspector
+                } else {
+                    tether_plugins::FilePresentation::Panel
+                }
+            });
             cx.spawn(async move |_, cx| {
                 if handled.await != Ok(true) {
                     cx.update(|cx| fallback(cx, &path));

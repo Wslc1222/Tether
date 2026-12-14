@@ -583,6 +583,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plugin_focus_survives_snapshot_refresh_and_clears_on_event() {
+        let mut snapshot = Snapshot::default();
+        let owner = json!({"id":"owner","enabled":true,"view_context":{"view":"plugin:owner","workspace_id":"w","session_id":"s","runner_ids":["local"]}});
+        let before = json!({"plugins":[owner]});
+        snapshot.apply_query("plugins.list", before.clone());
+        assert_eq!(snapshot.value(SnapshotMode::Compact)["plugins"][0], owner);
+        let mut next = owner.clone();
+        next["view_context"]["session_id"] = Value::Null;
+        let update = json!({"plugin_id":"owner","change":"view_context","plugin":next});
+        assert!(!snapshot.apply_event("plugins.changed", &update));
+        assert_eq!(snapshot.value(SnapshotMode::Full)["plugins"][0], next);
+        snapshot.apply_query("plugins.list", before);
+        snapshot.replay_query_event("plugins.changed", &update);
+        assert_eq!(snapshot.value(SnapshotMode::Compact)["plugins"][0], next);
+        let disabled = json!({"id":"owner","enabled":false,"view_context":null});
+        snapshot.apply_event(
+            "plugins.changed",
+            &json!({"plugin_id":"owner","change":"enabled","plugin":disabled}),
+        );
+        assert_eq!(
+            snapshot.value(SnapshotMode::Compact)["plugins"][0],
+            disabled
+        );
+    }
+
+    #[test]
     fn compact_keeps_active_sessions_and_limits_history_to_expanded_workspaces() {
         let mut snapshot = Snapshot::default();
         let mut sessions = Vec::new();

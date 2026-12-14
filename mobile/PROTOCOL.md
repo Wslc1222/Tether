@@ -284,8 +284,11 @@ Mac 插件为可重放事件分配连续递增的正整数 `seq`，转发给全�
 | `enabled`、`has_entry` | 布尔值 |
 | `state` | stopped、running 或 crashed |
 | `slots`、`entries`、`webview` | v3 槽位名数组、入口对象、WebView 入口对象或 null |
-| `right_panel_width`、`right_panel_scope`、`popover_scope`、`popover_size` | 可空像素宽度、两个可空的作用域数组及 sm、md、lg 之一 |
+| `view_context` | 当前插件主视图上报的 `{view,workspace_id,session_id,runner_ids}`，未上报、停用或停止时为 null。会话或工作区删除后相应 ID 随摘要更新清除。 |
+| `right_panel_width`、`popover_size` | 可空像素宽度及 sm、md、lg 之一。入口根据 entries 中的 placement、requires 与主视图的 context_actions 展示，主视图不借用指挥台的业务焦点。 |
 | `rail_badge`、`header_badges`、`status_items`、`session_tags` | 可空角标、按 action_id 索引的角标、状态项数组、按 session_id 索引的状态项 |
+
+顶栏和抽屉按同一规则筛选动作。主视图仅用自身 `view_context` 判断能力，外部工具须获 `context_actions` 接纳并满足全部 `requires`。抽屉保留独立导航入口，动作型入口仅派发首个匹配动作，无匹配则隐藏。系统入口不要求业务上下文。
 
 摘要不包含启动命令、设置值、密钥或日志。UiNode、槽位和状态项沿用 Tether v3 的声明式结构。
 
@@ -313,7 +316,7 @@ Mac 插件为可重放事件分配连续递增的正整数 `seq`，转发给全�
 
 | event | data | 投递与重放 |
 | --- | --- | --- |
-| `plugins.changed` | `{plugin_id,change,plugin}`，change 为 enabled、state、badge、status_items 或 session_tags，plugin 为完整摘要 | 更新快照并广播给所有已认证连接。与核心事件共享正整数 seq 和最近 2,000 条的重放缓冲，不改变会话 list_revision。 |
+| `plugins.changed` | `{plugin_id,change,plugin}`，change 为 enabled、state、badge、status_items、session_tags 或 view_context，plugin 为完整摘要 | 更新快照并广播给所有已认证连接。与核心事件共享正整数 seq 和最近 2,000 条的重放缓冲，不改变会话 list_revision。 |
 | `plugins.view_updated` | `{plugin_id,slot,root}` | 仅挂载该插件和槽位的连接，替换整棵树。 |
 | `plugins.view_patched` | `{plugin_id,slot,key,node}` | 仅挂载该插件和槽位的连接，按 key 替换节点。 |
 | `plugins.surface_event` | `{plugin_id,kind,params}` | 定向事件只发给对应代次的已认证连接，即使尚未挂载槽位。桥接剥离内部 surface_id。明确远端动作产生的 toast 只发给发起手机。未定向的 toast 和 command_tab 广播，其他未定向浮层按插件挂载转发。navigate 和 dialog 必须有明确的目标视口。 |

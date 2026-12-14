@@ -1102,7 +1102,14 @@ impl TetherWindow {
         .detach();
     }
 
-    fn set_view(&mut self, view: View, _window: &mut Window, cx: &mut Context<Self>) {
+    fn set_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_view(view, window, cx);
+        #[cfg(target_os = "macos")]
+        self.sync_plugin_webview(window);
+    }
+
+    // 标签缩回右栏时，等视图和右栏同时就位后再同步唯一的原生页面。
+    fn change_view(&mut self, view: View, _window: &mut Window, cx: &mut Context<Self>) {
         if view != self.view {
             self.close_plugin_modal(_window, cx);
         }
@@ -1110,16 +1117,11 @@ impl TetherWindow {
         if view == View::BrainWeb && self.view != View::BrainWeb {
             _window.blur(cx);
         }
-        if view != self.view
-            && self.plugins.popover.as_ref().is_some_and(|popover| {
-                !popover.docked || !self.plugins.popover_allowed(&popover.plugin_id, &view)
-            })
-        {
-            self.close_plugin_popover(cx);
-        }
         if view != self.view {
+            self.close_plugin_popover(cx);
             self.show_sessions_in_sidebar = false;
             self.workspace_group_edit = None;
+            self.plugins.inspector = None;
             self.set_plugin_panel_open(false, cx);
             self.plugins.panel_plugin = None;
         }
@@ -1128,8 +1130,6 @@ impl TetherWindow {
         }
         self.close_model_picker(_window, cx, false);
         self.view = view.clone();
-        #[cfg(target_os = "macos")]
-        self.sync_plugin_webview(_window);
         self.open_overlays.retain(|key| {
             matches!(
                 key.as_str(),
@@ -1189,13 +1189,13 @@ impl TetherWindow {
     }
 
     fn plugin_panel_visible(&self, _window: &Window) -> bool {
-        self.plugin_panel_open && self.plugins.right_panel_target(&self.view).is_some()
+        self.panel_open() && self.plugins.right_panel_target(&self.view).is_some()
     }
 
     fn show_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         let returning = view != self.view;
         if view == View::Command {
-            self.plugins.active_command_tab = None;
+            self.plugins.select_session_tab();
         }
         self.set_view(view.clone(), window, cx);
         if view == View::Command {
@@ -1329,7 +1329,7 @@ impl TetherWindow {
                     let panel = entry.target == RailTarget::RightPanel;
                     let active = if panel {
                         self.plugin_panel_visible(window)
-                            && self.plugins.panel_plugin.as_ref() == Some(id)
+                            && self.plugins.visible_panel_id() == Some(id.as_str())
                     } else {
                         matches!(&self.view, View::Plugin(current) if current == id)
                     };
@@ -1414,6 +1414,12 @@ impl TetherWindow {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !cx.has_active_drag() {
                             if let Some(id) = &panel_plugin {
+                                if matches!(&this.view,View::Plugin(owner) if owner != id) {
+                                    if this.plugins.right_panel_available(id) {
+                                        this.open_inspector(id.clone(), cx);
+                                    }
+                                    return;
+                                }
                                 if !this.plugins.right_panel_allowed(id, &this.view) {
                                     let destination = [View::Command, View::Plugin(id.clone())]
                                         .into_iter()
@@ -1544,6 +1550,12 @@ impl TetherWindow {
                             .on_scroll(|_, window, _| window.refresh())
                             .children(entries),
                     )
+                    .children(
+                        self.plugin_header_actions(
+                            tether_plugins::HeaderActionPlacement::System,
+                            cx,
+                        ),
+                    )
                     .child(settings),
             )
             .when(indicator_visible, |rail| {
@@ -1614,7 +1626,9 @@ impl TetherWindow {
                         })
                 })
             }))
-            .children(self.plugin_header_actions(cx))
+            .children(
+                self.plugin_header_actions(tether_plugins::HeaderActionPlacement::Context, cx),
+            )
             .children(session.map(|_| {
                 icon_button("terminal", AppIcon::SquareTerminal, "在系统终端打开")
                     .text_color(palette.text_secondary)
@@ -1679,7 +1693,7 @@ impl Render for TetherWindow {
         let showing_web = self.view == View::BrainWeb || self.plugin_webview_target().is_some();
         let show_panel = self.plugin_panel_visible(window);
         self.auto_open_plugin_popover(show_panel, window, cx);
-        if show_panel && self.plugins.panel_plugin.is_none() {
+        if show_panel && self.plugins.visible_panel_id().is_none() {
             self.plugins.panel_plugin = self
                 .plugins
                 .right_panel_target(&self.view)
@@ -1750,7 +1764,7 @@ impl Render for TetherWindow {
                 Some(card.mt(popover_margin_top).mr(px(12.)).mb(px(12.))),
                 None,
             ),
-            Some((false, card)) => (None, Some(deferred(card))),
+            Some((false, card)) => (None, Some(deferred(card).with_priority(2))),
             None => (None, None),
         };
         let palette = Palette::current(cx);
@@ -1761,6 +1775,7 @@ impl Render for TetherWindow {
                     move |view: &mut Self, position: Point<Pixels>, cx: &mut Context<Self>| {
                         if viewport.contains(&position)
                             && !view.open_overlays.contains("plugin-modal")
+                            && !view.open_overlays.contains("plugin-popover")
                             && !view.right_panel_menu_open()
                             && !view
                                 .plugins
@@ -1769,7 +1784,7 @@ impl Render for TetherWindow {
                                 .iter()
                                 .any(|bounds| bounds.contains(&position))
                         {
-                            view.set_plugin_panel_open(false, cx);
+                            view.dismiss_visible_panel(cx);
                         }
                     };
                 (

@@ -356,9 +356,13 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     })
     .await;
     assert!(bridge.take_calls().is_empty());
-    let list_json =
-        serde_json::to_value(&host.snapshot(TASK_BOARD).unwrap().views[&PluginSlot::MainView])
-            .unwrap();
+    let snapshot = host.snapshot(TASK_BOARD).unwrap();
+    assert!(!snapshot.manifest.entries.rail.unwrap().context_actions);
+    let context = snapshot.view_context.unwrap();
+    assert_eq!(context.workspace_id.as_ref(), Some(&workspace.id));
+    assert_eq!(context.session_id.as_ref(), Some(&session.id));
+    assert!(context.runner_ids.is_empty());
+    let list_json = serde_json::to_value(&snapshot.views[&PluginSlot::MainView]).unwrap();
     let selected = objects(&list_json)
         .find(|node| node["key"] == format!("selected-detail-{task_id}"))
         .unwrap();
@@ -969,6 +973,72 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
     let persisted: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
     assert_eq!(persisted["unread_count"], 0);
     assert_eq!(persisted["unread_task_ids"], json!([]));
+}
+
+#[test]
+fn task_board_focus_follows_visible_selection_and_workspace_filter() {
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join("tasks.json"),
+        json!({"schema_version":2,"tasks":[
+            {"id":"a","content":"关联会话","status":"todo","session_id":"s"},
+            {"id":"b","content":"跨工作区关联","status":"todo","workspace_id":"b","session_id":"s"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let workspace = |id| json!({"id":id,"name":id,"path":temp.path(),"access_mode":"read_only"});
+    let action = |id, payload| {
+        json!({"event":"ui.action","params":{
+            "action_id":id,"source":"slot","slot":"main_view","payload":payload
+        }})
+    };
+    let select = |id| action("select_task", json!({"task_id":id}));
+    let filter = |id| action("filter_workspace", json!({"value":id}));
+    let frames = run_task_board(
+        &[
+            task_board_init(
+                temp.path(),
+                json!([workspace("a"), workspace("b")]),
+                json!([{
+                    "id":"s","title":"会话","workspace_id":"a","runner_id":"codex","origin":{"type":"local"},
+                    "has_brain_prompt":false,"status":"running","unread":false,"created_at_ms":1,"updated_at_ms":1
+                }]),
+            ),
+            json!({"event":"ui.slot_state","params":{"slot":"main_view","visible":true}}),
+            action("set_view", json!({"value":"list"})),
+            select("b"),
+            select("b"),
+            select("a"),
+            select("a"),
+            filter("a"),
+            select("a"),
+            filter("b"),
+            filter("all"),
+            json!({"event":"core.session_deleted","params":{"session_id":"s"}}),
+            select("b"),
+            json!({"event":"core.workspace_changed","params":{"workspaces":[workspace("a")]}}),
+        ],
+        &validator,
+    );
+    let empty = json!({"workspace_id":null,"session_id":null,"runner_ids":[]});
+    let linked = json!({"workspace_id":"a","session_id":"s","runner_ids":[]});
+    let a = json!({"workspace_id":"a","session_id":null,"runner_ids":[]});
+    let b = json!({"workspace_id":"b","session_id":null,"runner_ids":[]});
+    let contexts: Vec<_> = frames
+        .iter()
+        .filter(|f| f["method"] == "app.set_view_context")
+        .map(|f| &f["params"])
+        .collect();
+    assert_eq!(
+        contexts,
+        [&empty, &b, &empty, &linked, &empty, &a, &linked, &b, &linked, &empty, &b, &empty]
+    );
 }
 
 #[test]

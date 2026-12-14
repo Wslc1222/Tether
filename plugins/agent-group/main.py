@@ -78,9 +78,9 @@ class AgentGroupPlugin:
         self.session_tags_dirty = False
         self.workspaces = {}
         self.runners = {}
-        self.accounts = {}
+        self.view_context = None
+        self.context_dirty = False
         self.popover_visible = False
-        self.popover_page = "filters"
         self.brains = {}
         self.active_workspace_id = None
         self.visible = False
@@ -154,7 +154,6 @@ class AgentGroupPlugin:
         self.sessions = {item["id"]: item for item in snapshot["sessions"]}
         self.workspaces = {item["id"]: item for item in snapshot["workspaces"]}
         self.runners = {item["id"]: item for item in snapshot["runners"]}
-        self.accounts = {item["runner_id"]: item for item in snapshot.get("accounts", [])}
         self.orchestrator = Orchestrator(self)
         groups = self.store.list_groups()
         if groups:
@@ -175,6 +174,37 @@ class AgentGroupPlugin:
         self.orchestrator.initialize()
         self.sync_session_tags()
         self.group_changed()
+        self.sync_view_context(*self.selected_group())
+
+    def selected_group(self):
+        group = self.store.get_group(self.group_id, self.topic_id) if self.group_id else None
+        members = self.store.list_members(self.group_id, topic_id=self.topic_id) if group else []
+        return group, members
+
+    def sync_view_context(self, group, members):
+        self.context_dirty = False
+        workspace_id = group["workspace_id"] if group and group["workspace_id"] in self.workspaces else None
+        runner_ids = list(dict.fromkeys(member["runner_id"] for member in members))
+        session_id = None
+        # 主线仍是群聊。只有单成员或具体并发槽位才对应一个确定的话题会话。
+        if self.member_filter:
+            member_id, slot = self.member_filter
+            member = next((m for m in members if m["id"] == member_id), None)
+            if not member or (slot is not None and (
+                member["max_concurrency"] == 1 or slot > member["max_concurrency"]
+            )):
+                self.view_mode = "all"
+                self.member_filter = None
+                self._reset_main_page()
+            elif workspace_id and (slot is not None or member["max_concurrency"] == 1):
+                execution = member if slot is None else self.store.get_execution(member_id, slot, topic_id=self.topic_id)
+                session = self.sessions.get(execution["session_id"]) if execution else None
+                if session and session.get("workspace_id") == workspace_id:
+                    session_id = session["id"]
+        context = {"workspace_id": workspace_id, "session_id": session_id, "runner_ids": runner_ids}
+        if context != self.view_context:
+            self.view_context = context
+            self.rpc("app.set_view_context", context)
 
     def update_settings(self, values):
         self.settings.update((key, values[key]) for key in DEFAULT_SETTINGS.keys() & values.keys())
@@ -183,9 +213,8 @@ class AgentGroupPlugin:
         # 侧栏也反映未读和后台接力状态。
         self.needs_render = True
         if group_id is None or group_id == self.group_id:
-            self.dirty_slots.update(("main_view", "main_header", "right_panel"))
-            if self.popover_page == "filters":
-                self.dirty_slots.add("popover")
+            self.context_dirty = True
+            self.dirty_slots.update(("main_view", "main_header", "right_panel", "popover"))
 
     def message_changed(self, group_id, message_id):
         if self.visible and group_id == self.group_id and message_id in self.displayed:
@@ -334,8 +363,6 @@ class AgentGroupPlugin:
             while len(self.main_pages) > RECENT_MAIN_PAGES:
                 self.main_pages.popitem(last=False)
             if group_id != self.group_id:
-                self.popover_page = "filters"
-                self.dirty_slots.add("popover")
                 self.panel_tab = "members"
                 self.panel_member_form = None
                 self.panel_group_settings = {}
@@ -423,15 +450,14 @@ class AgentGroupPlugin:
             "model": session.get("model"),
         }
 
-    def render_views(self, sidebar):
+    def render_views(self, sidebar, selection):
         main_visible = self.visible and "main_view" in self.dirty_slots
         header_visible = self.slot_visibility.get("main_header", self.visible) and "main_header" in self.dirty_slots
         panel_visible = self.right_panel_visible and "right_panel" in self.dirty_slots
         popover_visible = self.popover_visible and "popover" in self.dirty_slots
-        show_filters = popover_visible and self.popover_page == "filters"
-        group = self.store.get_group(self.group_id, self.topic_id) if self.group_id and (
-            main_visible or header_visible or panel_visible or popover_visible
-        ) else None
+        group, members = None, []
+        if main_visible or header_visible or panel_visible or popover_visible:
+            group, members = selection or self.selected_group()
         topics, topic_states, active_ids = [], {}, set()
         if sidebar or header_visible:
             groups = self.store.list_groups() if sidebar else ([group] if group else [])
@@ -445,11 +471,9 @@ class AgentGroupPlugin:
                         topic_states[topic["id"]] = tone
                 if item["id"] == self.group_id:
                     topics = item_topics
-        members, executions, member_states = [], [], {}
+        executions, member_states = [], {}
         topic_id = self.topic_id
         if group:
-            members = self.store.list_members(self.group_id, topic_id=topic_id)
-        if group and (main_visible or header_visible or panel_visible or show_filters):
             executions = self.orchestrator.group_executions(self.group_id, members, topic_id=topic_id)
             member_states = {
                 execution_key(member["id"], member.get("instance_slot")): {
@@ -459,10 +483,10 @@ class AgentGroupPlugin:
             }
         queue_items = []
         queued_keys = set()
-        if main_visible or show_filters:
+        if main_visible or popover_visible:
             for member in members:
                 for entry in self.orchestrator.queued_for_member(self.group_id, member["id"], topic_id=topic_id):
-                    if show_filters:
+                    if popover_visible:
                         queued_keys.add(execution_key(member["id"], entry["instance_slot"]))
                     if main_visible:
                         trigger = self.store.get_message(entry["trigger_msg_id"]) if entry["trigger_msg_id"] else None
@@ -470,16 +494,6 @@ class AgentGroupPlugin:
 
         if main_visible and group:
             members_by_id = {member["id"]: member for member in members}
-            if self.member_filter:
-                member_id, slot = self.member_filter
-                member = members_by_id.get(member_id)
-                if not member or (slot is not None and (
-                    member["max_concurrency"] == 1 or slot > member["max_concurrency"]
-                )):
-                    self.view_mode = "all"
-                    self.member_filter = None
-                    self._reset_main_page()
-
             message_filter = None
             hidden_replies = 0
             if self.view_mode == "main":
@@ -618,13 +632,10 @@ class AgentGroupPlugin:
             self.send_render("ui.render", {"slot": "right_panel", "root": panel})
             self.dirty_slots.remove("right_panel")
         if popover_visible:
-            if show_filters:
-                latest = self.store.latest_track_messages(self.group_id, topic_id=topic_id) if group else {}
-                root = ui.build_filter_popover(
-                    group, members, member_states, queued_keys, latest, self.view_mode, self.member_filter,
-                )
-            else:
-                root = ui.build_quota_popover(members, self.runners, self.accounts)
+            latest = self.store.latest_track_messages(self.group_id, topic_id=topic_id) if group else {}
+            root = ui.build_filter_popover(
+                group, members, member_states, queued_keys, latest, self.view_mode, self.member_filter,
+            )
             self.send_render("ui.render", {"slot": "popover", "root": root})
             self.dirty_slots.remove("popover")
         if sidebar and self.modal_kind == "templates":
@@ -703,6 +714,10 @@ class AgentGroupPlugin:
         self.rpc(method, params, rendered)
 
     def flush_render(self):
+        # 切换焦点无需等待前一批渲染回执。本轮渲染复用同一份成员快照。
+        selection = self.selected_group() if self.context_dirty else None
+        if selection:
+            self.sync_view_context(*selection)
         if self.session_tags_dirty:
             self.sync_session_tags()
         if self.render_requests:
@@ -718,7 +733,7 @@ class AgentGroupPlugin:
             if refresh_main:
                 self.patch_ids.clear()
                 self.composer_actions_dirty = False
-            self.render_views(sidebar)
+            self.render_views(sidebar, selection)
         if self.render_requests or not self.visible:
             return
         if self.composer_actions_dirty:
@@ -1006,8 +1021,6 @@ class AgentGroupPlugin:
         else:
             member = self.store.add_member(group_id, **changes)
             changed_fields = sorted(changes)
-        if group_id == self.group_id:
-            self.dirty_slots.add("popover")
         self.sync_session_tags()
         self.group_changed(group_id)
         return {
@@ -1111,21 +1124,10 @@ class AgentGroupPlugin:
         action = params["action_id"]
         slot = params.get("slot")
         payload = params.get("payload") or {}
-        if action == "toggle_quota_popover":
-            self.notify("ui.set_popover", open=not self.popover_visible, action_id="quota_summary")
-        elif action == "quota_summary":
+        if action == "toggle_view_options":
+            self.notify("ui.set_popover", open=not self.popover_visible, action_id="view_options")
+        elif action == "view_options":
             self.dirty_slots.add("popover")
-        elif action in ("quota_page_prev", "quota_page_next"):
-            self.popover_page = "quota" if self.popover_page == "filters" else "filters"
-            self.dirty_slots.add("popover")
-        elif action == "refresh_quota":
-            runner_ids = [runner_id for runner_id, runner in self.runners.items() if runner.get("available")]
-            if runner_ids:
-                for runner_id in runner_ids:
-                    self.notify("core.refresh_account", runner_id=runner_id)
-                self.toast("已请求刷新额度")
-            else:
-                self.toast("暂无可刷新额度的执行器", "warning")
         elif action == "new_group":
             self.new_group()
         elif action in ("select_group", "open_group"):
@@ -1136,6 +1138,7 @@ class AgentGroupPlugin:
                     self.store.reopen_topic(group["id"], topic_id)
                 self.select_group(group["id"], topic_id)
                 if action == "open_group":
+                    self.sync_view_context(*self.selected_group())
                     self.rpc("app.navigate", {"view": "plugin:agent-group"})
         elif action == "open_session":
             self.open_session(payload["session_id"])
@@ -1300,8 +1303,6 @@ class AgentGroupPlugin:
                             ):
                                 raise ValueError("该成员已移除，或仍有会话在运行或等待处理")
                             self.store.remove_member(member["id"])
-                            if group_id == self.group_id:
-                                self.dirty_slots.add("popover")
                             self.orchestrator.member_changed(member["id"], group_id)
                             self.sync_session_tags()
                             self.group_changed(group_id)
@@ -1504,8 +1505,6 @@ class AgentGroupPlugin:
                         self.dirty_slots.add("right_panel")
                 elif params["slot"] == "popover" and self.popover_visible != params["visible"]:
                     self.popover_visible = params["visible"]
-                    if self.popover_visible:
-                        self.popover_page = "filters"
                     self.dirty_slots.update(("main_header", "popover"))
                 elif params["slot"] == "modal" and not params["visible"]:
                     self.reset_modal()
@@ -1519,13 +1518,7 @@ class AgentGroupPlugin:
                 self.group_changed()
             elif event == "core.runners_updated":
                 self.runners = {item["id"]: item for item in params["runners"]}
-                self.dirty_slots.add("popover")
                 self.group_changed()
-            elif event == "core.account_updated":
-                account = params["account"]
-                self.accounts[account["runner_id"]] = account
-                if self.popover_page == "quota":
-                    self.dirty_slots.add("popover")
             elif event and event.startswith("core."):
                 if event == "core.session_updated":
                     session = params["session"]

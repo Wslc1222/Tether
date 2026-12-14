@@ -8,8 +8,8 @@ use crate::{
 use gpui_kit::base::FocusTrapElement;
 use serde::Deserialize;
 use tether_plugins::{
-    ui::SetPopoverParams, DialogSpec, PluginAppState, PluginMotionMode, PluginTheme, RpcError,
-    SetModalParams, SetRightPanelParams, SettingKind,
+    ui::SetPopoverParams, DialogSpec, PluginAppState, PluginMotionMode, PluginTheme,
+    RightPanelRole, RpcError, SetModalParams, SetRightPanelParams, SettingKind,
 };
 use tokio::sync::oneshot;
 
@@ -186,8 +186,11 @@ impl TetherWindow {
                     state["right_panel"] = json!({
                         "open": self.plugin_panel_visible(window),
                         "mode": self.effective_right_panel_mode(window),
-                        "plugin_id": self.plugins.panel_plugin,
+                        "plugin_id": self.plugins.visible_panel_id(),
                     });
+                    if self.plugins.inspector.is_some() {
+                        state["right_panel"]["role"] = json!("inspector");
+                    }
                     state["popover"] = json!(self.plugins.popover.as_ref().map(|popover| {
                         json!({
                             "plugin_id": popover.plugin_id,
@@ -334,7 +337,8 @@ impl TetherWindow {
                     let params = tether_plugins::SetCommandTabParams::deserialize(&params)
                         .map_err(|error| RpcError::invalid_params(error.to_string()))?;
                     if params.open {
-                        let tab = CommandTab {
+                        let mut tab = CommandTab {
+                            return_view: None,
                             plugin_id: plugin.clone(),
                             title: params
                                 .title
@@ -353,6 +357,9 @@ impl TetherWindow {
                             .iter_mut()
                             .find(|item| item.plugin_id == plugin)
                         {
+                            if params.focus == Some(false) {
+                                tab.return_view = old.return_view.take();
+                            }
                             *old = tab;
                         } else {
                             self.plugins.command_tabs.push(tab);
@@ -369,13 +376,41 @@ impl TetherWindow {
                     if !params.is_object() {
                         return Err(RpcError::invalid_params("右侧面板参数必须为对象"));
                     }
-                    let SetRightPanelParams { open, .. } =
+                    let SetRightPanelParams { open, role, .. } =
                         SetRightPanelParams::deserialize(&params)
                             .map_err(|error| RpcError::invalid_params(error.to_string()))?;
-                    // 子进程路由已按调用方清单校验 right_panel 槽位。
+                    let owns_inspector = self.plugins.inspector.as_ref() == Some(&plugin);
+                    if open
+                        && (!self.plugins.right_panel_available(&plugin)
+                            || self.view == View::BrainWeb)
+                    {
+                        return Err(RpcError::unavailable("插件右栏在当前视图不可用"));
+                    }
                     if open {
+                        if let Some(destination) = self.take_tab_return_view(&plugin) {
+                            self.plugins.active_command_tab = None;
+                            self.change_view(destination, window, cx);
+                        }
+                    }
+                    let inspector = if open {
+                        role == Some(RightPanelRole::Inspector)
+                            || matches!(&self.view,View::Plugin(id) if id != &plugin)
+                    } else {
+                        role.map_or(owns_inspector, |role| role == RightPanelRole::Inspector)
+                    };
+                    if open && inspector {
+                        self.open_inspector(plugin, cx);
+                    } else if inspector {
+                        if owns_inspector {
+                            self.dismiss_visible_panel(cx);
+                        }
+                    } else if open {
                         if !self.plugins.right_panel_allowed(&plugin, &self.view) {
                             return Err(RpcError::unavailable("插件右侧面板在当前视图不可用"));
+                        }
+                        if owns_inspector || self.persistent_panel_owner() == Some(plugin.as_str())
+                        {
+                            self.plugins.inspector = None;
                         }
                         self.plugins.panel_plugin = Some(plugin);
                         self.set_plugin_panel_open(true, cx);
@@ -539,7 +574,7 @@ impl TetherWindow {
         }) && self.dismiss_plugin_popover(cx))
             || (self.open_overlays.contains("plugin-right-panel")
                 && !self.right_panel_menu_open()
-                && self.set_plugin_panel_open(false, cx))
+                && self.dismiss_visible_panel(cx))
     }
 
     pub(in crate::ui) fn finish_plugin_dialog(

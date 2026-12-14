@@ -421,7 +421,13 @@ impl PluginRenderer<'_, '_> {
             .as_deref()
             .and_then(|url| url.strip_prefix("data:")?.split_once(";base64,"))
             .or_else(|| media_type.as_deref().zip(data_base64.as_deref()));
-        let path = path.as_ref().map(PathBuf::from);
+        let path = path.as_ref().map(PathBuf::from).and_then(|path| {
+            if path.is_absolute() {
+                Some(path)
+            } else {
+                self.markdown_workspace.map(|root| root.join(path))
+            }
+        });
         let name: SharedString = alt
             .clone()
             .or_else(|| {
@@ -485,15 +491,22 @@ impl PluginRenderer<'_, '_> {
             .overflow_hidden()
             .when_some(path, |el, path| {
                 let tip = name.clone();
+                let file_source = self.file_source.clone();
                 el.cursor_pointer()
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .role(Role::Button)
                     .aria_label(format!("打开图片 {name}"))
                     .map(|el| self.slot.clickable(el))
-                    .on_click(move |_, _, cx| {
+                    .on_click(self.cx.listener(move |view, _, _, cx| {
                         cx.stop_propagation();
-                        cx.open_with_system(&path);
-                    })
+                        view.open_conversation_file(
+                            path.clone(),
+                            None,
+                            &file_source,
+                            |cx, path| cx.open_with_system(path),
+                            cx,
+                        );
+                    }))
             })
             .child(match source {
                 Some(source) => img(source)

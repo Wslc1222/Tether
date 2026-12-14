@@ -3,9 +3,9 @@ name = "用量面板"
 version = "3.0.0"
 protocol_version = 3
 entry = "python3 main.py"
-description = "显示当前会话的上下文占用、缓存命中率、轮次性能与执行器套餐额度。"
+description = "显示当前会话的上下文占用、缓存命中率、轮次性能及当前视图相关的执行器套餐额度。"
 icon = "gauge"
-subscribe = ["sessions", "usage", "runners", "accounts"]
+subscribe = ["sessions", "usage", "runners", "accounts", "focus"]
 slots = ["popover"]
 popover_size = "md"
 
@@ -17,6 +17,7 @@ id = "usage_summary"
 icon = "gauge"
 label = "用量面板"
 mode = "popover"
+requires = ["runners"]
 
 [[settings]]
 key = "warn_context_percent"

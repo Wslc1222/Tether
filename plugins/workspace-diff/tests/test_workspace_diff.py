@@ -146,6 +146,12 @@ class WorkspaceDiffTests(unittest.TestCase):
                        {"id": "one", "name": "测试", "path": str(self.root)},
                        {"id": "two", "name": "子目录", "path": str(self.root / "src")},
                    ]})
+        request = self.frames.pop()
+        self.assertEqual(request["method"], "app.get_focus_context")
+        self.assertEqual(request["params"], {})
+        self.plugin.handle({"id": request["id"], "ok": True, "result": {
+            "view": "command", "workspace_id": "one", "session_id": None, "runner_ids": [],
+        }})
         if slot:
             self.event("ui.slot_state", slot=slot, visible=True)
 
@@ -221,7 +227,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertFalse(self.plugin.dirty)
         self.assertEqual(self.plugin.changes[0].additions, 2)
         self.event("ui.action", action_id="diff.change", payload=self.editor_payload(dirty=False))
-        self.event("app.changed", app={"active_workspace_id": "two"})
+        self.event("app.focus_changed", view="command", workspace_id="two")
         self.assertEqual(self.nodes("diff_editor")[0]["path"], "new")
 
     def test_process_toggle_and_non_git_empty_state(self):
@@ -230,6 +236,7 @@ class WorkspaceDiffTests(unittest.TestCase):
                 "protocol_version": 3, "app": {"active_workspace_id": "test"},
                 "snapshot": {"workspaces": [{"id": "test", "path": str(self.base)}]},
             }},
+            {"id": "focus", "ok": True, "result": {"view": "command", "workspace_id": "test"}},
             {"event": "ui.action", "params": {"source": "header_action", "slot": None, "action_id": "toggle_diff"}},
             {"id": 1, "ok": True, "result": {"right_panel": {"open": False}, "command_tabs": []}},
             {"event": "ui.slot_state", "params": {"slot": PANEL, "visible": True}},
@@ -244,7 +251,8 @@ class WorkspaceDiffTests(unittest.TestCase):
             input="".join(json.dumps(f) + "\n" for f in frames), text=True,
             stdout=subprocess.PIPE, check=True, timeout=5,
         )
-        request, rendered, opened, _, closed = map(json.loads, result.stdout.splitlines())
+        focus, request, rendered, opened, _, closed = map(json.loads, result.stdout.splitlines())
+        self.assertEqual(focus, {"id": "focus", "method": "app.get_focus_context", "params": {}})
         self.assertEqual(request["method"], "app.get_state")
         self.assertEqual(rendered["params"]["slot"], PANEL)
         self.assertEqual(opened, {"event": "ui.set_right_panel", "params": {"open": True}})
@@ -364,7 +372,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("ui.action", action_id="diff.select", payload={"path": "src/new"})
         self.assertEqual(self.frames[-1]["params"]["message"], "请先按 ⌘S 保存当前文件")
         self.assertEqual(self.plugin.preview.path, "a")
-        self.event("app.changed", app={"active_workspace_id": "two"})
+        self.event("app.focus_changed", view="command", workspace_id="two")
         self.assertEqual(self.plugin.revision, editor["revision"])
         self.assertEqual(self.plugin.hint, "请先按 ⌘S 保存当前文件")
 
@@ -405,7 +413,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         first = self.editor_payload()
         other = self.root / "src/a"
         other.write_text("workspace two")
-        self.event("app.changed", app={"active_workspace_id": "two"})
+        self.event("app.focus_changed", view="command", workspace_id="two")
         second = self.editor_payload()
         self.assertEqual(first["path"], second["path"])
         self.assertEqual(second["workspace_id"], "two")
@@ -434,7 +442,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.start_plugin()
         original = self.editor_payload()
         self.event("ui.action", action_id="diff.change", payload=dict(original, dirty=True))
-        self.event("app.changed", app={"active_workspace_id": "two"})
+        self.event("app.focus_changed", view="command", workspace_id="two")
         self.assertEqual(self.plugin.pending_workspace_id, "two")
         self.assertEqual(self.plugin.loaded_workspace_id, "one")
         self.event("ui.action", action_id="diff.change", payload=dict(original, dirty=False))
@@ -450,7 +458,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.start_plugin()
         original = self.editor_payload()
         self.event("ui.action", action_id="diff.change", payload=dict(original, dirty=True))
-        self.event("app.changed", app={"active_workspace_id": "two"})
+        self.event("app.focus_changed", view="command", workspace_id="two")
         self.event("ui.action", action_id="diff.save", payload=dict(original, content="saved"))
         saved = self.editor_payload()
         self.assertEqual(self.nodes("diff_editor")[0]["sync_mode"], "save_ack")
@@ -472,7 +480,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.start_plugin()
         original = self.editor_payload()
         self.event("ui.action", action_id="diff.change", payload=dict(original, dirty=True))
-        self.event("app.changed", app={"active_workspace_id": "two"})
+        self.event("app.focus_changed", view="command", workspace_id="two")
         self.assertEqual(self.plugin.pending_workspace_id, "two")
         self.event("ui.action", action_id="diff.save", payload=dict(original, content="first"))
         first = self.editor_payload()
@@ -534,13 +542,14 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertEqual(change, Change("ignored", "M", 2, 1))
         self.assertEqual(repo.preview(change).original, "old\nunchanged\n")
 
-    def test_single_header_opens_command_popover(self):
+    def test_single_workspace_header_opens_popover(self):
         manifest = (Path(__file__).resolve().parents[1] / "plugin.toml").read_text()
         # Python 3.9 不自带 tomllib，完整清单解析与 Schema 校验由 tether-plugins 执行。
         config, header = manifest.split("[[entries.header_actions]]")
         self.assertIn('slots = ["popover", "right_panel", "command_tab"]', config)
         self.assertIn('popover_size = "md"', config)
-        self.assertIn('popover_scope = ["command"]', config)
+        self.assertIn('"focus"', config)
+        self.assertIn('requires = ["workspace"]', header)
         self.assertIn('mode = "popover"', header)
         self.assertIn('icon = "file-diff"', header)
         self.assertIn('label = "工作区 Diff"', header)
@@ -557,6 +566,137 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertTrue(self.nodes("scroll")[0]["max_height"] > 0)
         self.assertTrue({"右侧面板", "放大标签"} <= {b["label"] for b in self.nodes("button")})
 
+    def check_group_tab(self, expand_action):
+        group = self.base / "group"
+        group.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=group, check=True)
+        command_file = self.root / "shared.txt"
+        group_file = group / "shared.txt"
+        command_file.write_text("command A")
+        group_file.write_text("group B")
+        self.frames = []
+        emitter = patch("main.emit", self.frames.append)
+        emitter.start()
+        self.addCleanup(emitter.stop)
+        self.plugin = WorkspaceDiff()
+        workspaces = [dict(id="a", path=str(self.root)), dict(id="b", path=str(group))]
+        self.event("host.init", protocol_version=3, app={"active_workspace_id": "a"},
+                   snapshot={"workspaces": workspaces})
+        self.event("app.focus_changed", view="plugin:owner", workspace_id="b")
+        self.plugin.handle({"id": "focus", "ok": True, "result": {"view": "command", "workspace_id": "a"}})
+        self.event("ui.slot_state", slot=POPOVER, visible=True)
+        if expand_action == "diff.expand":
+            self.event("ui.action", action_id="overview.panel")
+            self.assertEqual(self.frames[-1]["params"], {"open": True, "role": "inspector"})
+            self.event("ui.slot_state", slot=PANEL, visible=True)
+        self.event("ui.action", action_id=expand_action)
+        self.event("ui.slot_state", slot=POPOVER, visible=False)
+        self.event("ui.slot_state", slot=PANEL, visible=False)
+        self.event("app.focus_changed", view="command", workspace_id="a")
+        self.event("ui.slot_state", slot=TAB, visible=True)
+        for action in (None, "diff.refresh"):
+            if action:
+                self.event("ui.action", action_id=action)
+            editor, = self.nodes("diff_editor")
+            self.assertEqual(editor["modified"], "group B")
+            self.assertEqual(editor["payload"]["workspace_id"], "b")
+            self.assertEqual(editor["path"], "shared.txt")
+        original = self.editor_payload()
+        self.event("ui.action", action_id="diff.change", payload=dict(original, dirty=True))
+        self.event("ui.action", action_id="diff.save", payload=dict(original, content="saved B"))
+        saved = self.editor_payload(dirty=False)
+        if expand_action == "diff.expand":
+            self.event("ui.action", action_id="diff.change", payload=saved)
+        self.assertEqual(group_file.read_text(), "saved B")
+        self.assertEqual(command_file.read_text(), "command A")
+        self.assertEqual(self.plugin.loaded_workspace_id, "b")
+        self.event("ui.action", action_id="diff.panel")
+        self.assertEqual(self.frames[-1]["params"], {"open": True, "role": "inspector"})
+        self.assertEqual(self.editor_payload()["workspace_id"], "b")
+        self.event("ui.slot_state", slot=TAB, visible=False)
+        self.event("ui.slot_state", slot=PANEL, visible=True)
+        if expand_action == "overview.tab":
+            self.event("ui.action", action_id="diff.change", payload=saved)
+            self.assertFalse(self.plugin.draft_protected)
+            self.assertEqual(self.editor_payload()["workspace_id"], "b")
+        self.event("app.focus_changed", view="plugin:owner", workspace_id="b")
+        self.assertEqual(self.nodes("diff_editor")[0]["modified"], "saved B")
+        self.event("app.focus_changed", view="plugin:owner", workspace_id="a")
+        self.assertEqual(self.nodes("diff_editor")[0]["modified"], "command A")
+
+    def test_group_inspector_expands_and_saves_in_source_repository(self):
+        self.check_group_tab("diff.expand")
+
+    def test_group_overview_expands_and_saves_in_source_repository(self):
+        self.check_group_tab("overview.tab")
+
+    def test_bound_tab_rejects_workspace_relocation_and_releases_on_close(self):
+        self.start_plugin()
+        self.event("ui.action", action_id="diff.expand")
+        self.event("ui.slot_state", slot=TAB, visible=True)
+        self.event("app.focus_changed", view="command", workspace_id="two")
+        original = self.editor_payload()
+        self.event("ui.action", action_id="diff.change", payload=dict(original, dirty=True))
+        self.event("core.workspace_changed", workspaces=[
+            dict(id="one", path=str(self.root / "src")), self.plugin.workspaces["two"],
+        ])
+        self.event("ui.action", action_id="diff.save", payload=dict(original, content="blocked"))
+        self.assertEqual(self.frames[-1]["params"]["tone"], "warning")
+        self.assertEqual((self.root / "a").read_text(), "modified")
+        self.assertFalse((self.root / "src/a").exists())
+        self.event("ui.slot_state", slot=TAB, visible=False)
+        self.event("ui.action", action_id="diff.change", payload=dict(original, dirty=False))
+        self.event("ui.slot_state", slot=POPOVER, visible=True)
+        self.assertEqual(self.plugin.loaded_workspace_id, "two")
+
+    def test_focus_controls_overview_and_panel_independently_of_command(self):
+        self.start_plugin(POPOVER)
+        self.event("app.focus_changed", view="plugin:agent-group", workspace_id="two")
+        self.plugin.refresh()
+        self.event("app.changed", app={"active_workspace_id": "one"})
+        self.assertEqual(self.plugin.loaded_workspace_id, "two")
+        self.assertEqual([item.path for item in self.plugin.changes], ["new"])
+        self.assertIn("临时检视", [b["label"] for b in self.nodes("button")])
+        self.event("ui.action", slot=POPOVER, action_id="overview.select", payload={"path": "new"})
+        self.assertEqual(self.frames[-1], {"event": "ui.set_right_panel",
+                                          "params": {"open": True, "role": "inspector"}})
+        self.assertEqual(self.editor_payload()["workspace_id"], "two")
+        self.event("app.focus_changed", view="settings", workspace_id=None)
+        self.assertIsNone(self.plugin.workspace)
+        self.assertFalse(self.plugin.changes)
+        self.assertFalse(self.nodes("diff_editor"))
+
+    def test_removed_draft_workspace_cannot_be_written_or_overwritten(self):
+        self.start_plugin()
+        original = self.editor_payload()
+        self.event("ui.action", action_id="diff.change", payload=dict(original, dirty=True))
+        (self.root / "a").write_text("external")
+        self.event("ui.action", action_id="diff.save", payload=dict(original, content="draft"))
+        self.assertEqual(self.plugin.pending_conflict_content, "draft")
+        self.event("app.focus_changed", view="plugin:owner", workspace_id="two")
+        self.event("core.workspace_changed", workspaces=[self.plugin.workspaces["two"]])
+        for action in ("diff.save", "diff.overwrite"):
+            self.event("ui.action", action_id=action, payload=dict(original, content="blocked"))
+            self.assertEqual(self.frames[-1]["params"]["tone"], "warning")
+            self.assertTrue(self.plugin.draft_protected)
+            self.assertEqual(self.plugin.pending_workspace_id, "two")
+            self.assertEqual((self.root / "a").read_text(), "external")
+
+    def test_focus_without_workspace_waits_for_clean_ack(self):
+        self.start_plugin()
+        original = self.editor_payload()
+        self.event("ui.action", action_id="diff.change", payload=dict(original, dirty=True))
+        self.event("app.focus_changed", view="plugin:agent-group", workspace_id="two")
+        self.assertEqual(self.plugin.pending_workspace_id, "two")
+        self.event("app.focus_changed", view="plugin:agent-group", workspace_id=None)
+        self.assertEqual(self.editor_payload(), original)
+        self.event("ui.action", action_id="diff.save", payload=dict(original, content="keep"))
+        self.assertEqual(self.plugin.loaded_workspace_id, "one")
+        self.event("ui.action", action_id="diff.change", payload=self.editor_payload(dirty=False))
+        self.assertIsNone(self.plugin.workspace)
+        self.assertFalse(self.nodes("diff_editor"))
+        self.assertEqual((self.root / "a").read_text(), "keep")
+
     def test_popover_refresh_empty_states_and_session_debounce(self):
         self.start_plugin(POPOVER)
         (self.root / "a").write_text("original")
@@ -572,7 +712,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         (self.root / "src/new").write_text("a\nb\nc\n")
         self.event("ui.action", action_id="overview.refresh")
         self.assertIn("+3", [n["value"] for n in self.nodes("text")])
-        self.event("app.changed", app={"active_workspace_id": "two"})
+        self.event("app.focus_changed", view="command", workspace_id="two")
         self.assertIsNotNone(self.plugin.refresh_at)
         self.plugin.refresh()
         self.assertIn("子目录", [n["value"] for n in self.nodes("text")])
@@ -620,7 +760,7 @@ class WorkspaceDiffTests(unittest.TestCase):
             self.assertTrue(self.plugin.dirty)
         self.event("ui.slot_state", slot=POPOVER, visible=True)
         self.assertEqual(self.plugin.slot, TAB)
-        self.event("app.changed", app={"active_workspace_id": "two"})
+        self.event("app.focus_changed", view="command", workspace_id="two")
         card = next(f["params"]["root"] for f in reversed(self.frames)
                     if f["params"].get("slot") == POPOVER)
         self.assertIn("原工作区有未保存草稿", [n.get("label") for n in walk(card)])

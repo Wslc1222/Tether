@@ -18,7 +18,7 @@ use tether_plugins::{
     BridgeFuture, DialogSpec, HostBridge, MainLayout, ModalSize, PluginAppState, PluginHost,
     PluginSlot,
     PluginSlot::{LeftSidebar, MainHeader, MainView, Modal, Popover, RightPanel},
-    PluginState, RightPanelScope, RpcFrame, SetModalParams, SetRightPanelParams, UiNode,
+    PluginState, RpcFrame, SetModalParams, SetRightPanelParams, UiNode,
 };
 use tokio::{
     sync::{mpsc, oneshot, Notify},
@@ -82,7 +82,7 @@ impl HostBridge for AppBridge {
             }
             "ui.set_popover" => {
                 let params: SetPopoverParams = serde_json::from_value(params).unwrap();
-                assert_eq!(params.action_id.as_deref(), Some("quota_summary"));
+                assert_eq!(params.action_id.as_deref(), Some("view_options"));
                 self.host
                     .get()
                     .unwrap()
@@ -316,13 +316,16 @@ impl AgentGroup {
             discovered.discovery_issues()
         );
         let original = discovered.snapshot(PLUGIN).expect("发现 agent-group 清单");
-        assert_eq!(
-            original.manifest.right_panel_scope.as_deref(),
-            Some(&[RightPanelScope::OwnMainView][..]),
-        );
         let rail = original.manifest.entries.rail.unwrap();
         assert_eq!(rail.main_layout, Some(MainLayout::Fixed));
         assert_eq!(rail.hide_host_header, Some(true));
+        assert!(rail.context_actions);
+        let actions = &original.manifest.entries.header_actions;
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].id, "view_options");
+        assert_eq!(actions[0].icon, "layers");
+        assert!(actions[0].requires.is_empty());
+        assert!(!original.manifest.subscribe.iter().any(|s| s == "accounts"));
         assert!(original.manifest.slots.contains(&RightPanel));
         assert!(original.manifest.slots.contains(&Modal));
 
@@ -558,7 +561,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
     }
 
     async fn open_filters(&self) -> Value {
-        self.click_from("toggle_quota_popover", MainHeader, None)
+        self.click_from("toggle_view_options", MainHeader, None)
             .await;
         self.wait_view(Popover, |view| has_text(view, "视图筛选"))
             .await
@@ -763,6 +766,11 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             assert!(member["session_id"].is_null());
         }
         assert!(self.runtime.list_sessions().unwrap().is_empty());
+        assert_eq!(
+            json!(self.host.snapshot(PLUGIN).unwrap().view_context),
+            json!({"view":"plugin:agent-group","workspace_id":self.workspace_id,"session_id":null,
+                   "runner_ids":[RUNNER,ALT_RUNNER]})
+        );
         group_id
     }
 
@@ -882,9 +890,9 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
                             && button["icon_only"] == true
                             && (button["label"].as_str().is_none_or(str::is_empty)
                                 || (button["tooltip"] != button["label"]
-                                    && !(button["action_id"] == "toggle_quota_popover"
+                                    && !(button["action_id"] == "toggle_view_options"
                                         && button["tooltip"].as_str().is_some_and(|tip| {
-                                            tip.starts_with("视图与额度（当前筛选：")
+                                            tip.starts_with("群聊视图（当前筛选：")
                                                 && tip.ends_with('）')
                                         }))))
                     })
@@ -1015,63 +1023,41 @@ fn has_text(root: &Value, text: &str) -> bool {
 }
 
 #[tokio::test]
-async fn empty_main_header_can_toggle_quota_popover() {
+async fn empty_main_header_can_toggle_view_options() {
     let group = AgentGroup::start().await;
     let header = group
         .wait_view(MainHeader, |header| has_text(header, "智能体群聊"))
         .await;
     assert!(keyed(&header, "topic-tabs").is_none());
     assert_eq!(
-        action(&header, "toggle_quota_popover").unwrap()["popover_trigger"],
+        action(&header, "toggle_view_options").unwrap()["popover_trigger"],
         true
     );
     group
-        .click_from("toggle_quota_popover", MainHeader, None)
+        .click_from("toggle_view_options", MainHeader, None)
         .await;
     let filters = group
         .wait_view(Popover, |view| has_text(view, "视图筛选"))
         .await;
     assert_eq!(filters["min_height"], 168.0);
     assert!(has_text(&filters, "先在左侧选择一个群聊"));
-    for (runner, label, used) in [("agy", "Claude", 5), ("codex", "主要额度", 80)] {
-        group.host.push_account_updated(serde_json::from_value(json!({
-            "runner_id":runner,"state":"ok","limits":[{"id":"limit","label":label,"used_percent":used,"window_minutes":300,"reached":false}]
-        })).unwrap());
-    }
-    group.click_from("quota_page_next", Popover, None).await;
-    let quota = group
-        .wait_view(Popover, |view| keyed(view, "quota-codex").is_some())
-        .await;
-    assert!(has_text(&quota, "额度"));
-    assert!(action(&quota, "refresh_quota").is_some());
-    for (key, style, color, remaining) in [
-        ("quota-agy", "color", "#D97757", "95%"),
-        ("quota-codex", "tone", "neutral", "20%"),
-    ] {
-        let ring = find_node(keyed(&quota, key).unwrap(), &|item| {
-            item["kind"] == "progress"
-        })
-        .unwrap();
-        assert_eq!(ring["variant"], "circle");
-        assert_eq!(ring["value_label"], remaining);
-        assert_eq!(ring[style], color);
-    }
-    group.click_from("quota_page_prev", Popover, None).await;
-    group
-        .wait_view(Popover, |view| has_text(view, "视图筛选"))
-        .await;
+    assert!(find_node(&filters, &|node| node["kind"] == "button").is_none());
+    assert_eq!(
+        json!(group.host.snapshot(PLUGIN).unwrap().view_context),
+        json!({"view":"plugin:agent-group","workspace_id":null,"session_id":null,"runner_ids":[]})
+    );
     group
         .wait_view(MainHeader, |header| {
-            action(header, "toggle_quota_popover")
+            action(header, "toggle_view_options")
                 .is_some_and(|button| button["tone"] == "secondary")
         })
         .await;
     group
-        .click_from("toggle_quota_popover", MainHeader, None)
+        .click_from("toggle_view_options", MainHeader, None)
         .await;
     group
         .wait_view(MainHeader, |header| {
-            action(header, "toggle_quota_popover").is_some_and(|button| button["tone"] == "ghost")
+            action(header, "toggle_view_options").is_some_and(|button| button["tone"] == "ghost")
         })
         .await;
     group.finish_with_dialogs(0).await;
@@ -1104,8 +1090,8 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     assert_eq!(strip["rename_action_id"], "rename_topic");
     assert!(action(&header, "open_history").is_none());
     assert_eq!(
-        action(&header, "toggle_quota_popover").unwrap()["label"],
-        "视图与额度"
+        action(&header, "toggle_view_options").unwrap()["label"],
+        "群聊视图"
     );
     assert!(keyed(&view, "chat-filter-bar").is_none());
     assert!(action(&view, "filter_member").is_none());
@@ -1972,10 +1958,21 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
     group.click_node(target, Popover, None).await;
     group
         .wait_view(MainHeader, |header| {
-            action(header, "toggle_quota_popover")
-                .is_some_and(|button| button["tooltip"] == "视图与额度（当前筛选：成员 A）")
+            action(header, "toggle_view_options")
+                .is_some_and(|button| button["tooltip"] == "群聊视图（当前筛选：成员 A）")
         })
         .await;
+    assert_eq!(
+        group
+            .host
+            .snapshot(PLUGIN)
+            .unwrap()
+            .view_context
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some(active.request.session_id.as_str())
+    );
     let busy = group
         .wait_main(|view| keyed(view, "composer-send-alternate").is_some())
         .await;
@@ -2026,6 +2023,14 @@ async fn main_view_filters_collaboration_and_cancels_a_queued_follow_up() {
     let mainline = group
         .wait_main(|view| keyed(view, "show-collaborative-replies").is_some())
         .await;
+    assert!(group
+        .host
+        .snapshot(PLUGIN)
+        .unwrap()
+        .view_context
+        .unwrap()
+        .session_id
+        .is_none());
     assert!(has_text(&mainline, "@成员 A 核对发布"));
     assert!(!has_text(&mainline, REPORT));
     let summary = keyed(&mainline, "show-collaborative-replies").unwrap();

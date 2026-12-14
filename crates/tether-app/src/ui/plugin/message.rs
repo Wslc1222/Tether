@@ -1,4 +1,4 @@
-use std::{path::Path, rc::Rc};
+use std::rc::Rc;
 
 use gpui_kit::{component::Icon, *};
 use tether_core::{SessionEventKind, SessionStatus};
@@ -9,7 +9,7 @@ use crate::ui::chat::{
     process::{self, DisclosureState},
 };
 
-use super::{plugin_icon, tone_color, Palette, PluginRenderer};
+use super::{plugin_icon, tone_color, FileSource, Palette, PluginRenderer};
 
 impl PluginRenderer<'_, '_> {
     pub(super) fn render_chat_message(
@@ -26,33 +26,37 @@ impl PluginRenderer<'_, '_> {
                 })
                 .collect()
         };
-        let actions = action_nodes(&node.actions, "actions", self);
-        let tags = action_nodes(&node.tags, "tags", self);
         let row = node.source_turn.as_ref().and_then(|source| {
             self.console
                 .sessions
                 .iter()
                 .find(|row| row.session.id == source.session_id)
         });
-        let workspace = row
-            .and_then(|row| {
+        let (workspace, file_source) = match (&node.source_turn, row) {
+            (None, _) => (self.markdown_workspace, self.file_source.clone()),
+            (Some(_), None) => (None, FileSource::Unavailable),
+            (_, Some(row)) => (
                 self.console
                     .workspaces
                     .iter()
-                    .find(|workspace| workspace.id == row.session.workspace_id)
-            })
-            .map(|workspace| workspace.path.as_path())
-            .or_else(|| {
-                node.source_turn
-                    .is_none()
-                    .then_some(self.markdown_workspace)
-                    .flatten()
-            });
+                    .find(|w| w.id == row.session.workspace_id)
+                    .map(|w| w.path.as_path()),
+                FileSource::Session(row.session.id.clone().into()),
+            ),
+        };
+        let outer_workspace = self.markdown_workspace;
+        self.markdown_workspace = workspace;
+        let outer_source = std::mem::replace(&mut self.file_source, file_source);
+        let actions = action_nodes(&node.actions, "actions", self);
+        let tags = action_nodes(&node.tags, "tags", self);
+        self.markdown_workspace = outer_workspace;
+        let file_source = std::mem::replace(&mut self.file_source, outer_source);
 
         let scope = format!("plugin/{}/{:?}/{path}/", self.plugin, self.slot);
         let mut message = Message::new(&scope, node.role);
         message.appearance = node.appearance.unwrap_or(ChatMessageAppearance::Plain);
         message.workspace = workspace;
+        message.file_source = file_source;
         message.content = node.content.as_deref();
         message.format = node.content_format;
         message.collapsed = node.collapsed.unwrap_or(false);
@@ -95,22 +99,21 @@ impl PluginRenderer<'_, '_> {
                 .images
                 .iter()
                 .enumerate()
-                .map(|(index, image)| {
-                    let base = if image.path.is_absolute() {
-                        None
+                .filter_map(|(index, image)| {
+                    let path = if image.path.is_absolute() {
+                        image.path.clone()
                     } else {
-                        workspace
+                        workspace?.join(&image.path)
                     };
-                    let owned = base.map(|base| base.join(&image.path));
-                    let path = owned.as_deref().unwrap_or_else(|| Path::new(&image.path));
-                    image_thumbnail(
+                    Some(image_thumbnail(
                         self.thumbnails,
                         index,
-                        path,
+                        &path,
                         image.alt.as_deref(),
+                        &message.file_source,
                         palette,
                         self.cx,
-                    )
+                    ))
                 })
                 .collect();
 

@@ -903,7 +903,7 @@ fn empty_plugin_page_imports_a_zip_after_cancelling_the_picker(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn right_panel_resizes_and_accepts_owner_rpc_only_in_scope(cx: &mut TestAppContext) {
+fn right_panel_resizes_and_external_calls_preserve_owner(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let directory = tempfile::tempdir().unwrap();
     for (id, name, activation, slots, target) in [
@@ -1136,12 +1136,13 @@ for line in sys.stdin:
     )
     .unwrap();
     assert_panel(&mut visual, true, "docked", Some("zeta"));
+    call(&mut visual, "alpha", set, json!({"open":true})).unwrap();
     assert_eq!(
-        call(&mut visual, "alpha", set, json!({"open":true}))
-            .unwrap_err()
-            .code,
-        "unavailable"
+        call(&mut visual, "zeta", "app.get_state", json!({})).unwrap()["right_panel"]["role"],
+        "inspector"
     );
+    call(&mut visual, "alpha", set, json!({"open":false})).unwrap();
+    assert_panel(&mut visual, true, "docked", Some("zeta"));
     assert_eq!(
         call(
             &mut visual,
@@ -1182,6 +1183,17 @@ for line in sys.stdin:
     click(&mut visual, "plugin-rail:zeta");
     assert_panel(&mut visual, false, "overlay", None);
 
+    click(&mut visual, "plugin-rail:alpha");
+    wait_for_plugin_text(&mut visual, "alpha 内容已可见");
+    let state = call(&mut visual, "zeta", "app.get_state", json!({})).unwrap();
+    assert_eq!(state["active_view"], "plugin:zeta");
+    assert_eq!(state["right_panel"]["role"], "inspector");
+    click(&mut visual, "close-plugin-panel");
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.show_view(View::Command, window, cx)
+        })
+        .unwrap();
     click(&mut visual, "plugin-rail:alpha");
     wait_for_plugin_text(&mut visual, "alpha 内容已可见");
     assert_panel(&mut visual, true, "overlay", Some("alpha"));
@@ -1461,7 +1473,7 @@ label = "打开"
 }
 
 #[gpui_kit::test]
-fn popover_docks_responsively_and_switches_between_plugin_actions(cx: &mut TestAppContext) {
+fn popover_docks_responsively_and_switches_only_by_explicit_actions(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let directory = tempfile::tempdir().unwrap();
     for (id, activation, title, action) in [
@@ -1481,14 +1493,10 @@ fn popover_docks_responsively_and_switches_between_plugin_actions(cx: &mut TestA
 [[entries.header_actions]]
 id = "archive"
 mode = "popover"
+requires = ["workspace"]
 icon = "file"
 label = "归档"
 "#
-        } else {
-            ""
-        };
-        let scope = if id == "first" {
-            r#"popover_scope = ["all"]"#
         } else {
             ""
         };
@@ -1503,7 +1511,6 @@ version = "1"
 entry = "python3 main.py"
 activation = "{activation}"
 slots = {slots}
-{scope}
 [entries]
 composer_footer = {composer_footer}
 [[entries.header_actions]]
@@ -1632,14 +1639,16 @@ for line in sys.stdin:
     visual.simulate_keystrokes("escape");
     assert_docked(&mut visual, "first", "activity");
 
-    click(&mut visual, "plugin-popover-previous");
+    assert!(visual.debug_bounds("plugin-popover-previous").is_none());
+    assert!(visual.debug_bounds("plugin-popover-next").is_none());
+    click(&mut visual, "plugin-header-action:last:notes");
     wait_for_plugin_text(&mut visual, "notes / header_action / popover / 1");
     wait_for_plugin_text(&mut visual, "快速笔记");
     assert_docked(&mut visual, "last", "notes");
-    click(&mut visual, "plugin-popover-next");
+    click(&mut visual, first);
     wait_for_plugin_text(&mut visual, "activity / header_action / popover / 3");
     assert_docked(&mut visual, "first", "activity");
-    click(&mut visual, "plugin-popover-next");
+    click(&mut visual, "plugin-header-action:first:archive");
     wait_for_plugin_text(&mut visual, "archive / header_action / popover / 1");
     assert_docked(&mut visual, "first", "archive");
 
@@ -1649,18 +1658,21 @@ for line in sys.stdin:
         })
         .unwrap();
     draw(&mut visual);
-    assert_docked(&mut visual, "first", "archive");
+    closed(&mut visual);
+    assert!(visual.debug_bounds(first).is_none());
     handle
         .update(&mut visual, |view, window, cx| {
             view.set_view(View::Command, window, cx)
         })
         .unwrap();
 
+    wait_for_plugin_text(&mut visual, "archive / header_action / popover / 2");
+    assert_docked(&mut visual, "first", "archive");
     resize(&mut visual, threshold - px(1.));
     closed(&mut visual);
     assert!(state(&mut visual).is_null());
     resize(&mut visual, threshold);
-    wait_for_plugin_text(&mut visual, "archive / header_action / popover / 2");
+    wait_for_plugin_text(&mut visual, "archive / header_action / popover / 3");
     assert_docked(&mut visual, "first", "archive");
     resize(&mut visual, threshold - px(1.));
     closed(&mut visual);
@@ -1797,7 +1809,7 @@ for line in sys.stdin:
 }
 
 #[gpui_kit::test]
-fn popover_scope_remembers_each_view_and_slot_triggers_toggle_overlays(cx: &mut TestAppContext) {
+fn private_popover_remembers_each_view_and_slot_triggers_toggle_overlays(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let directory = tempfile::tempdir().unwrap();
     for (id, slots, rail) in [
@@ -1995,13 +2007,18 @@ for line in sys.stdin:
         }
     };
     assert_dock_alignment(&mut visual, true);
+    assert!(visual
+        .debug_bounds("plugin-header-action:command-card:detail")
+        .is_none());
     assert_eq!(
         set_popover(&mut visual, "command-card", "detail")
             .unwrap_err()
             .code,
         "unavailable"
     );
-    click(&mut visual, "plugin-popover-next");
+    assert!(visual.debug_bounds("plugin-popover-next").is_none());
+    set_popover(&mut visual, "plugin-card", "detail").unwrap();
+    draw(&mut visual);
     assert_active(&mut visual, "plugin-card", "detail", true);
     navigate(&mut visual, View::Command);
     assert_active(&mut visual, "command-card", "detail", true);
@@ -6990,9 +7007,16 @@ fn dual_webview_moves_between_command_tab_and_overlay_panel(cx: &mut TestAppCont
     let mut snapshot = host.snapshot(id).unwrap();
     snapshot.enabled = true;
     snapshot.state = PluginState::Running;
+    let mut plain = host.snapshot("workspace-diff").unwrap();
+    plain.state = PluginState::Running;
+    plain.enabled = true;
+    plain.manifest.entries.header_actions.clear();
     let catalog = |snapshot| PluginCatalog {
         scan: 1,
-        plugins: BTreeMap::from([(id.into(), Arc::new(snapshot))]),
+        plugins: BTreeMap::from([
+            (id.into(), Arc::new(snapshot)),
+            ("workspace-diff".into(), Arc::new(plain.clone())),
+        ]),
         ..Default::default()
     };
     cx.update(gpui_kit::init);
@@ -7045,6 +7069,57 @@ fn dual_webview_moves_between_command_tab_and_overlay_panel(cx: &mut TestAppCont
             })
             .unwrap();
     }
+    // 保持宽窗停靠，点击标签不应先触发覆盖层的外部点击关闭。
+    visual.simulate_resize(size(px(1550.), px(720.)));
+    draw(&mut visual);
+    for activate in [false, true] {
+        plugin_call(
+            handle,
+            &mut visual,
+            "workspace-diff",
+            "ui.set_right_panel",
+            json!({"open":true,"role":"inspector"}),
+        )
+        .try_recv()
+        .unwrap()
+        .unwrap();
+        draw(&mut visual);
+        handle
+            .read_with(&visual, |view, _| {
+                assert_eq!(
+                    view.plugin_webview_target(),
+                    Some((id, PluginSlot::RightPanel))
+                );
+                assert!(view.plugin_webview_occluded());
+                assert!(view
+                    .plugins
+                    .visible
+                    .contains(&(id.into(), PluginSlot::RightPanel)));
+            })
+            .unwrap();
+        if activate {
+            click(&mut visual, "plugin-tab:file-preview");
+        }
+        click(&mut visual, "close-plugin-panel");
+        draw(&mut visual);
+        handle
+            .read_with(&visual, |view, _| {
+                assert_eq!(view.plugin_panel_open, !activate);
+                assert_eq!(
+                    view.plugin_webview_target(),
+                    Some((
+                        id,
+                        if activate {
+                            PluginSlot::CommandTab
+                        } else {
+                            PluginSlot::RightPanel
+                        }
+                    ))
+                );
+                assert!(!view.plugin_webview_occluded());
+            })
+            .unwrap();
+    }
     let file = dir.path().canonicalize().unwrap().join("readme.txt");
     fs::write(&file, "hello").unwrap();
     handle
@@ -7065,7 +7140,7 @@ fn dual_webview_moves_between_command_tab_and_overlay_panel(cx: &mut TestAppCont
 
 #[cfg(target_os = "macos")]
 #[gpui_kit::test]
-fn three_webview_slots_keep_grants_and_background_tab_click_takes_over(cx: &mut TestAppContext) {
+fn three_webview_slots_and_return_to_source_keep_grants(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("triple");
     fs::create_dir(&dir).unwrap();
@@ -7079,7 +7154,6 @@ name="三槽位"
 version="1"
 entry="python3 main.py"
 slots=["main_view","command_tab","right_panel"]
-right_panel_scope=["all"]
 [entries.rail]
 target="main_view"
 label="三槽位"
@@ -7101,6 +7175,15 @@ slots=["main_view","command_tab","right_panel"]
     let mut snapshot = host.snapshot("triple").unwrap();
     snapshot.enabled = true;
     snapshot.state = PluginState::Running;
+    let mut inspector = snapshot.clone();
+    inspector.manifest.id = "plain".into();
+    inspector.manifest.entries = Default::default();
+    inspector.manifest.webview = None;
+    inspector.manifest.slots = vec![PluginSlot::RightPanel];
+    inspector.views.insert(
+        PluginSlot::RightPanel,
+        serde_json::from_value(json!({"kind":"text","value":"检视器"})).unwrap(),
+    );
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.set_reduce_motion(true));
     let handle = cx.open_window(size(px(1550.), px(730.)), |window, cx| {
@@ -7108,7 +7191,10 @@ slots=["main_view","command_tab","right_panel"]
         view.sync_plugin_catalog(
             PluginCatalog {
                 scan: 1,
-                plugins: BTreeMap::from([("triple".into(), Arc::new(snapshot))]),
+                plugins: BTreeMap::from([
+                    ("triple".into(), Arc::new(snapshot)),
+                    ("plain".into(), Arc::new(inspector)),
+                ]),
                 ..Default::default()
             },
             window,
@@ -7154,15 +7240,46 @@ slots=["main_view","command_tab","right_panel"]
             .unwrap()
             .unwrap();
     };
+    let cover = |visual: &mut VisualTestContext, slot| {
+        plugin_call(
+            handle,
+            visual,
+            "plain",
+            "ui.set_right_panel",
+            json!({"open":true,"role":"inspector"}),
+        )
+        .try_recv()
+        .unwrap()
+        .unwrap();
+        draw(visual);
+        handle
+            .read_with(visual, |v, _| {
+                assert_eq!(v.plugin_webview_target(), Some(("triple", slot)));
+                assert!(v.plugin_webview_occluded());
+                assert!(v.plugins.visible.contains(&("triple".into(), slot)));
+                assert!(v
+                    .plugins
+                    .visible
+                    .contains(&("plain".into(), PluginSlot::RightPanel)));
+                assert!(v
+                    .plugin_webview
+                    .borrow()
+                    .has_grant("triple", grant["url"].as_str().unwrap()));
+            })
+            .unwrap();
+    };
+    check(&mut visual, PluginSlot::MainView);
+    cover(&mut visual, PluginSlot::MainView);
+    click(&mut visual, "close-plugin-panel");
     check(&mut visual, PluginSlot::MainView);
     open(&mut visual, "ui.set_command_tab");
     check(&mut visual, PluginSlot::CommandTab);
     open(&mut visual, "ui.set_right_panel");
     check(&mut visual, PluginSlot::RightPanel);
-    click(&mut visual, "plugin-tab:triple");
-    check(&mut visual, PluginSlot::CommandTab);
-    open(&mut visual, "ui.set_right_panel");
-    check(&mut visual, PluginSlot::RightPanel);
+    assert_eq!(
+        handle.read_with(&visual, |v, _| v.view.clone()).unwrap(),
+        View::Plugin("triple".into())
+    );
     click(&mut visual, "plugin-rail:triple");
     check(&mut visual, PluginSlot::MainView);
     open(&mut visual, "ui.set_right_panel");
@@ -7170,18 +7287,759 @@ slots=["main_view","command_tab","right_panel"]
     click(&mut visual, "plugin-rail:triple");
     check(&mut visual, PluginSlot::MainView);
     open(&mut visual, "ui.set_command_tab");
-    click(&mut visual, "plugin-tab:session:empty");
+    click(&mut visual, "plugin-tab-close:triple");
+    check(&mut visual, PluginSlot::MainView);
+}
+
+#[gpui_kit::test]
+fn system_and_context_tools_and_inspector_preserve_owner_draft(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let temp = tempfile::tempdir().unwrap();
+    let owner = temp.path().join("owner");
+    let helper = temp.path().join("helper");
+    fs::create_dir(&owner).unwrap();
+    fs::create_dir(&helper).unwrap();
+    fs::write(
+        owner.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="owner"
+name="主应用"
+version="1"
+entry="python3 main.py"
+slots=["main_view","main_header","right_panel"]
+[entries.rail]
+icon="file"
+label="主应用"
+target="main_view"
+sidebar_mode="none"
+context_actions=true
+"#,
+    )
+    .unwrap();
+    fs::write(owner.join("main.py"),r#"
+import json,sys
+def send(**f):print(json.dumps(f),flush=True)
+for line in sys.stdin:
+    f=json.loads(line)
+    if f.get('event')=='host.init':
+        ws=f["params"]["snapshot"]["workspaces"][0]["id"]
+        send(id="context",method="app.set_view_context",params=dict(workspace_id=ws,runner_ids=["runner"]))
+        send(event="ui.render",params=dict(slot="main_header", root=dict(kind="button",label="切换执行器",action_id="runner")))
+        runners=True
+        send(event="ui.render",params=dict(slot="right_panel",root=dict(kind="column",children=[
+            dict(kind="text",value="成员管理"),dict(kind="textarea",key="draft",value="",action_id="edit",emit_on_change=False)
+        ]+[dict(kind="text",value=str(n)) for n in range(60)])))
+    elif f.get("id")=="context" and f["ok"]:
+        send(event="ui.render",params=dict(slot="main_view",root=dict(kind="text",value="主区已就绪")))
+    elif f.get("event")=="ui.action" and f["params"]["action_id"]=="runner":
+        runners=not runners
+        send(id="refresh",method="app.set_view_context",params=dict(workspace_id=ws,runner_ids=["runner"] if runners else []))
+    elif f.get("id")=="refresh" and f["ok"]:
+        send(event="ui.render",params=dict(slot="main_view",root=dict(kind="text",value="可用" if runners else "无执行器")))
+    elif f.get("event")=="host.shutdown":break
+"#).unwrap();
+    fs::write(
+        helper.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="helper"
+name="外部工具"
+version="1"
+entry="python3 main.py"
+slots=["right_panel","popover","command_tab"]
+right_panel_width=390
+[[entries.header_actions]]
+id="status"
+icon="smartphone"
+mode="popover"
+placement="system"
+label="设备连接"
+[[entries.header_actions]]
+id="summary"
+icon="gauge"
+mode="popover"
+requires=["workspace","runners"]
+label="用量"
+"#,
+    )
+    .unwrap();
+    fs::write(helper.join("main.py"),r#"
+import json,sys
+def send(**f):print(json.dumps(f),flush=True)
+for line in sys.stdin:
+    f=json.loads(line)
+    if f.get("event")=="host.init":
+        send(event="ui.render",params=dict(slot="right_panel",root=dict(kind="text",value="检视内容")))
+        send(event="ui.render",params=dict(slot="popover",root=dict(kind="text",value="连接状态")))
+        send(event="ui.set_badge",params=dict(target="header",action_id="status",count=77))
+        send(event="ui.set_badge",params=dict(target="header",action_id="summary",count=88))
+    elif f.get("event")=="ui.action":
+        text="调用方额度" if f["params"]["action_id"]=="summary" else "连接状态"
+        send(event="ui.render",params=dict(slot="popover",root=dict(kind="text",value=text)))
+    elif f.get("event")=="host.shutdown":break
+"#).unwrap();
+    let handle = start_panel_fixture(cx, temp.path(), View::Plugin("owner".into()), px(1500.));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "主区已就绪");
+    let call = |visual: &mut VisualTestContext, id, params| {
+        plugin_call(handle, visual, id, "ui.set_right_panel", params)
+            .try_recv()
+            .unwrap()
+    };
+    let state = |visual: &mut VisualTestContext| {
+        plugin_call(handle, visual, "owner", "app.get_state", json!({}))
+            .try_recv()
+            .unwrap()
+            .unwrap()
+    };
+    let system = "plugin-system-action:helper:status";
+    assert!(
+        visual.debug_bounds(system).unwrap().bottom()
+            <= visual.debug_bounds("rail-item:settings").unwrap().top()
+    );
+    let summary = "plugin-header-action:helper:summary";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        visual.run_until_parked();
+        draw(&mut visual);
+        if visual
+            .debug_bounds("plugin-header-badge:helper:summary")
+            .is_some()
+            && visual
+                .debug_bounds("plugin-header-badge:helper:status")
+                .is_some()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "入口角标未渲染");
+        thread::sleep(Duration::from_millis(5));
+    }
+    handle
+        .read_with(&visual, |v, _| {
+            let badges = &v.plugins.cards["helper"].snapshot.header_badges;
+            assert_eq!(badges["status"].count, 77);
+            assert_eq!(badges["summary"].count, 88);
+        })
+        .unwrap();
+    let header = visual.debug_bounds("plugin-main-header").unwrap();
+    assert!(header.contains(&visual.debug_bounds(summary).unwrap().center()));
+    assert!(visual.debug_bounds("plugin-popover").is_none());
+    for (ready, expected) in [("无执行器", false), ("可用", true)] {
+        let button = visual.update(|window, _| {
+            snapshots(window)
+                .into_iter()
+                .find(|item| item.visible() && item.label() == Some("切换执行器"))
+                .unwrap()
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(button, Default::default());
+        wait_for_plugin_text(&mut visual, ready);
+        assert_eq!(visual.debug_bounds(summary).is_some(), expected);
+        assert!(visual.debug_bounds(system).is_some());
+        assert!(visual.debug_bounds("plugin-popover").is_none());
+    }
+    call(&mut visual, "owner", json!({"open":true})).unwrap();
+    wait_for_plugin_text(&mut visual, "成员管理");
+    click(&mut visual, "plugin-node:textarea");
+    visual.simulate_input("未提交成员");
     draw(&mut visual);
-    open(&mut visual, "ui.set_right_panel");
+    let field = |visual: &mut VisualTestContext| {
+        handle
+            .read_with(visual, |view, cx| {
+                let card = &view.plugins.cards["owner"];
+                let edit = &card.widgets[&super::Surface::Slot(PluginSlot::RightPanel)].textareas
+                    ["key/draft"]
+                    .state;
+                (edit.entity_id(), edit.read(cx).value())
+            })
+            .unwrap()
+    };
+    let draft = field(&mut visual);
+    assert_eq!(draft.1.as_ref(), "未提交成员");
+    click(&mut visual, system);
+    wait_for_plugin_text(&mut visual, "连接状态");
+    assert_eq!(state(&mut visual)["popover"]["mode"], "overlay");
+    assert_eq!(state(&mut visual)["right_panel"]["plugin_id"], "owner");
+    click(&mut visual, "close-plugin-popover");
+    click(&mut visual, summary);
+    wait_for_plugin_text(&mut visual, "调用方额度");
+    assert_eq!(state(&mut visual)["right_panel"]["plugin_id"], "owner");
+    assert_eq!(state(&mut visual)["popover"]["mode"], "overlay");
+    click(&mut visual, "close-plugin-popover");
+    handle
+        .update(&mut visual, |view, _, _| {
+            view.plugins.cards["owner"]
+                .panel_scroll
+                .set_offset(point(px(0.), px(-120.)))
+        })
+        .unwrap();
     draw(&mut visual);
-    click(&mut visual, "plugin-tab:triple");
+    let offset = handle
+        .read_with(&visual, |v, _| {
+            v.plugins.cards["owner"].panel_scroll.offset()
+        })
+        .unwrap();
+    assert!(offset.y < px(0.));
+    for close in ["rpc", "button", "escape", "outside"] {
+        if matches!(close, "escape" | "outside") {
+            visual.simulate_resize(size(px(800.), px(600.)));
+            draw(&mut visual);
+        }
+        call(
+            &mut visual,
+            "helper",
+            json!({"open":true,"role":"inspector"}),
+        )
+        .unwrap();
+        wait_for_plugin_text(&mut visual, "检视内容");
+        let panel = state(&mut visual)["right_panel"].clone();
+        assert_eq!(panel["plugin_id"], "helper");
+        assert_eq!(panel["role"], "inspector");
+        assert_eq!(
+            visual
+                .debug_bounds("plugin-right-panel")
+                .unwrap()
+                .size
+                .width,
+            px(390.)
+        );
+        call(&mut visual, "helper", json!({"open":false,"role":"panel"})).unwrap();
+        assert_eq!(state(&mut visual)["right_panel"]["role"], "inspector");
+        match close {
+            "rpc" => {
+                call(&mut visual, "helper", json!({"open":false})).unwrap();
+            }
+            "button" => click(&mut visual, "close-plugin-panel"),
+            "escape" => visual.simulate_keystrokes("escape"),
+            _ => visual.simulate_click(point(px(130.), px(310.)), Default::default()),
+        }
+        draw(&mut visual);
+        assert_eq!(
+            state(&mut visual)["right_panel"]["plugin_id"],
+            "owner",
+            "{close}"
+        );
+        assert_eq!(field(&mut visual), draft);
+        assert_eq!(
+            handle
+                .read_with(&visual, |v, _| v.plugins.cards["owner"]
+                    .panel_scroll
+                    .offset())
+                .unwrap(),
+            offset
+        );
+    }
+    click(&mut visual, system);
+    wait_for_plugin_text(&mut visual, "连接状态");
+    assert_eq!(state(&mut visual)["right_panel"]["plugin_id"], "owner");
+    call(
+        &mut visual,
+        "helper",
+        json!({"open":true,"role":"inspector"}),
+    )
+    .unwrap();
+    for view in [
+        View::Command,
+        View::Plugins,
+        View::Settings,
+        View::Plugin("owner".into()),
+    ] {
+        handle
+            .update(&mut visual, |v, w, cx| v.set_view(view.clone(), w, cx))
+            .unwrap();
+        visual.simulate_resize(size(px(1500.), px(600.)));
+        draw(&mut visual);
+        assert!(visual.debug_bounds(system).is_some());
+        assert_eq!(
+            visual.debug_bounds(summary).is_some(),
+            matches!(view, View::Plugin(_))
+        );
+        assert!(visual
+            .debug_bounds("plugin-header-action:helper:status")
+            .is_none());
+        assert!(visual.debug_bounds("plugin-right-panel").is_none());
+        assert!(visual.debug_bounds("plugin-popover").is_none());
+    }
+    let tab = |visual: &mut VisualTestContext, params| {
+        plugin_call(handle, visual, "helper", "ui.set_command_tab", params)
+            .try_recv()
+            .unwrap()
+            .unwrap();
+        draw(visual);
+    };
+    for shrink in [false, true] {
+        call(&mut visual, "helper", json!({"open":true})).unwrap();
+        tab(&mut visual, json!({"open":true}));
+        tab(
+            &mut visual,
+            json!({"open":true,"focus":false,"title":"更新标题"}),
+        );
+        assert_eq!(state(&mut visual)["active_view"], "command");
+        if shrink {
+            call(&mut visual, "helper", json!({"open":true})).unwrap();
+            assert_eq!(state(&mut visual)["right_panel"]["role"], "inspector");
+        } else {
+            click(&mut visual, "plugin-tab-close:helper");
+        }
+        assert_eq!(state(&mut visual)["active_view"], "plugin:owner");
+    }
+    for back_to_session in [true, false] {
+        tab(&mut visual, json!({"open":true}));
+        if back_to_session {
+            click(&mut visual, "plugin-tab:session:empty");
+            handle
+                .read_with(&visual, |v, _| {
+                    assert!(v.plugins.active_command_tab.is_none());
+                    assert!(v
+                        .plugins
+                        .command_tabs
+                        .iter()
+                        .all(|tab| tab.return_view.is_none()));
+                })
+                .unwrap();
+        }
+        tab(&mut visual, json!({"open":true,"focus":true}));
+        tab(
+            &mut visual,
+            json!({"open":true,"focus":false,"title":"指挥台标题"}),
+        );
+        click(&mut visual, "plugin-tab-close:helper");
+        assert_eq!(state(&mut visual)["active_view"], "command");
+        click(&mut visual, "plugin-rail:owner");
+    }
+    handle
+        .update(&mut visual, |v, w, cx| {
+            let mut disabled = (*v.plugins.cards["helper"].snapshot).clone();
+            disabled.enabled = false;
+            v.sync_plugin_catalog(
+                PluginCatalog {
+                    scan: v.plugins.scan,
+                    plugins: BTreeMap::from([("helper".into(), Arc::new(disabled))]),
+                    ..Default::default()
+                },
+                w,
+                cx,
+            );
+        })
+        .unwrap();
+    draw(&mut visual);
+    assert!(visual.debug_bounds(system).is_none());
+    assert_eq!(
+        call(
+            &mut visual,
+            "helper",
+            json!({"open":true,"role":"inspector"})
+        )
+        .unwrap_err()
+        .code,
+        "unavailable"
+    );
+    for action in ["summary", "status"] {
+        let result = plugin_call(
+            handle,
+            &mut visual,
+            "helper",
+            "ui.set_popover",
+            json!({"open":true,"action_id":action}),
+        )
+        .try_recv()
+        .unwrap();
+        assert_eq!(result.unwrap_err().code, "unavailable");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn webview_inspector_switches_one_host_and_restores_main_target(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let host = PluginHost::discover_in_with_settings(
+        Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap()),
+        [Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")],
+        PluginSettingsStore::new(
+            root.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    );
+    let mut cards = BTreeMap::new();
+    for id in ["hello-webview", "file-preview", "task-board"] {
+        let mut s = host.snapshot(id).unwrap();
+        s.enabled = true;
+        if s.manifest.entry.is_some() {
+            s.state = PluginState::Running;
+        }
+        cards.insert(id.into(), Arc::new(s));
+    }
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let handle = cx.open_window(size(px(1350.), px(700.)), |win, cx| {
+        let mut v = TetherWindow::loading(win, cx, View::Plugins, false);
+        v.sync_plugin_catalog(
+            PluginCatalog {
+                scan: 1,
+                plugins: cards,
+                ..Default::default()
+            },
+            win,
+            cx,
+        );
+        v
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    for id in ["hello-webview", "task-board"] {
+        handle
+            .update(&mut visual, |v, w, cx| {
+                v.set_view(View::Plugin(id.into()), w, cx)
+            })
+            .unwrap();
+        draw(&mut visual);
+        let host = handle
+            .read_with(&visual, |v, _| v.plugin_webview.clone())
+            .unwrap();
+        plugin_call(
+            handle,
+            &mut visual,
+            "file-preview",
+            "ui.set_right_panel",
+            json!({"role":"inspector","open":true}),
+        )
+        .try_recv()
+        .unwrap()
+        .unwrap();
+        draw(&mut visual);
+        handle
+            .read_with(&visual, |v, _| {
+                assert_eq!(
+                    v.plugin_webview_target(),
+                    Some(("file-preview", PluginSlot::RightPanel))
+                );
+                assert!(std::rc::Rc::ptr_eq(&host, &v.plugin_webview));
+                assert_eq!(
+                    v.plugins
+                        .visible
+                        .contains(&(id.into(), PluginSlot::MainView)),
+                    id == "task-board"
+                );
+            })
+            .unwrap();
+        click(&mut visual, "close-plugin-panel");
+        draw(&mut visual);
+        handle
+            .read_with(&visual, |v, _| {
+                assert_eq!(
+                    v.plugin_webview_target(),
+                    (id == "hello-webview").then_some((id, PluginSlot::MainView))
+                );
+                assert!(v
+                    .plugins
+                    .visible
+                    .contains(&(id.into(), PluginSlot::MainView)));
+                assert!(std::rc::Rc::ptr_eq(&host, &v.plugin_webview));
+            })
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn consecutive_command_files_reuse_the_handler_panel_and_close_once(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let root = tempfile::tempdir().unwrap();
+    for (id, ext) in [("viewer", "*"), ("special", "txt")] {
+        let directory = root.path().join(id);
+        fs::create_dir(&directory).unwrap();
+        fs::write(
+            directory.join("plugin.toml"),
+            format!(
+                r#"
+protocol_version=3
+id="{id}"
+name="{id}"
+version="1"
+entry="python3 -B main.py"
+slots=["right_panel"]
+[[file_handlers]]
+id="show"
+label="打开"
+extensions=["{ext}"]
+"#
+            ),
+        )
+        .unwrap();
+        fs::write(directory.join("main.py"),r#"
+import json,sys
+def send(**kwargs): print(json.dumps(kwargs),flush=True)
+n=0
+for line in sys.stdin:
+    f=json.loads(line)
+    if f.get("event")=="host.shutdown": break
+    if f.get("event")=="host.init": plugin=f["params"]["plugin_id"]
+    if f.get("method")=="ui.open_file":
+        n+=1
+        presentation=f["params"]["presentation"]
+        send(id=f["id"],ok=True,result={"handled":True})
+        # 第二次刻意请求 inspector，验证即使插件未遵循建议宿主也不叠同一层。
+        role="inspector" if n==2 else presentation
+        send(id="panel",method="ui.set_right_panel",params={"open":True,"role":role})
+    if f.get("id")=="panel" and f.get("ok"):
+        send(event="ui.render",params={"slot":"right_panel","root":{"kind":"text","value":f"{plugin}-{n}-{presentation}"}})
+"#).unwrap();
+    }
+    let handle = start_panel_fixture(cx, root.path(), View::Command, px(1500.));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let open = |visual: &mut VisualTestContext, name: &str, expected: &str| {
+        let path = root.path().join(name);
+        fs::write(&path, "test").unwrap();
+        handle
+            .update(visual, |v, _, cx| {
+                v.open_conversation_file(
+                    path,
+                    None,
+                    &super::FileSource::Focus,
+                    |_, _| panic!("文件应由声明的处理器接管"),
+                    cx,
+                )
+            })
+            .unwrap();
+        wait_for_plugin_text(visual, expected);
+    };
+    open(&mut visual, "one.md", "viewer-1-panel");
+    open(&mut visual, "two.md", "viewer-2-panel");
+    handle
+        .read_with(&visual, |v, _| {
+            assert!(v.plugin_panel_open);
+            assert_eq!(v.plugins.panel_plugin.as_deref(), Some("viewer"));
+            assert!(v.plugins.inspector.is_none());
+        })
+        .unwrap();
+    click(&mut visual, "close-plugin-panel");
     draw(&mut visual);
     handle
-        .read_with(&visual, |view, _| {
-            assert!(!view.plugin_panel_open);
+        .read_with(&visual, |v, _| {
+            assert!(!v.panel_open());
+            assert!(!v
+                .plugins
+                .visible
+                .contains(&("viewer".into(), PluginSlot::RightPanel)));
+        })
+        .unwrap();
+    open(&mut visual, "three.md", "viewer-3-panel");
+    open(&mut visual, "four.txt", "special-1-inspector");
+    click(&mut visual, "close-plugin-panel");
+    wait_for_plugin_text(&mut visual, "viewer-3-panel");
+    plugin_call(
+        handle,
+        &mut visual,
+        "viewer",
+        "ui.set_right_panel",
+        json!({"open":false}),
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    draw(&mut visual);
+    assert!(visual.debug_bounds("plugin-right-panel").is_none());
+}
+
+#[gpui_kit::test]
+fn plugin_file_clicks_prefer_message_then_view_context_and_preserve_fallback(
+    cx: &mut TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let app = dir.join("app");
+    let source_dir = dir.join("source");
+    let focus_dir = dir.join("focus");
+    let command_dir = dir.join("command");
+    for d in [&app, &source_dir, &focus_dir, &command_dir] {
+        fs::create_dir(d).unwrap();
+    }
+    let rt = Arc::new(
+        TetherRuntime::with_default_runners(SqliteStore::open_in_memory().unwrap()).unwrap(),
+    );
+    let make = |path: &Path| {
+        let w = rt.add_workspace(path, AccessMode::ReadOnly).unwrap();
+        rt.create_session(
+            &w.id,
+            "codex",
+            tether_core::SessionOrigin::Local,
+            "测试",
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let current = make(&command_dir);
+    let source = make(&source_dir);
+    let focus = make(&focus_dir);
+    fs::write(source_dir.join("target.txt"), "from message").unwrap();
+    fs::write(focus_dir.join("target.txt"), "wrong workspace").unwrap();
+    fs::write(
+        source_dir.join("sample.gif"),
+        crate::attachments::tests::animated_gif(),
+    )
+    .unwrap();
+    fs::write(
+        focus_dir.join("sample.gif"),
+        crate::attachments::tests::animated_gif(),
+    )
+    .unwrap();
+    fs::write(
+        app.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="app"
+name="消息视图"
+version="1"
+entry="python3 main.py"
+slots=["main_view"]
+[entries.rail]
+icon="file"
+label="消息视图"
+target="main_view"
+sidebar_mode="none"
+[[file_handlers]]
+id="handler"
+label="查看"
+extensions=["*"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("data.json"),
+        json!({"focus":focus.id,"source":source.id,"absolute":source_dir.join("target.txt")})
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(app.join("main.py"),r#"
+import json,sys
+data=json.load(open("data.json"))
+def send(**f):print(json.dumps(f),flush=True)
+n=0
+def render():
+    image={"kind":"image","width":48,"height":30,"path":"sample.gif","alt":"点击测试"}
+    message={"kind":"chat_message","role":"assistant","content":"成员消息",
+             "source_turn":{"session_id":data["source"],"request_id":"r"},"changed_files":["target.txt"]}
+    children=[{"kind":"text","value":"就绪"+str(n)}, message]
+    if n==5:
+        message["source_turn"]["session_id"]="deleted"
+        message["changed_files"].append(data["absolute"])
+        message["actions"]=[{"kind":"box","children":[image]}]
+    elif n<3:
+        message["actions" if n<2 else "tags"]=[{"kind":"row","children":[{"kind":"box","children":[image]}]}]
+    else:
+        children.append(image)
+    send(event="ui.render",params={"slot":"main_view","root":{"kind":"column","children":children}})
+for line in sys.stdin:
+    f=json.loads(line)
+    if f.get("event")=="host.init":
+        send(id="report",method="app.set_view_context",params={"session_id":data["focus"]})
+    elif f.get("id")=="report" and f.get("ok"):
+        render()
+    elif f.get("method")=="ui.open_file":
+        n+=1
+        with open("clicks","a") as out:print(json.dumps(f["params"]),file=out)
+        send(id=f["id"],ok=True,result=dict(handled=n!=5))
+        render()
+    elif f.get("event")=="host.shutdown":break
+"#).unwrap();
+    cx.executor().allow_parking();
+    let startup = PluginWorker::start(rt.clone(), None, move |runtime, bridge| {
+        Ok(PluginHost::discover_in_with_settings_and_bridge(
+            runtime,
+            [&dir],
+            PluginSettingsStore::new(
+                dir.join("settings.json"),
+                Arc::new(MemorySecretStore::default()),
+            ),
+            bridge,
+        ))
+    });
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(970.), px(700.)), |window, cx| {
+        let mut v = TetherWindow::loading(window, cx, View::Command, false);
+        v.state = ConsoleState::load(&rt).unwrap();
+        v.runtime = Some(rt);
+        v.select_session(&current.id, window, cx);
+        v.set_view(View::Plugin("app".into()), window, cx);
+        v.attach_plugins(startup, window, cx);
+        v
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    for i in 0..5 {
+        wait_for_plugin_text(&mut visual, &format!("就绪{i}"));
+        click(
+            &mut visual,
+            if i == 0 {
+                "changed-file:0"
+            } else {
+                "plugin-node:image"
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let params: Value = loop {
+            visual.run_until_parked();
+            let lines = fs::read_to_string(app.join("clicks")).unwrap_or_default();
+            if let Some(frame) = lines
+                .lines()
+                .nth(i)
+                .and_then(|line| serde_json::from_str(line).ok())
+            {
+                if i < 4 || visual.opened_path().is_some() {
+                    break frame;
+                }
+            }
+            assert!(Instant::now() < deadline, "未接到第 {i} 次点击");
+            thread::sleep(Duration::from_millis(5));
+        };
+        let expected = if i < 3 { &source } else { &focus };
+        assert_eq!(
+            params["context"],
+            json!({"view":"plugin:app","workspace_id":expected.workspace_id,"session_id":expected.id})
+        );
+        assert_eq!(params["presentation"], "inspector");
+        assert_eq!(
+            params["path"],
+            json!(if i == 0 {
+                source_dir.join("target.txt")
+            } else if i < 3 {
+                source_dir.join("sample.gif")
+            } else {
+                focus_dir.join("sample.gif")
+            })
+        );
+        assert_eq!(
+            visual.opened_path(),
+            (i == 4).then(|| focus_dir.join("sample.gif"))
+        );
+    }
+    // 失效来源不能打开焦点工作区中的同名文件。用绝对路径请求作为有序的检查点。
+    wait_for_plugin_text(&mut visual, "就绪5");
+    click(&mut visual, "changed-file:0");
+    click(&mut visual, "plugin-node:image");
+    click(&mut visual, "changed-file:1");
+    wait_for_plugin_text(&mut visual, "就绪6");
+    let clicks = fs::read_to_string(app.join("clicks")).unwrap();
+    assert_eq!(clicks.lines().count(), 6);
+    let last: Value = serde_json::from_str(clicks.lines().last().unwrap()).unwrap();
+    assert_eq!(last["path"], json!(source_dir.join("target.txt")));
+    assert_eq!(
+        last["context"],
+        json!({"view":"plugin:app","workspace_id":null,"session_id":null})
+    );
+    handle
+        .update(&mut visual, |v, w, cx| {
+            v.set_view(View::Settings, w, cx);
+            assert!(v
+                .file_context(&super::FileSource::Focus)
+                .workspace_id
+                .is_none());
+            v.set_view(View::Command, w, cx);
             assert_eq!(
-                view.plugin_webview_target(),
-                Some(("triple", PluginSlot::CommandTab))
+                v.file_context(&super::FileSource::Focus)
+                    .session_id
+                    .as_deref(),
+                Some(current.id.as_str())
             );
         })
         .unwrap();

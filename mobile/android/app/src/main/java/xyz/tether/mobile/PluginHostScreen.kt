@@ -89,14 +89,15 @@ internal class MobilePlugins(
         }
     }
 
-    fun open(p: PluginSummary) {
-        leave()
-        when {
-            p.target == "main_view" -> active = p.id
-            p.rail != null && p.target != null -> windows.show(PluginSlot(p.id,requireNotNull(p.target)))
-            p.headers.isNotEmpty() -> header(p,p.headers.first())
-            else -> p.target?.let { windows.show(PluginSlot(p.id,it)) }
+    fun open(entry: PluginDrawerEntry) {
+        val p = entry.plugin
+        if (entry.action != null) {
+            header(p, entry.action)
+            return
         }
+        leave()
+        if (p.target == "main_view") active = p.id
+        else p.target?.let { windows.show(PluginSlot(p.id, it)) }
     }
 
     fun header(p: PluginSummary, h: JsonObject) {
@@ -114,16 +115,14 @@ internal fun PluginBadge(b: JsonObject?) {
 }
 
 @Composable
-internal fun MobilePlugins.HeaderActions(plugins: List<PluginSummary>, owner: String?) {
+internal fun MobilePlugins.HeaderActions(
+    plugins: List<PluginSummary>, actions: PluginActions,
+) {
     Row(Modifier.widthIn(max = 116.dp).horizontalScroll(rememberScrollState())) {
-        for (p in plugins.filter { it.enabled }) for (h in p.headers) {
-            val scopes = (if (h.str("mode") == "popover") p.popoverScope else p.panelScope)
-                .orEmpty().ifEmpty { listOf(if ("main_view" in p.slots) "own_main_view" else "command") }
-            if ("all" in scopes || (owner == null && "command" in scopes) || (owner == p.id && "own_main_view" in scopes)) {
-                IconButton({ header(p,h) }, Modifier.semantics { contentDescription = h.str("label",p.name) }) {
-                    BadgedBox(badge = { PluginBadge(p.headerBadges.obj(h.str("id"))) }) {
-                        Text(pluginGlyph(h.str("icon")), style = MaterialTheme.typography.titleLarge)
-                    }
+        for (p in plugins) for (h in actions.headers(p)) {
+            IconButton({ header(p,h) }, Modifier.semantics { contentDescription = h.str("label",p.name) }) {
+                BadgedBox(badge = { PluginBadge(p.headerBadges.obj(h.str("id"))) }) {
+                    Text(pluginGlyph(h.str("icon")), style = MaterialTheme.typography.titleLarge)
                 }
             }
         }
@@ -227,14 +226,14 @@ internal fun MobilePlugins.Surfaces(
 }
 
 @Composable
-internal fun MobilePlugins.PluginHostScreen(p: PluginSummary, c: EndpointState, menu: () -> Unit) {
+internal fun MobilePlugins.PluginHostScreen(p: PluginSummary, c: EndpointState, actions: PluginActions, menu: () -> Unit) {
     key(p.id) {
         Column(Modifier.fillMaxSize().imePadding()) {
             TopAppBar(title = { Text(p.name,maxLines = 1) }, navigationIcon = {
                 IconButton(menu) { Text("☰") }
             }, actions = {
                 if ("left_sidebar" in p.slots) IconButton({ windows.show(PluginSlot(p.id,"left_sidebar")) }) { Text("◧") }
-                HeaderActions(c.sessionState.plugins,p.id)
+                HeaderActions(c.sessionState.plugins, actions)
                 if ("right_panel" in p.slots) IconButton({ windows.show(PluginSlot(p.id,"right_panel")) }) { Text("◨") }
             }, windowInsets = WindowInsets(0,0,0,0))
             if ("main_header" in p.slots) Box(Modifier.fillMaxWidth().heightIn(max = 64.dp)) {

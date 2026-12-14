@@ -5,6 +5,18 @@
   "oneOf": [{"$ref": "#/$defs/Request"}, {"$ref": "#/$defs/Response"}, {"$ref": "#/$defs/Event"}],
   "allOf": [
     {
+      "if": {"anyOf": [{"required": ["method"], "properties": {"method": {"const": "app.set_view_context"}}}, {"required": ["event"], "properties": {"event": {"const": "app.set_view_context"}}}]},
+      "then": {"required": ["params"], "properties": {"params": {"$ref": "#/$defs/ViewContext"}}}
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "app.get_focus_context"}}},
+      "then": {"required": ["params"], "properties": {"params": {"type": "object", "properties": {}, "required": [], "additionalProperties": false}}}
+    },
+    {
+      "if": {"required": ["event"], "properties": {"event": {"const": "app.focus_changed"}}},
+      "then": {"required": ["params"], "properties": {"params": {"$ref": "#/$defs/FocusContext"}}}
+    },
+    {
       "if": {"anyOf": [{"required": ["method"], "properties": {"method": {"const": "plugins.list"}}}, {"required": ["event"], "properties": {"event": {"const": "plugins.list"}}}]},
       "then": {
         "required": ["params"],
@@ -78,7 +90,7 @@
       "if": {"required": ["event"], "properties": {"event": {"const": "plugins.changed"}}},
       "then": {
         "required": ["params"],
-        "properties": {"params": {"type": "object", "properties": {"plugin_id": {"type": "string"}, "change": {"enum": ["enabled", "state", "badge", "status_items", "session_tags"]}, "plugin": {"$ref": "#/$defs/PluginRemoteSummary"}}, "required": ["plugin_id", "change", "plugin"], "additionalProperties": false}}
+        "properties": {"params": {"type": "object", "properties": {"plugin_id": {"type": "string"}, "change": {"enum": ["enabled", "state", "badge", "status_items", "session_tags", "view_context"]}, "plugin": {"$ref": "#/$defs/PluginRemoteSummary"}}, "required": ["plugin_id", "change", "plugin"], "additionalProperties": false}}
       }
     },
     {
@@ -364,6 +376,8 @@
             "properties": {
               "handler_id": {"type": "string"},
               "path": {"type": "string", "pattern": "^/"},
+              "context": {"$ref": "#/$defs/FileContext"},
+              "presentation": {"enum":["inspector","panel","tab"]},
               "anchor": {"type": ["string", "null"]}
             },
             "required": ["handler_id", "path"]
@@ -411,6 +425,7 @@
             "type": "object",
             "properties": {
               "open": {"type": "boolean"},
+              "role": {"enum":["panel","inspector"]},
               "mode": {"enum": ["overlay", "docked"], "description": "兼容旧插件的可选字段，宿主按窗口宽度决定布局。"}
             },
             "additionalProperties": false,
@@ -2072,16 +2087,15 @@
         "slots": {"type": "array", "items": {"$ref": "#/$defs/Slot"}},
         "entries": {"type": "object"},
         "webview": {"anyOf": [{"type": "object", "properties": {"entry": {"type": "string"}, "slots": {"type": "array", "uniqueItems": true, "items": {"enum": ["main_view", "command_tab", "right_panel"]}}}, "required": ["entry"], "additionalProperties": false}, {"type": "null"}]},
+        "view_context": {"anyOf": [{"$ref": "#/$defs/FocusContext"}, {"type": "null"}]},
         "right_panel_width": {"type": ["integer", "null"]},
-        "right_panel_scope": {"type": ["array", "null"], "items": {"enum": ["own_main_view", "command", "all"]}},
         "popover_size": {"enum": ["sm", "md", "lg"]},
-        "popover_scope": {"type": ["array", "null"], "items": {"enum": ["own_main_view", "command", "all"]}},
         "rail_badge": {"anyOf": [{"$ref": "#/$defs/RemoteBadge"}, {"type": "null"}]},
         "header_badges": {"type": "object", "additionalProperties": {"$ref": "#/$defs/RemoteBadge"}},
         "status_items": {"type": "array", "items": {"$ref": "#/$defs/StatusItem"}},
         "session_tags": {"type": "object", "additionalProperties": {"$ref": "#/$defs/StatusItem"}}
       },
-      "required": ["id", "name", "version", "description", "icon", "enabled", "state", "error_message", "has_entry", "slots", "entries", "webview", "right_panel_width", "right_panel_scope", "popover_size", "popover_scope", "rail_badge", "header_badges", "status_items", "session_tags"],
+      "required": ["id", "name", "version", "description", "icon", "enabled", "state", "error_message", "has_entry", "slots", "entries", "webview", "view_context", "right_panel_width", "popover_size", "rail_badge", "header_badges", "status_items", "session_tags"],
       "additionalProperties": false
     },
     "ServiceTierOption": {
@@ -3166,6 +3180,9 @@
       "additionalProperties": false,
       "required": ["event"]
     },
+    "FileContext": {"type": "object", "properties": {"view": {"type": "string", "minLength": 1}, "workspace_id": {"type": ["string", "null"]}, "session_id": {"type": ["string", "null"]}}, "required": ["view"], "additionalProperties": false},
+    "FocusContext": {"type": "object", "properties": {"view": {"type": "string", "minLength": 1}, "workspace_id": {"type": ["string", "null"]}, "session_id": {"type": ["string", "null"]}, "runner_ids": {"type": "array", "items": {"type": "string"}}}, "required": ["view", "workspace_id", "session_id", "runner_ids"], "additionalProperties": false},
+    "ViewContext": {"type": "object", "properties": {"workspace_id": {"type": ["string", "null"]}, "session_id": {"type": ["string", "null"]}, "runner_ids": {"type": "array", "items": {"type": "string"}}}, "required": [], "additionalProperties": false},
     "AppState": {
       "type": "object",
       "properties": {
@@ -3222,6 +3239,7 @@
           "properties": {
             "open": {"type": "boolean"},
             "mode": {"enum": ["docked", "overlay"]},
+            "role":{"enum":["panel","inspector"]},
             "plugin_id": {"type": ["string", "null"]}
           },
           "required": ["open", "mode", "plugin_id"],

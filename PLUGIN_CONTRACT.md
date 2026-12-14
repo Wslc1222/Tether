@@ -100,7 +100,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 | RPC 与参数 | 行为和结果 |
 | --- | --- |
-| `plugins.list({})` | 返回 `{plugins:[PluginRemoteSummary]}`。摘要包含 `id, name, version, description, icon, enabled, state, error_message, has_entry, slots, entries, webview, right_panel_width, right_panel_scope, popover_size, popover_scope, rail_badge, header_badges, status_items, session_tags`。状态为 `stopped / running / crashed`。不含启动命令、日志、设置值或密钥。 |
+| `plugins.list({})` | 返回 `{plugins:[PluginRemoteSummary]}`。摘要包含 `id, name, version, description, icon, enabled, state, error_message, has_entry, slots, entries, webview, view_context, right_panel_width, popover_size, rail_badge, header_badges, status_items, session_tags`。状态为 `stopped / running / crashed`。不含启动命令、日志、设置值或密钥。 |
 | `plugins.get_views({plugin_id,slots?,ensure_started?})` | 返回 `{plugin_id,views,rail_badge,header_badges,status_items}`，views 按槽位名映射到 UiNode。省略 slots 取全部，ensure_started 默认 false，启用时按需启动已启用的插件。启动后首帧可通过事件异步到达。 |
 | `plugins.set_slot_visible({plugin_id,slot,visible,surface_id?})` | 仅接受目标声明的槽位。显示时按需启动已启用的插件，返回 `{visible,merged_visible}`。 |
 | `plugins.dispatch_action({plugin_id,action_id,payload?,source?,slot?,surface_id?})` | 与桌面一样投递 ui.action。source 默认 slot，payload 默认 null。返回 `{ok:true}`。 |
@@ -113,7 +113,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 | `plugins.webview_rpc({plugin_id,method,params?,surface_id?})` | 复用 WebView RPC，返回内层结果。events.subscribe 只替换该远程视口的订阅。禁止转发 app.secrets_* 与 plugins.*。 |
 | `plugins.read_asset({plugin_id,path})` | 返回 `{mime_type,data_base64}`。仅 WebView 插件目录内不超过 4 MiB 的常规文件，禁止绝对路径、父目录、NUL 和越界链接。 |
 
-每个插件记录最近一次成功派发动作的来源（Unknown、Desktop、Remote）。远端动作在尚未挂载槽位时即可打开面板。明确的桌面动作优先使用桌面状态，面板和表单仅在桌面处理，即使手机仍挂载该插件。初始化、插件退出或原远端视口释放后恢复 Unknown，此时才按挂载判断归属。若最近来源为远端，或来源未知且仅有远端挂载，`app.get_state` 使用对应视口的 `right_panel`、`command_tabs`、`popover` 和 `modal`，其他字段沿用宿主基础状态。桌面不可用时以缓存的应用和动效状态为基础。面板指令与槽位可见性共同更新远端状态。多端仅挂载且没有明确远端动作来源时，读取状态和表单按调用方及视口 ID 排序选择首个适用视口。
+普通操作按插件记录最近一次成功派发动作的来源（Unknown、Desktop、Remote）。远端动作在尚未挂载槽位时即可打开面板。明确的桌面动作优先使用桌面状态，面板和表单仅在桌面处理，即使手机仍挂载该插件。初始化、插件退出或原远端视口释放后恢复 Unknown，此时才按挂载判断归属。若最近来源为远端，或来源未知且仅有远端挂载，`app.get_state` 使用对应视口的 `right_panel`、`command_tabs`、`popover` 和 `modal`，其他字段沿用宿主基础状态。桌面不可用时以缓存的应用和动效状态为基础。面板指令与槽位可见性共同更新远端状态。多端仅挂载且没有明确远端动作来源时，读取状态和表单按调用方及视口 ID 排序选择首个适用视口。
 
 远程控制时，`ui.show_dialog` 接受与桌面相同的 DialogSpec 或 `{dialog:DialogSpec}`，格式错误返回 `invalid_params`，不会投递表单。字段 default 可以省略或为 null。boolean 接受布尔值，number 接受有限数值，text、textarea、select、runner、workspace、brain 接受字符串。select 必须提供非空 options，label 和 value 均不能是空白，value 必须唯一，除 null 外的默认项须匹配其中一个 value。必填文本的初值允许为空字符串。宿主定向发送 `kind="dialog"` 和 `params={request_id,dialog}`，等待归属视口调用 `plugins.respond_dialog`，向原插件返回 `{submitted,values}`。视口释放、桥接进程退出或等待满 10 分钟时，原插件收到 `{"submitted":false,"values":{}}`。远程控制期间不会在桌面弹出同一表单。
 
@@ -121,7 +121,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 事件及其 params 如下。
 
-- `plugins.changed` 携带 `{plugin_id,change,plugin}`。change 为 enabled、state、badge、status_items 或 session_tags，plugin 为上述摘要。
+- `plugins.changed` 携带 `{plugin_id,change,plugin}`。change 为 enabled、state、badge、status_items、session_tags 或 view_context，plugin 为上述摘要。每个主视图各自上报的 `view_context` 为完整 `FocusContext` 或 null，与当前桌面视图无关。上报值变化、会话或工作区失效时更新摘要，停用及进程停止时随 enabled 或 state 事件清空。
 - `plugins.view_updated` 携带 `{plugin_id,slot,root}`。成功的补丁只投递 `plugins.view_patched`，载荷为 `{plugin_id,slot,key,node}`。缺失基线时可用 get_views 重新取得快照。
 - `plugins.surface_event` 携带 `{plugin_id,surface_id,kind,params}`。kind 为 modal、right_panel、popover、command_tab、dialog、navigate 或 toast。明确的远端动作只投递给发起视口，`app.toast` 也遵循该规则。没有明确远端来源的 toast 使用 surface_id 为 null 的广播。远程来源或来源未知且仅远端挂载时不在桌面打开浮层。有远程目标时桌面返回 unavailable 按成功处理。
 - `plugins.webview_event` 携带 `{plugin_id,surface_id,event,params}`，仅定向发给对应桥接方。桌面与远端 WebView 订阅互相独立，子进程 webview.post_message 在任一端投递成功时返回 `{delivered:true}`。
@@ -171,7 +171,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 问答按 `session_id + question_id` 提交 `answers`，传 null 表示关闭。审批按 `session_id + approval_id` 提交 `option_id`，传 null 表示拒绝。
 
-清单 `subscribe` 设置初始主题。`events.subscribe({topics})` 整体替换订阅，空数组停止推送主题事件，`*` 接收除 `motion` 和 `plugins` 外的主题。初始化快照独立于订阅。
+清单 `subscribe` 设置初始主题。`events.subscribe({topics})` 整体替换订阅，空数组停止推送主题事件，`*` 接收除 `motion`、`focus` 和 `plugins` 外的主题。初始化快照独立于订阅。
 
 | 主题 | 推送事件 |
 | --- | --- |
@@ -236,6 +236,14 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 桌面宿主的 `app.get_state({})` 还返回 `right_panel: {open, mode, plugin_id}`、`popover` 和 `modal`。`right_panel.open` 表示右侧面板当前是否可见，`mode` 为 `overlay` 或 `docked`，无选定插件时 `plugin_id` 为 null。`popover` 打开时为 `{plugin_id, action_id, mode, pinned}`，其中 `mode` 为 `docked` 或 `overlay`。`pinned` 是 v3 过渡兼容布尔字段，等价于 `mode == "docked"`。`modal` 打开时为 `{plugin_id, title, size}`。两者关闭时各自返回 null。
 
+## 业务焦点
+
+`FocusContext` 为 `{view,workspace_id,session_id,runner_ids}`。workspace_id 和 session_id 可为 null，执行器列表缺省为空数组。业务焦点与键盘焦点分离，搜索、输入、临时检视器、浮卡和弹窗不改变业务焦点。保留 `PluginAppState` 及 `app.changed` 的原有含义和字段。
+
+- `app.set_view_context({workspace_id?,session_id?,runner_ids?})` 仅允许声明 `main_view` 的调用方替换自己的业务上下文，返回 `{ok:true}`。省略字段清空相应值，空对象清空业务字段。会话存在时推导所属工作区，指定不一致的工作区返回 `invalid_params`，缺失对象返回 `not_found`。切走不影响其他视图，返回时使用最近上报，停用、停止、崩溃或重启时清除。删除会话时清除对应 session_id，删除工作区时同时清除 workspace_id 和关联 session_id，后台视图同样生效。
+- `app.get_focus_context({})` 返回完整快照。指挥台使用活动会话与其所属工作区，无会话时使用草稿工作区。两种情况下 runner_ids 均列出当前所有可用执行器的 ID。插件主视图的 `view` 为 `plugin:<id>`，只使用自身上报值。未上报、设置、插件管理、大脑网页均不借用指挥台业务字段。
+- 子进程及活跃 WebView 显式订阅 `focus` 后，仅当有效快照改变时收到 `app.focus_changed`，其 `params` 直接为完整快照。初始值使用查询获取。远端仍遵循 V1 的共享应用上下文约定。
+
 ## MCP 工具与资源
 
 `mcp.register_tools({tools})` 和 `mcp.register_resources({resources})` 分别替换本插件的工具和资源目录。每项可指定 `targets`，缺省继承清单 `[mcp].targets`，默认同时面向 `brains` 和 `runners`。进程退出时宿主撤销注册。
@@ -252,7 +260,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 仅声明 `right_panel` 的插件可设置清单顶层整数 `right_panel_width`，范围 280 到 720px，缺省 280px。右侧面板贴齐窗口右缘，和窗口等高。左边缘可拖拽调宽，宿主在运行期间按插件记忆宽度，窗口较窄时限制实际宽度。声明了该槽位的插件的顶栏 `action` 按钮也计入面板触发区。扣除左侧导航、当前可见的次级侧栏和右侧面板后，主区至少剩 640px 时自动使用 `docked`，其余宽度使用 `overlay`。覆盖模式可通过点击面板、关联菜单和触发区之外的位置或按 Escape 收起。
 
-声明 `command_tab` 的插件可调用 `ui.set_command_tab({open, title?, icon?, badge?, badge_tone?, focus?})`。未声明时返回 `forbidden`。每个插件在指挥台会话标签后可打开一个铺满主区的标签页，默认由声明式 UI 呈现；如由同一 WebView 独占标签页和右侧面板，显式切换时会同时收起原槽位，后台标签可再次激活。`open: true` 打开或更新，标题默认插件名，图标用宿主图标名，角标为字符串，颜色沿用 `tab_strip`。`focus` 默认 true，切至指挥台并激活该页，false 只更新标签。`open: false` 或点击关闭按钮移除标签。关闭当前页、选择会话标签或从侧栏选择会话后回到会话内容。可见性变化沿用 `ui.slot_state({slot:"command_tab",visible})`。桌面 `app.get_state({})` 的 `command_tabs` 按打开顺序返回 `{plugin_id,title,active}` 数组。
+声明 `command_tab` 的插件可调用 `ui.set_command_tab({open, title?, icon?, badge?, badge_tone?, focus?})`。未声明时返回 `forbidden`。每个插件在指挥台会话标签后可打开一个铺满主区的标签页，默认由声明式 UI 呈现；如由同一 WebView 独占标签页和右侧面板，显式切换时会同时收起原槽位，后台标签可再次激活。`open: true` 打开或更新，标题默认插件名，图标用宿主图标名，角标为字符串，颜色沿用 `tab_strip`。`focus` 默认 true，切至指挥台并激活该页，false 只更新标签。`open: false` 或点击关闭按钮移除标签。从插件主视图放大到全宽标签时，桌面内部记住来源。关闭活动标签或从该标签缩回右栏时，自动回到仍已启用的来源主视图。关闭后台标签不改变当前视图，主动选择会话或从指挥台重新聚焦该标签会清除旧来源，`focus: false` 只更新标签信息并保留有效来源。可见性变化沿用 `ui.slot_state({slot:"command_tab",visible})`。桌面 `app.get_state({})` 的 `command_tabs` 按打开顺序返回 `{plugin_id,title,active}` 数组。
 
 `diff_editor` 为原生文本对比控件。必填 `path`（非空路径，只用于标识和语言推断）、`original` 和 `modified`（可为空的字符串）。可选 `key`、`language`、`revision`（非负整数）、`mode`（默认 `split`）、`read_only`（默认 false）、`soft_wrap`（默认 false）、`grow`（默认 true）。双栏左侧只读，右侧编辑，空白行用于对齐。`unified` 仅展示可编辑全文，删除处在行号旁提示。只读且修改后为空的删除文件显示标红原文。同一插件在不同槽位使用相同 `key` 时共享编辑器，跨槽位移动和切换模式保留本地编辑、光标、滚动位置及撤销历史。同帧同时展示时，第二个槽位使用独立实例。未指定 `key` 的控件只在当前槽位按节点位置复用。
 
@@ -266,21 +274,27 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 可选 `save_action_id` 在编辑区 Cmd+S 时派发 `ui.action`，槽位来源为 `source: "slot"`，载荷覆写 `path`、`content`（修改后的全文）、`revision`。可选 `change_action_id` 在相对已保存基准的脏状态翻转时立即派发，保存确认时也按新版本立即派发，覆写 `path`、`dirty`（布尔值）、`revision`。两者保留对象 `payload` 的其他字段，非对象按空对象处理，未给版本时发送 null。宿主不读取或写入该路径，插件负责保存。编辑后仅差异计算防抖约 100ms，后台计算超过预算或变更行过多时可省略词级高亮。可用图标包括 `file-diff`、`maximize-2`、`panel-right`、`columns-2` 和 `rows-2`。
 
-清单可设 `right_panel_scope = ["own_main_view", "command"]`。数组中任一项匹配即可。`own_main_view` 对应本插件的主视图，`command` 对应会话指挥台，`all` 对应除大脑网页外的全部视图。缺省或空数组时，有 `main_view` 槽位的插件默认仅在自己的主视图显示，其余插件默认仅在会话指挥台显示。切换视图时关闭面板并清除选中的插件，返回时保持收起。
+有主视图的插件管理自己的持久辅栏，无主视图的工具可在指挥台管理持久辅栏。在其他插件主视图打开右栏时，宿主自动将其作为检视器，保留原辅栏。
 
-声明 `right_panel` 的插件可调用 `ui.set_right_panel({open, mode?})`。`open: true` 选中调用方并打开面板。当前视图超出调用方作用域或未声明槽位时返回 `unavailable`。`open: false` 在当前选中调用方或没有选定插件时关闭面板。兼容旧版调用中的可选 `mode` 字符串 `overlay` 或 `docked`，宿主统一按窗口宽度自动决定模式。
+声明 `right_panel` 的插件可调用 `ui.set_right_panel({open, mode?, role?})`。默认以 `role = "panel"` 操作持久辅栏。`open: true` 选中调用方并打开面板。停用、未声明槽位或不适用的视图时返回 `unavailable`。`open: false` 在当前选中调用方或没有选定插件时关闭面板。兼容旧版调用中的可选 `mode` 字符串 `overlay` 或 `docked`，宿主统一按窗口宽度自动决定模式。
+
+`role = "inspector"` 允许在大脑网页以外的视图临时借用右侧区域。最多同时有一个检视器，替换时不叠栈。调用方已占据打开的持久辅栏时，检视器请求直接复用该辅栏，单次关闭即可收起。已打开的 Inspector 不因业务焦点变化而被强制自动关闭，用户可继续查看当前内容或手动关闭。持久辅栏保留原有控件和滚动状态，恢复时必须仍有效。省略 role 关闭时优先关闭调用方自己的检视器，否则按原持久辅栏归属处理。显式 role 只关闭对应层。关闭按钮、覆盖模式下的 Escape 或外部点击仅关闭最上层。切换主视图清除两层。桌面 `app.get_state.right_panel` 反映物理上可见的一层，检视中附加 `role:"inspector"`。声明式检视器只遮挡底层 WebView，保留挂载、事件、DOM 与文件授权。仅当检视器需要其他插件的 WebView 时才切换单实例网页。关闭时不恢复与已激活网页标签或主视图冲突的持久辅栏。
 
 打开或切换右侧面板的 `button` 和可点击 `box` 可声明 `right_panel_trigger: true`（默认 `false`）。宿主将该控件视为关联触发区，点击时保留右侧面板的当前状态，并照常向插件发出 `ui.action`。插件可在处理动作时调用 `ui.set_right_panel`。禁用的按钮和省略 `action_id` 的 `box` 按普通外部区域处理。
 
-右上角 `popover` 的 `sm`、`md`、`lg` 宽度分别为 260、288、340px。扣除左侧导航栏、可见的次级侧栏、卡片及右侧 12px 留白后，主区至少有 640px 时，卡片停靠在主内容区右侧，与主内容共享顶栏下方的宽度。指挥台顶栏、插件主顶栏、默认插件标题栏和独立 WebView 提示条均横跨主列，卡片顶部距离顶栏底部 6px。停靠与悬浮两种模式的卡片顶部均位于窗口内容区的 46px 处，隐藏顶栏的插件视图、插件管理页和设置页同样使用该位置。停靠态在窗口缩至阈值以下时关闭，点击外部或按 Escape 时保留。空间不足时打开浮卡会悬浮在右上角，可点击外部或按 Escape 关闭。触发区和槽位内的下拉控件可继续交互。拉宽到阈值时，悬浮卡片自动停靠。卡片随内容定高且支持滚动。停靠态和悬浮态的高度上限分别为 560px 和 480px，随视口高度进一步收窄。
+右上角 `popover` 的 `sm`、`md`、`lg` 宽度分别为 260、288、340px。扣除左侧导航栏、可见的次级侧栏、卡片及右侧 12px 留白后，主区至少有 640px 时，卡片停靠在主内容区右侧，与主内容共享顶栏下方的宽度。指挥台顶栏、插件主顶栏、默认插件标题栏和独立 WebView 提示条均横跨主列，卡片顶部距离顶栏底部 6px。停靠与悬浮两种模式的卡片顶部均位于窗口内容区的 46px 处，隐藏顶栏的插件视图、插件管理页和设置页同样使用该位置。停靠态在窗口缩至阈值以下时关闭，点击外部或按 Escape 时保留。空间不足时打开浮卡会悬浮在右上角，可点击外部或按 Escape 关闭。触发区和槽位内的下拉控件可继续交互。拉宽到阈值时，允许停靠的业务浮卡自动停靠。卡片随内容定高且支持滚动。停靠态和悬浮态的高度上限分别为 560px 和 480px，随视口高度进一步收窄。
 
-清单可设 `popover_scope = ["own_main_view", "command"]`，匹配规则和默认值与 `right_panel_scope` 一致。有 `main_view` 槽位的插件默认只在自己的主视图显示浮卡，其余插件默认只在会话指挥台显示。会话指挥台顶栏仅显示作用域允许的浮卡动作。大脑网页始终排除。
+`[[entries.header_actions]]` 通过 `placement` 和 `requires` 声明入口，宿主统一渲染图标、提示、角标与选中态。
 
-有可停靠动作时，宽窗会自动停靠展开浮卡，并派发一次该动作的 `ui.action`。宿主在当前应用运行期间按视图记住最近展开的动作，优先恢复本视图内仍可停靠的记忆项，否则使用按插件 ID 和清单顺序排列的首个可停靠动作。右侧面板、插件弹窗或插件表单可见期间暂停自动展开。主动关闭或被上述界面替换后，当前视图保持收起，直到再次主动打开，或窗口由不可停靠变为可停靠。进入可停靠状态时，宿主清除所有视图的关闭记录。当前视图没有浮卡动作时，按导航栏、次级侧栏和 288px 浮卡计算停靠阈值。
+- `placement = "system"` 的入口固定在左导航栏设置按钮上方，不能声明 `requires`。其浮卡只悬浮，永不自动展开。大脑网页拒绝打开插件浮卡。
+- `placement` 默认 `context`。有主视图且无需求的入口只属于自己的主视图。其余入口属于上下文工具，指挥台显示满足所有需求的工具。可选 `requires` 数组中 `workspace`、`session` 分别要求有效工作区、会话，`runners` 要求非空执行器列表，不能重复。
+- 仅 `entries.rail.target = "main_view"` 可设置 `context_actions = true`，默认 false。开启后在主视图标题栏最右侧显示符合该视图业务焦点的外部工具。设置、插件管理和大脑网页不显示业务工具。系统和外部工具的浮卡始终悬浮，保留当前右栏，不修改停靠记忆。
 
-顶栏图标打开对应浮卡页，再次点击同一入口可关闭。卡片可在当前视图允许的动作中按插件 ID 和清单动作顺序前后翻页，翻页派发 `source: "header_action"`、`slot: "popover"` 的 `ui.action`。浮卡和右侧面板互斥，打开一方立即关闭另一方。切换视图时关闭悬浮卡片或超出新视图作用域的停靠卡片，其余停靠卡片按新视图的可用空间重新判断。
+有符合自动展开条件的动作时，宽窗会自动停靠展开浮卡，并派发一次该动作的 `ui.action`。宿主在当前应用运行期间按视图记住最近展开的动作，优先恢复本视图内仍可停靠的记忆项，否则使用按插件 ID 和清单顺序排列的首个可停靠动作。右侧面板、插件弹窗或插件表单可见期间暂停自动展开。主动关闭或被上述界面替换后，当前视图保持收起，直到再次主动打开，或窗口由不可停靠变为可停靠。进入可停靠状态时，宿主清除所有视图的关闭记录。当前视图没有浮卡动作时，按导航栏、次级侧栏和 288px 浮卡计算停靠阈值。
 
-声明 `popover` 的插件可调用 `ui.set_popover({open, action_id?})`。传 `open: true` 打开或保留指定浮卡，省略 `action_id` 时使用清单中第一个 `mode = "popover"` 动作。传 `open: false` 仅关闭调用方的浮卡。`app.dismiss_popover({})` 保留相同的关闭行为。未声明槽位返回 `forbidden`，指定的动作须为调用方清单中 `mode = "popover"` 的项，否则返回 `invalid_params`。当前视图超出浮卡作用域时，打开请求返回 `unavailable`。
+顶栏图标打开对应浮卡页，再次点击同一入口可关闭。宿主不提供浮卡翻页，插件可自行组织内部内容。允许停靠的业务浮卡和右侧面板互斥。切换视图后按新视图的业务焦点和可用空间重新判断。
+
+声明 `popover` 的插件可调用 `ui.set_popover({open, action_id?})`。传 `open: true` 打开或保留指定浮卡，省略 `action_id` 时使用清单中第一个 `mode = "popover"` 动作。传 `open: false` 仅关闭调用方的浮卡。`app.dismiss_popover({})` 保留相同的关闭行为。未声明槽位返回 `forbidden`，指定的动作须为调用方清单中 `mode = "popover"` 的项，否则返回 `invalid_params`。入口不符合当前视图或业务焦点、插件已停用时返回 `unavailable`。
 
 打开或切换浮卡的 `button` 和带 `action_id` 的 `box` 可声明 `popover_trigger: true`（默认 `false`）。点击这些控件时，悬浮卡片保留当前状态，宿主照常派发 `ui.action`，插件可调用 `ui.set_popover` 控制开关或切页。禁用的按钮和省略 `action_id` 的 `box` 按普通外部区域处理。
 
@@ -341,7 +355,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 - 会话标签由 `{session_id,item}` 提供，`item` 为 `StatusItem`。会话行右侧将宿主识别的 `icon` 渲染为按 `tone` 着色的小图标。缺少图标或图标名无法识别时，显示限宽的 `label` 文字标签。悬停优先显示 `tooltip`，缺省时显示 `label`。点击带 `action_id` 的标签会派发 `source: "session_tag"`、`slot: null` 的 `ui.action`，透传 `payload`，并保持当前会话选择。
 - 宿主事件 `ui.slot_state({slot,visible})` 反映可见性变化。`ui.action` 提供 `action_id`、`source`、`slot`、`payload`。对于 `rich_blocks` 声明的语言，宿主可请求 `ui.render_block({language,code})`，插件返回 `{node,label?}`。
 
-带进程入口的插件可用 `[[file_handlers]]` 声明会话文件处理器。每项包含唯一的 `id`、`label` 和 `extensions`（如 `["md", "trace.json"]`，省略开头的点，匹配时忽略大小写）。桌面点击文件会将该插件本次操作来源设为桌面，后续打开槽位不沿用之前的远端操作来源。用户点击匹配的现有本地文件时，宿主先按插件 ID 和清单顺序选取首个已启用的精确扩展名匹配项，未匹配再按相同顺序选择 `extensions = ["*"]` 兜底（每份清单至多一个，含无后缀及点文件），发送 `ui.open_file({handler_id,path,anchor})`。其中 `path` 为绝对路径，`anchor` 为行列锚点或 null。插件可打开文件，也可用 `ui.render` 和 `app.navigate` 展示声明式预览，接管后返回 `{handled:true}`。插件拒绝、失败或超时时，对话图片交给系统打开，其他路径在 Finder 中定位。改动文件的右键菜单可直接在 Finder 中定位，插件也可调用 `app.reveal_in_finder({path})`。
+带进程入口的插件可用 `[[file_handlers]]` 声明会话文件处理器。每项包含唯一的 `id`、`label` 和 `extensions`（如 `["md", "trace.json"]`，省略开头的点，匹配时忽略大小写）。桌面点击文件会将该插件本次操作来源设为桌面，后续打开槽位不沿用之前的远端操作来源。用户点击匹配的现有本地文件时，宿主先按插件 ID 和清单顺序选取首个已启用的精确扩展名匹配项，未匹配再按相同顺序选择 `extensions = ["*"]` 兜底（每份清单至多一个，含无后缀及点文件），发送 `ui.open_file({handler_id,path,anchor,context?,presentation?})`。其中 `path` 为绝对路径，`anchor` 为行列锚点或 null。可选 `context` 快照包含 `{view,workspace_id?,session_id?}`，优先取消息的 `source_turn` 会话和工作区（含 actions、tags 内的嵌套图片和 Markdown），仅在未指定来源时继承外层或取视图业务焦点，仅指挥台使用活动会话或草稿作为默认值。显式来源会话已失效时禁用相对路径，绝对路径仍可打开，两个 ID 均为 null。无关联时两个 ID 为空，按只读单文件处理。此信息不授予文件权限。`presentation` 可为 `inspector`、`panel` 或 `tab`，只表达建议。桌面在非指挥台或持久辅栏已由其他插件打开时建议 inspector，其余建议 panel。文件预览收到普通 panel 建议时复用已有槽位，尚未打开时遵循用户设置的默认位置。声明式 `image` 的本地文件也走此流程，未接管时由系统打开。插件可打开文件，也可用 `ui.render` 和 `app.navigate` 展示声明式预览，接管后返回 `{handled:true}`。插件拒绝、失败或超时时，对话图片交给系统打开，其他路径在 Finder 中定位。改动文件的右键菜单可直接在 Finder 中定位，插件也可调用 `app.reveal_in_finder({path})`。
 
 ## 能力对齐与演进约束
 

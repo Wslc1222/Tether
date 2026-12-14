@@ -920,3 +920,67 @@ for line in sys.stdin:
     }
     host.stop_all().await;
 }
+
+#[tokio::test]
+async fn process_focus_events_exclude_wildcard_and_clear_on_restart() {
+    use tether_plugins::PluginAppState;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for (id, topic) in [("caller", "focus"), ("observer", "*")] {
+        let path = write_plugin(
+            root,
+            id,
+            r#"
+import sys,json
+def send(**frame): print(json.dumps(frame),flush=True)
+for line in sys.stdin:
+    f=json.loads(line)
+    if f.get("event")=="host.shutdown":break
+    if f.get("event")=="app.focus_changed":
+        with open("changes","a") as out: out.write(json.dumps(f["params"])+"\n")
+    if f.get("event")=="ui.action":
+        send(id=1,method="app.set_view_context",params={"runner_ids":["first"]})
+    if f.get("id")==1:
+        assert f["ok"]
+        send(event="app.log",params={"level":"info","message":"done"})
+"#,
+        );
+        let source = fs::read_to_string(&path)
+            .unwrap()
+            .replace("settings_section", "main_view");
+        fs::write(path,format!("{source}\nsubscribe=['{topic}']\n[entries.rail]\nicon='file'\nlabel='主区'\ntarget='main_view'")).unwrap();
+    }
+    let host = discover(runtime(), root, [root]);
+    host.push_app_state(PluginAppState {
+        active_view: Some("plugin:caller".into()),
+        ..Default::default()
+    });
+    host.start_enabled_plugins().await;
+    let mut changes = host.subscribe();
+    for _ in 0..2 {
+        host.dispatch_action_from("caller", "focus", json!({}), "slot", None)
+            .await
+            .unwrap();
+        wait_change(&mut changes, "caller", |change| {
+            *change == PluginChange::Logs
+        })
+        .await;
+    }
+    host.stop_plugin("caller").await.unwrap();
+    host.start_plugin("caller").await.unwrap();
+    assert!(host.snapshot("caller").unwrap().view_context.is_none());
+    assert!(host.stop_all().await.is_empty());
+    assert!(!root.join("observer/changes").exists());
+    let changes = fs::read_to_string(root.join("caller/changes")).unwrap();
+    let frames: Vec<serde_json::Value> = changes
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|v| v["runner_ids"] == json!(["first"]))
+            .count(),
+        1
+    );
+}

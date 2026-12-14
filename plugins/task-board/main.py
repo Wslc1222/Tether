@@ -384,6 +384,7 @@ class TaskBoardPlugin:
         self.quick_add_seq: int = 0
         self.search_seq: int = 0
         self.selected_task_id: str | None = None
+        self._view_context: tuple[str | None, str | None] | None = None
 
         self._next_rpc_id = 1
         self._pending: dict[Any, Callable[[bool, Any, Any], None]] = {}
@@ -1672,7 +1673,28 @@ class TaskBoardPlugin:
         count = self.store.unread_count if self.settings.get("show_rail_badge", True) else 0
         self.notify("ui.set_badge", target="rail", count=count)
 
+    def _sync_view_context(self) -> None:
+        # 筛选暂时隐藏选中项时只切换上报的上下文，不改变列表的选中状态。
+        selected = None
+        if self.selected_task_id:
+            filtered = self.filter_tasks(
+                status=self.status_filter, workspace_id=self.workspace_filter, query=self.search_query
+            )
+            selected = next((task for task in filtered if task["id"] == self.selected_task_id), None)
+        workspace_id = self._effective_workspace_id(selected) if selected else self.workspace_filter
+        session_id = selected.get("session_id") if selected else None
+        if workspace_id not in self.workspaces:
+            workspace_id = session_id = None
+        elif self.sessions.get(session_id, {}).get("workspace_id") != workspace_id:
+            session_id = None
+        if self._view_context != (workspace_id, session_id):
+            self.request("app.set_view_context", {
+                "workspace_id": workspace_id, "session_id": session_id, "runner_ids": [],
+            })
+            self._view_context = (workspace_id, session_id)
+
     def render_all(self) -> None:
+        self._sync_view_context()
         self._render_rail_badge()
         self.notify("ui.render", slot="left_sidebar", root=self.build_left_sidebar())
         self.main_view_dirty = True
@@ -1793,6 +1815,8 @@ class TaskBoardPlugin:
                 for task in linked_tasks
             ):
                 self.render_all()
+            elif workspace_changed and linked_tasks:
+                self._sync_view_context()
             return True
 
         if event == "core.workspace_changed":

@@ -8,6 +8,53 @@ import org.junit.Test
 class PluginTest {
     private fun obj(json: String) = WireJson.parseToJsonElement(json).jsonObject
 
+    @Test fun ownerContextMatchesToolsAndExpiresWithoutBorrowingCommandFocus() {
+        val owner = WireJson.decodeFromString<PluginSummary>("""{
+            "id":"owner","enabled":true,"slots":["main_view"],
+            "entries":{"rail":{"target":"main_view","context_actions":true}},
+            "view_context":{"view":"plugin:owner","workspace_id":"w","session_id":"s","runner_ids":["local"]}
+        }""")
+        val tool = PluginSummary("tool", enabled = true, slots = listOf("popover"),
+            entries = obj("""{"header_actions":[
+                {"id":"details","requires":["workspace","session","runners"]},
+                {"id":"files","requires":["workspace"]}
+            ]}"""))
+        val command = setOf("workspace","session","runners")
+        var state = SessionState(plugins = listOf(owner,tool))
+        fun actions() = PluginActions(state.plugins.single { it.id == "owner" }, command)
+        fun change(focus: PluginViewContext?) {
+            state = state.pluginEvent("plugins.changed", PluginEvent(
+                id = "owner", change = "view_context", plugin = owner.copy(viewContext = focus)
+            ))
+        }
+        assertEquals(listOf("details","files"), actions().headers(tool).map { it.str("id") })
+        assertEquals("details",actions().drawerEntry(tool)?.action?.str("id"))
+        change(owner.viewContext?.copy(sessionId = null))
+        assertEquals("files",actions().headers(tool).single().str("id"))
+        assertEquals("files",actions().drawerEntry(tool)?.action?.str("id"))
+        change(PluginViewContext(runnerIds = listOf("local")))
+        assertNull(actions().drawerEntry(tool))
+        change(null)
+        assertTrue(actions().headers(tool).isEmpty())
+        assertNull(actions().drawerEntry(tool))
+        assertTrue(PluginActions(owner.copy(entries = obj("{}")), command).headers(tool).isEmpty())
+        assertEquals("details",PluginActions(null,command).drawerEntry(tool)?.action?.str("id"))
+    }
+
+    @Test fun drawerRespectsPrivateAndSystemActionsAndExplicitNavigation() {
+        val owner = PluginSummary("owner",enabled = true, slots = listOf("main_view"),
+            entries = obj("""{"header_actions":[{"id":"private"}]}"""))
+        val system = PluginSummary("tools",enabled = true, entries = obj("""{"header_actions":[
+            {"id":"task","requires":["session"]},{"id":"status","placement":"system"}
+        ]}"""))
+        val command = PluginActions(null)
+        assertTrue(command.headers(owner).isEmpty())
+        assertEquals(owner,command.drawerEntry(owner)?.plugin)
+        assertEquals("private",PluginActions(owner).headers(owner).single().str("id"))
+        assertEquals("status",PluginActions(owner).drawerEntry(system)?.action?.str("id"))
+        assertNull(command.drawerEntry(system.copy(enabled = false)))
+    }
+
     @Test fun snapshotAndPluginEvents() {
         assertTrue(WireJson.decodeFromString<Snapshot>("{}").plugins.isEmpty())
         val p = """{"id":"sample","name":"示例","enabled":true,"entries":{"rail":{"label":"入口"}},"slots":["main_view"],"future":1}"""

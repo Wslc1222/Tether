@@ -69,7 +69,8 @@ internal fun SessionDrawer(
     connection: EndpointState,
     endpoint: RelayMacEndpoint,
     visible: Boolean,
-    onPlugin: (PluginSummary) -> Unit,
+    pluginActions: PluginActions,
+    onPlugin: (PluginDrawerEntry) -> Unit,
     sessionTags: @Composable (String) -> Unit,
     currentSessionId: String?,
     currentWorkspaceId: String?,
@@ -261,11 +262,12 @@ internal fun SessionDrawer(
         }
 
         LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp)) {
-            val plugins = state.plugins.filter { it.enabled && (it.target != null || it.headers.isNotEmpty()) }
+            val plugins = state.plugins.mapNotNull(pluginActions::drawerEntry)
             if (plugins.isNotEmpty()) item {
                 Text("插件", Modifier.padding(vertical = 8.dp), color = palette.textSecondary)
-                plugins.forEach { p ->
-                    androidx.compose.material3.TextButton({ onPlugin(p) }, Modifier.fillMaxWidth(), enabled = connected) {
+                plugins.forEach { entry ->
+                    val p = entry.plugin
+                    androidx.compose.material3.TextButton({ onPlugin(entry) }, Modifier.fillMaxWidth(), enabled = connected) {
                         Text(pluginGlyph(p.rail?.str("icon") ?: p.icon))
                         Text(p.rail?.str("label", p.name) ?: p.name, Modifier.weight(1f).padding(start = 10.dp))
                         PluginBadge(p.railBadge)

@@ -4,7 +4,8 @@ use serde_json::{json, Value};
 use tether_core::{SqliteStore, TetherRuntime};
 use tether_plugins::{
     settings::{MemorySecretStore, PluginSettingsStore},
-    ActivationMode, HeaderActionMode, PluginHost, PluginSlot, PopoverSize, SettingKind,
+    ActivationMode, HeaderActionMode, HeaderActionPlacement, PluginHost, PluginSlot, PopoverSize,
+    SettingKind,
 };
 
 #[test]
@@ -73,6 +74,8 @@ fn bundled_manifest_is_valid_and_discoverable() {
             HeaderActionMode::Popover
         )
     );
+    assert_eq!(action.placement, HeaderActionPlacement::System);
+    assert!(action.requires.is_empty());
     let [brain] = manifest.brains.as_slice() else {
         panic!("应只声明手机来源");
     };

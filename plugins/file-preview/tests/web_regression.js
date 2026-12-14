@@ -90,6 +90,42 @@ assert.equal(sent.length,beforeSave,"无本地修改时不应发送保存请求"
 if(context.undoFrames) process.exit(0);
 
 vm.runInContext(`
+const groupFile=stateFor("group.py","from B");
+groupFile.tabs[0].workspace_id="B";
+deliver(groupFile);
+paint("edit");
+editor.value="unsaved B"; editor.oninput();
+const groupEditor=editor;
+aside.hidden=false;
+search.value="group";
+browse();
+const oldRequest=sent.at(-1);
+deliver({type:"workspace",root:"/command-A"});
+assert.equal($("#workspace").textContent,"command-A");
+assert.equal(search.value,"");
+assert.equal(sent.at(-1).type,"browse");
+assert.equal(sent.at(-1).query,"");
+deliver({type:"tree",id:oldRequest.id,items:[{name:"stale",path:"/root/stale"}]});
+assert.doesNotMatch(nav.textContent,/stale/);
+deliver({type:"workspace",root:null});
+assert.equal(search.disabled,true);
+assert.match(nav.textContent,/没有工作区/);
+assert.equal(editor,groupEditor);
+assert.equal(editor.value,"unsaved B");
+assert.equal(state.tabs[0].workspace_id,"B");
+flush();
+assert.equal(sent.at(-1).content,"unsaved B");
+deliver({...groupFile,root:null,tabs:[{...groupFile.tabs[0],workspace_id:null}],
+  document:{...groupFile.document,read_only:true},draft:"unsaved B"});
+assert.equal(editor.readOnly,true);
+assert.equal(editor.value,"unsaved B");
+assert.doesNotMatch(tools.textContent,/保存/);
+const readOnlyCount=sent.length;
+save();
+assert.equal(sent.length,readOnlyCount);
+`,context);
+
+vm.runInContext(`
 deliver(stateFor("a.py","start"));
 paint("edit");
 editor.value="first"; editor.oninput();

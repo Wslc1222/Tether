@@ -40,8 +40,9 @@ impl PluginSnapshot {
             "id":m.id,"name":m.name,"version":m.version,"description":m.description,
             "icon":m.icon,"enabled":self.enabled,"state":state,"error_message":error,
             "has_entry":m.entry.is_some(),"slots":m.slots,"entries":m.entries,"webview":m.webview,
-            "right_panel_width":m.right_panel_width,"right_panel_scope":m.right_panel_scope,
-            "popover_size":m.popover_size,"popover_scope":m.popover_scope,
+            "view_context":self.view_context,
+            "right_panel_width":m.right_panel_width,
+            "popover_size":m.popover_size,
             "rail_badge":self.rail_badge,"header_badges":self.header_badges,
             "status_items":self.status_items,"session_tags":self.session_tags
         })

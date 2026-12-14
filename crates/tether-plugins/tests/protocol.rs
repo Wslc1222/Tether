@@ -537,10 +537,26 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    use std::io::{BufRead, BufReader, Write};
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
     {
-        use std::io::Write;
         let mut stdin = child.stdin.take().unwrap();
         writeln!(stdin, "{}", serde_json::to_string(&init).unwrap()).unwrap();
+        let request: Value = serde_json::from_str(&output.next().unwrap().unwrap()).unwrap();
+        frames.validate(&request).unwrap();
+        let RpcFrame::Request { id, method, params } = serde_json::from_value(request).unwrap()
+        else {
+            panic!("期望用量面板查询初始业务焦点")
+        };
+        assert_eq!(method, "app.get_focus_context");
+        assert_eq!(params, json!({}));
+        let focus = json!({"view":"command","workspace_id":"w","session_id":null,"runner_ids":[]});
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::to_string(&RpcFrame::ok(id, focus)).unwrap()
+        )
+        .unwrap();
         writeln!(
             stdin,
             "{}",
@@ -548,21 +564,16 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         )
         .unwrap();
     }
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
     let mut events = Vec::new();
-    for line in output
-        .stdout
-        .split(|b| *b == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        let wire: Value = serde_json::from_slice(line).unwrap();
+    for line in output {
+        let wire: Value = serde_json::from_str(&line.unwrap()).unwrap();
         frames.validate(&wire).unwrap();
         let RpcFrame::Event { event, .. } = serde_json::from_value(wire).unwrap() else {
             panic!("期望插件事件")
         };
         events.push(event);
     }
+    assert!(child.wait().unwrap().success());
     assert_eq!(events, ["ui.set_status_items", "ui.render"]);
     for invalid in [
         json!({"type":"init"}),
@@ -1340,8 +1351,6 @@ fn frame_schema_validates_box_avatar_and_textarea_completions() {
 
 #[test]
 fn manifest_and_frame_schemas_agree_on_wave_one_fields() {
-    use tether_plugins::{PluginManifest, RightPanelScope};
-
     let manifests = jsonschema::validator_for(
         &serde_json::from_str(include_str!(
             "../../../schemas/plugin-manifest-v3.schema.json"
@@ -1357,50 +1366,44 @@ fn manifest_and_frame_schemas_agree_on_wave_one_fields() {
             "header_actions":[{"id":"summary","mode":"popover","icon":"blocks","label":"摘要"}]
         }
     });
-    for (slots, rail, default) in [
-        (
-            json!(["main_view", "right_panel", "popover"]),
-            "main_view",
-            RightPanelScope::OwnMainView,
-        ),
-        (
-            json!(["right_panel", "popover"]),
-            "right_panel",
-            RightPanelScope::Command,
-        ),
+    manifest["slots"] = json!(["main_view", "right_panel", "popover"]);
+    manifests.validate(&manifest).unwrap();
+    let parsed: PluginManifest = serde_json::from_value(manifest.clone()).unwrap();
+    assert!(!parsed.entries.rail.unwrap().context_actions);
+    assert!(parsed.entries.header_actions[0].requires.is_empty());
+    manifest["entries"]["rail"]["context_actions"] = json!(true);
+    manifest["entries"]["header_actions"][0]["requires"] =
+        json!(["session", "workspace", "runners"]);
+    manifests.validate(&manifest).unwrap();
+    let parsed: PluginManifest = serde_json::from_value(manifest.clone()).unwrap();
+    assert!(parsed.entries.rail.unwrap().context_actions);
+    assert_eq!(parsed.entries.header_actions[0].requires.len(), 3);
+    let reject = |bad: Value| {
+        assert!(!manifests.is_valid(&bad), "{bad}");
+        assert!(serde_json::from_value::<PluginManifest>(bad).is_err());
+    };
+    for field in ["right_panel_scope", "popover_scope", "intents"] {
+        let mut bad = manifest.clone();
+        bad[field] = json!([]);
+        reject(bad);
+    }
+    for req in [
+        json!(["workspace", "workspace"]),
+        json!(["unknown"]),
+        Value::Null,
     ] {
-        manifest["slots"] = slots;
-        manifest["entries"]["rail"]["target"] = json!(rail);
-        manifests.validate(&manifest).unwrap();
-        let parsed: PluginManifest = serde_json::from_value(manifest.clone()).unwrap();
-        assert_eq!(parsed.effective_right_panel_scopes(), [default]);
-        assert_eq!(parsed.effective_popover_scopes(), [default]);
-
-        for (field, scopes) in [
-            (
-                "right_panel_scope",
-                PluginManifest::effective_right_panel_scopes as fn(&PluginManifest) -> _,
-            ),
-            ("popover_scope", PluginManifest::effective_popover_scopes),
-        ] {
-            for (scope, expected) in [
-                (Value::Null, vec![default]),
-                (json!([]), vec![default]),
-                (
-                    json!(["command", "all"]),
-                    vec![RightPanelScope::Command, RightPanelScope::All],
-                ),
-            ] {
-                manifest[field] = scope;
-                manifests.validate(&manifest).unwrap();
-                let parsed: PluginManifest = serde_json::from_value(manifest.clone()).unwrap();
-                assert_eq!(scopes(&parsed), expected);
-            }
-            manifest[field] = json!(["settings"]);
-            assert!(!manifests.is_valid(&manifest));
-            assert!(serde_json::from_value::<PluginManifest>(manifest.clone()).is_err());
-            manifest.as_object_mut().unwrap().remove(field);
-        }
+        let mut bad = manifest.clone();
+        bad["entries"]["header_actions"][0]["requires"] = req;
+        reject(bad);
+    }
+    let mut bad = manifest.clone();
+    bad["entries"]["header_actions"][0]["auto_open"] = json!(true);
+    reject(bad);
+    manifest["slots"] = json!(["right_panel", "popover"]);
+    manifest["entries"]["rail"]["target"] = json!("right_panel");
+    for value in [true, false] {
+        manifest["entries"]["rail"]["context_actions"] = json!(value);
+        reject(manifest.clone());
     }
 
     let schema: Value = serde_json::from_str(include_str!(
@@ -1686,4 +1689,77 @@ fn granted_file_result_requires_a_scoped_uuid_and_metadata() {
     result.validate(&grant).unwrap();
     grant["url"] = json!("file:///tmp/example.pdf");
     assert!(!result.is_valid(&grant));
+}
+
+#[test]
+fn collaboration_manifest_and_frames_follow_v3_schema() {
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-manifest-v3.schema.json"
+    ))
+    .unwrap();
+    let protocol: Value = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let manifests = jsonschema::draft202012::new(&manifest).unwrap();
+    let frames = jsonschema::draft202012::new(&protocol).unwrap();
+    let base = json!({"protocol_version":3,"id":"helper","name":"测试","version":"1","entry":"python3 main.py",
+        "slots":["popover"],
+        "entries":{"header_actions":[{"mode":"popover","placement":"system","label":"状态","icon":"info","id":"status"}]}
+    });
+    manifests.validate(&base).unwrap();
+    let parsed: PluginManifest = serde_json::from_value(base.clone()).unwrap();
+    assert_eq!(
+        parsed.entries.header_actions[0].placement,
+        tether_plugins::HeaderActionPlacement::System
+    );
+    let mut bad = base.clone();
+    bad.as_object_mut().unwrap().remove("entry");
+    assert!(!manifests.is_valid(&bad));
+    for req in [json!([]), json!(["workspace"])] {
+        let mut bad = base.clone();
+        bad["entries"]["header_actions"][0]["requires"] = req;
+        assert!(!manifests.is_valid(&bad));
+        assert!(serde_json::from_value::<PluginManifest>(bad).is_err());
+    }
+    let context =
+        json!({"view":"plugin:demo","workspace_id":"w","session_id":null,"runner_ids":["r"]});
+    for (method, params) in [
+        (
+            "app.set_view_context",
+            json!({"workspace_id":"w","runner_ids":["r"]}),
+        ),
+        ("app.get_focus_context", json!({})),
+        (
+            "ui.open_file",
+            json!({"handler_id":"open","path":"/tmp/a","presentation":"inspector","context":{"view":"settings"}}),
+        ),
+        (
+            "ui.set_right_panel",
+            json!({"open":true,"role":"inspector"}),
+        ),
+        ("ui.set_popover", json!({"open":true})),
+    ] {
+        frames
+            .validate(&json!({"id":1,"method":method,"params":params}))
+            .unwrap();
+    }
+    frames
+        .validate(&json!({"event":"app.focus_changed","params":context}))
+        .unwrap();
+    assert!(!frames.is_valid(&json!({"event":"app.focus_changed","params":{"view":"command"}})));
+    for (method, params) in [
+        ("app.set_view_context", json!({"view":"command"})),
+        ("ui.set_right_panel", json!({"open":true,"role":"modal"})),
+        ("ui.set_popover", json!({"open":true,"extra":null})),
+        (
+            "ui.open_file",
+            json!({"handler_id":"open","path":"/tmp/a","presentation":"unknown"}),
+        ),
+    ] {
+        assert!(
+            !frames.is_valid(&json!({"id":1,"method":method,"params":params})),
+            "{method}"
+        );
+    }
 }

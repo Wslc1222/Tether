@@ -54,6 +54,87 @@ fn events<'a>(reply: &'a Value, name: &'a str) -> impl Iterator<Item = &'a Value
 const BRIDGE: &str = "remote_surface=true\nsubscribe=['plugins']";
 
 #[tokio::test]
+async fn remote_summary_reports_background_view_context_and_invalidation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    probe(root, "bridge", BRIDGE);
+    probe(
+        root,
+        "owner",
+        r#"
+slots=["main_view"]
+[entries.rail]
+icon="blocks"
+label="项目"
+target="main_view"
+context_actions=true
+"#,
+    );
+    let runtime = Arc::new(
+        TetherRuntime::with_default_runners(SqliteStore::open_in_memory().unwrap()).unwrap(),
+    );
+    let workspace = runtime
+        .add_workspace(root, tether_core::AccessMode::ReadOnly)
+        .unwrap();
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            "codex",
+            tether_core::SessionOrigin::Local,
+            "后台会话",
+            None,
+            None,
+        )
+        .unwrap();
+    let host = discover(runtime.clone(), root, [root]);
+    host.start_enabled_plugins().await;
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let check = |reply: Value, change: &str, expected: Value| {
+        let summary = reply["result"]["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "owner")
+            .unwrap();
+        assert_eq!(summary["view_context"], expected);
+        let event = events(&reply, "plugins.changed")
+            .find(|e| e["plugin_id"] == "owner" && e["change"] == change)
+            .unwrap();
+        assert_eq!(event["plugin"], *summary);
+        validator
+            .validate(&json!({"event":"plugins.changed","params":event}))
+            .unwrap();
+    };
+    let list = || call(&host, "bridge", "plugins.list", json!({}));
+    let changes = runtime.subscribe();
+    let reply = call(
+        &host,
+        "owner",
+        "app.set_view_context",
+        json!({"session_id":session.id,"runner_ids":["local"]}),
+    )
+    .await;
+    assert_eq!(reply["ok"], true);
+    let mut context = json!({"view":"plugin:owner","workspace_id":workspace.id,"session_id":session.id,"runner_ids":["local"]});
+    check(list().await, "view_context", context.clone());
+    runtime.delete_session(&session.id).unwrap();
+    host.push_runtime_event(changes.recv_timeout(WAIT).unwrap());
+    context["session_id"] = Value::Null;
+    check(list().await, "view_context", context.clone());
+    runtime.remove_workspace(&workspace.id).unwrap();
+    host.push_runtime_event(changes.recv_timeout(WAIT).unwrap());
+    context["workspace_id"] = Value::Null;
+    check(list().await, "view_context", context);
+    host.set_plugin_enabled("owner", false).unwrap();
+    check(list().await, "enabled", Value::Null);
+    assert!(host.stop_all().await.is_empty());
+}
+
+#[tokio::test]
 async fn shared_visibility_patch_overlay_and_crash_cleanup() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

@@ -40,10 +40,6 @@ pub struct PluginManifest {
     pub slots: Vec<PluginSlot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub right_panel_width: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub right_panel_scope: Option<Vec<RightPanelScope>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub popover_scope: Option<Vec<RightPanelScope>>,
     #[serde(default)]
     pub entries: PluginEntries,
     #[serde(default)]
@@ -59,37 +55,6 @@ pub struct PluginManifest {
     pub brains: Vec<PluginBrainSpec>,
     #[serde(default)]
     pub settings: Vec<SettingFieldSpec>,
-}
-
-impl PluginManifest {
-    pub fn effective_right_panel_scopes(&self) -> Vec<RightPanelScope> {
-        self.effective_scopes(self.right_panel_scope.as_deref())
-    }
-
-    pub fn effective_popover_scopes(&self) -> Vec<RightPanelScope> {
-        self.effective_scopes(self.popover_scope.as_deref())
-    }
-
-    fn effective_scopes(&self, scopes: Option<&[RightPanelScope]>) -> Vec<RightPanelScope> {
-        scopes
-            .filter(|scopes| !scopes.is_empty())
-            .map(<[RightPanelScope]>::to_vec)
-            .unwrap_or_else(|| {
-                vec![if self.slots.contains(&PluginSlot::MainView) {
-                    RightPanelScope::OwnMainView
-                } else {
-                    RightPanelScope::Command
-                }]
-            })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RightPanelScope {
-    OwnMainView,
-    Command,
-    All,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,8 +123,7 @@ pub enum RailTarget {
     RightPanel,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RailEntrySpec {
     pub icon: String,
     pub label: String,
@@ -170,6 +134,40 @@ pub struct RailEntrySpec {
     pub main_layout: Option<MainLayout>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_host_header: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub context_actions: bool,
+}
+
+impl<'de> Deserialize<'de> for RailEntrySpec {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Rail {
+            icon: String,
+            label: String,
+            target: RailTarget,
+            sidebar_mode: Option<SidebarMode>,
+            main_layout: Option<MainLayout>,
+            hide_host_header: Option<bool>,
+            #[serde(default, deserialize_with = "crate::ui::deserialize_some")]
+            context_actions: Option<bool>,
+        }
+        let rail = Rail::deserialize(de)?;
+        if rail.target != RailTarget::MainView && rail.context_actions.is_some() {
+            return Err(serde::de::Error::custom(
+                "context_actions 仅适用于 main_view",
+            ));
+        }
+        Ok(Self {
+            icon: rail.icon,
+            label: rail.label,
+            target: rail.target,
+            sidebar_mode: rail.sidebar_mode,
+            main_layout: rail.main_layout,
+            hide_host_header: rail.hide_host_header,
+            context_actions: rail.context_actions.unwrap_or_default(),
+        })
+    }
 }
 
 impl RailEntrySpec {
@@ -335,13 +333,75 @@ pub struct PluginEntries {
     pub header_actions: Vec<HeaderActionSpec>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeaderActionPlacement {
+    #[default]
+    Context,
+    System,
+}
+
+impl HeaderActionPlacement {
+    fn is_context(&self) -> bool {
+        *self == Self::Context
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextRequirement {
+    Workspace,
+    Session,
+    Runners,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct HeaderActionSpec {
     pub id: String,
     pub icon: String,
     pub label: String,
     pub mode: HeaderActionMode,
+    #[serde(default, skip_serializing_if = "HeaderActionPlacement::is_context")]
+    pub placement: HeaderActionPlacement,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<ContextRequirement>,
+}
+
+impl<'de> Deserialize<'de> for HeaderActionSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Action {
+            id: String,
+            icon: String,
+            label: String,
+            mode: HeaderActionMode,
+            #[serde(default)]
+            placement: HeaderActionPlacement,
+            #[serde(default, deserialize_with = "crate::ui::deserialize_some")]
+            requires: Option<Vec<ContextRequirement>>,
+        }
+        let action = Action::deserialize(de)?;
+        if action.placement == HeaderActionPlacement::System && action.requires.is_some() {
+            return Err(serde::de::Error::custom("系统入口不能声明 requires"));
+        }
+        let requires = action.requires.unwrap_or_default();
+        if requires
+            .iter()
+            .enumerate()
+            .any(|(i, item)| requires[..i].contains(item))
+        {
+            return Err(serde::de::Error::custom("requires 不可重复"));
+        }
+        Ok(Self {
+            id: action.id,
+            icon: action.icon,
+            label: action.label,
+            mode: action.mode,
+            placement: action.placement,
+            requires,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

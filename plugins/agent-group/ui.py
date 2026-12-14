@@ -1,7 +1,5 @@
 """群聊的 GPUI 声明式界面，由 Tether 宿主渲染。"""
 
-import math
-import time
 from collections import Counter
 from datetime import datetime
 
@@ -9,8 +7,6 @@ from store import execution_key, execution_name, same_member_selection
 from zlib import crc32
 
 
-MISSING = "未提供"
-GENERIC_LIMIT_LABELS = {"主要额度", "次要额度", "额度窗口"}
 COMPOSER_KEY = "composer_input"
 IDENTITY_TONES = ("info", "accent", "success", "brain")
 PERMISSION_PRESENTATION = {
@@ -518,30 +514,18 @@ def build_history_topic(
     return {"kind": "column", "key": "history-topic-view", "gap": "sm", "children": cards}
 
 
-def _popover(title, content, *, refresh=False):
-    right = []
-    if refresh:
-        right.append(_button("刷新额度", "refresh_quota", icon="refresh-cw", tone="ghost", size="xs"))
-    right.append(_button("›", "quota_page_next", tone="ghost", size="xs", tooltip="下一页"))
-    header = _row([
-        {"kind": "box", "direction": "row", "width": 52, "children": [
-            _button("‹", "quota_page_prev", tone="ghost", size="xs", tooltip="上一页"),
-        ]},
-        {"kind": "box", "grow": True, "children": [_text(title, "label", align="center")]},
-        {"kind": "box", "direction": "row", "justify": "end", "gap": "none", "width": 52, "children": right},
-    ], gap="xs", wrap=False)
-    return {"kind": "box", "min_height": 168, "gap": "sm", "children": [header, *content]}
-
-
 def build_filter_popover(group, members, member_states, queued_keys, latest, view_mode, member_filter):
+    controls = [_text("视图筛选", "label", align="center")]
+    root = {"kind": "box", "min_height": 168, "gap": "sm", "children": controls}
     if not group:
-        return _popover("视图筛选", [_text("先在左侧选择一个群聊", "caption", "muted", align="center")])
+        controls.append(_text("先在左侧选择一个群聊", "caption", "muted", align="center"))
+        return root
     group_payload = {"group_id": group["id"], "topic_id": group["topic_id"]}
-    controls = [{
+    controls.append({
         "kind": "segmented", "key": "view-mode", "action_id": "set_view_mode", "full_width": True,
         "options": [{"value": "all", "label": "全部"}, {"value": "main", "label": "主线"}],
         "selected": None if member_filter else view_mode,
-    }]
+    })
     if view_mode != "all" or member_filter is not None:
         controls.append(_button(
             "恢复全部", "set_view_mode", key="restore-all", payload={**group_payload, "value": "all"},
@@ -597,7 +581,7 @@ def build_filter_popover(group, members, member_states, queued_keys, latest, vie
             rows.append(_row(actions, key=f"member-status-{key}", gap="none", wrap=False))
     if rows:
         controls.append({"kind": "scroll", "key": "filter-members", "max_height": 300, "children": rows})
-    return _popover("视图筛选", controls)
+    return root
 
 
 def build_composer_send_actions(group, recipient_busy, follow_up_mode):
@@ -637,13 +621,13 @@ def build_main_header(
         member_id, slot = member_filter
         member = next(member for member in members if member["id"] == member_id)
         current_filter = execution_name(member, slot)
-    quota_button = _button(
-        "视图与额度", "toggle_quota_popover", icon="gauge", size="xs", popover_trigger=True,
+    view_button = _button(
+        "群聊视图", "toggle_view_options", icon="layers", size="xs", popover_trigger=True,
         tone="secondary" if popover_visible or current_filter else "ghost",
-        tooltip=f"视图与额度（当前筛选：{current_filter}）" if current_filter else "视图与额度",
+        tooltip=f"群聊视图（当前筛选：{current_filter}）" if current_filter else "群聊视图",
     )
     if group is None:
-        return {**root, "children": [_text("智能体群聊", "title"), quota_button]}
+        return {**root, "children": [_text("智能体群聊", "title"), view_button]}
 
     group_payload = {"group_id": group["id"], "topic_id": group["topic_id"]}
     overview = []
@@ -689,7 +673,7 @@ def build_main_header(
             "停止话题" if active_count >= 2 else "停止", "stop_group", payload=group_payload,
             icon="square", icon_only=active_count < 2, tone="danger", size="xs",
         ))
-    header_right.append(quota_button)
+    header_right.append(view_button)
     header_right.append({
         "kind": "box", "key": "member-overview", "direction": "row",
         "align": "center", "gap": "xs", "surface": "inset", "radius": "full", "padding_x": "sm", "padding_y": "xs",
@@ -881,103 +865,6 @@ def build_main_view(
         composer["completions"] = [{"trigger": "@", "title": "提及群成员", "items": items}]
 
     return {**root, "children": [timeline, composer]}
-
-
-def _duration(minutes):
-    days, remainder = divmod(minutes, 24 * 60)
-    hours, minutes = divmod(remainder, 60)
-    return " ".join(
-        f"{value} {unit}"
-        for value, unit in ((days, "天"), (hours, "小时"), (minutes, "分"))
-        if value
-    ) or "0 分"
-
-
-def _quota_ring(runner_id, limit, now, repeated_pool):
-    label = (limit.get("label") or "额度窗口").strip()
-    pool, _, suffix = label.partition(" · ")
-    minutes = limit.get("window_minutes")
-    window = "每周" if minutes == 10080 else _duration(minutes) if minutes else None
-    if pool in GENERIC_LIMIT_LABELS:
-        short = window or pool
-    elif repeated_pool and (window or suffix):
-        short = f"{pool} · {window or suffix}"
-    else:
-        short = pool
-    full = label
-    if minutes and _duration(minutes) not in label and window not in label:
-        full += f" · {window}"
-
-    used = limit.get("used_percent")
-    if used is None and limit.get("used") is not None and limit.get("limit"):
-        used = 100 * limit["used"] / limit["limit"]
-    if limit.get("reached"):
-        remaining = 0.0
-    elif used is not None:
-        remaining = max(0.0, min(100.0, 100.0 - used))
-    else:
-        remaining = None
-    value_label = f"{remaining:.0f}%" if remaining is not None else "—"
-
-    resets = limit.get("resets_at_ms")
-    if resets is None:
-        caption, reset_detail = "未计时", "未开始计时" if remaining == 100 else "未提供重置时间"
-    elif resets <= now:
-        caption, reset_detail = "已到期", "已到重置时间"
-    else:
-        duration = _duration(math.ceil((resets - now) / 60_000))
-        caption = duration.replace(" ", "") + "后"
-        reset_detail = f"{duration}后重置"
-
-    brand = label.lower()
-    if any(word in brand for word in ("claude", "anthropic", "sonnet", "opus", "haiku")):
-        style = {"color": "#D97757"}
-    elif "gemini" in brand or "google" in brand:
-        style = {"color": "#3B82F6" if "flash" in brand else "#6366F1"}
-    elif runner_id == "codex" or any(word in brand for word in ("codex", "openai", "gpt")):
-        style = {"tone": "neutral"}
-    else:
-        style = {"tone": "accent"}
-    return {
-        "kind": "progress", "variant": "circle", "size": "sm", "label": short,
-        "value": remaining / 100.0 if remaining is not None else None, "value_label": value_label,
-        "caption": caption, "tooltip": f"{full} · 剩余 {value_label} · {reset_detail}", **style,
-    }
-
-
-def build_quota_popover(members, runners, accounts):
-    runner_ids = dict.fromkeys([*(member["runner_id"] for member in members), *runners, *accounts])
-    now = time.time() * 1000
-    groups = []
-    for runner_id in runner_ids:
-        account = accounts.get(runner_id, {})
-        name = runners.get(runner_id, {}).get("display_name") or runner_id
-        plan = (account.get("plan") or {}).get("label")
-        items = [_text(f"{name} · {plan}" if plan else name, "label", truncate=True)]
-        limits = account.get("limits")
-        state = account.get("state")
-        if state == "ok" and limits:
-            pools = [(limit.get("label") or "").partition(" · ")[0] for limit in limits]
-            counts = Counter(pools)
-            items.append({
-                "kind": "grid", "columns": 1 if len(limits) == 1 else 2 if len(limits) % 2 == 0 else 3,
-                "gap": "xs", "min_column_width": 64,
-                "children": [_quota_ring(runner_id, limit, now, counts[pool] > 1)
-                             for limit, pool in zip(limits, pools)],
-            })
-        else:
-            status = {
-                "unsupported": MISSING, "signed_out": "未登录", "ok": f"额度{MISSING}",
-                "error": account.get("message") or "获取额度失败",
-            }.get(state, "尚未获取")
-            items.append(_text(status, "caption", "warning" if state == "error" else "muted", max_lines=1))
-        groups.append({"kind": "box", "key": f"quota-{runner_id}", "gap": "sm", "padding_y": "sm",
-                       "children": items})
-    if not groups:
-        groups.append(_text("暂无执行器", "caption", "muted"))
-    return _popover("额度", [{
-        "kind": "scroll", "key": "quota-groups", "direction": "vertical", "max_height": 360, "children": groups,
-    }], refresh=True)
 
 
 def _workspace_options(workspaces):
