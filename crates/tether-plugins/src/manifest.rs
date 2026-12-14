@@ -96,6 +96,26 @@ pub enum RightPanelScope {
 #[serde(deny_unknown_fields)]
 pub struct PluginWebViewSpec {
     pub entry: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<PluginSlot>,
+}
+
+impl PluginWebViewSpec {
+    pub fn effective_slots(&self) -> &[PluginSlot] {
+        if self.slots.is_empty() {
+            &[PluginSlot::MainView]
+        } else {
+            &self.slots
+        }
+    }
+}
+
+impl PluginManifest {
+    pub fn webview_owns(&self, slot: PluginSlot) -> bool {
+        self.webview
+            .as_ref()
+            .is_some_and(|spec| spec.effective_slots().contains(&slot))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,7 +442,7 @@ pub(crate) enum ManifestError {
     Invalid(&'static str),
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .bytes()
@@ -521,8 +541,21 @@ pub(crate) fn read_manifest(
     }
 
     if let Some(webview) = &manifest.webview {
-        if !slots.contains(&PluginSlot::MainView)
-            || !manifest
+        let mut owned = BTreeSet::new();
+        for slot in webview.effective_slots() {
+            if !matches!(
+                slot,
+                PluginSlot::MainView | PluginSlot::CommandTab | PluginSlot::RightPanel
+            ) || !slots.contains(slot)
+                || !owned.insert(slot)
+            {
+                return Err(ManifestError::Invalid(
+                    "webview.slots 只能包含已声明且不重复的 main_view、command_tab、right_panel",
+                ));
+            }
+        }
+        if owned.contains(&PluginSlot::MainView)
+            && !manifest
                 .entries
                 .rail
                 .as_ref()
@@ -657,6 +690,7 @@ pub(crate) fn read_manifest(
     }
 
     let mut handler_ids = BTreeSet::new();
+    let mut has_fallback = false;
     for handler in &manifest.file_handlers {
         let mut extensions = BTreeSet::new();
         if !valid_id(&handler.id)
@@ -664,6 +698,9 @@ pub(crate) fn read_manifest(
             || handler.label.trim().is_empty()
             || handler.extensions.is_empty()
             || handler.extensions.iter().any(|extension| {
+                if extension == "*" {
+                    return std::mem::replace(&mut has_fallback, true);
+                }
                 !extension.split('.').all(valid_id)
                     || !extensions.insert(extension.to_ascii_lowercase())
             })

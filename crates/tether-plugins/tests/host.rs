@@ -891,3 +891,32 @@ secret = true
     assert!(secrets.get("plugin:configured:token").unwrap().is_none());
     assert!(host.stop_all().await.is_empty());
 }
+
+#[tokio::test]
+async fn wildcard_handles_dotfiles_after_all_exact_handlers() {
+    let root = tempfile::tempdir().unwrap();
+    for (id, extension) in [("a-any", "*"), ("z-exact", "png")] {
+        let manifest = write_plugin(
+            root.path(),
+            id,
+            r#"
+import json, sys
+for line in sys.stdin:
+    frame=json.loads(line)
+    if frame.get("method")=="ui.open_file":
+        p=frame["params"]
+        accepted=p["handler_id"]==("z-exact" if p["path"].endswith(".PNG") else "a-any")
+        print(json.dumps(dict(id=frame["id"],ok=True,result=dict(handled=accepted))),flush=True)
+"#,
+        );
+        let original = fs::read_to_string(&manifest).unwrap();
+        fs::write(manifest,format!("{original}\n[[file_handlers]]\nid='{id}'\nlabel='预览'\nextensions=['{extension}']\n")).unwrap();
+    }
+    let host = discover(runtime(), root.path(), [root.path()]);
+    for name in ["image.PNG", "Dockerfile", "Makefile", ".env", ".gitignore"] {
+        let path = root.path().join(name);
+        fs::write(&path, "test").unwrap();
+        assert!(host.open_file(&path, None).await, "{name}");
+    }
+    host.stop_all().await;
+}

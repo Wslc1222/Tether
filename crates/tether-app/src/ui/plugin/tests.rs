@@ -6973,3 +6973,216 @@ fn overlay_toast_is_clickable_above_the_right_panel(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn dual_webview_moves_between_command_tab_and_overlay_panel(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginHost::discover_in_with_settings(
+        Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap()),
+        [Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")],
+        PluginSettingsStore::new(
+            dir.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    );
+    let id = "file-preview";
+    let mut snapshot = host.snapshot(id).unwrap();
+    snapshot.enabled = true;
+    snapshot.state = PluginState::Running;
+    let catalog = |snapshot| PluginCatalog {
+        scan: 1,
+        plugins: BTreeMap::from([(id.into(), Arc::new(snapshot))]),
+        ..Default::default()
+    };
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let handle = cx.open_window(size(px(900.), px(650.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.sync_plugin_catalog(catalog(snapshot.clone()), window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    for (method, slot) in [
+        ("ui.set_right_panel", PluginSlot::RightPanel),
+        ("ui.set_command_tab", PluginSlot::CommandTab),
+        ("ui.set_right_panel", PluginSlot::RightPanel),
+    ] {
+        plugin_call(handle, &mut visual, id, method, json!({"open":true}))
+            .try_recv()
+            .unwrap()
+            .unwrap();
+        handle
+            .update(&mut visual, |view, _, cx| {
+                view.toast(crate::ui::toast::ToastKind::Success, "已保存文件", cx)
+            })
+            .unwrap();
+        draw(&mut visual);
+        let (toast, web) = if slot == PluginSlot::CommandTab {
+            ("plugin-tab-toast", "plugin-command-tab")
+        } else {
+            ("plugin-panel-toast", "plugin-panel-webview")
+        };
+        assert!(
+            visual.debug_bounds(toast).unwrap().bottom() <= visual.debug_bounds(web).unwrap().top()
+        );
+        assert!(visual.update(|window, _| texts(window)
+            .iter()
+            .any(|t| t.visible() && t.text() == "已保存文件")));
+        handle
+            .update(&mut visual, |view, _, cx| {
+                assert_eq!(view.plugin_webview_target(), Some((id, slot)));
+                assert_eq!(
+                    view.plugins.visible,
+                    std::collections::BTreeSet::from([(id.into(), slot)])
+                );
+                if slot == PluginSlot::RightPanel {
+                    assert!(!view.plugin_webview_occluded());
+                    view.set_overlay_open("plugin-dialog", true, cx);
+                    assert!(view.plugin_webview_occluded());
+                    view.set_overlay_open("plugin-dialog", false, cx);
+                }
+            })
+            .unwrap();
+    }
+    let file = dir.path().canonicalize().unwrap().join("readme.txt");
+    fs::write(&file, "hello").unwrap();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            let grant = view
+                .plugin_webview
+                .borrow_mut()
+                .grant_file(id, &file)
+                .unwrap();
+            let url = grant["url"].as_str().unwrap();
+            snapshot.enabled = false;
+            view.sync_plugin_catalog(catalog(snapshot), window, cx);
+            assert!(view.plugin_webview_target().is_none());
+            assert!(!view.plugin_webview.borrow().has_grant(id, url));
+        })
+        .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn three_webview_slots_keep_grants_and_background_tab_click_takes_over(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("triple");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("index.html"), "<title>预览</title>").unwrap();
+    fs::write(
+        dir.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="triple"
+name="三槽位"
+version="1"
+entry="python3 main.py"
+slots=["main_view","command_tab","right_panel"]
+right_panel_scope=["all"]
+[entries.rail]
+target="main_view"
+label="三槽位"
+icon="file-text"
+[webview]
+entry="index.html"
+slots=["main_view","command_tab","right_panel"]
+"#,
+    )
+    .unwrap();
+    let host = PluginHost::discover_in_with_settings(
+        Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap()),
+        [temp.path()],
+        PluginSettingsStore::new(
+            temp.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+    );
+    let mut snapshot = host.snapshot("triple").unwrap();
+    snapshot.enabled = true;
+    snapshot.state = PluginState::Running;
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let handle = cx.open_window(size(px(1550.), px(730.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Plugin("triple".into()), false);
+        view.sync_plugin_catalog(
+            PluginCatalog {
+                scan: 1,
+                plugins: BTreeMap::from([("triple".into(), Arc::new(snapshot))]),
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    draw(&mut visual);
+    let file = dir.join("index.html").canonicalize().unwrap();
+    let grant = handle
+        .read_with(&visual, |view, _| {
+            view.plugin_webview
+                .borrow_mut()
+                .grant_file("triple", &file)
+                .unwrap()
+        })
+        .unwrap();
+    let check = |visual: &mut VisualTestContext, slot| {
+        draw(visual);
+        handle
+            .read_with(visual, |view, _| {
+                assert_eq!(view.plugin_webview_target(), Some(("triple", slot)));
+                assert_eq!(
+                    view.plugins.visible,
+                    std::collections::BTreeSet::from([("triple".into(), slot)])
+                );
+                assert!(view
+                    .plugin_webview
+                    .borrow()
+                    .has_grant("triple", grant["url"].as_str().unwrap()));
+                assert_eq!(view.plugin_panel_open, slot == PluginSlot::RightPanel);
+                assert_eq!(
+                    view.plugins.active_command_tab.is_some(),
+                    slot == PluginSlot::CommandTab
+                );
+            })
+            .unwrap();
+    };
+    let open = |visual: &mut VisualTestContext, method| {
+        plugin_call(handle, visual, "triple", method, json!({"open":true}))
+            .try_recv()
+            .unwrap()
+            .unwrap();
+    };
+    check(&mut visual, PluginSlot::MainView);
+    open(&mut visual, "ui.set_command_tab");
+    check(&mut visual, PluginSlot::CommandTab);
+    open(&mut visual, "ui.set_right_panel");
+    check(&mut visual, PluginSlot::RightPanel);
+    click(&mut visual, "plugin-tab:triple");
+    check(&mut visual, PluginSlot::CommandTab);
+    open(&mut visual, "ui.set_right_panel");
+    check(&mut visual, PluginSlot::RightPanel);
+    click(&mut visual, "plugin-rail:triple");
+    check(&mut visual, PluginSlot::MainView);
+    open(&mut visual, "ui.set_right_panel");
+    check(&mut visual, PluginSlot::RightPanel);
+    click(&mut visual, "plugin-rail:triple");
+    check(&mut visual, PluginSlot::MainView);
+    open(&mut visual, "ui.set_command_tab");
+    click(&mut visual, "plugin-tab:session:empty");
+    draw(&mut visual);
+    open(&mut visual, "ui.set_right_panel");
+    draw(&mut visual);
+    click(&mut visual, "plugin-tab:triple");
+    draw(&mut visual);
+    handle
+        .read_with(&visual, |view, _| {
+            assert!(!view.plugin_panel_open);
+            assert_eq!(
+                view.plugin_webview_target(),
+                Some(("triple", PluginSlot::CommandTab))
+            );
+        })
+        .unwrap();
+}

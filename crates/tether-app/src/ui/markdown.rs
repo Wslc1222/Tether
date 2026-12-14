@@ -452,7 +452,12 @@ impl TetherWindow {
                     Some(LinkTarget::External(url)) => cx.open_url(url.as_str()),
                     Some(LinkTarget::Local(path, anchor)) => {
                         let _ = link_view.update(cx, |view, cx| {
-                            view.open_conversation_file(path, anchor, cx);
+                            view.open_conversation_file(
+                                path,
+                                anchor,
+                                |cx, path| cx.reveal_path(path),
+                                cx,
+                            );
                         });
                     }
                     None => {
@@ -854,18 +859,19 @@ impl TetherWindow {
         &mut self,
         path: PathBuf,
         anchor: Option<String>,
+        fallback: fn(&mut App, &Path),
         cx: &mut Context<Self>,
     ) {
         if let Some(worker) = &self.plugins.worker {
             let handled = worker.open_file(path.clone(), anchor);
             cx.spawn(async move |_, cx| {
                 if handled.await != Ok(true) {
-                    cx.update(|cx| cx.reveal_path(&path));
+                    cx.update(|cx| fallback(cx, &path));
                 }
             })
             .detach();
         } else {
-            cx.reveal_path(&path);
+            fallback(cx, &path);
         }
     }
 }

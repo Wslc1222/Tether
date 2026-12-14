@@ -1389,11 +1389,18 @@ impl TetherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if id.is_some() && self.view != View::Command {
-            self.set_view(View::Command, window, cx);
-        }
-        if self.plugins.active_command_tab.as_deref() != id {
+        let changed = self.plugins.active_command_tab.as_deref() != id;
+        if changed {
             self.plugins.active_command_tab = id.map(str::to_owned);
+        }
+        if let Some(id) = id {
+            self.select_webview_slot(id, tether_plugins::PluginSlot::CommandTab, cx);
+            // set_view 同步原生页面前，目标标签必须已经可见。
+            if self.view != View::Command {
+                self.set_view(View::Command, window, cx);
+            }
+        }
+        if changed {
             if id.is_some() {
                 window.blur(cx);
             } else if self.view == View::Command {
@@ -2043,9 +2050,10 @@ impl TetherWindow {
         }
         .render(cx);
         let view = cx.entity().downgrade();
-        let toast = (!self.open_overlays.contains("plugin-right-panel"))
-            .then(|| self.toast_element(false, window, cx))
-            .flatten();
+        let toast = (self.plugin_webview_target().is_none()
+            && !self.open_overlays.contains("plugin-right-panel"))
+        .then(|| self.toast_element(false, window, cx))
+        .flatten();
         v_flex()
             .flex_1()
             .min_h_0()

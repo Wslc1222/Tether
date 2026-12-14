@@ -9,6 +9,8 @@ mod permissions;
 #[cfg(target_os = "macos")]
 mod plugin_webview;
 mod plugin_worker;
+#[cfg(target_os = "macos")]
+mod quick_look;
 mod runner_mcp;
 mod state;
 mod terminal;

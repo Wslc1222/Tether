@@ -493,6 +493,39 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         "file_handlers":[{"id":"markdown","label":"预览 Markdown","extensions":["md","trace.json"]}]
     });
     manifests.validate(&extensions).unwrap();
+    extensions["file_handlers"][0]["extensions"] = json!(["*"]);
+    manifests.validate(&extensions).unwrap();
+    extensions["file_handlers"][0]["extensions"] = json!(["*", "*"]);
+    assert!(!manifests.is_valid(&extensions));
+    for method in ["webview.grant_file_url", "app.quick_look"] {
+        frames
+            .validate(&json!({"id":1,"method":method,"params":{"path":"/tmp/test.pdf"}}))
+            .unwrap();
+        for params in [
+            json!({"path":"relative"}),
+            json!({"path":"/tmp/test.pdf","extra":1}),
+            json!({"path":null}),
+            json!({}),
+            json!(["/tmp/test.pdf"]),
+        ] {
+            assert!(!frames.is_valid(&json!({"id":1,"method":method,"params":params})));
+        }
+    }
+    frames
+        .validate(&json!({"id":1,"method":"webview.revoke_file_url","params":{}}))
+        .unwrap();
+    for params in [
+        json!({"url":null}),
+        json!({"all":true}),
+        json!({"url":""}),
+        json!({"url":"https://example.com"}),
+        json!([]),
+    ] {
+        assert!(
+            !frames.is_valid(&json!({"id":1,"method":"webview.revoke_file_url","params":params}))
+        );
+    }
+    frames.validate(&json!({"id":1,"method":"webview.revoke_file_url","params":{"url":"tether-plugin://files/_file/test"}})).unwrap();
     extensions["file_handlers"][0]["extensions"] = json!([".md"]);
     assert!(!manifests.is_valid(&extensions));
     let mut child = std::process::Command::new("python3")
@@ -1640,4 +1673,17 @@ fn chat_timeline_patches_each_slot_and_validates_presentation() {
         assert!(serde_json::from_value::<UiNode>(node.clone()).is_err());
         assert!(!validator.is_valid(&frame(node)));
     }
+}
+
+#[test]
+fn granted_file_result_requires_a_scoped_uuid_and_metadata() {
+    let schema: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let result = jsonschema::draft202012::new(&schema["$defs"]["GrantFileUrlResult"]).unwrap();
+    let mut grant = json!({"url":"tether-plugin://file-preview/_file/4ff32b77-0e3a-4195-8fcc-501a0d6ff833","mime_type":"application/pdf","size":842});
+    result.validate(&grant).unwrap();
+    grant["url"] = json!("file:///tmp/example.pdf");
+    assert!(!result.is_valid(&grant));
 }

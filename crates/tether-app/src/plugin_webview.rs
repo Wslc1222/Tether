@@ -6,7 +6,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::LazyLock,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock,
+    },
     time::Duration,
 };
 
@@ -40,6 +43,9 @@ use crate::{
     webview::{appkit_frame, install_webview_key_equivalent_guard},
 };
 
+#[path = "plugin_webview/files.rs"]
+mod files;
+
 const SCHEME: &str = "tether-plugin";
 const BRIDGE: &str = "tetherPlugin";
 const EXTERNAL_LINK: &str = "tetherPluginExternalLink";
@@ -47,8 +53,8 @@ const CSP: &str = concat!(
     "default-src 'self' tether-plugin:; ",
     "script-src 'self' 'unsafe-inline' tether-plugin:; ",
     "style-src 'self' 'unsafe-inline' tether-plugin:; ",
-    "img-src 'self' tether-plugin: data: blob:; font-src 'self' tether-plugin: data:; ",
-    "connect-src 'self' tether-plugin:; object-src 'none'; base-uri 'self'; form-action 'none';"
+    "img-src 'self' tether-plugin: data: blob:; font-src 'self' tether-plugin: data: blob:; ",
+    "connect-src 'self' tether-plugin:; media-src 'self' tether-plugin: blob:; frame-src 'self' tether-plugin: blob:; object-src 'self' tether-plugin: blob:; base-uri 'self'; form-action 'none';"
 );
 const RELOAD_LIMIT: u8 = 2;
 const MAX_LOADING_EVENTS: usize = 128;
@@ -56,6 +62,7 @@ const MAX_LOADING_EVENTS: usize = 128;
 #[derive(PartialEq, Eq)]
 pub(crate) struct PluginPage {
     pub(crate) id: String,
+    pub(crate) restart_count: u64,
     pub(crate) directory: PathBuf,
     pub(crate) entry: String,
 }
@@ -118,6 +125,7 @@ pub(crate) type PluginWebReply = Box<dyn FnOnce(Result<Value, RpcError>)>;
 type Dispatch = Rc<dyn Fn(String, u64, PluginWebRequest, PluginWebReply)>;
 
 pub(crate) struct PluginWebViewHost {
+    files: VecDeque<files::Grant>,
     page: Option<PluginPage>,
     root: Option<PathBuf>,
     generation: u64,
@@ -146,6 +154,7 @@ impl Default for PluginWebViewHost {
 impl PluginWebViewHost {
     fn with_idle_timeout(idle_timeout: Duration) -> Self {
         Self {
+            files: VecDeque::new(),
             page: None,
             root: None,
             generation: 0,
@@ -178,6 +187,9 @@ impl PluginWebViewHost {
             native.hide();
             // SAFETY: WebKit 在主线程停止旧页面及其资源任务。
             unsafe { native.view.stopLoading() };
+        }
+        if let Some(previous) = state.page.take() {
+            state.revoke_files(&previous.id, None);
         }
         state.generation += 1;
         state.document = None;
@@ -488,7 +500,7 @@ impl Drop for Native {
 
 struct DelegateState {
     host: Weak<RefCell<PluginWebViewHost>>,
-    tasks: RefCell<HashMap<usize, Rc<Cell<bool>>>>,
+    tasks: RefCell<HashMap<usize, Arc<AtomicBool>>>,
 }
 
 define_class!(
@@ -514,11 +526,17 @@ define_class!(
                     return;
                 };
                 let key = std::ptr::from_ref(task) as usize;
-                let cancelled = Rc::new(Cell::new(false));
+                let cancelled = Arc::new(AtomicBool::new(false));
                 self.ivars()
                     .tasks
                     .borrow_mut()
                     .insert(key, cancelled.clone());
+                let method = request
+                    .HTTPMethod()
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "GET".into());
+                let mut stream = None;
+                let mut pdf_page = None;
                 let resource = self.ivars().host.upgrade().ok_or(403).and_then(|host| {
                     let state = host.borrow();
                     let page = state.page.as_ref().ok_or(403)?;
@@ -526,31 +544,69 @@ define_class!(
                     if !page.owns(&url) {
                         return Err(403);
                     }
-                    if request
-                        .HTTPMethod()
-                        .is_some_and(|method| method.to_string() != "GET")
-                    {
+                    if !matches!(method.as_str(), "GET" | "HEAD") {
                         return Err(405);
                     }
-                    local_resource(root, &url)
+                    let route = url.path().ok_or(400)?.to_string();
+                    if route.starts_with("/_file/") {
+                        let range = if method == "GET" {
+                            request
+                                .valueForHTTPHeaderField(&NSString::from_str("Range"))
+                                .map(|h| h.to_string())
+                        } else {
+                            None
+                        };
+                        let response = state.file_response(&page.id, &route, range.as_deref())?;
+                        let mime = response.mime;
+                        if mime == "application/pdf" {
+                            if let Some(query) = url.query() {
+                                pdf_page = files::page_number(&query.to_string())?;
+                            }
+                        }
+                        stream = Some(response);
+                        Ok((mime, Vec::new()))
+                    } else {
+                        local_resource(root, &url)
+                    }
                 });
+                if let (Some(page), Some(pdf), "GET") = (pdf_page, &stream, method.as_str()) {
+                    self.start_pdf(task, key, cancelled, &url, pdf, page);
+                    return;
+                }
                 let (status, mime, data) = match resource {
-                    Ok((mime, data)) => (200, mime, data),
+                    Ok((mime, data)) => (stream.as_ref().map_or(200, |r| r.status), mime, data),
                     Err(status) => (status, "text/plain; charset=utf-8", Vec::new()),
                 };
+                let mut fields = vec![
+                    ("Content-Type", mime.to_owned()),
+                    (
+                        "Content-Security-Policy",
+                        if stream.is_some() {
+                            files::FILE_CSP
+                        } else {
+                            CSP
+                        }
+                        .to_owned(),
+                    ),
+                    ("Cache-Control", "no-store".into()),
+                    ("X-DNS-Prefetch-Control", "off".into()),
+                    ("X-Content-Type-Options", "nosniff".into()),
+                ];
+                if let Some(r) = &stream {
+                    fields.push(("Accept-Ranges", "bytes".into()));
+                    fields.push((
+                        "Content-Length",
+                        (r.region.end - r.region.start).to_string(),
+                    ));
+                    if let Some(range) = &r.content_range {
+                        fields.push(("Content-Range", range.clone()));
+                    }
+                }
+                let keys: Vec<_> = fields.iter().map(|(k, _)| NSString::from_str(k)).collect();
+                let values: Vec<_> = fields.iter().map(|(_, v)| NSString::from_str(v)).collect();
                 let headers = NSDictionary::from_slices(
-                    &[
-                        &*NSString::from_str("Content-Type"),
-                        &*NSString::from_str("Content-Security-Policy"),
-                        &*NSString::from_str("Cache-Control"),
-                        &*NSString::from_str("X-DNS-Prefetch-Control"),
-                    ],
-                    &[
-                        &*NSString::from_str(mime),
-                        &*NSString::from_str(CSP),
-                        &*NSString::from_str("no-store"),
-                        &*NSString::from_str("off"),
-                    ],
+                    &keys.iter().map(|k| &**k).collect::<Vec<_>>(),
+                    &values.iter().map(|v| &**v).collect::<Vec<_>>(),
                 );
                 if let Some(response) =
                     NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
@@ -562,7 +618,46 @@ define_class!(
                     )
                 {
                     task.didReceiveResponse(&response);
-                    if !cancelled.get() && !data.is_empty() {
+                    if let Some(stream) = stream.filter(|r| {
+                        method == "GET"
+                            && !r.region.is_empty()
+                            && !cancelled.load(Ordering::Relaxed)
+                    }) {
+                        // 每次主循环只交付一个分片，WebKit 取消后不再调用 task。
+                        let task = objc2::Message::retain(task);
+                        let delegate = objc2::Message::retain(self);
+                        let offset = Cell::new(stream.region.start);
+                        let tick = RcBlock::new(move |timer: std::ptr::NonNull<NSTimer>| {
+                            if cancelled.load(Ordering::Relaxed) {
+                                timer.as_ref().invalidate();
+                                return;
+                            }
+                            let chunk = stream.chunk(offset.get());
+                            if let Ok(data) = chunk {
+                                offset.set(offset.get() + data.len() as u64);
+                                task.didReceiveData(&NSData::from_vec(data));
+                                if offset.get() < stream.region.end
+                                    && !cancelled.load(Ordering::Relaxed)
+                                {
+                                    return;
+                                }
+                                if !cancelled.load(Ordering::Relaxed) {
+                                    task.didFinish();
+                                }
+                            } else {
+                                task.didFailWithError(&NSError::errorWithDomain_code_userInfo(
+                                    &NSString::from_str("NSURLErrorDomain"),
+                                    -1100,
+                                    None,
+                                ));
+                            }
+                            delegate.ivars().tasks.borrow_mut().remove(&key);
+                            timer.as_ref().invalidate();
+                        });
+                        NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.001, true, &tick);
+                        return;
+                    }
+                    if method == "GET" && !cancelled.load(Ordering::Relaxed) && !data.is_empty() {
                         task.didReceiveData(&NSData::from_vec(data));
                     }
                     let active = self.ivars().tasks.borrow_mut().remove(&key).is_some();
@@ -584,7 +679,7 @@ define_class!(
         fn stop(&self, _: &WKWebView, task: &ProtocolObject<dyn WKURLSchemeTask>) {
             let key = std::ptr::from_ref(task) as usize;
             if let Some(cancelled) = self.ivars().tasks.borrow_mut().remove(&key) {
-                cancelled.set(true);
+                cancelled.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -598,12 +693,21 @@ define_class!(
             decide: &DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
             let url = unsafe { action.request().URL() };
-            let allowed = url.as_ref().is_some_and(|url| self.owns(url))
-                && unsafe {
-                    action
-                        .targetFrame()
-                        .is_some_and(|frame| frame.isMainFrame())
-                };
+            let allowed = unsafe { action.targetFrame() }.is_some_and(|frame| {
+                url.as_ref().is_some_and(|url| {
+                    let resource = url
+                        .path()
+                        .is_some_and(|p| p.to_string().starts_with("/_file/"));
+                    if unsafe { frame.isMainFrame() } {
+                        self.owns(url) && !resource
+                    } else {
+                        (resource && self.owns(url))
+                            || url.absoluteString().is_some_and(|s| {
+                                matches!(s.to_string().as_str(), "about:srcdoc" | "about:blank")
+                            })
+                    }
+                })
+            });
             decide.call((if allowed {
                 WKNavigationActionPolicy::Allow
             } else {
@@ -653,6 +757,7 @@ define_class!(
                     state.document_loaded = false;
                     state.loading_events.clear();
                     state.native = None;
+                    state.files.clear();
                     if state.page.is_some() {
                         state.reloads += 1;
                         state.failed = state.reloads > RELOAD_LIMIT;
@@ -703,6 +808,12 @@ define_class!(
                 return;
             };
             let mut state = host.borrow_mut();
+            if url
+                .path()
+                .is_some_and(|path| path.to_string().starts_with("/_file/"))
+            {
+                return;
+            }
             let Some(page) = state.page.as_ref().filter(|page| page.owns(&url)) else {
                 return;
             };
@@ -855,38 +966,9 @@ fn local_resource(root: &Path, url: &NSURL) -> Result<(&'static str, Vec<u8>), i
     if !path.is_file() {
         return Err(404);
     }
-    let extension = Path::new(relative)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let mime = match extension.as_str() {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" | "map" => "application/json",
-        "txt" => "text/plain; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "avif" => "image/avif",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "ico" => "image/x-icon",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "ttf" => "font/ttf",
-        "otf" => "font/otf",
-        "wasm" => "application/wasm",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "pdf" => "application/pdf",
-        _ => "application/octet-stream",
-    };
+    let mime = files::mime_type(Path::new(relative));
     let data = fs::read(path).map_err(|_| 404)?;
-    if extension == "html" || extension == "htm" {
+    if mime.starts_with("text/html") {
         let html = std::str::from_utf8(&data).map_err(|_| 415)?;
         let html = html.trim_start_matches('\u{feff}');
         // 在任何插件标记之前安装 CSP，同时保留有效的 doctype 和标准布局模式。
@@ -1024,6 +1106,7 @@ entry = "index.html"
         .unwrap();
         PluginPage {
             id: id.into(),
+            restart_count: 0,
             directory,
             entry: "index.html".into(),
         }
@@ -1066,6 +1149,344 @@ entry = "index.html"
             .into_super();
         content.addSubview(&gpui);
         (window, gpui)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn bundled_preview_renders_workspace_files_in_webkit(
+        pdf_data: &[u8],
+        narrow_pdf_data: &[u8],
+        check_pdf: fn(&WKWebView),
+    ) {
+        use std::sync::mpsc;
+        use tether_plugins::{BridgeFuture, HostBridge};
+        use tokio::sync::oneshot;
+        type Call = (String, Value, oneshot::Sender<Result<Value, RpcError>>);
+        struct Bridge(mpsc::Sender<Call>);
+        impl HostBridge for Bridge {
+            fn call_app(&self, id: &str, method: &str, params: Value) -> BridgeFuture {
+                assert_eq!(id, "file-preview");
+                let (send, recv) = oneshot::channel();
+                self.0.send((method.into(), params, send)).unwrap();
+                Box::pin(async move { recv.await.unwrap() })
+            }
+        }
+        let (window, gpui) = test_window();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let markdown = root.join("readme.md");
+        fs::write(&markdown, "# 本地文件\n![图](pixel.svg)").unwrap();
+        fs::write(root.join("pixel.svg"),r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8"><rect width="12" height="8"/></svg>"#).unwrap();
+        let html = root.join("local.html");
+        fs::write(
+            &html,
+            "<script>parent.postMessage(typeof window.tether,'*')</script>",
+        )
+        .unwrap();
+        let pdf = root.join("example.pdf");
+        fs::write(&pdf, pdf_data).unwrap();
+        let narrow = root.join("narrow.pdf");
+        fs::write(&narrow, narrow_pdf_data).unwrap();
+        let png = root.join("sample.png");
+        use base64::Engine;
+        fs::write(&png, base64::engine::general_purpose::STANDARD.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        ).unwrap()).unwrap();
+        let id = "file-preview";
+        let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+        let workspace = runtime
+            .add_workspace(&root, tether_core::AccessMode::ReadOnly)
+            .unwrap();
+        let (send, calls) = mpsc::channel();
+        let plugins_host = Rc::new(PluginHost::discover_in_with_settings_and_bridge(
+            runtime,
+            [&plugins],
+            PluginSettingsStore::new(
+                root.join("settings.json"),
+                Arc::new(MemorySecretStore::default()),
+            ),
+            Arc::new(Bridge(send)),
+        ));
+        plugins_host.push_app_state(tether_plugins::PluginAppState {
+            active_workspace_id: Some(workspace.id),
+            ..Default::default()
+        });
+        let executor = Rc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let mut events = plugins_host.subscribe_webview_events();
+        plugins_host.set_active_webview(Some(id)).unwrap();
+        assert!(executor.block_on(plugins_host.open_file(&markdown, None)));
+        let host = Rc::new(RefCell::new(PluginWebViewHost::default()));
+        let page = || PluginPage {
+            id: id.into(),
+            directory: plugins.join(id),
+            entry: "web/index.html".into(),
+            restart_count: 0,
+        };
+        let generation = Cell::new(PluginWebViewHost::activate(&host, Some(page())).unwrap());
+        let granted_png = RefCell::new(Vec::new());
+        let revoked = RefCell::new(Vec::new());
+        let dispatch: Dispatch = {
+            let executor = executor.clone();
+            let plugins = plugins_host.clone();
+            Rc::new(move |plugin, _, request, reply| {
+                reply(match request {
+                    PluginWebRequest::Init => plugins.webview_init_payload(&plugin),
+                    PluginWebRequest::Invoke(method, params) => {
+                        executor.block_on(plugins.call_webview_rpc(&plugin, &method, params))
+                    }
+                })
+            })
+        };
+        let mut view = paint(&host, &gpui, false, false, &dispatch);
+        wait_title(&view, "文件预览");
+        let mut wait = |condition: &str| {
+            let active = host.borrow().native.as_ref().unwrap().view.clone();
+            wait_on_main_run_loop(condition, || {
+                executor.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+                while let Ok((method, params, reply)) = calls.try_recv() {
+                    let result = match method.as_str() {
+                        "webview.grant_file_url" => {
+                            let path = Path::new(params["path"].as_str().unwrap());
+                            let grant = host.borrow_mut().grant_file(id, path);
+                            if path == png {
+                                granted_png.borrow_mut().push(
+                                    grant.as_ref().unwrap()["url"].as_str().unwrap().to_owned(),
+                                );
+                            }
+                            grant
+                        }
+                        "webview.revoke_file_url" => {
+                            revoked
+                                .borrow_mut()
+                                .push(params["url"].as_str().unwrap().to_owned());
+                            host.borrow_mut().revoke_files(id, params["url"].as_str());
+                            Ok(json!({"ok":true}))
+                        }
+                        "ui.set_right_panel" | "ui.set_command_tab" => Ok(json!({"ok":true})),
+                        _ => panic!("未预期的桌面操作 {method} {params}"),
+                    };
+                    reply.send(result).unwrap();
+                }
+                while let Ok(event) = events.try_recv() {
+                    host.borrow_mut().event(generation.get(), event);
+                }
+                (evaluate_editor_script(&active, &format!("String(Boolean({condition}))"))
+                    == "true")
+                    .then_some(())
+            });
+        };
+        wait("document.querySelector('article img')?.naturalWidth===12");
+        evaluate_editor_script(&view,"window.originalImage=document.querySelector('article img');document.querySelector('#slot').click();'ok'");
+        wait("!document.body.classList.contains('panel') && window.originalImage===document.querySelector('article img')");
+        evaluate_editor_script(
+            &view,
+            "addEventListener('message',e=>window.childBridge=e.data);'ok'",
+        );
+        assert!(executor.block_on(plugins_host.open_file(&html, None)));
+        wait("window.childBridge==='undefined' && document.querySelector('iframe')?.sandbox.value==='allow-scripts'");
+        use tether_plugins::PluginSlot::{CommandTab, RightPanel};
+        evaluate_editor_script(
+            &view,
+            r#"
+            const originalFetch=window.fetch;
+            window.pageRequests=[];
+            window.fetch=(url,...args)=>{
+                if(String(url).includes('?page=')) window.pageRequests.push(String(url));
+                return originalFetch(url,...args);
+            };
+            document.querySelector('#slot').click(); 'ok'"#,
+        );
+        wait("document.body.classList.contains('panel')");
+        plugins_host.set_slot_visible(id, RightPanel, true).unwrap();
+        assert!(executor.block_on(plugins_host.open_file(&pdf, None)));
+        wait("document.querySelector('img.pdf-page')?.naturalWidth>0");
+        check_pdf(&view);
+        evaluate_editor_script(
+            &view,
+            r#"Array.from(document.querySelectorAll('#tools button')).find(b=>b.textContent==='下一页').click(); 'ok'"#,
+        );
+        wait("document.querySelector('#tools small')?.textContent==='2 / 3' && document.querySelector('img.pdf-page')?.naturalWidth>0");
+        let url = evaluate_editor_script(
+            &view,
+            r#"
+            window.second=document.querySelector('img.pdf-page');
+            window.secondSrc=window.second.src;
+            window.pdfUrl=window.pageRequests[1].split('?')[0];
+            window.pdfUrl"#,
+        );
+        assert!(host.borrow().has_grant(id, &url));
+        // 直接点击宿主后台标签，不经过插件发出的 slot 消息。
+        plugins_host
+            .set_slot_visible(id, RightPanel, false)
+            .unwrap();
+        plugins_host.set_slot_visible(id, CommandTab, true).unwrap();
+        wait("!document.body.classList.contains('panel')");
+        assert_eq!(
+            evaluate_editor_script(
+                &view,
+                r#"String(window.second===document.querySelector('img.pdf-page')
+            && window.second.src===window.secondSrc && window.pageRequests.length===2
+            && document.querySelector('#tools small').textContent==='2 / 3')"#
+            ),
+            "true"
+        );
+        assert!(host.borrow().has_grant(id, &url));
+        evaluate_editor_script(
+            &view,
+            r#"
+            Promise.all(['-1','0','abc','9999999999999999999999999999999'].map(async page=>
+              (await fetch(window.pdfUrl+'?page='+page)).status)).then(status=>window.badPages=status.join(','));
+            'ok'"#,
+        );
+        wait("window.badPages==='422,422,422,422'");
+        // 首页面宽只有 0.01 点，位图宽度取整为零。文档可解析，仍能跳至第二页。
+        assert!(executor.block_on(plugins_host.open_file(&narrow, None)));
+        wait("document.querySelector('#tools small')?.textContent==='第 1 页无法绘制，共 3 页'");
+        evaluate_editor_script(
+            &view,
+            r#"Array.from(document.querySelectorAll('#tools button')).find(b=>b.textContent==='跳过' && !b.hidden).click(); 'ok'"#,
+        );
+        wait("document.querySelector('#tools small')?.textContent==='2 / 3' && document.querySelector('img.pdf-page')?.naturalWidth>0");
+
+        // 后台标签被短暂隐藏时，宿主收回旧页授权，同一标签重挂载只应申请一次新授权。
+        assert!(executor.block_on(plugins_host.open_file(&png, None)));
+        wait("document.querySelector('.stage img')?.naturalWidth===1");
+        for remount in [false, true] {
+            if remount {
+                let original =
+                    evaluate_editor_script(&view, "document.querySelector('.stage img').src");
+                let before = granted_png.borrow().len();
+                plugins_host
+                    .set_slot_visible(id, CommandTab, false)
+                    .unwrap();
+                plugins_host.set_active_webview(None).unwrap();
+                PluginWebViewHost::activate(&host, None);
+                executor.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
+                generation.set(PluginWebViewHost::activate(&host, Some(page())).unwrap());
+                plugins_host.set_active_webview(Some(id)).unwrap();
+                plugins_host.set_slot_visible(id, CommandTab, true).unwrap();
+                let remounted = paint(&host, &gpui, false, false, &dispatch);
+                assert_eq!(remounted, view);
+                wait(&format!("document.querySelector('.stage img')?.naturalWidth===1 && document.querySelector('.stage img').src!=='{original}'"));
+                // 在新页面 ready 之后再往返一次，确保在途消息已处理。
+                evaluate_editor_script(&view, "document.querySelector('#hidden').click();'ok'");
+                wait("document.querySelector('#hidden').classList.contains('selected')");
+                assert_eq!(granted_png.borrow().len(), before + 1);
+                assert_eq!(
+                    revoked
+                        .borrow()
+                        .iter()
+                        .filter(|url| **url == original)
+                        .count(),
+                    1
+                );
+            }
+
+            let current = evaluate_editor_script(&view, "document.querySelector('.stage img').src");
+            assert_eq!(granted_png.borrow().last(), Some(&current));
+            assert!(!revoked.borrow().contains(&current));
+            assert!(host.borrow().has_grant(id, &current));
+            assert_eq!(evaluate_editor_script(&view,"String(document.querySelector('#notice').hidden && document.querySelector('.stage img').naturalWidth===1)"),"true");
+
+            // 保持插件进程和槽位不变，在真实 WKWebView 上触发 WebContent 终止回调。
+            let before = granted_png.borrow().len();
+            let delegate = host.borrow().native.as_ref().unwrap()._delegate.clone();
+            let _: () =
+                unsafe { msg_send![&delegate, webViewWebContentProcessDidTerminate: &*view] };
+            assert!(host.borrow().native.is_none());
+            assert!(!host.borrow().has_grant(id, &current));
+            let replacement = paint(&host, &gpui, false, false, &dispatch);
+            assert_ne!(Retained::as_ptr(&replacement), Retained::as_ptr(&view));
+            view = replacement;
+            wait_title(&view, "文件预览");
+            wait("document.querySelector('.stage img')?.naturalWidth===1");
+            let restored =
+                evaluate_editor_script(&view, "document.querySelector('.stage img').src");
+            assert_ne!(current, restored);
+            assert_eq!(granted_png.borrow().len(), before + 1);
+            assert_eq!(granted_png.borrow().last(), Some(&restored));
+            assert!(host.borrow().has_grant(id, &restored));
+            assert_eq!(
+                evaluate_editor_script(&view, "String(document.querySelector('#notice').hidden)"),
+                "true"
+            );
+        }
+        assert!(executor.block_on(plugins_host.open_file(&markdown, Some("L2C1"))));
+        wait("document.querySelector('.row.target b')?.textContent==='2'");
+        executor.block_on(plugins_host.stop_all());
+        PluginWebViewHost::activate(&host, None);
+        window.close();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn preview_reparents_without_reload_and_streams_ranges() {
+        let (window, gpui) = test_window();
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().canonicalize().unwrap().join("sample.mp4");
+        fs::write(&file, b"0123456789").unwrap();
+        let page = fixture(
+            root.path(),
+            "preview",
+            r#"<title>就绪</title>
+<script>window.marker=crypto.randomUUID?.() || Math.random().toString();
+window.addEventListener('message', e=>{window.isolated=e.data});</script>
+<iframe sandbox="allow-scripts" srcdoc="<script>parent.postMessage(typeof window.tether,'*')</script>"></iframe>"#,
+        );
+        let host = Rc::new(RefCell::new(PluginWebViewHost::default()));
+        let page_again = PluginPage {
+            id: page.id.clone(),
+            directory: page.directory.clone(),
+            entry: page.entry.clone(),
+            restart_count: 0,
+        };
+        let generation = PluginWebViewHost::activate(&host, Some(page)).unwrap();
+        let info = host.borrow_mut().grant_file("preview", &file).unwrap();
+        let dispatch: Dispatch = Rc::new(|_, _, _, _| panic!("测试页不调用 RPC"));
+        let view = paint(&host, &gpui, false, false, &dispatch);
+        wait_title(&view, "就绪");
+        let marker = evaluate_editor_script(&view, "window.marker");
+        let script=r#"(async()=>{
+            const link=FILE_URL;
+            const r=await fetch(link,{headers:{Range:'Bytes=2-5'}});
+            const invalid=await fetch(link,{headers:{Range:'bytes=10-'}});
+            const head=await fetch(link,{method:'HEAD',headers:{Range:'bytes=2-5'}});
+            document.title=JSON.stringify([r.status,await r.text(),r.headers.get('content-range'),
+                invalid.status,head.status,head.headers.get('content-range'),head.headers.get('content-length'),await head.text(),window.isolated]);
+        })();'sent'"#.replace("FILE_URL",&info["url"].to_string());
+        evaluate_editor_script(&view, &script);
+        wait_title(
+            &view,
+            r#"[206,"2345","bytes 2-5/10",416,200,null,"10","","undefined"]"#,
+        );
+        let before = view.frame();
+        assert_eq!(PluginWebViewHost::activate(&host, Some(page_again)), None);
+        PluginWebViewHost::paint(
+            &host,
+            gpui.clone(),
+            Bounds::new(point(px(0.), px(0.)), size(px(700.), px(420.))),
+            Palette::new(false),
+            false,
+            dispatch.clone(),
+            Rc::new(|| {}),
+        );
+        assert_ne!(view.frame(), before);
+        assert!(host.borrow().is_current("preview", generation));
+        assert_eq!(host.borrow().native.as_ref().unwrap().view, view);
+        assert_eq!(evaluate_editor_script(&view, "window.marker"), marker);
+        let input = NSTextView::initWithFrame(NSTextView::alloc(gpui.mtm()), NSRect::ZERO);
+        view.addSubview(&input);
+        assert!(window.makeFirstResponder(Some(&input)));
+        paint(&host, &gpui, false, true, &dispatch);
+        assert!(view.isHidden());
+        assert_eq!(window.firstResponder().as_deref(), Some(&**gpui));
+        PluginWebViewHost::activate(&host, None);
+        assert!(host.borrow().files.is_empty());
+        window.close();
     }
 
     #[allow(dead_code)] // 由 webview_focus 在主线程调用。

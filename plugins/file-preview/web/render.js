@@ -1,0 +1,381 @@
+"use strict";
+
+const $ = selector => document.querySelector(selector);
+const canvas = $("#canvas"), tools = $("#tools");
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+function button(text, action, cls) {
+  const node = el("button", text, cls);
+  node.onclick = action;
+  return node;
+}
+function choice(values, selected, change) {
+  const select = el("select");
+  for (const value of values) select.add(new Option(value, value));
+  select.value = selected;
+  select.onchange = () => change(select.value);
+  return select;
+}
+
+const keywords = new Set(("as async await break case catch class const continue def default do else enum export extends " +
+  "false fn for from func function if impl import in interface let match mod new None null pub raise return self " +
+  "static struct switch throw true try type use var while with yield True False select where order by").split(" "));
+
+function highlight(node, text, lang) {
+  if (text.length > 8000) { node.textContent = text; return; }
+  const tokens = /\/\/.*|#.*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|\b(?:\d+(?:\.\d+)?|\w+)\b/g;
+  let start = 0;
+  for (const match of text.matchAll(tokens)) {
+    const token = match[0];
+    if (token[0] === "#" && !["python","shell","ruby","yaml","toml"].includes(lang)) continue;
+    const cls = /^[#/]/.test(token) ? "comment" : /^['"`]/.test(token) ? "str" :
+      /^\d/.test(token) ? "num" : keywords.has(token) ? "key" : "";
+    if (!cls) continue;
+    node.append(text.slice(start, match.index), el("i", token, cls));
+    start = match.index + token.length;
+  }
+  node.append(text.slice(start));
+}
+
+function source(text, lang, anchor) {
+  const box = el("div", null, "source");
+  const wrap = button("换行", () => wrap.classList.toggle("selected", box.classList.toggle("wrap")));
+  tools.append(wrap);
+  const lines = text.split(/\r?\n/);
+  if (anchor) {
+    const line = Math.max(1, Math.min(lines.length, anchor.line));
+    const column = Math.min(lines[line-1].length+1, Math.max(1, anchor.column));
+    anchor = {line, column, end:Math.max(line, Math.min(lines.length, anchor.end))};
+  }
+  let focus;
+  lines.forEach((line, i) => {
+    const row = el("div", null, "row"), code = el("span");
+    if (i + 1 >= anchor?.line && i + 1 <= anchor.end) row.classList.add("target");
+    if (i + 1 === anchor?.line) focus = code;
+    if (text.length < 240000) highlight(code, line, lang);
+    else code.textContent = line;
+    row.append(el("b", i+1), code);
+    box.append(row);
+  });
+  canvas.append(box);
+  if (focus) requestAnimationFrame(() => {
+    if (!box.isConnected) return;
+    focus.scrollIntoView({block:"center"});
+    if (anchor.column > 1) canvas.scrollLeft = Math.max(0, (anchor.column-1)*7.25 - canvas.clientWidth/2);
+  });
+}
+
+let imageNumber = 0;
+const relativeImages = new Map();
+function inline(parent, line) {
+  const pattern = /!\[([^\]]*)\]\(([^)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*|\[([^\]]+)\]\([^)]+\)/g;
+  let start = 0;
+  for (const m of line.matchAll(pattern)) {
+    parent.append(line.slice(start,m.index));
+    if (m[2]) {
+      const img = el("img");
+      img.alt = m[1] || m[2];
+      img.id = "img" + (++imageNumber);
+      parent.append(img);
+      if (!/^([a-z]+:|\/)/i.test(m[2]) && canvas.querySelectorAll("img").length < 48) {
+        const src=m[2].replaceAll("%20"," ");
+        let entry=relativeImages.get(src);
+        if(!entry) {
+          entry={id:img.id, nodes:[]};
+          relativeImages.set(src,entry);
+          send("image",{id:entry.id,src});
+        }
+        if(entry.url) img.src=entry.url;
+        else entry.nodes.push(img);
+      }
+    } else parent.append(el(m[3] ? "strong" : m[4] ? "code" : m[5] ? "em" : "span", m[3]||m[4]||m[5]||m[6]));
+    start = m.index+m[0].length;
+  }
+  parent.append(line.slice(start));
+}
+
+function markdown(parent, text, toc) {
+  let fence, list;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("```")) {
+      if (fence) fence = null;
+      else { fence = el("pre"); fence.langName = line.slice(3).trim(); parent.append(fence); }
+      continue;
+    }
+    if (fence) { highlight(fence, line, fence.langName); fence.append("\n"); continue; }
+    const heading = /^(#{1,6})\s+(.*)/.exec(line);
+    const item = /^\s*([-*+]|\d+\.)\s+(.*)/.exec(line);
+    if (!item) list = null;
+    if (!line) continue;
+    if (item) {
+      if (!list) { list = el(item[1].endsWith(".") ? "ol" : "ul"); parent.append(list); }
+      const li = el("li"); list.append(li); inline(li,item[2]); continue;
+    }
+    const block = el(heading ? "h"+heading[1].length : line.startsWith("> ") ? "blockquote" : "p");
+    parent.append(block);
+    inline(block,heading ? heading[2] : line.replace(/^> /,""));
+    if (heading && toc) toc.append(button("　".repeat(heading[1].length-1)+block.textContent, () => {
+      toc.hidden = true;
+      block.scrollIntoView();
+    }));
+  }
+}
+
+function jsonNode(key, value, open=false) {
+  if (value === null || typeof value !== "object") {
+    return el("div", key+"  "+JSON.stringify(value), typeof value === "string" ? "str" : "num");
+  }
+  const entries = Object.entries(value);
+  const details = el("details"), body = el("div");
+  details.append(el("summary",key+"  "+(Array.isArray(value) ? "["+entries.length+"]" : "{"+entries.length+"}")),body);
+  details.ontoggle = () => {
+    if (details.open && !body.childNodes.length) {
+      for (const [k,v] of entries) body.append(jsonNode(k,v));
+    }
+  };
+  details.open = open;
+  return details;
+}
+
+function table(headers, rows) {
+  const grid = el("table");
+  if (headers.length) {
+    const tr = grid.createTHead().insertRow();
+    for (const name of headers) tr.append(el("th", name));
+  }
+  const body = grid.createTBody();
+  for (const row of rows) {
+    const tr = body.insertRow();
+    for (const value of row) {
+      const cell = tr.insertCell();
+      if (value instanceof Node) cell.append(value);
+      else cell.title = cell.textContent = value;
+    }
+  }
+  return grid;
+}
+
+function grid(doc) {
+  let index = 0, page = doc.page || 0;
+  const db = doc.kind === "sqlite";
+  const sets = doc.sheets || doc.tables;
+  if (sets && !sets.length) { canvas.append(el("div","没有可展示的数据表","empty")); return; }
+  if (sets) {
+    if (db) index = sets.findIndex(s => s.name === doc.table);
+    tools.append(choice(sets.map(s => s.name),sets[index].name,name => {
+      if (db) send("page",{table:name,page:0});
+      else { index = sets.findIndex(s=>s.name===name); page=0; paint(); }
+    }));
+  }
+  const filter = el("input"), info = el("small");
+  filter.placeholder = db ? "过滤本页" : "筛选行";
+  function move(delta) {
+    if (db) send("page",{table:doc.table,page:page+delta});
+    else { page+=delta; paint(); }
+  }
+  const prev = button("‹",()=>move(-1)), next = button("›",()=>move(1));
+  tools.append(filter,prev,info,next);
+  filter.oninput = () => { if (!db) page=0; paint(); };
+  function paint() {
+    resetFind();
+    const set = doc.sheets?.[index] || doc;
+    const rows = set.rows.filter(row=>!filter.value || row.join(" ").toLowerCase().includes(filter.value.toLowerCase()));
+    const count = db ? sets[index].count : rows.length;
+    const pages = Math.max(1,Math.ceil(count/100));
+    info.textContent = (page+1)+" / "+pages+" · "+count+" 行";
+    prev.disabled = page===0; next.disabled = page+1>=pages;
+    canvas.replaceChildren();
+    if (db) {
+      const schema = el("details",null,"card");
+      schema.append(el("summary","建表语句"),el("pre",sets[index].schema));
+      canvas.append(schema);
+    }
+    canvas.append(table(set.headers,db ? rows : rows.slice(page*100,page*100+100)));
+    canvas.scrollTop=0;
+  }
+  paint();
+}
+
+let disposePicture;
+function picture(doc) {
+  const stage = el("div",null,"stage check"), img = el("img");
+  let scale=1,x=0,y=0,drag,autoFit=true;
+  function draw() {
+    img.style.transform = "translate("+x+"px,"+y+"px) scale("+scale+")";
+    label.textContent = Math.round(scale*100)+"%";
+  }
+  function fit() {
+    if(!autoFit || !img.naturalWidth || !img.naturalHeight || stage.clientWidth<=24 || stage.clientHeight<=24) return;
+    x=y=0;
+    scale=Math.min(1,(stage.clientWidth-24)/img.naturalWidth,(stage.clientHeight-24)/img.naturalHeight);
+    draw();
+  }
+  const label = el("small");
+  tools.append(button("适应",()=>{autoFit=true;fit();}),button("1:1",()=>{autoFit=false;x=y=0;scale=1;draw();}),label,
+    button("棋盘格",()=>stage.classList.toggle("check")));
+  stage.onwheel=e=>{
+    e.preventDefault();
+    autoFit=false;
+    scale=Math.max(.25,Math.min(8,scale*Math.exp(-e.deltaY*.002))); draw();
+  };
+  img.draggable=false;
+  img.onpointerdown=e=>{ img.setPointerCapture(e.pointerId); drag=[e.clientX-x,e.clientY-y]; };
+  img.onpointermove=e=>{ if(drag){ x=e.clientX-drag[0]; y=e.clientY-drag[1]; draw(); } };
+  img.onlostpointercapture=()=>{drag=null;};
+  const observer=new ResizeObserver(fit);
+  const loadError="图片无法载入，请使用快速查看";
+  function clearImageError() {
+    const banner=$("#notice");
+    if(banner.textContent===loadError) {
+      clearTimeout(toastTimer);
+      banner.textContent="";
+      banner.hidden=true;
+    }
+  }
+  img.onload=()=>{clearImageError();fit();};
+  img.onerror=()=>{if(img.isConnected) notice(loadError);};
+  disposePicture=()=>{
+    clearImageError();
+    observer.disconnect();
+    img.onerror=img.onload=null;
+    disposePicture=null;
+  };
+  stage.append(img); canvas.append(stage);
+  observer.observe(stage);
+  img.src=doc.file_url;
+}
+
+let face, previewUrl;
+function releasePreviewUrl() {
+  if(previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl=null;
+}
+function render(doc) {
+  const article = el("article");
+  if (["pdf","media","font","image"].includes(doc.kind) && !doc.file_url) {
+    canvas.append(el("div","文件地址不可用","empty"),article);
+    canvas.firstChild.append(button("系统快速查看",()=>send("quick_look"),"primary"));
+    return;
+  }
+  switch (doc.kind) {
+    case "markdown": {
+      const toc = el("div",null,"toc");
+      toc.hidden=true;
+      canvas.append(toc,article); markdown(article,doc.source,toc);
+      if(toc.childElementCount) tools.append(button("大纲",()=>{toc.hidden=!toc.hidden;}));
+      break;
+    }
+    case "json": {
+      const node=jsonNode("根节点",doc.data,true);
+      node.className="json"; canvas.append(node); break;
+    }
+    case "csv": case "xlsx": case "sqlite": grid(doc); break;
+    case "image": picture(doc); break;
+    case "html": {
+      const frame=el("iframe");
+      frame.title=doc.name;
+      frame.setAttribute("sandbox","allow-scripts");
+      frame.srcdoc=`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">`+doc.source;
+      canvas.append(frame); break;
+    }
+    case "pdf": {
+      const image=el("img",null,"pdf-page"), status=el("small");
+      // 首次成功绘制前，以失败页为翻页起点，不把它当作已显示的页面。
+      let page=0,total=0,failed=0;
+      const prev=button("上一页",()=>load((page||failed)-1)), next=button("下一页",()=>load((page||failed)+1));
+      const retry=button("重试",()=>load(failed));
+      const skip=button("跳过",()=>load(failed+Math.sign(failed-page)));
+      function load(number) {
+        prev.disabled=next.disabled=true;
+        retry.hidden=skip.hidden=true;
+        status.textContent="正在读取第 "+number+" 页…";
+        return fetch(doc.file_url+"?page="+number).then(async response=>{
+          total=Number(response.headers.get("X-PDF-Pages"))||total;
+          if(!response.ok) throw new Error("无法绘制此页");
+          const blob=await response.blob();
+          if(!image.isConnected) return;
+          releasePreviewUrl();
+          previewUrl=URL.createObjectURL(blob);
+          image.src=previewUrl;
+          page=number;
+          status.textContent=page+" / "+total;
+          canvas.scrollTop=0;
+        }).catch(()=>{
+          if(!image.isConnected) return;
+          failed=number;
+          status.textContent="第 "+number+" 页无法绘制"+(page?"，仍显示 "+page+" / "+total:total?"，共 "+total+" 页":"");
+          retry.hidden=false;
+          const target=number+Math.sign(number-page);
+          skip.hidden=target<1 || target>total;
+        }).finally(()=>{
+          prev.disabled=(page||failed)<=1;
+          next.disabled=(page||failed)>=total;
+        });
+      }
+      tools.append(prev,status,next,retry,skip,el("small","完整排版可用快速查看"));
+      image.alt=doc.name;
+      canvas.append(image); load(1); break;
+    }
+    case "media": {
+      const player=el(doc.media_type), stage=el("div",null,"stage");
+      player.controls=true; player.src=doc.file_url;
+      player.onerror=()=>notice("播放器无法读取，请用系统打开");
+      tools.append(choice(["0.5×","1×","1.25×","1.5×","2×"],"1×",v=>player.playbackRate=parseFloat(v)));
+      stage.append(player); canvas.append(stage); break;
+    }
+    case "font": {
+      face=new FontFace("Sample","url("+JSON.stringify(doc.file_url)+")");
+      document.fonts.add(face);
+      face.load().catch(()=>notice("字体载入失败"));
+      const input=el("input"); input.placeholder="输入样张文字"; tools.append(input);
+      input.oninput=()=>{
+        article.replaceChildren();
+        for(const size of [48,32,24,16,12]){
+          const p=el("p",input.value || "山川与湖海 Aa 0123");
+          p.style.fontFamily="Sample"; p.style.fontSize=size+"px";
+          article.append(el("small",size+" px"),p);
+        }
+      };
+      input.oninput(); canvas.append(article); break;
+    }
+    case "archive": {
+      const box=el("pre"); box.id="member"; box.hidden=true;
+      canvas.append(box,table(["路径","大小","压缩后"],doc.entries.map(item=>[
+        item.dir ? item.path : button(item.path,()=>send("member",{member:item.path})),
+        size(item.size), item.compressed==null ? "—" : size(item.compressed)
+      ]))); break;
+    }
+    case "notebook":
+      canvas.append(article);
+      doc.cells.forEach((cell,i)=>{
+        const card=el("div",null,"card"); article.append(card);
+        if(cell.type==="markdown") markdown(card,cell.source);
+        else {
+          const pre=el("pre");
+          for(const line of cell.source.split("\n")) { highlight(pre,line,"python"); pre.append("\n"); }
+          card.append(el("small","输入 ["+(i+1)+"]"),pre);
+        }
+        for(const out of cell.outputs){
+          if(out.text) card.append(el("pre",out.text));
+          if(out.image){ const img=el("img"); img.src=out.image; card.append(img); }
+        }
+      });
+      break;
+    case "docx": case "pptx":
+      tools.append(el("small","快速查看可显示完整排版"));
+      for(const block of doc.blocks || []) article.append(block.rows ? table([],block.rows) : el(block.heading?"h2":"p",block.text));
+      doc.slides?.forEach((slide,i)=>{
+        const card=el("div",null,"card"); card.append(el("small","第 "+(i+1)+" 页"));
+        slide.forEach((line,j)=>card.append(el(j?"p":"h2",line))); article.append(card);
+      });
+      canvas.append(article); break;
+    default:
+      article.append(button("系统快速查看（Quick Look）",()=>send("quick_look"),"primary"),
+        el("p",doc.name+" · "+size(doc.size)),el("small","十六进制 · 前 4 KiB"),el("pre",doc.dump));
+      canvas.append(article);
+  }
+}

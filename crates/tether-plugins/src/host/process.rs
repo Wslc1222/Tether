@@ -532,8 +532,8 @@ async fn handle_method(
                 root: UiNode,
             }
             let p: Params = parse(params)?;
-            if p.slot == PluginSlot::MainView && ctx.dispatcher.manifest.webview.is_some() {
-                return Err(RpcError::invalid_params("main_view 由 WebView 独占"));
+            if ctx.dispatcher.manifest.webview_owns(p.slot) {
+                return Err(RpcError::invalid_params("该槽位由 WebView 独占"));
             }
             if !ctx.dispatcher.manifest.slots.contains(&p.slot) {
                 return Err(RpcError::invalid_params(format!(
@@ -566,8 +566,8 @@ async fn handle_method(
                 node: UiNode,
             }
             let p: Params = parse(params)?;
-            if p.slot == PluginSlot::MainView && ctx.dispatcher.manifest.webview.is_some() {
-                return Err(RpcError::invalid_params("main_view 由 WebView 独占"));
+            if ctx.dispatcher.manifest.webview_owns(p.slot) {
+                return Err(RpcError::invalid_params("该槽位由 WebView 独占"));
             }
             if p.node.key() != Some(p.key.as_str()) {
                 return Err(RpcError::invalid_params(
@@ -607,6 +607,12 @@ async fn handle_method(
                     p.slot, p.key
                 )))
             }
+        }
+        "webview.grant_file_url" | "webview.revoke_file_url" => {
+            if ctx.dispatcher.manifest.webview.is_none() {
+                return Err(RpcError::new("forbidden", "插件未声明 webview"));
+            }
+            dispatch_shared(&ctx.dispatcher, method, params).await
         }
         "webview.post_message" => {
             if ctx.dispatcher.manifest.webview.is_none() {
@@ -651,6 +657,103 @@ pub(super) async fn dispatch_shared(
     }
 
     match method {
+        "webview.revoke_file_url" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Revoke {
+                #[serde(default, deserialize_with = "required_url")]
+                url: Option<String>,
+            }
+            // 缺省表示全部撤销。显式 null 不能误撤销其他正在播放的资源。
+            fn required_url<'de, D: serde::Deserializer<'de>>(
+                d: D,
+            ) -> Result<Option<String>, D::Error> {
+                let url = String::deserialize(d)?;
+                if !url
+                    .strip_prefix("tether-plugin://")
+                    .and_then(|s| s.split_once("/_file/"))
+                    .is_some_and(|(id, token)| {
+                        crate::manifest::valid_id(id) && !token.is_empty() && !token.contains('/')
+                    })
+                {
+                    return Err(serde::de::Error::custom("需要受控文件 URL"));
+                }
+                Ok(Some(url))
+            }
+            if !params.is_object() {
+                return Err(RpcError::invalid_params("需要对象参数"));
+            }
+            let revoke: Revoke = parse(params)?;
+            let params = revoke
+                .url
+                .map_or_else(|| json!({}), |url| json!({"url":url}));
+            ctx.bridge.call_app(&ctx.manifest.id, method, params).await
+        }
+        "webview.grant_file_url" | "app.quick_look" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct FileParams {
+                path: String,
+            }
+            if !params.is_object() {
+                return Err(RpcError::invalid_params("需要对象参数"));
+            }
+            let FileParams { path } = parse(params)?;
+            let path = Path::new(&path);
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+            {
+                return Err(RpcError::invalid_params("需要普通文件的绝对路径"));
+            }
+            let path = path
+                .canonicalize()
+                .ok()
+                .filter(|p| p.is_file())
+                .ok_or_else(|| RpcError::invalid_params("需要普通文件的绝对路径"))?;
+            let workspaces = ctx
+                .runtime
+                .list_workspaces()
+                .map_err(|error| RpcError::internal(error.to_string()))?;
+            let allowed = {
+                let data = ctx.view.data.lock().unwrap();
+                let image = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "png"
+                                | "jpg"
+                                | "jpeg"
+                                | "webp"
+                                | "gif"
+                                | "avif"
+                                | "bmp"
+                                | "ico"
+                                | "svg"
+                                | "heic"
+                                | "heif"
+                        )
+                    });
+                data.snapshot.enabled
+                    && (workspaces.iter().any(|w| path.starts_with(&w.path))
+                        || data.opened_files.iter().any(|file| {
+                            file == &path
+                                || image && file.parent().is_some_and(|dir| path.starts_with(dir))
+                        }))
+            };
+            if !allowed {
+                return Err(RpcError::new(
+                    "forbidden",
+                    "文件不在工作区或本插件已打开的文件范围内",
+                ));
+            }
+            ctx.bridge
+                .call_app(&ctx.manifest.id, method, json!({"path":path}))
+                .await
+        }
         "ui.set_status_items" => {
             #[derive(Deserialize)]
             struct Params {

@@ -367,6 +367,8 @@ impl PluginHost {
             | "mcp.register_resources"
             | "mcp.tool_progress"
             | "ui.render"
+            | "webview.grant_file_url"
+            | "webview.revoke_file_url"
             | "ui.render_patch" => Err(RpcError::new(
                 "forbidden",
                 format!("{method} 仅限插件子进程调用"),
@@ -932,18 +934,24 @@ impl PluginHost {
         else {
             return false;
         };
-        let handler = self.plugins.read().unwrap().values().find_map(|plugin| {
-            let data = plugin.view.data.lock().unwrap();
-            let manifest = &data.snapshot.manifest;
-            data.snapshot.enabled.then_some(())?;
-            let handler = manifest.file_handlers.iter().find(|handler| {
-                handler.extensions.iter().any(|extension| {
-                    filename
-                        .strip_suffix(&extension.to_ascii_lowercase())
-                        .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
-                })
-            })?;
-            Some((manifest.id.clone(), handler.id.clone()))
+        let handler = [false, true].into_iter().find_map(|fallback| {
+            self.plugins.read().unwrap().values().find_map(|plugin| {
+                let data = plugin.view.data.lock().unwrap();
+                let manifest = &data.snapshot.manifest;
+                data.snapshot.enabled.then_some(())?;
+                let handler = manifest.file_handlers.iter().find(|handler| {
+                    handler.extensions.iter().any(|extension| {
+                        if fallback {
+                            return extension == "*";
+                        }
+                        extension != "*"
+                            && filename
+                                .strip_suffix(&extension.to_ascii_lowercase())
+                                .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
+                    })
+                })?;
+                Some((manifest.id.clone(), handler.id.clone()))
+            })
         });
         let Some((plugin_id, handler_id)) = handler else {
             return false;
@@ -951,12 +959,25 @@ impl PluginHost {
         if self.ensure_started(&plugin_id).await.is_err() {
             return false;
         }
-        let rpc = self
-            .plugin(&plugin_id)
-            .ok()
-            .and_then(|plugin| plugin.view.data.lock().unwrap().rpc.clone());
-        let Some(rpc) = rpc else {
+        let Ok(plugin) = self.plugin(&plugin_id) else {
             return false;
+        };
+        let Ok(real) = path.canonicalize() else {
+            return false;
+        };
+        let rpc = {
+            let mut data = plugin.view.data.lock().unwrap();
+            let Some(rpc) = data.rpc.clone() else {
+                return false;
+            };
+            // 会话文件由桌面交付，后续槽位请求不能继承上一次手机操作的来源。
+            data.last_action_origin = remote::ActionOrigin::Desktop;
+            data.opened_files.retain(|p| p != &real);
+            data.opened_files.push_back(real);
+            if data.opened_files.len() > 256 {
+                data.opened_files.pop_front();
+            }
+            rpc
         };
         #[derive(serde::Deserialize)]
         struct OpenFileResult {
@@ -1102,6 +1123,7 @@ impl Plugin {
                         restart_count: 0,
                     },
                     rpc: None,
+                    opened_files: VecDeque::new(),
                     started: false,
                     topics,
                     slot_visibility: BTreeMap::new(),
@@ -1124,6 +1146,9 @@ impl Plugin {
                 {
                     *active = None;
                 }
+            }
+            if !enabled {
+                data.opened_files.clear();
             }
             data.snapshot.enabled = enabled;
             if !enabled {
@@ -1189,6 +1214,7 @@ impl Plugin {
             data.snapshot.restart_count += 1;
         }
         data.started = true;
+        data.opened_files.clear();
         data.rpc = Some(rpc.clone());
         data.topics = manifest.subscribe.iter().cloned().collect();
         data.snapshot.settings_values = visible_settings(&manifest, &settings);
@@ -1291,6 +1317,7 @@ pub(super) struct PluginView {
 pub(super) struct PluginData {
     pub(super) snapshot: PluginSnapshot,
     pub(super) rpc: Option<Arc<RpcClient>>,
+    pub(super) opened_files: VecDeque<PathBuf>,
     started: bool,
     pub(super) topics: BTreeSet<String>,
     last_action_origin: remote::ActionOrigin,

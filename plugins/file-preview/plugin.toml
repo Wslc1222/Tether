@@ -1,0 +1,48 @@
+protocol_version = 3
+id = "file-preview"
+name = "文件预览"
+version = "1.0.0"
+entry = "python3 -B main.py"
+description = "在右侧面板与指挥台标签页中预览工作区及会话文件，支持代码、文档、图片、PDF、音视频、表格、归档与 Quick Look 兜底。"
+icon = "file-text"
+subscribe = ["workspaces", "sessions"]
+slots = ["right_panel", "command_tab"]
+right_panel_width = 500
+right_panel_scope = ["command"]
+
+[[entries.header_actions]]
+id = "toggle_preview"
+icon = "file-text"
+label = "文件预览"
+mode = "action"
+
+[webview]
+entry = "web/index.html"
+slots = ["right_panel", "command_tab"]
+
+[[file_handlers]]
+id = "preview_any"
+label = "文件预览"
+extensions = ["*"]
+
+[[settings]]
+key = "default_open_slot"
+kind = "select"
+label = "点击会话文件默认打开位置"
+default = "right_panel"
+options = [
+  { value = "right_panel", label = "右侧面板（边聊边看）" },
+  { value = "command_tab", label = "指挥台标签页（全宽）" },
+]
+
+[[settings]]
+key = "allow_edit"
+kind = "boolean"
+label = "允许编辑并保存工作区内文本文件"
+default = true
+
+[[settings]]
+key = "show_hidden"
+kind = "boolean"
+label = "文件树显示隐藏文件"
+default = false

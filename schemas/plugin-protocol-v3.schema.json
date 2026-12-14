@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Tether v3 双向 NDJSON 帧",
-  "description": "子进程每行传输一个 v3 帧。主视图 WebView 复用请求、响应、事件与初始化载荷。已列出的操作校验各自的参数，开放方法名支持 HostBridge 转发。",
+  "description": "子进程每行传输一个 v3 帧。插件 WebView 复用请求、响应、事件与初始化载荷。已列出的操作校验各自的参数，开放方法名支持 HostBridge 转发。",
   "oneOf": [{"$ref": "#/$defs/Request"}, {"$ref": "#/$defs/Response"}, {"$ref": "#/$defs/Event"}],
   "allOf": [
     {
@@ -193,6 +193,18 @@
         "required": ["params"],
         "properties": {"params": {"$ref": "#/$defs/WebViewMessage"}}
       }
+    },
+    {
+      "if": {"anyOf": [{"required": ["method"], "properties": {"method": {"const": "app.quick_look"}}}, {"required": ["event"], "properties": {"event": {"const": "app.quick_look"}}}]},
+      "then": {"required": ["params"], "properties": {"params": {"type": "object", "properties": {"path": {"type": "string", "pattern": "^/"}}, "required": ["path"], "additionalProperties": false}}}
+    },
+    {
+      "if": {"anyOf": [{"required": ["method"], "properties": {"method": {"const": "webview.revoke_file_url"}}}, {"required": ["event"], "properties": {"event": {"const": "webview.revoke_file_url"}}}]},
+      "then": {"required": ["params"], "properties": {"params": {"type": "object", "properties": {"url": {"type": "string", "description": "省略时撤销该插件所有授权，显式 null 无效。", "pattern": "^tether-plugin://[a-zA-Z0-9_-]+/_file/[^/]+$"}}, "additionalProperties": false}}}
+    },
+    {
+      "if": {"anyOf": [{"required": ["method"], "properties": {"method": {"const": "webview.grant_file_url"}}}, {"required": ["event"], "properties": {"event": {"const": "webview.grant_file_url"}}}]},
+      "then": {"required": ["params"], "properties": {"params": {"type": "object", "properties": {"path": {"type": "string", "pattern": "^/"}}, "required": ["path"], "additionalProperties": false}}}
     },
     {
       "if": {"required": ["method"], "properties": {"method": {"const": "core.list_workspace_groups"}}},
@@ -2059,7 +2071,7 @@
         "has_entry": {"type": "boolean"},
         "slots": {"type": "array", "items": {"$ref": "#/$defs/Slot"}},
         "entries": {"type": "object"},
-        "webview": {"anyOf": [{"type": "object", "properties": {"entry": {"type": "string"}}, "required": ["entry"], "additionalProperties": false}, {"type": "null"}]},
+        "webview": {"anyOf": [{"type": "object", "properties": {"entry": {"type": "string"}, "slots": {"type": "array", "uniqueItems": true, "items": {"enum": ["main_view", "command_tab", "right_panel"]}}}, "required": ["entry"], "additionalProperties": false}, {"type": "null"}]},
         "right_panel_width": {"type": ["integer", "null"]},
         "right_panel_scope": {"type": ["array", "null"], "items": {"enum": ["own_main_view", "command", "all"]}},
         "popover_size": {"enum": ["sm", "md", "lg"]},
@@ -3643,6 +3655,16 @@
         "prefix": {"type": "string"}
       },
       "required": ["name", "arguments", "prefix"],
+      "additionalProperties": false
+    },
+    "GrantFileUrlResult": {
+      "type": "object",
+      "properties": {
+        "url": {"type": "string", "pattern": "^tether-plugin://[a-zA-Z0-9_-]+/_file/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
+        "mime_type": {"type": "string", "minLength": 1},
+        "size": {"type": "integer", "minimum": 0}
+      },
+      "required": ["url", "mime_type", "size"],
       "additionalProperties": false
     },
     "OpenFileResult": {

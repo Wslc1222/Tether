@@ -673,3 +673,88 @@ async fn desktop_header_opens_its_own_panel_while_phone_has_workspace_diff_open(
     assert_eq!(events(&reply, "plugins.surface_event").count(), 0);
     assert!(host.stop_all().await.is_empty());
 }
+
+#[tokio::test]
+async fn desktop_file_open_replaces_phone_action_origin_without_disconnect() {
+    struct Desktop(tokio::sync::mpsc::UnboundedSender<String>);
+    impl tether_plugins::HostBridge for Desktop {
+        fn call_app(&self, _: &str, method: &str, _: Value) -> tether_plugins::BridgeFuture {
+            self.0.send(method.to_owned()).unwrap();
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    probe(root, "bridge", BRIDGE);
+    let path = write_plugin(
+        root,
+        "viewer",
+        r#"
+import json,sys
+for line in sys.stdin:
+    f=json.loads(line)
+    if f.get("event")=="host.shutdown": break
+    if f.get("event")=="ui.action":
+        print(json.dumps(dict(id="phone",method="ui.set_right_panel",params=dict(open=True))),flush=True)
+    elif f.get("id")=="phone":
+        print(json.dumps(dict(event="app.log",params=dict(level="info",message="mounted"))),flush=True)
+    elif f.get("method")=="ui.open_file":
+        print(json.dumps(dict(id=f["id"],ok=True,result=dict(handled=True))),flush=True)
+        for method in ["ui.set_right_panel","ui.set_command_tab"]:
+            print(json.dumps(dict(id=method,method=method,params=dict(open=True))),flush=True)
+"#,
+    );
+    let source = fs::read_to_string(&path).unwrap();
+    fs::write(
+        path,
+        format!(
+            r#"{}
+slots=["right_panel","command_tab"]
+[[file_handlers]]
+id="viewer"
+label="文件"
+extensions=["*"]
+"#,
+            source.split("slots =").next().unwrap()
+        ),
+    )
+    .unwrap();
+    let (tx, mut desktop) = tokio::sync::mpsc::unbounded_channel();
+    let host = PluginHost::discover_in_with_settings_and_bridge(
+        runtime(),
+        [root],
+        PluginSettingsStore::new(
+            root.join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+        Arc::new(Desktop(tx)),
+    );
+    host.start_enabled_plugins().await;
+    let mut changes = host.subscribe();
+    let reply = call(
+        &host,
+        "bridge",
+        "plugins.dispatch_action",
+        json!({"plugin_id":"viewer","action_id":"show","surface_id":"phone"}),
+    )
+    .await;
+    assert_eq!(reply["ok"], true);
+    wait_change(&mut changes, "viewer", |c| *c == PluginChange::Logs).await;
+    let after = call(&host, "bridge", "plugins.list", json!({})).await;
+    assert!(events(&reply, "plugins.surface_event")
+        .chain(events(&after, "plugins.surface_event"))
+        .any(|event| event["surface_id"] == "phone" && event["kind"] == "right_panel"));
+    assert!(desktop.try_recv().is_err());
+    let file = root.join("readme.md");
+    fs::write(&file, "桌面文件").unwrap();
+    assert!(host.open_file(&file, None).await);
+    let mut methods = Vec::new();
+    for _ in 0..2 {
+        methods.push(timeout(WAIT, desktop.recv()).await.unwrap().unwrap());
+    }
+    methods.sort();
+    assert_eq!(methods, ["ui.set_command_tab", "ui.set_right_panel"]);
+    let after = call(&host, "bridge", "plugins.list", json!({})).await;
+    assert_eq!(events(&after, "plugins.surface_event").count(), 0);
+    assert!(host.stop_all().await.is_empty());
+}

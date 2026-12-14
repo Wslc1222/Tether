@@ -79,12 +79,65 @@ impl PluginsState {
 }
 
 impl TetherWindow {
+    // 新槽位独占同一网页，其他声明式槽位和后台标签保留。
+    pub(in crate::ui) fn select_webview_slot(
+        &mut self,
+        id: &str,
+        slot: PluginSlot,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(card) = self.plugins.cards.get(id) else {
+            return;
+        };
+        let manifest = &card.snapshot.manifest;
+        if !manifest.webview_owns(slot) {
+            return;
+        }
+        if slot != PluginSlot::CommandTab
+            && self.plugins.active_command_tab.as_deref() == Some(id)
+            && manifest.webview_owns(PluginSlot::CommandTab)
+        {
+            self.plugins.active_command_tab = None;
+        }
+        if slot != PluginSlot::RightPanel
+            && self.plugin_panel_open
+            && self.plugins.panel_plugin.as_deref() == Some(id)
+            && manifest.webview_owns(PluginSlot::RightPanel)
+        {
+            self.set_plugin_panel_open(false, cx);
+        }
+    }
+
+    pub(in crate::ui) fn plugin_webview_target(&self) -> Option<(&str, PluginSlot)> {
+        let owns = |id: &str, slot| {
+            self.plugins.cards.get(id).is_some_and(|card| {
+                card.snapshot.enabled && card.snapshot.manifest.webview_owns(slot)
+            })
+        };
+        if self.plugin_panel_open {
+            if let Some(id) = self
+                .plugins
+                .right_panel_target(&self.view)
+                .filter(|id| owns(id, PluginSlot::RightPanel))
+            {
+                return Some((id, PluginSlot::RightPanel));
+            }
+        }
+        let (id, slot) = match &self.view {
+            View::Plugin(id) => (id.as_str(), PluginSlot::MainView),
+            View::Command => (
+                self.plugins.active_command_tab.as_deref()?,
+                PluginSlot::CommandTab,
+            ),
+            _ => return None,
+        };
+        owns(id, slot).then_some((id, slot))
+    }
+
     #[cfg(target_os = "macos")]
     pub(in crate::ui) fn sync_plugin_webview(&self, window: &Window) {
         let page = (|| {
-            let View::Plugin(id) = &self.view else {
-                return None;
-            };
+            let (id, _) = self.plugin_webview_target()?;
             let snapshot = &self.plugins.cards.get(id)?.snapshot;
             let spec = snapshot
                 .manifest
@@ -92,7 +145,8 @@ impl TetherWindow {
                 .as_ref()
                 .filter(|_| snapshot.enabled)?;
             Some(PluginPage {
-                id: id.clone(),
+                id: id.to_owned(),
+                restart_count: snapshot.restart_count,
                 directory: snapshot.manifest_path.parent()?.to_owned(),
                 entry: spec.entry.clone(),
             })
@@ -108,7 +162,14 @@ impl TetherWindow {
 
     #[cfg(any(target_os = "macos", test))]
     pub(in crate::ui) fn plugin_webview_occluded(&self) -> bool {
-        !self.open_overlays.is_empty()
+        let panel = self
+            .plugin_webview_target()
+            .is_some_and(|(_, slot)| slot == PluginSlot::RightPanel);
+        self.open_overlays
+            .iter()
+            .any(|key| !panel || key.as_str() != "plugin-right-panel")
+            || self.model_picker.is_some()
+            || (self.view == View::Command && self.slash_composer.is_open())
             || self.open_session_menu.is_some()
             || self.open_workspace_menu.is_some()
             || self.open_workspace_group_menu.is_some()
@@ -571,6 +632,13 @@ impl TetherWindow {
         if open {
             self.dismiss_plugin_popover(cx);
             self.plugins.exiting_panel = None;
+            if let Some(id) = self
+                .plugins
+                .right_panel_target(&self.view)
+                .map(str::to_owned)
+            {
+                self.select_webview_slot(&id, PluginSlot::RightPanel, cx);
+            }
         } else if cx.reduce_motion() {
             self.set_overlay_open("plugin-right-panel", false, cx);
             self.plugins.exiting_panel = None;
@@ -889,12 +957,6 @@ fn badge(state: Option<&BadgeState>, cx: &App) -> Option<Div> {
 }
 
 impl super::PluginsState {
-    pub(in crate::ui) fn has_webview(&self, plugin: &str) -> bool {
-        self.cards
-            .get(plugin)
-            .is_some_and(|card| card.snapshot.manifest.webview.is_some())
-    }
-
     pub(in crate::ui) fn sidebar_mode(&self, plugin: &str) -> SidebarMode {
         self.cards
             .get(plugin)
@@ -928,6 +990,7 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let workspace = self.plugin_markdown_workspace();
+        let webview = self.plugin_webview_target() == Some((id, PluginSlot::MainView));
         let card = self.plugins.cards.get_mut(id)?;
         let manifest = &card.snapshot.manifest;
         let has_main_header = manifest.slots.contains(&PluginSlot::MainHeader);
@@ -936,7 +999,6 @@ impl TetherWindow {
             .rail
             .as_ref()
             .is_some_and(|entry| entry.hides_host_header());
-        let webview = manifest.webview.is_some();
         let title = manifest.name.clone();
         let content = has_main_header
             .then(|| {
@@ -1006,11 +1068,11 @@ impl TetherWindow {
         let workspace = self.plugin_markdown_workspace();
         let palette = Palette::current(cx);
         let sidebar = slot == PluginSlot::LeftSidebar;
+        let mounted = self.plugin_webview_target() == Some((id, slot));
         let card = self.plugins.cards.get_mut(id);
-        let webview = slot == PluginSlot::MainView
-            && card
-                .as_ref()
-                .is_some_and(|card| card.snapshot.manifest.webview.is_some());
+        let webview = card
+            .as_ref()
+            .is_some_and(|card| card.snapshot.manifest.webview_owns(slot));
         let fixed = webview || card.as_ref().is_some_and(|card| card.fixed_main(slot));
         let hide_header = slot == PluginSlot::CommandTab
             || slot == PluginSlot::MainView
@@ -1021,13 +1083,15 @@ impl TetherWindow {
         let content = if webview {
             let enabled = card.is_some_and(|card| card.snapshot.enabled);
             Some(if !enabled {
-                Label::new("插件主视图已停用")
+                Label::new("插件网页已停用")
                     .px_3()
                     .py_2()
                     .into_any_element()
+            } else if !mounted {
+                Label::new("网页正在其他槽位显示").p_3().into_any_element()
             } else {
                 #[cfg(not(target_os = "macos"))]
-                let content = Label::new("主视图 WebView 仅在 macOS 上可用")
+                let content = Label::new("插件 WebView 仅在 macOS 上可用")
                     .px_3()
                     .py_2()
                     .into_any_element();
@@ -1115,7 +1179,21 @@ impl TetherWindow {
                 )
             })
         };
-        let content_id = if slot == PluginSlot::CommandTab {
+        // 原生 WebView 位于 GPUI 之上，提示需要独立的布局空间。
+        let tab_toast = (mounted && slot == PluginSlot::CommandTab)
+            .then(|| self.toast_element(true, window, cx))
+            .flatten()
+            .map(|toast| {
+                h_flex()
+                    .h(px(CHROME_TOP))
+                    .flex_shrink_0()
+                    .justify_end()
+                    .pr_3()
+                    .child(toast.debug_selector(|| "plugin-tab-toast".into()))
+            });
+        let content_id = if slot == PluginSlot::RightPanel {
+            "plugin-panel-webview"
+        } else if slot == PluginSlot::CommandTab {
             "plugin-command-tab"
         } else if sidebar {
             "plugin-sidebar-scroll"
@@ -1154,6 +1232,7 @@ impl TetherWindow {
                     .child(div().h(px(CHROME_TOP)).flex_shrink_0())
             })
             .when(!sidebar, |el| el.flex_1().min_w_0())
+            .children(tab_toast)
             .child(content)
     }
 
@@ -1195,7 +1274,10 @@ impl TetherWindow {
                             && self.plugins.sidebar_mode(id) == SidebarMode::Plugin
                     }
                 };
-                if show {
+                if show
+                    && (!card.snapshot.manifest.webview_owns(slot)
+                        || self.plugin_webview_target() == Some((id.as_str(), slot)))
+                {
                     visible.insert((id.clone(), slot));
                 }
             }

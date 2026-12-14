@@ -1,6 +1,6 @@
 # Tether 插件协议 v3
 
-插件位于独立目录，由 `plugin.toml` 描述。桌面宿主默认以 GPUI 渲染声明式界面，`main_view` 可选用本地 WebView。`tether-plugins` 管理子进程、双向 RPC 和执行器注册，`HostBridge` 提供大脑管理与桌面操作的注入点。开发时可对 TOML 转换后的 JSON 和 v3 消息执行 Draft 2020-12 校验。跨字段引用、ID 唯一性和设置默认值还由清单加载器检查。[清单 Schema](schemas/plugin-manifest-v3.schema.json) · [协议 Schema](schemas/plugin-protocol-v3.schema.json)
+插件位于独立目录，由 `plugin.toml` 描述。桌面宿主默认以 GPUI 渲染声明式界面，`main_view`、`command_tab` 和 `right_panel` 可选用本地 WebView。`tether-plugins` 管理子进程、双向 RPC 和执行器注册，`HostBridge` 提供大脑管理与桌面操作的注入点。开发时可对 TOML 转换后的 JSON 和 v3 消息执行 Draft 2020-12 校验。跨字段引用、ID 唯一性和设置默认值还由清单加载器检查。[清单 Schema](schemas/plugin-manifest-v3.schema.json) · [协议 Schema](schemas/plugin-protocol-v3.schema.json)
 
 ## 清单与生命周期
 
@@ -41,7 +41,7 @@ stdin 接收宿主帧，stdout 每行写一个完整 JSON 对象并刷新。请�
 
 首个事件 `host.init` 提供 `protocol_version`、`plugin_id`、`host_version`、`data_dir`、`cache_dir`、`settings`、`app` 和 `snapshot`。当前宿主在快照中发送 `sessions`、`runners`、`accounts`、`workspaces` 和 `workspace_groups` 数组。读取旧版 v3 帧时，缺省 `workspace_groups` 表示空数组。会话摘要的 `last_attention_at_ms` 在完成、失败或产生待回答问题、待审批时推进，尚未发生上述事件时为 null。宿主用 `app.changed` 同步主题及活动视图、工作区、会话，用 `settings.updated` 交付有效设置，停止时发送 `host.shutdown`。
 
-## 主视图 WebView
+## 多槽位 WebView
 
 ```toml
 protocol_version = 3
@@ -61,9 +61,9 @@ sidebar_mode = "sessions"
 entry = "dist/index.html"
 ```
 
-- `[webview]` 需要 `main_view` 槽位和 `target = "main_view"` 的 `entries.rail`。`webview.entry` 是以 `/` 分隔的插件目录相对路径，禁止绝对路径、`..` 段和 NUL。扩展名为 `.html` 或 `.htm`，忽略大小写。宿主校验真实路径严格位于插件目录内并指向常规文件。ZIP 可携带前端文件，继续沿用越界路径和符号链接拒绝规则。
-- 纯前端插件只声明 `main_view`，侧栏可用 `sessions` 或 `none`，支持 `subscribe`、`settings` 和非托管 `brains`。声明执行器、MCP、文件处理器、富内容、托管大脑、会话或消息菜单、顶栏动作、输入区状态、会话标签或轮次注释时，必须同时提供顶层 `entry`。混合插件可声明其他 GPUI 槽位。其子进程对 WebView 独占的 `main_view` 调用 `ui.render` 或 `ui.render_patch` 返回 `invalid_params`。
-- 桌面对接复用单一原生 `WKWebView`，通过 `tether-plugin://<插件 ID>/<路径>` 加载同一插件目录内的资源，使用严格的本地 CSP。离开主视图后停止 WebView 事件投递并在闲置时回收实例。WebContent 终止时仅重建插件 WebView。
+- 可选 `webview.slots` 取顶层 `slots` 中的 `main_view`、`command_tab`、`right_panel`，不得重复，省略或空数组等同于 `["main_view"]`。仅网页包含 `main_view` 时需要 `target = "main_view"` 的 `entries.rail`。`webview.entry` 是以 `/` 分隔的插件目录相对路径，禁止绝对路径、`..` 段和 NUL。扩展名为 `.html` 或 `.htm`，忽略大小写。宿主校验真实路径严格位于插件目录内并指向常规文件。ZIP 可携带前端文件，继续沿用越界路径和符号链接拒绝规则。
+- 纯前端插件只声明 `main_view`，侧栏可用 `sessions` 或 `none`，支持 `subscribe`、`settings` 和非托管 `brains`。声明执行器、MCP、文件处理器、富内容、托管大脑、会话或消息菜单、顶栏动作、输入区状态、会话标签或轮次注释时，必须同时提供顶层 `entry`。混合插件可声明其他 GPUI 槽位。其子进程对 WebView 独占的任一槽位调用 `ui.render` 或 `ui.render_patch` 返回 `invalid_params`。
+- 桌面对接复用单一原生 `WKWebView`，通过 `tether-plugin://<插件 ID>/<路径>` 加载同一插件目录内的资源，使用严格的本地 CSP。同页在槽位间移动保留页面状态，选中同插件的网页标签或主视图时收起共享网页的右栏，打开右栏时共享网页的标签退到后台。离开可见槽位后停止 WebView 事件投递并在闲置时回收实例。WebContent 终止时仅重建插件 WebView。
 - `PluginHost::webview_init_payload` 创建插件数据和缓存目录，返回 `host.init` 的 `params`，含该插件的有效设置。`PluginHost::call_webview_rpc` 复用 `core.*`、`brains.*`、`app.*` 与通用 `ui.*` 处理。`runner.turn_event`、`mcp.register_tools`、`mcp.register_resources`、`mcp.tool_progress`、`ui.render`、`ui.render_patch` 在 WebView 中返回 `forbidden`。
 - `PluginHost::set_active_webview(Some(id))` 激活已启用且声明 `[webview]` 的插件，并从清单 `subscribe` 初始化订阅。传 `None` 清空活跃状态。活跃 WebView 的 `events.subscribe` 仅替换自身订阅，子进程订阅独立维护。`PluginHost::subscribe_webview_events` 提供带 `plugin_id` 的事件。`app.changed`、本插件的 `settings.updated` 和 `ui.slot_state` 始终发送给相应的活跃 WebView，其余主题事件按订阅匹配。
 
@@ -73,6 +73,12 @@ entry = "dist/index.html"
 | 子进程 → WebView | `webview.post_message({payload})` 向同插件的活跃 WebView 发送 `webview.message({payload})`，返回 `{delivered:true}`。WebView 未激活时返回 `{delivered:false}`，插件未声明 `[webview]` 时返回 `invalid_params`。 |
 
 `payload` 为任意 JSON 值，包括 null。`webview.message` 由请求直接触发，独立于主题订阅。
+
+仅声明 WebView 的插件子进程能调用 `webview.grant_file_url({path})` 和 `webview.revoke_file_url({url?})`，页面直接调用返回 `forbidden`。授权返回 `GrantFileUrlResult`（`{url,mime_type,size}`）。URL 为 `tether-plugin://<plugin_id>/_file/<UUID v4>`，只读 GET / HEAD。GET 支持单段 Range（bytes 单位忽略大小写，偏移量仅接受 ASCII 十进制数字，成功 206，范围无效为 416），HEAD 忽略 Range 并返回完整文件的响应头。每插件保留最近 256 个句柄，撤销指定 URL 或省略 URL 全部撤销（显式 null 被拒绝），成功返回 `{ok:true}`，停用、重启及页面回收时失效。禁止将文件 URL 作为桥接主页面。HTML 使用无同源权限的沙箱 iframe。三个文件 RPC 均拒绝未声明的参数。
+
+macOS 预览 PDF 时可在已授权的 PDF URL 后追加 `?page=N` 发起 GET（页码从 1 开始）。未指定 `page` 时按原文件响应。指定时只接受单个正整数，空值、零、负数、非数字、溢出和越界均返回 422，不回退为原始 PDF。宿主通过 CoreGraphics 从授权句柄按页绘制，返回最长边 2048 像素的 PNG，`X-PDF-Pages` 响应头为总页数。最多同时绘制两页，等待队列最多 8 项，已取消请求在绘制前跳过。队列满或无法绘制时返回 422。若已解析出文档总页数，失败响应仍通过 `X-PDF-Pages` 返回总页数，便于跳过损坏页。未能解析总页数时可重试或使用系统快速查看。
+
+`app.quick_look({path})` 由桌面调用 macOS QLPreviewPanel，成功返回 `{ok:true}`，不支持返回 `unavailable`。与文件授权共用路径规则。只接受不含父目录段的绝对普通文件，真实路径须位于已注册工作区内、属于宿主最近交给该插件的 256 个文件之一，或为这些文件所在目录树内的图片。
 
 桌面宿主在页面脚本执行前注入 `window.tether`。
 
@@ -246,7 +252,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 仅声明 `right_panel` 的插件可设置清单顶层整数 `right_panel_width`，范围 280 到 720px，缺省 280px。右侧面板贴齐窗口右缘，和窗口等高。左边缘可拖拽调宽，宿主在运行期间按插件记忆宽度，窗口较窄时限制实际宽度。声明了该槽位的插件的顶栏 `action` 按钮也计入面板触发区。扣除左侧导航、当前可见的次级侧栏和右侧面板后，主区至少剩 640px 时自动使用 `docked`，其余宽度使用 `overlay`。覆盖模式可通过点击面板、关联菜单和触发区之外的位置或按 Escape 收起。
 
-声明 `command_tab` 的插件可调用 `ui.set_command_tab({open, title?, icon?, badge?, badge_tone?, focus?})`。未声明时返回 `forbidden`。每个插件在指挥台会话标签后可打开一个铺满主区的声明式标签页。`open: true` 打开或更新，标题默认插件名，图标用宿主图标名，角标为字符串，颜色沿用 `tab_strip`。`focus` 默认 true，切至指挥台并激活该页，false 只更新标签。`open: false` 或点击关闭按钮移除标签。关闭当前页、选择会话标签或从侧栏选择会话后回到会话内容。可见性变化沿用 `ui.slot_state({slot:"command_tab",visible})`。桌面 `app.get_state({})` 的 `command_tabs` 按打开顺序返回 `{plugin_id,title,active}` 数组。
+声明 `command_tab` 的插件可调用 `ui.set_command_tab({open, title?, icon?, badge?, badge_tone?, focus?})`。未声明时返回 `forbidden`。每个插件在指挥台会话标签后可打开一个铺满主区的标签页，默认由声明式 UI 呈现；如由同一 WebView 独占标签页和右侧面板，显式切换时会同时收起原槽位，后台标签可再次激活。`open: true` 打开或更新，标题默认插件名，图标用宿主图标名，角标为字符串，颜色沿用 `tab_strip`。`focus` 默认 true，切至指挥台并激活该页，false 只更新标签。`open: false` 或点击关闭按钮移除标签。关闭当前页、选择会话标签或从侧栏选择会话后回到会话内容。可见性变化沿用 `ui.slot_state({slot:"command_tab",visible})`。桌面 `app.get_state({})` 的 `command_tabs` 按打开顺序返回 `{plugin_id,title,active}` 数组。
 
 `diff_editor` 为原生文本对比控件。必填 `path`（非空路径，只用于标识和语言推断）、`original` 和 `modified`（可为空的字符串）。可选 `key`、`language`、`revision`（非负整数）、`mode`（默认 `split`）、`read_only`（默认 false）、`soft_wrap`（默认 false）、`grow`（默认 true）。双栏左侧只读，右侧编辑，空白行用于对齐。`unified` 仅展示可编辑全文，删除处在行号旁提示。只读且修改后为空的删除文件显示标红原文。同一插件在不同槽位使用相同 `key` 时共享编辑器，跨槽位移动和切换模式保留本地编辑、光标、滚动位置及撤销历史。同帧同时展示时，第二个槽位使用独立实例。未指定 `key` 的控件只在当前槽位按节点位置复用。
 
@@ -335,7 +341,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 - 会话标签由 `{session_id,item}` 提供，`item` 为 `StatusItem`。会话行右侧将宿主识别的 `icon` 渲染为按 `tone` 着色的小图标。缺少图标或图标名无法识别时，显示限宽的 `label` 文字标签。悬停优先显示 `tooltip`，缺省时显示 `label`。点击带 `action_id` 的标签会派发 `source: "session_tag"`、`slot: null` 的 `ui.action`，透传 `payload`，并保持当前会话选择。
 - 宿主事件 `ui.slot_state({slot,visible})` 反映可见性变化。`ui.action` 提供 `action_id`、`source`、`slot`、`payload`。对于 `rich_blocks` 声明的语言，宿主可请求 `ui.render_block({language,code})`，插件返回 `{node,label?}`。
 
-带进程入口的插件可用 `[[file_handlers]]` 声明会话文件处理器。每项包含唯一的 `id`、`label` 和 `extensions`（如 `["md", "trace.json"]`，省略开头的点，匹配时忽略大小写）。用户点击匹配的现有本地文件时，宿主按插件 ID 和清单顺序选取首个已启用的匹配项，发送 `ui.open_file({handler_id,path,anchor})`。其中 `path` 为绝对路径，`anchor` 为行列锚点或 null。插件可打开文件，也可用 `ui.render` 和 `app.navigate` 展示声明式预览，接管后返回 `{handled:true}`。插件拒绝、失败或超时时，宿主在 Finder 显示目标。改动文件的右键菜单可直接在 Finder 中定位，插件也可调用 `app.reveal_in_finder({path})`。
+带进程入口的插件可用 `[[file_handlers]]` 声明会话文件处理器。每项包含唯一的 `id`、`label` 和 `extensions`（如 `["md", "trace.json"]`，省略开头的点，匹配时忽略大小写）。桌面点击文件会将该插件本次操作来源设为桌面，后续打开槽位不沿用之前的远端操作来源。用户点击匹配的现有本地文件时，宿主先按插件 ID 和清单顺序选取首个已启用的精确扩展名匹配项，未匹配再按相同顺序选择 `extensions = ["*"]` 兜底（每份清单至多一个，含无后缀及点文件），发送 `ui.open_file({handler_id,path,anchor})`。其中 `path` 为绝对路径，`anchor` 为行列锚点或 null。插件可打开文件，也可用 `ui.render` 和 `app.navigate` 展示声明式预览，接管后返回 `{handled:true}`。插件拒绝、失败或超时时，对话图片交给系统打开，其他路径在 Finder 中定位。改动文件的右键菜单可直接在 Finder 中定位，插件也可调用 `app.reveal_in_finder({path})`。
 
 ## 能力对齐与演进约束
 

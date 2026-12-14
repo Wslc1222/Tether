@@ -290,6 +290,8 @@ pub(crate) struct TetherWindow {
     #[cfg(target_os = "macos")]
     embed_webviews: std::rc::Rc<std::cell::RefCell<crate::embed_webview::EmbedWebViewHost>>,
     #[cfg(target_os = "macos")]
+    quick_look: Option<crate::quick_look::QuickLook>,
+    #[cfg(target_os = "macos")]
     plugin_webview: std::rc::Rc<std::cell::RefCell<crate::plugin_webview::PluginWebViewHost>>,
     runtime: Option<Arc<TetherRuntime>>,
     _runtime_events: Option<Task<()>>,
@@ -605,6 +607,8 @@ impl TetherWindow {
         Self {
             #[cfg(target_os = "macos")]
             embed_webviews: Default::default(),
+            #[cfg(target_os = "macos")]
+            quick_look: None,
             #[cfg(target_os = "macos")]
             plugin_webview: Default::default(),
             runtime: None,
@@ -1118,6 +1122,9 @@ impl TetherWindow {
             self.workspace_group_edit = None;
             self.set_plugin_panel_open(false, cx);
             self.plugins.panel_plugin = None;
+        }
+        if let View::Plugin(id) = &view {
+            self.select_webview_slot(id, tether_plugins::PluginSlot::MainView, cx);
         }
         self.close_model_picker(_window, cx, false);
         self.view = view.clone();
@@ -1669,8 +1676,7 @@ impl Render for TetherWindow {
         if let Some(picker) = &self.model_picker {
             picker.begin_frame();
         }
-        let showing_web = self.view == View::BrainWeb
-            || matches!(&self.view, View::Plugin(id) if self.plugins.has_webview(id));
+        let showing_web = self.view == View::BrainWeb || self.plugin_webview_target().is_some();
         let show_panel = self.plugin_panel_visible(window);
         self.auto_open_plugin_popover(show_panel, window, cx);
         if show_panel && self.plugins.panel_plugin.is_none() {

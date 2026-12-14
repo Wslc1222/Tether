@@ -768,6 +768,18 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) {
         let rescanned = self.plugins.scan != catalog.scan;
+        #[cfg(target_os = "macos")]
+        for (id, card) in &self.plugins.cards {
+            if rescanned
+                || catalog.plugins.get(id).is_none_or(|next| {
+                    !next.enabled
+                        || next.restart_count != card.snapshot.restart_count
+                        || (card.running() && next.state != PluginState::Running)
+                })
+            {
+                self.plugin_webview.borrow_mut().revoke_files(id, None);
+            }
+        }
         self.plugins.sync(catalog);
         self.plugins.command_tabs.retain(|tab| {
             self.plugins.cards.get(&tab.plugin_id).is_some_and(|card| {
@@ -899,18 +911,32 @@ slots = ["right_panel"]
                 None => "暂无可用的插件面板",
             }
         };
-        let content = card.and_then(|card| {
-            card.render_slot(
-                PluginSlot::RightPanel,
-                workspace.as_deref(),
-                &self.state,
-                &self.thumbnails,
-                &self.plugins.right_panel_triggers,
-                &self.plugins.popover_triggers,
-                window,
-                cx,
-            )
-        });
+        let webview = card
+            .as_ref()
+            .is_some_and(|card| card.snapshot.manifest.webview_owns(PluginSlot::RightPanel));
+        let content = if webview {
+            id.map(|id| {
+                self.plugin_surface(&id, PluginSlot::RightPanel, window, cx)
+                    .into_any_element()
+            })
+        } else {
+            card.and_then(|card| {
+                card.render_slot(
+                    PluginSlot::RightPanel,
+                    workspace.as_deref(),
+                    &self.state,
+                    &self.thumbnails,
+                    &self.plugins.right_panel_triggers,
+                    &self.plugins.popover_triggers,
+                    window,
+                    cx,
+                )
+            })
+        };
+        let panel_toast = self
+            .plugin_webview_target()
+            .filter(|(_, slot)| *slot == PluginSlot::RightPanel)
+            .and_then(|_| self.toast_element(true, window, cx));
         let palette = Palette::current(cx);
         v_flex()
             .id("plugin-right-panel")
@@ -938,6 +964,10 @@ slots = ["right_panel"]
                             .text_sm()
                             .font_medium(),
                     )
+                    .children(
+                        panel_toast
+                            .map(|toast| toast.debug_selector(|| "plugin-panel-toast".into())),
+                    )
                     .child(
                         icon_button("close-plugin-panel", AppIcon::Close, "关闭插件面板")
                             .debug_selector(|| "close-plugin-panel".into())
@@ -953,8 +983,11 @@ slots = ["right_panel"]
                     .id("plugin-content")
                     .flex_1()
                     .min_h_0()
-                    .p_3()
-                    .overflow_y_scroll()
+                    .when_else(
+                        webview,
+                        |el| el.overflow_hidden(),
+                        |el| el.p_3().overflow_y_scroll(),
+                    )
                     .child(content.unwrap_or_else(|| {
                         Label::new(placeholder)
                             .text_sm()

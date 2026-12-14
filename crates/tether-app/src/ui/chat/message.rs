@@ -479,7 +479,12 @@ fn changed_files(
                         if let Some(path) =
                             changed_file_target(&click_path, click_workspace.as_deref())
                         {
-                            view.open_conversation_file(path, None, cx);
+                            view.open_conversation_file(
+                                path,
+                                None,
+                                |cx, path| cx.reveal_path(path),
+                                cx,
+                            );
                         } else {
                             view.toast(ToastKind::Warning, "找不到此文件", cx);
                         }
@@ -642,11 +647,16 @@ pub(in crate::ui) fn image_thumbnail(
         .overflow_hidden()
         .accessibility_label(format!("打开图片 {name}"))
         .child(attachment_thumbnail(cache, key, fallback, cx))
-        .on_click(move |_, _, cx| {
+        .on_click(cx.listener(move |view, _, _, cx| {
             if path.is_file() {
-                cx.open_with_system(&path);
+                view.open_conversation_file(
+                    path.clone(),
+                    None,
+                    |cx, path| cx.open_with_system(path),
+                    cx,
+                );
             }
-        })
+        }))
         .into_any_element()
 }
 

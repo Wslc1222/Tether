@@ -4470,3 +4470,90 @@ fn command_tab_return_clears_only_unread_and_restores_composer(cx: &mut TestAppC
             .unwrap();
     }
 }
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn conversation_images_route_to_plugin_then_system_when_declined(cx: &mut TestAppContext) {
+    use crate::plugin_worker::PluginWorker;
+    use tether_plugins::{
+        settings::{MemorySecretStore, PluginSettingsStore},
+        PluginHost,
+    };
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().to_path_buf();
+    let plugin = root.join("viewer");
+    std::fs::create_dir(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version=3
+id="viewer"
+name="图片查看"
+version="1"
+entry="python3 -B main.py"
+[[file_handlers]]
+id="images"
+label="图片"
+extensions=["gif"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(plugin.join("main.py"),r#"
+import sys,json,pathlib
+for line in sys.stdin:
+    frame=json.loads(line)
+    if frame.get("method")=="ui.open_file":
+        path=pathlib.Path(frame["params"]["path"])
+        pathlib.Path("called-"+path.name).touch()
+        print(json.dumps(dict(id=frame["id"],ok=True,result=dict(handled=path.name=="0.gif"))),flush=True)
+"#).unwrap();
+    cx.executor().allow_parking();
+    let (handle, keys) = window_with_animated_attachments(cx, fixture.path(), 2);
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    handle
+        .update(&mut visual, |view, window, cx| {
+            let startup = PluginWorker::start(
+                view.runtime.clone().unwrap(),
+                None,
+                move |runtime, bridge| {
+                    Ok(PluginHost::discover_in_with_settings_and_bridge(
+                        runtime,
+                        [&root],
+                        PluginSettingsStore::new(
+                            root.join("settings.json"),
+                            Arc::new(MemorySecretStore::default()),
+                        ),
+                        bridge,
+                    ))
+                },
+            );
+            view.attach_plugins(startup, window, cx);
+        })
+        .unwrap();
+    for (i, key) in keys.iter().enumerate() {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let point = visual.update(|window, _| {
+            snapshots(window)
+                .into_iter()
+                .find(|item| {
+                    item.visible() && item.label() == Some(format!("打开图片 {i}.gif").as_str())
+                })
+                .unwrap()
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(point, Default::default());
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            visual.run_until_parked();
+            if plugin.join(format!("called-{i}.gif")).is_file()
+                && (i == 0 || visual.opened_path().is_some())
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(visual.opened_path(), (i == 1).then(|| key.path.clone()));
+    }
+}

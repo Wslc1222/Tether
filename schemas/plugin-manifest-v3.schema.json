@@ -13,8 +13,9 @@
     "entry": {"type": "string", "pattern": "\\S"},
     "webview": {
       "type": "object",
-      "description": "以插件目录中的本地网页呈现 main_view。入口须为目录内的常规文件。",
+      "description": "本地网页独占声明的槽位，slots 缺省或为空时使用 main_view。入口须为目录内的常规文件。",
       "properties": {
+        "slots": {"type": "array", "uniqueItems": true, "items": {"enum": ["main_view", "command_tab", "right_panel"]}},
         "entry": {
           "type": "string",
           "pattern": "^(?!/|[A-Za-z]:)([^/\\\\\\u0000]*/)*[^/\\\\\\u0000]+\\.[Hh][Tt][Mm][Ll]?$",
@@ -102,7 +103,13 @@
     "activation": {"enum": ["startup", "on_demand"]},
     "subscribe": {"type": "array", "items": {"type": "string"}},
     "rich_blocks": {"type": "array", "items": {"type": "string", "pattern": "\\S"}},
-    "file_handlers": {"type": "array", "items": {"$ref": "#/$defs/FileHandler"}},
+    "file_handlers": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/FileHandler"},
+      "contains": {"properties": {"extensions": {"contains": {"const": "*"}}}},
+      "minContains": 0,
+      "maxContains": 1
+    },
     "menus": {
       "type": "object",
       "properties": {
@@ -222,7 +229,7 @@
     {
       "if": {
         "anyOf": [
-          {"required": ["webview"]},
+          {"required": ["webview"], "properties": {"webview": {"properties": {"slots": {"anyOf": [{"maxItems": 0}, {"contains": {"const": "main_view"}}]}}}}},
           {"required": ["slots"], "properties": {"slots": {"contains": {"const": "main_header"}}}}
         ]
       },
@@ -236,6 +243,14 @@
           }
         }
       }
+    },
+    {
+      "if": {"required": ["webview"], "properties": {"webview": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "right_panel"}}}}}},
+      "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "right_panel"}}}}
+    },
+    {
+      "if": {"required": ["webview"], "properties": {"webview": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "command_tab"}}}}}},
+      "then": {"required": ["slots"], "properties": {"slots": {"contains": {"const": "command_tab"}}}}
     },
     {
       "if": {"required": ["webview"], "not": {"required": ["entry"]}},
@@ -293,7 +308,7 @@
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)*$"}
+          "items": {"type": "string", "pattern": "^(?:[*]|[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)*)$"}
         }
       },
       "additionalProperties": false,

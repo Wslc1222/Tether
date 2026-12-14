@@ -501,11 +501,23 @@ fn workspace_and_native_interaction_contracts_are_synced() {
             APP_RPC_SRC,
             &[
                 "app.locate_active_session",
+                "app.quick_look",
+                "webview.grant_file_url",
+                "webview.revoke_file_url",
                 "ui.set_modal",
                 "ui.set_popover",
             ][..],
         ),
-        (PLUGIN_PROCESS_SRC, &["ui.set_modal", "ui.set_popover"][..]),
+        (
+            PLUGIN_PROCESS_SRC,
+            &[
+                "ui.set_modal",
+                "ui.set_popover",
+                "webview.grant_file_url",
+                "webview.revoke_file_url",
+                "app.quick_look",
+            ][..],
+        ),
         (
             PLUGIN_HOST_SRC,
             &[

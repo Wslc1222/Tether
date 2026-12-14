@@ -725,3 +725,228 @@ fn webview_message_frames_validate_payloads() {
         }
     }
 }
+
+#[test]
+fn preview_manifest_owns_only_its_declared_webview_slots() {
+    let root = tempfile::tempdir().unwrap();
+    let schema = jsonschema::draft202012::new(
+        &serde_json::from_str(include_str!(
+            "../../../../schemas/plugin-manifest-v3.schema.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let original: Value =
+        toml::from_str(include_str!("../../../../plugins/file-preview/plugin.toml")).unwrap();
+    schema.validate(&original).unwrap();
+    let host = discover(runtime(), root.path(), [super::example_root()]);
+    let preview = host.snapshot("file-preview").unwrap().manifest;
+    assert!(preview.webview_owns(PluginSlot::RightPanel));
+    assert!(preview.webview_owns(PluginSlot::CommandTab));
+    assert!(!preview.webview_owns(PluginSlot::MainView));
+    let dir = root.path().join("file-preview");
+    fs::create_dir_all(dir.join("web")).unwrap();
+    fs::write(dir.join("web/index.html"), "").unwrap();
+    for slots in [
+        json!(["modal"]),
+        json!(["right_panel", "right_panel"]),
+        json!(["main_view"]),
+        json!([]),
+    ] {
+        let mut bad = original.clone();
+        bad["webview"]["slots"] = slots;
+        assert!(!schema.is_valid(&bad));
+        fs::write(dir.join("plugin.toml"), toml::to_string(&bad).unwrap()).unwrap();
+        assert!(!discover(runtime(), root.path(), [root.path()])
+            .discovery_issues()
+            .is_empty());
+    }
+    let mut duplicate = original.clone();
+    duplicate["file_handlers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"fallback","label":"重复兜底","extensions":["*"]}));
+    assert!(!schema.is_valid(&duplicate));
+    fs::write(
+        dir.join("plugin.toml"),
+        toml::to_string(&duplicate).unwrap(),
+    )
+    .unwrap();
+    assert!(!discover(runtime(), root.path(), [root.path()])
+        .discovery_issues()
+        .is_empty());
+    let mut bad = original.clone();
+    bad["slots"] = json!(["right_panel"]);
+    assert!(!schema.is_valid(&bad));
+    fs::write(dir.join("plugin.toml"), toml::to_string(&bad).unwrap()).unwrap();
+    assert!(!discover(runtime(), root.path(), [root.path()])
+        .discovery_issues()
+        .is_empty());
+    let legacy: Value = toml::from_str(FRONTEND_MANIFEST).unwrap();
+    for slots in [None, Some(json!([]))] {
+        let mut manifest = legacy.clone();
+        if let Some(value) = slots {
+            manifest["webview"]["slots"] = value;
+        }
+        schema.validate(&manifest).unwrap();
+        let spec: tether_plugins::PluginManifest = serde_json::from_value(manifest).unwrap();
+        assert!(spec.webview_owns(PluginSlot::MainView));
+    }
+}
+
+#[tokio::test]
+async fn file_rpc_requires_process_and_authorized_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let workspace = root.join("workspace");
+    let external = root.join("outside");
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(&external).unwrap();
+    let file = external.join("doc.md");
+    fs::write(&file, "preview").unwrap();
+    fs::write(external.join("img.png"), "png").unwrap();
+    fs::write(root.join("secret.txt"), "private").unwrap();
+    fs::write(workspace.join("ok.txt"), "ok").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("secret.txt"), workspace.join("unsafe")).unwrap();
+    let path = write_plugin(
+        root,
+        "files",
+        r#"
+import sys,json,pathlib
+def rpc(name,**params):
+    print(json.dumps(dict(id=name,method=name,params=params)),flush=True)
+    return json.loads(sys.stdin.readline())
+for line in sys.stdin:
+    f=json.loads(line)
+    if f.get("method")!="ui.open_file": continue
+    doc=pathlib.Path(f["params"]["path"])
+    root=doc.parent.parent
+    for path in [doc,doc.parent/"img.png",root/"workspace"/"ok.txt"]:
+        assert rpc("webview.grant_file_url",path=str(path))["ok"]
+        assert rpc("app.quick_look",path=str(path))["ok"]
+    for path in [root/"secret.txt",doc.parent/".."/"secret.txt",root/"workspace"/"unsafe",doc.parent]:
+        assert not rpc("webview.grant_file_url",path=str(path))["ok"]
+        assert not rpc("app.quick_look",path=str(path))["ok"]
+    for method in ["webview.grant_file_url","app.quick_look"]:
+        for params in [{"path":str(doc),"extra":1},{"path":None},{}]:
+            assert rpc(method,**params)["error"]["code"]=="invalid_params"
+    for bad in [{"url":None},{"url":"https://example.com"},{"all":True},{"url":""}]:
+        assert rpc("webview.revoke_file_url",**bad)["error"]["code"]=="invalid_params"
+    assert rpc("webview.revoke_file_url",url="tether-plugin://files/_file/test")["ok"]
+    assert rpc("webview.revoke_file_url")["ok"]
+    node={"kind":"text","key":"a","value":"test"}
+    for slot in ["right_panel","command_tab"]:
+        assert rpc("ui.render",slot=slot,root=node)["error"]["code"]=="invalid_params"
+        assert rpc("ui.render_patch",slot=slot,key="a",node=node)["error"]["code"]=="invalid_params"
+    print(json.dumps(dict(id=f["id"],ok=True,result=dict(handled=True))),flush=True)
+"#,
+    );
+    fs::write(path.with_file_name("index.html"), "").unwrap();
+    let manifest = fs::read_to_string(&path)
+        .unwrap()
+        .replace("settings_section", "right_panel\", \"command_tab");
+    fs::write(
+        path,
+        format!(
+            r#"{manifest}
+[webview]
+entry="index.html"
+slots=["right_panel","command_tab"]
+[[file_handlers]]
+id="preview"
+label="查看"
+extensions=["*"]"#
+        ),
+    )
+    .unwrap();
+    let runtime = runtime();
+    runtime
+        .add_workspace(&workspace, tether_core::AccessMode::ReadOnly)
+        .unwrap();
+    let host = PluginHost::discover_in_with_settings_and_bridge(
+        runtime,
+        [root],
+        PluginSettingsStore::new(
+            root.join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+        Arc::new(TestBridge::default()),
+    );
+    for method in ["webview.grant_file_url", "webview.revoke_file_url"] {
+        assert_eq!(
+            host.call_webview_rpc("files", method, json!({"path":file}))
+                .await
+                .unwrap_err()
+                .code,
+            "forbidden"
+        );
+    }
+    assert_eq!(
+        host.call_webview_rpc("files", "app.quick_look", json!({"path":file}))
+            .await
+            .unwrap_err()
+            .code,
+        "forbidden"
+    );
+    assert!(
+        host.open_file(&file, Some("L2")).await,
+        "{:?}",
+        host.snapshot("files")
+    );
+    host.set_plugin_enabled("files", false).unwrap();
+    host.set_plugin_enabled("files", true).unwrap();
+    assert_eq!(
+        host.call_webview_rpc("files", "app.quick_look", json!({"path":file}))
+            .await
+            .unwrap_err()
+            .code,
+        "forbidden"
+    );
+    host.stop_all().await;
+}
+
+#[tokio::test]
+async fn bundled_preview_round_trips_file_anchor_and_layout() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("Makefile");
+    fs::write(&file, "one\ntwo").unwrap();
+    let host = PluginHost::discover_in_with_settings_and_bridge(
+        runtime(),
+        [super::example_root()],
+        PluginSettingsStore::new(
+            temp.path().join("settings.json"),
+            Arc::new(MemorySecretStore::default()),
+        ),
+        Arc::new(TestBridge::default()),
+    );
+    let id = "file-preview";
+    let mut events = host.subscribe_webview_events();
+    host.set_active_webview(Some(id)).unwrap();
+    assert!(host.open_file(&file, Some("L2C3")).await);
+    for (payload, expected) in [
+        (json!({"type":"ready"}), "state"),
+        (json!({"type":"slot","slot":"command_tab"}), "layout"),
+    ] {
+        host.call_webview_rpc(id, "webview.post_message", json!({"payload":payload}))
+            .await
+            .unwrap();
+        let message = timeout(WAIT, async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.event == "webview.message" && event.params["payload"]["type"] == expected {
+                    break event.params["payload"].clone();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if expected == "state" {
+            assert_eq!(message["anchor"]["column"], 3);
+            assert_eq!(message["document"]["source"], "one\ntwo");
+        } else {
+            assert_eq!(message["slot"], "command_tab");
+        }
+    }
+    host.stop_all().await;
+}

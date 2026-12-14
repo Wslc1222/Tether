@@ -1,0 +1,510 @@
+//! 保留打开的文件描述符，授权后不再通过路径重新打开文件。
+use super::*;
+use std::{
+    ops::Range,
+    os::unix::fs::FileExt,
+    sync::{mpsc, Mutex},
+};
+
+const MAX_GRANTS: usize = 256;
+pub(super) const FILE_CSP: &str =
+    "default-src 'none'; base-uri 'none'; form-action 'none'; sandbox";
+
+pub(super) struct Grant {
+    plugin: String,
+    route: String,
+    file: Rc<fs::File>,
+    mime: &'static str,
+    size: u64,
+}
+
+impl PluginWebViewHost {
+    #[cfg(test)]
+    pub(crate) fn has_grant(&self, plugin: &str, url: &str) -> bool {
+        url.strip_prefix(&format!("{SCHEME}://{plugin}"))
+            .is_some_and(|route| self.file_response(plugin, route, None).is_ok())
+    }
+
+    pub(crate) fn grant_file(&mut self, plugin: &str, path: &Path) -> Result<Value, RpcError> {
+        // 公共 RPC 分发器已经根据工作区和 ui.open_file 的交付记录授权真实路径。
+        if !path.is_absolute()
+            || !path.is_file()
+            || path.canonicalize().as_deref().ok() != Some(path)
+        {
+            return Err(RpcError::invalid_params("需要规范的绝对普通文件路径"));
+        }
+        let file = fs::File::open(path).map_err(|e| RpcError::unavailable(e.to_string()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| RpcError::unavailable(e.to_string()))?;
+        if !meta.is_file() {
+            return Err(RpcError::invalid_params("只能预览常规文件"));
+        }
+        let route = format!("/_file/{}", uuid::Uuid::new_v4());
+        let mime = match mime_type(path) {
+            "text/javascript; charset=utf-8"
+            | "text/html; charset=utf-8"
+            | "text/css; charset=utf-8" => "text/plain; charset=utf-8",
+            mime => mime,
+        };
+        let size = meta.len();
+        let url = format!("{SCHEME}://{plugin}{route}");
+        let entries = &mut self.files;
+        if entries.iter().filter(|g| g.plugin == plugin).count() >= MAX_GRANTS {
+            if let Some(i) = entries.iter().position(|g| g.plugin == plugin) {
+                entries.remove(i);
+            }
+        }
+        entries.push_back(Grant {
+            plugin: plugin.into(),
+            route,
+            file: Rc::new(file),
+            mime,
+            size,
+        });
+        Ok(json!({"url":url,"mime_type":mime,"size":size}))
+    }
+
+    pub(crate) fn revoke_files(&mut self, plugin: &str, url: Option<&str>) {
+        self.files.retain(|g| {
+            g.plugin != plugin
+                || url.is_some_and(|url| url != format!("{SCHEME}://{plugin}{}", g.route))
+        });
+    }
+
+    pub(super) fn file_response(
+        &self,
+        plugin: &str,
+        route: &str,
+        range: Option<&str>,
+    ) -> Result<FileResponse, i32> {
+        let grant = self
+            .files
+            .iter()
+            .find(|g| g.plugin == plugin && g.route == route)
+            .ok_or(404)?;
+        let size = grant.size;
+        let (status, region, content_range) = match range {
+            None => (200, 0..size, None),
+            Some(header) => match byte_range(header, size) {
+                Some(r) => (
+                    206,
+                    r.clone(),
+                    Some(format!("bytes {}-{}/{size}", r.start, r.end - 1)),
+                ),
+                None => (416, 0..0, Some(format!("bytes */{size}"))),
+            },
+        };
+        Ok(FileResponse {
+            status,
+            region,
+            content_range,
+            mime: grant.mime,
+            file: Rc::downgrade(&grant.file),
+        })
+    }
+}
+
+fn byte_range(header: &str, size: u64) -> Option<Range<u64>> {
+    let (unit, value) = header.trim_matches([' ', '\t']).split_once('=')?;
+    let (start, end) = value.split_once('-')?;
+    if !unit.eq_ignore_ascii_case("bytes")
+        || !start.bytes().chain(end.bytes()).all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let range = if start.is_empty() {
+        size.saturating_sub(end.parse().ok()?)..size
+    } else {
+        let start = start.parse::<u64>().ok()?;
+        let end = if end.is_empty() {
+            size
+        } else {
+            end.parse::<u64>().ok()?.saturating_add(1).min(size)
+        };
+        start..end
+    };
+    (!range.is_empty()).then_some(range)
+}
+
+pub(super) struct FileResponse {
+    pub status: i32,
+    pub region: Range<u64>,
+    pub content_range: Option<String>,
+    pub mime: &'static str,
+    pub(super) file: Weak<fs::File>,
+}
+
+impl FileResponse {
+    pub fn chunk(&self, position: u64) -> std::io::Result<Vec<u8>> {
+        let file = self.file.upgrade().ok_or(std::io::ErrorKind::NotFound)?;
+        let mut bytes = vec![0; (self.region.end - position).min(256 * 1024) as usize];
+        file.read_exact_at(&mut bytes, position)?;
+        Ok(bytes)
+    }
+}
+pub(super) fn mime_type(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json",
+        "txt" => "text/plain; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "avif" => "image/avif",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "wasm" => "application/wasm",
+        "bmp" => "image/bmp",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "mov" => "video/quicktime",
+        "m4v" => "video/x-m4v",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+pub(super) fn page_number(query: &str) -> Result<Option<usize>, i32> {
+    let mut page = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if key != "page" {
+            continue;
+        }
+        if page.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(422);
+        }
+        page = Some(value.parse::<usize>().ok().filter(|n| *n > 0).ok_or(422)?);
+    }
+    Ok(page)
+}
+
+struct PdfJob {
+    cancelled: Arc<AtomicBool>,
+    draw: Box<dyn FnOnce() + Send>,
+}
+
+// 两个绘制线程各自最多持有一张解码位图。主线程不等待入队，也不为排队任务分配位图。
+static PDF_QUEUE: LazyLock<mpsc::SyncSender<PdfJob>> = LazyLock::new(|| {
+    let (send, recv) = mpsc::sync_channel::<PdfJob>(8);
+    let recv = Arc::new(Mutex::new(recv));
+    for _ in 0..2 {
+        let recv = recv.clone();
+        std::thread::spawn(move || loop {
+            let job = recv.lock().unwrap().recv();
+            let Ok(job) = job else { break };
+            if !job.cancelled.load(Ordering::Relaxed) {
+                (job.draw)();
+            }
+        });
+    }
+    send
+});
+
+#[derive(Default)]
+struct PdfPage {
+    count: usize,
+    png: Option<Vec<u8>>,
+}
+
+// 文档解析成功就保留页数，单页绘制失败时仍可跳过该页。
+fn pdf_page(file: fs::File, number: usize) -> Option<PdfPage> {
+    use objc2_core_graphics::{CGDataProvider, CGDataProviderDirectCallbacks, CGPDFDocument};
+    use std::{ffi::c_void, ptr::NonNull};
+
+    unsafe extern "C-unwind" fn read(
+        info: *mut c_void,
+        buffer: NonNull<c_void>,
+        offset: i64,
+        size: usize,
+    ) -> usize {
+        // SAFETY: provider 在 release 之前持有文件。CoreGraphics 提供可写的 size 字节缓冲区。
+        unsafe {
+            let file = &*info.cast::<fs::File>();
+            buffer.as_ptr().cast::<u8>().write_bytes(0, size);
+            let bytes = std::slice::from_raw_parts_mut(buffer.as_ptr().cast::<u8>(), size);
+            file.read_at(bytes, offset as u64).unwrap_or(0)
+        }
+    }
+    unsafe extern "C-unwind" fn release(info: *mut c_void) {
+        unsafe { drop(Box::from_raw(info.cast::<fs::File>())) };
+    }
+    let callbacks = CGDataProviderDirectCallbacks {
+        version: 0,
+        getBytePointer: None,
+        releaseBytePointer: None,
+        getBytesAtPosition: Some(read),
+        releaseInfo: Some(release),
+    };
+    let length = file.metadata().ok()?.len().try_into().ok()?;
+    let info = Box::into_raw(Box::new(file)).cast();
+    // SAFETY: 回调和文件的生命周期由 provider 持有。
+    let provider = unsafe { CGDataProvider::new_direct(info, length, &callbacks) }?;
+    let doc = CGPDFDocument::with_provider(Some(&provider))?;
+    let count = CGPDFDocument::number_of_pages(Some(&doc));
+    let png = (1..=count)
+        .contains(&number)
+        .then(|| CGPDFDocument::page(Some(&doc), number))
+        .flatten()
+        .and_then(|page| draw_pdf_page(&page));
+    Some(PdfPage { count, png })
+}
+
+// 网页只接收当前页的 PNG，避免 WKWebView 在自定义 scheme 的 PDF 子框架绘制白底。
+fn draw_pdf_page(page: &objc2_core_graphics::CGPDFPage) -> Option<Vec<u8>> {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGPDFBox,
+        CGPDFPage,
+    };
+    let mut size = CGPDFPage::box_rect(Some(page), CGPDFBox::CropBox).size;
+    if CGPDFPage::rotation_angle(Some(page)) % 180 != 0 {
+        std::mem::swap(&mut size.width, &mut size.height);
+    }
+    let scale = 2048. / size.width.max(size.height);
+    let width = (size.width * scale).round() as usize;
+    let height = (size.height * scale).round() as usize;
+    if !(1..=2048).contains(&width) || !(1..=2048).contains(&height) {
+        return None;
+    }
+    let space = CGColorSpace::with_name(Some(unsafe { objc2_core_graphics::kCGColorSpaceSRGB }))?;
+    // SAFETY: CoreGraphics 为 8 位预乘 RGBA 分配有界缓冲区。
+    let context = unsafe {
+        CGBitmapContextCreate(std::ptr::null_mut(), width, height, 8, 0, Some(&space), 1)
+    }?;
+    let mut rect = NSRect::ZERO;
+    rect.size.width = width as f64;
+    rect.size.height = height as f64;
+    CGContext::set_rgb_fill_color(Some(&context), 1., 1., 1., 1.);
+    CGContext::fill_rect(Some(&context), rect);
+    // drawing_transform 保持纵横比时不会放大小页面，先显式把页面坐标映射到像素。
+    CGContext::scale_ctm(Some(&context), scale, scale);
+    rect.size = size;
+    CGContext::concat_ctm(
+        Some(&context),
+        CGPDFPage::drawing_transform(Some(page), CGPDFBox::CropBox, rect, 0, true),
+    );
+    CGContext::draw_pdf_page(Some(&context), Some(page));
+    let image = CGBitmapContextCreateImage(Some(&context))?;
+    let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
+    let png = unsafe {
+        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    }?;
+    Some(png.to_vec())
+}
+
+impl Delegate {
+    pub(super) fn start_pdf(
+        &self,
+        task: &ProtocolObject<dyn WKURLSchemeTask>,
+        key: usize,
+        cancelled: Arc<AtomicBool>,
+        url: &NSURL,
+        response: &FileResponse,
+        page: usize,
+    ) {
+        let source = response.file.clone();
+        let file = source.upgrade().and_then(|f| f.try_clone().ok());
+        let (send, recv) = mpsc::channel();
+        // 队列满时丢弃本次发送端，由下面的回执逻辑返回可重试的错误。
+        let _ = PDF_QUEUE.try_send(PdfJob {
+            cancelled: cancelled.clone(),
+            draw: Box::new(move || {
+                let result = objc2::rc::autoreleasepool(|_| file.and_then(|f| pdf_page(f, page)));
+                let _ = send.send(result);
+            }),
+        });
+        let task = objc2::Message::retain(task);
+        let delegate = objc2::Message::retain(self);
+        let url = objc2::Message::retain(url);
+        // SAFETY: WebKit 的回执只在 AppKit 主循环发送，取消和撤销均停止交付。
+        unsafe {
+            let tick = RcBlock::new(move |timer: std::ptr::NonNull<NSTimer>| {
+                if cancelled.load(Ordering::Relaxed) {
+                    timer.as_ref().invalidate();
+                    return;
+                }
+                let result = match recv.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Ok(Some(result)) if source.upgrade().is_some() => Some(result),
+                    _ => None,
+                };
+                timer.as_ref().invalidate();
+                let PdfPage { count, png } = result.unwrap_or_default();
+                let status = if png.is_some() { 200 } else { 422 };
+                let headers = NSDictionary::from_slices(
+                    &[
+                        &*NSString::from_str("Content-Type"),
+                        &*NSString::from_str("X-PDF-Pages"),
+                        &*NSString::from_str("Content-Security-Policy"),
+                        &*NSString::from_str("Cache-Control"),
+                    ],
+                    &[
+                        &*NSString::from_str("image/png"),
+                        &*NSString::from_str(&count.to_string()),
+                        &*NSString::from_str(FILE_CSP),
+                        &*NSString::from_str("no-store"),
+                    ],
+                );
+                if let Some(response) =
+                    NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
+                        NSHTTPURLResponse::alloc(),
+                        &url,
+                        status,
+                        Some(&NSString::from_str("HTTP/1.1")),
+                        Some(&headers),
+                    )
+                {
+                    task.didReceiveResponse(&response);
+                    if let Some(bytes) = png.filter(|_| !cancelled.load(Ordering::Relaxed)) {
+                        task.didReceiveData(&NSData::from_vec(bytes));
+                    }
+                    if !cancelled.load(Ordering::Relaxed) {
+                        task.didFinish();
+                    }
+                } else {
+                    task.didFailWithError(&NSError::errorWithDomain_code_userInfo(
+                        &NSString::from_str("NSURLErrorDomain"),
+                        -1011,
+                        None,
+                    ));
+                }
+                delegate.ivars().tasks.borrow_mut().remove(&key);
+            });
+            NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.01, true, &tick);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn absent_pdf_page_is_distinct_from_bad_page() {
+        use super::page_number;
+        assert_eq!(page_number("download=1"), Ok(None));
+        assert_eq!(page_number("other=1&page=2"), Ok(Some(2)));
+        for query in [
+            "page=-1",
+            "page=0",
+            "page=abc",
+            "page=99999999999999999999999999",
+            "page",
+            "page=",
+            "page=+2",
+            "page=2&page=3",
+        ] {
+            assert_eq!(page_number(query), Err(422), "{query}");
+        }
+    }
+
+    #[test]
+    fn cancelled_pdf_work_is_skipped_while_workers_are_busy() {
+        use super::*;
+        let (started, events) = mpsc::channel();
+        let mut gates = Vec::new();
+        for _ in 0..2 {
+            let (gate, wait) = mpsc::channel::<()>();
+            gates.push(gate);
+            let start = started.clone();
+            PDF_QUEUE
+                .try_send(PdfJob {
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    draw: Box::new(move || {
+                        start.send(()).unwrap();
+                        let _ = wait.recv_timeout(Duration::from_secs(5));
+                    }),
+                })
+                .unwrap();
+        }
+        for _ in 0..2 {
+            events.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        PDF_QUEUE
+            .try_send(PdfJob {
+                cancelled: cancelled.clone(),
+                draw: Box::new(move || {
+                    let _ = started.send(());
+                }),
+            })
+            .unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        cancelled.store(true, Ordering::Relaxed);
+        drop(gates);
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn file_handles_are_bounded_isolated_and_revocable() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("movie.mov");
+        fs::write(&path, b"0123456789").unwrap();
+        let mut host = PluginWebViewHost::default();
+        assert!(host.grant_file("preview", dir.path()).is_err());
+        let info = host.grant_file("preview", &path).unwrap();
+        assert_eq!(info["mime_type"], "video/quicktime");
+        let url = info["url"].as_str().unwrap();
+        let route = url.strip_prefix("tether-plugin://preview").unwrap();
+        assert!(host.file_response("other", route, None).is_err());
+        let partial = host
+            .file_response("preview", route, Some("bytes=2-4"))
+            .unwrap();
+        assert_eq!(partial.status, 206);
+        assert_eq!(partial.content_range.as_deref(), Some("bytes 2-4/10"));
+        assert_eq!(partial.chunk(partial.region.start).unwrap(), b"234");
+        assert_eq!(byte_range("Bytes=1-2", 10), Some(1..3));
+        assert_eq!(byte_range("bytes=8-", 10), Some(8..10));
+        assert_eq!(byte_range("bytes=-3", 10), Some(7..10));
+        for header in [
+            "bytes=+1-2",
+            "bytes=1-+2",
+            "bytes=-+2",
+            "bytes=１-2",
+            "bytes=10-",
+            "bytes=3-2",
+            "bytes=-0",
+            "bytes=1-2,4-5",
+        ] {
+            let r = host.file_response("preview", route, Some(header)).unwrap();
+            assert_eq!(r.status, 416);
+            assert_eq!(r.content_range.as_deref(), Some("bytes */10"));
+        }
+        host.revoke_files("other", Some(url));
+        assert!(host.file_response("preview", route, None).is_ok());
+        host.revoke_files("preview", Some(url));
+        assert!(partial.chunk(2).is_err());
+        assert!(host.file_response("preview", route, None).is_err());
+        for _ in 0..=MAX_GRANTS {
+            host.grant_file("preview", &path).unwrap();
+        }
+        assert_eq!(host.files.len(), MAX_GRANTS);
+        host.revoke_files("preview", None);
+        assert!(host.files.is_empty());
+    }
+}

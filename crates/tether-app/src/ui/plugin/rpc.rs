@@ -451,6 +451,36 @@ impl TetherWindow {
                     cx.write_to_clipboard(ClipboardItem::new_string(string("text")?.to_owned()))
                 }
                 "app.open_url" => cx.open_url(plugin_open_url(string("url")?)?.as_str()),
+                #[cfg(target_os = "macos")]
+                "webview.grant_file_url" => {
+                    return self
+                        .plugin_webview
+                        .borrow_mut()
+                        .grant_file(&plugin, std::path::Path::new(string("path")?));
+                }
+                #[cfg(target_os = "macos")]
+                "webview.revoke_file_url" => {
+                    self.plugin_webview
+                        .borrow_mut()
+                        .revoke_files(&plugin, params["url"].as_str());
+                    return Ok(json!({"ok":true}));
+                }
+                #[cfg(target_os = "macos")]
+                "app.quick_look" => {
+                    let native = crate::webview::gpui_native_view(window)
+                        .and_then(|view| view.window())
+                        .ok_or_else(|| RpcError::unavailable("未找到 AppKit 窗口"))?;
+                    crate::quick_look::QuickLook::show(
+                        &mut self.quick_look,
+                        native,
+                        std::path::Path::new(string("path")?),
+                    )?;
+                    return Ok(json!({"ok":true}));
+                }
+                #[cfg(not(target_os = "macos"))]
+                "app.quick_look" | "webview.grant_file_url" | "webview.revoke_file_url" => {
+                    return Err(RpcError::unavailable("当前系统不支持原生文件预览"));
+                }
                 "app.open_path" => cx.open_with_system(std::path::Path::new(string("path")?)),
                 "app.reveal_in_finder" => cx.reveal_path(std::path::Path::new(string("path")?)),
                 _ => return Err(RpcError::not_found(method)),
