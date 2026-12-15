@@ -609,10 +609,6 @@ class AgentGroupPlugin:
         if header_visible:
             root = ui.build_main_header(
                 group, members, topics=topics, topic_states=topic_states,
-                active_count=sum(
-                    state["status"] in {"running", "waiting"} and state["status_hint"] != "排队中"
-                    for state in member_states.values()
-                ),
                 popover_visible=self.popover_visible, view_mode=self.view_mode, member_filter=self.member_filter,
             )
             self.send_render("ui.render", {"slot": "main_header", "root": root})

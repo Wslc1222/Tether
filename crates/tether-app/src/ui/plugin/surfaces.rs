@@ -99,9 +99,8 @@ impl TetherWindow {
         })
     }
 
-    fn overlay_only(&self, plugin: &str, action: &HeaderActionSpec) -> bool {
+    fn overlay_only(action: &HeaderActionSpec) -> bool {
         action.placement == HeaderActionPlacement::System
-            || matches!(&self.view, View::Plugin(owner) if owner != plugin)
     }
 
     fn automatic_popovers(&self) -> impl Iterator<Item = (&String, &HeaderActionSpec)> {
@@ -117,7 +116,7 @@ impl TetherWindow {
                     .iter()
                     .filter(move |action| {
                         action.mode == HeaderActionMode::Popover
-                            && !self.overlay_only(plugin, action)
+                            && !Self::overlay_only(action)
                             && self.context_action_allowed(card, action)
                     })
                     .map(move |action| (plugin, action))
@@ -273,7 +272,6 @@ impl TetherWindow {
                     .map(move |action| {
                         let plugin = plugin.clone();
                         let id = action.id.clone();
-                        let overlay_only = self.overlay_only(&plugin, action);
                         let selector = if system {
                             format!("plugin-system-action:{plugin}:{id}")
                         } else {
@@ -313,7 +311,7 @@ impl TetherWindow {
                             .children(header_badge)
                             .children(popover.then(|| self.plugin_popover_trigger()))
                             .when(
-                                overlay_only
+                                system
                                     || !popover
                                         && card
                                             .snapshot
@@ -523,7 +521,7 @@ impl TetherWindow {
         else {
             return false;
         };
-        let transient = self.overlay_only(plugin, action);
+        let transient = Self::overlay_only(action);
         if self.view == View::BrainWeb
             || (action.placement == HeaderActionPlacement::Context
                 && !self.context_action_allowed(card, action))
@@ -881,18 +879,23 @@ impl TetherWindow {
             return;
         }
 
-        let dockable_actions = || {
-            self.automatic_popovers()
-                .filter(|(plugin, _)| can_dock(plugin))
-        };
+        let remembered = self.plugins.last_popover.get(&self.view);
+        // 同优先级保留插件 ID 和清单顺序。首次进入主视图先展示它自己的私有浮卡。
         let preferred = self
-            .plugins
-            .last_popover
-            .get(&self.view)
-            .and_then(|(plugin, id)| {
-                dockable_actions().find(|(owner, action)| *owner == plugin && &action.id == id)
+            .automatic_popovers()
+            .filter(|(plugin, _)| can_dock(plugin))
+            .min_by_key(|(plugin, action)| {
+                if remembered.is_some_and(|(id, key)| id == *plugin && key == &action.id) {
+                    0
+                } else if matches!(&self.view, View::Plugin(owner) if owner == *plugin)
+                    && action.requires.is_empty()
+                {
+                    1
+                } else {
+                    2
+                }
             });
-        if let Some((plugin, action)) = preferred.or_else(|| dockable_actions().next()) {
+        if let Some((plugin, action)) = preferred {
             let (plugin, action) = (plugin.clone(), action.id.clone());
             self.activate_plugin_header_action(&plugin, &action, true, window, cx);
         }

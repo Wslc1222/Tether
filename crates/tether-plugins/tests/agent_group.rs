@@ -450,7 +450,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
 
     async fn wait_main_stopped(&self, predicate: impl Fn(&Value) -> bool) -> Value {
         let view = self.wait_main(predicate).await;
-        self.wait_view(MainHeader, |header| action(header, "stop_group").is_none())
+        self.wait_view(MainHeader, |header| !topic_running(header))
             .await;
         view
     }
@@ -1003,6 +1003,15 @@ fn keyed<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
     find_node(root, &|node| node["key"] == key)
 }
 
+fn topic_running(header: &Value) -> bool {
+    keyed(header, "member-overview").is_some_and(|overview| {
+        find_node(overview, &|node| {
+            node["kind"] == "dot" && node["pulse"] == true
+        })
+        .is_some()
+    })
+}
+
 fn composer_queue(view: &Value) -> &[Value] {
     keyed(view, "composer_input")
         .and_then(|composer| composer["queue"]["items"].as_array())
@@ -1097,7 +1106,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     assert!(action(&view, "filter_member").is_none());
     assert_eq!(header["direction"], "row");
     assert!(header.get("height").is_none());
-    assert_eq!(header["padding_x"], "md");
+    assert_eq!(header["padding_x"], "xs");
     assert_eq!(header["padding_y"], "none");
     assert_eq!(header["wrap"], false);
     let overview = action(&header, "toggle_right_panel").unwrap();
@@ -1264,9 +1273,15 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     group
         .wait_main(|view| has_text(view, "@成员 B 确认最终版本"))
         .await;
-    group.click_from("stop_group", MainHeader, None).await;
     group
-        .wait_view(MainHeader, |view| action(view, "stop_group").is_none())
+        .tool(
+            ToolTarget::Brains,
+            "stop_group_relay",
+            json!({"group_id": group_id, "topic_id": topic}),
+        )
+        .await;
+    group
+        .wait_view(MainHeader, |view| !topic_running(view))
         .await;
     let stopped = group.group_state(&group_id).await;
     assert_eq!(stopped["relay_runs"], json!([]));
@@ -1415,13 +1430,7 @@ async fn round_robin_streams_with_keyed_patches_and_waits_for_approval() {
     group.send("@all 评审发布说明").await;
     let a = group.next_turn("成员 A").await;
     let a_session = a.request.session_id.clone();
-    group
-        .wait_view(MainHeader, |view| {
-            keyed(view, "member-overview").is_some_and(|overview| {
-                find_node(overview, &|node| node["kind"] == "dot").is_some()
-            })
-        })
-        .await;
+    group.wait_view(MainHeader, topic_running).await;
     group.no_turn().await;
 
     a.delta("已读发布");
@@ -2555,15 +2564,12 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         assert_eq!(stop["label"], format!("停止 执行者-{slot}"));
         assert_eq!(stop["payload"], chip["payload"]);
     }
-    let header = group
-        .wait_view(MainHeader, |header| {
-            action(header, "stop_group").is_some_and(|button| button["label"] == "停止话题")
-        })
-        .await;
-    let stop_all = action(&header, "stop_group").unwrap();
-    assert_eq!(stop_all["label"], "停止话题");
-    assert_eq!(stop_all["icon"], "square");
-    assert_eq!(stop_all["icon_only"], false);
+    let header = group.wait_view(MainHeader, topic_running).await;
+    assert!(action(&header, "stop_group").is_none());
+    let controls = header["children"][1]["children"].as_array().unwrap();
+    assert_eq!(controls.len(), 2);
+    assert_eq!(controls[0]["key"], "member-overview");
+    assert_eq!(controls[1]["action_id"], "toggle_view_options");
     for key in ["track-rail", "track-focus-bar", "concurrent-runners"] {
         assert!(keyed(&view, key).is_none());
     }
@@ -2974,7 +2980,7 @@ async fn member_permissions_reach_runner_and_templates_use_the_modal_slot() {
         .contains("本次只读，不修改工作区文件。"));
     second.complete();
     group
-        .wait_view(MainHeader, |view| action(view, "stop_group").is_none())
+        .wait_view(MainHeader, |view| !topic_running(view))
         .await;
     group.finish_with_dialogs(2).await;
 }

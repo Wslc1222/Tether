@@ -1836,6 +1836,7 @@ icon = "blocks"
 label = "默认顶栏"
 target = "main_view"
 sidebar_mode = "none"
+context_actions = true
 "#,
         ),
         (
@@ -2044,6 +2045,16 @@ for line in sys.stdin:
         assert_active(&mut visual, plugin, "summary", true);
         assert_dock_alignment(&mut visual, has_header);
     }
+    // command-card 排在 default-header 之前，首屏仍应优先私有浮卡。
+    navigate(&mut visual, View::Plugin("default-header".into()));
+    assert_active(&mut visual, "default-header", "summary", true);
+    click(&mut visual, "plugin-header-action:command-card:summary");
+    draw(&mut visual);
+    assert_active(&mut visual, "command-card", "summary", true);
+    navigate(&mut visual, View::Command);
+    assert_active(&mut visual, "command-card", "detail", true);
+    navigate(&mut visual, View::Plugin("default-header".into()));
+    assert_active(&mut visual, "command-card", "summary", true);
     navigate(&mut visual, own_view());
     let button_bounds = |visual: &mut VisualTestContext, label| {
         visual.update(|window, _| {
@@ -7292,7 +7303,9 @@ slots=["main_view","command_tab","right_panel"]
 }
 
 #[gpui_kit::test]
-fn system_and_context_tools_and_inspector_preserve_owner_draft(cx: &mut TestAppContext) {
+fn context_popovers_dock_while_system_popovers_and_inspectors_preserve_owner_draft(
+    cx: &mut TestAppContext,
+) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let temp = tempfile::tempdir().unwrap();
     let owner = temp.path().join("owner");
@@ -7424,7 +7437,14 @@ for line in sys.stdin:
         .unwrap();
     let header = visual.debug_bounds("plugin-main-header").unwrap();
     assert!(header.contains(&visual.debug_bounds(summary).unwrap().center()));
-    assert!(visual.debug_bounds("plugin-popover").is_none());
+    // 本视图没有私有浮卡，唯一满足条件的业务浮卡自动停靠。
+    let assert_summary = |visual: &mut VisualTestContext, mode: &str| {
+        let popover = &state(visual)["popover"];
+        assert_eq!(popover["plugin_id"], "helper");
+        assert_eq!(popover["action_id"], "summary");
+        assert_eq!(popover["mode"], mode);
+    };
+    assert_summary(&mut visual, "docked");
     for (ready, expected) in [("无执行器", false), ("可用", true)] {
         let button = visual.update(|window, _| {
             snapshots(window)
@@ -7438,9 +7458,15 @@ for line in sys.stdin:
         wait_for_plugin_text(&mut visual, ready);
         assert_eq!(visual.debug_bounds(summary).is_some(), expected);
         assert!(visual.debug_bounds(system).is_some());
-        assert!(visual.debug_bounds("plugin-popover").is_none());
+        if expected {
+            assert_summary(&mut visual, "docked");
+        } else {
+            assert!(state(&mut visual)["popover"].is_null());
+            assert!(visual.debug_bounds("plugin-popover").is_none());
+        }
     }
     call(&mut visual, "owner", json!({"open":true})).unwrap();
+    assert!(state(&mut visual)["popover"].is_null());
     wait_for_plugin_text(&mut visual, "成员管理");
     click(&mut visual, "plugin-node:textarea");
     visual.simulate_input("未提交成员");
@@ -7462,12 +7488,21 @@ for line in sys.stdin:
     wait_for_plugin_text(&mut visual, "连接状态");
     assert_eq!(state(&mut visual)["popover"]["mode"], "overlay");
     assert_eq!(state(&mut visual)["right_panel"]["plugin_id"], "owner");
+    assert_eq!(state(&mut visual)["right_panel"]["open"], true);
     click(&mut visual, "close-plugin-popover");
+    assert_eq!(field(&mut visual), draft);
     click(&mut visual, summary);
     wait_for_plugin_text(&mut visual, "调用方额度");
-    assert_eq!(state(&mut visual)["right_panel"]["plugin_id"], "owner");
-    assert_eq!(state(&mut visual)["popover"]["mode"], "overlay");
-    click(&mut visual, "close-plugin-popover");
+    assert_eq!(state(&mut visual)["right_panel"]["open"], false);
+    assert!(visual.debug_bounds("plugin-right-panel").is_none());
+    assert_summary(&mut visual, "docked");
+    click(&mut visual, "plugin-main-view");
+    visual.simulate_keystrokes("escape");
+    draw(&mut visual);
+    assert_summary(&mut visual, "docked");
+    call(&mut visual, "owner", json!({"open":true})).unwrap();
+    wait_for_plugin_text(&mut visual, "成员管理");
+    assert!(state(&mut visual)["popover"].is_null());
     handle
         .update(&mut visual, |view, _, _| {
             view.plugins.cards["owner"]
@@ -7540,6 +7575,22 @@ for line in sys.stdin:
         json!({"open":true,"role":"inspector"}),
     )
     .unwrap();
+    wait_for_plugin_text(&mut visual, "检视内容");
+    // 窄窗中打开业务浮卡应同时收起检视器及其下的持久辅栏。
+    for escape in [false, true] {
+        click(&mut visual, summary);
+        wait_for_plugin_text(&mut visual, "调用方额度");
+        assert_summary(&mut visual, "overlay");
+        assert_eq!(state(&mut visual)["right_panel"]["open"], false);
+        assert!(state(&mut visual)["right_panel"]["role"].is_null());
+        if escape {
+            visual.simulate_keystrokes("escape");
+        } else {
+            click(&mut visual, "plugin-main-view");
+        }
+        draw(&mut visual);
+        assert!(state(&mut visual)["popover"].is_null());
+    }
     for view in [
         View::Command,
         View::Plugins,
@@ -7560,7 +7611,11 @@ for line in sys.stdin:
             .debug_bounds("plugin-header-action:helper:status")
             .is_none());
         assert!(visual.debug_bounds("plugin-right-panel").is_none());
-        assert!(visual.debug_bounds("plugin-popover").is_none());
+        if matches!(view, View::Plugin(_)) {
+            assert_summary(&mut visual, "docked");
+        } else {
+            assert!(visual.debug_bounds("plugin-popover").is_none());
+        }
     }
     let tab = |visual: &mut VisualTestContext, params| {
         plugin_call(handle, visual, "helper", "ui.set_command_tab", params)

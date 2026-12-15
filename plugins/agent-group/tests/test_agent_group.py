@@ -2751,9 +2751,11 @@ class ProtocolTests(unittest.TestCase):
         header = self.render()["main_header"]
         buttons = header["children"][-1]["children"]
         self.assertNotIn("open_history", {node.get("action_id") for node in walk_ui(header)})
-        self.assertEqual(buttons[0], {
+        overview, view_button = buttons
+        self.assertEqual(overview["key"], "member-overview")
+        self.assertEqual(view_button, {
             "kind": "button", "action_id": "toggle_view_options", "label": "群聊视图",
-            "icon": "layers", "icon_only": True, "size": "xs", "tooltip": "群聊视图",
+            "icon": "layers", "icon_only": True, "size": "md", "tooltip": "群聊视图",
             "popover_trigger": True, "tone": "ghost",
         })
         self.action("toggle_view_options", slot="main_header")
@@ -3567,7 +3569,7 @@ class ProtocolTests(unittest.TestCase):
             or node.get("action_id") == "toggle_track_rail" for node in walk_ui(main)
         ))
         self.assertEqual((header["key"], header["direction"]), ("group-header", "row"))
-        self.assertEqual((header["padding_x"], header["padding_y"]), ("md", "none"))
+        self.assertEqual((header["padding_x"], header["padding_y"]), ("xs", "none"))
         self.assertFalse({"padding", "height", "min_height"} & header.keys())
         overview = find_ui(header, key="member-overview")
         self.assertEqual((overview["padding_x"], overview["padding_y"]), ("sm", "xs"))
@@ -3777,10 +3779,10 @@ class ProtocolTests(unittest.TestCase):
 
         roots = self.render()
         main, header = roots["main_view"], roots["main_header"]
-        stop_group = find_ui(header, action_id="stop_group")
-        self.assertEqual((stop_group["label"], stop_group["icon"], stop_group["icon_only"]),
-                         ("停止话题", "square", False))
-        self.assertEqual(stop_group["payload"]["topic_id"], self.plugin.topic_id)
+        overview, view_button = header["children"][-1]["children"]
+        self.assertEqual((overview["key"], view_button["action_id"]), ("member-overview", "toggle_view_options"))
+        self.assertFalse(any(node.get("action_id") == "stop_group" for node in walk_ui(header)))
+        find_ui(overview, kind="dot", tone="info", size=6, pulse=True)
         card_a = find_ui(main, key=f"msg-{active_a.message_id}")
         card_b = find_ui(main, key=f"msg-{active_b.message_id}")
         self.assertIn({"label": "生成中", "tone": "info", "dot": True}, card_a["sender"]["badges"])
@@ -3811,7 +3813,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(store.get_run(queued_a)["pending_queue"], [])
         roots = self.render()
         main = roots["main_view"]
-        self.assertEqual(find_ui(roots["main_header"], action_id="stop_group")["label"], "停止")
+        self.assertFalse(any(node.get("action_id") == "stop_group" for node in walk_ui(roots["main_header"])))
+        find_ui(find_ui(roots["main_header"], key="member-overview"), kind="dot", pulse=True)
         stops = [node for node in walk_ui(main) if node.get("action_id") == "stop_member"]
         self.assertEqual(stops, [])
         self.assertEqual([node["payload"]["member_id"] for node in walk_ui(roots["popover"])
@@ -3845,10 +3848,8 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.handle_frame({"event": "core.session_updated", "params": {
             "session": {"id": "session-a", "status": "running"},
         }})
-        header = self.render()["main_header"]
-        self.assertEqual(find_ui(header, action_id="stop_group")["label"], "停止话题")
-        self.click(header, "stop_group", slot="main_header")
-        self.assertEqual([(frame["method"], frame["params"]) for frame in self.frames()], [
+        _, frames = self.mcp_call("stop_group_relay", group_id=group_id, topic_id=self.plugin.topic_id)
+        self.assertEqual([(frame["method"], frame["params"]) for frame in frames if "method" in frame], [
             ("core.cancel_request", {"request_id": "serial-c"}),
             ("core.cancel_session", {"session_id": "session-a"}),
         ])

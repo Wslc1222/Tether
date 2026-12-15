@@ -609,12 +609,12 @@ def build_composer_send_actions(group, recipient_busy, follow_up_mode):
 
 
 def build_main_header(
-    group, members=(), *, topics=(), topic_states=None, active_count=0, popover_visible=False,
+    group, members=(), *, topics=(), topic_states=None, popover_visible=False,
     view_mode="all", member_filter=None,
 ):
     root = {
         "kind": "box", "key": "group-header", "direction": "row", "align": "center",
-        "justify": "between", "padding_x": "md", "padding_y": "none", "gap": "sm", "wrap": False,
+        "justify": "between", "padding_x": "xs", "padding_y": "none", "gap": "sm", "wrap": False,
     }
     current_filter = "主线" if view_mode == "main" else None
     if member_filter is not None:
@@ -622,7 +622,7 @@ def build_main_header(
         member = next(member for member in members if member["id"] == member_id)
         current_filter = execution_name(member, slot)
     view_button = _button(
-        "群聊视图", "toggle_view_options", icon="layers", size="xs", popover_trigger=True,
+        "群聊视图", "toggle_view_options", icon="layers", size="md", popover_trigger=True,
         tone="secondary" if popover_visible or current_filter else "ghost",
         tooltip=f"群聊视图（当前筛选：{current_filter}）" if current_filter else "群聊视图",
     )
@@ -666,21 +666,15 @@ def build_main_header(
         "close_action_id": "archive_topic", "rename_action_id": "rename_topic",
         "add_action_id": "new_topic", "add_tooltip": "新建并行话题", "add_payload": group_payload,
     }
-    header_right = []
     if topic_states.get(group["topic_id"]):
         overview.append({"kind": "dot", "tone": "info", "size": 6, "pulse": True})
-        header_right.append(_button(
-            "停止话题" if active_count >= 2 else "停止", "stop_group", payload=group_payload,
-            icon="square", icon_only=active_count < 2, tone="danger", size="xs",
-        ))
-    header_right.append(view_button)
-    header_right.append({
+    member_overview = {
         "kind": "box", "key": "member-overview", "direction": "row",
         "align": "center", "gap": "xs", "surface": "inset", "radius": "full", "padding_x": "sm", "padding_y": "xs",
         "action_id": "toggle_right_panel", "payload": group_payload, "right_panel_trigger": True,
         "children": overview,
-    })
-    return {**root, "children": [tabs, _row(header_right, gap="xs", wrap=False)]}
+    }
+    return {**root, "children": [tabs, _row([member_overview, view_button], gap="xs", wrap=False)]}
 
 
 def build_main_view(
