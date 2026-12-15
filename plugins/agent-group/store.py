@@ -14,6 +14,12 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 
+DEFAULT_TOPIC_TITLE = "新话题"
+EMPTY_TOPIC_PREDICATE = """
+    NOT EXISTS (SELECT 1 FROM group_messages WHERE topic_id = t.id)
+    AND NOT EXISTS (SELECT 1 FROM relay_runs WHERE topic_id = t.id)
+    AND NOT EXISTS (SELECT 1 FROM topic_member_sessions WHERE topic_id = t.id AND session_id IS NOT NULL)
+"""
 JSON_COLUMNS = {
     "mentions": "mentions_json",
     "images": "images_json",
@@ -406,7 +412,7 @@ class Store:
                    VALUES (?, ?, ?, ?, ?, ?{", 4" if legacy else ""})""",
                 (group_id, fields["name"], fields["workspace_id"], description.strip(), ts, ts),
             )
-            self._insert_topic(group_id, "话题 1", ts)
+            self._insert_topic(group_id, DEFAULT_TOPIC_TITLE, ts)
         return self.get_group(group_id)
 
     def get_group(self, group_id: str, topic_id: str | None = None) -> dict[str, Any] | None:
@@ -485,7 +491,7 @@ class Store:
                     )
                     title = self._title_from_message(first["content"], first["mentions"]) if first else ""
                     topic_id = self._insert_topic(
-                        group_id, title or f"话题 {index + 1}", start["created_at_ms"],
+                        group_id, title or DEFAULT_TOPIC_TITLE, start["created_at_ms"],
                         status="active" if active else "archived", title_auto=not (title or first),
                     )
                     self.connection.execute(
@@ -568,6 +574,17 @@ class Store:
             (group_id, status, status),
         )
 
+    def is_topic_empty(self, topic_id: str) -> bool:
+        return self.connection.execute(
+            f"SELECT 1 FROM group_topics t WHERE t.id = ? AND {EMPTY_TOPIC_PREDICATE}", (topic_id,),
+        ).fetchone() is not None
+
+    def empty_topic_ids(self, group_id: str) -> set[str]:
+        return {row[0] for row in self.connection.execute(
+            f"SELECT t.id FROM group_topics t WHERE t.group_id = ? AND t.status = 'active' AND {EMPTY_TOPIC_PREDICATE}",
+            (group_id,),
+        )}
+
     def create_topic(self, group_id: str, title: str | None = None) -> dict[str, Any]:
         group = self.get_group(group_id)
         if not group or group["archived"]:
@@ -576,7 +593,7 @@ class Store:
             raise ValueError("话题标题须为 1 到 80 个字符")
         with self.connection:
             topic_id = self._insert_topic(
-                group_id, title.strip() if title is not None else f"话题 {len(self.list_topics(group_id)) + 1}",
+                group_id, title.strip() if title is not None else DEFAULT_TOPIC_TITLE,
                 now_ms(), title_auto=title is None, title_custom=title is not None,
             )
         return self.get_topic(topic_id)
@@ -613,13 +630,21 @@ class Store:
         if group is None or group["archived"]:
             raise ValueError("群聊不存在或已归档")
         with self.connection:
-            self._update("group_topics", topic_id, {"status": "archived"}, {"status"})
+            topic = self.get_topic(topic_id)
             if group["active_topic_id"] == topic_id:
-                if remaining := self.list_topics(group_id, status="active"):
+                remaining = [t for t in self.list_topics(group_id, status="active") if t["id"] != topic_id]
+                if remaining:
                     self.connection.execute("UPDATE groups SET active_topic_id = ? WHERE id = ?",
                                             (remaining[-1]["id"], group_id))
                 else:
-                    self._insert_topic(group_id, f"话题 {len(self.list_topics(group_id)) + 1}", now_ms())
+                    self._insert_topic(group_id, DEFAULT_TOPIC_TITLE, now_ms())
+            if topic["status"] == "active" and self.is_topic_empty(topic_id):
+                self.connection.execute(
+                    "DELETE FROM topic_member_sessions WHERE topic_id = ? AND session_id IS NULL", (topic_id,),
+                )
+                self.connection.execute("DELETE FROM group_topics WHERE id = ?", (topic_id,))
+                return {**topic, "status": "deleted"}
+            self._update("group_topics", topic_id, {"status": "archived"}, {"status"})
         return self.get_topic(topic_id)
 
     def reopen_topic(self, group_id: str, topic_id: str, *, select=True) -> dict[str, Any]:

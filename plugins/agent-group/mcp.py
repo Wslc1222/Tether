@@ -119,7 +119,7 @@ TOOLS = [
     _tool("create_topic", "创建并行话题，可指定标题。", {
         "group_id": GROUP_ID, "title": TOPIC_TITLE,
     }, ("group_id",)),
-    _tool("archive_topic", "停止并归档指定话题，保留历史和成员会话。", {
+    _tool("archive_topic", "停止并归档指定话题，保留历史和成员会话。空话题直接删除，不进入归档。", {
         "group_id": GROUP_ID, "topic_id": TOPIC_ID,
     }, ("group_id", "topic_id")),
     _tool("reopen_topic", "恢复指定话题以继续协作。", {
@@ -289,9 +289,9 @@ def call_tool(app, params, reply=None):
                 topic = app.orchestrator.archive_topic(group_id, topic_id)
             else:
                 topic = store.reopen_topic(group_id, topic_id)
-            if app.group_id == group_id:
-                app.select_group(group_id)
-            app.group_changed(group_id)
+                if app.group_id == group_id:
+                    app.select_group(group_id)
+                app.group_changed(group_id)
             result = {"topic": topic, "active_topic_id": store.get_group(group_id)["active_topic_id"]}
         elif tool == "get_group":
             instances = {}

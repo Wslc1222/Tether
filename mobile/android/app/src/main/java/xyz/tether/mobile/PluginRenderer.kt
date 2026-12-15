@@ -83,7 +83,7 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
     val color = tone(n.str("tone"))
     val label = n.str("label")
     val value = n.str("value")
-    val children = n.nodes("children").filter { it.flag("visible", true) }
+    val children = n.nodes("children").filter { it.flag("visible", true) && it.str("kind") != "context_actions" }
     val icon = n.str("icon")
     val card = n.isPluginCard
     var m = modifier
@@ -146,6 +146,7 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
             }
             "tabs","tab_strip" -> Tabs(n)
             "divider" -> if (n.str("orientation") == "vertical") VerticalDivider() else HorizontalDivider()
+            "context_actions" -> Unit
             "spacer" -> Spacer(Modifier.size(spacing(n.str("size","sm"))))
             "text" -> Text(value, modifier = if (n.str("align") == "center") Modifier.fillMaxWidth() else Modifier,
                 textAlign = if (n.str("align") == "center") TextAlign.Center else TextAlign.Start, color = color, maxLines = n.num("max_lines",if (n.flag("truncate")) 1 else Int.MAX_VALUE).coerceAtLeast(1),

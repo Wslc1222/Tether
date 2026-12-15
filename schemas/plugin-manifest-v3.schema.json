@@ -43,7 +43,7 @@
             "target": {"enum": ["main_view", "right_panel"]},
             "sidebar_mode": {"enum": ["plugin", "sessions", "none"]},
             "main_layout": {"enum": ["scroll", "fixed"], "default": "scroll"},
-            "context_actions": {"type": "boolean", "default": false, "description": "在主视图标题栏接入匹配业务焦点的外部工具。"},
+            "context_actions": {"type": "boolean", "default": false, "description": "在主视图标题栏接入匹配业务焦点的外部工具，可通过 main_header 的 context_actions 节点指定位置。"},
             "hide_host_header": {"type": "boolean", "default": false}
           },
           "additionalProperties": false,

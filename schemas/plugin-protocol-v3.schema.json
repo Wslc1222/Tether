@@ -2342,6 +2342,15 @@
         {
           "type": "object",
           "properties": {
+            "kind": {"const": "context_actions"},
+            "key": {"type": ["string", "null"]}
+          },
+          "additionalProperties": false,
+          "required": ["kind"]
+        },
+        {
+          "type": "object",
+          "properties": {
             "kind": {"const": "spacer"},
             "size": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "key": {"type": ["string", "null"]}

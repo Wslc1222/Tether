@@ -98,6 +98,7 @@ impl TetherWindow {
                     &self.thumbnails,
                     right_panel_triggers,
                     popover_triggers,
+                    &mut None,
                     window,
                     cx,
                 );

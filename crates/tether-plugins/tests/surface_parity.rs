@@ -363,6 +363,20 @@ fn ui_node_variants_are_synced_in_schema_and_contract() {
 }
 
 #[test]
+fn context_actions_is_a_leaf_in_the_header_schema() {
+    use serde_json::{json, Value};
+
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let mut frame = json!({"event":"ui.render","params":{"slot":"main_header","root":{"kind":"context_actions"}}});
+    assert!(validator.is_valid(&frame));
+    frame["params"]["root"]["key"] = json!("tools");
+    assert!(validator.is_valid(&frame));
+    frame["params"]["root"]["children"] = json!([]);
+    assert!(!validator.is_valid(&frame));
+}
+
+#[test]
 fn selectable_text_matches_the_v3_wire_schema() {
     use serde_json::{json, Value};
 

@@ -438,6 +438,12 @@ class Orchestrator:
             raise ValueError("群聊不存在或已归档")
         self.stop(group_id, topic_id=topic_id)
         topic = self.store.archive_topic(group_id, topic_id)
+        deleted = topic["status"] == "deleted"
+        if deleted:
+            self.app.main_pages.pop((group_id, topic_id), None)
+            self.app.dirty_unread_sessions.pop(topic_id, None)
+        if self.app.group_id == group_id and self.app.topic_id == topic_id:
+            self.app.select_group(group_id, discard_current=deleted)
         self.app.session_tags_changed()
         self.app.group_changed(group_id)
         return topic

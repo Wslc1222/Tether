@@ -622,6 +622,10 @@ pub enum UiNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         orientation: Option<String>,
     },
+    ContextActions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
     Spacer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
@@ -1018,6 +1022,7 @@ impl UiNode {
             | Self::Section { key, .. }
             | Self::Tabs { key, .. }
             | Self::Divider { key, .. }
+            | Self::ContextActions { key }
             | Self::Spacer { key, .. }
             | Self::Text { key, .. }
             | Self::Badge { key, .. }

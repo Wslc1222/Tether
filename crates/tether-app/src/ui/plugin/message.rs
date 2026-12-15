@@ -21,7 +21,7 @@ impl PluginRenderer<'_, '_> {
             nodes
                 .iter()
                 .enumerate()
-                .map(|(index, child)| {
+                .filter_map(|(index, child)| {
                     renderer.node(child, format!("{path}/{slot}/{index}").into(), false)
                 })
                 .collect()

@@ -7302,10 +7302,9 @@ slots=["main_view","command_tab","right_panel"]
     check(&mut visual, PluginSlot::MainView);
 }
 
-#[gpui_kit::test]
-fn context_popovers_dock_while_system_popovers_and_inspectors_preserve_owner_draft(
+fn context_header_fixture(
     cx: &mut TestAppContext,
-) {
+) -> (tempfile::TempDir, WindowHandle<TetherWindow>) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let temp = tempfile::tempdir().unwrap();
     let owner = temp.path().join("owner");
@@ -7333,12 +7332,18 @@ context_actions=true
     fs::write(owner.join("main.py"),r#"
 import json,sys
 def send(**f):print(json.dumps(f),flush=True)
+def header(inline):
+    children=[dict(kind="button",label="切换执行器",action_id="runner")]
+    if inline:
+        children.extend([dict(kind="context_actions")]*2)
+    children.append(dict(kind="button",key="member-overview",label="成员概览",action_id="members"))
+    send(event="ui.render",params=dict(slot="main_header",root=dict(kind="row",gap="sm",wrap=False,children=children)))
 for line in sys.stdin:
     f=json.loads(line)
     if f.get('event')=='host.init':
         ws=f["params"]["snapshot"]["workspaces"][0]["id"]
         send(id="context",method="app.set_view_context",params=dict(workspace_id=ws,runner_ids=["runner"]))
-        send(event="ui.render",params=dict(slot="main_header", root=dict(kind="button",label="切换执行器",action_id="runner")))
+        header(False)
         runners=True
         send(event="ui.render",params=dict(slot="right_panel",root=dict(kind="column",children=[
             dict(kind="text",value="成员管理"),dict(kind="textarea",key="draft",value="",action_id="edit",emit_on_change=False)
@@ -7346,6 +7351,7 @@ for line in sys.stdin:
     elif f.get("id")=="context" and f["ok"]:
         send(event="ui.render",params=dict(slot="main_view",root=dict(kind="text",value="主区已就绪")))
     elif f.get("event")=="ui.action" and f["params"]["action_id"]=="runner":
+        header(True)
         runners=not runners
         send(id="refresh",method="app.set_view_context",params=dict(workspace_id=ws,runner_ids=["runner"] if runners else []))
     elif f.get("id")=="refresh" and f["ok"]:
@@ -7393,6 +7399,54 @@ for line in sys.stdin:
     elif f.get("event")=="host.shutdown":break
 "#).unwrap();
     let handle = start_panel_fixture(cx, temp.path(), View::Plugin("owner".into()), px(1500.));
+    (temp, handle)
+}
+
+#[gpui_kit::test]
+fn main_header_places_context_actions_once_and_skips_empty_placeholders(cx: &mut TestAppContext) {
+    let (_temp, handle) = context_header_fixture(cx);
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "主区已就绪");
+    let buttons = |visual: &mut VisualTestContext| {
+        visual.update(|window, _| {
+            let items = snapshots(window);
+            let bounds = |label: &str| {
+                items
+                    .iter()
+                    .filter(|item| item.visible() && item.label() == Some(label))
+                    .map(|item| item.bounds())
+                    .collect::<Vec<_>>()
+            };
+            (
+                bounds("切换执行器")[0],
+                bounds("用量"),
+                bounds("成员概览")[0],
+            )
+        })
+    };
+    let (runner, tools, members) = buttons(&mut visual);
+    assert_eq!(tools.len(), 1);
+    assert!(members.right() <= tools[0].left());
+
+    visual.simulate_click(runner.center(), Default::default());
+    wait_for_plugin_text(&mut visual, "无执行器");
+    let (runner, tools, members) = buttons(&mut visual);
+    assert!(tools.is_empty());
+    assert_eq!(members.left() - runner.right(), px(8.));
+
+    visual.simulate_click(runner.center(), Default::default());
+    wait_for_plugin_text(&mut visual, "可用");
+    let (runner, tools, members) = buttons(&mut visual);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].left() - runner.right(), px(8.));
+    assert_eq!(members.left() - tools[0].right(), px(8.));
+}
+
+#[gpui_kit::test]
+fn context_popovers_dock_while_system_popovers_and_inspectors_preserve_owner_draft(
+    cx: &mut TestAppContext,
+) {
+    let (_temp, handle) = context_header_fixture(cx);
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     wait_for_plugin_text(&mut visual, "主区已就绪");
     let call = |visual: &mut VisualTestContext, id, params| {

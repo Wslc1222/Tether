@@ -99,7 +99,7 @@ impl PluginRenderer<'_, '_> {
             nodes
                 .iter()
                 .enumerate()
-                .map(|(index, child)| {
+                .filter_map(|(index, child)| {
                     self.node(child, format!("{path}/{slot}/{index}").into(), false)
                 })
                 .collect::<Vec<_>>()
@@ -111,7 +111,7 @@ impl PluginRenderer<'_, '_> {
             .empty_state
             .as_deref()
             .filter(|_| items.is_empty())
-            .map(|empty| self.node(empty, format!("{path}/empty").into(), false));
+            .and_then(|empty| self.node(empty, format!("{path}/empty").into(), false));
         let header_len = header.len();
         let positions: HashMap<_, _> = node
             .items

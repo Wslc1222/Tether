@@ -2798,7 +2798,9 @@ class ProtocolTests(unittest.TestCase):
         header = self.render()["main_header"]
         buttons = header["children"][-1]["children"]
         self.assertNotIn("open_history", {node.get("action_id") for node in walk_ui(header)})
-        overview, view_button = buttons
+        tools, overview = buttons
+        view_button, context = tools["children"]
+        self.assertEqual(context, {"kind": "context_actions"})
         self.assertEqual(overview["key"], "member-overview")
         self.assertEqual(view_button, {
             "kind": "button", "action_id": "toggle_view_options", "label": "群聊视图",
@@ -3607,8 +3609,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(strip["add_tooltip"], "新建并行话题")
         item, = strip["items"]
         self.assertEqual(item["id"], self.plugin.topic_id)
-        self.assertTrue(item["closable"])
-        self.assertEqual((item["close_icon"], item["close_tooltip"]), ("close", "归档话题"))
+        self.assertFalse(item["closable"])
+        self.assertEqual(item["label"], "新话题")
         self.assertFalse(any(node.get("key") == "chat-filter-bar" or node.get("action_id") == "filter_member"
                              for node in walk_ui(main)))
         self.assertFalse(any(
@@ -3616,7 +3618,7 @@ class ProtocolTests(unittest.TestCase):
             or node.get("action_id") == "toggle_track_rail" for node in walk_ui(main)
         ))
         self.assertEqual((header["key"], header["direction"]), ("group-header", "row"))
-        self.assertEqual((header["padding_x"], header["padding_y"]), ("xs", "none"))
+        self.assertEqual((header["padding_x"], header["padding_y"]), ("md", "none"))
         self.assertFalse({"padding", "height", "min_height"} & header.keys())
         overview = find_ui(header, key="member-overview")
         self.assertEqual((overview["padding_x"], overview["padding_y"]), ("sm", "xs"))
@@ -3826,7 +3828,9 @@ class ProtocolTests(unittest.TestCase):
 
         roots = self.render()
         main, header = roots["main_view"], roots["main_header"]
-        overview, view_button = header["children"][-1]["children"]
+        tools, overview = header["children"][-1]["children"]
+        view_button, context = tools["children"]
+        self.assertEqual(context["kind"], "context_actions")
         self.assertEqual((overview["key"], view_button["action_id"]), ("member-overview", "toggle_view_options"))
         self.assertFalse(any(node.get("action_id") == "stop_group" for node in walk_ui(header)))
         find_ui(overview, kind="dot", tone="info", size=6, pulse=True)
@@ -5106,11 +5110,67 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(find_ui(main, key="chat_scroll")["anchor_key"], anchor)
         self.assertEqual(find_ui(main, key=ui.COMPOSER_KEY)["value"], "保留的草稿")
 
+    def test_close_empty_tabs_preserves_other_drafts_and_deletes_unbound_slots(self):
+        store = self.plugin.store
+        group = store.create_group("研发", "ws")
+        gid, first = group["id"], group["topic_id"]
+        member = store.add_member(gid, "执行", "runner", max_concurrency=2)
+        self.plugin.select_group(gid)
+        self.plugin.composer_draft = "保留草稿"
+        self.tab_action(self.render()["main_header"], "add")
+        second = self.plugin.topic_id
+        store.get_or_create_instance(member["id"], 1, topic_id=second)
+        self.plugin.dirty_unread_sessions[second] = {}
+        header = self.render()["main_header"]
+        items = find_ui(header, key="topic-tabs")["items"]
+        self.assertEqual([(i["label"], i["closable"], i["close_tooltip"]) for i in items],
+                         [("新话题", True, "关闭话题")] * 2)
+        self.tab_action(header, "close")
+        self.assertIsNone(store.get_topic(second))
+        self.assertNotIn((gid, second), self.plugin.main_pages)
+        self.assertNotIn(second, self.plugin.dirty_unread_sessions)
+        self.assertEqual((self.plugin.topic_id, self.plugin.composer_draft), (first, "保留草稿"))
+        self.tab_action(self.render()["main_header"], "add")
+        third = self.plugin.topic_id
+        self.tab_action(self.render()["main_header"], "select", first)
+        self.assertIn((gid, third), self.plugin.main_pages)
+        result, _ = self.mcp_call("archive_topic", group_id=gid, topic_id=third)
+        self.assertEqual(result["topic"]["status"], "deleted")
+        self.assertNotIn((gid, third), self.plugin.main_pages)
+        self.assertEqual(self.plugin.composer_draft, "保留草稿")
+        result, _ = self.mcp_call("archive_topic", group_id=gid, topic_id=first)
+        self.assertEqual(result["topic"]["status"], "deleted")
+        replacement, = store.list_topics(gid)
+        self.assertEqual(replacement["id"], self.plugin.topic_id)
+        self.assertEqual((replacement["title"], replacement["title_auto"]), ("新话题", 1))
+        self.assertNotIn((gid, first), self.plugin.main_pages)
+
+    def test_bound_session_or_message_keeps_topic_archivable(self):
+        store = self.plugin.store
+        group = store.create_group("研发", "ws")
+        gid, first = group["id"], group["topic_id"]
+        member = store.add_member(gid, "执行", "runner")
+        store.update_member(member["id"], session_id="bound")
+        self.plugin.select_group(gid)
+        for topic_id in (first, None):
+            if topic_id is None:
+                topic_id = self.plugin.topic_id
+                store.append_message(gid, "system", "系统", "通知")
+            header = self.render()["main_header"]
+            item, = find_ui(header, key="topic-tabs")["items"]
+            self.assertTrue(item["closable"])
+            self.assertEqual(item["close_tooltip"], "归档话题")
+            self.tab_action(header, "close")
+            self.assertEqual(store.get_topic(topic_id)["status"], "archived")
+            self.assertEqual(store.get_topic(self.plugin.topic_id)["title"], "新话题")
+        self.assertEqual(store.get_member(member["id"], topic_id=first)["session_id"], "bound")
+
     def test_inactive_tab_rename_and_archive_preserve_current_topic_and_draft(self):
         store = self.plugin.store
         group = store.create_group("研发", "ws")
         other = store.create_group("其他群", "ws")
         first = group["topic_id"]
+        store.append_message(group["id"], "user", "你", "保留记录")
         current = store.create_topic(group["id"])["id"]
         self.plugin.select_group(group["id"])
         self.plugin.composer_draft = "保留草稿"
@@ -5144,6 +5204,7 @@ class ProtocolTests(unittest.TestCase):
         store = self.plugin.store
         group = store.create_group("研发", "ws")
         self.plugin.select_group(group["id"])
+        store.append_message(group["id"], "user", "你", "保留记录")
         topic = store.get_topic(self.plugin.topic_id)
         self.tab_action(self.render()["main_header"], "rename")
         dialog = next(frame for frame in self.frames() if frame.get("method") == "ui.show_dialog")
@@ -5594,6 +5655,7 @@ class ProtocolTests(unittest.TestCase):
         member = store.add_member(group_id, "开发", "runner", max_concurrency=2, model="model",
                                   permission_mode="full_access", thinking_level="high", service_tier="priority")
         archived = group["topic_id"]
+        store.append_message(group_id, "user", "你", "历史任务")
         current = store.create_topic(group_id)["id"]
         store.archive_topic(group_id, archived)
         for topic_id, slot, sid, delegated in (

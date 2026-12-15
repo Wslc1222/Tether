@@ -1021,6 +1021,7 @@ slots = ["right_panel"]
                     &self.thumbnails,
                     &self.plugins.right_panel_triggers,
                     &self.plugins.popover_triggers,
+                    &mut None,
                     window,
                     cx,
                 )
@@ -1207,6 +1208,7 @@ slots = ["right_panel"]
             console: &self.state,
             right_panel_triggers: &self.plugins.right_panel_triggers,
             popover_triggers: &self.plugins.popover_triggers,
+            context_actions: &mut None,
             shared_diffs: None,
             widgets: card.widgets.entry(surface).or_default(),
             window,
@@ -1303,6 +1305,7 @@ impl PluginCard {
         thumbnails: &Rc<RefCell<attachments::ThumbnailCache>>,
         right_panel_triggers: &OverlayTriggers,
         popover_triggers: &OverlayTriggers,
+        context_actions: &mut Option<Div>,
         window: &mut Window,
         cx: &mut Context<TetherWindow>,
     ) -> Option<AnyElement> {
@@ -1322,6 +1325,7 @@ impl PluginCard {
                 console,
                 right_panel_triggers,
                 popover_triggers,
+                context_actions,
                 shared_diffs: Some(&mut self.shared_diffs),
                 widgets: self.widgets.entry(Surface::Slot(slot)).or_default(),
                 window,
@@ -1564,6 +1568,7 @@ struct PluginRenderer<'a, 'cx> {
     console: &'a ConsoleState,
     right_panel_triggers: &'a OverlayTriggers,
     popover_triggers: &'a OverlayTriggers,
+    context_actions: &'a mut Option<Div>,
     shared_diffs: Option<&'a mut SharedDiffs>,
     widgets: &'a mut PluginWidgets,
     window: &'a mut Window,
@@ -1591,7 +1596,9 @@ impl PluginRenderer<'_, '_> {
         self.widgets.rendered_inputs.clear();
         self.widgets.retain_questions(node, self.cx);
         self.widgets.rendered_widgets.clear();
-        let tree = self.node(node, "root".into(), false);
+        let tree = self
+            .node(node, "root".into(), false)
+            .unwrap_or_else(|| div().into_any_element());
         let rendered = &self.widgets.rendered_widgets;
         self.widgets
             .message_disclosures
@@ -1624,7 +1631,12 @@ impl PluginRenderer<'_, '_> {
         tree
     }
 
-    fn node(&mut self, node: &UiNode, path: SharedString, stretch_height: bool) -> AnyElement {
+    fn node(
+        &mut self,
+        node: &UiNode,
+        path: SharedString,
+        stretch_height: bool,
+    ) -> Option<AnyElement> {
         let path = if let Some(key) = node.key() {
             let path = SharedString::from(format!("key/{key}"));
             let kind = match node {
@@ -1681,7 +1693,7 @@ impl PluginRenderer<'_, '_> {
                 };
             let sample = motion::presence(id, shown, duration, self.window, self.cx);
             if !sample.should_render() {
-                return div().into_any_element();
+                return Some(div().into_any_element());
             }
             Some((enter, visible, sample.progress))
         } else {
@@ -1689,6 +1701,7 @@ impl PluginRenderer<'_, '_> {
         };
         let reveal_path = path.clone();
         let element = match node {
+            UiNode::ContextActions { .. } => self.context_actions.take()?.into_any_element(),
             UiNode::Box { .. } => self.render_box(node, path, stretch_height),
             UiNode::Row { .. } | UiNode::Column { .. } => {
                 self.render_stack(node, path, stretch_height)
@@ -1798,7 +1811,7 @@ impl PluginRenderer<'_, '_> {
             UiNode::TabStrip(strip) => self.tab_strip(strip, path),
             UiNode::ModelPicker { .. } => self.model_picker(node, path),
         };
-        match motion {
+        Some(match motion {
             Some((enter, visible, progress)) if progress < 1. => {
                 let content = div()
                     .relative()
@@ -1818,7 +1831,7 @@ impl PluginRenderer<'_, '_> {
                 }
             }
             _ => element,
-        }
+        })
     }
 
     fn compact(&self) -> bool {
@@ -1867,7 +1880,7 @@ impl PluginRenderer<'_, '_> {
         let children = children
             .iter()
             .enumerate()
-            .map(|(index, child)| self.node(child, format!("{path}/{index}").into(), false))
+            .filter_map(|(index, child)| self.node(child, format!("{path}/{index}").into(), false))
             .collect();
         self.stretch_width = previous;
         children
@@ -2420,7 +2433,7 @@ impl PluginRenderer<'_, '_> {
         let rendered = children
             .iter()
             .enumerate()
-            .map(|(index, node)| self.node(node, format!("{path}/{index}").into(), grow))
+            .filter_map(|(index, node)| self.node(node, format!("{path}/{index}").into(), grow))
             .collect::<Vec<_>>();
         let columns = usize::from(*columns);
         let grid_gap = spacing_px(gap.as_deref(), 10.);
@@ -4367,9 +4380,14 @@ impl PluginRenderer<'_, '_> {
             v_flex()
                 .w_full()
                 .gap_2()
-                .children(tab.children.iter().enumerate().map(|(index, child)| {
-                    self.node(child, format!("{tab_path}/{index}").into(), false)
-                }));
+                .children(
+                    tab.children
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, child)| {
+                            self.node(child, format!("{tab_path}/{index}").into(), false)
+                        }),
+                );
         v_flex()
             .id(path)
             .min_w_0()
@@ -4822,6 +4840,7 @@ mod header_tests {
                         console: &view.state,
                         right_panel_triggers: &view.plugins.right_panel_triggers,
                         popover_triggers: &view.plugins.popover_triggers,
+                        context_actions: &mut None,
                         shared_diffs: None,
                         widgets: &mut PluginWidgets::default(),
                         window,

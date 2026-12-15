@@ -28,6 +28,7 @@ fn all_ui_nodes_round_trip_with_stable_wire_names() {
         json!({"kind": "card", "title": "状态", "enter":"none", "visible":false, "children": [text.clone()]}),
         json!({"kind": "section", "title": "状态", "enter":"fade", "visible":true, "children": [text.clone()]}),
         json!({"kind": "tabs", "tabs": [{"id": "main", "label": "主面板", "children": [text.clone()]}], "active_tab": "main"}),
+        json!({"kind": "context_actions", "key": "tools"}),
         json!({"kind": "divider"}),
         json!({"kind": "divider", "orientation": "vertical"}),
         json!({"kind": "spacer", "size": "sm"}),

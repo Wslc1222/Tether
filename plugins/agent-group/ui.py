@@ -609,12 +609,12 @@ def build_composer_send_actions(group, recipient_busy, follow_up_mode):
 
 
 def build_main_header(
-    group, members=(), *, topics=(), topic_states=None, popover_visible=False,
+    group, members=(), *, topics=(), topic_states=None, empty_topic_ids=(), popover_visible=False,
     view_mode="all", member_filter=None,
 ):
     root = {
         "kind": "box", "key": "group-header", "direction": "row", "align": "center",
-        "justify": "between", "padding_x": "xs", "padding_y": "none", "gap": "sm", "wrap": False,
+        "justify": "between", "padding_x": "md", "padding_y": "none", "gap": "sm", "wrap": False,
     }
     current_filter = "主线" if view_mode == "main" else None
     if member_filter is not None:
@@ -642,6 +642,7 @@ def build_main_header(
     items = []
     for topic in topics:
         topic_id = topic["id"]
+        empty = topic_id in empty_topic_ids
         tone = topic_states.get(topic_id)
         status = {"warning": "待审批或待回答", "info": "运行中"}.get(tone)
         selected = topic_id == group["topic_id"]
@@ -652,7 +653,8 @@ def build_main_header(
         )))
         item = {
             "id": topic_id, "label": topic["title"], "tooltip": tooltip,
-            "closable": True, "close_icon": "close", "close_tooltip": "归档话题",
+            "closable": len(topics) > 1 or not empty, "close_icon": "close",
+            "close_tooltip": "关闭话题" if empty else "归档话题",
             "payload": {"group_id": group["id"], "topic_id": topic_id},
         }
         if tone:
@@ -674,7 +676,8 @@ def build_main_header(
         "action_id": "toggle_right_panel", "payload": group_payload, "right_panel_trigger": True,
         "children": overview,
     }
-    return {**root, "children": [tabs, _row([member_overview, view_button], gap="xs", wrap=False)]}
+    tools = _row([view_button, {"kind": "context_actions"}], gap="xs", wrap=False)
+    return {**root, "children": [tabs, _row([tools, member_overview], gap="sm", wrap=False)]}
 
 
 def build_main_view(

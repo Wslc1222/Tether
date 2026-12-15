@@ -1091,7 +1091,15 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     assert_eq!(strip["kind"], "tab_strip");
     assert_eq!(header["children"][1]["kind"], "row");
     assert_eq!(strip["items"][0]["id"], strip["active_id"]);
-    assert_eq!(strip["items"][0]["closable"], true);
+    assert_eq!(strip["items"][0]["label"], "新话题");
+    assert_eq!(strip["items"][0]["closable"], false);
+    let actions = &header["children"][1]["children"];
+    assert_eq!(
+        actions[0]["children"][0]["action_id"],
+        "toggle_view_options"
+    );
+    assert_eq!(actions[0]["children"][1]["kind"], "context_actions");
+    assert_eq!(actions[1]["key"], "member-overview");
     assert_eq!(strip["rename_action_id"], "rename_topic");
     assert!(action(&header, "open_history").is_none());
     assert_eq!(
@@ -1102,7 +1110,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
     assert!(action(&view, "filter_member").is_none());
     assert_eq!(header["direction"], "row");
     assert!(header.get("height").is_none());
-    assert_eq!(header["padding_x"], "xs");
+    assert_eq!(header["padding_x"], "md");
     assert_eq!(header["padding_y"], "none");
     assert_eq!(header["wrap"], false);
     let overview = action(&header, "toggle_right_panel").unwrap();
@@ -2564,8 +2572,12 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
     assert!(action(&header, "stop_group").is_none());
     let controls = header["children"][1]["children"].as_array().unwrap();
     assert_eq!(controls.len(), 2);
-    assert_eq!(controls[0]["key"], "member-overview");
-    assert_eq!(controls[1]["action_id"], "toggle_view_options");
+    assert_eq!(
+        controls[0]["children"][0]["action_id"],
+        "toggle_view_options"
+    );
+    assert_eq!(controls[0]["children"][1]["kind"], "context_actions");
+    assert_eq!(controls[1]["key"], "member-overview");
     for key in ["track-rail", "track-focus-bar", "concurrent-runners"] {
         assert!(keyed(&view, key).is_none());
     }

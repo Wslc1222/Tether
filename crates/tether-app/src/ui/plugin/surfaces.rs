@@ -628,6 +628,7 @@ impl TetherWindow {
             &self.thumbnails,
             &self.plugins.right_panel_triggers,
             &self.plugins.popover_triggers,
+            &mut None,
             window,
             cx,
         );
@@ -955,6 +956,7 @@ impl TetherWindow {
             &self.thumbnails,
             &self.plugins.right_panel_triggers,
             &self.plugins.popover_triggers,
+            &mut None,
             window,
             cx,
         );
@@ -1109,7 +1111,7 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let workspace = self.plugin_markdown_workspace();
-        let tools = self.plugin_header_actions(HeaderActionPlacement::Context, cx);
+        let mut tools = self.plugin_header_actions(HeaderActionPlacement::Context, cx);
         let webview = self.plugin_webview_target() == Some((id, PluginSlot::MainView));
         let card = self.plugins.cards.get_mut(id)?;
         let manifest = &card.snapshot.manifest;
@@ -1129,6 +1131,7 @@ impl TetherWindow {
                     &self.thumbnails,
                     &self.plugins.right_panel_triggers,
                     &self.plugins.popover_triggers,
+                    &mut tools,
                     window,
                     cx,
                 )
@@ -1299,6 +1302,7 @@ impl TetherWindow {
                     &self.thumbnails,
                     &self.plugins.right_panel_triggers,
                     &self.plugins.popover_triggers,
+                    &mut None,
                     window,
                     cx,
                 )

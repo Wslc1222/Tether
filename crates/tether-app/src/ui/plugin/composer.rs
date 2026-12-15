@@ -93,9 +93,18 @@ impl PluginRenderer<'_, '_> {
                                 .into_any_element()
                         })
                         .collect();
-                    buttons.extend(extra_actions.iter().enumerate().map(|(index, node)| {
-                        self.node(node, format!("{path}/approval/{id}/{index}").into(), false)
-                    }));
+                    buttons.extend(
+                        extra_actions
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, node)| {
+                                self.node(
+                                    node,
+                                    format!("{path}/approval/{id}/{index}").into(),
+                                    false,
+                                )
+                            }),
+                    );
                     approval = Some(composer::approval_card(
                         id.clone().into(),
                         title,
@@ -168,7 +177,7 @@ impl PluginRenderer<'_, '_> {
                     let extra_actions = extra_actions
                         .iter()
                         .enumerate()
-                        .map(|(index, node)| {
+                        .filter_map(|(index, node)| {
                             self.node(node, format!("{path}/question/{id}/{index}").into(), false)
                         })
                         .collect();
@@ -247,36 +256,28 @@ impl PluginRenderer<'_, '_> {
                 .on_click(self.chat_action(&reply.cancel_action_id, reply.cancel_payload.as_ref()));
             composer::reply_bar(&reply.label, cancel, palette)
         });
-        let leading =
-            h_flex()
-                .min_w_0()
-                .gap_1()
-                .children(
-                    composer
-                        .leading_actions
-                        .iter()
-                        .enumerate()
-                        .map(|(index, node)| {
-                            self.node(node, format!("{path}/leading/{index}").into(), false)
-                        }),
-                );
-        let trailing =
-            h_flex()
-                .min_w_0()
-                .gap_1()
-                .children(
-                    composer
-                        .trailing_actions
-                        .iter()
-                        .enumerate()
-                        .map(|(index, node)| {
-                            self.node(node, format!("{path}/trailing/{index}").into(), false)
-                        }),
-                );
+        let leading = h_flex().min_w_0().gap_1().children(
+            composer
+                .leading_actions
+                .iter()
+                .enumerate()
+                .filter_map(|(index, node)| {
+                    self.node(node, format!("{path}/leading/{index}").into(), false)
+                }),
+        );
+        let trailing = h_flex().min_w_0().gap_1().children(
+            composer
+                .trailing_actions
+                .iter()
+                .enumerate()
+                .filter_map(|(index, node)| {
+                    self.node(node, format!("{path}/trailing/{index}").into(), false)
+                }),
+        );
         let footer = composer
             .footer
             .as_deref()
-            .map(|node| self.node(node, format!("{path}/footer").into(), false));
+            .and_then(|node| self.node(node, format!("{path}/footer").into(), false));
         let border = (ElementId::from("plugin-composer-border"), path.clone());
         let reply = composer::control_reveal(
             (ElementId::from("plugin-composer-reply"), path.clone()),

@@ -342,7 +342,7 @@ class AgentGroupPlugin:
             self.next_reading_revision += 1
             self.reading_revision = self.next_reading_revision
 
-    def select_group(self, group_id, topic_id=None):
+    def select_group(self, group_id, topic_id=None, *, discard_current=False):
         group = self.store.get_group(group_id, topic_id) if group_id else None
         if group:
             topic_id = group["topic_id"]
@@ -351,7 +351,7 @@ class AgentGroupPlugin:
         else:
             topic_id = None
         if (group_id, topic_id) != (self.group_id, self.topic_id):
-            if self.group_id:
+            if self.group_id and not discard_current:
                 key = (self.group_id, self.topic_id)
                 self.main_pages[key] = MainPage(
                     self.before_id, self.current_limit, self.current_byte_capped,
@@ -609,6 +609,7 @@ class AgentGroupPlugin:
         if header_visible:
             root = ui.build_main_header(
                 group, members, topics=topics, topic_states=topic_states,
+                empty_topic_ids=self.store.empty_topic_ids(group["id"]) if group else set(),
                 popover_visible=self.popover_visible, view_mode=self.view_mode, member_filter=self.member_filter,
             )
             self.send_render("ui.render", {"slot": "main_header", "root": root})
@@ -1265,8 +1266,6 @@ class AgentGroupPlugin:
             elif action == "archive_topic":
                 def archive(_values):
                     self.orchestrator.archive_topic(group_id, topic_id)
-                    if self.group_id == group_id and self.topic_id == topic_id:
-                        self.select_group(group_id)
 
                 if self.orchestrator.topic_activity(group_id, topic_id):
                     self.show_dialog({
