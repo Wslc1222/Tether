@@ -9,6 +9,29 @@ import org.junit.Test
 class PluginRegressionTest {
     private fun obj(json: String) = WireJson.parseToJsonElement(json).jsonObject
 
+    @Test fun explicitBorderOverridesCardAndLaneDefaults() {
+        for (node in listOf(obj("""{"kind":"card"}"""), obj("""{"kind":"box","surface":"surface"}"""),
+            obj("""{"kind":"box","surface":"lane"}"""))) {
+            assertTrue(node.pluginBorder)
+            assertFalse(node.merge { put("border", false) }.pluginBorder)
+        }
+        assertFalse(obj("""{"kind":"box"}""").pluginBorder)
+        assertTrue(obj("""{"kind":"box","border":true}""").pluginBorder)
+    }
+
+    @Test fun nestedPluginScrollsAlwaysUseBoundedViewports() {
+        // JVM 单测无法挂载 Compose 窗口，检查嵌套节点没有绕过统一的宽度约束。
+        val app = generateSequence(java.io.File("").absoluteFile) { it.parentFile }
+            .first { it.resolve("mobile/android/app").isDirectory }.resolve("mobile/android/app")
+        val renderers = app.resolve("src/main/java/xyz/tether/mobile").listFiles()!!.filter {
+            it.name in setOf("PluginRenderer.kt", "PluginInputs.kt", "PluginDiffEditor.kt")
+        }
+        assertEquals(3, renderers.size)
+        val source = renderers.joinToString("\n") { it.readText() }.filterNot { it.isWhitespace() }
+        assertEquals(1, Regex("""\.horizontalScroll\(""").findAll(source).count())
+        assertTrue(source.contains("widthIn(max=LocalConfiguration.current.screenWidthDp.dp).horizontalScroll("))
+    }
+
     @Test fun surfacesBeforeFirstMountAreOrderedAndDoNotAdvanceFeed() {
         var state = SessionState(latestSeq = 32)
         for (kind in listOf("right_panel","command_tab","popover","modal","dialog")) {

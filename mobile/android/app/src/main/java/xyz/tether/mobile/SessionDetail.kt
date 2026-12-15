@@ -202,14 +202,14 @@ fun SessionDetail(
             usage = usage,
         ) {
             pluginActions()
-            IconButton(onClick = onNewSession, enabled = connected) {
+            IconButton(onClick = onNewSession, enabled = connected, modifier = Modifier.size(40.dp)) {
                 Box(
                     Modifier.size(36.dp).clip(RoundedCornerShape(11.dp)).background(palette.insetBg),
                     contentAlignment = Alignment.Center,
                 ) { Icon(Icons.Filled.Add, "新建会话", Modifier.size(20.dp)) }
             }
             Box {
-                IconButton(onClick = { menuOpen = true }) {
+                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(40.dp)) {
                     Icon(Icons.Filled.MoreVert, contentDescription = "更多", modifier = Modifier.rotate(90f))
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {

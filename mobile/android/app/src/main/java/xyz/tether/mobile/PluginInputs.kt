@@ -9,7 +9,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.*
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
@@ -139,6 +145,8 @@ private fun PluginUi.imagePicker(key: String): () -> Unit {
     return { picker.launch("image/*") }
 }
 
+internal val LocalPluginButtonSize = staticCompositionLocalOf { 32.dp }
+
 @Composable
 internal fun PluginUi.PluginButton(n: JsonObject) {
     val pick = n.str("pick_images_for_key")
@@ -166,12 +174,55 @@ internal fun PluginUi.PluginButton(n: JsonObject) {
             }
         }
     }
-    val glyph = n.str("icon").takeIf { it.isNotBlank() }?.let(::pluginGlyph).orEmpty()
-    val caption = if (n.flag("icon_only") && glyph.isNotEmpty() && glyph != "◇") glyph else glyph + label
+    val palette = TetherPalette
     val enabled = !n.flag("disabled")
-    val m = if (n.flag("full_width")) Modifier.fillMaxWidth() else Modifier
-    if (n.str("tone") == "primary") Button(action,m,enabled,contentPadding = PaddingValues(10.dp)) { Text(caption) }
-    else TextButton(action,m,enabled,contentPadding = PaddingValues(5.dp)) { Text(caption,color = tone(n.str("tone","accent"))) }
+    val style = n.str("tone")
+    val primary = style == "primary"
+    val small = n.str("size") == "xs"
+    val icon = n.str("icon").ifBlank {
+        when (label) {
+            "‹" -> "chevron-left"
+            "›" -> "chevron-right"
+            else -> ""
+        }
+    }.takeIf { !n.flag("icon_only") || hasPluginIcon(it) }.orEmpty()
+    val iconOnly = icon.isNotBlank() && (n.flag("icon_only") || n.str("icon").isBlank() || label.isBlank())
+    val background = when {
+        primary -> palette.accent
+        style == "secondary" -> palette.insetBg
+        else -> Color.Transparent
+    }
+    val foreground = when {
+        primary -> palette.accentFg
+        style == "danger" -> palette.statusErr
+        style == "ghost" || style == "secondary" || iconOnly && style.isEmpty() -> palette.textSecondary
+        else -> tone(style.ifBlank { "accent" })
+    }
+    val size = LocalPluginButtonSize.current
+    val bounds = when {
+        iconOnly -> Modifier.size(size)
+        n.flag("full_width") -> Modifier.fillMaxWidth()
+        else -> Modifier
+    }
+    val shape = RoundedCornerShape(if (primary) 10.dp else 8.dp)
+    Row(
+        bounds.clip(shape).background(if (enabled) background else background.copy(alpha = background.alpha * .48f))
+            .clickable(enabled = enabled, role = Role.Button, onClick = action)
+            .heightIn(min = if (small && !primary) 28.dp else size)
+            .padding(horizontal = if (iconOnly) 0.dp else if (small) 6.dp else 10.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val tint = if (enabled || primary) foreground else foreground.copy(alpha = .48f)
+        if (icon.isNotBlank()) PluginIcon(icon, tint, Modifier.size(if (size > 32.dp) 19.dp else 16.dp),
+            if (iconOnly) label.ifBlank { n.str("tooltip") } else null)
+        if (!iconOnly) Text(label, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            style = when (n.str("size")) {
+                "xs" -> MaterialTheme.typography.labelSmall
+                "sm" -> MaterialTheme.typography.labelMedium
+                else -> MaterialTheme.typography.labelLarge
+            })
+    }
 }
 
 internal fun completionText(field: TextFieldValue, replacement: String): TextFieldValue {
@@ -191,6 +242,8 @@ internal fun MutableMap<String,PluginDraft>.activeDraft(key: String, node: JsonO
 @Composable
 internal fun PluginUi.Editor(n: JsonObject) {
     val single = n.str("kind") == "input"
+    val composer = n.str("kind") == "chat_composer"
+    val palette = TetherPalette
     val action = n.str("action_id")
     val key = n.str("input_key",n.str("key",action))
     val draft = drafts.activeDraft(key,n)
@@ -227,12 +280,21 @@ internal fun PluginUi.Editor(n: JsonObject) {
     }
     Column {
         if (n.flag("allow_images")) {
-            Row(Modifier.widthIn(max = LocalConfiguration.current.screenWidthDp.dp).horizontalScroll(rememberScrollState())) {
+            val showPicker = !composer || n.nodes("leading_actions").none { it.str("pick_images_for_key") == key }
+            if (draft.images.isNotEmpty() || showPicker) Row(
+                Modifier.fillMaxWidth().pluginHorizontalScroll().padding(bottom = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically,
+            ) {
                 draft.images.forEach { image ->
-                    Box(Modifier.size(66.dp).clickable { draft.images.remove(image) }) { PluginImage(image); Text("×") }
+                    Box(Modifier.size(66.dp).clip(RoundedCornerShape(8.dp)).clickable { draft.images.remove(image) }) {
+                        PluginImage(image)
+                        PluginIcon("x", palette.textPrimary, Modifier.align(Alignment.TopEnd).size(20.dp)
+                            .background(palette.surfaceBg, RoundedCornerShape(50)).padding(2.dp), "移除图片")
+                    }
                 }
-                if (n.str("kind") != "chat_composer" || n.nodes("leading_actions").none { it.str("pick_images_for_key") == key })
-                    TextButton(imagePicker(key)) { Text("＋图片") }
+                if (showPicker) IconButton(imagePicker(key), Modifier.size(34.dp)) {
+                    PluginIcon("image", palette.textSecondary, contentDescription = "添加图片")
+                }
             }
         }
         if (items.isNotEmpty()) androidx.compose.ui.window.Popup(
@@ -252,7 +314,7 @@ internal fun PluginUi.Editor(n: JsonObject) {
                 }
             }
         }
-        OutlinedTextField(field,::change,Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent {
+        val input = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent {
             if (it.type != KeyEventType.KeyDown || field.composition != null) return@onPreviewKeyEvent false
             when {
                 selected >= 0 && it.key == Key.DirectionDown -> highlight = (selected + 1) % items.size
@@ -264,14 +326,40 @@ internal fun PluginUi.Editor(n: JsonObject) {
                 else -> return@onPreviewKeyEvent false
             }
             true
-        },placeholder = { Text(n.str("placeholder"),maxLines = 1) },
-            label = n["label"]?.let { { Text(n.str("label")) } },
-            singleLine = single,minLines = rows,maxLines = if (single) 1 else n.num("max_rows",rows).coerceAtLeast(rows),
-            keyboardOptions = KeyboardOptions(imeAction = when {
-                single -> ImeAction.Done
-                submit -> ImeAction.Send
-                else -> ImeAction.Default
-            }),
-            keyboardActions = KeyboardActions(onSend = { confirm() },onDone = { confirm() }))
+        }
+        val options = KeyboardOptions(imeAction = when {
+            single -> ImeAction.Done
+            submit -> ImeAction.Send
+            else -> ImeAction.Default
+        })
+        val actions = KeyboardActions(onSend = { confirm() }, onDone = { confirm() })
+        val maxRows = if (single) 1 else n.num("max_rows", rows).coerceAtLeast(rows)
+        val placeholder = n.str("placeholder").ifBlank { n.str("label") }
+        if (single || composer || maxRows == 1) {
+            val shape = RoundedCornerShape(10.dp)
+            BasicTextField(
+                value = field, onValueChange = ::change, modifier = input.semantics {
+                    if (n.str("label").isNotBlank()) contentDescription = n.str("label")
+                },
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = palette.textPrimary),
+                singleLine = single, minLines = rows, maxLines = maxRows,
+                cursorBrush = SolidColor(palette.accent), keyboardOptions = options, keyboardActions = actions,
+                decorationBox = { inner ->
+                    val frame = if (composer) Modifier.heightIn(min = 38.dp).padding(horizontal = 6.dp, vertical = 6.dp)
+                        else Modifier.height(38.dp).clip(shape).background(palette.surfaceBg)
+                            .border(1.dp, if (focused) palette.accent else palette.controlBorder, shape)
+                            .padding(horizontal = 10.dp)
+                    Box(frame.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                        if (field.text.isEmpty()) Text(placeholder, style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        inner()
+                    }
+                },
+            )
+        } else {
+            OutlinedTextField(field, ::change, input, placeholder = { Text(placeholder, maxLines = 1) },
+                label = n["label"]?.let { { Text(n.str("label")) } }, minLines = rows, maxLines = maxRows,
+                keyboardOptions = options, keyboardActions = actions)
+        }
     }
 }

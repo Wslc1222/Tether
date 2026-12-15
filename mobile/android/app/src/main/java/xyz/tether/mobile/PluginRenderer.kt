@@ -20,31 +20,10 @@ import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.style.TextOverflow
 
-internal fun pluginGlyph(name: String?) = when(name) {
-    "gauge","activity" -> "◴"
-    "file-diff","diff" -> "±"
-    "messages-square","message-square" -> "☵"
-    "list-checks","check","check-square" -> "✓"
-    "plus","add" -> "＋"
-    "trash","trash-2","delete" -> "⌫"
-    "x","close" -> "×"
-    "image" -> "▧"
-    "refresh-cw","rotate-cw" -> "↻"
-    "send","arrow-up" -> "↑"
-    "settings","settings-2" -> "⚙"
-    "play" -> "▶"
-    "pause" -> "Ⅱ"
-    "square","stop" -> "■"
-    "edit","pencil" -> "✎"
-    "copy" -> "▣"
-    "chevron-down" -> "⌄"
-    "chevron-right" -> "›"
-    "panel-right","columns-2" -> "◨"
-    "maximize-2" -> "⤢"
-    "globe" -> "◎"
-    "more-horizontal","ellipsis" -> "…"
-    else -> "◇"
-}
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.selectable
 
 @Composable
 internal fun tone(name: String) = with(TetherPalette) {
@@ -80,6 +59,17 @@ private fun spacing(s: String) = when(s) {
     else -> s.toIntOrNull() ?: 0
 }.dp
 
+// 横向 scroll 会给子节点无限宽度，内层滚动视口必须先恢复有限约束。
+@Composable
+internal fun Modifier.pluginHorizontalScroll(state: ScrollState = rememberScrollState()): Modifier =
+    widthIn(max = LocalConfiguration.current.screenWidthDp.dp).horizontalScroll(state)
+
+internal val JsonObject.isPluginCard: Boolean
+    get() = str("kind") == "card" || str("surface") == "surface" && str("direction") != "row"
+
+internal val JsonObject.pluginBorder: Boolean
+    get() = flag("border", isPluginCard || str("surface") == "lane")
+
 @Composable
 internal fun PluginUi.Nodes(nodes: List<JsonObject>) {
     nodes.forEachIndexed { i,n -> key(n.str("key",i.toString())) { Node(n) } }
@@ -93,14 +83,18 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
     val color = tone(n.str("tone"))
     val label = n.str("label")
     val value = n.str("value")
-    val children = n.nodes("children")
-    val gap = Arrangement.spacedBy(spacing(n.str("gap","sm")))
-    val icon = n.str("icon").takeIf { it.isNotBlank() }?.let(::pluginGlyph).orEmpty()
+    val children = n.nodes("children").filter { it.flag("visible", true) }
+    val icon = n.str("icon")
+    val card = n.isPluginCard
     var m = modifier
     if (n.flag("full_width")) m = m.fillMaxWidth()
     if (n.num("max_width") > 0) m = m.widthIn(max = n.num("max_width").dp)
-    if (n.num("width") > 0) m = m.width(n.num("width").dp)
-    if (n.num("height") > 0) m = m.height(n.num("height").dp)
+    if (n.num("width") > 0) {
+        // 桌面工具组的固定宽度可能放不下移动端的触控区。
+        val buttonWidth = children.count { it.str("kind") == "button" } * 32
+        m = m.width(maxOf(n.num("width"), buttonWidth).dp)
+    }
+    if (!card && n.num("height") > 0) m = m.height(n.num("height").dp)
     if (n.num("max_height") > 0) m = m.heightIn(max = n.num("max_height").dp)
     if (n.flag("pulse")) {
         val alpha by rememberInfiniteTransition().animateFloat(.42f,1f,infiniteRepeatable(tween(750),RepeatMode.Reverse))
@@ -119,72 +113,29 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
         m = m.clickable { fire(n) }
     Box(m) {
         when(kind) {
-            "box","card","section","column","row","collapsible","scroll" -> {
-                var open by remember(n.str("key")) { mutableStateOf(n.flag("default_open")) }
-                val padding = n.str("padding",if (kind in listOf("card","section")) "md" else "")
-                val shape = RoundedCornerShape(spacing(n.str("radius","md")))
-                var frame: Modifier = Modifier.clip(shape)
-                if (n.str("surface") !in listOf("","none","transparent") || kind == "card")
-                    frame = frame.background(if (n.str("surface") == "lane") palette.sidebarBg else palette.insetBg)
-                if (n.flag("border")) frame = frame.border(1.dp,palette.hairline,shape)
-                if (n.flag("accent_bar")) frame = frame.drawBehind { drawRect(color,size = size.copy(width = 3.dp.toPx())) }
-                frame = frame.padding(spacing(n.str("padding_x",padding)),spacing(n.str("padding_y",padding)))
-                val row = kind == "row" || n.str("direction") in listOf("row","horizontal")
-                if (kind == "scroll") {
-                    val state = rememberScrollState()
-                    if (n.flag("stick_to_bottom")) {
-                        var follow by remember { mutableStateOf(true) }
-                        LaunchedEffect(state.value) { if (state.isScrollInProgress) follow = state.maxValue - state.value < 64 }
-                        LaunchedEffect(state.maxValue) { if (follow) state.scrollTo(state.maxValue) }
-                    }
-                    frame = if (row) frame.widthIn(max = LocalConfiguration.current.screenWidthDp.dp).horizontalScroll(state)
-                        else frame.heightIn(max = LocalConfiguration.current.screenHeightDp.dp).verticalScroll(state)
-                }
-                val narrow = LocalConfiguration.current.screenWidthDp < 600
-                val stacked = row && narrow && children.any { it.str("orientation") == "vertical" } &&
-                    children.any { it.num("width") >= 180 }
-                if (row && narrow && children.count { it.str("kind") == "button" } >= 4)
-                    frame = frame.widthIn(max = LocalConfiguration.current.screenWidthDp.dp).horizontalScroll(rememberScrollState())
-                if (stacked) Column(frame,verticalArrangement = gap) {
-                    children.forEach { child ->
-                        when {
-                            child.str("orientation") == "vertical" -> HorizontalDivider()
-                            child.flag("grow") -> Node(child,Modifier.weight(1f))
-                            else -> Node(child,Modifier.fillMaxWidth().heightIn(max = 166.dp))
-                        }
-                    }
-                }
-                else if (row && n.flag("wrap")) FlowRow(frame,horizontalArrangement = gap) { Nodes(children) }
-                else if (row) Row(frame, horizontalArrangement = if (n.str("justify") == "between") Arrangement.SpaceBetween else gap,
-                    verticalAlignment = Alignment.CenterVertically) {
-                    children.forEachIndexed { i,c -> key(c.str("key",i.toString())) {
-                        Node(c,if (c.flag("grow") || c.str("size") == "flex") Modifier.weight(1f) else Modifier)
-                    } }
-                } else Column(frame, verticalArrangement = gap,
-                    horizontalAlignment = if (n.str("align") == "center") Alignment.CenterHorizontally else Alignment.Start) {
-                    if (kind == "collapsible") TextButton({ open = !open }) { Text((if (open) "▾ " else "▸ ") + icon + n.str("title")+" "+n.str("badge")) }
-                    else if (n.str("title").isNotEmpty()) Text(icon+n.str("title")+" "+n.str("badge"),style = MaterialTheme.typography.titleMedium)
-                    if (n.str("subtitle").isNotEmpty()) Text(n.str("subtitle"),color = palette.textSecondary)
-                    if (kind != "collapsible" || open) children.forEachIndexed { i,c -> key(c.str("key",i.toString())) {
-                        val grow = c.flag("grow",c.str("kind") in listOf("chat_timeline","diff_editor")) || c.str("size") == "flex"
-                        Node(c,if (grow) Modifier.weight(1f) else Modifier)
-                    } }
-                }
-            }
+            "box","card","section","column","row","collapsible","scroll" -> Container(n, children, card, color)
             "grid" -> {
                 val count = n.num("columns",1).coerceAtLeast(1)
-                if (count > 2) Row(Modifier.widthIn(max = LocalConfiguration.current.screenWidthDp.dp).horizontalScroll(rememberScrollState()),horizontalArrangement = gap) {
-                    children.forEach { Node(it,Modifier.width(280.dp)) }
-                } else Column(verticalArrangement = gap) {
-                    children.chunked(count).forEach { group -> Row(horizontalArrangement = gap) {
-                        group.forEach { Node(it,Modifier.weight(1f)) }
-                    } }
+                val gap = Arrangement.spacedBy(spacing(n.str("gap","sm")))
+                if (count > 2 && !children.all { it.str("kind") == "progress" }) {
+                    Row(Modifier.pluginHorizontalScroll(), horizontalArrangement = gap) {
+                        children.forEach { Node(it, Modifier.width(280.dp)) }
+                    }
+                } else Column(Modifier.fillMaxWidth(), verticalArrangement = gap) {
+                    children.chunked(count).forEach { group ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = gap) {
+                            group.forEach { Node(it, Modifier.weight(1f)) }
+                            repeat(count - group.size) { Spacer(Modifier.weight(1f)) }
+                        }
+                    }
                 }
             }
             "list","key_value" -> Column {
                 n.nodes("items").forEach { item ->
                     Row(Modifier.fillMaxWidth().background(if (item.flag("selected")) palette.accentSoft else Color.Transparent)
-                        .clickable(item.containsKey("action_id")) { fire(item) }.padding(8.dp)) {
+                        .clickable(item.containsKey("action_id")) { fire(item) }.padding(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (item.str("icon").isNotBlank()) PluginIcon(item.str("icon"), tone(item.str("tone","muted")), Modifier.size(16.dp))
                         Column(Modifier.weight(1f)) {
                             Text(item.str("title",item.str("key")))
                             item["subtitle"]?.let { Text(item.str("subtitle"),style = MaterialTheme.typography.bodySmall) }
@@ -193,53 +144,46 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
                     }
                 }
             }
-            "tabs","tab_strip" -> {
-                val tabs = n.nodes(if (kind == "tabs") "tabs" else "items")
-                var selected by remember(n.str("active_tab")) { mutableStateOf(n.str("active_tab",tabs.firstOrNull()?.str("id").orEmpty())) }
-                Column(Modifier.widthIn(max = LocalConfiguration.current.screenWidthDp.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
-                            tabs.forEach { t ->
-                                val id = t.str("id")
-                                val active = if (kind == "tabs") id == selected else n.activeTab(t)
-                                val payload = t.tabPayload()
-                                Row(Modifier.background(if (active) palette.accentSoft else Color.Transparent)
-                                    .combinedClickable(onClick = {
-                                        if (kind == "tabs") selected = id else if (!active) send(n.str("select_action_id"),payload)
-                                    },onDoubleClick = {
-                                        send(n.str(if (active) "rename_action_id" else "select_action_id"),payload)
-                                    }).padding(10.dp),verticalAlignment = Alignment.CenterVertically) {
-                                    if (t.containsKey("dot_tone")) Node(buildJsonObject {
-                                        put("kind","dot"); put("tone",t.str("dot_tone")); put("pulse",t.flag("dot_pulse"))
-                                    })
-                                    Text(t.str("label"),Modifier.widthIn(max = n.num("tab_max_width",200).dp),maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(t.str("badge"),color = tone(t.str("badge_tone","danger")))
-                                    if (t.flag("closable") && n.containsKey("close_action_id"))
-                                        Text(" × ",Modifier.clickable { send(n.str("close_action_id"),payload) })
-                                }
-                            }
-                        }
-                        if (n.containsKey("add_action_id")) TextButton({ fire(n,"add_") }) { Text("＋") }
-                    }
-                    Nodes(tabs.find { it.str("id") == selected }?.nodes("children").orEmpty())
-                }
-            }
+            "tabs","tab_strip" -> Tabs(n)
             "divider" -> if (n.str("orientation") == "vertical") VerticalDivider() else HorizontalDivider()
             "spacer" -> Spacer(Modifier.size(spacing(n.str("size","sm"))))
-            "text" -> Text(value,color = color,maxLines = n.num("max_lines",if (n.flag("truncate")) 1 else Int.MAX_VALUE).coerceAtLeast(1),
+            "text" -> Text(value, modifier = if (n.str("align") == "center") Modifier.fillMaxWidth() else Modifier,
+                textAlign = if (n.str("align") == "center") TextAlign.Center else TextAlign.Start, color = color, maxLines = n.num("max_lines",if (n.flag("truncate")) 1 else Int.MAX_VALUE).coerceAtLeast(1),
                 overflow = TextOverflow.Ellipsis,style = when(n.str("style")) {
                     "title" -> MaterialTheme.typography.titleMedium
                     "caption","label" -> MaterialTheme.typography.labelMedium
                     else -> MaterialTheme.typography.bodyMedium
                 })
-            "badge","kbd" -> Text(icon + (if (n.flag("dot")) "● " else "") + if (kind == "kbd") n.keyCaption() else label,
-                Modifier.background(color.copy(alpha=.12f),RoundedCornerShape(6.dp)).padding(5.dp,2.dp),color = color,style = MaterialTheme.typography.labelSmall)
+            "badge","kbd" -> Row(
+                Modifier.background(color.copy(alpha=.12f),RoundedCornerShape(6.dp)).padding(5.dp,2.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (icon.isNotBlank()) PluginIcon(icon, color, Modifier.size(13.dp))
+                if (n.flag("dot")) StatusDot(color)
+                val caption = if (kind == "kbd") n.keyCaption() else label
+                if (caption.isNotBlank()) Text(caption, color = color, style = MaterialTheme.typography.labelSmall)
+            }
             "dot" -> Box(Modifier.size(n.num("size",8).dp).background(color, RoundedCornerShape(50)))
-            "avatar" -> Box(Modifier.offset(x = if (n.flag("overlap")) (-8).dp else 0.dp).size(n.num("size",32).dp)
-                .background(color.copy(alpha=.18f),RoundedCornerShape(50)),contentAlignment = Alignment.Center) { Text(n.str("name").take(1),color = color) }
-            "icon" -> Text(pluginGlyph(n.str("name")),color = color)
+            "avatar" -> {
+                val size = when (n.str("size")) {
+                    "xs" -> 22
+                    "sm" -> 28
+                    else -> n.num("size", 32)
+                }
+                val shape = RoundedCornerShape(50)
+                Box(Modifier.size(size.dp).background(palette.surfaceBg, shape)
+                    .background(color.copy(alpha=.15f),shape).border(1.dp, palette.surfaceBg, shape),
+                    contentAlignment = Alignment.Center) {
+                    if (icon.isNotBlank()) PluginIcon(icon, color, Modifier.size((size * .7f).dp))
+                    else Text(n.str("name").take(1), color = color, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                }
+            }
+            "icon" -> PluginIcon(n.str("name"), color, Modifier.size(n.num("size",18).dp))
             "alert","empty_state","stat" -> Column(Modifier.padding(8.dp)) {
-                Text(n.str("title",label),style = MaterialTheme.typography.titleMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (icon.isNotBlank()) PluginIcon(icon, color)
+                    Text(n.str("title",label),style = MaterialTheme.typography.titleMedium)
+                }
                 Text(n.str("message",n.str("description",value+n.str("unit"))),color = color)
                 if (n.containsKey("hint")) Text(n.str("hint"),style = MaterialTheme.typography.bodySmall)
             }
@@ -249,9 +193,11 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
                 val uri = LocalUriHandler.current
                 Text(label,Modifier.clickable(!n.containsKey("action_id")) { runCatching { uri.openUri(n.str("url")) } },color = palette.markdownLink)
             }
-            "progress" -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            "progress" -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val fraction = (value.toFloatOrNull() ?: 0f).coerceIn(0f,1f)
-                Text(label,style = MaterialTheme.typography.labelMedium)
+                if (label.isNotBlank()) Text(label, style = MaterialTheme.typography.labelMedium,
+                    color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val ringColor = n.str("color").removePrefix("#").takeIf { it.length == 6 }?.toLongOrNull(16)
                     ?.let { Color(0xff000000L or it) } ?: color
                 if (n.str("variant") == "circle") Box(contentAlignment = Alignment.Center) {
@@ -260,16 +206,18 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
                         drawArc(palette.hairline,0f,360f,false,style = ring)
                         drawArc(ringColor,-90f,360f*fraction,false,style = ring)
                     }
-                    Text(n.str("value_label","${(fraction*100).toInt()}%"),style = MaterialTheme.typography.labelSmall)
+                    Text(n.str("value_label","${(fraction*100).toInt()}%"), style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                 } else {
-                    Text(n.str("value_label"))
-                    LinearProgressIndicator({ fraction },Modifier.fillMaxWidth(),color)
+                    if (n.str("value_label").isNotBlank()) Text(n.str("value_label"), style = MaterialTheme.typography.labelMedium)
+                    LinearProgressIndicator({ fraction },Modifier.fillMaxWidth(),ringColor)
                 }
-                if (n.containsKey("caption")) Text(n.str("caption"))
+                if (n.str("caption").isNotBlank()) Text(n.str("caption"), style = MaterialTheme.typography.labelSmall,
+                    textAlign = TextAlign.Center, color = palette.textSecondary)
             }
             "markdown" -> MarkdownText(n.str("content"))
             "image" -> PluginImage(n)
-            "code","table","log_list" -> Column(Modifier.widthIn(max = LocalConfiguration.current.screenWidthDp.dp).horizontalScroll(rememberScrollState())) {
+            "code","table","log_list" -> Column(Modifier.pluginHorizontalScroll()) {
                 if (kind == "table") (listOf(n.arr("columns")) + n.arr("rows").filterIsInstance<JsonArray>()).forEach { cells ->
                     Row { cells.forEach { Text(it.jsonPrimitive.content,Modifier.width(132.dp).padding(4.dp)) } }
                 } else Text(if (kind == "code") n.str("content") else n.arr("entries").joinToString("\n") { it.jsonPrimitive.content },fontFamily = FontFamily.Monospace)
@@ -285,8 +233,17 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
             "select","segmented" -> {
                 val options = n.nodes("options")
                 val choose = { v: String -> send(n.str("action_id"),buildJsonObject { put("value",v) }) }
-                if (kind == "segmented") FlowRow {
-                    options.forEach { o -> FilterChip(o.str("value") == n.str("selected"),{ choose(o.str("value")) },{ Text(o.str("label")) }) }
+                if (kind == "segmented") FlowRow(Modifier.background(palette.insetBg, RoundedCornerShape(10.dp)).padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    options.forEach { o ->
+                        val selected = o.str("value") == n.str("selected")
+                        Text(o.str("label"), Modifier.clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) palette.surfaceBg else Color.Transparent)
+                            .selectable(selected, role = Role.Tab) { choose(o.str("value")) }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                            color = if (selected) palette.accent else palette.textSecondary,
+                            style = MaterialTheme.typography.labelMedium)
+                    }
                 } else Choice(n.str("selected"),options.associate { it.str("value") to it.str("label") },n.str("placeholder","选择"),choose = choose)
             }
             "model_picker" -> ModelPicker(n)
@@ -303,7 +260,14 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
 internal fun Choice(value: String, options: Map<String,String>, placeholder: String, enabled: Boolean = true, choose: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
-        TextButton({ open = true },enabled = enabled) { Text((options[value] ?: value.ifBlank { placeholder })+" ▾") }
+        Row(Modifier.clip(RoundedCornerShape(8.dp)).clickable(enabled = enabled, role = Role.Button) { open = true }
+            .padding(horizontal = 8.dp, vertical = 7.dp), horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            val tint = if (enabled) TetherPalette.accent else TetherPalette.textSecondary
+            Text(options[value] ?: value.ifBlank { placeholder }, Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.labelMedium, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            PluginIcon("chevron-down", tint, Modifier.size(14.dp))
+        }
         DropdownMenu(open,{ open = false }) {
             options.forEach { (id,label) -> DropdownMenuItem({ Text(label) },{ open = false; choose(id) }) }
         }
@@ -333,5 +297,161 @@ private fun PluginUi.ModelPicker(n: JsonObject) {
         if (levels.isNotEmpty()) Choice(level,defaults + levels.associateWith { it },"思考") { update(runner.id,model,it,tier) }
         val tiers = runner.modelServiceTiers[model.ifBlank { runner.defaultModel }] ?: runner.serviceTiers
         if (tiers.isNotEmpty()) Choice(tier,defaults + tiers.associate { it.id to it.label },"速度") { update(runner.id,model,level,it) }
+    }
+}
+
+@Composable
+private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: Boolean, color: Color) {
+    val kind = n.str("kind")
+    val palette = TetherPalette
+    val row = kind == "row" || n.str("direction") in listOf("row","horizontal")
+    val lane = n.str("surface") == "lane"
+    val shape = if (n.str("radius") == "full") RoundedCornerShape(50) else RoundedCornerShape(spacing(n.str("radius","md")))
+    val surface = when {
+        lane -> palette.sidebarBg
+        card || n.str("surface") == "surface" -> palette.surfaceBg
+        n.str("surface") in listOf("", "none", "transparent") -> Color.Transparent
+        else -> palette.insetBg
+    }
+    var frame: Modifier = if (card || lane) Modifier.fillMaxWidth() else Modifier
+    val border = n.pluginBorder
+    if (surface != Color.Transparent || border) frame = frame.clip(shape).background(surface)
+    if (border) frame = frame.border(1.dp,palette.hairline,shape)
+    if (n.flag("accent_bar")) frame = frame.drawBehind { drawRect(color,size = size.copy(width = 3.dp.toPx())) }
+    val padding = n.str("padding",if (kind in listOf("card","section")) "md" else "")
+    frame = if (card) frame.padding(10.dp) else frame.padding(spacing(n.str("padding_x",padding)),spacing(n.str("padding_y",padding)))
+    val config = LocalConfiguration.current
+    if (kind == "scroll") {
+        val state = rememberScrollState()
+        if (n.flag("stick_to_bottom")) {
+            var follow by remember { mutableStateOf(true) }
+            LaunchedEffect(state.value) { if (state.isScrollInProgress) follow = state.maxValue - state.value < 64 }
+            LaunchedEffect(state.maxValue) { if (follow) state.scrollTo(state.maxValue) }
+        }
+        frame = if (row) frame.pluginHorizontalScroll(state)
+            else frame.heightIn(max = config.screenHeightDp.dp).verticalScroll(state)
+    }
+    val spacing = spacing(n.str("gap","sm"))
+    val gap = Arrangement.spacedBy(spacing)
+    if (!row) {
+        val collapsible = kind == "collapsible"
+        var open by remember(n.str("key")) { mutableStateOf(n.flag("default_open")) }
+        Column(frame, verticalArrangement = gap,
+            horizontalAlignment = if (n.str("align") == "center") Alignment.CenterHorizontally else Alignment.Start) {
+            if (collapsible || n.str("title").isNotEmpty()) {
+                val title = if (collapsible) Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 6.dp) else Modifier
+                Row(title, horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (collapsible) PluginIcon(if (open) "chevron-down" else "chevron-right", palette.textSecondary, Modifier.size(16.dp))
+                    if (n.str("icon").isNotBlank()) PluginIcon(n.str("icon"), color)
+                    Text(n.str("title"), style = if (collapsible) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium)
+                    if (n.str("badge").isNotEmpty()) Text(n.str("badge"), color = palette.textSecondary, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            if (n.str("subtitle").isNotEmpty()) Text(n.str("subtitle"),color = palette.textSecondary)
+            if (!collapsible || open) children.forEachIndexed { i,c ->
+                // 移动卡片按内容定高，不为桌面定高布局的弹性占位符保留空白。
+                if (!(card && c.str("kind") == "spacer" && c.str("size") == "flex")) {
+                    key(c.str("key",i.toString())) {
+                        val grow = c.flag("grow",c.str("kind") in listOf("chat_timeline","diff_editor")) || c.str("size") == "flex"
+                        Node(c,if (grow) Modifier.weight(1f) else Modifier)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    val narrow = config.screenWidthDp < 600
+    val stacked = narrow && children.any { it.str("orientation") == "vertical" } && children.any { it.num("width") >= 180 }
+    val toolbar = narrow && children.any { it.str("kind") == "segmented" || it.nodes("children").any { c -> c.str("kind") == "segmented" } } &&
+        children.any { it.str("kind") == "input" || it.nodes("children").any { c -> c.str("kind") == "input" } }
+    val wrap = n.flag("wrap", narrow && children.size > 3 && kind == "row")
+    when {
+        stacked -> Column(frame, verticalArrangement = gap) {
+            children.forEach { child ->
+                when {
+                    child.str("orientation") == "vertical" -> HorizontalDivider()
+                    child.flag("grow") -> Node(child,Modifier.weight(1f))
+                    else -> Node(child,Modifier.fillMaxWidth().heightIn(max = 166.dp))
+                }
+            }
+        }
+        narrow && children.any { it.str("kind") == "tab_strip" } && children.size > 1 ->
+            Column(frame.fillMaxWidth(), verticalArrangement = gap) {
+                children.forEach { child ->
+                    if (child.str("kind") == "tab_strip") Node(child, Modifier.fillMaxWidth())
+                    else Row(Modifier.fillMaxWidth().pluginHorizontalScroll(), horizontalArrangement = Arrangement.End) {
+                        Node(child)
+                    }
+                }
+            }
+        toolbar || wrap -> FlowRow(frame, horizontalArrangement = Arrangement.spacedBy(maxOf(spacing, 8.dp)),
+            verticalArrangement = Arrangement.spacedBy(6.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+            Nodes(children)
+        }
+        else -> {
+            val avatars = children.any { it.str("kind") == "avatar" && it.flag("overlap") } &&
+                children.all { it.str("kind") == "avatar" }
+            val scrolling = narrow && children.count { it.str("kind") == "button" } >= 4 && kind != "scroll"
+            if (scrolling) frame = frame.pluginHorizontalScroll()
+            val arrangement = when {
+                avatars -> Arrangement.spacedBy((-4).dp)
+                n.str("justify") == "between" -> Arrangement.SpaceBetween
+                n.str("justify") == "end" -> Arrangement.spacedBy(spacing, Alignment.End)
+                else -> gap
+            }
+            Row(frame, horizontalArrangement = arrangement, verticalAlignment = Alignment.CenterVertically) {
+                children.forEachIndexed { i,c -> key(c.str("key",i.toString())) {
+                    val grow = c.flag("grow") || c.str("size") == "flex"
+                    Node(c, if (grow && !scrolling) Modifier.weight(1f) else Modifier)
+                } }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PluginUi.Tabs(n: JsonObject) {
+    val palette = TetherPalette
+    val local = n.str("kind") == "tabs"
+    val tabs = n.nodes(if (local) "tabs" else "items")
+    var selected by remember(n.str("active_tab")) { mutableStateOf(n.str("active_tab",tabs.firstOrNull()?.str("id").orEmpty())) }
+    Column(Modifier.widthIn(max = LocalConfiguration.current.screenWidthDp.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(Modifier.weight(1f).pluginHorizontalScroll(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                tabs.forEach { t ->
+                    val id = t.str("id")
+                    val active = if (local) id == selected else n.activeTab(t)
+                    val payload = t.tabPayload()
+                    val tint = if (active) palette.accent else palette.textSecondary
+                    Row(Modifier.clip(RoundedCornerShape(8.dp))
+                        .background(if (active) palette.accentSoft else Color.Transparent)
+                        .combinedClickable(role = Role.Tab, onClick = {
+                            if (local) selected = id else if (!active) send(n.str("select_action_id"),payload)
+                        }, onDoubleClick = {
+                            send(n.str(if (active) "rename_action_id" else "select_action_id"),payload)
+                        }).padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (t.containsKey("dot_tone")) Node(buildJsonObject {
+                            put("kind","dot"); put("tone",t.str("dot_tone")); put("pulse",t.flag("dot_pulse"))
+                        })
+                        if (t.str("icon").isNotBlank()) PluginIcon(t.str("icon"), tint, Modifier.size(15.dp))
+                        Text(t.str("label"), Modifier.widthIn(max = n.num("tab_max_width",200).dp),
+                            color = tint, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (t.str("badge").isNotBlank()) Text(t.str("badge"), color = tone(t.str("badge_tone","danger")),
+                            style = MaterialTheme.typography.labelSmall)
+                        if (t.flag("closable") && n.containsKey("close_action_id")) {
+                            PluginIcon(t.str("close_icon","close"), tint, Modifier.size(20.dp).clickable(role = Role.Button) {
+                                send(n.str("close_action_id"),payload)
+                            }.padding(3.dp), t.str("close_tooltip","关闭标签"))
+                        }
+                    }
+                }
+            }
+            if (n.containsKey("add_action_id")) IconButton({ fire(n,"add_") }, Modifier.size(32.dp)) {
+                PluginIcon("plus", palette.accent, contentDescription = n.str("add_tooltip","新建标签"))
+            }
+        }
+        Nodes(tabs.find { it.str("id") == selected }?.nodes("children").orEmpty())
     }
 }

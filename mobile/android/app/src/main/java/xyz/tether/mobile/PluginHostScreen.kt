@@ -7,7 +7,11 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -110,19 +114,49 @@ internal class MobilePlugins(
 
 @Composable
 internal fun PluginBadge(b: JsonObject?) {
-    if (b != null && (b.flag("dot") || b.num("count") > 0))
-        Badge { Text(b.num("count").takeIf { it > 0 }?.toString() ?: "•") }
+    val count = b?.num("count") ?: 0
+    if (count > 0) Badge { Text(if (count > 99) "99+" else count.toString()) }
+    else if (b?.flag("dot") == true) Badge()
 }
 
 @Composable
 internal fun MobilePlugins.HeaderActions(
-    plugins: List<PluginSummary>, actions: PluginActions,
+    plugins: List<PluginSummary>, actions: PluginActions, directLimit: Int = 1,
 ) {
-    Row(Modifier.widthIn(max = 116.dp).horizontalScroll(rememberScrollState())) {
-        for (p in plugins) for (h in actions.headers(p)) {
-            IconButton({ header(p,h) }, Modifier.semantics { contentDescription = h.str("label",p.name) }) {
-                BadgedBox(badge = { PluginBadge(p.headerBadges.obj(h.str("id"))) }) {
-                    Text(pluginGlyph(h.str("icon")), style = MaterialTheme.typography.titleLarge)
+    val entries = plugins.flatMap { plugin -> actions.headers(plugin).map { plugin to it } }
+    if (entries.isEmpty()) return
+    val palette = TetherPalette
+    if (entries.size <= directLimit) {
+        Row {
+            for ((p,h) in entries) {
+                IconButton({ header(p,h) }, Modifier.size(40.dp)) {
+                    BadgedBox(badge = { PluginBadge(p.headerBadges.obj(h.str("id"))) }) {
+                        PluginIcon(h.str("icon").ifBlank { p.icon }, palette.textPrimary, Modifier.size(19.dp),
+                            h.str("label").ifBlank { p.name })
+                    }
+                }
+            }
+        }
+    } else {
+        var open by remember { mutableStateOf(false) }
+        val hasBadge = entries.any { (p,h) ->
+            val badge = p.headerBadges.obj(h.str("id"))
+            badge != null && (badge.flag("dot") || badge.num("count") > 0)
+        }
+        Box {
+            IconButton({ open = true }, Modifier.size(40.dp)) {
+                BadgedBox(badge = { if (hasBadge) Badge() }) {
+                    PluginIcon("blocks", palette.textPrimary, Modifier.size(19.dp), "插件操作")
+                }
+            }
+            DropdownMenu(open, { open = false }) {
+                entries.forEach { (p,h) ->
+                    DropdownMenuItem(
+                        text = { Text(h.str("label").ifBlank { p.name }, style = MaterialTheme.typography.bodyMedium) },
+                        leadingIcon = { PluginIcon(h.str("icon").ifBlank { p.icon }, palette.textSecondary) },
+                        trailingIcon = { PluginBadge(p.headerBadges.obj(h.str("id"))) },
+                        onClick = { open = false; header(p,h) },
+                    )
                 }
             }
         }
@@ -131,13 +165,12 @@ internal fun MobilePlugins.HeaderActions(
 
 @Composable
 private fun SurfaceTitle(plugin: PluginSummary, params: JsonObject?, modifier: Modifier) {
-    Row(modifier,verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        val icon = params?.str("icon")?.ifBlank { null } ?: plugin.icon
-        if (!icon.isNullOrBlank()) Text(pluginGlyph(icon))
-        Text(params?.str("title").orEmpty().ifBlank { plugin.name },
-            Modifier.weight(1f,fill = false),maxLines = 1,
-            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+    val palette = TetherPalette
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        PluginIcon(params?.str("icon")?.ifBlank { null } ?: plugin.icon, palette.textSecondary)
+        Text(params?.str("title").orEmpty().ifBlank { plugin.name }, Modifier.weight(1f,fill = false),
+            style = MaterialTheme.typography.titleMedium, color = palette.textPrimary,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (params != null && params.str("badge").isNotBlank()) {
             Badge(containerColor = tone(params.str("badge_tone","danger"))) { Text(params.str("badge")) }
         }
@@ -195,14 +228,19 @@ internal fun MobilePlugins.Surfaces(
         key(key) {
             val params = windows.params[key]
             val close = { windows.close(key) }
-            val body = @Composable {
-                Column(Modifier.fillMaxSize().imePadding().padding(horizontal = 12.dp)) {
-                    Row {
-                        SurfaceTitle(p,params,Modifier.weight(1f).padding(12.dp))
+            val palette = TetherPalette
+            val body: @Composable (Modifier) -> Unit = { bounds ->
+                Column(bounds.fillMaxWidth().navigationBarsPadding().imePadding()) {
+                    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        SurfaceTitle(p,params,Modifier.weight(1f))
                         if (key.slot == "command_tab") TextButton({ windows.sheets = windows.sheets - key }) { Text("收起") }
                         TextButton(close) { Text("关闭") }
                     }
-                    Slot(c,p,key.slot)
+                    HorizontalDivider(color = palette.hairline)
+                    Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        Slot(c,p,key.slot)
+                    }
                 }
             }
             if (key.slot in listOf("modal","command_tab")) {
@@ -215,9 +253,17 @@ internal fun MobilePlugins.Surfaces(
                     }
                     val bounds = if (width == androidx.compose.ui.unit.Dp.Infinity) Modifier.fillMaxSize()
                         else Modifier.padding(12.dp).widthIn(max = width).fillMaxHeight(.82f)
-                    Surface(bounds) { body() }
+                    Surface(bounds.statusBarsPadding()) { body(Modifier.fillMaxHeight()) }
                 }
-            } else ModalBottomSheet(close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) { body() }
+            } else ModalBottomSheet(
+                onDismissRequest = close,
+                modifier = Modifier.statusBarsPadding(),
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                containerColor = palette.surfaceBg,
+                contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+            ) {
+                body(Modifier.fillMaxHeight(.86f))
+            }
         }
     }
     if (connected) forms.firstOrNull()?.let { form ->
@@ -229,17 +275,25 @@ internal fun MobilePlugins.Surfaces(
 internal fun MobilePlugins.PluginHostScreen(p: PluginSummary, c: EndpointState, actions: PluginActions, menu: () -> Unit) {
     key(p.id) {
         Column(Modifier.fillMaxSize().imePadding()) {
-            TopAppBar(title = { Text(p.name,maxLines = 1) }, navigationIcon = {
-                IconButton(menu) { Text("☰") }
-            }, actions = {
-                if ("left_sidebar" in p.slots) IconButton({ windows.show(PluginSlot(p.id,"left_sidebar")) }) { Text("◧") }
-                HeaderActions(c.sessionState.plugins, actions)
-                if ("right_panel" in p.slots) IconButton({ windows.show(PluginSlot(p.id,"right_panel")) }) { Text("◨") }
-            }, windowInsets = WindowInsets(0,0,0,0))
-            if ("main_header" in p.slots) Box(Modifier.fillMaxWidth().heightIn(max = 64.dp)) {
-                Slot(c,p,"main_header")
+            val palette = TetherPalette
+            val left = "left_sidebar" in p.slots
+            val right = "right_panel" in p.slots
+            ConversationHeader(p.name, menu, c.sessionState.pendingCount) {
+                if (left) IconButton({ windows.show(PluginSlot(p.id,"left_sidebar")) }, Modifier.size(40.dp)) {
+                    PluginIcon("panel-left", palette.textPrimary, Modifier.size(19.dp), "打开左侧栏")
+                }
+                HeaderActions(c.sessionState.plugins, actions, directLimit = if (left && right) 1 else 2)
+                if (right) IconButton({ windows.show(PluginSlot(p.id,"right_panel")) }, Modifier.size(40.dp)) {
+                    PluginIcon("panel-right", palette.textPrimary, Modifier.size(19.dp), "打开右侧栏")
+                }
             }
-            Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp)) { Slot(c,p,"main_view") }
+            if ("main_header" in p.slots) {
+                Box(Modifier.fillMaxWidth().background(palette.surfaceBg).padding(horizontal = 12.dp, vertical = 6.dp)) {
+                    Slot(c,p,"main_header")
+                }
+                HorizontalDivider(color = palette.hairline)
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) { Slot(c,p,"main_view") }
         }
     }
 }
@@ -319,7 +373,8 @@ private fun MobilePlugins.Slot(c: EndpointState,p: PluginSummary,name: String) {
                 TextButton({ ui.drag = null }) { Text("取消") }
             }
             Column(if (scroll) Modifier.verticalScroll(rememberScrollState()) else Modifier) {
-                ui.Node(root)
+                val inset = name == "main_view" && root.nodes("children").none { it.str("kind") == "chat_composer" }
+                ui.Node(root, if (inset) Modifier.padding(10.dp) else Modifier)
             }
         }
     }
@@ -339,12 +394,10 @@ internal fun MobilePlugins.StatusItems(plugins: List<PluginSummary>, sessionId: 
         items.forEach { (p,item) ->
             val color = tone(item.str("tone","muted"))
             val action = item.str("action_id")
-            val icon = pluginGlyph(item.str("icon")).takeUnless { it == "◇" }
+            val icon = item.str("icon").takeIf { !tag || hasPluginIcon(it) }.orEmpty()
             val label = item.str("label")
-            val text = if (tag) icon ?: label else listOfNotNull(icon,label).joinToString(" ")
-            val shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp)
-            Text(text,Modifier.widthIn(max = if (tag) 86.dp else 180.dp)
-                .background(color.copy(alpha = .12f),shape)
+            Row(Modifier.widthIn(max = if (tag) 86.dp else 180.dp)
+                .clip(RoundedCornerShape(10.dp)).background(color.copy(alpha = .12f))
                 .semantics { contentDescription = item.str("tooltip",label) }
                 .clickable(enabled = action.isNotEmpty()) {
                     val popover = !tag && p.headers.any { it.str("mode") == "popover" && it.str("id") == action }
@@ -358,9 +411,12 @@ internal fun MobilePlugins.StatusItems(plugins: List<PluginSummary>, sessionId: 
                     }
                     dispatch(p.id,action,item["payload"],if (popover) "popover" else null,
                         if (tag) "session_tag" else "status_item")
-                }.padding(horizontal = 8.dp,vertical = 5.dp),
-                color = color,style = MaterialTheme.typography.labelSmall,maxLines = 1,
-                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                }.padding(horizontal = 7.dp, vertical = if (tag) 3.dp else 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (icon.isNotBlank()) PluginIcon(icon, color, Modifier.size(if (tag) 13.dp else 15.dp))
+                if (!tag || icon.isBlank()) Text(label, color = color, style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
     }
 }

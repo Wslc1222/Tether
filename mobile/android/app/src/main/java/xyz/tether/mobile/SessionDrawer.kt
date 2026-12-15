@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -264,16 +266,35 @@ internal fun SessionDrawer(
         LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp)) {
             val plugins = state.plugins.mapNotNull(pluginActions::drawerEntry)
             if (plugins.isNotEmpty()) item {
-                Text("插件", Modifier.padding(vertical = 8.dp), color = palette.textSecondary)
-                plugins.forEach { entry ->
-                    val p = entry.plugin
-                    androidx.compose.material3.TextButton({ onPlugin(entry) }, Modifier.fillMaxWidth(), enabled = connected) {
-                        Text(pluginGlyph(p.rail?.str("icon") ?: p.icon))
-                        Text(p.rail?.str("label", p.name) ?: p.name, Modifier.weight(1f).padding(start = 10.dp))
-                        PluginBadge(p.railBadge)
+                Text("插件", Modifier.padding(vertical = 6.dp), color = palette.textSecondary, style = MaterialTheme.typography.labelMedium)
+                Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    plugins.chunked(2).forEach { group ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for (entry in group) {
+                                val p = entry.plugin
+                                val source = p.rail ?: entry.action
+                                val shape = RoundedCornerShape(10.dp)
+                                Row(
+                                    Modifier.weight(1f).height(38.dp).clip(shape).background(palette.surfaceBg)
+                                        .border(1.dp, palette.hairline, shape)
+                                        .clickable(enabled = connected, role = Role.Button) { onPlugin(entry) }
+                                        .padding(horizontal = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    PluginIcon(source?.str("icon")?.ifBlank { null } ?: p.icon,
+                                        palette.textSecondary, Modifier.size(16.dp))
+                                    Text(source?.str("label").orEmpty().ifBlank { p.name }, Modifier.weight(1f),
+                                        style = MaterialTheme.typography.labelMedium, color = palette.textPrimary,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    PluginBadge(entry.action?.let { p.headerBadges.obj(it.str("id")) } ?: p.railBadge)
+                                }
+                            }
+                            if (group.size == 1) Spacer(Modifier.weight(1f))
+                        }
                     }
                 }
-                androidx.compose.material3.HorizontalDivider()
+                HorizontalDivider(color = palette.hairline)
             }
             if (searching) {
                 val busy = searchLoad?.loading == true || (searchPage == null && searchLoad?.error == null)

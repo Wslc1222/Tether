@@ -71,8 +71,11 @@ internal fun PluginUi.DiffEditor(n: JsonObject) {
         var split by remember(n.str("mode")) { mutableStateOf(n.str("mode") == "split") }
         var wrap by remember(n.flag("soft_wrap")) { mutableStateOf(n.flag("soft_wrap")) }
         Column(Modifier.fillMaxWidth().heightIn(max = LocalConfiguration.current.screenHeightDp.dp)) {
-            Text((if (dirty) "● " else "") + path,maxLines = 1,style = MaterialTheme.typography.labelMedium)
-            Row(Modifier.horizontalScroll(rememberScrollState())) {
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (dirty) StatusDot(TetherPalette.statusWarn)
+                Text(path, maxLines = 1, style = MaterialTheme.typography.labelMedium)
+            }
+            Row(Modifier.pluginHorizontalScroll()) {
                 if (!spec.flag("read_only")) {
                     TextButton({ document.editing = !document.editing }) { Text(if (document.editing) "预览" else "编辑") }
                     if (spec.containsKey("save_action_id")) Button({
@@ -106,7 +109,7 @@ internal fun PluginUi.DiffEditor(n: JsonObject) {
                                 val scroll = if (side == 0) left else right
                                 Box(Modifier.weight(1f).background(if (line.sign == ' ' || !visible) Color.Transparent else tint.copy(alpha=.13f))) {
                                     if (visible) Text("${line.sign} ${line.text}",
-                                        if (wrap) Modifier else Modifier.horizontalScroll(scroll),
+                                        if (wrap) Modifier else Modifier.pluginHorizontalScroll(scroll),
                                         color = tint,style = MaterialTheme.typography.bodySmall,fontFamily = FontFamily.Monospace)
                                 }
                             }
