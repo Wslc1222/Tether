@@ -3,9 +3,8 @@ use crate::{
     mcp::{McpNotifications, McpServer, McpServerOptions},
     set_status,
     tunnel::{self, TunnelProcess},
-    BrainAdapter, BrainConfig, BrainConfigField, BrainConfigFieldKind, BrainConfigValue,
-    BrainConnection, BrainConnectionState, BrainDescriptor, BrainError, BrainStatus,
-    BrainWebNotification, BrainWebPresentation,
+    BotAdapter, BotConfig, BotConfigField, BotConfigFieldKind, BotConfigValue, BotConnection,
+    BotConnectionState, BotDescriptor, BotError, BotStatus, BotWebNotification, BotWebPresentation,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -31,11 +30,11 @@ mod tests;
 
 const DOT_WEB_URL: &str = "https://chatgpt.com/dots/home";
 
-static DOT: LazyLock<BrainDescriptor> = LazyLock::new(|| BrainDescriptor {
+static DOT: LazyLock<BotDescriptor> = LazyLock::new(|| BotDescriptor {
     id: Cow::Borrowed("dot"),
     display_name: Cow::Borrowed("OpenAI Dot"),
     web_url: Some(Cow::Borrowed(DOT_WEB_URL)),
-    web_presentation: Some(BrainWebPresentation {
+    web_presentation: Some(BotWebPresentation {
         route_prefix: Some(Cow::Borrowed("/dots/")),
         excluded_routes: Cow::Borrowed(&[
             Cow::Borrowed("/login"),
@@ -52,7 +51,7 @@ static DOT: LazyLock<BrainDescriptor> = LazyLock::new(|| BrainDescriptor {
         flush_overlay: None,
         collapse_variable: Some(Cow::Borrowed("--app-shell-left-panel-width")),
     }),
-    web_notification: Some(BrainWebNotification {
+    web_notification: Some(BotWebNotification {
         busy_selectors: Cow::Borrowed(&[
             Cow::Borrowed("button[data-testid='stop-button']"),
             Cow::Borrowed("button[aria-label*='Stop' i]"),
@@ -81,42 +80,42 @@ static DOT: LazyLock<BrainDescriptor> = LazyLock::new(|| BrainDescriptor {
     fields: Cow::Borrowed(DOT_FIELDS.as_slice()),
 });
 
-static DOT_FIELDS: LazyLock<[BrainConfigField; 5]> = LazyLock::new(|| {
+static DOT_FIELDS: LazyLock<[BotConfigField; 5]> = LazyLock::new(|| {
     [
-        BrainConfigField {
+        BotConfigField {
             id: Cow::Borrowed("tunnel_id"),
             label: Cow::Borrowed("隧道 ID"),
-            kind: BrainConfigFieldKind::Text,
+            kind: BotConfigFieldKind::Text,
             secret: true,
             required: true,
             default: None,
         },
-        BrainConfigField {
+        BotConfigField {
             id: Cow::Borrowed("runtime_key"),
             label: Cow::Borrowed("隧道运行密钥"),
-            kind: BrainConfigFieldKind::Text,
+            kind: BotConfigFieldKind::Text,
             secret: true,
             required: true,
             default: None,
         },
-        BrainConfigField {
+        BotConfigField {
             id: Cow::Borrowed("local_port"),
             label: Cow::Borrowed("本地 MCP 端口（0 为自动）"),
-            kind: BrainConfigFieldKind::Port,
+            kind: BotConfigFieldKind::Port,
             secret: false,
             required: false,
-            default: Some(BrainConfigValue::Port(0)),
+            default: Some(BotConfigValue::Port(0)),
         },
-        BrainConfigField {
+        BotConfigField {
             id: Cow::Borrowed("bearer_token"),
             label: Cow::Borrowed("本地 MCP Bearer Token"),
-            kind: BrainConfigFieldKind::Text,
+            kind: BotConfigFieldKind::Text,
             secret: true,
             required: false,
             default: None,
         },
-        BrainConfigField {
-            default: Some(BrainConfigValue::Text(DOT_WEB_URL.into())),
+        BotConfigField {
+            default: Some(BotConfigValue::Text(DOT_WEB_URL.into())),
             ..WEB_URL_FIELD
         },
     ]
@@ -127,15 +126,15 @@ const RETRY_DELAY: Duration = Duration::from_millis(500);
 const PROBE_INTERVAL: Duration = Duration::from_secs(2);
 const CONNECTED_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 
-pub struct DotBrainAdapter {
+pub struct DotBotAdapter {
     runtime: Arc<TetherRuntime>,
     binary: PathBuf,
-    status: watch::Sender<BrainStatus>,
+    status: watch::Sender<BotStatus>,
     notifications: McpNotifications,
-    connection: Mutex<Option<BrainConnection>>,
+    connection: Mutex<Option<BotConnection>>,
 }
 
-impl DotBrainAdapter {
+impl DotBotAdapter {
     pub fn new(runtime: Arc<TetherRuntime>) -> Self {
         let binary = [
             "/opt/homebrew/bin/tunnel-client",
@@ -152,10 +151,10 @@ impl DotBrainAdapter {
         Self {
             runtime,
             binary: binary.into(),
-            status: watch::channel(BrainStatus {
-                brain_id: DOT.id.as_ref().into(),
+            status: watch::channel(BotStatus {
+                bot_id: DOT.id.as_ref().into(),
                 display_name: DOT.display_name.as_ref().into(),
-                state: BrainConnectionState::Disconnected,
+                state: BotConnectionState::Disconnected,
                 detail: None,
             })
             .0,
@@ -166,16 +165,16 @@ impl DotBrainAdapter {
 }
 
 #[async_trait]
-impl BrainAdapter for DotBrainAdapter {
-    fn descriptor(&self) -> &BrainDescriptor {
+impl BotAdapter for DotBotAdapter {
+    fn descriptor(&self) -> &BotDescriptor {
         &DOT
     }
 
-    fn subscribe_status(&self) -> watch::Receiver<BrainStatus> {
+    fn subscribe_status(&self) -> watch::Receiver<BotStatus> {
         self.status.subscribe()
     }
 
-    async fn connect(self: Arc<Self>, config: BrainConfig) -> Result<(), BrainError> {
+    async fn connect(self: Arc<Self>, config: BotConfig) -> Result<(), BotError> {
         let mut connection = self.connection.lock().await;
         if connection
             .as_ref()
@@ -183,7 +182,7 @@ impl BrainAdapter for DotBrainAdapter {
         {
             return Ok(());
         }
-        let result: Result<BrainConnection, BrainError> = async {
+        let result: Result<BotConnection, BotError> = async {
             let tunnel_id = config
                 .secret("tunnel_id")
                 .filter(|id| {
@@ -195,14 +194,12 @@ impl BrainAdapter for DotBrainAdapter {
                     })
                 })
                 .ok_or_else(|| {
-                    BrainError::InvalidConfig(
-                        "隧道 ID 应为 tunnel_ 加 32 位小写十六进制字符".into(),
-                    )
+                    BotError::InvalidConfig("隧道 ID 应为 tunnel_ 加 32 位小写十六进制字符".into())
                 })?;
             let runtime_key = config
                 .secret("runtime_key")
                 .filter(|key| !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()))
-                .ok_or_else(|| BrainError::InvalidConfig("隧道运行密钥格式不正确".into()))?;
+                .ok_or_else(|| BotError::InvalidConfig("隧道运行密钥格式不正确".into()))?;
             let directory = tempfile::Builder::new()
                 .prefix("tether-dot-")
                 .tempdir()
@@ -214,10 +211,8 @@ impl BrainAdapter for DotBrainAdapter {
                 .map_err(tunnel_io)?;
 
             let adapter = Arc::downgrade(&self);
-            let mut options = McpServerOptions::new(
-                DOT.id.as_ref(),
-                config.port("local_port").unwrap_or(0),
-            );
+            let mut options =
+                McpServerOptions::new(DOT.id.as_ref(), config.port("local_port").unwrap_or(0));
             options.bearer_token = config.secret("bearer_token").map(str::to_owned);
             options.notifications = self.notifications.clone();
             options.on_event = Some(Arc::new(move |event| {
@@ -229,7 +224,7 @@ impl BrainAdapter for DotBrainAdapter {
             let mcp = McpServer::start(self.runtime.clone(), options).await?;
             set_status(
                 &self.status,
-                BrainConnectionState::LocalReady,
+                BotConnectionState::LocalReady,
                 Some(format!(
                     "本地 MCP 已监听 {}，正在启动隧道",
                     mcp.local_addr()
@@ -250,7 +245,7 @@ impl BrainAdapter for DotBrainAdapter {
             };
             let stop = CancellationToken::new();
             let task = tokio::spawn(tunnel.supervise(mcp, stop.clone(), self.status.clone()));
-            Ok(BrainConnection { stop, task })
+            Ok(BotConnection { stop, task })
         }
         .await;
         match result {
@@ -261,7 +256,7 @@ impl BrainAdapter for DotBrainAdapter {
             Err(error) => {
                 set_status(
                     &self.status,
-                    BrainConnectionState::Error,
+                    BotConnectionState::Error,
                     Some(error.to_string()),
                 );
                 Err(error)
@@ -269,14 +264,14 @@ impl BrainAdapter for DotBrainAdapter {
         }
     }
 
-    async fn disconnect(&self) -> Result<(), BrainError> {
+    async fn disconnect(&self) -> Result<(), BotError> {
         let mut connection = self.connection.lock().await;
-        let result = BrainConnection::disconnect(&mut connection).await;
-        set_status(&self.status, BrainConnectionState::Disconnected, None);
+        let result = BotConnection::disconnect(&mut connection).await;
+        set_status(&self.status, BotConnectionState::Disconnected, None);
         result
     }
 
-    fn push_event(&self, event: &SessionEvent) -> Result<(), BrainError> {
+    fn push_event(&self, event: &SessionEvent) -> Result<(), BotError> {
         self.notifications.publish(event);
         Ok(())
     }
@@ -298,8 +293,8 @@ impl Tunnel {
         self,
         mcp: McpServer,
         stop: CancellationToken,
-        status: watch::Sender<BrainStatus>,
-    ) -> Result<(), BrainError> {
+        status: watch::Sender<BotStatus>,
+    ) -> Result<(), BotError> {
         for attempt in 0..=MAX_RETRIES {
             let failure = match self.run_once(&stop, &status).await {
                 Some(failure) => failure,
@@ -308,7 +303,7 @@ impl Tunnel {
             if attempt == MAX_RETRIES {
                 set_status(
                     &status,
-                    BrainConnectionState::Error,
+                    BotConnectionState::Error,
                     Some(format!("{failure}，已用尽 {MAX_RETRIES} 次自动重连")),
                 );
                 break;
@@ -316,7 +311,7 @@ impl Tunnel {
             let delay = RETRY_DELAY * (1 << attempt);
             set_status(
                 &status,
-                BrainConnectionState::LocalReady,
+                BotConnectionState::LocalReady,
                 Some(format!(
                     "{failure}，{:.1} 秒后重连（{}/{MAX_RETRIES}）",
                     delay.as_secs_f64(),
@@ -335,7 +330,7 @@ impl Tunnel {
     async fn run_once(
         &self,
         stop: &CancellationToken,
-        status: &watch::Sender<BrainStatus>,
+        status: &watch::Sender<BotStatus>,
     ) -> Option<String> {
         match tokio::fs::remove_file(&self.health_path).await {
             Ok(()) => {}
@@ -398,7 +393,7 @@ impl Tunnel {
                         && health.control_plane_poll.is_some_and(|poll| poll.ok) =>
                 {
                     (
-                        BrainConnectionState::Connected,
+                        BotConnectionState::Connected,
                         format!("已连接控制面 · 隧道面板 http://{address}/ui"),
                     )
                 }
@@ -407,17 +402,17 @@ impl Tunnel {
                         && health.readyz.is_some_and(|check| check.ok) =>
                 {
                     (
-                        BrainConnectionState::LocalReady,
+                        BotConnectionState::LocalReady,
                         "等待 OpenAI 控制面成功轮询".into(),
                     )
                 }
                 _ => (
-                    BrainConnectionState::LocalReady,
+                    BotConnectionState::LocalReady,
                     "等待 tunnel-client 就绪".into(),
                 ),
             };
             next_probe = started_at
-                + if state == BrainConnectionState::Connected {
+                + if state == BotConnectionState::Connected {
                     CONNECTED_PROBE_INTERVAL
                 } else {
                     PROBE_INTERVAL
@@ -485,6 +480,6 @@ async fn probe_health(
     Some((serde_json::from_slice(&output.stdout).ok()?, address))
 }
 
-fn tunnel_io(error: io::Error) -> BrainError {
-    BrainError::ConnectionFailed(format!("隧道运行目录不可用（{error}）"))
+fn tunnel_io(error: io::Error) -> BotError {
+    BotError::ConnectionFailed(format!("隧道运行目录不可用（{error}）"))
 }

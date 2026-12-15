@@ -117,7 +117,7 @@ CREATE TABLE IF NOT EXISTS group_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     group_id TEXT NOT NULL REFERENCES groups(id),
     relay_run_id TEXT REFERENCES relay_runs(id),
-    sender_type TEXT NOT NULL CHECK(sender_type IN ('user', 'member', 'brain', 'system')),
+    sender_type TEXT NOT NULL CHECK(sender_type IN ('user', 'member', 'bot', 'system')),
     sender_id TEXT,
     sender_name TEXT NOT NULL,
     content TEXT NOT NULL,
@@ -273,8 +273,9 @@ class Store:
         self.connection.execute("PRAGMA busy_timeout = 5000")
         self.connection.execute("PRAGMA journal_mode = WAL")
         self.connection.execute("PRAGMA synchronous = NORMAL")
-        self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.executescript(SCHEMA)
+        self._migrate_bot_messages()
+        self.connection.execute("PRAGMA foreign_keys = ON")
         for table, column, column_type in (
             ("group_messages", "thinking_level", "TEXT"),
             ("group_messages", "instance_slot", "INTEGER"),
@@ -321,6 +322,43 @@ class Store:
         self._message_deltas: dict[int, list[str]] = {}
         self._migrate_topics()
         self._refresh_session_bindings()
+
+    def _migrate_bot_messages(self) -> None:
+        db = self.connection
+        ddl = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='group_messages'").fetchone()[0]
+        if "'brain'" not in ddl:
+            return
+        # 回复与接力记录均引用消息 ID。先复制再换表，提交前校验所有引用。
+        db.execute("PRAGMA foreign_keys = OFF")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            old_seq = db.execute(
+                "SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name='group_messages'"
+            ).fetchone()[0]
+            objects = db.execute(
+                """SELECT sql FROM sqlite_master WHERE tbl_name='group_messages'
+                   AND type IN ('index','trigger') AND sql IS NOT NULL"""
+            ).fetchall()
+            definition = ddl[ddl.index("("):].replace("'brain'", "'bot'")
+            db.execute(f"CREATE TABLE group_messages_new {definition}")
+            columns = [
+                "CASE sender_type WHEN 'brain' THEN 'bot' ELSE sender_type END"
+                if name == "sender_type" else '"' + name.replace('"', '""') + '"'
+                for (name,) in db.execute("SELECT name FROM pragma_table_info('group_messages') ORDER BY cid")
+            ]
+            db.execute(f"INSERT INTO group_messages_new SELECT {', '.join(columns)} FROM group_messages")
+            db.execute("DROP TABLE group_messages")
+            db.execute("ALTER TABLE group_messages_new RENAME TO group_messages")
+            # 复制现存行不会带上已删除消息的最高 ID，空表也可能没有序列记录。
+            db.execute("DELETE FROM sqlite_sequence WHERE name='group_messages'")
+            db.execute(
+                """INSERT INTO sqlite_sequence(name, seq)
+                   SELECT 'group_messages', max(?, coalesce(max(id), 0)) FROM group_messages""", (old_seq,)
+            )
+            for (sql,) in objects:
+                db.execute(sql)
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise sqlite3.IntegrityError("迁移群聊消息后存在无效外键")
 
     def close(self) -> None:
         self.flush_message_deltas()
@@ -1005,7 +1043,7 @@ class Store:
                      reply_to_msg_id, request_id, session_id, status, tool_hint, thinking_level, instance_slot,
                      directed_name, directed_start, ts, ts),
                 )
-                if sender_type in {"user", "brain"}:
+                if sender_type in {"user", "bot"}:
                     title = self._title_from_message(content, mentions) if derive_title else ""
                     self.connection.execute(
                         """UPDATE group_topics SET title = coalesce(nullif(?, ''), title), title_auto = 0

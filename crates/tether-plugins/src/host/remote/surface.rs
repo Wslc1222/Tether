@@ -214,7 +214,8 @@ impl RpcDispatcher {
         }
         let p: Navigate = parse(params)?;
         let (view, plugin_id) = match p.view.as_str() {
-            "command" | "plugins" | "settings" | "brain_web" => (p.view, None),
+            "brain_web" => ("bot_web".to_owned(), None),
+            "command" | "plugins" | "settings" | "bot_web" => (p.view, None),
             view => {
                 let id = if view == "plugin" {
                     p.plugin_id.as_deref().unwrap_or(&self.manifest.id)
@@ -287,7 +288,7 @@ impl RpcDispatcher {
                         | SettingKind::Textarea
                         | SettingKind::Runner
                         | SettingKind::Workspace
-                        | SettingKind::Brain => value.is_string(),
+                        | SettingKind::Bot => value.is_string(),
                     };
                     if !valid {
                         return Err(RpcError::invalid_params(format!(

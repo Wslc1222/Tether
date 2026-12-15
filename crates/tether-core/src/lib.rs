@@ -1,8 +1,8 @@
 //! Tether 纯内核：统一会话模型、工作区策略、事件流与可插拔 CLI 执行器契约。
 //!
-//! 约束：零 UI、特定云端大脑与 HTTP 框架依赖。
+//! 约束：零 UI、特定云端 Bot 与 HTTP 框架依赖。
 
-pub mod brain_tools;
+pub mod bot_tools;
 pub mod bus;
 pub mod event;
 mod process;
@@ -30,7 +30,7 @@ pub use runtime::{
     TetherRuntime, TitleGenerationConfig, TitleGenerationMessage, TitleGenerationRequest,
 };
 pub use session::{
-    is_brain_prompt_sender, is_local_prompt_sender, Session, SessionChange, SessionChangeKind,
+    is_bot_prompt_sender, is_local_prompt_sender, Session, SessionChange, SessionChangeKind,
     SessionChangesPage, SessionOrigin, SessionStatus,
 };
 pub use storage::{SqliteStore, StoreError};

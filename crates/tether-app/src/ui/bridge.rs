@@ -18,15 +18,13 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tether_brains::{
-    BrainConfigField, BrainConnectionState, BrainDescriptor, BrainManager, BrainStatus,
-};
+use tether_bots::{BotConfigField, BotConnectionState, BotDescriptor, BotManager, BotStatus};
 use tether_core::TetherRuntime;
 use tokio::sync::oneshot;
 
 use self::{
     form::{FieldChange, SavedFieldValue},
-    worker::{BrainWorker, BridgeUpdate, ConnectionAction},
+    worker::{BotWorker, BridgeUpdate, ConnectionAction},
 };
 use crate::icons::AppIcon;
 
@@ -35,41 +33,41 @@ use super::{
 };
 
 pub(super) struct BridgeStartup {
-    worker: BrainWorker,
+    worker: BotWorker,
     updates: Receiver<BridgeUpdate>,
     stopped: oneshot::Receiver<()>,
 }
 
 #[derive(Default)]
 pub(super) struct BridgeState {
-    worker: Option<BrainWorker>,
-    cards: Vec<BrainCard>,
+    worker: Option<BotWorker>,
+    cards: Vec<BotCard>,
     selected: Option<String>,
     advanced: bool,
     pub(super) error: Option<SharedString>,
 }
 
-struct BrainCard {
-    descriptor: BrainDescriptor,
-    status: BrainStatus,
+struct BotCard {
+    descriptor: BotDescriptor,
+    status: BotStatus,
     fields: Option<Vec<FormField>>,
     operation: Option<Operation>,
     problem: Option<SharedString>,
 }
 
 struct FormField {
-    descriptor: BrainConfigField,
+    descriptor: BotConfigField,
     saved: SavedFieldValue,
     input: Entity<InputState>,
 }
 
-pub(super) fn connection_appearance(state: BrainConnectionState, cx: &App) -> (&'static str, Hsla) {
+pub(super) fn connection_appearance(state: BotConnectionState, cx: &App) -> (&'static str, Hsla) {
     let theme = cx.theme();
     match state {
-        BrainConnectionState::Disconnected => ("未连接", theme.muted_foreground.opacity(0.65)),
-        BrainConnectionState::LocalReady => ("本地就绪", theme.info),
-        BrainConnectionState::Connected => ("已连接", Palette::current(cx).status_ok),
-        BrainConnectionState::Error => ("连接异常", theme.danger),
+        BotConnectionState::Disconnected => ("未连接", theme.muted_foreground.opacity(0.65)),
+        BotConnectionState::LocalReady => ("本地就绪", theme.info),
+        BotConnectionState::Connected => ("已连接", Palette::current(cx).status_ok),
+        BotConnectionState::Error => ("连接异常", theme.danger),
     }
 }
 
@@ -82,19 +80,19 @@ enum Operation {
 }
 
 impl BridgeStartup {
-    pub(super) fn manager(&self) -> Arc<BrainManager> {
+    pub(super) fn manager(&self) -> Arc<BotManager> {
         self.worker.manager.clone()
     }
 }
 
 impl BridgeState {
     pub(super) fn open(runtime: Arc<TetherRuntime>) -> Result<BridgeStartup, SharedString> {
-        let manager = BrainManager::open_default(runtime)
-            .map_err(|error| SharedString::from(format!("打开大脑配置失败：{error}")))?;
-        BrainWorker::start(manager).map_err(|error| format!("启动大脑桥接后台失败：{error}").into())
+        let manager = BotManager::open_default(runtime)
+            .map_err(|error| SharedString::from(format!("打开 Bot 配置失败：{error}")))?;
+        BotWorker::start(manager).map_err(|error| format!("启动 Bot 桥接后台失败：{error}").into())
     }
 
-    pub(super) fn manager(&self) -> Option<&BrainManager> {
+    pub(super) fn manager(&self) -> Option<&BotManager> {
         self.worker.as_ref().map(|worker| worker.manager.as_ref())
     }
 
@@ -106,16 +104,16 @@ impl BridgeState {
     }
 
     #[cfg(test)]
-    pub(super) fn with_test_brains(descriptors: &[&BrainDescriptor]) -> Self {
+    pub(super) fn with_test_bots(descriptors: &[&BotDescriptor]) -> Self {
         Self {
             cards: descriptors
                 .iter()
-                .map(|&descriptor| BrainCard {
+                .map(|&descriptor| BotCard {
                     descriptor: descriptor.clone(),
-                    status: BrainStatus {
-                        brain_id: descriptor.id.to_string(),
+                    status: BotStatus {
+                        bot_id: descriptor.id.to_string(),
                         display_name: descriptor.display_name.to_string(),
-                        state: BrainConnectionState::Disconnected,
+                        state: BotConnectionState::Disconnected,
                         detail: None,
                     },
                     fields: None,
@@ -128,9 +126,9 @@ impl BridgeState {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    pub(super) fn web_brains(
+    pub(super) fn web_bots(
         &self,
-    ) -> impl Iterator<Item = (BrainDescriptor, BrainConnectionState)> + '_ {
+    ) -> impl Iterator<Item = (BotDescriptor, BotConnectionState)> + '_ {
         self.cards
             .iter()
             .filter(|card| card.descriptor.web_url.is_some())
@@ -151,7 +149,7 @@ impl BridgeState {
             {
                 card.status = status;
             } else {
-                self.cards.push(BrainCard {
+                self.cards.push(BotCard {
                     descriptor,
                     status,
                     fields: None,
@@ -162,14 +160,14 @@ impl BridgeState {
         }
     }
 
-    fn card_mut(&mut self, id: &str) -> &mut BrainCard {
+    fn card_mut(&mut self, id: &str) -> &mut BotCard {
         self.cards
             .iter_mut()
             .find(|card| card.descriptor.id == id)
-            .expect("已注册的大脑应有对应卡片")
+            .expect("已注册的 Bot 应有对应卡片")
     }
 
-    fn selected_card(&self) -> Option<&BrainCard> {
+    fn selected_card(&self) -> Option<&BotCard> {
         self.cards
             .iter()
             .find(|card| self.selected.as_deref() == Some(card.descriptor.id.as_ref()))
@@ -212,15 +210,15 @@ impl TetherWindow {
                                     .bridge
                                     .cards
                                     .iter()
-                                    .any(|card| card.descriptor.id == status.brain_id)
+                                    .any(|card| card.descriptor.id == status.bot_id)
                                 {
                                     view.bridge.sync_descriptors();
                                 }
-                                let card = view.bridge.card_mut(&status.brain_id);
+                                let card = view.bridge.card_mut(&status.bot_id);
                                 card.status = status;
                             }
                             BridgeUpdate::Finished(status, action, result) => {
-                                let card = view.bridge.card_mut(&status.brain_id);
+                                let card = view.bridge.card_mut(&status.bot_id);
                                 if card.operation == Some(Operation::Connection(action)) {
                                     card.operation = None;
                                     card.problem = None;
@@ -228,27 +226,27 @@ impl TetherWindow {
                                 card.status = status;
                                 if let Err(error) = result {
                                     if action != ConnectionAction::Disconnect
-                                        && card.status.state == BrainConnectionState::Disconnected
+                                        && card.status.state == BotConnectionState::Disconnected
                                     {
-                                        card.status.state = BrainConnectionState::Error;
+                                        card.status.state = BotConnectionState::Error;
                                     }
                                     let message = error.to_string();
                                     if card.status.detail.as_deref() != Some(&message) {
                                         card.problem = Some(message.into());
                                     }
                                     let label = if action == ConnectionAction::Disconnect {
-                                        "断开大脑失败"
+                                        "断开 Bot 失败"
                                     } else {
-                                        "连接大脑失败"
+                                        "连接 Bot 失败"
                                     };
                                     view.toast(ToastKind::Warning, label, cx);
                                 } else if action != ConnectionAction::Reconnect {
                                     let label = if action == ConnectionAction::Disconnect {
-                                        "已断开大脑桥接"
-                                    } else if card.status.state == BrainConnectionState::Connected {
-                                        "大脑桥接已连接"
+                                        "已断开 Bot 桥接"
+                                    } else if card.status.state == BotConnectionState::Connected {
+                                        "Bot 桥接已连接"
                                     } else {
-                                        "大脑桥接已启动"
+                                        "Bot 桥接已启动"
                                     };
                                     view.toast(ToastKind::Success, label, cx);
                                 }
@@ -356,8 +354,8 @@ impl TetherWindow {
         {
             let card = self.bridge.card_mut(id);
             card.operation = None;
-            card.problem = Some("大脑桥接后台已停止".into());
-            self.toast(ToastKind::Warning, "大脑桥接后台已停止", cx);
+            card.problem = Some("Bot 桥接后台已停止".into());
+            self.toast(ToastKind::Warning, "Bot 桥接后台已停止", cx);
         }
         cx.notify();
     }
@@ -365,7 +363,7 @@ impl TetherWindow {
     fn write_bridge_config(
         &mut self,
         id: &str,
-        clear: Option<&BrainConfigField>,
+        clear: Option<&BotConfigField>,
         connect: bool,
         window: &Window,
         cx: &mut Context<Self>,
@@ -387,7 +385,7 @@ impl TetherWindow {
                     Ok(change) => changes.extend(change),
                     Err(error) => {
                         card.problem = Some(error.into());
-                        self.toast(ToastKind::Warning, "请检查大脑配置", cx);
+                        self.toast(ToastKind::Warning, "请检查 Bot 配置", cx);
                         return;
                     }
                 }
@@ -421,7 +419,7 @@ impl TetherWindow {
             let result = changes.into_iter().try_for_each(|change| {
                 let field_id = change.field.id.clone();
                 applied.push((field_id, change.save(&manager, &save_id)?));
-                Ok::<_, tether_brains::BrainError>(())
+                Ok::<_, tether_bots::BotError>(())
             });
             (applied, result)
         });
@@ -447,7 +445,7 @@ impl TetherWindow {
                         view.set_bridge_connection(&id, ConnectionAction::Connect, cx)
                     }
                     Ok(()) if clearing => view.toast(ToastKind::Success, "已清除密钥", cx),
-                    Ok(()) => view.toast(ToastKind::Success, "已保存大脑配置", cx),
+                    Ok(()) => view.toast(ToastKind::Success, "已保存 Bot 配置", cx),
                     Err(error) => {
                         card.problem = Some(error.to_string().into());
                         let label = if clearing {
@@ -471,35 +469,35 @@ impl TetherWindow {
         {
             Some((error.clone(), cx.theme().danger))
         } else if self.bridge.worker.is_none() {
-            Some(("正在启动大脑桥接…".into(), palette.text_secondary))
+            Some(("正在启动 Bot 桥接…".into(), palette.text_secondary))
         } else if selected.is_none() {
-            Some(("尚未注册大脑".into(), palette.text_secondary))
+            Some(("尚未注册 Bot".into(), palette.text_secondary))
         } else {
             None
         };
         settings_card(palette)
             .w_full()
-            .child(Label::new("大脑桥接").text_size(px(20.)).font_semibold())
+            .child(Label::new("Bot 桥接").text_size(px(20.)).font_semibold())
             .children(
                 notice.map(|(message, color)| Label::new(message).text_sm().text_color(color)),
             )
             .children(selected.map(|card| self.bridge_card(card, cx)))
     }
 
-    fn bridge_card(&self, card: &BrainCard, cx: &Context<Self>) -> Stateful<Div> {
+    fn bridge_card(&self, card: &BotCard, cx: &Context<Self>) -> Stateful<Div> {
         let palette = Palette::current(cx);
         let id = card.descriptor.id.to_string();
         let (status, color) = connection_appearance(card.status.state, cx);
         let can_disconnect = matches!(
             card.status.state,
-            BrainConnectionState::Connected | BrainConnectionState::LocalReady
+            BotConnectionState::Connected | BotConnectionState::LocalReady
         ) || self
             .bridge
             .manager()
             .is_some_and(|manager| manager.auto_connect(&id));
         let busy = card.operation.is_some();
         let display_name = card.descriptor.display_name.to_string();
-        let brains: Vec<_> = self
+        let bots: Vec<_> = self
             .bridge
             .cards
             .iter()
@@ -535,12 +533,12 @@ impl TetherWindow {
                             .justify_between()
                             .gap_2()
                             .child(
-                                Label::new("大脑")
+                                Label::new("Bot")
                                     .text_sm()
                                     .text_color(palette.text_secondary),
                             )
                             .when(
-                                card.status.state != BrainConnectionState::Disconnected,
+                                card.status.state != BotConnectionState::Disconnected,
                                 |el| {
                                     el.child(
                                         h_flex().gap_1p5().child(status_dot(color)).child(
@@ -553,13 +551,13 @@ impl TetherWindow {
                             ),
                     )
                     .child(
-                        Button::new("brain-picker")
+                        Button::new("bot-picker")
                             .outline()
                             .w_full()
                             .h(px(36.))
                             .bg(palette.soft_bg)
                             .border_color(palette.hairline)
-                            .accessibility_label(format!("大脑，{display_name}"))
+                            .accessibility_label(format!("Bot，{display_name}"))
                             .child(
                                 h_flex()
                                     .w_full()
@@ -573,11 +571,11 @@ impl TetherWindow {
                                     ),
                             )
                             .dropdown_menu(move |menu, _, _| {
-                                brains.iter().fold(menu.min_w(px(180.)), |menu, brain| {
+                                bots.iter().fold(menu.min_w(px(180.)), |menu, bot| {
                                     let view = view.clone();
-                                    let target = brain.id.to_string();
+                                    let target = bot.id.to_string();
                                     menu.item(
-                                        PopupMenuItem::new(brain.display_name.to_string())
+                                        PopupMenuItem::new(bot.display_name.to_string())
                                             .when(picker_id == target, |item| {
                                                 item.icon(Icon::new(AppIcon::Check))
                                             })
@@ -689,9 +687,9 @@ impl TetherWindow {
 
     fn bridge_field(
         &self,
-        card: &BrainCard,
+        card: &BotCard,
         field: &FormField,
-        saved_secrets: Option<&[BrainConfigField]>,
+        saved_secrets: Option<&[BotConfigField]>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let palette = Palette::current(cx);

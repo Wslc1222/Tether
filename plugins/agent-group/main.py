@@ -81,7 +81,7 @@ class AgentGroupPlugin:
         self.view_context = None
         self.context_dirty = False
         self.popover_visible = False
-        self.brains = {}
+        self.bots = {}
         self.active_workspace_id = None
         self.visible = False
         self.slot_visibility = {}
@@ -164,12 +164,12 @@ class AgentGroupPlugin:
                 self.dirty_unread_sessions.setdefault(topic_id, {})[sid] = None
         self.update_app(params.get("app", {}))
 
-        def on_brains(ok, result, _error):
+        def on_bots(ok, result, _error):
             if ok:
-                self.brains = {brain["id"]: brain["display_name"] for brain in result["brains"]}
+                self.bots = {bot["id"]: bot["display_name"] for bot in result["bots"]}
             mcp.register_tools(self)
 
-        self.rpc("brains.list", {}, on_brains)
+        self.rpc("bots.list", {}, on_bots)
         mcp.register_resources(self)
         self.orchestrator.initialize()
         self.sync_session_tags()

@@ -67,8 +67,8 @@ data class SessionState(
     val searchPages: Map<SessionPageKey, LoadedSessions> = emptyMap(),
     val runners: List<RunnerInfo> = emptyList(),
     val accounts: List<RunnerAccountInfo> = emptyList(),
-    val brains: List<BrainDescriptor> = emptyList(),
-    val brainStatuses: List<BrainStatus> = emptyList(),
+    val bots: List<BotDescriptor> = emptyList(),
+    val botStatuses: List<BotStatus> = emptyList(),
     val approvals: Map<String, PendingApproval> = emptyMap(),
     val questions: Map<String, PendingUserQuestion> = emptyMap(),
     val usages: Map<String, SessionUsage> = emptyMap(),
@@ -118,10 +118,10 @@ data class SessionState(
     internal fun localSessionPage(workspaceId: String?, filter: SessionFilter, query: String?, offset: Int, limit: Int): SessionPage {
         val pending = pendingSessionIds
         val workspaceNames = workspaces.associate { it.id to it.name }
-        val brainNames = brains.associate { it.id to it.displayName }
+        val botNames = bots.associate { it.id to it.displayName }
         val matches = sessions.values.asSequence().filter {
             (workspaceId == null || it.workspaceId == workspaceId) && filter.matches(it, pending) &&
-                (query.isNullOrBlank() || listOfNotNull(it.title, it.runnerId, it.model, workspaceNames[it.workspaceId], brainNames[it.origin.brainId])
+                (query.isNullOrBlank() || listOfNotNull(it.title, it.runnerId, it.model, workspaceNames[it.workspaceId], botNames[it.origin.botId])
                     .any { field -> field.contains(query, ignoreCase = true) })
         }.sortedWith(drawerSessionOrder(pending)).toList()
         val entries = matches.drop(offset).take(limit.coerceIn(1, MAX_SESSION_PAGE_SIZE))
@@ -150,8 +150,8 @@ object SessionReducer {
             workspaceActivity = snapshot.workspaceActivity,
             runners = snapshot.runners,
             accounts = snapshot.accounts,
-            brains = snapshot.brains,
-            brainStatuses = snapshot.brainStatuses,
+            bots = snapshot.bots,
+            botStatuses = snapshot.botStatuses,
             approvals = snapshot.pendingApprovals.associateBy(PendingApproval::sessionId),
             questions = snapshot.pendingQuestions.associateBy(PendingUserQuestion::sessionId),
             usages = sessions.values.mapNotNull { session -> session.usage?.let { session.id to it } }.toMap() + snapshot.usages,
@@ -311,7 +311,7 @@ object SessionReducer {
                 questions = if (event.question == null) current.questions - event.sessionId
                 else current.questions + (event.sessionId to event.question),
             )
-            is BrainStatusChanged -> current.copy(brainStatuses = current.brainStatuses.upsert(event.status, BrainStatus::brainId))
+            is BotStatusChanged -> current.copy(botStatuses = current.botStatuses.upsert(event.status, BotStatus::botId))
             is PluginEvent -> current.pluginEvent(frame.event, event)
             EventPayload.Ignored -> current
         }

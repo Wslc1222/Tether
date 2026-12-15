@@ -9,7 +9,7 @@ use std::{
     fs, io,
     path::{Component, Path, PathBuf},
 };
-use tether_core::brain_tools::ToolTarget;
+use tether_core::bot_tools::ToolTarget;
 use tether_core::{RunnerSlashCommand, ServiceTierOption};
 use thiserror::Error;
 
@@ -21,7 +21,7 @@ pub struct PluginManifest {
     pub id: String,
     pub name: String,
     pub version: String,
-    /// 可选启动命令；纯声明网页大脑或纯前端 WebView 插件可省略。
+    /// 可选启动命令；纯声明网页 Bot 或纯前端 WebView 插件可省略。
     pub entry: Option<String>,
     #[serde(default)]
     pub remote_surface: bool,
@@ -31,7 +31,7 @@ pub struct PluginManifest {
     pub icon: Option<String>,
     #[serde(default)]
     pub activation: ActivationMode,
-    /// 省资源的事件订阅主题列表（如 sessions / usage / accounts / session_events / brains / *）。
+    /// 省资源的事件订阅主题列表（如 sessions / usage / accounts / session_events / bots / *）。
     #[serde(default)]
     pub subscribe: Vec<String>,
     #[serde(default)]
@@ -51,8 +51,8 @@ pub struct PluginManifest {
     pub mcp: Option<PluginMcp>,
     #[serde(default)]
     pub runners: Vec<PluginRunnerSpec>,
-    #[serde(default)]
-    pub brains: Vec<PluginBrainSpec>,
+    #[serde(default, alias = "brains")]
+    pub bots: Vec<PluginBotSpec>,
     #[serde(default)]
     pub settings: Vec<SettingFieldSpec>,
 }
@@ -215,7 +215,7 @@ pub struct PluginMcp {
 }
 
 fn default_mcp_targets() -> Vec<ToolTarget> {
-    vec![ToolTarget::Brains, ToolTarget::Runners]
+    vec![ToolTarget::Bots, ToolTarget::Runners]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,10 +250,10 @@ pub struct PluginRunnerSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PluginBrainFieldSpec {
+pub struct PluginBotFieldSpec {
     pub id: String,
     pub label: String,
-    #[serde(default = "default_brain_field_kind")]
+    #[serde(default = "default_bot_field_kind")]
     pub kind: String,
     #[serde(default)]
     pub secret: bool,
@@ -262,13 +262,13 @@ pub struct PluginBrainFieldSpec {
     pub default: Option<String>,
 }
 
-fn default_brain_field_kind() -> String {
+fn default_bot_field_kind() -> String {
     "text".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PluginBrainWebPresentation {
+pub struct PluginBotWebPresentation {
     pub route_prefix: Option<String>,
     #[serde(default)]
     pub excluded_routes: Vec<String>,
@@ -282,7 +282,7 @@ pub struct PluginBrainWebPresentation {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PluginBrainWebNotification {
+pub struct PluginBotWebNotification {
     #[serde(default)]
     pub busy_selectors: Vec<String>,
     #[serde(default)]
@@ -297,15 +297,15 @@ pub struct PluginBrainWebNotification {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PluginBrainSpec {
+pub struct PluginBotSpec {
     pub id: String,
     pub display_name: String,
     pub web_url: Option<String>,
-    pub web_presentation: Option<PluginBrainWebPresentation>,
-    pub web_notification: Option<PluginBrainWebNotification>,
+    pub web_presentation: Option<PluginBotWebPresentation>,
+    pub web_notification: Option<PluginBotWebNotification>,
     #[serde(default)]
-    pub fields: Vec<PluginBrainFieldSpec>,
-    /// 若为 true，连接/断开交由插件进程通过 `brains.connect` / `brains.disconnect` 回调托管。
+    pub fields: Vec<PluginBotFieldSpec>,
+    /// 若为 true，连接/断开交由插件进程通过 `bots.connect` / `bots.disconnect` 回调托管。
     #[serde(default)]
     pub managed: bool,
 }
@@ -421,7 +421,8 @@ pub enum SettingKind {
     Select,
     Runner,
     Workspace,
-    Brain,
+    #[serde(alias = "brain")]
+    Bot,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -469,7 +470,7 @@ impl SettingFieldSpec {
                     .flatten()
                     .any(|option| option.value == value)
             }),
-            SettingKind::Runner | SettingKind::Workspace | SettingKind::Brain => {
+            SettingKind::Runner | SettingKind::Workspace | SettingKind::Bot => {
                 value.as_str().is_some_and(|value| !value.trim().is_empty())
             }
             SettingKind::Text | SettingKind::Textarea => value
@@ -685,14 +686,11 @@ pub(crate) fn read_manifest(
         }
     }
 
-    let mut brain_ids = BTreeSet::new();
-    for brain in &manifest.brains {
-        if !valid_id(&brain.id)
-            || !brain_ids.insert(&brain.id)
-            || brain.display_name.trim().is_empty()
-        {
+    let mut bot_ids = BTreeSet::new();
+    for bot in &manifest.bots {
+        if !valid_id(&bot.id) || !bot_ids.insert(&bot.id) || bot.display_name.trim().is_empty() {
             return Err(ManifestError::Invalid(
-                "大脑声明需要唯一合法的 id 和非空 display_name",
+                "Bot 声明需要唯一合法的 id 和非空 display_name",
             ));
         }
     }
@@ -789,7 +787,7 @@ pub(crate) fn read_manifest(
             if field.secret
                 || matches!(
                     field.kind,
-                    SettingKind::Runner | SettingKind::Workspace | SettingKind::Brain
+                    SettingKind::Runner | SettingKind::Workspace | SettingKind::Bot
                 )
                 || !field.accepts(value)
             {
@@ -848,13 +846,13 @@ pub(crate) fn read_manifest(
             Some(args)
         }
         None => {
-            if manifest.brains.iter().any(|brain| brain.managed)
+            if manifest.bots.iter().any(|bot| bot.managed)
                 || !manifest.runners.is_empty()
                 || !manifest.file_handlers.is_empty()
                 || manifest.mcp.is_some()
             {
                 return Err(ManifestError::Invalid(
-                    "执行器、文件处理器、MCP 和托管大脑需要声明 entry",
+                    "执行器、文件处理器、MCP 和托管 Bot 需要声明 entry",
                 ));
             }
             if manifest.webview.is_some() {
@@ -871,9 +869,9 @@ pub(crate) fn read_manifest(
                         "纯前端 WebView 插件仅支持 main_view 槽位，菜单、富内容和微位需要声明 entry",
                     ));
                 }
-            } else if manifest.brains.is_empty() || !manifest.slots.is_empty() {
+            } else if manifest.bots.is_empty() || !manifest.slots.is_empty() {
                 return Err(ManifestError::Invalid(
-                    "省略 entry 仅适用于纯声明网页大脑或纯前端 WebView 插件",
+                    "省略 entry 仅适用于纯声明网页 Bot 或纯前端 WebView 插件",
                 ));
             }
             None
@@ -886,10 +884,10 @@ pub(crate) fn read_manifest(
             || manifest.entries.composer_footer
             || manifest.entries.session_tags
             || manifest.entries.turn_annotations
-            || manifest.brains.iter().any(|brain| brain.managed))
+            || manifest.bots.iter().any(|bot| bot.managed))
     {
         return Err(ManifestError::Invalid(
-            "声明执行器、MCP、托管大脑或常驻微位的插件必须使用 startup 激活模式",
+            "声明执行器、MCP、托管 Bot 或常驻微位的插件必须使用 startup 激活模式",
         ));
     }
 

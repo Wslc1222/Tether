@@ -3,7 +3,7 @@ use gpui_kit::{
     point, px, rgb, size, Hsla, MouseButton, TestAppContext, VisualTestContext,
 };
 use std::borrow::Cow;
-use tether_brains::BrainDescriptor;
+use tether_bots::BotDescriptor;
 use tether_core::FollowUpMode;
 
 use crate::notifications::{NotificationAction, NotificationManager, WebNotificationEvent};
@@ -77,16 +77,17 @@ fn initial_view_uses_command_by_default_and_recognizes_navigation_pages() {
         (Some(""), View::Command),
         (Some("unknown"), View::Command),
         (Some("command"), View::Command),
-        (Some("brain_web"), View::BrainWeb),
-        (Some("brain-web"), View::BrainWeb),
-        (Some("web"), View::BrainWeb),
+        (Some("bot_web"), View::BotWeb),
+        (Some("brain-web"), View::BotWeb),
+        (Some("bot-web"), View::BotWeb),
+        (Some("web"), View::BotWeb),
         (Some("bridge"), View::Settings),
         (Some("plugins"), View::Plugins),
         (Some("settings"), View::Settings),
     ] {
         assert_eq!(View::initial(value, false), expected);
     }
-    assert_eq!(View::initial(None, true), View::BrainWeb);
+    assert_eq!(View::initial(None, true), View::BotWeb);
     assert_eq!(View::initial(Some("bridge"), true), View::Settings);
 }
 
@@ -95,19 +96,19 @@ fn rail_reorder_merges_new_plugins_and_keeps_unavailable_plugins() {
     use super::BuiltInRailView::{Command, Plugins, Settings};
 
     let mut order = merge_rail_order(
-        &parse_rail_order("command,plugin:offline,brain_web,plugins"),
+        &parse_rail_order("command,plugin:offline,bot_web,plugins"),
         ["alpha", "zeta"].into_iter(),
     );
     assert_eq!(
         serialize_rail_order(&order),
-        "command,plugin:offline,brain_web,plugins,plugin:alpha,plugin:zeta"
+        "command,plugin:offline,bot_web,plugins,plugin:alpha,plugin:zeta"
     );
     let alpha = RailItem::Plugin("alpha".into());
     let command = RailItem::BuiltIn(Command);
     assert!(reorder_rail(&mut order, &alpha, &command));
     assert_eq!(
         serialize_rail_order(&order),
-        "plugin:alpha,command,plugin:offline,brain_web,plugins,plugin:zeta"
+        "plugin:alpha,command,plugin:offline,bot_web,plugins,plugin:zeta"
     );
     assert!(reorder_rail(
         &mut order,
@@ -122,7 +123,7 @@ fn rail_reorder_merges_new_plugins_and_keeps_unavailable_plugins() {
     ));
     assert_eq!(
         serialize_rail_order(&order),
-        "plugin:alpha,plugin:offline,brain_web,plugins,command,plugin:zeta"
+        "plugin:alpha,plugin:offline,bot_web,plugins,command,plugin:zeta"
     );
     assert_eq!(
         merge_rail_order(&order, ["alpha", "offline", "zeta"].into_iter()),
@@ -133,17 +134,18 @@ fn rail_reorder_merges_new_plugins_and_keeps_unavailable_plugins() {
 #[test]
 fn rail_order_round_trips_and_repairs_saved_slots() {
     for (raw, expected) in [
-        ("brain_web,command,plugins", "brain_web,command,plugins"),
-        ("", "command,brain_web,plugins"),
-        ("unknown,settings", "command,brain_web,plugins"),
-        ("plugins", "plugins,command,brain_web"),
+        ("brain_web,command,bot_web", "bot_web,command,plugins"),
+        ("bot_web,command,plugins", "bot_web,command,plugins"),
+        ("", "command,bot_web,plugins"),
+        ("unknown,settings", "command,bot_web,plugins"),
+        ("plugins", "plugins,command,bot_web"),
         (
-            " plugins,plugins, ,unknown, brain_web,settings ",
-            "plugins,brain_web,command",
+            " plugins,plugins, ,unknown, bot_web,settings ",
+            "plugins,bot_web,command",
         ),
         (
             "plugin:plugins,plugin:,command,plugin:bad id,plugin:plugins,plugin:Group_A",
-            "plugin:plugins,command,plugin:Group_A,brain_web,plugins",
+            "plugin:plugins,command,plugin:Group_A,bot_web,plugins",
         ),
     ] {
         let order = parse_rail_order(raw);
@@ -184,9 +186,9 @@ fn chrome_top_bars_share_height_and_alignment(cx: &mut TestAppContext) {
 
     #[cfg(target_os = "macos")]
     {
-        let brain_web = visual.debug_bounds("rail-item:brain_web").unwrap();
-        visual.simulate_click(brain_web.center(), Default::default());
-        assert_top_bars(&mut visual, &["rail-chrome-top", "brain-web-toolbar"]);
+        let bot_web = visual.debug_bounds("rail-item:bot_web").unwrap();
+        visual.simulate_click(bot_web.center(), Default::default());
+        assert_top_bars(&mut visual, &["rail-chrome-top", "bot-web-toolbar"]);
     }
 }
 
@@ -217,7 +219,7 @@ fn rail_drag_reorders_fixed_slots_and_preserves_click_navigation(cx: &mut TestAp
         &mut visual,
         [
             "rail-item:command",
-            "rail-item:brain_web",
+            "rail-item:bot_web",
             "rail-item:plugins",
         ],
     );
@@ -236,7 +238,7 @@ fn rail_drag_reorders_fixed_slots_and_preserves_click_navigation(cx: &mut TestAp
     };
     drag(&mut visual, slots[0].center(), slots[2].center());
     let reordered = [
-        "rail-item:brain_web",
+        "rail-item:bot_web",
         "rail-item:plugins",
         "rail-item:command",
     ];
@@ -264,31 +266,31 @@ fn rail_drag_reorders_fixed_slots_and_preserves_click_navigation(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAppContext) {
-    const FIRST: BrainDescriptor = BrainDescriptor {
-        id: Cow::Borrowed("test-brain-a"),
-        display_name: Cow::Borrowed("测试大脑 A"),
+fn rail_marks_bot_web_notifications_until_each_bot_is_viewed(cx: &mut TestAppContext) {
+    const FIRST: BotDescriptor = BotDescriptor {
+        id: Cow::Borrowed("test-bot-a"),
+        display_name: Cow::Borrowed("测试 Bot A"),
         web_url: Some(Cow::Borrowed("https://example.invalid/")),
         web_presentation: None,
         web_notification: None,
         fields: Cow::Borrowed(&[]),
     };
-    static BRAINS: [BrainDescriptor; 2] = [
+    static BOTS: [BotDescriptor; 2] = [
         FIRST,
-        BrainDescriptor {
-            id: Cow::Borrowed("test-brain-b"),
-            display_name: Cow::Borrowed("测试大脑 B"),
+        BotDescriptor {
+            id: Cow::Borrowed("test-bot-b"),
+            display_name: Cow::Borrowed("测试 Bot B"),
             ..FIRST
         },
     ];
-    const BADGE: &str = "rail-unread:brain_web";
-    const BRAIN_WEB_ITEM: &str = "rail-item:brain_web";
+    const BADGE: &str = "rail-unread:bot_web";
+    const BOT_WEB_ITEM: &str = "rail-item:bot_web";
 
-    let [first, second] = BRAINS.each_ref();
+    let [first, second] = BOTS.each_ref();
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, false);
-        view.bridge = BridgeState::with_test_brains(&[first, second]);
+        view.bridge = BridgeState::with_test_bots(&[first, second]);
         view.notifications = NotificationManager::disabled_for_test();
         view.subscribe_web_notifications(window, cx);
         view
@@ -301,13 +303,13 @@ fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAp
     let sender = handle
         .update(&mut visual, |view, window, _| {
             window.activate_window();
-            view.brain_web.notifications.as_ref().unwrap().clone()
+            view.bot_web.notifications.as_ref().unwrap().clone()
         })
         .unwrap();
-    let notify = |visual: &mut VisualTestContext, brain: &BrainDescriptor| {
+    let notify = |visual: &mut VisualTestContext, bot: &BotDescriptor| {
         sender
             .try_send(WebNotificationEvent {
-                brain_id: brain.id.to_string(),
+                bot_id: bot.id.to_string(),
                 title: None,
                 body: None,
             })
@@ -318,8 +320,8 @@ fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAp
         assert_eq!(visual.debug_bounds(BADGE).is_some(), !ids.is_empty());
         handle
             .update(visual, |view, _, _| {
-                assert_eq!(view.unread_brain_webs.len(), ids.len());
-                assert!(ids.iter().all(|id| view.unread_brain_webs.contains(*id)));
+                assert_eq!(view.unread_bot_webs.len(), ids.len());
+                assert!(ids.iter().all(|id| view.unread_bot_webs.contains(*id)));
             })
             .unwrap();
     };
@@ -330,7 +332,7 @@ fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAp
 
     notify(&mut visual, first);
     let badge = visual.debug_bounds(BADGE).unwrap();
-    let item = visual.debug_bounds(BRAIN_WEB_ITEM).unwrap();
+    let item = visual.debug_bounds(BOT_WEB_ITEM).unwrap();
     assert_eq!(badge.size, size(px(8.), px(8.)));
     assert_eq!(badge.top() - item.top(), px(4.));
     assert_eq!(item.right() - badge.right(), px(4.));
@@ -363,14 +365,14 @@ fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAp
     visual.simulate_click(command.center(), Default::default());
     notify(&mut visual, first);
     assert_unread(&mut visual, &[first.id.as_ref(), second.id.as_ref()]);
-    let item = visual.debug_bounds(BRAIN_WEB_ITEM).unwrap();
+    let item = visual.debug_bounds(BOT_WEB_ITEM).unwrap();
     visual.simulate_click(item.center(), Default::default());
     redraw(&mut visual);
     assert_unread(&mut visual, &[second.id.as_ref()]);
 
     handle
         .update(&mut visual, |view, window, cx| {
-            view.select_brain_web(second.id.as_ref(), window, cx);
+            view.select_bot_web(second.id.as_ref(), window, cx);
         })
         .unwrap();
     redraw(&mut visual);
@@ -389,11 +391,11 @@ fn rail_marks_brain_web_notifications_until_each_brain_is_viewed(cx: &mut TestAp
     handle
         .update(&mut visual, |view, window, cx| {
             view.open_notification(
-                NotificationAction::OpenBrainWeb(second.id.to_string()),
+                NotificationAction::OpenBotWeb(second.id.to_string()),
                 window,
                 cx,
             );
-            assert_eq!(view.view, View::BrainWeb);
+            assert_eq!(view.view, View::BotWeb);
         })
         .unwrap();
     redraw(&mut visual);
@@ -448,7 +450,7 @@ mod macos {
             .unwrap();
         cx.update(gpui_kit::init);
         let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
-            let mut view = TetherWindow::loading(window, cx, View::BrainWeb, false);
+            let mut view = TetherWindow::loading(window, cx, View::BotWeb, false);
             view.state = ConsoleState::load(&runtime).unwrap();
             view.state.select(&runtime, &initial_session.id).unwrap();
             view.state
@@ -469,7 +471,7 @@ mod macos {
                 view.focus_workspace_path(window, cx);
                 assert!(view.session_list_visible());
                 assert!(window.focused(cx).is_some());
-                view.show_view(View::BrainWeb, window, cx);
+                view.show_view(View::BotWeb, window, cx);
                 assert!(!view.session_list_visible());
                 assert!(window.focused(cx).is_none());
                 view.toggle_web_sessions(cx);
@@ -490,6 +492,37 @@ mod macos {
             })
             .unwrap();
     }
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn bot_web_shortcut_opens_settings_at_the_bot_card(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        TetherWindow::loading(window, cx, View::BotWeb, false)
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let shortcut = visual.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        gpui_kit::base::test_support::snapshots(window)
+            .iter()
+            .find(|item| item.label() == Some("在设置中管理 Bot 桥接"))
+            .unwrap()
+            .bounds()
+            .center()
+    });
+    visual.simulate_click(shortcut, Default::default());
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    handle
+        .read_with(&visual, |view, _| {
+            assert!(view.view == View::Settings);
+            assert_eq!(view.settings_section, super::SettingsSection::Bots);
+        })
+        .unwrap();
+    assert_eq!(
+        visual.debug_bounds("settings-card-bots").unwrap().top(),
+        visual.debug_bounds("settings-sections").unwrap().top()
+    );
 }
 
 #[gpui_kit::test]
@@ -552,9 +585,9 @@ fn settings_anchors_align_cards_and_permissions_sync_both_ways(cx: &mut TestAppC
     assert!(scroll.size.width > px(350.));
     for (nav_selector, card_selector, expected) in [
         (
-            "settings-nav-brains",
-            "settings-card-brains",
-            SettingsSection::Brains,
+            "settings-nav-bots",
+            "settings-card-bots",
+            SettingsSection::Bots,
         ),
         (
             "settings-nav-plugins",
@@ -703,7 +736,7 @@ fn plugin_management_hides_out_of_scope_preview_and_toggles_details(cx: &mut Tes
             assert!(has("测试面板"));
             assert_eq!(has("槽位 · 右侧面板"), expanded);
             assert_eq!(has("最近日志"), expanded);
-            assert!(!has("执行器 0 · 大脑 0 · MCP 无"));
+            assert!(!has("执行器 0 · Bot 0 · MCP 无"));
         });
         assert!(visual.debug_bounds("preview-plugin-panel").is_none());
     }
@@ -738,7 +771,7 @@ fn settings_sections_render_runner_rows_with_a_matching_accessibility_tree(
     visual.update(|window, cx| window.draw(cx).clear(cx));
     for (nav, card) in [
         ("settings-nav-general", "settings-card-general"),
-        ("settings-nav-brains", "settings-card-brains"),
+        ("settings-nav-bots", "settings-card-bots"),
         ("settings-nav-plugins", "settings-card-plugins"),
         ("settings-nav-runners", "settings-card-runners"),
     ] {

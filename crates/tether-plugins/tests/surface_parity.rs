@@ -1,6 +1,6 @@
 //! 插件能力对齐结构测试（对应 `AGENTS.md` 铁律 6）。
 //!
-//! 新增 `TetherRuntime` / `BrainManager` 公开方法或 `UiNode` 原语时，
+//! 新增 `TetherRuntime` / `BotManager` 公开方法或 `UiNode` 原语时，
 //! 默认须同步暴露给 v3 插件并更新 `PLUGIN_CONTRACT.md` 与 Schema；
 //! 仅在符合安全/架构边界或纯内部实现时，才允许在下方豁免表显式登记理由。
 
@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const CORE_RUNTIME_SRC: &str = include_str!("../../tether-core/src/runtime.rs");
 const CORE_RPC_SRC: &str = include_str!("../src/core_rpc.rs");
-const BRAIN_MANAGER_SRC: &str = include_str!("../../tether-brains/src/manager.rs");
+const BOT_MANAGER_SRC: &str = include_str!("../../tether-bots/src/manager.rs");
 const APP_BRIDGE_SRC: &str = include_str!("../../tether-app/src/plugin_worker/bridge.rs");
 const UI_SRC: &str = include_str!("../src/ui.rs");
 const PLUGIN_CONTRACT_DOC: &str = include_str!("../../../PLUGIN_CONTRACT.md");
@@ -87,34 +87,34 @@ const RUNTIME_EXEMPTIONS: &[(&str, &str)] = &[
     ),
 ];
 
-const BRAIN_MANAGER_EXEMPTIONS: &[(&str, &str)] = &[
+const BOT_MANAGER_EXEMPTIONS: &[(&str, &str)] = &[
     ("open_default", "宿主初始化构造器"),
     ("open", "宿主初始化构造器"),
     ("default_config_path", "宿主本地配置文件路径解析"),
     (
         "descriptor",
-        "单大脑快捷读取，已由 brains.list 返回的全量 descriptors 覆盖",
+        "单 Bot 快捷读取，已由 bots.list 返回的全量 descriptors 覆盖",
     ),
     (
         "web_url",
-        "桌面网页入口解析，相关配置已由 brains.list 与 brains.get_config 覆盖",
+        "桌面网页入口解析，相关配置已由 bots.list 与 bots.get_config 覆盖",
     ),
     (
         "auto_connect",
-        "桌面启动自动连接偏好，已包含在 brains.get_config 中",
+        "桌面启动自动连接偏好，已包含在 bots.get_config 中",
     ),
     (
         "subscribe_status",
-        "宿主内部状态订阅，插件通过 brains 主题接收 brains.status_changed",
+        "宿主内部状态订阅，插件通过 bots 主题接收 bots.status_changed",
     ),
     (
         "subscribe_all",
-        "宿主内部状态订阅，插件通过 brains 主题接收 brains.status_changed",
+        "宿主内部状态订阅，插件通过 bots 主题接收 bots.status_changed",
     ),
     ("subscribe_adapters", "宿主内部适配器变更监听"),
     (
         "status_events",
-        "宿主内部广播通道，由宿主转发为 brains.status_changed",
+        "宿主内部广播通道，由宿主转发为 bots.status_changed",
     ),
     ("disconnect_all_for_shutdown", "宿主进程退出清理钩子"),
 ];
@@ -293,9 +293,9 @@ fn core_rpc_methods_are_documented_in_plugin_contract() {
 }
 
 #[test]
-fn brain_manager_public_methods_are_exposed_or_explicitly_exempt() {
-    let methods = extract_impl_pub_methods(BRAIN_MANAGER_SRC, "impl BrainManager {");
-    let exemptions = assert_exemption_map(BRAIN_MANAGER_EXEMPTIONS, "BRAIN_MANAGER_EXEMPTIONS");
+fn bot_manager_public_methods_are_exposed_or_explicitly_exempt() {
+    let methods = extract_impl_pub_methods(BOT_MANAGER_SRC, "impl BotManager {");
+    let exemptions = assert_exemption_map(BOT_MANAGER_EXEMPTIONS, "BOT_MANAGER_EXEMPTIONS");
 
     let missing: Vec<_> = methods
         .iter()
@@ -306,9 +306,9 @@ fn brain_manager_public_methods_are_exposed_or_explicitly_exempt() {
         .collect();
     assert!(
         missing.is_empty(),
-        "发现未通过 HostBridge 暴露给插件且未登记豁免的 BrainManager 公开方法：{missing:?}。\n\
-         按 AGENTS.md 铁律 6，请在 crates/tether-app/src/plugin_worker/bridge.rs 同步暴露对应 brains.* 能力\
-         （并更新 PLUGIN_CONTRACT.md 与 Schema），或仅在纯内部能力时将其与理由加入 BRAIN_MANAGER_EXEMPTIONS。"
+        "发现未通过 HostBridge 暴露给插件且未登记豁免的 BotManager 公开方法：{missing:?}。\n\
+         按 AGENTS.md 铁律 6，请在 crates/tether-app/src/plugin_worker/bridge.rs 同步暴露对应 bots.* 能力\
+         （并更新 PLUGIN_CONTRACT.md 与 Schema），或仅在纯内部能力时将其与理由加入 BOT_MANAGER_EXEMPTIONS。"
     );
 
     let stale: Vec<_> = exemptions
@@ -320,7 +320,7 @@ fn brain_manager_public_methods_are_exposed_or_explicitly_exempt() {
         .collect();
     assert!(
         stale.is_empty(),
-        "BRAIN_MANAGER_EXEMPTIONS 中存在已失效或已被 bridge.rs 暴露的冗余条目：{stale:?}，请清理。"
+        "BOT_MANAGER_EXEMPTIONS 中存在已失效或已被 bridge.rs 暴露的冗余条目：{stale:?}，请清理。"
     );
 }
 

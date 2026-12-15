@@ -20,9 +20,9 @@ fn session(id: &str, workspace_id: &str) -> Session {
         title_customized: false,
         workspace_id: workspace_id.into(),
         runner_id: "codex".into(),
-        has_brain_prompt: true,
-        origin: SessionOrigin::Brain {
-            brain_id: "example".into(),
+        has_bot_prompt: true,
+        origin: SessionOrigin::Bot {
+            bot_id: "example".into(),
         },
         status: SessionStatus::Idle,
         external_session_id: None,
@@ -128,43 +128,33 @@ fn deleting_session_cascades_to_its_events_only() {
 }
 
 #[test]
-fn updates_brain_prompt_when_appending_a_brain_prompt() {
+fn updates_bot_prompt_when_appending_a_bot_prompt() {
     let store = SqliteStore::open_in_memory().unwrap();
     store.create_workspace(&workspace("work")).unwrap();
-    store.create_session(&session("brain", "work")).unwrap();
+    store.create_session(&session("bot", "work")).unwrap();
     let local = Session {
         origin: SessionOrigin::Local,
-        has_brain_prompt: false,
+        has_bot_prompt: false,
         ..session("local", "work")
     };
     store.create_session(&local).unwrap();
 
-    let assert_flags = |has_brain_prompt| {
+    let assert_flags = |has_bot_prompt| {
         assert_eq!(
-            store
-                .get_session("local")
-                .unwrap()
-                .unwrap()
-                .has_brain_prompt,
-            has_brain_prompt
+            store.get_session("local").unwrap().unwrap().has_bot_prompt,
+            has_bot_prompt
         );
-        assert!(
-            store
-                .get_session("brain")
-                .unwrap()
-                .unwrap()
-                .has_brain_prompt
-        );
+        assert!(store.get_session("bot").unwrap().unwrap().has_bot_prompt);
         for filter in [None, Some("work")] {
             let sessions = store.list_sessions(filter).unwrap();
             assert_eq!(sessions.len(), 2);
-            assert!(sessions[0].has_brain_prompt);
-            assert_eq!(sessions[1].has_brain_prompt, has_brain_prompt);
+            assert!(sessions[0].has_bot_prompt);
+            assert_eq!(sessions[1].has_bot_prompt, has_bot_prompt);
             assert_eq!(sessions[1].origin, SessionOrigin::Local);
             let page = store.list_session_changes(0, 10, filter).unwrap();
             assert_eq!(
-                page.changes[1].session.as_ref().unwrap().has_brain_prompt,
-                has_brain_prompt
+                page.changes[1].session.as_ref().unwrap().has_bot_prompt,
+                has_bot_prompt
             );
         }
     };
@@ -194,7 +184,7 @@ fn updates_brain_prompt_when_appending_a_brain_prompt() {
     assert_flags(false);
     let mut prompt = SessionEvent {
         kind: SessionEventKind::Prompt {
-            sender: "brain-x".into(),
+            sender: "bot-x".into(),
             text: "检查进度".into(),
             images: Vec::new(),
         },
@@ -208,12 +198,36 @@ fn updates_brain_prompt_when_appending_a_brain_prompt() {
 }
 
 #[test]
-fn migrates_legacy_brain_prompt_flags_once() {
+fn renames_legacy_prompt_column_and_reads_old_origin() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(&SCHEMA.replace("has_bot_prompt", "has_brain_prompt"))
+        .unwrap();
+    db.execute_batch(
+        r#"INSERT INTO workspaces (id, name, path, access_mode)
+           VALUES ('work', '工作区', '/work', 'read_only');
+           INSERT INTO sessions
+              (id, title, workspace_id, runner_id, origin, has_brain_prompt, status, unread, created_at_ms, updated_at_ms)
+           VALUES ('remote', '远程', 'work', 'agy', '{"type":"brain","brain_id":"dot"}', 1, 'completed', 0, 10, 12),
+                  ('local', '本地', 'work', 'agy', '{"type":"local"}', 1, 'completed', 0, 10, 12);"#,
+    ).unwrap();
+    let store = SqliteStore::initialize(db).unwrap();
+    // 本地会话没有事件可供回填，必须保留旧列中的标记。
+    assert!(store.get_session("local").unwrap().unwrap().has_bot_prompt);
+    let remote = store.get_session("remote").unwrap().unwrap();
+    assert!(remote.has_bot_prompt);
+    assert_eq!(
+        serde_json::to_value(remote.origin).unwrap(),
+        serde_json::json!({"type":"bot","bot_id":"dot"})
+    );
+}
+
+#[test]
+fn migrates_legacy_bot_prompt_flags_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("legacy-prompts.db");
     {
         let db = Connection::open(&path).unwrap();
-        let legacy = SCHEMA.replace(",\n    has_brain_prompt INTEGER NOT NULL DEFAULT 0", "");
+        let legacy = SCHEMA.replace(",\n    has_bot_prompt INTEGER NOT NULL DEFAULT 0", "");
         db.execute_batch(&legacy).unwrap();
         db.execute_batch(
             "INSERT INTO workspaces (id, name, path, access_mode)
@@ -228,7 +242,7 @@ fn migrates_legacy_brain_prompt_flags_once() {
             ("local", "\t\u{3000}UsEr\u{00a0}"),
             ("local", "\u{2003}\u{202f}"),
             ("local", "plugin:notes"),
-            ("remote", "远程大脑"),
+            ("remote", "远程 Bot"),
         ]
         .into_iter()
         .enumerate()
@@ -248,9 +262,9 @@ fn migrates_legacy_brain_prompt_flags_once() {
         let sessions = store.list_sessions(None).unwrap();
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].id, "local");
-        assert!(!sessions[0].has_brain_prompt);
+        assert!(!sessions[0].has_bot_prompt);
         assert_eq!(sessions[1].id, "remote");
-        assert!(sessions[1].has_brain_prompt);
+        assert!(sessions[1].has_bot_prompt);
     }
 }
 

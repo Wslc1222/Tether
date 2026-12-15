@@ -259,7 +259,7 @@ impl TetherWindow {
         };
         let (id, workspace_id) = (row.session.id.clone(), row.session.workspace_id.clone());
         self.expand_session_workspace(&workspace_id);
-        if self.view == View::BrainWeb {
+        if self.view == View::BotWeb {
             self.web_sessions_collapsed = false;
         } else if !self.session_list_visible() {
             self.show_sessions_in_sidebar = true;
@@ -864,7 +864,7 @@ impl TetherWindow {
             });
         let indicator = session_indicator(session, pending_question, pending_approval);
         let show_actions = *hovered.read(cx) || menu_open;
-        let show_brain = show_actions && Self::has_brain_source(session);
+        let show_bot = show_actions && Self::has_bot_source(session);
         let actions = show_actions.then(|| self.session_actions(session, menu_open, cx));
         let located = self.located_session.as_deref() == Some(&session.id);
         let select_session = || {
@@ -1014,12 +1014,12 @@ impl TetherWindow {
                         .items_center()
                         .gap(px(5.))
                         .pr(px(6.))
-                        .when(show_brain, |tail| {
+                        .when(show_bot, |tail| {
                             tail.child(
                                 h_flex()
-                                    .id("brain-badge")
-                                    .debug_selector(|| format!("session-brain-badge:{id}"))
-                                    .child(Self::brain_badge_icon(px(13.), cx))
+                                    .id("bot-badge")
+                                    .debug_selector(|| format!("session-bot-badge:{id}"))
+                                    .child(Self::bot_badge_icon(px(13.), cx))
                                     .on_click(select_session()),
                             )
                         })
@@ -1253,24 +1253,24 @@ impl TetherWindow {
         super::model_picker::runner_icon(&self.state, runner_id, size, cx)
     }
 
-    pub(super) fn brain_badge_icon(size: Pixels, cx: &App) -> AnyElement {
-        Icon::new(AppIcon::Brain)
+    pub(super) fn bot_badge_icon(size: Pixels, cx: &App) -> AnyElement {
+        Icon::new(AppIcon::Bot)
             .size(size)
             .flex_shrink_0()
-            .text_color(Palette::current(cx).brain_accent)
+            .text_color(Palette::current(cx).bot_accent)
             .into_any_element()
     }
 
-    pub(super) fn has_brain_source(session: &Session) -> bool {
-        session.has_brain_prompt || matches!(session.origin, SessionOrigin::Brain { .. })
+    pub(super) fn has_bot_source(session: &Session) -> bool {
+        session.has_bot_prompt || matches!(session.origin, SessionOrigin::Bot { .. })
     }
 
     fn session_badge_label(&self, session: &Session) -> String {
         let runner_name = self.state.runner_display_name(&session.runner_id);
-        if Self::has_brain_source(session) {
+        if Self::has_bot_source(session) {
             let source = match &session.origin {
-                origin @ SessionOrigin::Brain { .. } => origin_label(origin),
-                SessionOrigin::Local => "大脑指令".into(),
+                origin @ SessionOrigin::Bot { .. } => origin_label(origin),
+                SessionOrigin::Local => "Bot 指令".into(),
             };
             format!("{source} → {runner_name}")
         } else {
@@ -1294,7 +1294,7 @@ impl TetherWindow {
             .gap(px(6.))
             .rounded(RADIUS_CONTROL)
             .bg(palette.soft_bg)
-            .child(Self::brain_badge_icon(px(13.5), cx))
+            .child(Self::bot_badge_icon(px(13.5), cx))
             .child(
                 div()
                     .debug_selector(|| "session-source-arrow".into())
@@ -1446,7 +1446,7 @@ impl TetherWindow {
                 .iter()
                 .find(|w| w.id == session.workspace_id)
                 .map_or("工作区已移除", |w| w.name.as_str());
-            let source = if Self::has_brain_source(session) {
+            let source = if Self::has_bot_source(session) {
                 self.session_badge_label(session)
             } else {
                 format!(
@@ -2017,12 +2017,8 @@ impl TetherWindow {
                 .map(|(item, &start)| ChatMinimapEntry {
                     id: &all_events[start].id,
                     preview: &item.preview,
-                    source: Some(if item.from_brain {
-                        "大脑指令"
-                    } else {
-                        "你"
-                    }),
-                    accent: item.from_brain,
+                    source: Some(if item.from_bot { "Bot 指令" } else { "你" }),
+                    accent: item.from_bot,
                     loaded: item.index >= earlier_turns,
                     can_load: true,
                     substantial: item.substantial,

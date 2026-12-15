@@ -1,5 +1,6 @@
 package xyz.tether.mobile
 
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.jsonObject
@@ -18,6 +19,7 @@ class ProtocolTest {
         val fields = WireJson.parseToJsonElement(hello).jsonObject
         assertEquals("compact", fields.getValue("snapshot_mode").jsonPrimitive.content)
         assertEquals("7", fields.getValue("since_seq").jsonPrimitive.content)
+        assertEquals(WireJson.parseToJsonElement("""["bots"]"""), fields["capabilities"])
         assertNull(fields["stream_id"])
         val probe = WireJson.encodeToString<AppFrame>(AppFrame.Probe("phone", "token"))
         assertEquals(
@@ -51,7 +53,7 @@ class ProtocolTest {
                 {"type":"relay.forward","payload":{
                   "type":"auth.ok","host_info":{"host_id":"mac-dev","host_name":"Mac"},"latest_seq":0,
                   "snapshot":{"permission_mode":$mode,"sessions":null,
-                    "brain_statuses":[{"brain_id":"mobile","display_name":"手机","state":"future_state"}]}
+                    "bot_statuses":[{"bot_id":"mobile","display_name":"手机","state":"future_state"}]}
                 }}
                 """.trimIndent(),
             ) as RelayFrame.Forward
@@ -62,7 +64,7 @@ class ProtocolTest {
         assertEquals(PermissionMode.FullAccess, snapshot("\"full_access\"").permissionMode)
         val future = snapshot("\"future_mode\"")
         assertEquals(PermissionMode.CliDefault, future.permissionMode)
-        assertEquals(BrainConnectionState.Disconnected, future.brainStatuses.single().state)
+        assertEquals(BotConnectionState.Disconnected, future.botStatuses.single().state)
         assertTrue(future.sessions.isEmpty())
         assertEquals(PermissionMode.CliDefault, snapshot("null").permissionMode)
     }
@@ -114,7 +116,7 @@ class ProtocolTest {
                 "latest_seq":12,
                 "snapshot":{
                   "permission_mode":"read_only",
-                  "sessions":[{"id":"s1","title":"修复","workspace_id":"w1","runner_id":"codex","origin":{"type":"brain","brain_id":"dot"},"status":"running"}],
+                  "sessions":[{"id":"s1","title":"修复","workspace_id":"w1","runner_id":"codex","origin":{"type":"bot","bot_id":"dot"},"has_bot_prompt":true,"status":"running"}],
                   "pending_approvals":{"s1":{"approval_id":"a1","session_id":"s1","request_id":"r1","title":"允许执行？"}},
                   "pending_questions":[]
                 },
@@ -128,7 +130,8 @@ class ProtocolTest {
         assertEquals("mac-xxxx", auth.hostInfo.hostId)
         assertEquals(12L, auth.latestSeq)
         assertEquals(PermissionMode.ReadOnly, auth.snapshot.permissionMode)
-        assertEquals("dot", auth.snapshot.sessions.single().origin.brainId)
+        assertEquals(SessionOrigin("bot", "dot"), auth.snapshot.sessions.single().origin)
+        assertTrue(auth.snapshot.sessions.single().hasBotPrompt)
         assertEquals("a1", auth.snapshot.pendingApprovals.single().approvalId)
         assertNull(auth.snapshot.sessionTotal)
         assertEquals(0L, auth.snapshot.listRevision)
@@ -137,6 +140,87 @@ class ProtocolTest {
         val encoded = WireJson.encodeToString<RelayFrame>(frame)
         assertTrue(encoded.contains(""""missed_events":[{"type":"event""""))
         assertEquals(frame, WireJson.decodeFromString<RelayFrame>(encoded))
+    }
+
+    @Test
+    fun botListAndSnapshotAgreeAndStatusEventsUpdateByBotId() {
+        val bots = """[{"id":"dot","display_name":"OpenAI Dot"}]"""
+        val statuses = """[{"bot_id":"dot","display_name":"OpenAI Dot","state":"local_ready"}]"""
+        val list = WireJson.decodeFromString<BotList>("""{"bots":$bots,"statuses":$statuses}""")
+        val snapshot = WireJson.decodeFromString<Snapshot>(
+            """{"bots":$bots,"bot_statuses":$statuses,"sessions":[
+                {"id":"s1","title":"修复","workspace_id":"w1","runner_id":"codex","origin":{"type":"bot","bot_id":"dot"}}
+            ]}""",
+        )
+        val state = SessionReducer.replaceSnapshot(SessionState(), snapshot, 1)
+        assertEquals(list.bots, state.bots)
+        assertEquals(list.statuses, state.botStatuses)
+        assertEquals(BotConnectionState.LocalReady, state.botStatuses.single().state)
+        assertEquals("s1", state.localSessionPage(null, SessionFilter.All, "openai", 0, 10).sessions.single().id)
+
+        val changed = event(
+            """{"type":"event","seq":2,"event":"bots.status_changed","data":{
+                "status":{"bot_id":"dot","display_name":"OpenAI Dot","state":"connected","detail":"在线"}
+            }}""",
+        )
+        val updated = SessionReducer.apply(state, changed)
+        assertEquals(BotStatus("dot", "OpenAI Dot", BotConnectionState.Connected, "在线"), updated.botStatuses.single())
+    }
+
+    @Test
+    fun legacySnapshotAndStatusEventPopulateBotState() {
+        val snapshot = WireJson.decodeFromString<Snapshot>(
+            """{
+                "brains":[{"id":"dot","display_name":"OpenAI Dot"}],
+                "brain_statuses":[{"brain_id":"dot","display_name":"OpenAI Dot","state":"local_ready"}],
+                "sessions":[{"id":"s1","title":"修复","workspace_id":"w1","runner_id":"codex",
+                    "origin":{"type":"brain","brain_id":"dot"},"has_brain_prompt":true}]
+            }""",
+        )
+        assertEquals(BotDescriptor("dot", "OpenAI Dot"), snapshot.bots.single())
+        assertEquals(BotStatus("dot", "OpenAI Dot", BotConnectionState.LocalReady), snapshot.botStatuses.single())
+        assertEquals("dot", snapshot.sessions.single().origin.botId)
+        assertTrue(snapshot.sessions.single().hasBotPrompt)
+
+        val state = SessionReducer.replaceSnapshot(SessionState(), snapshot, 1)
+        val changed = event(
+            """{"type":"event","seq":2,"event":"brains.status_changed","data":{
+                "status":{"brain_id":"dot","display_name":"OpenAI Dot","state":"connected"}
+            }}""",
+        )
+        val updated = SessionReducer.apply(state, changed)
+        assertEquals(BotStatus("dot", "OpenAI Dot", BotConnectionState.Connected), updated.botStatuses.single())
+    }
+
+    @Test
+    fun botListFallsBackToLegacyMethodWhenMissing() = runBlocking {
+        val calls = mutableListOf<String>()
+        val list = fetchBotList { method ->
+            calls.add(method)
+            if (method == "bots.list") throw RemoteCallException("not_found", "手机端不支持此 RPC 方法")
+            WireJson.parseToJsonElement(
+                """{"brains":[{"id":"dot","display_name":"OpenAI Dot"}],
+                    "statuses":[{"brain_id":"dot","display_name":"OpenAI Dot","state":"connected"}]}""",
+            )
+        }
+        assertEquals(listOf("bots.list", "brains.list"), calls)
+        assertEquals(BotDescriptor("dot", "OpenAI Dot"), list.bots.single())
+        assertEquals(BotStatus("dot", "OpenAI Dot", BotConnectionState.Connected), list.statuses.single())
+    }
+
+    @Test
+    fun botListPropagatesOtherErrorsWithoutRetry() {
+        val calls = mutableListOf<String>()
+        val error = assertThrows(RemoteCallException::class.java) {
+            runBlocking {
+                fetchBotList { method ->
+                    calls.add(method)
+                    throw RemoteCallException("forbidden", "无权访问")
+                }
+            }
+        }
+        assertEquals("forbidden", error.code)
+        assertEquals(listOf("bots.list"), calls)
     }
 
     @Test

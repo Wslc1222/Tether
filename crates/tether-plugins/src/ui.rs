@@ -9,8 +9,9 @@ mod chat;
 pub use chat::{
     ChatAction, ChatApprovalOption, ChatComposer, ChatContentFormat, ChatControl, ChatMessage,
     ChatMessageAppearance, ChatMessageBadge, ChatMessageImage, ChatMessageQuote, ChatMessageRole,
-    ChatMessageSender, ChatMinimapItem, ChatProcessGroup, ChatProcessItem, ChatQueue,
-    ChatQueueItem, ChatReply, ChatSessionTurnRef, ChatTimeline, ChatTimelinePresentation, Tone,
+    ChatMessageSender, ChatMessageTone, ChatMessageTone as Tone, ChatMinimapItem, ChatProcessGroup,
+    ChatProcessItem, ChatQueue, ChatQueueItem, ChatReply, ChatSessionTurnRef, ChatTimeline,
+    ChatTimelinePresentation,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

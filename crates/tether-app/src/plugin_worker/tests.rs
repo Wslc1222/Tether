@@ -286,14 +286,14 @@ impl AgentRunner for TestRunner {
 }
 
 #[tokio::test]
-async fn desktop_bridge_registers_brains_and_routes_config_and_lifecycle() {
-    use tether_brains::{BrainAdapter, BrainConnectionState, MemorySecretStore};
+async fn desktop_bridge_registers_bots_and_routes_config_and_lifecycle() {
+    use tether_bots::{BotAdapter, BotConnectionState, MemorySecretStore};
     let directory = tempfile::tempdir().unwrap();
     let manager = Arc::new(
-        BrainManager::open(
-            directory.path().join("brains.json"),
+        BotManager::open(
+            directory.path().join("bots.json"),
             Arc::new(MemorySecretStore::default()),
-            Vec::<Arc<dyn BrainAdapter>>::new(),
+            Vec::<Arc<dyn BotAdapter>>::new(),
         )
         .unwrap(),
     );
@@ -303,45 +303,42 @@ async fn desktop_bridge_registers_brains_and_routes_config_and_lifecycle() {
         calls,
     };
     let spec = serde_json::from_value(json!({
-        "id":"sample","display_name":"动态大脑","web_url":"https://example.invalid",
+        "id":"sample","display_name":"动态 Bot","web_url":"https://example.invalid",
         "fields":[{"id":"port","kind":"port","label":"端口","default":"42"},{"id":"token","label":"密钥","secret":true}]
     })).unwrap();
     let mut registry = manager.subscribe_adapters();
     bridge
-        .register_plugin_brain("owner", spec, None, None)
+        .register_plugin_bot("owner", spec, None, None)
         .unwrap();
     registry.changed().await.unwrap();
     let list = bridge
-        .call_brains("owner", "brains.list", Value::Null)
+        .call_bots("owner", "bots.list", Value::Null)
         .await
         .unwrap();
-    assert_eq!(list["brains"][0]["display_name"], "动态大脑");
-    let params = json!({"brain_id":"sample","values":{"token":"测试值","port":43}});
+    assert_eq!(list["bots"][0]["display_name"], "动态 Bot");
+    let params = json!({"bot_id":"sample","values":{"token":"测试值","port":43}});
     bridge
-        .call_brains("owner", "brains.set_config", params)
+        .call_bots("owner", "bots.set_config", params)
         .await
         .unwrap();
-    let brain = json!({"brain_id":"sample"});
+    let bot = json!({"bot_id":"sample"});
     let config = bridge
-        .call_brains("owner", "brains.get_config", brain.clone())
+        .call_bots("owner", "bots.get_config", bot.clone())
         .await
         .unwrap();
     assert_eq!(config["values"], json!({"port":43}));
     assert_eq!(config["configured_secrets"], json!(["token"]));
     bridge
-        .call_brains("owner", "brains.connect", brain.clone())
+        .call_bots("owner", "bots.connect", bot.clone())
         .await
         .unwrap();
-    assert_eq!(
-        manager.statuses()[0].state,
-        BrainConnectionState::LocalReady
-    );
+    assert_eq!(manager.statuses()[0].state, BotConnectionState::LocalReady);
     bridge
-        .call_brains("owner", "brains.disconnect", brain)
+        .call_bots("owner", "bots.disconnect", bot)
         .await
         .unwrap();
     assert_eq!(
         manager.statuses()[0].state,
-        BrainConnectionState::Disconnected
+        BotConnectionState::Disconnected
     );
 }

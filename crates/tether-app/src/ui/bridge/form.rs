@@ -1,15 +1,14 @@
-use tether_brains::{
-    BrainConfigField, BrainConfigFieldKind, BrainConfigSnapshot, BrainConfigValue, BrainError,
-    BrainManager,
+use tether_bots::{
+    BotConfigField, BotConfigFieldKind, BotConfigSnapshot, BotConfigValue, BotError, BotManager,
 };
 
 pub(super) enum SavedFieldValue {
-    Public(Option<BrainConfigValue>),
+    Public(Option<BotConfigValue>),
     Secret { configured: bool },
 }
 
 impl SavedFieldValue {
-    pub(super) fn from_snapshot(field: &BrainConfigField, snapshot: &BrainConfigSnapshot) -> Self {
+    pub(super) fn from_snapshot(field: &BotConfigField, snapshot: &BotConfigSnapshot) -> Self {
         if field.secret {
             Self::Secret {
                 configured: snapshot.configured_secrets.contains(field.id.as_ref()),
@@ -29,21 +28,21 @@ impl SavedFieldValue {
 
     pub(super) fn input_text(&self) -> String {
         match self {
-            Self::Public(Some(BrainConfigValue::Text(value))) => value.clone(),
-            Self::Public(Some(BrainConfigValue::Port(port))) => port.to_string(),
+            Self::Public(Some(BotConfigValue::Text(value))) => value.clone(),
+            Self::Public(Some(BotConfigValue::Port(port))) => port.to_string(),
             _ => String::new(),
         }
     }
 }
 
 pub(super) struct FieldChange {
-    pub(super) field: BrainConfigField,
-    value: Option<BrainConfigValue>,
+    pub(super) field: BotConfigField,
+    value: Option<BotConfigValue>,
 }
 
 impl FieldChange {
     pub(super) fn from_input(
-        field: &BrainConfigField,
+        field: &BotConfigField,
         saved: &SavedFieldValue,
         input: &str,
     ) -> Result<Option<Self>, String> {
@@ -56,16 +55,16 @@ impl FieldChange {
                 return Err(format!("请填写{}", field.label));
             }
             None
-        } else if !field.secret && field.kind == BrainConfigFieldKind::Port {
+        } else if !field.secret && field.kind == BotConfigFieldKind::Port {
             let invalid_port = || format!("{}须为 0–65535 的整数", field.label);
             if !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(invalid_port());
             }
-            Some(BrainConfigValue::Port(
+            Some(BotConfigValue::Port(
                 trimmed.parse().map_err(|_| invalid_port())?,
             ))
         } else {
-            Some(BrainConfigValue::Text(input.into()))
+            Some(BotConfigValue::Text(input.into()))
         };
         if matches!(saved, SavedFieldValue::Public(current)
             if current.as_ref() == value.as_ref().or(field.default.as_ref()))
@@ -78,7 +77,7 @@ impl FieldChange {
         }))
     }
 
-    pub(super) fn clear(field: &BrainConfigField) -> Self {
+    pub(super) fn clear(field: &BotConfigField) -> Self {
         Self {
             field: field.clone(),
             value: None,
@@ -87,9 +86,9 @@ impl FieldChange {
 
     pub(super) fn save(
         self,
-        manager: &BrainManager,
-        brain_id: &str,
-    ) -> Result<SavedFieldValue, BrainError> {
+        manager: &BotManager,
+        bot_id: &str,
+    ) -> Result<SavedFieldValue, BotError> {
         let saved = if self.field.secret {
             SavedFieldValue::Secret {
                 configured: self.value.is_some(),
@@ -97,7 +96,7 @@ impl FieldChange {
         } else {
             SavedFieldValue::Public(self.value.clone().or_else(|| self.field.default.clone()))
         };
-        manager.set_config_value(brain_id, &self.field.id, self.value)?;
+        manager.set_config_value(bot_id, &self.field.id, self.value)?;
         Ok(saved)
     }
 }

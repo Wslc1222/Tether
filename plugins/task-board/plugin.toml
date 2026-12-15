@@ -3,7 +3,7 @@ id = "task-board"
 name = "任务面板"
 version = "1.0.0"
 entry = "python3 main.py"
-description = "面向大脑与本地协作的任务看板，支持 MCP 增删改查、看板/列表双视图切换与一键跳转关联会话。"
+description = "面向 Bot 与本地协作的任务看板，支持 MCP 增删改查、看板/列表双视图切换与一键跳转关联会话。"
 icon = "square-kanban"
 activation = "startup"
 subscribe = ["sessions", "workspaces"]
@@ -17,7 +17,7 @@ sidebar_mode = "plugin"
 main_layout = "fixed"
 
 [mcp]
-targets = ["brains", "runners"]
+targets = ["bots", "runners"]
 
 [[settings]]
 key = "default_view"

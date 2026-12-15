@@ -1,15 +1,19 @@
 use crate::PermissionMode;
 use serde::{Deserialize, Serialize};
 
-/// 会话来源：本地前台发起，或由某个可插拔云端大脑远程触发。
+/// 会话来源：本地前台发起，或由某个可插拔云端 Bot 远程触发。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionOrigin {
     Local,
-    Brain { brain_id: String },
+    #[serde(rename = "bot", alias = "brain")]
+    Bot {
+        #[serde(alias = "brain_id")]
+        bot_id: String,
+    },
 }
 
-/// 统一会话状态（用于侧栏呼吸灯与远程大脑轮询/推送）。
+/// 统一会话状态（用于侧栏呼吸灯与远程 Bot 轮询/推送）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
@@ -20,7 +24,7 @@ pub enum SessionStatus {
     Cancelled,
 }
 
-/// 统一会话实体：本地发起与远程大脑发起共享完全一致的数据模型。
+/// 统一会话实体：本地发起与远程 Bot 发起共享完全一致的数据模型。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -30,9 +34,9 @@ pub struct Session {
     pub workspace_id: String,
     pub runner_id: String,
     pub origin: SessionOrigin,
-    /// 会话由大脑创建，或历史中已有大脑发送的指令。
-    #[serde(default)]
-    pub has_brain_prompt: bool,
+    /// 会话由 Bot 创建，或历史中已有 Bot 发送的指令。
+    #[serde(default, alias = "has_brain_prompt")]
+    pub has_bot_prompt: bool,
     pub status: SessionStatus,
     /// 底层 CLI 原生会话 ID（如 `agy --conversation <id>` 或 Codex thread ID），
     /// 用于多轮续聊与“一键在系统终端接管”。
@@ -68,7 +72,7 @@ impl Session {
             title_customized: false,
             workspace_id: workspace_id.into(),
             runner_id: runner_id.into(),
-            has_brain_prompt: matches!(origin, SessionOrigin::Brain { .. }),
+            has_bot_prompt: matches!(origin, SessionOrigin::Bot { .. }),
             origin,
             status: SessionStatus::Idle,
             external_session_id: None,
@@ -84,7 +88,7 @@ impl Session {
     }
 }
 
-/// 会话变更类型（供远程大脑增量同步）。
+/// 会话变更类型（供远程 Bot 增量同步）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionChangeKind {
@@ -122,6 +126,6 @@ pub fn is_local_prompt_sender(sender: &str) -> bool {
         .any(|local| sender.eq_ignore_ascii_case(local))
 }
 
-pub fn is_brain_prompt_sender(sender: &str) -> bool {
+pub fn is_bot_prompt_sender(sender: &str) -> bool {
     !sender.starts_with("plugin:") && !is_local_prompt_sender(sender)
 }

@@ -8,7 +8,7 @@ use tether_core::{PendingApproval, PendingUserQuestion, SessionEventKind};
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NotificationTarget {
     Session(String),
-    BrainWeb(String),
+    BotWeb(String),
     Plugin(String),
 }
 
@@ -24,14 +24,14 @@ pub(crate) struct NotificationPayload {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NotificationAction {
     OpenSession(String),
-    OpenBrainWeb(String),
+    OpenBotWeb(String),
     Plugin(String, String, serde_json::Value),
 }
 
 #[cfg(any(target_os = "macos", test))]
 const SESSION_KIND: &str = "session";
 #[cfg(any(target_os = "macos", test))]
-const BRAIN_WEB_KIND: &str = "brain_web";
+const BOT_WEB_KIND: &str = "bot_web";
 
 #[cfg(any(target_os = "macos", test))]
 impl NotificationAction {
@@ -42,7 +42,7 @@ impl NotificationAction {
                 .ok()
                 .map(|(owner, action, payload)| Self::Plugin(owner, action, payload)),
             SESSION_KIND => Some(Self::OpenSession(id)),
-            BRAIN_WEB_KIND => Some(Self::OpenBrainWeb(id)),
+            BOT_WEB_KIND | "brain_web" => Some(Self::OpenBotWeb(id)),
             _ => None,
         }
     }
@@ -50,7 +50,7 @@ impl NotificationAction {
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) struct WebNotificationEvent {
-    pub brain_id: String,
+    pub bot_id: String,
     pub title: Option<String>,
     pub body: Option<String>,
 }
@@ -66,14 +66,14 @@ pub(crate) fn should_notify_session(
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn should_notify_brain_web(
+pub(crate) fn should_notify_bot_web(
     enabled: bool,
     app_active: bool,
-    brain_web_visible: bool,
-    active_brain_id: Option<&str>,
-    brain_id: &str,
+    bot_web_visible: bool,
+    active_bot_id: Option<&str>,
+    bot_id: &str,
 ) -> bool {
-    enabled && (!app_active || !brain_web_visible || active_brain_id != Some(brain_id))
+    enabled && (!app_active || !bot_web_visible || active_bot_id != Some(bot_id))
 }
 
 fn snippet(text: &str) -> Option<String> {
@@ -149,16 +149,16 @@ pub(crate) fn format_approval_notification(
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn format_brain_web_notification(
-    brain_id: &str,
-    brain_display_name: &str,
+pub(crate) fn format_bot_web_notification(
+    bot_id: &str,
+    bot_display_name: &str,
     title: Option<&str>,
     body: Option<&str>,
 ) -> NotificationPayload {
     let title = match title.map(str::trim).filter(|title| !title.is_empty()) {
-        Some(title) if title.contains(brain_display_name) => title.into(),
-        Some(title) => format!("{brain_display_name} · {title}"),
-        None => format!("{brain_display_name} 已完成回复"),
+        Some(title) if title.contains(bot_display_name) => title.into(),
+        Some(title) => format!("{bot_display_name} · {title}"),
+        None => format!("{bot_display_name} 已完成回复"),
     };
     NotificationPayload {
         title,
@@ -167,8 +167,8 @@ pub(crate) fn format_brain_web_notification(
             .map(str::trim)
             .filter(|body| !body.is_empty())
             .map(|body| body.chars().take(120).collect())
-            .unwrap_or_else(|| "大脑会话已完成，点击查看".into()),
-        target: NotificationTarget::BrainWeb(brain_id.into()),
+            .unwrap_or_else(|| "Bot 会话已完成，点击查看".into()),
+        target: NotificationTarget::BotWeb(bot_id.into()),
     }
 }
 
@@ -370,7 +370,7 @@ mod macos {
 
     use super::{
         NotificationAccess, NotificationAction, NotificationError, NotificationTarget,
-        BRAIN_WEB_KIND, SESSION_KIND,
+        BOT_WEB_KIND, SESSION_KIND,
     };
 
     const ENABLED_KEY: &str = "SystemNotificationsEnabled";
@@ -584,7 +584,7 @@ mod macos {
                 let (kind, id) = match target {
                     NotificationTarget::Plugin(callback) => ("plugin", callback),
                     NotificationTarget::Session(id) => (SESSION_KIND, id),
-                    NotificationTarget::BrainWeb(id) => (BRAIN_WEB_KIND, id),
+                    NotificationTarget::BotWeb(id) => (BOT_WEB_KIND, id),
                 };
                 let info = NSDictionary::from_retained_objects(
                     &[&*NSString::from_str("kind"), &*NSString::from_str("id")],
@@ -637,11 +637,16 @@ mod tests {
                 Some(NotificationAction::OpenSession("one".into())),
             ),
             (
+                Some("bot_web"),
+                Some("web"),
+                Some(NotificationAction::OpenBotWeb("web".into())),
+            ),
+            (
                 Some("brain_web"),
                 Some("web"),
-                Some(NotificationAction::OpenBrainWeb("web".into())),
+                Some(NotificationAction::OpenBotWeb("web".into())),
             ),
-            (Some("Brain_Web"), Some("web"), None),
+            (Some("Bot_Web"), Some("web"), None),
             (Some("session"), Some(" \n"), None),
             (Some("session"), None, None),
             (None, Some("one"), None),
@@ -724,7 +729,7 @@ mod tests {
                 expected
             );
             assert_eq!(
-                ids.map(|id| should_notify_brain_web(enabled, active, visible, id, "target")),
+                ids.map(|id| should_notify_bot_web(enabled, active, visible, id, "target")),
                 expected
             );
         }
@@ -789,29 +794,24 @@ mod tests {
     }
 
     #[test]
-    fn web_notifications_name_the_brain_once_and_summarize_the_reply() {
+    fn web_notifications_name_the_bot_once_and_summarize_the_reply() {
         let long_reply = "答复🧩".repeat(41);
-        let payload = format_brain_web_notification(
-            "brain-1",
-            "大脑 A",
-            Some(" 回复就绪 "),
-            Some(&long_reply),
-        );
+        let payload =
+            format_bot_web_notification("bot-1", "Bot A", Some(" 回复就绪 "), Some(&long_reply));
         assert_eq!(
             payload,
             NotificationPayload {
-                title: "大脑 A · 回复就绪".into(),
+                title: "Bot A · 回复就绪".into(),
                 subtitle: None,
                 body: "答复🧩".repeat(40),
-                target: NotificationTarget::BrainWeb("brain-1".into()),
+                target: NotificationTarget::BotWeb("bot-1".into()),
             }
         );
-        let payload =
-            format_brain_web_notification("brain-1", "大脑 A", Some("大脑 A 回复就绪"), None);
-        assert_eq!(payload.title, "大脑 A 回复就绪");
-        assert_eq!(payload.body, "大脑会话已完成，点击查看");
-        let payload = format_brain_web_notification("brain-1", "大脑 A", Some("  "), Some("\n"));
-        assert_eq!(payload.title, "大脑 A 已完成回复");
-        assert_eq!(payload.body, "大脑会话已完成，点击查看");
+        let payload = format_bot_web_notification("bot-1", "Bot A", Some("Bot A 回复就绪"), None);
+        assert_eq!(payload.title, "Bot A 回复就绪");
+        assert_eq!(payload.body, "Bot 会话已完成，点击查看");
+        let payload = format_bot_web_notification("bot-1", "Bot A", Some("  "), Some("\n"));
+        assert_eq!(payload.title, "Bot A 已完成回复");
+        assert_eq!(payload.body, "Bot 会话已完成，点击查看");
     }
 }

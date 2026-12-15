@@ -11,6 +11,8 @@ fn plugin_icon_resolves_bundled_rail_icons() {
     use crate::icons::AppIcon;
 
     for (name, icon) in [
+        ("bot", AppIcon::Bot),
+        ("brain", AppIcon::Bot),
         ("file-diff", AppIcon::FileDiff),
         ("maximize-2", AppIcon::Maximize2),
         ("panel-right", AppIcon::PanelRight),
@@ -1449,7 +1451,7 @@ label = "打开"
     }
     handle
         .update(&mut visual, |view, window, cx| {
-            view.set_view(View::BrainWeb, window, cx)
+            view.set_view(View::BotWeb, window, cx)
         })
         .unwrap();
     handle
@@ -1802,7 +1804,7 @@ for line in sys.stdin:
     assert_docked(&mut visual, "first", "activity");
     handle
         .update(&mut visual, |view, window, cx| {
-            view.set_view(View::BrainWeb, window, cx)
+            view.set_view(View::BotWeb, window, cx)
         })
         .unwrap();
     closed(&mut visual);
@@ -2799,7 +2801,7 @@ for line in sys.stdin:
                 runner_id: "settings-runner".into(),
                 origin: SessionOrigin::Local,
                 title_customized: false,
-                has_brain_prompt: false,
+                has_bot_prompt: false,
                 external_session_id: None,
                 model: None,
                 thinking_level: None,
@@ -3178,8 +3180,7 @@ sidebar_mode = "{mode}"
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(980.), px(600.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, false);
-        view.rail_order =
-            crate::ui::parse_rail_order("command,plugin:plugin-test,brain_web,plugins");
+        view.rail_order = crate::ui::parse_rail_order("command,plugin:plugin-test,bot_web,plugins");
         view
     });
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
@@ -3202,12 +3203,12 @@ sidebar_mode = "{mode}"
         assert!(visual.debug_bounds(slots[items.len()]).is_none());
     };
     let command = "rail-item:command";
-    let brain = "rail-item:brain_web";
+    let bot = "rail-item:bot_web";
     let management = "rail-item:plugins";
     let plugin = "plugin-rail:plugin-test";
     let none = "plugin-rail:none-test";
     let sessions = "plugin-rail:sessions-test";
-    assert_slots(&mut visual, &[command, brain, management]);
+    assert_slots(&mut visual, &[command, bot, management]);
     assert!(visual.debug_bounds(plugin).is_none());
 
     let sync = |visual: &mut VisualTestContext, scan, plugins| {
@@ -3228,7 +3229,7 @@ sidebar_mode = "{mode}"
     let mut disabled = plugins.clone();
     Arc::make_mut(disabled.get_mut("plugin-test").unwrap()).enabled = false;
     sync(&mut visual, 1, disabled);
-    assert_slots(&mut visual, &[command, brain, management, none, sessions]);
+    assert_slots(&mut visual, &[command, bot, management, none, sessions]);
     assert!(visual.debug_bounds(plugin).is_none());
 
     let drag = |visual: &mut VisualTestContext, from, to| {
@@ -3244,19 +3245,19 @@ sidebar_mode = "{mode}"
         assert!(!visual.update(|_, cx| cx.has_active_drag()));
     };
     let from = visual.debug_bounds(sessions).unwrap().center();
-    let target = visual.debug_bounds(brain).unwrap().center();
+    let target = visual.debug_bounds(bot).unwrap().center();
     drag(&mut visual, from, target);
-    assert_slots(&mut visual, &[command, sessions, brain, management, none]);
+    assert_slots(&mut visual, &[command, sessions, bot, management, none]);
 
     sync(&mut visual, 2, plugins);
     assert_slots(
         &mut visual,
-        &[command, plugin, sessions, brain, management, none],
+        &[command, plugin, sessions, bot, management, none],
     );
     let from = visual.debug_bounds(command).unwrap().center();
     let target = visual.debug_bounds(sessions).unwrap().center();
     drag(&mut visual, from, target);
-    let reordered = [plugin, sessions, command, brain, management, none];
+    let reordered = [plugin, sessions, command, bot, management, none];
     assert_slots(&mut visual, &reordered);
     let settings = visual.debug_bounds("rail-item:settings").unwrap();
     let last = visual.debug_bounds(none).unwrap();
@@ -4315,7 +4316,7 @@ sidebar_mode = "plugin"
                     "kind": "row", "gap": "none", "wrap": false,
                     "children": [
                         {"kind": "avatar", "name": "Avery", "tone": "info"},
-                        {"kind": "avatar", "name": "Blaire", "tone": "brain", "overlap": true},
+                        {"kind": "avatar", "name": "Blaire", "tone": "bot", "overlap": true},
                         {"kind": "avatar", "name": "Casey", "tone": "success"}
                     ]
                 },
@@ -4471,13 +4472,12 @@ sidebar_mode = "plugin"
                     && bubble.contains(&bounds.center())
             }));
 
-            let avatars =
-                [palette.tool_verb, palette.brain_accent, palette.status_ok].map(|tone| {
-                    quads
-                        .iter()
-                        .find(|quad| quad.background == tone.opacity(0.18).into())
-                        .unwrap()
-                });
+            let avatars = [palette.tool_verb, palette.bot_accent, palette.status_ok].map(|tone| {
+                quads
+                    .iter()
+                    .find(|quad| quad.background == tone.opacity(0.18).into())
+                    .unwrap()
+            });
             let [first, middle, last] = avatars.map(|quad| quad.bounds);
             assert!(first.left() < middle.left() && middle.left() < first.right());
             assert!(middle.left() < last.left() && last.left() >= middle.right());
@@ -5365,9 +5365,9 @@ main_layout = "fixed"
 hide_host_header = true
 [webview]
 entry = "index.html"
-[[brains]]
-id = "frontend-brain"
-display_name = "测试大脑"
+[[bots]]
+id = "frontend-bot"
+display_name = "测试 Bot"
 web_url = "https://example.invalid/"
 "#,
     )
@@ -5910,7 +5910,7 @@ fn chat_message_shares_copy_disclosures_and_turn_projection_across_slots(cx: &mu
                 title: id.into(),
                 origin: SessionOrigin::Local,
                 title_customized: false,
-                has_brain_prompt: false,
+                has_bot_prompt: false,
                 status: SessionStatus::Completed,
                 external_session_id: None,
                 model: None,

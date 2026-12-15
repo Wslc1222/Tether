@@ -320,7 +320,7 @@ fn sidebar_session(id: &str, workspace: &str, title: &str) -> Session {
         workspace_id: workspace.into(),
         runner_id: "test-runner".into(),
         title_customized: false,
-        has_brain_prompt: false,
+        has_bot_prompt: false,
         origin: SessionOrigin::Local,
         status: SessionStatus::Completed,
         external_session_id: None,
@@ -550,7 +550,7 @@ fn completed_failed_and_new_control_requests_promote_sessions_in_each_sort_mode(
 }
 
 #[gpui_kit::test]
-fn session_badges_keep_the_brain_to_runner_chain_in_the_header_and_reveal_sidebar_source_on_hover(
+fn session_badges_keep_the_bot_to_runner_chain_in_the_header_and_reveal_sidebar_source_on_hover(
     cx: &mut TestAppContext,
 ) {
     let store = SqliteStore::open_in_memory().unwrap();
@@ -601,7 +601,7 @@ fn session_badges_keep_the_brain_to_runner_chain_in_the_header_and_reveal_sideba
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     let sidebar_icons: &'static str = format!("session-icons:{}", session.id).leak();
     let sidebar_title: &'static str = format!("session-title:{}", session.id).leak();
-    let sidebar_brain: &'static str = format!("session-brain-badge:{}", session.id).leak();
+    let sidebar_bot: &'static str = format!("session-bot-badge:{}", session.id).leak();
     let bounds = |visual: &mut VisualTestContext| {
         visual.update(|window, cx| window.draw(cx).clear(cx));
         (
@@ -630,7 +630,7 @@ fn session_badges_keep_the_brain_to_runner_chain_in_the_header_and_reveal_sideba
             .iter()
             .any(|entry| entry.visible() && entry.text() == "跟随 CLI 原生"))
     });
-    assert!(visual.debug_bounds(sidebar_brain).is_none());
+    assert!(visual.debug_bounds(sidebar_bot).is_none());
     assert!(visual.debug_bounds("session-source-arrow").is_none());
 
     handle
@@ -641,7 +641,7 @@ fn session_badges_keep_the_brain_to_runner_chain_in_the_header_and_reveal_sideba
                 request_id: None,
                 timestamp_ms: session.updated_at_ms,
                 kind: SessionEventKind::Prompt {
-                    sender: "brain-x".into(),
+                    sender: "bot-x".into(),
                     text: "继续".into(),
                     images: Vec::new(),
                 },
@@ -651,27 +651,27 @@ fn session_badges_keep_the_brain_to_runner_chain_in_the_header_and_reveal_sideba
                 .unwrap();
             assert_eq!(
                 view.session_badge_label(&view.state.active().unwrap().session),
-                "大脑指令 → 测试执行器"
+                "Bot 指令 → 测试执行器"
             );
             cx.notify();
         })
         .unwrap();
-    let (brain_icons, brain_title, metadata_width) = bounds(&mut visual);
-    assert_eq!(brain_icons, icons);
-    assert_eq!(brain_title, title);
-    assert!(visual.debug_bounds(sidebar_brain).is_none());
+    let (bot_icons, bot_title, metadata_width) = bounds(&mut visual);
+    assert_eq!(bot_icons, icons);
+    assert_eq!(bot_title, title);
+    assert!(visual.debug_bounds(sidebar_bot).is_none());
     assert!(visual.debug_bounds("session-source-arrow").is_some());
     assert!(visual.debug_bounds("session-permission").is_some());
-    let brain_width = metadata_width.unwrap();
-    assert!(brain_width > px(49.));
-    visual.simulate_mouse_move(brain_title.center(), None, Default::default());
+    let bot_width = metadata_width.unwrap();
+    assert!(bot_width > px(49.));
+    visual.simulate_mouse_move(bot_title.center(), None, Default::default());
     let (_, hovered_title, _) = bounds(&mut visual);
-    let brain = visual.debug_bounds(sidebar_brain).unwrap();
+    let bot = visual.debug_bounds(sidebar_bot).unwrap();
     assert_eq!(hovered_title.left(), title.left());
-    assert_eq!(brain.center().y, hovered_title.center().y);
-    assert!(brain.left() > hovered_title.right());
-    assert_eq!(brain.size.width, px(13.));
-    assert!(hovered_title.size.width < brain_title.size.width);
+    assert_eq!(bot.center().y, hovered_title.center().y);
+    assert!(bot.left() > hovered_title.right());
+    assert_eq!(bot.size.width, px(13.));
+    assert!(hovered_title.size.width < bot_title.size.width);
     visual.simulate_mouse_down(
         hovered_title.center(),
         MouseButton::Right,
@@ -684,25 +684,25 @@ fn session_badges_keep_the_brain_to_runner_chain_in_the_header_and_reveal_sideba
     );
     visual.simulate_mouse_move(point(px(710.), px(260.)), None, Default::default());
     bounds(&mut visual);
-    assert!(visual.debug_bounds(sidebar_brain).is_some());
+    assert!(visual.debug_bounds(sidebar_bot).is_some());
     visual.simulate_keystrokes("escape");
     bounds(&mut visual);
-    assert!(visual.debug_bounds(sidebar_brain).is_none());
+    assert!(visual.debug_bounds(sidebar_bot).is_none());
 
     handle
         .update(&mut visual, |view, _, cx| {
             let session = &mut view.state.active_mut().unwrap().session;
             session.model = Some("long-model-".repeat(20));
-            session.origin = SessionOrigin::Brain {
-                brain_id: "remote".into(),
+            session.origin = SessionOrigin::Bot {
+                bot_id: "remote".into(),
             };
-            session.has_brain_prompt = false;
+            session.has_bot_prompt = false;
             cx.notify();
         })
         .unwrap();
     let (sidebar_bounds, _, metadata_width) = bounds(&mut visual);
     assert_eq!(sidebar_bounds, icons);
-    assert_eq!(metadata_width, Some(brain_width));
+    assert_eq!(metadata_width, Some(bot_width));
     assert!(visual.debug_bounds("session-source-arrow").is_some());
 }
 
@@ -731,7 +731,7 @@ fn sidebar_workspace_spacing_and_session_content_are_consistent(cx: &mut TestApp
                 workspace_id: workspace_id.into(),
                 runner_id: "test-runner".into(),
                 title_customized: false,
-                has_brain_prompt: false,
+                has_bot_prompt: false,
                 origin: SessionOrigin::Local,
                 status: SessionStatus::Completed,
                 external_session_id: None,
@@ -829,7 +829,7 @@ fn sidebar_session_actions_copy_ids_and_restore_composer(cx: &mut TestAppContext
                 workspace_id: "work".into(),
                 runner_id: "test-runner".into(),
                 title_customized: false,
-                has_brain_prompt: false,
+                has_bot_prompt: false,
                 origin: SessionOrigin::Local,
                 status: SessionStatus::Completed,
                 external_session_id: external_id.map(str::to_owned),
@@ -1476,7 +1476,7 @@ fn session_notification_opens_a_collapsed_workspace_and_reveals_the_target_page(
         view
     });
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    for (source, stale) in [(View::Settings, false), (View::BrainWeb, true)] {
+    for (source, stale) in [(View::Settings, false), (View::BotWeb, true)] {
         handle
             .update(&mut visual, |view, window, cx| {
                 view.set_view(source, window, cx);
@@ -1538,7 +1538,7 @@ fn locate_active_session_opens_groups_reveals_the_exact_row_and_keeps_the_main_v
         .unwrap();
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(820.), px(350.)), |window, cx| {
-        let mut view = TetherWindow::loading(window, cx, View::BrainWeb, false);
+        let mut view = TetherWindow::loading(window, cx, View::BotWeb, false);
         view.state = ConsoleState::load(&runtime).unwrap();
         view.state.select(&runtime, "target-8").unwrap();
         view.runtime = Some(runtime);
@@ -1562,7 +1562,7 @@ fn locate_active_session_opens_groups_reveals_the_exact_row_and_keeps_the_main_v
     assert!(visual.debug_bounds("session-locate-highlight").is_some());
     handle
         .update(&mut visual, |view, _, _| {
-            assert_eq!(view.view, View::BrainWeb);
+            assert_eq!(view.view, View::BotWeb);
             assert_eq!(view.state.active().unwrap().session.id, "target-8");
             assert!(!view.collapsed_workspace_groups.contains(&group.id));
             assert!(!view.collapsed_workspaces.contains("target"));
@@ -2191,7 +2191,7 @@ fn minimap_summarizes_turns_across_the_loaded_page_boundary() {
             message: "\n先前的错误\n错误详情".into(),
         },
         prompt(
-            "remote-brain",
+            "remote-bot",
             format!("\n {first_line}完\n第二行"),
             Vec::new(),
         ),
@@ -2238,28 +2238,28 @@ fn minimap_summarizes_turns_across_the_loaded_page_boundary() {
             TurnMinimapItem {
                 index: 0,
                 loaded: false,
-                from_brain: false,
+                from_bot: false,
                 substantial: false,
                 preview: "先前的错误".into()
             },
             TurnMinimapItem {
                 index: 1,
                 loaded: false,
-                from_brain: true,
+                from_bot: true,
                 substantial: false,
                 preview: format!("{first_line}…")
             },
             TurnMinimapItem {
                 index: 2,
                 loaded: true,
-                from_brain: false,
+                from_bot: false,
                 substantial: true,
                 preview: "图片消息".into()
             },
             TurnMinimapItem {
                 index: 3,
                 loaded: true,
-                from_brain: false,
+                from_bot: false,
                 substantial: true,
                 preview: "合计字符数".into()
             },
@@ -2282,7 +2282,7 @@ fn minimap_browsing_marks_the_turn_at_the_top_of_the_viewport() {
 }
 
 #[test]
-fn distinguishes_local_prompt_senders_from_remote_brain_ids() {
+fn distinguishes_local_prompt_senders_from_remote_bot_ids() {
     for sender in [
         "你",
         "本地",
@@ -2295,7 +2295,7 @@ fn distinguishes_local_prompt_senders_from_remote_brain_ids() {
     ] {
         assert!(is_local_prompt_sender(sender), "{sender:?}");
     }
-    for sender in ["remote-brain", "custom-adapter", "本地大脑"] {
+    for sender in ["remote-bot", "custom-adapter", "本地 Bot"] {
         assert!(!is_local_prompt_sender(sender), "{sender:?}");
     }
 }
@@ -2484,7 +2484,7 @@ fn process_header_tracks_running_tool_and_tail_thought() {
 }
 
 #[test]
-fn only_long_brain_prompts_get_a_unicode_safe_excerpt() {
+fn only_long_bot_prompts_get_a_unicode_safe_excerpt() {
     let four_lines = "第一行\n第二行\n第三行\n第四行";
     assert_eq!(collapsed_prompt_excerpt(""), None);
     assert_eq!(collapsed_prompt_excerpt("请检查本次改动"), None);
@@ -2502,7 +2502,7 @@ fn only_long_brain_prompts_get_a_unicode_safe_excerpt() {
 }
 
 #[gpui_kit::test]
-fn timeline_discloses_brain_prompts_and_mixed_process_items_independently(cx: &mut TestAppContext) {
+fn timeline_discloses_bot_prompts_and_mixed_process_items_independently(cx: &mut TestAppContext) {
     let store = SqliteStore::open_in_memory().unwrap();
     let workspace = Workspace {
         id: "workspace".into(),
@@ -2520,9 +2520,9 @@ fn timeline_discloses_brain_prompts_and_mixed_process_items_independently(cx: &m
         workspace_id: workspace.id,
         runner_id: "test-runner".into(),
         title_customized: false,
-        has_brain_prompt: true,
-        origin: SessionOrigin::Brain {
-            brain_id: "test-brain".into(),
+        has_bot_prompt: true,
+        origin: SessionOrigin::Bot {
+            bot_id: "test-bot".into(),
         },
         status: SessionStatus::Completed,
         external_session_id: None,
@@ -2537,7 +2537,7 @@ fn timeline_discloses_brain_prompts_and_mixed_process_items_independently(cx: &m
     };
     store.create_session(&session).unwrap();
     let prompt = |text: &str| SessionEventKind::Prompt {
-        sender: "test-brain".into(),
+        sender: "test-bot".into(),
         text: text.into(),
         images: Vec::new(),
     };
@@ -2711,7 +2711,7 @@ fn minimap_test_runtime(sessions: &[(&str, i64)]) -> Arc<TetherRuntime> {
                 workspace_id: workspace.id.clone(),
                 runner_id: "test-runner".into(),
                 title_customized: false,
-                has_brain_prompt: turns > 1 || matches!(id, "long-one" | "long-image"),
+                has_bot_prompt: turns > 1 || matches!(id, "long-one" | "long-image"),
                 origin: SessionOrigin::Local,
                 status: SessionStatus::Completed,
                 external_session_id: None,
@@ -2727,12 +2727,12 @@ fn minimap_test_runtime(sessions: &[(&str, i64)]) -> Arc<TetherRuntime> {
             .unwrap();
         for index in 0..turns {
             let sender = if index == 0 && (turns > 1 || matches!(id, "long-one" | "long-image")) {
-                "test-brain"
+                "test-bot"
             } else {
                 "你"
             };
             let text = if matches!(id, "long-one" | "long-image") {
-                "这是可展开的大脑指令。\n\n".repeat(12)
+                "这是可展开的 Bot 指令。\n\n".repeat(12)
             } else if sender == "你" {
                 format!("第 {} 轮指令", index + 1)
             } else {
@@ -3032,7 +3032,7 @@ fn minimap_restores_each_session_and_follows_unread_and_live_replies(cx: &mut Te
             request_id: Some(format!("overflow-{index}")),
             timestamp_ms: index,
             kind: SessionEventKind::Prompt {
-                sender: "远程大脑".into(),
+                sender: "远程 Bot".into(),
                 text: "新的指令".into(),
                 images: Vec::new(),
             },
@@ -3597,7 +3597,7 @@ fn approval_card_replies_to_runner_and_background_notification_opens_the_session
 }
 
 #[gpui_kit::test]
-fn brain_web_clears_sidebar_session_highlight_until_returning_to_command(cx: &mut TestAppContext) {
+fn bot_web_clears_sidebar_session_highlight_until_returning_to_command(cx: &mut TestAppContext) {
     let store = SqliteStore::open_in_memory().unwrap();
     store
         .create_workspace(&Workspace {
@@ -3617,7 +3617,7 @@ fn brain_web_clears_sidebar_session_highlight_until_returning_to_command(cx: &mu
             title: "当前会话".into(),
             runner_id: "test-runner".into(),
             title_customized: false,
-            has_brain_prompt: false,
+            has_bot_prompt: false,
             origin: SessionOrigin::Local,
             status: SessionStatus::Completed,
             external_session_id: None,
@@ -3650,7 +3650,7 @@ fn brain_web_clears_sidebar_session_highlight_until_returning_to_command(cx: &mu
 
     handle
         .update(&mut visual, |view, window, cx| {
-            view.show_view(View::BrainWeb, window, cx);
+            view.show_view(View::BotWeb, window, cx);
         })
         .unwrap();
     visual.update(|window, cx| window.draw(cx).clear(cx));
@@ -3678,7 +3678,7 @@ fn session_indicator_rules_cover_all_four_states_mutually_exclusively() {
         title: id.into(),
         runner_id: "test-runner".into(),
         title_customized: false,
-        has_brain_prompt: false,
+        has_bot_prompt: false,
         origin: SessionOrigin::Local,
         status,
         external_session_id: None,
@@ -3812,7 +3812,7 @@ fn sidebar_session_rows_render_single_status_dot_for_running_failed_and_complete
                 title: id.into(),
                 runner_id: "test-runner".into(),
                 title_customized: false,
-                has_brain_prompt: false,
+                has_bot_prompt: false,
                 origin: SessionOrigin::Local,
                 status,
                 external_session_id: None,

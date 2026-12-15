@@ -64,7 +64,7 @@ internal class TetherColors(val dark: Boolean) {
     val codeBg = color(0xEFF5F2, 0x1D2226)
     val runnerCodex = color(0x694BE0, 0xA48BFF)
     val runnerAgy = color(0x0284C7, 0x38BDF8)
-    val brainAccent = color(0xD4790A, 0xF5AE52)
+    val botAccent = color(0xD4790A, 0xF5AE52)
     val markdownLink = color(0x3B5BDB, 0x8FA8FF)
 }
 
@@ -114,7 +114,7 @@ internal fun TetherTheme(appearance: Appearance, content: @Composable () -> Unit
         inversePrimary = if (dark) lightPalette.accent else darkPalette.accent,
         secondary = palette.accent, onSecondary = palette.accentFg,
         secondaryContainer = palette.insetBg, onSecondaryContainer = palette.textPrimary,
-        tertiary = palette.brainAccent, onTertiary = palette.accentFg,
+        tertiary = palette.botAccent, onTertiary = palette.accentFg,
         tertiaryContainer = palette.insetBg, onTertiaryContainer = palette.textPrimary,
         background = palette.canvasBg, onBackground = palette.textPrimary,
         surface = palette.surfaceBg, onSurface = palette.textPrimary,

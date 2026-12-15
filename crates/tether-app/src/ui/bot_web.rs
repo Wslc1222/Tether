@@ -12,10 +12,10 @@ use gpui_kit::{
 };
 #[cfg(all(target_os = "macos", not(test)))]
 use objc2_foundation::{NSString, NSUserDefaults};
-use tether_brains::BrainDescriptor;
+use tether_bots::BotDescriptor;
 
 use crate::notifications::{
-    format_brain_web_notification, should_notify_brain_web, WebNotificationEvent,
+    format_bot_web_notification, should_notify_bot_web, WebNotificationEvent,
 };
 #[cfg(target_os = "macos")]
 use crate::{
@@ -31,33 +31,32 @@ use super::{
 use super::{TetherWindow, View};
 
 #[cfg(all(target_os = "macos", not(test)))]
-const SELECTION_KEY: &str = "SelectedBrainWeb";
+const SELECTION_KEY: &str = "SelectedBotWeb";
 #[cfg(target_os = "macos")]
 const REFRESH_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::{BrainDescriptor, BrainWebState};
+    use super::{BotDescriptor, BotWebState};
 
     #[test]
-    fn startup_preloads_only_one_brain_web_page() {
-        let mut state = BrainWebState {
+    fn startup_preloads_only_one_bot_web_page() {
+        let mut state = BotWebState {
             preview_url: None,
-            ..BrainWebState::new()
+            ..BotWebState::new()
         };
-        let candidate = |state: &BrainWebState| {
-            let brains =
-                ["manual", "first-auto", "second-auto", "last"].map(|id| BrainDescriptor {
-                    id: id.into(),
-                    display_name: id.into(),
-                    web_url: Some("https://example.invalid".into()),
-                    web_presentation: None,
-                    web_notification: None,
-                    fields: (&[][..]).into(),
-                });
+        let candidate = |state: &BotWebState| {
+            let bots = ["manual", "first-auto", "second-auto", "last"].map(|id| BotDescriptor {
+                id: id.into(),
+                display_name: id.into(),
+                web_url: Some("https://example.invalid".into()),
+                web_presentation: None,
+                web_notification: None,
+                fields: (&[][..]).into(),
+            });
             state
-                .preload_candidate(brains.into_iter(), |id| id.ends_with("-auto"))
-                .map(|brain| brain.id)
+                .preload_candidate(bots.into_iter(), |id| id.ends_with("-auto"))
+                .map(|bot| bot.id)
         };
         assert_eq!(candidate(&state).as_deref(), Some("first-auto"));
         state.selected = Some("last".into());
@@ -72,34 +71,40 @@ mod tests {
     }
 }
 
-pub(super) struct BrainWebState {
+pub(super) struct BotWebState {
     selected: Option<String>,
     #[cfg(target_os = "macos")]
     preview_url: Option<String>,
     #[cfg(target_os = "macos")]
-    pages: HashMap<String, BrainPage>,
+    pages: HashMap<String, BotPage>,
     #[cfg(target_os = "macos")]
     refresh: Option<Task<()>>,
     pub(super) notifications: Option<Sender<WebNotificationEvent>>,
 }
 
 #[cfg(target_os = "macos")]
-struct BrainPage {
+struct BotPage {
     entry_url: String,
     view: Rc<WebView>,
 }
 
-impl BrainWebState {
+impl BotWebState {
     pub(super) fn new() -> Self {
         Self {
             #[cfg(not(test))]
-            selected: NSUserDefaults::standardUserDefaults()
-                .stringForKey(&NSString::from_str(SELECTION_KEY))
-                .map(|id| id.to_string()),
+            selected: {
+                let defaults = NSUserDefaults::standardUserDefaults();
+                defaults
+                    .stringForKey(&NSString::from_str(SELECTION_KEY))
+                    .or_else(|| defaults.stringForKey(&NSString::from_str("SelectedBrainWeb")))
+                    .map(|id| id.to_string())
+            },
             #[cfg(test)]
             selected: None,
             #[cfg(target_os = "macos")]
-            preview_url: env::var("TETHER_BRAIN_WEB_URL").ok(),
+            preview_url: env::var("TETHER_BOT_WEB_URL")
+                .or_else(|_| env::var("TETHER_BRAIN_WEB_URL"))
+                .ok(),
             #[cfg(target_os = "macos")]
             pages: HashMap::new(),
             #[cfg(target_os = "macos")]
@@ -112,13 +117,13 @@ impl BrainWebState {
     pub(super) fn hide(&mut self, window: &Window, view: View) {
         self.refresh = None;
         for page in self.pages.values() {
-            if view == View::BrainWeb {
+            if view == View::BotWeb {
                 page.view.hide_without_restoring_focus();
             } else {
                 page.view.hide();
             }
         }
-        if view != View::BrainWeb {
+        if view != View::BotWeb {
             ensure_gpui_first_responder(window);
         }
     }
@@ -126,12 +131,12 @@ impl BrainWebState {
     #[cfg(target_os = "macos")]
     fn page(
         &mut self,
-        brain: &BrainDescriptor,
+        bot: &BotDescriptor,
         entry_url: String,
         window: &Window,
     ) -> Option<Rc<WebView>> {
-        let rule = brain.web_presentation.clone();
-        if let Some(page) = self.pages.get_mut(brain.id.as_ref()) {
+        let rule = bot.web_presentation.clone();
+        if let Some(page) = self.pages.get_mut(bot.id.as_ref()) {
             if page.entry_url != entry_url
                 && page.view.navigate(&entry_url, rule.clone(), &entry_url)
             {
@@ -140,7 +145,7 @@ impl BrainWebState {
             return Some(page.view.clone());
         }
 
-        let view = Rc::new(WebView::new(window, brain, self.notifications.clone())?);
+        let view = Rc::new(WebView::new(window, bot, self.notifications.clone())?);
         if !self
             .preview_url
             .take()
@@ -150,8 +155,8 @@ impl BrainWebState {
             return None;
         }
         self.pages.insert(
-            brain.id.to_string(),
-            BrainPage {
+            bot.id.to_string(),
+            BotPage {
                 entry_url,
                 view: view.clone(),
             },
@@ -162,16 +167,16 @@ impl BrainWebState {
     #[cfg(target_os = "macos")]
     fn preload_candidate(
         &self,
-        mut brains: impl Iterator<Item = BrainDescriptor>,
+        mut bots: impl Iterator<Item = BotDescriptor>,
         auto_connect: impl Fn(&str) -> bool,
-    ) -> Option<BrainDescriptor> {
+    ) -> Option<BotDescriptor> {
         // 开发预览依然由用户最先打开的网页取得。
         if self.preview_url.is_some() {
             return None;
         }
         match self.selected.as_deref() {
-            Some(id) => brains.find(|brain| brain.id == id),
-            None => brains.find(|brain| auto_connect(&brain.id)),
+            Some(id) => bots.find(|bot| bot.id == id),
+            None => bots.find(|bot| auto_connect(&bot.id)),
         }
     }
 }
@@ -179,24 +184,22 @@ impl BrainWebState {
 impl TetherWindow {
     pub(super) fn subscribe_web_notifications(&mut self, window: &Window, cx: &mut Context<Self>) {
         let (send, receive) = unbounded::<WebNotificationEvent>();
-        self.brain_web.notifications = Some(send);
+        self.bot_web.notifications = Some(send);
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(event) = receive.recv().await {
                 if view
                     .update_in(cx, |view, window, cx| {
-                        view.record_brain_web_notification(&event.brain_id, window, cx);
-                        if should_notify_brain_web(
+                        view.record_bot_web_notification(&event.bot_id, window, cx);
+                        if should_notify_bot_web(
                             view.notifications.enabled(),
                             window.is_window_active(),
-                            view.view == View::BrainWeb,
-                            view.selected_web_brain()
-                                .as_ref()
-                                .map(|brain| brain.id.as_ref()),
-                            &event.brain_id,
+                            view.view == View::BotWeb,
+                            view.selected_web_bot().as_ref().map(|bot| bot.id.as_ref()),
+                            &event.bot_id,
                         ) {
-                            if let Some(name) = view.bridge.display_name(&event.brain_id) {
-                                view.notifications.send(format_brain_web_notification(
-                                    &event.brain_id,
+                            if let Some(name) = view.bridge.display_name(&event.bot_id) {
+                                view.notifications.send(format_bot_web_notification(
+                                    &event.bot_id,
                                     name,
                                     event.title.as_deref(),
                                     event.body.as_deref(),
@@ -213,65 +216,55 @@ impl TetherWindow {
         .detach();
     }
 
-    fn active_web_brain_id(&self, window: &Window) -> Option<String> {
-        if window.is_window_active() && self.view == View::BrainWeb {
-            self.selected_web_brain().map(|brain| brain.id.to_string())
+    fn active_web_bot_id(&self, window: &Window) -> Option<String> {
+        if window.is_window_active() && self.view == View::BotWeb {
+            self.selected_web_bot().map(|bot| bot.id.to_string())
         } else {
             None
         }
     }
 
-    fn record_brain_web_notification(
+    fn record_bot_web_notification(
         &mut self,
-        brain_id: &str,
+        bot_id: &str,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_web_brain_id(window).as_deref() != Some(brain_id)
-            && self.unread_brain_webs.insert(brain_id.into())
+        if self.active_web_bot_id(window).as_deref() != Some(bot_id)
+            && self.unread_bot_webs.insert(bot_id.into())
         {
             cx.notify();
         }
     }
 
-    pub(super) fn clear_active_brain_web_unread(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(id) = self.active_web_brain_id(window) {
-            if self.unread_brain_webs.remove(&id) {
+    pub(super) fn clear_active_bot_web_unread(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_web_bot_id(window) {
+            if self.unread_bot_webs.remove(&id) {
                 cx.notify();
             }
         }
     }
 
-    fn selected_web_brain(&self) -> Option<BrainDescriptor> {
-        let mut brains = self.bridge.web_brains().map(|(brain, _)| brain);
-        let first = brains.next()?;
-        if self.brain_web.selected.as_deref() == Some(first.id.as_ref()) {
+    fn selected_web_bot(&self) -> Option<BotDescriptor> {
+        let mut bots = self.bridge.web_bots().map(|(bot, _)| bot);
+        let first = bots.next()?;
+        if self.bot_web.selected.as_deref() == Some(first.id.as_ref()) {
             Some(first)
         } else {
-            brains
-                .find(|brain| self.brain_web.selected.as_deref() == Some(brain.id.as_ref()))
+            bots.find(|bot| self.bot_web.selected.as_deref() == Some(bot.id.as_ref()))
                 .or(Some(first))
         }
     }
 
-    pub(super) fn select_brain_web(
-        &mut self,
-        id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.bridge.web_brains().any(|(brain, _)| brain.id == id) {
+    pub(super) fn select_bot_web(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.bridge.web_bots().any(|(bot, _)| bot.id == id) {
             return;
         }
         #[cfg(target_os = "macos")]
-        if self.selected_web_brain().is_none_or(|brain| brain.id != id) {
-            self.brain_web.hide(window, self.view.clone());
+        if self.selected_web_bot().is_none_or(|bot| bot.id != id) {
+            self.bot_web.hide(window, self.view.clone());
         }
-        self.brain_web.selected = Some(id.into());
+        self.bot_web.selected = Some(id.into());
         #[cfg(all(target_os = "macos", not(test)))]
         // SAFETY: NSString 是 NSUserDefaults 支持的属性列表值。
         unsafe {
@@ -280,66 +273,66 @@ impl TetherWindow {
                 &NSString::from_str(SELECTION_KEY),
             );
         }
-        self.show_view(View::BrainWeb, window, cx);
+        self.show_view(View::BotWeb, window, cx);
     }
 }
 
 #[cfg(target_os = "macos")]
 impl TetherWindow {
-    pub(super) fn preload_brain_web(&mut self, window: &Window) {
+    pub(super) fn preload_bot_web(&mut self, window: &Window) {
         let Some(manager) = self.bridge.manager() else {
             return;
         };
-        let brains = self.bridge.web_brains().map(|(brain, _)| brain);
-        if let Some(brain) = self
-            .brain_web
-            .preload_candidate(brains, |id| manager.auto_connect(id))
+        let bots = self.bridge.web_bots().map(|(bot, _)| bot);
+        if let Some(bot) = self
+            .bot_web
+            .preload_candidate(bots, |id| manager.auto_connect(id))
         {
-            if let Some(url) = manager.web_url(&brain.id) {
+            if let Some(url) = manager.web_url(&bot.id) {
                 // page 只创建和导航，布局网页分栏时才调用 show。
-                self.brain_web.page(&brain, url, window);
+                self.bot_web.page(&bot, url, window);
             }
         }
     }
 
-    fn refresh_brain_web(&mut self, cx: &mut Context<Self>) {
-        if self.view != View::BrainWeb || self.brain_web.refresh.is_some() {
+    fn refresh_bot_web(&mut self, cx: &mut Context<Self>) {
+        if self.view != View::BotWeb || self.bot_web.refresh.is_some() {
             return;
         }
-        let Some(brain) = self.selected_web_brain() else {
+        let Some(bot) = self.selected_web_bot() else {
             return;
         };
         let Some(probe) = self
-            .brain_web
+            .bot_web
             .pages
-            .get(brain.id.as_ref())
+            .get(bot.id.as_ref())
             .and_then(|page| page.view.probe_responsive(REFRESH_PROBE_TIMEOUT))
         else {
             return;
         };
-        self.brain_web.refresh = Some(cx.spawn(async move |view, cx| {
+        self.bot_web.refresh = Some(cx.spawn(async move |view, cx| {
             let response = probe.await;
             let _ = view.update(cx, |view, cx| {
-                view.brain_web.refresh = None;
+                view.bot_web.refresh = None;
                 cx.notify();
                 match response {
                     Ok(true) => {
-                        if let Some(page) = view.brain_web.pages.get(brain.id.as_ref()) {
+                        if let Some(page) = view.bot_web.pages.get(bot.id.as_ref()) {
                             page.view.reload();
                         }
                     }
                     Ok(false) => {
-                        let Some(BrainPage {
+                        let Some(BotPage {
                             entry_url,
                             view: old,
-                        }) = view.brain_web.pages.remove(brain.id.as_ref())
+                        }) = view.bot_web.pages.remove(bot.id.as_ref())
                         else {
                             return;
                         };
                         if let Some(replacement) = old.rebuild(&entry_url) {
-                            view.brain_web.pages.insert(
-                                brain.id.to_string(),
-                                BrainPage {
+                            view.bot_web.pages.insert(
+                                bot.id.to_string(),
+                                BotPage {
                                     entry_url,
                                     view: Rc::new(replacement),
                                 },
@@ -356,18 +349,18 @@ impl TetherWindow {
         cx.notify();
     }
 
-    pub(super) fn brain_web_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn bot_web_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let manager = self.bridge.manager();
-        let brains: Vec<_> = self.bridge.web_brains().collect();
-        let selected = self.selected_web_brain();
-        let page = selected.as_ref().and_then(|brain| {
-            let url = manager?.web_url(brain.id.as_ref())?;
-            self.brain_web.page(brain, url, window)
+        let bots: Vec<_> = self.bridge.web_bots().collect();
+        let selected = self.selected_web_bot();
+        let page = selected.as_ref().and_then(|bot| {
+            let url = manager?.web_url(bot.id.as_ref())?;
+            self.bot_web.page(bot, url, window)
         });
         let presentation = selected
             .as_ref()
-            .and_then(|brain| brain.web_presentation.as_ref())
+            .and_then(|bot| bot.web_presentation.as_ref())
             .map(|_| {
                 let page = page.clone();
                 let enabled = page
@@ -420,10 +413,10 @@ impl TetherWindow {
         } else {
             (AppIcon::PanelLeftClose, "收起会话栏")
         };
-        let choices = brains
+        let choices = bots
             .into_iter()
-            .map(|(brain, state)| {
-                let id = brain.id.to_string();
+            .map(|(bot, state)| {
+                let id = bot.id.to_string();
                 let choice_id = SharedString::from(format!("web-choice/{id}"));
                 let active = selected.as_ref().is_some_and(|selected| selected.id == id);
                 let (status, color) = connection_appearance(state, cx);
@@ -432,15 +425,15 @@ impl TetherWindow {
                     .px(px(10.))
                     .text_size(px(12.5))
                     .flex_shrink_0()
-                    .label(brain.display_name.to_string())
+                    .label(bot.display_name.to_string())
                     .child(status_dot(color))
-                    .accessibility_label(format!("{}，{status}", brain.display_name))
+                    .accessibility_label(format!("{}，{status}", bot.display_name))
                     .tooltip(status)
                     .tooltip_placement(Placement::Left)
                     .toggled(active)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if !active {
-                            view.select_brain_web(&id, window, cx);
+                            view.select_bot_web(&id, window, cx);
                         }
                     }));
                 quiet_button(
@@ -457,7 +450,7 @@ impl TetherWindow {
             })
             .collect::<Vec<_>>();
         let toolbar = h_flex()
-            .debug_selector(|| "brain-web-toolbar".into())
+            .debug_selector(|| "bot-web-toolbar".into())
             .h(px(CHROME_TOP))
             .min_w_0()
             .flex_shrink_0()
@@ -474,7 +467,7 @@ impl TetherWindow {
             )
             .child(
                 h_flex()
-                    .id("web-brains")
+                    .id("web-bots")
                     .flex_1()
                     .min_w_0()
                     .gap_1()
@@ -491,8 +484,8 @@ impl TetherWindow {
                     .children(navigation)
                     .child(
                         web_button("web-reload", AppIcon::RefreshCw, "刷新")
-                            .disabled(page.is_none() || self.brain_web.refresh.is_some())
-                            .on_click(cx.listener(|view, _, _, cx| view.refresh_brain_web(cx))),
+                            .disabled(page.is_none() || self.bot_web.refresh.is_some())
+                            .on_click(cx.listener(|view, _, _, cx| view.refresh_bot_web(cx))),
                     )
                     .child(
                         web_button("web-open-browser", AppIcon::ExternalLink, "在浏览器中打开")
@@ -523,16 +516,17 @@ impl TetherWindow {
                             })),
                     )
                     .child(
-                        web_button("web-bridge", AppIcon::Cable, "在设置中管理大脑桥接").on_click(
+                        web_button("web-bridge", AppIcon::Cable, "在设置中管理 Bot 桥接").on_click(
                             cx.listener(|view, _, window, cx| {
-                                view.show_view(View::Settings, window, cx)
+                                view.show_view(View::Settings, window, cx);
+                                view.select_settings_section(super::SettingsSection::Bots, cx);
                             }),
                         ),
                     ),
             );
 
         let content = if self.plugin_webview_occluded() {
-            self.brain_web.hide(window, View::BrainWeb);
+            self.bot_web.hide(window, View::BotWeb);
             div().flex_1().min_h_0().into_any_element()
         } else if let Some(page) = page {
             canvas(|_, _, _| (), move |bounds, (), _, _| page.show(bounds))
@@ -541,16 +535,16 @@ impl TetherWindow {
                 .w_full()
                 .into_any_element()
         } else {
-            self.brain_web.hide(window, self.view.clone());
+            self.bot_web.hide(window, self.view.clone());
             let message =
                 if let Some(error) = self.startup_error.as_ref().or(self.bridge.error.as_ref()) {
                     error.clone()
                 } else if manager.is_none() {
-                    "正在加载大脑入口…".into()
+                    "正在加载 Bot 入口…".into()
                 } else if selected.is_none() {
-                    "暂无可用的大脑网页".into()
+                    "暂无可用的 Bot 网页".into()
                 } else {
-                    "无法打开大脑网页".into()
+                    "无法打开 Bot 网页".into()
                 };
             Label::new(message)
                 .px_3()

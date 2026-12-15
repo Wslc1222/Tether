@@ -67,8 +67,8 @@ internal fun HostStatusScreen(
     val scope = rememberCoroutineScope()
     var refreshing by remember(connection.hostKey) { mutableStateOf(false) }
     val runnerNames = state.runners.associate { it.id to it.displayName }
-    val brainStatuses = state.brainStatuses.associateBy { it.brainId }
-    val brainIds = (state.brains.map { it.id } + brainStatuses.keys).distinct()
+    val botStatuses = state.botStatuses.associateBy { it.botId }
+    val botIds = (state.bots.map { it.id } + botStatuses.keys).distinct()
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -178,27 +178,27 @@ internal fun HostStatusScreen(
         }
         item {
             Text(
-                "桌面端大脑桥接",
+                "桌面端 Bot 桥接",
                 Modifier.padding(bottom = 10.dp),
                 style = MaterialTheme.typography.titleSmall,
                 color = palette.textSecondary,
             )
             TetherCard {
-                if (brainIds.isEmpty()) {
+                if (botIds.isEmpty()) {
                     Text(
-                        if (connected) "主机暂无大脑桥接" else "连接主机后查看桥接状态",
+                        if (connected) "主机暂无 Bot 桥接" else "连接主机后查看桥接状态",
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.textSecondary,
                     )
                 }
-                brainIds.forEachIndexed { index, id ->
+                botIds.forEachIndexed { index, id ->
                     if (index != 0) HorizontalDivider(Modifier.padding(vertical = 10.dp))
-                    val status = brainStatuses[id]
+                    val status = botStatuses[id]
                     val (label, color) = when (status?.state.takeIf { connected }) {
-                        BrainConnectionState.Connected -> "已连接" to palette.statusOk
-                        BrainConnectionState.LocalReady -> "本地就绪" to palette.statusWarn
-                        BrainConnectionState.Disconnected -> "未连接" to palette.textSecondary
-                        BrainConnectionState.Error -> "异常" to palette.statusErr
+                        BotConnectionState.Connected -> "已连接" to palette.statusOk
+                        BotConnectionState.LocalReady -> "本地就绪" to palette.statusWarn
+                        BotConnectionState.Disconnected -> "未连接" to palette.textSecondary
+                        BotConnectionState.Error -> "异常" to palette.statusErr
                         null -> "状态未知" to palette.textSecondary
                     }
                     Row(
@@ -208,7 +208,7 @@ internal fun HostStatusScreen(
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                status?.displayName ?: state.brains.firstOrNull { it.id == id }?.displayName ?: id,
+                                status?.displayName ?: state.bots.firstOrNull { it.id == id }?.displayName ?: id,
                                 style = MaterialTheme.typography.titleSmall,
                             )
                             status?.detail?.takeIf { connected && it.isNotBlank() }?.let {

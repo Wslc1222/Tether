@@ -80,7 +80,7 @@ async fn run_host(
                         secrets.insert(params["key"].as_str().unwrap().to_owned(), params["value"].clone());
                         json!({"ok": true})
                     }
-                    "brains.list" => json!({"brains": [{"id": "mobile", "display_name": "手机"}], "statuses": []}),
+                    "bots.list" => json!({"bots": [{"id": "mobile", "display_name": "手机"}], "statuses": [{"bot_id":"mobile","display_name":"手机","state":"connected"}]}),
                     "core.list_pending_approvals" => json!({"s1": {"session_id": "s1", "id": "approve"}}),
                     "core.list_pending_questions" => json!({}),
                     "core.all_session_usages" => json!({"s1": {"total": 2}, "archived": {"total": 6}}),
@@ -370,8 +370,7 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         "unauthorized"
     );
 
-    let mut hello =
-        json!({"type": "auth.hello", "device_id": "pixel", "device_token": token, "since_seq": 0});
+    let mut hello = json!({"type": "auth.hello", "device_id": "pixel", "device_token": token, "since_seq": 0, "capabilities":["bots"]});
     phone_send(&mut relay, "conn-1", hello.clone()).await;
     let accepted = phone_receive(&mut relay, "conn-1").await;
     assert_eq!(accepted["type"], "auth.ok");
@@ -393,7 +392,7 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         json!({"w1":1,"w2":1,"w3":1})
     );
     assert_eq!(accepted["snapshot"]["permission_mode"], "read_only");
-    assert_eq!(accepted["snapshot"]["brains"][0]["id"], "mobile");
+    assert_eq!(accepted["snapshot"]["bots"][0]["id"], "mobile");
     assert_eq!(
         accepted["snapshot"]["pending_approvals"][0]["id"],
         "approve"
@@ -515,7 +514,7 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         created,
         json!({
             "type": "rpc.res", "id": "create", "ok": true,
-            "result": {"id": "s2", "title": "来自手机", "origin": {"type": "brain", "brain_id": "mobile"}}
+            "result": {"id": "s2", "title": "来自手机", "origin": {"type": "bot", "bot_id": "mobile"}}
         })
     );
     phone_send(&mut relay, "conn-1", json!({
@@ -548,7 +547,8 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         online_summary(frame, "暂无在线手机")
     })
     .await;
-    let missed = json!({"session":{"id":"s1","workspace_id":"w1","title":"离线修改","status":"running","updated_at_ms":92}});
+    let missed = json!({"session":{"id":"s1","workspace_id":"w1","title":"离线修改","status":"running","updated_at_ms":92,
+        "origin":{"type":"bot","bot_id":"mobile"},"has_bot_prompt":true}});
     host.event("core.session_updated", missed.clone()).await;
     host.send
         .send(json!({"id": "sync", "method": "test.sync", "params": {}}))
@@ -636,6 +636,15 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     assert_eq!(page["result"]["total"], 1);
     assert_eq!(page["result"]["sessions"][0]["id"], "s1");
 
+    check_rolling_upgrade(
+        &host,
+        &mut relay,
+        &hello,
+        &missed,
+        summary["seq"].as_u64().unwrap(),
+    )
+    .await;
+
     host.event("ui.action", json!({
         "action_id": "revoke_device:pixel", "slot": "settings_section", "source": "button", "payload": null
     })).await;
@@ -681,6 +690,133 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         .unwrap()
         .success());
     timeout(WAIT, host_task).await.unwrap().unwrap();
+}
+
+// 同一台手机同时使用两个版本的连接，协议选择必须按连接隔离。
+async fn check_rolling_upgrade(
+    host: &Host,
+    relay: &mut Relay,
+    hello: &Value,
+    session_event: &Value,
+    since: u64,
+) {
+    let mut legacy = hello.clone();
+    legacy.as_object_mut().unwrap().remove("capabilities");
+    let mut old_session = session_event["session"].clone();
+    old_session["origin"] = json!({"type":"brain","brain_id":"mobile"});
+    old_session
+        .as_object_mut()
+        .unwrap()
+        .remove("has_bot_prompt");
+    old_session["has_brain_prompt"] = json!(true);
+    for (conn, handshake, kind, other, session) in [
+        ("old", &legacy, "brain", "bot", &old_session),
+        ("conn-2", hello, "bot", "brain", &session_event["session"]),
+    ] {
+        phone_send(relay, conn, handshake.clone()).await;
+        let auth = phone_receive(relay, conn).await;
+        assert_eq!(auth["type"], "auth.ok");
+        assert_eq!(auth["latest_seq"], since);
+        assert_eq!(&auth["missed_events"][0]["data"]["session"], session);
+        let mut events = Vec::new();
+        let status =
+            json!({(format!("{kind}_id")):"mobile","display_name":"手机","state":"connected"});
+        let snapshot = plugin_rpc(relay, conn, "mobile.get_snapshot", json!({}), &mut events).await;
+        let page = plugin_rpc(
+            relay,
+            conn,
+            "mobile.list_sessions",
+            json!({"limit":1}),
+            &mut events,
+        )
+        .await;
+        let response = plugin_rpc(
+            relay,
+            conn,
+            &format!("{kind}s.list"),
+            json!({}),
+            &mut events,
+        )
+        .await;
+        let bots = json!([{"id":"mobile","display_name":"手机"}]);
+        assert_eq!(
+            response["result"],
+            json!({(format!("{kind}s")):bots,"statuses":[status]})
+        );
+        for data in [&snapshot["result"], &auth["snapshot"]] {
+            assert_eq!(data[format!("{kind}s")], bots);
+            assert_eq!(data[format!("{kind}_statuses")], json!([status]));
+            assert!(data.get(format!("{other}s")).is_none());
+            assert!(data.get(format!("{other}_statuses")).is_none());
+        }
+        for data in [&snapshot["result"], &page["result"], &auth["snapshot"]] {
+            let mut row = data["sessions"][0].clone();
+            row.as_object_mut().unwrap().remove("usage");
+            assert_eq!(&row, session);
+        }
+    }
+
+    let status = json!({"status":{"bot_id":"mobile","display_name":"手机","state":"disconnected"}});
+    let old_status =
+        json!({"status":{"brain_id":"mobile","display_name":"手机","state":"disconnected"}});
+    for (index, (name, data, old_name, old_data)) in [
+        (
+            "bots.status_changed",
+            &status,
+            "brains.status_changed",
+            old_status.clone(),
+        ),
+        (
+            "core.session_updated",
+            session_event,
+            "core.session_updated",
+            json!({"session":old_session}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        host.event(name, data.clone()).await;
+        let mut frames = HashMap::new();
+        for _ in 0..2 {
+            let frame = relay_receive(relay).await;
+            assert_eq!(frame["type"], "relay.broadcast");
+            assert_eq!(frame["conn_ids"].as_array().unwrap().len(), 1);
+            frames.insert(
+                frame["conn_ids"][0].as_str().unwrap().to_owned(),
+                frame["payload"].clone(),
+            );
+        }
+        let seq = since + index as u64 + 1;
+        assert_eq!(
+            frames["conn-2"],
+            json!({"type":"event","seq":seq,"event":name,"data":data})
+        );
+        assert_eq!(
+            frames["old"],
+            json!({"type":"event","seq":seq,"event":old_name,"data":old_data})
+        );
+    }
+    let summary = relay_receive(relay).await;
+    assert_eq!(summary["payload"]["event"], "mobile.summary_updated");
+    assert_eq!(summary["conn_ids"].as_array().unwrap().len(), 2);
+    for (mut handshake, name, data) in [
+        (legacy, "brains.status_changed", old_status),
+        (hello.clone(), "bots.status_changed", status),
+    ] {
+        handshake["since_seq"] = json!(since);
+        phone_send(relay, "old", handshake).await;
+        let replay = phone_receive(relay, "old").await;
+        assert_eq!(
+            replay["missed_events"][0],
+            json!({"type":"event","seq":since+1,"event":name,"data":data})
+        );
+    }
+    relay_send(
+        relay,
+        json!({"type":"relay.client_disconnected","conn_id":"old"}),
+    )
+    .await;
 }
 
 // 集成环境使用真实 PluginHost、桥接二进制及一个混合插件。模拟中继保留
@@ -859,7 +995,7 @@ for line in sys.stdin:
     let mut events = vec![];
     let denied = plugin_rpc(&mut relay, "a", "plugins.list", json!({}), &mut events).await;
     assert_eq!(denied["error"]["code"], "unauthorized");
-    let hello = json!({"type":"auth.hello","device_id":"device","device_token":"local","snapshot_mode":"compact"});
+    let hello = json!({"type":"auth.hello","device_id":"device","device_token":"local","snapshot_mode":"compact","capabilities":["bots"]});
     for conn in ["a", "b"] {
         phone_send(&mut relay, conn, hello.clone()).await;
         let auth = phone_receive(&mut relay, conn).await;
@@ -877,6 +1013,10 @@ for line in sys.stdin:
         (
             json!({"view":"plugin"}),
             json!({"view":"plugin:demo","plugin_id":"demo","session_id":null}),
+        ),
+        (
+            json!({"view":"bot_web"}),
+            json!({"view":"bot_web","plugin_id":null,"session_id":null}),
         ),
         (
             json!({"view":"command","session_id":"s1"}),

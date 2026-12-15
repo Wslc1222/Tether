@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    BrainAdapter, BrainConfigValue, BrainConnectionState, BrainManager, GrokBrainAdapter,
-    MemorySecretStore, SecretStore,
+    BotAdapter, BotConfigValue, BotConnectionState, BotManager, GrokBotAdapter, MemorySecretStore,
+    SecretStore,
 };
 use reqwest::{Client, RequestBuilder};
 use serde_json::Value;
@@ -36,7 +36,7 @@ version = "1"
 entry = "python3 -u plugin.py"
 slots = []
 [mcp]
-targets = ["brains"]
+targets = ["bots"]
 "#,
     )
     .unwrap();
@@ -52,9 +52,9 @@ for line in sys.stdin:
         assert params['protocol_version'] == 3
         schema = {'type':'object','properties':{'mode':{'type':'string'}},'required':['mode']}
         tools = [dict(name=name, description='测试', input_schema=schema, timeout_ms=1000, targets=[target])
-                 for name, target in [('echo', 'brains'), ('local', 'runners')]]
+                 for name, target in [('echo', 'bots'), ('local', 'runners')]]
         resources = [dict(uri='probe://'+target, name=target, mime_type='text/plain', targets=[target])
-                     for target in ['brains', 'runners']]
+                     for target in ['bots', 'runners']]
         send(id='tools', method='mcp.register_tools', params=dict(tools=tools))
         send(id='resources', method='mcp.register_resources', params=dict(resources=resources))
     elif msg.get('method') == 'mcp.call_tool':
@@ -93,7 +93,7 @@ async fn plugin_tools_follow_the_process_across_live_mcp_sessions() {
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let (root, host) = probe_plugin(runtime.clone());
     let dir = root.path().join("probe");
-    let mut options = McpServerOptions::new("synthetic-brain", 0);
+    let mut options = McpServerOptions::new("synthetic-bot", 0);
     options.bearer_token = Some("test-credential".into());
     let server = McpServer::start(runtime.clone(), options).await.unwrap();
     let mut client = TestClient::new(server.endpoint(), Some("test-credential"));
@@ -118,12 +118,12 @@ async fn plugin_tools_follow_the_process_across_live_mcp_sessions() {
         .await
         .unwrap();
     assert_eq!(modern.status(), StatusCode::OK);
-    let mut changed = runtime.brain_tools.subscribe();
+    let mut changed = runtime.bot_tools.subscribe();
     host.start_plugin("probe").await.unwrap();
     tokio::time::timeout(WAIT, async {
-        while runtime.brain_tools.get("probe.echo").is_none()
+        while runtime.bot_tools.get("probe.echo").is_none()
             || runtime
-                .brain_tools
+                .bot_tools
                 .list_resources_for(ToolTarget::Runners)
                 .is_empty()
         {
@@ -141,7 +141,7 @@ async fn plugin_tools_follow_the_process_across_live_mcp_sessions() {
                     return;
                 }
             }
-            panic!("已连接的大脑没有收到工具变化通知");
+            panic!("已连接的 Bot 没有收到工具变化通知");
         })
         .await
         .unwrap();
@@ -188,7 +188,7 @@ async fn plugin_tools_follow_the_process_across_live_mcp_sessions() {
     });
     assert_eq!(interrupted["isError"], true);
     tokio::time::timeout(WAIT, async {
-        while runtime.brain_tools.get("probe.echo").is_none() {
+        while runtime.bot_tools.get("probe.echo").is_none() {
             changed.changed().await.unwrap();
         }
     })
@@ -212,13 +212,13 @@ async fn plugin_tools_follow_the_process_across_live_mcp_sessions() {
 async fn plugin_content_resources_and_audit_respect_the_endpoint_target() {
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let (_root, host) = probe_plugin(runtime.clone());
-    let mut changed = runtime.brain_tools.subscribe();
-    let mut audit = runtime.brain_tools.subscribe_audit();
+    let mut changed = runtime.bot_tools.subscribe();
+    let mut audit = runtime.bot_tools.subscribe_audit();
     host.start_plugin("probe").await.unwrap();
     tokio::time::timeout(WAIT, async {
-        while runtime.brain_tools.get("probe.echo").is_none()
+        while runtime.bot_tools.get("probe.echo").is_none()
             || runtime
-                .brain_tools
+                .bot_tools
                 .list_resources_for(ToolTarget::Runners)
                 .is_empty()
         {
@@ -250,14 +250,8 @@ async fn plugin_content_resources_and_audit_respect_the_endpoint_target() {
             .unwrap()
         }
     };
-    let list = request(
-        "synthetic-brain",
-        ToolTarget::Brains,
-        "tools/list",
-        json!({}),
-    )
-    .await["result"]
-        .clone();
+    let list =
+        request("synthetic-bot", ToolTarget::Bots, "tools/list", json!({})).await["result"].clone();
     assert!(!list["tools"]
         .as_array()
         .unwrap()
@@ -280,20 +274,20 @@ async fn plugin_content_resources_and_audit_respect_the_endpoint_target() {
         json!({"caller":"local-runner","name":"local"})
     );
     let event = audit.try_recv().unwrap();
-    assert!(event.ok && event.brain_id == "local-runner" && event.tool_name == "probe.local");
+    assert!(event.ok && event.bot_id == "local-runner" && event.tool_name == "probe.local");
 
     for (endpoint, target, other, caller, hidden_tool) in [
         (
-            ToolTarget::Brains,
-            "brains",
+            ToolTarget::Bots,
+            "bots",
             "runners",
-            "synthetic-brain",
+            "synthetic-bot",
             "probe.local",
         ),
         (
             ToolTarget::Runners,
             "runners",
-            "brains",
+            "bots",
             "local-runner",
             "probe.echo",
         ),
@@ -334,11 +328,11 @@ async fn plugin_content_resources_and_audit_respect_the_endpoint_target() {
         .await;
         assert!(denied["error"].is_object(), "{denied}");
         let event = audit.try_recv().unwrap();
-        assert!(!event.ok && event.brain_id == caller && event.tool_name == hidden_tool);
+        assert!(!event.ok && event.bot_id == caller && event.tool_name == hidden_tool);
     }
     let echoed = request(
-        "synthetic-brain",
-        ToolTarget::Brains,
+        "synthetic-bot",
+        ToolTarget::Bots,
         "tools/call",
         json!({"name":"probe.echo","arguments":{"mode":"echo"}}),
     )
@@ -358,12 +352,12 @@ async fn plugin_content_resources_and_audit_respect_the_endpoint_target() {
     assert_eq!(content[3]["type"], "resource_link");
     assert_eq!(content[3]["uri"], "probe://link");
     let event = audit.try_recv().unwrap();
-    assert!(event.ok && event.brain_id == "synthetic-brain" && event.tool_name == "probe.echo");
+    assert!(event.ok && event.bot_id == "synthetic-bot" && event.tool_name == "probe.echo");
     assert_eq!(event.summary, "echo");
     assert!(event.timestamp_ms > 0);
     assert_eq!(
         echoed["structuredContent"],
-        json!({"caller":"synthetic-brain","name":"echo"})
+        json!({"caller":"synthetic-bot","name":"echo"})
     );
     host.stop_plugin("probe").await.unwrap();
 }
@@ -375,7 +369,7 @@ fn test_session(id: &str, workspace_id: &str) -> Session {
         title_customized: false,
         workspace_id: workspace_id.into(),
         runner_id: "synthetic".into(),
-        has_brain_prompt: false,
+        has_bot_prompt: false,
         origin: SessionOrigin::Local,
         status: SessionStatus::Idle,
         external_session_id: None,
@@ -401,11 +395,11 @@ fn terminal_notification_skips_timeline_for_local_and_owned_sessions() {
     };
     assert!(!update.belongs_to(&session, "dot", || panic!("读取了纯本地会话时间线")));
 
-    session.has_brain_prompt = true;
-    session.origin = SessionOrigin::Brain {
-        brain_id: "dot".into(),
+    session.has_bot_prompt = true;
+    session.origin = SessionOrigin::Bot {
+        bot_id: "dot".into(),
     };
-    assert!(update.belongs_to(&session, "dot", || panic!("读取了本大脑会话时间线")));
+    assert!(update.belongs_to(&session, "dot", || panic!("读取了本 Bot 会话时间线")));
 
     session.origin = SessionOrigin::Local;
     for (sender, request, expected) in [
@@ -1028,7 +1022,7 @@ async fn start_session_prefills_defaults_only_when_compatible_with_the_selected_
         available: AtomicBool::new(true),
         started,
     }));
-    let handler = TetherMcp::new(runtime.clone(), "synthetic-brain");
+    let handler = TetherMcp::new(runtime.clone(), "synthetic-bot");
     for (
         requested_model,
         requested_level,
@@ -1105,13 +1099,27 @@ async fn list_session_changes_returns_paginated_deltas_and_tombstones() {
         available: AtomicBool::new(true),
         started,
     }));
-    let handler = TetherMcp::new(runtime.clone(), "synthetic-brain");
+    let handler = TetherMcp::new(runtime.clone(), "synthetic-bot");
 
     let s1 = runtime
-        .create_session(&ws_a.id, "synthetic", SessionOrigin::Local, "任务一", None, None)
+        .create_session(
+            &ws_a.id,
+            "synthetic",
+            SessionOrigin::Local,
+            "任务一",
+            None,
+            None,
+        )
         .unwrap();
     let s2 = runtime
-        .create_session(&ws_b.id, "synthetic", SessionOrigin::Local, "任务二", None, None)
+        .create_session(
+            &ws_b.id,
+            "synthetic",
+            SessionOrigin::Local,
+            "任务二",
+            None,
+            None,
+        )
         .unwrap();
 
     let first_page = handler
@@ -1169,7 +1177,10 @@ async fn list_session_changes_returns_paginated_deltas_and_tombstones() {
         .unwrap();
     assert_eq!(ws_a_delta["changes"].as_array().unwrap().len(), 1);
     assert_eq!(ws_a_delta["changes"][0]["kind"], "updated");
-    assert_eq!(ws_a_delta["changes"][0]["session"]["title"], "任务一（已更新）");
+    assert_eq!(
+        ws_a_delta["changes"][0]["session"]["title"],
+        "任务一（已更新）"
+    );
 
     let all_delta = handler
         .list_session_changes(Parameters(ListSessionChanges {
@@ -1201,7 +1212,7 @@ async fn list_session_changes_returns_paginated_deltas_and_tombstones() {
 }
 
 #[tokio::test]
-async fn streamable_http_runs_a_brain_session_and_local_user_resumes_it() {
+async fn streamable_http_runs_a_bot_session_and_local_user_resumes_it() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = Workspace {
         id: "allowed".into(),
@@ -1286,8 +1297,8 @@ async fn streamable_http_runs_a_brain_session_and_local_user_resumes_it() {
     let request_id = accepted["request_id"].as_str().unwrap();
     assert_eq!(accepted["status"], "running");
 
-    let expected_origin = SessionOrigin::Brain {
-        brain_id: "dot".into(),
+    let expected_origin = SessionOrigin::Bot {
+        bot_id: "dot".into(),
     };
     assert!(events.try_iter().any(|event| matches!(event, RuntimeEvent::SessionUpserted(session)
         if session.id == session_id && session.origin == expected_origin && session.status == SessionStatus::Running)));
@@ -1540,7 +1551,7 @@ async fn requires_bearer_and_only_observes_accepted_requests() {
 async fn grok_requires_bearer_and_creates_a_shared_session_over_loopback() {
     const TOKEN: &str = "synthetic-grok-bearer";
     let directory = tempfile::tempdir().unwrap();
-    let config_path = directory.path().join("brains.json");
+    let config_path = directory.path().join("bots.json");
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let workspace = runtime
         .add_workspace(directory.path(), AccessMode::ReadOnly)
@@ -1552,27 +1563,27 @@ async fn grok_requires_bearer_and_creates_a_shared_session_over_loopback() {
         started,
     }));
     let events = runtime.subscribe();
-    let adapter: Arc<dyn BrainAdapter> = Arc::new(GrokBrainAdapter::new(runtime.clone()));
+    let adapter: Arc<dyn BotAdapter> = Arc::new(GrokBotAdapter::new(runtime.clone()));
     let secrets = Arc::new(MemorySecretStore::default());
-    let manager = BrainManager::open(&config_path, secrets.clone(), [adapter]).unwrap();
+    let manager = BotManager::open(&config_path, secrets.clone(), [adapter]).unwrap();
     let mut status = manager.subscribe_status("grok").unwrap();
 
     assert!(
-        matches!(manager.connect("grok").await, Err(BrainError::InvalidConfig(message)) if message.contains("Bearer Token"))
+        matches!(manager.connect("grok").await, Err(BotError::InvalidConfig(message)) if message.contains("Bearer Token"))
     );
-    assert_eq!(status.borrow().state, BrainConnectionState::Disconnected);
+    assert_eq!(status.borrow().state, BotConnectionState::Disconnected);
     manager
         .set_config_value(
             "grok",
             "bearer_token",
-            Some(BrainConfigValue::Text(TOKEN.into())),
+            Some(BotConfigValue::Text(TOKEN.into())),
         )
         .unwrap();
     manager
         .set_config_value(
             "grok",
             "public_base_url",
-            Some(BrainConfigValue::Text(
+            Some(BotConfigValue::Text(
                 "https://grok.example.test/proxy/".into(),
             )),
         )
@@ -1587,7 +1598,7 @@ async fn grok_requires_bearer_and_creates_a_shared_session_over_loopback() {
 
     manager.connect("grok").await.unwrap();
     let ready = status.borrow().clone();
-    assert_eq!(ready.state, BrainConnectionState::LocalReady);
+    assert_eq!(ready.state, BotConnectionState::LocalReady);
     let detail = ready.detail.unwrap();
     assert!(!detail.contains(TOKEN));
     let (local, public) = detail
@@ -1607,13 +1618,13 @@ async fn grok_requires_bearer_and_creates_a_shared_session_over_loopback() {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
     }
-    assert_eq!(status.borrow().state, BrainConnectionState::LocalReady);
+    assert_eq!(status.borrow().state, BotConnectionState::LocalReady);
     let mut client = TestClient::new(local.into(), Some(TOKEN));
     client.initialize().await;
     let accepted = client.call("start_session", json!({"workspace_id": workspace.id, "runner_id": "synthetic", "prompt": "Grok 合成指令"})).await;
     let session_id = accepted["session_id"].as_str().unwrap();
-    let origin = SessionOrigin::Brain {
-        brain_id: "grok".into(),
+    let origin = SessionOrigin::Bot {
+        bot_id: "grok".into(),
     };
     assert_eq!(accepted["status"], "running");
     assert!(events.try_iter().any(|event| matches!(event, RuntimeEvent::SessionUpserted(session)
@@ -1631,7 +1642,7 @@ async fn grok_requires_bearer_and_creates_a_shared_session_over_loopback() {
     call.finish.send(true).unwrap();
     let connected = tokio::time::timeout(
         WAIT,
-        status.wait_for(|status| status.state == BrainConnectionState::Connected),
+        status.wait_for(|status| status.state == BotConnectionState::Connected),
     )
     .await
     .unwrap()
@@ -1640,7 +1651,7 @@ async fn grok_requires_bearer_and_creates_a_shared_session_over_loopback() {
     assert_eq!(connected.detail.as_deref(), Some(detail.as_str()));
 
     manager.disconnect("grok").await.unwrap();
-    assert_eq!(status.borrow().state, BrainConnectionState::Disconnected);
+    assert_eq!(status.borrow().state, BotConnectionState::Disconnected);
     // 原客户端仍可能复用尚未察觉关闭的 HTTP 连接。
     client
         .initialization()

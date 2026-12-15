@@ -1,5 +1,5 @@
 #[cfg(any(target_os = "macos", test))]
-mod brain_web;
+mod bot_web;
 mod bridge;
 mod chat;
 mod diff_editor;
@@ -99,7 +99,7 @@ pub(crate) fn bind_diff_keys(cx: &mut App) {
 }
 const DEFAULT_RAIL_ORDER: [BuiltInRailView; 3] = [
     BuiltInRailView::Command,
-    BuiltInRailView::BrainWeb,
+    BuiltInRailView::BotWeb,
     BuiltInRailView::Plugins,
 ];
 #[cfg(target_os = "macos")]
@@ -118,7 +118,7 @@ const MOTION_MODE_KEY: &str = "MotionMode";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BuiltInRailView {
     Command,
-    BrainWeb,
+    BotWeb,
     Plugins,
     Settings,
 }
@@ -127,7 +127,7 @@ impl BuiltInRailView {
     fn key(self) -> &'static str {
         match self {
             Self::Command => "command",
-            Self::BrainWeb => "brain_web",
+            Self::BotWeb => "bot_web",
             Self::Plugins => "plugins",
             Self::Settings => "settings",
         }
@@ -136,7 +136,7 @@ impl BuiltInRailView {
     fn icon(self) -> AppIcon {
         match self {
             Self::Command => AppIcon::MessageSquareCode,
-            Self::BrainWeb => AppIcon::Brain,
+            Self::BotWeb => AppIcon::Bot,
             Self::Plugins => AppIcon::Blocks,
             Self::Settings => AppIcon::Settings,
         }
@@ -145,7 +145,7 @@ impl BuiltInRailView {
     fn title(self) -> &'static str {
         match self {
             Self::Command => "指挥台",
-            Self::BrainWeb => "大脑网页",
+            Self::BotWeb => "Bot 网页",
             Self::Plugins => "插件",
             Self::Settings => "设置",
         }
@@ -153,7 +153,7 @@ impl BuiltInRailView {
     fn view(self) -> View {
         match self {
             Self::Command => View::Command,
-            Self::BrainWeb => View::BrainWeb,
+            Self::BotWeb => View::BotWeb,
             Self::Plugins => View::Plugins,
             Self::Settings => View::Settings,
         }
@@ -163,7 +163,7 @@ impl BuiltInRailView {
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum View {
     Command,
-    BrainWeb,
+    BotWeb,
     Plugins,
     Settings,
     Plugin(String),
@@ -173,19 +173,19 @@ impl View {
         match self {
             Self::Plugin(id) => id,
             Self::Command => "command",
-            Self::BrainWeb => "brain_web",
+            Self::BotWeb => "bot_web",
             Self::Plugins => "plugins",
             Self::Settings => "settings",
         }
     }
 
-    fn initial(value: Option<&str>, open_brain_web: bool) -> Self {
+    fn initial(value: Option<&str>, open_bot_web: bool) -> Self {
         match value {
             Some("command") => Self::Command,
-            Some("brain_web" | "brain-web" | "web") => Self::BrainWeb,
+            Some("bot_web" | "bot-web" | "web" | "brain_web" | "brain-web") => Self::BotWeb,
             Some("plugins") => Self::Plugins,
             Some("bridge" | "settings") => Self::Settings,
-            _ if open_brain_web => Self::BrainWeb,
+            _ if open_bot_web => Self::BotWeb,
             _ => Self::Command,
         }
     }
@@ -194,7 +194,7 @@ impl View {
         match self {
             Self::Plugin(_) => "插件",
             Self::Command => "指挥台",
-            Self::BrainWeb => "大脑网页",
+            Self::BotWeb => "Bot 网页",
             Self::Plugins => "插件",
             Self::Settings => "设置",
         }
@@ -256,6 +256,7 @@ fn parse_rail_order(raw: &str) -> Vec<RailItem> {
     let built_ins = DEFAULT_RAIL_ORDER.map(RailItem::BuiltIn);
     let mut order = Vec::new();
     for key in raw.split(',').map(str::trim) {
+        let key = if key == "brain_web" { "bot_web" } else { key };
         let item = if let Some(id) = key.strip_prefix("plugin:") {
             // 和清单的插件 ID 格式一致，允许暂时未出现在目录中的插件。
             if id.is_empty()
@@ -352,9 +353,9 @@ pub(crate) struct TetherWindow {
     plugin_panel_open: bool,
     web_sessions_collapsed: bool,
     notifications: NotificationManager,
-    unread_brain_webs: HashSet<String>,
+    unread_bot_webs: HashSet<String>,
     #[cfg(any(target_os = "macos", test))]
-    brain_web: brain_web::BrainWebState,
+    bot_web: bot_web::BotWebState,
     plugins: PluginsState,
     toast: Option<Toast>,
     toast_timer: Option<Task<()>>,
@@ -387,7 +388,10 @@ impl TetherWindow {
             cx,
             View::initial(
                 env::var("TETHER_INITIAL_VIEW").ok().as_deref(),
-                env::var("TETHER_OPEN_BRAIN_WEB").as_deref() == Ok("1"),
+                env::var("TETHER_OPEN_BOT_WEB")
+                    .or_else(|_| env::var("TETHER_OPEN_BRAIN_WEB"))
+                    .as_deref()
+                    == Ok("1"),
             ),
             plugin::initial_panel_open(env::var("TETHER_OPEN_PLUGINS").ok().as_deref()),
         );
@@ -466,7 +470,7 @@ impl TetherWindow {
                         }
                         view.restore_startup_session(window, cx);
                         #[cfg(target_os = "macos")]
-                        view.preload_brain_web(window);
+                        view.preload_bot_web(window);
                         view.detect_runners(cx);
                     }
                     Err(error) => {
@@ -475,7 +479,7 @@ impl TetherWindow {
                 }
                 cx.notify();
             });
-            // 冷启动时先恢复会话和大脑标签，再消费已排队的点击。
+            // 冷启动时先恢复会话和 Bot 标签，再消费已排队的点击。
             while let Ok(action) = notification_actions.recv().await {
                 if view
                     .update_in(cx, |view, window, cx| {
@@ -518,11 +522,11 @@ impl TetherWindow {
                 cx,
             ),
             NotificationAction::OpenSession(id) => self.select_session(&id, window, cx),
-            NotificationAction::OpenBrainWeb(id) => {
+            NotificationAction::OpenBotWeb(id) => {
                 #[cfg(any(target_os = "macos", test))]
                 {
-                    self.select_brain_web(&id, window, cx);
-                    self.unread_brain_webs.remove(&id);
+                    self.select_bot_web(&id, window, cx);
+                    self.unread_bot_webs.remove(&id);
                 }
                 #[cfg(not(any(target_os = "macos", test)))]
                 drop(id);
@@ -596,7 +600,7 @@ impl TetherWindow {
             if window.is_window_active() {
                 gpui_kit::base::apply_system_reduce_motion(cx);
                 #[cfg(any(target_os = "macos", test))]
-                view.clear_active_brain_web_unread(window, cx);
+                view.clear_active_bot_web_unread(window, cx);
                 if view.conversation_visible() && view.open_unread_session(cx) {
                     cx.notify();
                 }
@@ -670,9 +674,9 @@ impl TetherWindow {
             plugin_panel_open,
             web_sessions_collapsed: false,
             notifications: NotificationManager::default(),
-            unread_brain_webs: HashSet::new(),
+            unread_bot_webs: HashSet::new(),
             #[cfg(any(target_os = "macos", test))]
-            brain_web: brain_web::BrainWebState::new(),
+            bot_web: bot_web::BotWebState::new(),
             plugins: PluginsState::default(),
             toast: None,
             toast_timer: None,
@@ -1061,7 +1065,7 @@ impl TetherWindow {
             View::Plugin(id) => {
                 self.plugins.sidebar_mode(id) == tether_plugins::SidebarMode::Sessions
             }
-            View::BrainWeb => !self.web_sessions_collapsed,
+            View::BotWeb => !self.web_sessions_collapsed,
             View::Command => true,
         }
     }
@@ -1114,7 +1118,7 @@ impl TetherWindow {
             self.close_plugin_modal(_window, cx);
         }
         #[cfg(target_os = "macos")]
-        if view == View::BrainWeb && self.view != View::BrainWeb {
+        if view == View::BotWeb && self.view != View::BotWeb {
             _window.blur(cx);
         }
         if view != self.view {
@@ -1140,10 +1144,10 @@ impl TetherWindow {
         self.open_workspace_menu = None;
         self.open_workspace_group_menu = None;
         #[cfg(any(target_os = "macos", test))]
-        self.clear_active_brain_web_unread(_window, cx);
+        self.clear_active_bot_web_unread(_window, cx);
         #[cfg(target_os = "macos")]
-        if view != View::BrainWeb {
-            self.brain_web.hide(_window, view);
+        if view != View::BotWeb {
+            self.bot_web.hide(_window, view);
         }
         cx.notify();
     }
@@ -1283,7 +1287,7 @@ impl TetherWindow {
 
     fn rail(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
-        let compact_tooltips = self.view == View::BrainWeb && self.web_sessions_collapsed;
+        let compact_tooltips = self.view == View::BotWeb && self.web_sessions_collapsed;
         let plugins: BTreeMap<_, _> = self.plugins.rail_entries().collect();
         let order: Vec<_> = merge_rail_order(&self.rail_order, plugins.keys().copied())
             .into_iter()
@@ -1321,7 +1325,7 @@ impl TetherWindow {
                     view.icon(),
                     self.view == view.view(),
                     None,
-                    *view == BuiltInRailView::BrainWeb && !self.unread_brain_webs.is_empty(),
+                    *view == BuiltInRailView::BotWeb && !self.unread_bot_webs.is_empty(),
                     0,
                 ),
                 RailItem::Plugin(id) => {
@@ -1362,10 +1366,9 @@ impl TetherWindow {
             } else if unread {
                 Some(
                     div()
-                        .when(
-                            item == RailItem::BuiltIn(BuiltInRailView::BrainWeb),
-                            |dot| dot.debug_selector(|| "rail-unread:brain_web".into()),
-                        )
+                        .when(item == RailItem::BuiltIn(BuiltInRailView::BotWeb), |dot| {
+                            dot.debug_selector(|| "rail-unread:bot_web".into())
+                        })
                         .absolute()
                         .top(px(4.))
                         .right(px(4.))
@@ -1384,8 +1387,8 @@ impl TetherWindow {
                 (gpui_kit::transparent_black(), palette.text_secondary)
             };
             let label = match &item {
-                RailItem::BuiltIn(BuiltInRailView::BrainWeb) if unread => {
-                    "大脑网页（有未读提醒）".into()
+                RailItem::BuiltIn(BuiltInRailView::BotWeb) if unread => {
+                    "Bot 网页（有未读提醒）".into()
                 }
                 RailItem::Plugin(_) if count > 0 => format!("{title}（{count}）").into(),
                 _ => title.clone(),
@@ -1587,7 +1590,7 @@ impl TetherWindow {
             .child(self.session_tab(window, cx))
             .children(
                 session
-                    .filter(|row| Self::has_brain_source(&row.session))
+                    .filter(|row| Self::has_bot_source(&row.session))
                     .map(|row| self.session_metadata(&row.session, cx)),
             )
             .children(
@@ -1690,7 +1693,7 @@ impl Render for TetherWindow {
         if let Some(picker) = &self.model_picker {
             picker.begin_frame();
         }
-        let showing_web = self.view == View::BrainWeb || self.plugin_webview_target().is_some();
+        let showing_web = self.view == View::BotWeb || self.plugin_webview_target().is_some();
         let show_panel = self.plugin_panel_visible(window);
         self.auto_open_plugin_popover(show_panel, window, cx);
         if show_panel && self.plugins.visible_panel_id().is_none() {
@@ -1894,9 +1897,9 @@ impl Render for TetherWindow {
                 .unwrap_or_else(|| self.conversation(window, cx))
                 .into_any_element(),
             #[cfg(target_os = "macos")]
-            View::BrainWeb => self.brain_web_view(window, cx).into_any_element(),
+            View::BotWeb => self.bot_web_view(window, cx).into_any_element(),
             #[cfg(not(target_os = "macos"))]
-            View::BrainWeb => Label::new("大脑网页仅在 macOS 上可用")
+            View::BotWeb => Label::new("Bot 网页仅在 macOS 上可用")
                 .px_6()
                 .py_4()
                 .into_any_element(),

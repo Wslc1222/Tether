@@ -655,11 +655,8 @@ pub(super) async fn dispatch_shared(
         .map_err(|_| RpcError::internal("内核调用任务异常退出"))?;
     }
 
-    if method.starts_with("brains.") {
-        return ctx
-            .bridge
-            .call_brains(&ctx.manifest.id, method, params)
-            .await;
+    if method.starts_with("bots.") {
+        return ctx.bridge.call_bots(&ctx.manifest.id, method, params).await;
     }
 
     match method {

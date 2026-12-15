@@ -223,7 +223,7 @@ impl TetherWindow {
                     let target = string("view")?;
                     let view = match target {
                         "command" => View::Command,
-                        "brain_web" => View::BrainWeb,
+                        "bot_web" | "brain_web" => View::BotWeb,
                         "plugins" => View::Plugins,
                         "settings" => View::Settings,
                         id => {
@@ -382,7 +382,7 @@ impl TetherWindow {
                     let owns_inspector = self.plugins.inspector.as_ref() == Some(&plugin);
                     if open
                         && (!self.plugins.right_panel_available(&plugin)
-                            || self.view == View::BrainWeb)
+                            || self.view == View::BotWeb)
                     {
                         return Err(RpcError::unavailable("插件右栏在当前视图不可用"));
                     }

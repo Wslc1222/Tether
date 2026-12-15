@@ -184,7 +184,7 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status_tone: Option<Tone>,
+    pub status_tone: Option<ChatMessageTone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,7 +204,7 @@ pub struct ChatMessage {
 pub struct ChatMessageSender {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub avatar_tone: Option<Tone>,
+    pub avatar_tone: Option<ChatMessageTone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,7 +220,7 @@ pub struct ChatMessageSender {
 pub struct ChatMessageBadge {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tone: Option<Tone>,
+    pub tone: Option<ChatMessageTone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dot: Option<bool>,
 }
@@ -285,14 +285,15 @@ pub enum ChatContentFormat {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Tone {
+pub enum ChatMessageTone {
     Muted,
     Accent,
     Success,
     Warning,
     Danger,
     Info,
-    Brain,
+    #[serde(alias = "brain")]
+    Bot,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -313,7 +314,7 @@ pub enum ChatProcessItem {
     },
 }
 
-impl Tone {
+impl ChatMessageTone {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Muted => "muted",
@@ -322,7 +323,7 @@ impl Tone {
             Self::Warning => "warning",
             Self::Danger => "danger",
             Self::Info => "info",
-            Self::Brain => "brain",
+            Self::Bot => "bot",
         }
     }
 }

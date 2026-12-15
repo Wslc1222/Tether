@@ -21,6 +21,7 @@ pub(super) struct Request {
 #[derive(Default)]
 pub(super) struct Surface {
     pub(super) session_gen: u64,
+    pub(super) supports_bots: bool,
     slots: HashMap<String, HashSet<String>>,
     webview: Option<String>,
     // 宿主并发处理 RPC。每条连接只允许一个挂载变更在途，以保持开关顺序。
@@ -58,12 +59,18 @@ impl Target {
 }
 
 impl Bridge {
-    pub(super) fn authenticate_surface(&mut self, conn_id: String, device_id: String) {
+    pub(super) fn authenticate_surface(
+        &mut self,
+        conn_id: String,
+        device_id: String,
+        supports_bots: bool,
+    ) {
         self.session_gen += 1;
         self.surfaces.insert(
             conn_id.clone(),
             Surface {
                 session_gen: self.session_gen,
+                supports_bots,
                 ..Default::default()
             },
         );
@@ -226,6 +233,12 @@ impl Bridge {
                 };
                 let target = self.target(conn.to_owned());
                 if target.surface_id() == surface && self.is_authenticated(&target) {
+                    if !self.surfaces[conn].supports_bots
+                        && data["kind"] == "navigate"
+                        && data["params"]["view"] == "bot_web"
+                    {
+                        data["params"]["view"] = "brain_web".into();
+                    }
                     self.forward(
                         &target,
                         json!({"type":"event","seq":0,"event":event,"data":data}),
@@ -287,7 +300,7 @@ mod tests {
         };
         let mut pending = None;
         for conn in ["first", "second", "late"] {
-            bridge.authenticate_surface(conn.into(), conn.into());
+            bridge.authenticate_surface(conn.into(), conn.into(), true);
             let target = bridge.target(conn.into());
             for (method, params) in [
                 (
@@ -345,7 +358,7 @@ mod tests {
         };
         let mount =
             |bridge: &mut Bridge| {
-                bridge.authenticate_surface("phone".into(), "device".into());
+                bridge.authenticate_surface("phone".into(), "device".into(), true);
                 let target = bridge.target("phone".into());
                 bridge.mobile_rpc(target.clone(),Id::Number(1),"plugins.set_slot_visible".into(),
                 json!({"plugin_id":"demo","slot":"main_view","visible":true,"surface_id":"spoof"}));

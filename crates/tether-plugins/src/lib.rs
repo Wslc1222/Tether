@@ -16,15 +16,15 @@ mod runner;
 pub mod settings;
 pub mod ui;
 
-pub use bridge::{BridgeFuture, HostBridge, NoopHostBridge, PluginBrainHook};
+pub use bridge::{BridgeFuture, HostBridge, NoopHostBridge, PluginBotHook};
 pub use host::{
     PluginChange, PluginHost, PluginHostError, PluginHostEvent, PluginLog, PluginSnapshot,
     PluginState, PluginWebViewEvent,
 };
 pub use manifest::{
     ActivationMode, ContextRequirement, HeaderActionMode, HeaderActionPlacement, HeaderActionSpec,
-    MainLayout, MenuItemSpec, PluginBrainFieldSpec, PluginBrainSpec, PluginBrainWebNotification,
-    PluginBrainWebPresentation, PluginDiscoveryIssue, PluginEntries, PluginManifest, PluginMcp,
+    MainLayout, MenuItemSpec, PluginBotFieldSpec, PluginBotSpec, PluginBotWebNotification,
+    PluginBotWebPresentation, PluginDiscoveryIssue, PluginEntries, PluginManifest, PluginMcp,
     PluginMenus, PluginRunnerSpec, PluginWebViewSpec, PopoverSize, RailEntrySpec, RailTarget,
     SettingFieldSpec, SettingKind, SidebarMode,
 };
@@ -117,7 +117,8 @@ pub struct PluginSessionSummary {
     pub workspace_id: String,
     pub runner_id: String,
     pub origin: SessionOrigin,
-    pub has_brain_prompt: bool,
+    #[serde(default, alias = "has_brain_prompt")]
+    pub has_bot_prompt: bool,
     pub status: SessionStatus,
     pub external_session_id: Option<String>,
     pub model: Option<String>,
@@ -142,7 +143,7 @@ impl PluginSessionSummary {
             workspace_id: session.workspace_id,
             runner_id: session.runner_id,
             origin: session.origin,
-            has_brain_prompt: session.has_brain_prompt,
+            has_bot_prompt: session.has_bot_prompt,
             status: session.status,
             external_session_id: session.external_session_id,
             model: session.model,

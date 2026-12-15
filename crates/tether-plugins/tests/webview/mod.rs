@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tether_core::{brain_tools::BrainAuditEvent, RuntimeEvent};
+use tether_core::{bot_tools::BotAuditEvent, RuntimeEvent};
 use tether_plugins::{
     settings::{MemorySecretStore, PluginSettingsStore},
     PluginAppState, PluginChange, PluginHost, PluginSlot, PluginState, PluginTheme,
@@ -123,8 +123,8 @@ fn webview_manifests_and_schema_enforce_frontend_constraints() {
         ),
         ("rich_blocks", json!(["diagram"])),
         (
-            "brains",
-            json!([{"id": "brain", "display_name": "大脑", "managed": true}]),
+            "bots",
+            json!([{"id": "bot", "display_name": "Bot", "managed": true}]),
         ),
         (
             "menus",
@@ -351,11 +351,11 @@ async fn frontend_init_rpc_and_live_events_use_the_shared_protocol() {
     );
     for (method, params) in [
         ("app.toast", json!({"message":"测试提示"})),
-        ("brains.list", json!({})),
+        ("bots.list", json!({})),
         ("ui.show_dialog", json!({})),
     ] {
-        let namespace = if method.starts_with("brains.") {
-            "brains"
+        let namespace = if method.starts_with("bots.") {
+            "bots"
         } else {
             "app"
         };
@@ -426,31 +426,32 @@ async fn frontend_init_rpc_and_live_events_use_the_shared_protocol() {
     assert_eq!(event.event, "core.session_deleted");
     assert_eq!(event.params, json!({"session_id": "initial"}));
 
-    let topics = json!({"topics": ["mcp_audit", "brains", "brains"]});
+    let topics = json!({"topics": ["mcp_audit", "bots", "bots"]});
     assert_eq!(
         host.call_webview_rpc("frontend", "events.subscribe", topics)
             .await
             .unwrap(),
-        json!({"topics": ["brains", "mcp_audit"]})
+        json!({"topics": ["bots", "mcp_audit"]})
     );
     host.call_webview_rpc("other", "events.subscribe", json!({"topics": []}))
         .await
         .unwrap();
     host.push_runtime_event(RuntimeEvent::SessionDeleted("unsubscribed".into()));
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
-    host.push_brain_status(json!({"state": "connected"}));
-    host.push_brain_audit(BrainAuditEvent {
-        brain_id: "brain".into(),
+    host.push_bot_status(json!({"bot_id":"bot","display_name":"Bot","state": "connected"}));
+    host.push_bot_audit(BotAuditEvent {
+        bot_id: "bot".into(),
         tool_name: "list_sessions".into(),
         ok: true,
         summary: "测试".into(),
         timestamp_ms: 10,
     });
     let status = events.try_recv().unwrap();
-    assert_eq!(status.event, "brains.status_changed");
+    assert_eq!(status.event, "bots.status_changed");
+    assert_eq!(status.params["status"]["bot_id"], "bot");
     assert_eq!(status.params["status"]["state"], "connected");
     let audit = events.try_recv().unwrap();
-    assert_eq!(audit.event, "brains.mcp_audit");
+    assert_eq!(audit.event, "bots.mcp_audit");
     assert_eq!(audit.params["audit"]["tool_name"], "list_sessions");
 
     let app = PluginAppState {
@@ -1046,7 +1047,7 @@ for line in sys.stdin:
     );
     report(ctx.clone()).await.unwrap();
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
-    for view in ["settings", "plugins", "brain_web", "plugin:watch"] {
+    for view in ["settings", "plugins", "bot_web", "plugin:watch"] {
         host.push_app_state(PluginAppState {
             active_view: Some(view.into()),
             ..app.clone()

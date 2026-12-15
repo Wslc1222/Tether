@@ -513,7 +513,7 @@ for line in sys.stdin:
         json!({"kind":"textarea","default":[]}),
         json!({"kind":"runner","default":false}),
         json!({"kind":"workspace","default":3}),
-        json!({"kind":"brain","default":1}),
+        json!({"kind":"bot","default":1}),
         json!({"kind":"select","options":[]}),
         json!({"kind":"select","options":[{"label":"空值","value":" "}]}),
         json!({"kind":"select","options":[{"label":"甲","value":"a"},{"label":"乙","value":"a"}]}),
@@ -535,6 +535,7 @@ for line in sys.stdin:
         "command",
         "settings",
         "plugins",
+        "bot_web",
         "brain_web",
         "missing",
         "plugin:bridge",
@@ -550,6 +551,7 @@ for line in sys.stdin:
             assert!(nav.next().is_none());
         } else {
             assert_eq!(response, json!({}));
+            let view = if view == "brain_web" { "bot_web" } else { view };
             let plugin = matches!(view, "plugin" | "plugin:target" | "target");
             assert_eq!(
                 nav.next().unwrap(),

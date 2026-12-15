@@ -2,18 +2,18 @@ use std::{borrow::Cow, sync::Arc};
 
 use gpui_kit::base::async_util::Sender;
 use serde_json::{json, Value};
-use tether_brains::{
-    BrainConfigField, BrainConfigFieldKind, BrainConfigValue, BrainConnectCallback,
-    BrainDescriptor, BrainDisconnectCallback, BrainError, BrainManager, BrainWebNotification,
-    BrainWebPresentation, DynamicBrainAdapter,
+use tether_bots::{
+    BotConfigField, BotConfigFieldKind, BotConfigValue, BotConnectCallback, BotDescriptor,
+    BotDisconnectCallback, BotError, BotManager, BotWebNotification, BotWebPresentation,
+    DynamicBotAdapter,
 };
-use tether_plugins::{BridgeFuture, HostBridge, PluginBrainHook, PluginBrainSpec, RpcError};
+use tether_plugins::{BridgeFuture, HostBridge, PluginBotHook, PluginBotSpec, RpcError};
 use tokio::sync::oneshot;
 
 use super::AppCall;
 
 pub(super) struct DesktopBridge {
-    pub manager: Option<Arc<BrainManager>>,
+    pub manager: Option<Arc<BotManager>>,
     pub calls: Sender<AppCall>,
 }
 
@@ -34,26 +34,24 @@ impl HostBridge for DesktopBridge {
         })
     }
 
-    fn call_brains(&self, _: &str, method: &str, params: Value) -> BridgeFuture {
+    fn call_bots(&self, _: &str, method: &str, params: Value) -> BridgeFuture {
         let manager = self.manager.clone();
         let method = method.to_owned();
         Box::pin(async move {
-            let manager = manager.ok_or_else(|| RpcError::unavailable("大脑管理器尚未就绪"))?;
-            if method == "brains.list" {
-                return Ok(
-                    json!({"brains": manager.descriptors(), "statuses": manager.statuses()}),
-                );
+            let manager = manager.ok_or_else(|| RpcError::unavailable("Bot 管理器尚未就绪"))?;
+            if method == "bots.list" {
+                return Ok(json!({"bots": manager.descriptors(), "statuses": manager.statuses()}));
             }
-            let id = params["brain_id"]
+            let id = params["bot_id"]
                 .as_str()
-                .ok_or_else(|| RpcError::invalid_params("缺少 brain_id"))?
+                .ok_or_else(|| RpcError::invalid_params("缺少 bot_id"))?
                 .to_owned();
             match method.as_str() {
-                "brains.connect" => manager.connect(&id).await,
-                "brains.disconnect" => manager.disconnect(&id).await,
-                "brains.get_config" | "brains.set_config" => {
+                "bots.connect" => manager.connect(&id).await,
+                "bots.disconnect" => manager.disconnect(&id).await,
+                "bots.get_config" | "bots.set_config" => {
                     return tokio::task::spawn_blocking(move || {
-                        if method == "brains.set_config" {
+                        if method == "bots.set_config" {
                             let values = params
                                 .get("values")
                                 .and_then(Value::as_object)
@@ -82,32 +80,32 @@ impl HostBridge for DesktopBridge {
         })
     }
 
-    fn register_plugin_brain(
+    fn register_plugin_bot(
         &self,
         _: &str,
-        spec: PluginBrainSpec,
-        connect: Option<PluginBrainHook>,
-        disconnect: Option<PluginBrainHook>,
+        spec: PluginBotSpec,
+        connect: Option<PluginBotHook>,
+        disconnect: Option<PluginBotHook>,
     ) -> Result<(), String> {
-        let manager = self.manager.as_ref().ok_or("大脑管理器尚未就绪")?;
+        let manager = self.manager.as_ref().ok_or("Bot 管理器尚未就绪")?;
         let strings = |items: Vec<String>| Cow::Owned(items.into_iter().map(Cow::Owned).collect());
         let fields = spec
             .fields
             .into_iter()
             .map(|field| {
                 let kind = match field.kind.as_str() {
-                    "text" => BrainConfigFieldKind::Text,
-                    "port" => BrainConfigFieldKind::Port,
-                    "web_url" => BrainConfigFieldKind::WebUrl,
-                    other => return Err(format!("未知大脑字段类型：{other}")),
+                    "text" => BotConfigFieldKind::Text,
+                    "port" => BotConfigFieldKind::Port,
+                    "web_url" => BotConfigFieldKind::WebUrl,
+                    other => return Err(format!("未知 Bot 字段类型：{other}")),
                 };
                 let default = match (kind, field.default) {
-                    (BrainConfigFieldKind::Port, Some(port)) => Some(BrainConfigValue::Port(
+                    (BotConfigFieldKind::Port, Some(port)) => Some(BotConfigValue::Port(
                         port.parse().map_err(|_| "无效默认端口")?,
                     )),
-                    (_, value) => value.map(BrainConfigValue::Text),
+                    (_, value) => value.map(BotConfigValue::Text),
                 };
-                Ok(BrainConfigField {
+                Ok(BotConfigField {
                     id: field.id.into(),
                     label: field.label.into(),
                     kind,
@@ -117,12 +115,12 @@ impl HostBridge for DesktopBridge {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let descriptor = BrainDescriptor {
+        let descriptor = BotDescriptor {
             id: spec.id.into(),
             display_name: spec.display_name.into(),
             fields: fields.into(),
             web_url: spec.web_url.map(Into::into),
-            web_presentation: spec.web_presentation.map(|rule| BrainWebPresentation {
+            web_presentation: spec.web_presentation.map(|rule| BotWebPresentation {
                 route_prefix: rule.route_prefix.map(Into::into),
                 excluded_routes: strings(rule.excluded_routes),
                 target: rule.target.into(),
@@ -131,7 +129,7 @@ impl HostBridge for DesktopBridge {
                 flush_overlay: rule.flush_overlay.map(Into::into),
                 collapse_variable: rule.collapse_variable.map(Into::into),
             }),
-            web_notification: spec.web_notification.map(|rule| BrainWebNotification {
+            web_notification: spec.web_notification.map(|rule| BotWebNotification {
                 busy_selectors: strings(rule.busy_selectors),
                 latest_message_selectors: strings(rule.latest_message_selectors),
                 incoming_message_selectors: strings(rule.incoming_message_selectors),
@@ -139,23 +137,23 @@ impl HostBridge for DesktopBridge {
                 message_container_selectors: strings(rule.message_container_selectors),
             }),
         };
-        let callback = |hook: PluginBrainHook| -> BrainDisconnectCallback {
+        let callback = |hook: PluginBotHook| -> BotDisconnectCallback {
             Arc::new(move || {
                 let result = hook();
                 Box::pin(async move {
                     result
                         .await
                         .map(|_| ())
-                        .map_err(|e| BrainError::ConnectionFailed(e.message))
+                        .map_err(|e| BotError::ConnectionFailed(e.message))
                 })
             })
         };
-        let connect = connect.map(|hook| -> BrainConnectCallback {
+        let connect = connect.map(|hook| -> BotConnectCallback {
             let call = callback(hook);
             Arc::new(move |_| call())
         });
         manager
-            .register_adapter(Arc::new(DynamicBrainAdapter::new(
+            .register_adapter(Arc::new(DynamicBotAdapter::new(
                 descriptor,
                 connect,
                 disconnect.map(callback),

@@ -139,11 +139,11 @@ internal fun MobilePlugins.PluginDialog(form: PluginForm, state: SessionState, c
                             Text(label,Modifier.weight(1f))
                             Switch(value.booleanOrNull == true,{ form.values[key] = JsonPrimitive(it) },enabled = !form.submitting)
                         }
-                        "select","runner","workspace","brain" -> {
+                        "select","runner","workspace","bot","brain" -> {
                             val options = when (kind) {
                                 "runner" -> state.runners.associate { it.id to it.displayName }
                                 "workspace" -> state.workspaces.associate { it.id to it.name }
-                                "brain" -> state.brains.associate { it.id to it.displayName }
+                                "bot","brain" -> state.bots.associate { it.id to it.displayName }
                                 else -> field.nodes("options").associate { it.str("value") to it.str("label") }
                             }
                             Text(label)

@@ -84,7 +84,7 @@
       "properties": {
         "targets": {
           "type": "array",
-          "items": {"enum": ["brains", "runners"]},
+          "items": {"enum": ["bots", "runners"]},
           "minItems": 1,
           "uniqueItems": true
         }
@@ -109,7 +109,7 @@
       },
       "additionalProperties": false
     },
-    "brains": {"type": "array", "items": {"$ref": "#/$defs/Brain"}}
+    "bots": {"type": "array", "items": {"$ref": "#/$defs/Bot"}}
   },
   "additionalProperties": false,
   "required": ["id", "name", "version", "protocol_version"],
@@ -252,7 +252,7 @@
           "mcp": false,
           "file_handlers": {"maxItems": 0},
           "rich_blocks": {"maxItems": 0},
-          "brains": {"items": {"properties": {"managed": {"const": false}}}},
+          "bots": {"items": {"properties": {"managed": {"const": false}}}},
           "menus": {"properties": {"session": {"maxItems": 0}, "message": {"maxItems": 0}}},
           "entries": {
             "properties": {
@@ -269,9 +269,9 @@
     {
       "if": {"not": {"anyOf": [{"required": ["entry"]}, {"required": ["webview"]}]}},
       "then": {
-        "required": ["brains"],
+        "required": ["bots"],
         "properties": {
-          "brains": {"minItems": 1, "items": {"properties": {"managed": {"const": false}}}},
+          "bots": {"minItems": 1, "items": {"properties": {"managed": {"const": false}}}},
           "slots": {"maxItems": 0},
           "runners": {"maxItems": 0},
           "file_handlers": {"maxItems": 0},
@@ -344,7 +344,7 @@
         "key": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
         "label": {"type": "string", "pattern": "\\S"},
         "kind": {
-          "enum": ["text", "textarea", "number", "boolean", "select", "runner", "workspace", "brain"]
+          "enum": ["text", "textarea", "number", "boolean", "select", "runner", "workspace", "bot"]
         },
         "description": {"type": "string"},
         "secret": {"type": "boolean"},
@@ -374,7 +374,7 @@
           "else": {"properties": {"options": false}}
         },
         {
-          "if": {"properties": {"kind": {"enum": ["runner", "workspace", "brain"]}}},
+          "if": {"properties": {"kind": {"enum": ["runner", "workspace", "bot"]}}},
           "then": {"properties": {"default": false}}
         },
         {
@@ -398,7 +398,7 @@
       "additionalProperties": false,
       "required": ["id", "label"]
     },
-    "BrainField": {
+    "BotField": {
       "type": "object",
       "properties": {
         "id": {"type": "string"},
@@ -436,13 +436,13 @@
       },
       "additionalProperties": false
     },
-    "Brain": {
+    "Bot": {
       "type": "object",
       "properties": {
         "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
         "display_name": {"type": "string", "pattern": "\\S"},
         "web_url": {"type": "string"},
-        "fields": {"type": "array", "items": {"$ref": "#/$defs/BrainField"}},
+        "fields": {"type": "array", "items": {"$ref": "#/$defs/BotField"}},
         "web_presentation": {"$ref": "#/$defs/WebPresentation"},
         "web_notification": {"$ref": "#/$defs/WebNotification"},
         "managed": {"type": "boolean"}

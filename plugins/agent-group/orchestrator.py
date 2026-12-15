@@ -14,7 +14,7 @@ from store import OPEN_RUNS, execution_key, execution_member, execution_name
 from ui import clamp_thinking_level, member_default_service_tier, member_max_thinking_level, member_thinking_levels
 
 
-HUMAN_SENDERS = {"user", "brain"}
+HUMAN_SENDERS = {"user", "bot"}
 DELIVERY_MODES = ("queue", "steer")
 WATCHDOG_WAKEUP_LIMIT = 2
 DISPATCH_TIMEOUT = 20
@@ -503,7 +503,7 @@ class Orchestrator:
                 image_sources = turn.image_sources
 
         if sender_name is None:
-            sender_name = {"user": "你", "brain": "大脑", "member": "执行器"}[sender_type]
+            sender_name = {"user": "你", "bot": "Bot", "member": "执行器"}[sender_type]
         topic = self.store.get_topic(topic_id)
         message = self.store.append_message(
             group_id, sender_type, sender_name, normalized_content,
@@ -660,7 +660,7 @@ class Orchestrator:
                 if slot is None and member["max_concurrency"] > 1:
                     target["excluded_slots"] = []
                 return {name: None}, [target], "targeted", normalized
-        if reference is not None and sender_type == "brain":
+        if reference is not None and sender_type == "bot":
             return {}, [], "targeted", normalized
         if lead := members.get(group["lead_member_id"]):
             target = {"member_id": lead["id"]}

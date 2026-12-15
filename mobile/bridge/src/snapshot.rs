@@ -6,7 +6,7 @@ use std::{
 };
 
 pub(crate) const QUERIES: &[&str] = &[
-    "brains.list",
+    "bots.list",
     "plugins.list",
     "core.list_pending_approvals",
     "core.list_pending_questions",
@@ -92,9 +92,9 @@ pub(crate) struct Snapshot {
     sessions: Vec<Value>,
     runners: Vec<Value>,
     accounts: Vec<Value>,
-    brains: Vec<Value>,
+    bots: Vec<Value>,
     plugins: Vec<Value>,
-    brain_statuses: Vec<Value>,
+    bot_statuses: Vec<Value>,
     pending_approvals: Vec<Value>,
     pending_questions: Vec<Value>,
     usages: Map<String, Value>,
@@ -111,9 +111,9 @@ impl Default for Snapshot {
             sessions: Vec::new(),
             runners: Vec::new(),
             accounts: Vec::new(),
-            brains: Vec::new(),
+            bots: Vec::new(),
             plugins: Vec::new(),
-            brain_statuses: Vec::new(),
+            bot_statuses: Vec::new(),
             pending_approvals: Vec::new(),
             pending_questions: Vec::new(),
             usages: Map::new(),
@@ -148,7 +148,7 @@ impl Snapshot {
             "core.approval_updated" => Some("core.list_pending_approvals"),
             "core.permission_mode_updated" => Some("core.get_permission_mode"),
             "plugins.changed" => Some("plugins.list"),
-            "brains.status_changed" => Some("brains.list"),
+            "bots.status_changed" => Some("bots.list"),
             _ => None,
         }
     }
@@ -181,15 +181,15 @@ impl Snapshot {
                     self.plugins = plugins;
                 }
             }
-            "brains.list" => {
+            "bots.list" => {
                 #[derive(Deserialize)]
-                struct BrainsList {
-                    brains: Vec<Value>,
+                struct BotsList {
+                    bots: Vec<Value>,
                     statuses: Vec<Value>,
                 }
-                if let Ok(result) = serde_json::from_value::<BrainsList>(result) {
-                    self.brains = result.brains;
-                    self.brain_statuses = result.statuses;
+                if let Ok(result) = serde_json::from_value::<BotsList>(result) {
+                    self.bots = result.bots;
+                    self.bot_statuses = result.statuses;
                 }
             }
             "core.list_pending_approvals" | "core.list_pending_questions" => {
@@ -331,10 +331,10 @@ impl Snapshot {
                     replace_entry(&mut self.plugins, "id", id, &params["plugin"]);
                 }
             }
-            "brains.status_changed" => {
+            "bots.status_changed" => {
                 let status = &params["status"];
-                if let Some(id) = status["brain_id"].as_str() {
-                    replace_entry(&mut self.brain_statuses, "brain_id", id, status);
+                if let Some(id) = status["bot_id"].as_str() {
+                    replace_entry(&mut self.bot_statuses, "bot_id", id, status);
                 }
             }
             _ => {}
@@ -462,9 +462,9 @@ impl Snapshot {
             "workspace_groups": self.workspace_groups,
             "runners": self.runners,
             "accounts": self.accounts,
-            "brains": self.brains,
+            "bots": self.bots,
             "plugins": self.plugins,
-            "brain_statuses": self.brain_statuses,
+            "bot_statuses": self.bot_statuses,
             "pending_approvals": self.pending_approvals,
             "pending_questions": self.pending_questions,
             "permission_mode": self.permission_mode,
@@ -484,10 +484,10 @@ impl Snapshot {
             .iter()
             .filter_map(|workspace| Some((workspace["id"].as_str()?, workspace["name"].as_str()?)))
             .collect();
-        let brains: HashMap<_, _> = self
-            .brains
+        let bots: HashMap<_, _> = self
+            .bots
             .iter()
-            .filter_map(|brain| Some((brain["id"].as_str()?, brain["display_name"].as_str()?)))
+            .filter_map(|bot| Some((bot["id"].as_str()?, bot["display_name"].as_str()?)))
             .collect();
         let query = params.query.as_deref().map(str::to_lowercase);
         let mut rows: Vec<_> = self
@@ -509,9 +509,9 @@ impl Snapshot {
                                 row.session["runner_id"].as_str(),
                                 row.session["model"].as_str(),
                                 row.workspace_id.and_then(|id| workspaces.get(id).copied()),
-                                row.session["origin"]["brain_id"]
+                                row.session["origin"]["bot_id"]
                                     .as_str()
-                                    .and_then(|id| brains.get(id).copied()),
+                                    .and_then(|id| bots.get(id).copied()),
                             ]
                             .into_iter()
                             .flatten()
@@ -638,7 +638,7 @@ mod tests {
             "sessions": sessions,
             "workspaces":[{"id":"newest"},{"id":"recent"},{"id":"archive"},{"id":"busy"},{"id":"empty"}],
             "workspace_groups":[{"id":"group"}], "accounts":[{"runner_id":"agy"}],
-            "runners":[{"id":"agy"}], "brains":[{"id":"mobile"}], "brain_statuses":[{"brain_id":"mobile"}],
+            "runners":[{"id":"agy"}], "bots":[{"id":"mobile"}], "bot_statuses":[{"bot_id":"mobile"}],
             "pending_approvals":[{"session_id":"busy-0"}],
             "pending_questions":[{"session_id":"busy-0"},{"session_id":"busy-6"}],
             "permission_mode":"auto_execute",
@@ -650,8 +650,8 @@ mod tests {
             "workspace_groups",
             "accounts",
             "runners",
-            "brains",
-            "brain_statuses",
+            "bots",
+            "bot_statuses",
             "pending_approvals",
             "pending_questions",
             "permission_mode",
@@ -700,13 +700,13 @@ mod tests {
         let mut snapshot = Snapshot::default();
         snapshot.initialize(json!({
             "workspaces": [{"id":"w1","name":"Studio"},{"id":"w2","name":"Archives"}],
-            "brains": [{"id":"dot","display_name":"OpenAI Dot"}],
+            "bots": [{"id":"dot","display_name":"OpenAI Dot"}],
             "pending_approvals": [{"session_id":"pending"}],
             "sessions": [
                 {"id":"b","workspace_id":"w2","title":"Review","runner_id":"agy","last_attention_at_ms":25},
                 {"id":"pending","workspace_id":"w1","title":"Approval","status":"completed"},
                 {"id":"working","workspace_id":"w1","status":"running","updated_at_ms":10},
-                {"id":"a","workspace_id":"w2","model":"Model-X","origin":{"type":"brain","brain_id":"dot"},"created_at_ms":25,"usage":{"total":9}},
+                {"id":"a","workspace_id":"w2","model":"Model-X","origin":{"type":"bot","bot_id":"dot"},"has_bot_prompt":true,"created_at_ms":25,"usage":{"total":9}},
             ],
         }));
         let list = |params| snapshot.list_sessions(serde_json::from_value(params).unwrap());
@@ -720,6 +720,7 @@ mod tests {
         let second = list(json!({"offset":first["next_offset"],"limit":2}));
         assert_eq!(second["revision"], first["revision"]);
         assert_eq!(second["sessions"][0]["id"], "a");
+        assert_eq!(second["sessions"][0]["has_bot_prompt"], true);
         assert_eq!(second["sessions"][0]["usage"], json!({"total":9}));
         assert_eq!(second["sessions"][1]["id"], "b");
         assert_eq!(second["total"], 4);
@@ -855,10 +856,10 @@ mod tests {
         let mut snapshot = Snapshot::default();
         snapshot.initialize(json!({"sessions":[{"id":"s1","usage":{"total":1}}]}));
         snapshot.apply_query(
-            "brains.list",
+            "bots.list",
             json!({
-                "brains":[{"id":"mobile","display_name":"手机"}],
-                "statuses":[{"brain_id":"mobile","state":"disconnected"}],
+                "bots":[{"id":"mobile","display_name":"手机"}],
+                "statuses":[{"bot_id":"mobile","state":"disconnected"}],
             }),
         );
         snapshot.apply_query(
@@ -877,7 +878,7 @@ mod tests {
         let data = snapshot.value(SnapshotMode::Full);
         assert_eq!(data["workspace_groups"], json!([]));
         assert_eq!(data["usages"]["s1"], json!({"total":1}));
-        assert_eq!(data["brains"][0]["display_name"], "手机");
+        assert_eq!(data["bots"][0]["display_name"], "手机");
         assert_eq!(data["permission_mode"], "read_only");
         assert_eq!(data["pending_questions"][0]["question_id"], "q1");
         assert_eq!(data["pending_approvals"][0]["approval_id"], "a1");
@@ -893,9 +894,9 @@ mod tests {
             }),
         );
         snapshot.apply_event(
-            "brains.status_changed",
+            "bots.status_changed",
             &json!({
-                "status":{"brain_id":"mobile","state":"connected"},
+                "status":{"bot_id":"mobile","state":"connected"},
             }),
         );
         snapshot.apply_event(
@@ -910,8 +911,8 @@ mod tests {
             json!([{"session_id":"s1","approval_id":"a2"}])
         );
         assert_eq!(
-            data["brain_statuses"],
-            json!([{"brain_id":"mobile","state":"connected"}])
+            data["bot_statuses"],
+            json!([{"bot_id":"mobile","state":"connected"}])
         );
         assert_eq!(data["sessions"][0]["usage"], data["usages"]["s1"]);
         assert_eq!(data["usages"]["s1"]["total"], 2);

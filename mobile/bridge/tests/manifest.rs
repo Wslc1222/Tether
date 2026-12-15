@@ -76,15 +76,11 @@ fn bundled_manifest_is_valid_and_discoverable() {
     );
     assert_eq!(action.placement, HeaderActionPlacement::System);
     assert!(action.requires.is_empty());
-    let [brain] = manifest.brains.as_slice() else {
+    let [bot] = manifest.bots.as_slice() else {
         panic!("应只声明手机来源");
     };
     assert_eq!(
-        (
-            brain.id.as_str(),
-            brain.display_name.as_str(),
-            brain.managed
-        ),
+        (bot.id.as_str(), bot.display_name.as_str(), bot.managed),
         ("mobile", "手机", false)
     );
     assert_eq!(

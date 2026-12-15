@@ -31,7 +31,7 @@ internal fun tone(name: String) = with(TetherPalette) {
         "success" -> statusOk
         "warning" -> statusWarn
         "danger","error" -> statusErr
-        "brain" -> brainAccent
+        "bot", "brain" -> botAccent
         "accent","primary","info" -> accent
         "muted","secondary" -> textSecondary
         else -> textBody

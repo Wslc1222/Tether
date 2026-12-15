@@ -4,7 +4,7 @@ mod process;
 mod remote;
 
 use crate::{
-    bridge::{HostBridge, NoopHostBridge, PluginBrainHook},
+    bridge::{HostBridge, NoopHostBridge, PluginBotHook},
     manifest,
     rpc::{RpcClient, RpcError, RpcFrame},
     settings::{visible_settings, PluginSettingsError, PluginSettingsStore, Settings},
@@ -25,7 +25,7 @@ use std::{
     time::Duration,
 };
 use tether_core::{
-    brain_tools::BrainAuditEvent, RunnerAccountInfo, RunnerInfo, RuntimeEvent, TetherRuntime,
+    bot_tools::BotAuditEvent, RunnerAccountInfo, RunnerInfo, RuntimeEvent, TetherRuntime,
 };
 use thiserror::Error;
 use tokio::{
@@ -511,7 +511,7 @@ impl PluginHost {
         Ok((payload, settings))
     }
 
-    /// 启动期一次性拉起所有已启用的 startup 插件，并注册所有已启用插件声明的大脑。
+    /// 启动期一次性拉起所有已启用的 startup 插件，并注册所有已启用插件声明的 Bot。
     pub async fn start_enabled_plugins(&self) {
         let plugins: Vec<(String, Arc<Plugin>)> = self
             .plugins
@@ -521,13 +521,13 @@ impl PluginHost {
             .map(|(id, plugin)| (id.clone(), plugin.clone()))
             .collect();
         for (id, plugin) in plugins {
-            let (enabled, activation, has_entry, brains) = {
+            let (enabled, activation, has_entry, bots) = {
                 let data = plugin.view.data.lock().unwrap();
                 (
                     data.snapshot.enabled,
                     data.snapshot.manifest.activation,
                     data.snapshot.manifest.entry.is_some(),
-                    data.snapshot.manifest.brains.clone(),
+                    data.snapshot.manifest.bots.clone(),
                 )
             };
             if !enabled {
@@ -536,42 +536,42 @@ impl PluginHost {
             if has_entry && activation == ActivationMode::Startup {
                 let _ = self.start_plugin(&id).await;
             }
-            for brain in brains {
+            for bot in bots {
                 let (on_connect, on_disconnect) =
-                    if brain.managed {
+                    if bot.managed {
                         let plugin_connect = plugin.clone();
-                        let brain_id_c = brain.id.clone();
-                        let connect: PluginBrainHook =
+                        let bot_id_c = bot.id.clone();
+                        let connect: PluginBotHook =
                             Arc::new(move || {
                                 let plugin = plugin_connect.clone();
-                                let brain_id = brain_id_c.clone();
+                                let bot_id = bot_id_c.clone();
                                 Box::pin(async move {
                                     let rpc =
                                         plugin.view.data.lock().unwrap().rpc.clone().ok_or_else(
-                                            || RpcError::unavailable("大脑插件未运行"),
+                                            || RpcError::unavailable("Bot 插件未运行"),
                                         )?;
                                     rpc.call(
-                                        "brains.connect",
-                                        json!({ "brain_id": brain_id }),
+                                        "bots.connect",
+                                        json!({ "bot_id": bot_id }),
                                         Duration::from_secs(15),
                                     )
                                     .await
                                 })
                             });
                         let plugin_disconnect = plugin.clone();
-                        let brain_id_d = brain.id.clone();
-                        let disconnect: PluginBrainHook =
+                        let bot_id_d = bot.id.clone();
+                        let disconnect: PluginBotHook =
                             Arc::new(move || {
                                 let plugin = plugin_disconnect.clone();
-                                let brain_id = brain_id_d.clone();
+                                let bot_id = bot_id_d.clone();
                                 Box::pin(async move {
                                     let rpc =
                                         plugin.view.data.lock().unwrap().rpc.clone().ok_or_else(
-                                            || RpcError::unavailable("大脑插件未运行"),
+                                            || RpcError::unavailable("Bot 插件未运行"),
                                         )?;
                                     rpc.call(
-                                        "brains.disconnect",
-                                        json!({ "brain_id": brain_id }),
+                                        "bots.disconnect",
+                                        json!({ "bot_id": bot_id }),
                                         Duration::from_secs(15),
                                     )
                                     .await
@@ -583,11 +583,11 @@ impl PluginHost {
                     };
                 if let Err(error) =
                     self.bridge
-                        .register_plugin_brain(&id, brain, on_connect, on_disconnect)
+                        .register_plugin_bot(&id, bot, on_connect, on_disconnect)
                 {
                     plugin
                         .view
-                        .log("warning", format!("注册插件大脑失败：{error}"));
+                        .log("warning", format!("注册插件 Bot 失败：{error}"));
                 }
             }
         }
@@ -713,18 +713,18 @@ impl PluginHost {
         );
     }
 
-    pub fn push_brain_status(&self, status: Value) {
+    pub fn push_bot_status(&self, status: Value) {
         self.broadcast_topic(
-            &["brains"],
-            "brains.status_changed",
+            &["bots"],
+            "bots.status_changed",
             || json!({ "status": status }),
         );
     }
 
-    pub fn push_brain_audit(&self, audit: BrainAuditEvent) {
+    pub fn push_bot_audit(&self, audit: BotAuditEvent) {
         self.broadcast_topic(
             &["mcp_audit"],
-            "brains.mcp_audit",
+            "bots.mcp_audit",
             || json!({ "audit": audit }),
         );
     }
@@ -1315,7 +1315,7 @@ impl Plugin {
         let mcp = Arc::new(crate::mcp::RegisteredMcp::new(
             manifest.id.clone(),
             default_targets,
-            host.runtime.brain_tools.clone(),
+            host.runtime.bot_tools.clone(),
             rpc.clone(),
         ));
         let task = tokio::spawn(child.supervise(

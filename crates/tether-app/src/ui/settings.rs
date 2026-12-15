@@ -35,18 +35,18 @@ pub(super) enum SettingsSection {
     #[default]
     General,
     Runners,
-    Brains,
+    Bots,
     Plugins,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 4] = [Self::General, Self::Runners, Self::Brains, Self::Plugins];
+    const ALL: [Self; 4] = [Self::General, Self::Runners, Self::Bots, Self::Plugins];
 
     fn id(self) -> &'static str {
         match self {
             Self::General => "general",
             Self::Runners => "runners",
-            Self::Brains => "brains",
+            Self::Bots => "bots",
             Self::Plugins => "plugins",
         }
     }
@@ -55,13 +55,27 @@ impl SettingsSection {
         match self {
             Self::General => "通用与对话",
             Self::Runners => "执行器与权限",
-            Self::Brains => "大脑桥接",
+            Self::Bots => "Bot 桥接",
             Self::Plugins => "插件设置",
         }
     }
 }
 
 impl TetherWindow {
+    pub(super) fn select_settings_section(
+        &mut self,
+        section: SettingsSection,
+        cx: &mut Context<Self>,
+    ) {
+        let index = SettingsSection::ALL
+            .iter()
+            .position(|item| *item == section)
+            .unwrap();
+        self.settings_scroll.scroll_to_top_of_item(index);
+        self.settings_section = section;
+        cx.notify();
+    }
+
     pub(super) fn settings_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         v_flex()
@@ -95,9 +109,7 @@ impl TetherWindow {
                                     .font_medium(),
                             )
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.settings_scroll.scroll_to_top_of_item(index);
-                                view.settings_section = section;
-                                cx.notify();
+                                view.select_settings_section(section, cx);
                             }));
                         quiet_button(
                             button,

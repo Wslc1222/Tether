@@ -8,7 +8,7 @@ from zlib import crc32
 
 
 COMPOSER_KEY = "composer_input"
-IDENTITY_TONES = ("info", "accent", "success", "brain")
+IDENTITY_TONES = ("info", "accent", "success", "bot")
 PERMISSION_PRESENTATION = {
     "read_only": ("只读", "muted"),
     None: ("跟随全局", "muted"),
@@ -61,8 +61,8 @@ def _message_preview(message, limit=100):
 
 
 def _member_tone(member, sender_type="member"):
-    if sender_type == "brain":
-        return "brain"
+    if sender_type == "bot":
+        return "bot"
     if member.get("is_lead"):
         return "accent"
     if member.get("runner_id") == "codex" or member.get("can_edit_files"):
@@ -166,7 +166,7 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
 
     group_payload = {"group_id": message["group_id"]}
     content = message["content"]
-    sender = message["sender_name"] or ("大脑" if sender_type == "brain" else "成员")
+    sender = message["sender_name"] or ("Bot" if sender_type == "bot" else "成员")
     card["content_format"] = "plain" if sender_type == "user" else "markdown"
     card["images"] = [
         {"path": image["path"], "media_type": image["media_type"], "alt": image.get("filename") or "图片"}
@@ -208,8 +208,8 @@ def build_message_card(message, member=None, reply_to=None, member_state=None, *
     if not model and session_id == member.get("session_id"):
         model = member_state.get("model") or member.get("model")
     badges = []
-    if sender_type == "brain":
-        badges.append({"label": "大脑", "tone": "brain"})
+    if sender_type == "bot":
+        badges.append({"label": "Bot", "tone": "bot"})
     elif member.get("is_lead"):
         badges.append({"label": "Lead", "tone": "accent"})
     status = message["status"]
@@ -365,7 +365,7 @@ def _build_message_list(
             previous_is_ai = False
             previous_date = None
         sender_type = message["sender_type"]
-        is_ai = sender_type in {"member", "brain"}
+        is_ai = sender_type in {"member", "bot"}
         wave = wave_progress.pop(message["relay_run_id"], None)
         message_date = datetime.fromtimestamp(message["created_at_ms"] / 1000).date()
         if message_date != previous_date:
@@ -771,7 +771,7 @@ def build_main_view(
         marker = {
             "id": f'msg-{message["id"]}',
             "preview": f'{message["sender_name"]}：{_message_preview(message, 48)}',
-            "accent": message["sender_type"] == "brain" or bool(member.get("is_lead")),
+            "accent": message["sender_type"] == "bot" or bool(member.get("is_lead")),
             "substantial": len(message["content"]) >= 160 or bool(message.get("images")),
         }
         if not loaded:

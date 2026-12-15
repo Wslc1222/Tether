@@ -1,4 +1,4 @@
-use crate::BrainError;
+use crate::BotError;
 use axum::{
     extract::{Request, State},
     http::{header, Method, StatusCode},
@@ -32,9 +32,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tether_core::{
-    brain_tools::{
-        BrainAuditEvent, BrainResource, ResourceContent, ToolContent, ToolReply, ToolTarget,
-    },
+    bot_tools::{BotAuditEvent, BotResource, ResourceContent, ToolContent, ToolReply, ToolTarget},
     RunnerInfo, RuntimeError, RuntimeEvent, Session, SessionChangesPage, SessionEvent,
     SessionEventKind, SessionOrigin, SessionStatus, TetherRuntime,
 };
@@ -51,10 +49,10 @@ pub(crate) mod tests;
 const RECENT_REQUESTS: usize = 128;
 const RUNNER_CACHE_TTL: Duration = Duration::from_secs(15);
 type ToolResult = Result<CallToolResult, ErrorData>;
-type EventCallback = Arc<dyn Fn(&SessionEvent) -> Result<(), BrainError> + Send + Sync>;
+type EventCallback = Arc<dyn Fn(&SessionEvent) -> Result<(), BotError> + Send + Sync>;
 
 pub struct McpServerOptions {
-    pub brain_id: String,
+    pub bot_id: String,
     pub port: u16,
     pub target: ToolTarget,
     pub bearer_token: Option<String>,
@@ -66,13 +64,13 @@ pub struct McpServerOptions {
 }
 
 impl McpServerOptions {
-    pub fn new(brain_id: impl Into<String>, port: u16) -> Self {
-        Self::for_target(brain_id, port, ToolTarget::Brains)
+    pub fn new(bot_id: impl Into<String>, port: u16) -> Self {
+        Self::for_target(bot_id, port, ToolTarget::Bots)
     }
 
-    pub fn for_target(brain_id: impl Into<String>, port: u16, target: ToolTarget) -> Self {
+    pub fn for_target(bot_id: impl Into<String>, port: u16, target: ToolTarget) -> Self {
         Self {
-            brain_id: brain_id.into(),
+            bot_id: bot_id.into(),
             port,
             target,
             bearer_token: None,
@@ -88,13 +86,13 @@ impl McpServerOptions {
     }
 }
 
-/// 在本地回环随机端口启动面向指定目标（大脑或执行器）的 MCP 服务。
+/// 在本地回环随机端口启动面向指定目标（Bot 或执行器）的 MCP 服务。
 pub async fn spawn_local_mcp_for_target(
     runtime: Arc<TetherRuntime>,
     caller_id: impl Into<String>,
     target: ToolTarget,
     bearer_token: Option<String>,
-) -> Result<McpServer, BrainError> {
+) -> Result<McpServer, BotError> {
     let mut options = McpServerOptions::for_target(caller_id, 0, target);
     options.bearer_token = bearer_token;
     McpServer::start(runtime, options).await
@@ -128,11 +126,11 @@ impl McpServer {
     pub async fn start(
         runtime: Arc<TetherRuntime>,
         options: McpServerOptions,
-    ) -> Result<Self, BrainError> {
+    ) -> Result<Self, BotError> {
         if options.bearer_token.as_deref().is_some_and(|token| {
             token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic())
         }) {
-            return Err(BrainError::InvalidConfig(
+            return Err(BotError::InvalidConfig(
                 "MCP Bearer Token 格式不正确".into(),
             ));
         }
@@ -143,7 +141,7 @@ impl McpServer {
         let stop = CancellationToken::new();
         let state = Arc::new(McpState {
             runtime,
-            brain_id: options.brain_id,
+            bot_id: options.bot_id,
             target: options.target,
             notifications: options.notifications,
             recent: Mutex::default(),
@@ -194,20 +192,20 @@ impl McpServer {
         format!("http://{}/mcp", self.address)
     }
 
-    pub async fn shutdown(mut self) -> Result<(), BrainError> {
+    pub async fn shutdown(mut self) -> Result<(), BotError> {
         self.stop.cancel();
         let result = match tokio::time::timeout(Duration::from_secs(3), &mut self.http).await {
             Ok(Ok(result)) => result.map_err(http_error),
-            Ok(Err(_)) => Err(BrainError::ConnectionFailed("MCP 服务异常退出".into())),
+            Ok(Err(_)) => Err(BotError::ConnectionFailed("MCP 服务异常退出".into())),
             Err(_) => {
                 self.http.abort();
-                Err(BrainError::ConnectionFailed("MCP 服务关闭超时".into()))
+                Err(BotError::ConnectionFailed("MCP 服务关闭超时".into()))
             }
         };
         (&mut self.events)
             .await
             .and_then(|result| result)
-            .map_err(|_| BrainError::NotifyFailed("会话事件订阅异常退出".into()))?;
+            .map_err(|_| BotError::NotifyFailed("会话事件订阅异常退出".into()))?;
         result
     }
 }
@@ -257,8 +255,8 @@ async fn authorize_and_observe(
     response
 }
 
-fn http_error(error: io::Error) -> BrainError {
-    BrainError::ConnectionFailed(format!("本地 MCP 服务: {error}"))
+fn http_error(error: io::Error) -> BotError {
+    BotError::ConnectionFailed(format!("本地 MCP 服务: {error}"))
 }
 
 #[derive(Clone)]
@@ -288,15 +286,15 @@ impl RequestUpdate {
     fn belongs_to(
         &self,
         session: &Session,
-        brain_id: &str,
+        bot_id: &str,
         timeline: impl FnOnce() -> Result<(Session, Vec<SessionEvent>), RuntimeError>,
     ) -> bool {
-        matches!(&session.origin, SessionOrigin::Brain { brain_id: origin } if origin == brain_id)
-            || (session.has_brain_prompt
+        matches!(&session.origin, SessionOrigin::Bot { bot_id: origin } if origin == bot_id)
+            || (session.has_bot_prompt
                 && timeline().is_ok_and(|(_, events)| {
                     events.iter().any(|event| {
                         event.request_id.as_deref() == Some(self.request_id.as_str())
-                            && matches!(&event.kind, SessionEventKind::Prompt { sender, .. } if sender == brain_id)
+                            && matches!(&event.kind, SessionEventKind::Prompt { sender, .. } if sender == bot_id)
                     })
                 }))
     }
@@ -385,7 +383,7 @@ impl RuntimeEventRelay {
 
 struct McpState {
     runtime: Arc<TetherRuntime>,
-    brain_id: String,
+    bot_id: String,
     target: ToolTarget,
     notifications: McpNotifications,
     recent: Mutex<VecDeque<RequestUpdate>>,
@@ -421,7 +419,7 @@ impl McpState {
                 let Ok(Some(session)) = state.runtime.get_session(&update.session_id) else {
                     return;
                 };
-                if !update.belongs_to(&session, &state.brain_id, || {
+                if !update.belongs_to(&session, &state.bot_id, || {
                     state.runtime.session_timeline(&update.session_id)
                 }) {
                     return;
@@ -453,8 +451,8 @@ pub struct TetherMcp {
 }
 
 impl TetherMcp {
-    pub fn new(runtime: Arc<TetherRuntime>, brain_id: impl Into<String>) -> Self {
-        Self::new_for_target(runtime, brain_id, ToolTarget::Brains)
+    pub fn new(runtime: Arc<TetherRuntime>, bot_id: impl Into<String>) -> Self {
+        Self::new_for_target(runtime, bot_id, ToolTarget::Bots)
     }
 
     pub fn new_for_target(
@@ -464,7 +462,7 @@ impl TetherMcp {
     ) -> Self {
         Self::from_state(Arc::new(McpState {
             runtime,
-            brain_id: caller_id.into(),
+            bot_id: caller_id.into(),
             target,
             notifications: McpNotifications::default(),
             recent: Mutex::default(),
@@ -747,7 +745,9 @@ impl TetherMcp {
         .await
     }
 
-    #[tool(description = "按持久化递增游标分页返回上次同步以来新增、更新或删除的 Tether 会话及 next_cursor，支持按 workspace_id 过滤")]
+    #[tool(
+        description = "按持久化递增游标分页返回上次同步以来新增、更新或删除的 Tether 会话及 next_cursor，支持按 workspace_id 过滤"
+    )]
     async fn list_session_changes(
         &self,
         Parameters(args): Parameters<ListSessionChanges>,
@@ -793,7 +793,9 @@ impl TetherMcp {
                 .then(|| select_runner(runtime.runners()))
                 .flatten()
                 .or_else(|| select_runner(state.detect_runners()))
-                .ok_or_else(|| ErrorData::invalid_params("没有可用的指定执行器或默认执行器", None))?;
+                .ok_or_else(|| {
+                    ErrorData::invalid_params("没有可用的指定执行器或默认执行器", None)
+                })?;
             let title = args
                 .title
                 .filter(|title| !title.trim().is_empty())
@@ -835,8 +837,8 @@ impl TetherMcp {
                 .create_session_with_options(
                     &workspace.id,
                     &runner.id,
-                    SessionOrigin::Brain {
-                        brain_id: state.brain_id.clone(),
+                    SessionOrigin::Bot {
+                        bot_id: state.bot_id.clone(),
                     },
                     title,
                     None,
@@ -847,7 +849,7 @@ impl TetherMcp {
                 )
                 .map_err(runtime_error)?;
             let request_id = runtime
-                .send_prompt(&session.id, &state.brain_id, args.prompt)
+                .send_prompt(&session.id, &state.bot_id, args.prompt)
                 .map_err(runtime_error)?;
             Ok(accepted(session.id, request_id))
         })
@@ -861,7 +863,7 @@ impl TetherMcp {
                 .runtime
                 .send_prompt_with_options(
                     &args.session_id,
-                    &state.brain_id,
+                    &state.bot_id,
                     args.prompt,
                     Vec::new(),
                     None,
@@ -982,16 +984,13 @@ impl TetherMcp {
     }
 
     fn record_audit(&self, tool_name: String, ok: bool, summary: String) {
-        self.state
-            .runtime
-            .brain_tools
-            .record_audit(BrainAuditEvent {
-                brain_id: self.state.brain_id.clone(),
-                tool_name,
-                ok,
-                summary,
-                timestamp_ms: now_timestamp_ms(),
-            });
+        self.state.runtime.bot_tools.record_audit(BotAuditEvent {
+            bot_id: self.state.bot_id.clone(),
+            tool_name,
+            ok,
+            summary,
+            timestamp_ms: now_timestamp_ms(),
+        });
     }
 }
 
@@ -1010,7 +1009,7 @@ impl ServerHandler for TetherMcp {
     }
 
     async fn listen(&self, context: rmcp::service::SubscriptionContext) -> Result<(), ErrorData> {
-        let mut changes = self.state.runtime.brain_tools.subscribe();
+        let mut changes = self.state.runtime.bot_tools.subscribe();
         let wants_tools = context.accepted().tools_list_changed == Some(true);
         let wants_resources = context.accepted().resources_list_changed == Some(true);
         let wants_changes = wants_tools || wants_resources;
@@ -1035,7 +1034,7 @@ impl ServerHandler for TetherMcp {
     }
 
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
-        let builtin = if self.state.target == ToolTarget::Brains {
+        let builtin = if self.state.target == ToolTarget::Bots {
             self.tool_router.get(name).cloned()
         } else {
             None
@@ -1043,7 +1042,7 @@ impl ServerHandler for TetherMcp {
         builtin.or_else(|| {
             self.state
                 .runtime
-                .brain_tools
+                .bot_tools
                 .get_for(self.state.target, name)
                 .map(plugin_tool)
         })
@@ -1055,7 +1054,7 @@ impl ServerHandler for TetherMcp {
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
         use rmcp::model::{CacheScope, ListToolsResult, ProtocolVersion, ResultType};
-        let mut tools = if self.state.target == ToolTarget::Brains {
+        let mut tools = if self.state.target == ToolTarget::Bots {
             self.tool_router.list_all()
         } else {
             Vec::new()
@@ -1063,7 +1062,7 @@ impl ServerHandler for TetherMcp {
         tools.extend(
             self.state
                 .runtime
-                .brain_tools
+                .bot_tools
                 .list_for(self.state.target)
                 .into_iter()
                 .map(plugin_tool),
@@ -1090,7 +1089,7 @@ impl ServerHandler for TetherMcp {
         let resources = self
             .state
             .runtime
-            .brain_tools
+            .bot_tools
             .list_resources_for(self.state.target)
             .into_iter()
             .map(plugin_resource)
@@ -1100,9 +1099,7 @@ impl ServerHandler for TetherMcp {
             .protocol_version()
             .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28)
         {
-            result = result
-                .with_ttl_ms(0)
-                .with_cache_scope(CacheScope::Public);
+            result = result.with_ttl_ms(0).with_cache_scope(CacheScope::Public);
         }
         Ok(result)
     }
@@ -1113,11 +1110,11 @@ impl ServerHandler for TetherMcp {
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::ReadResourceResponse, ErrorData> {
         use rmcp::model::ReadResourceResult;
-        use tether_core::brain_tools::ToolError;
+        use tether_core::bot_tools::ToolError;
         let Some(resource) = self
             .state
             .runtime
-            .brain_tools
+            .bot_tools
             .get_resource_for(self.state.target, &request.uri)
         else {
             return Err(ErrorData::resource_not_found(
@@ -1125,7 +1122,7 @@ impl ServerHandler for TetherMcp {
                 None,
             ));
         };
-        let read = (resource.read)(self.state.brain_id.clone(), request.uri.clone());
+        let read = (resource.read)(self.state.bot_id.clone(), request.uri.clone());
         let result = tokio::select! {
             biased;
             _ = context.ct.cancelled() => Err(ToolError::Execution("资源读取已取消".into())),
@@ -1152,17 +1149,17 @@ impl ServerHandler for TetherMcp {
             handler::server::tool::ToolCallContext,
             model::{CallToolResponse, ContentBlock},
         };
-        use tether_core::brain_tools::ToolError;
+        use tether_core::bot_tools::ToolError;
 
         let tool_name = request.name.to_string();
         if let Some(tool) = self
             .state
             .runtime
-            .brain_tools
+            .bot_tools
             .get_for(self.state.target, &tool_name)
         {
             let call = (tool.call)(
-                self.state.brain_id.clone(),
+                self.state.bot_id.clone(),
                 request.arguments.unwrap_or_default(),
             );
             let result = tokio::select! {
@@ -1191,7 +1188,7 @@ impl ServerHandler for TetherMcp {
             };
         }
 
-        if self.state.target != ToolTarget::Brains {
+        if self.state.target != ToolTarget::Bots {
             let message = format!("未找到工具: {tool_name}");
             self.record_audit(tool_name, false, message.clone());
             return Err(ErrorData::invalid_params(message, None));
@@ -1252,7 +1249,7 @@ impl ServerHandler for TetherMcp {
 
         self.notification_task.get_or_init(|| {
             let mut notifications = self.state.notifications.0.subscribe();
-            let mut tools_changed = self.state.runtime.brain_tools.subscribe();
+            let mut tools_changed = self.state.runtime.bot_tools.subscribe();
             let notify_info = self.notify_info.clone();
             tokio::spawn(async move {
                 loop {
@@ -1298,11 +1295,11 @@ impl ServerHandler for TetherMcp {
     }
 }
 
-fn plugin_tool(tool: tether_core::brain_tools::BrainTool) -> rmcp::model::Tool {
+fn plugin_tool(tool: tether_core::bot_tools::BotTool) -> rmcp::model::Tool {
     rmcp::model::Tool::new(tool.name, tool.description, tool.input_schema)
 }
 
-fn plugin_resource(item: BrainResource) -> rmcp::model::Resource {
+fn plugin_resource(item: BotResource) -> rmcp::model::Resource {
     let mut resource = rmcp::model::Resource::new(item.uri, item.name);
     if let Some(description) = item.description {
         resource = resource.with_description(description);

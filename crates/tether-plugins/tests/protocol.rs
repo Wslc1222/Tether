@@ -312,6 +312,24 @@ fn patches_only_the_keyed_descendant() {
 }
 
 #[test]
+fn legacy_bot_inputs_serialize_with_canonical_names() {
+    let manifest: PluginManifest = serde_json::from_value(json!({
+        "protocol_version":3, "id":"demo", "name":"示例","version":"1","entry":"demo",
+        "brains":[{"id":"sample","display_name":"示例"}],
+        "mcp":{"targets":["brains","runners"]},
+        "settings":[{"kind":"brain","key":"target","label":"目标"}]
+    }))
+    .unwrap();
+    let value = serde_json::to_value(manifest).unwrap();
+    assert_eq!(value["bots"][0]["id"], "sample");
+    assert!(value.get("brains").is_none());
+    assert_eq!(value["mcp"]["targets"], json!(["bots", "runners"]));
+    assert_eq!(value["settings"][0]["kind"], "bot");
+    let tone: tether_plugins::ui::ChatMessageTone = serde_json::from_value(json!("brain")).unwrap();
+    assert_eq!(tone.as_str(), "bot");
+}
+
+#[test]
 fn schemas_validate_bundled_manifests_and_wire_frames() {
     let manifest_schema: Value = serde_json::from_str(include_str!(
         "../../../schemas/plugin-manifest-v3.schema.json"
@@ -342,6 +360,21 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
     let frames = jsonschema::draft202012::new(&schema).unwrap();
     for frame in [
         RpcFrame::request("7", "core.list_sessions", json!({})),
+        RpcFrame::request("list", "bots.list", json!({})),
+        RpcFrame::request("connect", "bots.connect", json!({"bot_id":"dot"})),
+        RpcFrame::request(
+            "configure",
+            "bots.set_config",
+            json!({"bot_id":"dot","values":{"local_port":42,"web_url":null}}),
+        ),
+        RpcFrame::event(
+            "bots.status_changed",
+            json!({"status":{"bot_id":"dot","display_name":"OpenAI Dot","state":"connected"}}),
+        ),
+        RpcFrame::event(
+            "bots.mcp_audit",
+            json!({"audit":{"bot_id":"dot","tool_name":"list_sessions","ok":true,"summary":"完成","timestamp_ms":10}}),
+        ),
         RpcFrame::request(
             "8",
             "core.list_session_changes",
@@ -413,8 +446,8 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         RpcFrame::event(
             "core.session_updated",
             json!({"session":{
-                "id":"s","title":"会话","workspace_id":"w","runner_id":"r","origin":{"type":"local"},
-                "has_brain_prompt":false,"status":"idle","unread":false,"created_at_ms":0,"updated_at_ms":0,
+                "id":"s","title":"会话","workspace_id":"w","runner_id":"r","origin":{"type":"bot","bot_id":"dot"},
+                "has_bot_prompt":true,"status":"idle","unread":false,"created_at_ms":0,"updated_at_ms":0,
                 "permission_mode":"full_access"
             }}),
         ),
@@ -461,6 +494,15 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         frames.validate(&encoded).unwrap();
         let decoded: RpcFrame = serde_json::from_value(encoded.clone()).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
+    }
+    assert!(!frames.is_valid(&json!({"id":1,"method":"bots.connect","params":{}})));
+    for status in [
+        json!({"display_name":"OpenAI Dot","state":"connected"}),
+        json!({"bot_id":"dot","state":"connected"}),
+    ] {
+        assert!(
+            !frames.is_valid(&json!({"event":"bots.status_changed","params":{"status":status}}))
+        );
     }
     let init = RpcFrame::event(
         "host.init",
@@ -1299,7 +1341,7 @@ fn frame_schema_validates_box_avatar_and_textarea_completions() {
     let frames = jsonschema::draft202012::new(&schema).unwrap();
     let nodes = [
         json!({"kind":"box", "children":[], "surface":"primary", "fit_content":true, "accent_bar":true}),
-        json!({"kind":"avatar", "name":"成员", "tone":"brain", "overlap":true}),
+        json!({"kind":"avatar", "name":"成员", "tone":"bot", "overlap":true}),
         json!({"kind":"textarea", "value":"", "action_id":"edit", "borderless":true, "completions":[
             {"trigger":"@", "title":"成员", "items":[
                 {"value":"lead", "label":"负责人", "detail":"协调任务", "badge":"Lead", "tone":"accent"},

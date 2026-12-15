@@ -9,8 +9,8 @@ use std::{
 use std::os::unix::fs::OpenOptionsExt;
 
 use serde_json::json;
-use tether_brains::mcp::{spawn_local_mcp_for_target, McpServer};
-use tether_core::{brain_tools::ToolTarget, TetherRuntime};
+use tether_bots::mcp::{spawn_local_mcp_for_target, McpServer};
+use tether_core::{bot_tools::ToolTarget, TetherRuntime};
 use uuid::Uuid;
 
 pub(crate) const RUNNER_MCP_CONFIG_ENV: &str = "TETHER_MCP_CONFIG";
@@ -162,8 +162,7 @@ mod tests {
 
     #[tokio::test]
     async fn runner_mcp_handle_injects_config_and_cleans_up() {
-        let runtime =
-            Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+        let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
         let captured = Arc::new(Mutex::new(None));
         let runner = Arc::new(CapturingRunner {
             captured: captured.clone(),
@@ -206,9 +205,7 @@ mod tests {
         assert!(auth.starts_with("Bearer ") && auth.len() > 40);
 
         let rx = runtime.subscribe();
-        runtime
-            .send_prompt(&session.id, "user", "hi")
-            .unwrap();
+        runtime.send_prompt(&session.id, "user", "hi").unwrap();
         while let Ok(event) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
             if let tether_core::RuntimeEvent::SessionEventAppended(ev) = event {
                 if matches!(ev.kind, tether_core::SessionEventKind::Completed { .. }) {

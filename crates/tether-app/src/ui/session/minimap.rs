@@ -1,4 +1,4 @@
-use tether_core::{is_brain_prompt_sender, SessionEvent, SessionEventKind};
+use tether_core::{is_bot_prompt_sender, SessionEvent, SessionEventKind};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::session_turn_starts;
@@ -11,7 +11,7 @@ const SUBSTANTIAL_LENGTH: usize = 160;
 pub(super) struct TurnMinimapItem {
     pub(super) index: usize,
     pub(super) loaded: bool,
-    pub(super) from_brain: bool,
+    pub(super) from_bot: bool,
     pub(super) substantial: bool,
     pub(super) preview: String,
 }
@@ -26,7 +26,7 @@ pub(super) fn turn_minimap_items(
         .enumerate()
         .map(|(index, &start)| {
             let end = starts.get(index + 1).copied().unwrap_or(all_events.len());
-            let mut from_brain = false;
+            let mut from_bot = false;
             let mut prompt_preview = None;
             let mut reply_preview = None;
             let mut has_reply = false;
@@ -39,7 +39,7 @@ pub(super) fn turn_minimap_items(
                         text,
                         images,
                     } => {
-                        from_brain |= is_brain_prompt_sender(sender);
+                        from_bot |= is_bot_prompt_sender(sender);
                         if prompt_preview.is_none() {
                             prompt_preview = text
                                 .lines()
@@ -92,7 +92,7 @@ pub(super) fn turn_minimap_items(
             TurnMinimapItem {
                 index,
                 loaded: index >= earlier_turns,
-                from_brain,
+                from_bot,
                 substantial,
                 preview,
             }

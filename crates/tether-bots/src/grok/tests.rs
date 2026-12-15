@@ -1,5 +1,5 @@
 use super::*;
-use crate::{BrainManager, MemorySecretStore};
+use crate::{BotManager, MemorySecretStore};
 use std::{fs, io, path::Path, time::Duration};
 use tether_core::SqliteStore;
 use tokio::time::{sleep, timeout};
@@ -30,9 +30,9 @@ exit 17
     )
     .unwrap();
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
-    let adapter: Arc<dyn BrainAdapter> = Arc::new(GrokBrainAdapter::new(runtime));
-    let manager = BrainManager::open(
-        directory.path().join("brains.json"),
+    let adapter: Arc<dyn BotAdapter> = Arc::new(GrokBotAdapter::new(runtime));
+    let manager = BotManager::open(
+        directory.path().join("bots.json"),
         Arc::new(MemorySecretStore::default()),
         [adapter],
     )
@@ -41,7 +41,7 @@ exit 17
         .set_config_value(
             "grok",
             "bearer_token",
-            Some(BrainConfigValue::Text("synthetic-bearer".into())),
+            Some(BotConfigValue::Text("synthetic-bearer".into())),
         )
         .unwrap();
     let argv = shlex::try_join([
@@ -52,19 +52,19 @@ exit 17
     ])
     .unwrap();
     manager
-        .set_config_value("grok", "tunnel_command", Some(BrainConfigValue::Text(argv)))
+        .set_config_value("grok", "tunnel_command", Some(BotConfigValue::Text(argv)))
         .unwrap();
     let mut status = manager.subscribe_status("grok").unwrap();
 
     manager.connect("grok").await.unwrap();
     let (pids, base_url) = wait_tunnel(&state).await;
-    assert_eq!(status.borrow().state, BrainConnectionState::LocalReady);
+    assert_eq!(status.borrow().state, BotConnectionState::LocalReady);
     assert_eq!(
         status.borrow().detail.as_deref(),
         Some(format!("本地 MCP 已监听 {base_url}/mcp").as_str())
     );
     manager.disconnect("grok").await.unwrap();
-    assert_eq!(status.borrow().state, BrainConnectionState::Disconnected);
+    assert_eq!(status.borrow().state, BotConnectionState::Disconnected);
     assert_gone(pids).await;
 
     fs::remove_file(&state).unwrap();
@@ -73,7 +73,7 @@ exit 17
     fs::write(&exit, "").unwrap();
     let failed = timeout(
         WAIT,
-        status.wait_for(|status| status.state == BrainConnectionState::Error),
+        status.wait_for(|status| status.state == BotConnectionState::Error),
     )
     .await
     .unwrap()

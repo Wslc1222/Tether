@@ -1,4 +1,4 @@
-//! 本机工具与资源目录。插件可向大脑与本地执行器双端注册工具与资源。
+//! 本机工具与资源目录。插件可向 Bot 与本地执行器双端注册工具与资源。
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -14,7 +14,8 @@ pub type Arguments = Map<String, Value>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolTarget {
-    Brains,
+    #[serde(alias = "brains")]
+    Bots,
     Runners,
 }
 
@@ -77,7 +78,7 @@ pub type ResourceFuture =
     Pin<Box<dyn Future<Output = Result<Vec<ResourceContent>, ToolError>> + Send>>;
 
 #[derive(Clone)]
-pub struct BrainTool {
+pub struct BotTool {
     pub name: String,
     pub description: String,
     pub input_schema: Arc<Arguments>,
@@ -86,7 +87,7 @@ pub struct BrainTool {
 }
 
 #[derive(Clone)]
-pub struct BrainResource {
+pub struct BotResource {
     pub uri: String,
     pub name: String,
     pub description: Option<String>,
@@ -96,22 +97,23 @@ pub struct BrainResource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BrainAuditEvent {
-    pub brain_id: String,
+pub struct BotAuditEvent {
+    #[serde(alias = "brain_id")]
+    pub bot_id: String,
     pub tool_name: String,
     pub ok: bool,
     pub summary: String,
     pub timestamp_ms: i64,
 }
 
-pub struct BrainTools {
-    plugins: Mutex<BTreeMap<String, BTreeMap<String, BrainTool>>>,
-    resources: Mutex<BTreeMap<String, BTreeMap<String, BrainResource>>>,
+pub struct BotTools {
+    plugins: Mutex<BTreeMap<String, BTreeMap<String, BotTool>>>,
+    resources: Mutex<BTreeMap<String, BTreeMap<String, BotResource>>>,
     changed: watch::Sender<()>,
-    audit: broadcast::Sender<BrainAuditEvent>,
+    audit: broadcast::Sender<BotAuditEvent>,
 }
 
-impl Default for BrainTools {
+impl Default for BotTools {
     fn default() -> Self {
         let (changed, _) = watch::channel(());
         let (audit, _) = broadcast::channel(128);
@@ -124,8 +126,8 @@ impl Default for BrainTools {
     }
 }
 
-impl BrainTools {
-    pub fn replace(&self, plugin: &str, tools: Vec<BrainTool>) {
+impl BotTools {
+    pub fn replace(&self, plugin: &str, tools: Vec<BotTool>) {
         let mut plugins = self.plugins.lock().unwrap();
         if tools.is_empty() {
             if plugins.remove(plugin).is_none() {
@@ -145,7 +147,7 @@ impl BrainTools {
         self.changed.send_replace(());
     }
 
-    pub fn replace_resources(&self, plugin: &str, items: Vec<BrainResource>) {
+    pub fn replace_resources(&self, plugin: &str, items: Vec<BotResource>) {
         let mut resources = self.resources.lock().unwrap();
         if items.is_empty() {
             if resources.remove(plugin).is_none() {
@@ -161,11 +163,11 @@ impl BrainTools {
         self.changed.send_replace(());
     }
 
-    pub fn list(&self) -> Vec<BrainTool> {
-        self.list_for(ToolTarget::Brains)
+    pub fn list(&self) -> Vec<BotTool> {
+        self.list_for(ToolTarget::Bots)
     }
 
-    pub fn list_for(&self, target: ToolTarget) -> Vec<BrainTool> {
+    pub fn list_for(&self, target: ToolTarget) -> Vec<BotTool> {
         self.plugins
             .lock()
             .unwrap()
@@ -176,11 +178,11 @@ impl BrainTools {
             .collect()
     }
 
-    pub fn get(&self, name: &str) -> Option<BrainTool> {
-        self.get_for(ToolTarget::Brains, name)
+    pub fn get(&self, name: &str) -> Option<BotTool> {
+        self.get_for(ToolTarget::Bots, name)
     }
 
-    pub fn get_for(&self, target: ToolTarget, name: &str) -> Option<BrainTool> {
+    pub fn get_for(&self, target: ToolTarget, name: &str) -> Option<BotTool> {
         let (plugin, local_name) = name.split_once('.')?;
         self.plugins
             .lock()
@@ -191,7 +193,7 @@ impl BrainTools {
             .cloned()
     }
 
-    pub fn list_resources_for(&self, target: ToolTarget) -> Vec<BrainResource> {
+    pub fn list_resources_for(&self, target: ToolTarget) -> Vec<BotResource> {
         self.resources
             .lock()
             .unwrap()
@@ -202,7 +204,7 @@ impl BrainTools {
             .collect()
     }
 
-    pub fn get_resource_for(&self, target: ToolTarget, uri: &str) -> Option<BrainResource> {
+    pub fn get_resource_for(&self, target: ToolTarget, uri: &str) -> Option<BotResource> {
         self.resources
             .lock()
             .unwrap()
@@ -212,7 +214,7 @@ impl BrainTools {
             .cloned()
     }
 
-    pub fn record_audit(&self, event: BrainAuditEvent) {
+    pub fn record_audit(&self, event: BotAuditEvent) {
         let _ = self.audit.send(event);
     }
 
@@ -220,7 +222,7 @@ impl BrainTools {
         self.changed.subscribe()
     }
 
-    pub fn subscribe_audit(&self) -> broadcast::Receiver<BrainAuditEvent> {
+    pub fn subscribe_audit(&self) -> broadcast::Receiver<BotAuditEvent> {
         self.audit.subscribe()
     }
 }

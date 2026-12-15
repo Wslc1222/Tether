@@ -5,6 +5,44 @@
   "oneOf": [{"$ref": "#/$defs/Request"}, {"$ref": "#/$defs/Response"}, {"$ref": "#/$defs/Event"}],
   "allOf": [
     {
+      "if": {"required": ["method"], "properties": {"method": {"const": "bots.list"}}},
+      "then": {"properties": {"params": {"type": ["object", "null"], "additionalProperties": false}}}
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"enum": ["bots.connect", "bots.disconnect", "bots.get_config"]}}},
+      "then": {"required": ["params"], "properties": {"params": {
+        "type": "object", "required": ["bot_id"], "properties": {"bot_id": {"type": "string"}}, "additionalProperties": false
+      }}}
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "bots.set_config"}}},
+      "then": {"required": ["params"], "properties": {"params": {
+        "type": "object", "required": ["bot_id", "values"], "additionalProperties": false,
+        "properties": {
+          "bot_id": {"type": "string"},
+          "values": {"type": "object", "additionalProperties": {"type": ["string", "integer", "null"], "minimum": 0, "maximum": 65535}}
+        }
+      }}}
+    },
+    {
+      "if": {"required": ["event"], "properties": {"event": {"const": "bots.status_changed"}}},
+      "then": {"required": ["params"], "properties": {"params": {
+        "type": "object", "required": ["status"], "properties": {"status": {"$ref": "#/$defs/BotStatus"}}
+      }}}
+    },
+    {
+      "if": {"required": ["event"], "properties": {"event": {"const": "bots.mcp_audit"}}},
+      "then": {"required": ["params"], "properties": {"params": {
+        "type": "object", "required": ["audit"], "properties": {"audit": {
+          "type": "object", "required": ["bot_id", "tool_name", "ok", "summary", "timestamp_ms"],
+          "properties": {
+            "bot_id": {"type": "string"}, "tool_name": {"type": "string"}, "ok": {"type": "boolean"},
+            "summary": {"type": "string"}, "timestamp_ms": {"type": "integer"}
+          }
+        }}
+      }}}
+    },
+    {
       "if": {"anyOf": [{"required": ["method"], "properties": {"method": {"const": "app.set_view_context"}}}, {"required": ["event"], "properties": {"event": {"const": "app.set_view_context"}}}]},
       "then": {"required": ["params"], "properties": {"params": {"$ref": "#/$defs/ViewContext"}}}
     },
@@ -177,7 +215,7 @@
                     "session_id": {"type": ["string", "null"]}
                   },
                   "oneOf": [
-                    {"properties": {"view": {"enum": ["command", "plugins", "settings", "brain_web"]}, "plugin_id": {"type": "null"}}},
+                    {"properties": {"view": {"enum": ["command", "plugins", "settings", "bot_web"]}, "plugin_id": {"type": "null"}}},
                     {"properties": {"view": {"pattern": "^plugin:[a-zA-Z0-9_-]+$"}, "plugin_id": {"type": "string", "minLength": 1}}}
                   ]
                 }
@@ -1630,7 +1668,7 @@
                     "timeout_ms": {"type": ["integer", "null"], "minimum": 1000, "maximum": 600000},
                     "targets": {
                       "anyOf": [
-                        {"type": "array", "items": {"enum": ["brains", "runners"]}},
+                        {"type": "array", "items": {"enum": ["bots", "runners"]}},
                         {"type": "null"}
                       ]
                     }
@@ -1669,7 +1707,7 @@
                     "mime_type": {"type": ["string", "null"]},
                     "targets": {
                       "anyOf": [
-                        {"type": "array", "items": {"enum": ["brains", "runners"]}},
+                        {"type": "array", "items": {"enum": ["bots", "runners"]}},
                         {"type": "null"}
                       ]
                     }
@@ -2014,6 +2052,13 @@
     }
   ],
   "$defs": {
+    "BotStatus": {
+      "type": "object", "required": ["bot_id", "display_name", "state"],
+      "properties": {
+        "bot_id": {"type": "string"}, "display_name": {"type": "string"}, "detail": {"type": ["string", "null"]},
+        "state": {"enum": ["disconnected", "local_ready", "connected", "error"]}
+      }
+    },
     "DialogSpec": {
       "type": "object",
       "required": ["title"],
@@ -2037,7 +2082,7 @@
               "then": {"properties": {"default": {"type": ["number", "null"]}}}
             },
             {
-              "if": {"properties": {"kind": {"enum": ["text", "textarea", "select", "runner", "workspace", "brain"]}}},
+              "if": {"properties": {"kind": {"enum": ["text", "textarea", "select", "runner", "workspace", "bot"]}}},
               "then": {"properties": {"default": {"type": ["string", "null"]}}}
             },
             {
@@ -2057,7 +2102,7 @@
           "properties": {
             "key": {"type": "string"},
             "label": {"type": "string"},
-            "kind": {"enum": ["text", "textarea", "number", "boolean", "select", "runner", "workspace", "brain"]},
+            "kind": {"enum": ["text", "textarea", "number", "boolean", "select", "runner", "workspace", "bot"]},
             "description": {"type": "string"},
             "secret": {"type": "boolean"},
             "required": {"type": "boolean"},
@@ -2383,7 +2428,7 @@
             "kind": {"const": "avatar"},
             "name": {"type": "string"},
             "size": {"type": ["string", "null"]},
-            "tone": {"type": ["string", "null"], "description": "头像配色，可用 accent、success、brain、info、warning、danger、muted。"},
+            "tone": {"type": ["string", "null"], "description": "头像配色，可用 accent、success、bot、info、warning、danger、muted。"},
             "overlap": {"type": ["boolean", "null"], "description": "在横向排列中向前叠放头像并绘制分隔环，通常从第二个头像开始启用。"},
             "key": {"type": ["string", "null"]}
           },
@@ -2931,7 +2976,7 @@
       "required": ["kind", "input_key", "value", "action_id"],
       "additionalProperties": false
     },
-    "ChatMessageTone": {"type": "string", "enum": ["muted", "accent", "success", "warning", "danger", "info", "brain"]},
+    "ChatMessageTone": {"type": "string", "enum": ["muted", "accent", "success", "warning", "danger", "info", "bot"]},
     "ChatMessageSender": {
       "type": "object",
       "properties": {
@@ -3360,7 +3405,7 @@
         "workspace_id": {"type": "string"},
         "runner_id": {"type": "string"},
         "origin": {"$ref": "#/$defs/Origin"},
-        "has_brain_prompt": {"type": "boolean"},
+        "has_bot_prompt": {"type": "boolean"},
         "status": {"enum": ["idle", "running", "completed", "failed", "cancelled"]},
         "unread": {"type": "boolean"},
         "created_at_ms": {"type": "integer"},
@@ -3383,7 +3428,7 @@
         "workspace_id",
         "runner_id",
         "origin",
-        "has_brain_prompt",
+        "has_bot_prompt",
         "status",
         "unread",
         "created_at_ms",
@@ -3486,9 +3531,9 @@
         },
         {
           "type": "object",
-          "properties": {"type": {"const": "brain"}, "brain_id": {"type": "string"}},
+          "properties": {"type": {"const": "bot"}, "bot_id": {"type": "string"}},
           "additionalProperties": false,
-          "required": ["type", "brain_id"]
+          "required": ["type", "bot_id"]
         }
       ]
     },

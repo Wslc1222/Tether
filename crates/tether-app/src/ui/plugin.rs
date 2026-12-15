@@ -1411,7 +1411,7 @@ impl PluginsState {
 
     pub(super) fn right_panel_target(&self, view: &View) -> Option<&str> {
         if let Some(id) = self.inspector.as_deref() {
-            return (*view != View::BrainWeb).then_some(id);
+            return (*view != View::BotWeb).then_some(id);
         }
         self.persistent_panel_target(view)
     }
@@ -3335,8 +3335,10 @@ impl PluginRenderer<'_, '_> {
                         .flat_map(char::to_uppercase)
                         .collect();
                     let foreground = if !palette.is_dark
-                        && matches!(tone.as_deref(), Some("brain" | "warning" | "danger"))
-                    {
+                        && matches!(
+                            tone.as_deref(),
+                            Some("bot" | "brain" | "warning" | "danger")
+                        ) {
                         Hsla { l: 0.34, ..color }
                     } else {
                         color
@@ -4612,7 +4614,7 @@ fn surface_color(surface: Option<&str>, palette: Palette) -> Option<Hsla> {
         Some("success") => Some(palette.status_ok.opacity(0.14)),
         Some("warning") => Some(palette.status_warning.opacity(0.14)),
         Some("danger") => Some(palette.status_error.opacity(0.14)),
-        Some("brain") => Some(palette.brain_accent.opacity(0.15)),
+        Some("bot" | "brain") => Some(palette.bot_accent.opacity(0.15)),
         _ => None,
     }
 }
@@ -4653,7 +4655,7 @@ pub(in crate::ui) fn tone_color(tone: Option<&str>, cx: &App) -> Option<Hsla> {
         Some("success") => Some(palette.status_ok),
         Some("warning") => Some(palette.status_warning),
         Some("danger") => Some(palette.status_error),
-        Some("brain") => Some(palette.brain_accent),
+        Some("bot" | "brain") => Some(palette.bot_accent),
         _ => None,
     }
 }

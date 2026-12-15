@@ -32,6 +32,9 @@ use crate::{
 };
 
 pub(in crate::ui) fn plugin_icon(name: &str) -> Option<AppIcon> {
+    if name == "brain" {
+        return Some(AppIcon::Bot);
+    }
     AppIcon::ALL.iter().copied().find(|icon| {
         icon.path()
             .strip_prefix("icons/")
@@ -522,7 +525,7 @@ impl TetherWindow {
             return false;
         };
         let transient = Self::overlay_only(action);
-        if self.view == View::BrainWeb
+        if self.view == View::BotWeb
             || (action.placement == HeaderActionPlacement::Context
                 && !self.context_action_allowed(card, action))
         {

@@ -1,11 +1,11 @@
-//! 双目标（大脑 + 本地执行器）MCP 工具与资源注册器。
+//! 双目标（Bot + 本地执行器）MCP 工具与资源注册器。
 use crate::rpc::RpcClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
-use tether_core::brain_tools::{
-    Arguments, BrainResource, BrainTool, BrainTools, ResourceContent, ToolContent, ToolError,
-    ToolReply, ToolTarget,
+use tether_core::bot_tools::{
+    Arguments, BotResource, BotTool, BotTools, ResourceContent, ToolContent, ToolError, ToolReply,
+    ToolTarget,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,7 +50,7 @@ struct ResourceReadOutput {
 pub(crate) struct RegisteredMcp {
     plugin_id: String,
     default_targets: Vec<ToolTarget>,
-    directory: Arc<BrainTools>,
+    directory: Arc<BotTools>,
     rpc: Arc<RpcClient>,
 }
 
@@ -58,13 +58,13 @@ impl RegisteredMcp {
     pub(crate) fn new(
         plugin_id: String,
         default_targets: Vec<ToolTarget>,
-        directory: Arc<BrainTools>,
+        directory: Arc<BotTools>,
         rpc: Arc<RpcClient>,
     ) -> Self {
         Self {
             plugin_id,
             default_targets: if default_targets.is_empty() {
-                vec![ToolTarget::Brains, ToolTarget::Runners]
+                vec![ToolTarget::Bots, ToolTarget::Runners]
             } else {
                 default_targets
             },
@@ -106,7 +106,7 @@ impl RegisteredMcp {
                 .targets
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| self.default_targets.clone());
-            tools.push(BrainTool {
+            tools.push(BotTool {
                 name: spec.name,
                 description: spec.description,
                 input_schema: Arc::new(spec.input_schema),
@@ -142,8 +142,10 @@ impl RegisteredMcp {
                             .map_err(|error| ToolError::Execution(error.message))?;
                         let mut guard = _guard;
                         guard.completed = true;
-                        let output: ToolCallOutput = serde_json::from_value(value)
-                            .map_err(|error| ToolError::Execution(format!("插件返回格式无效：{error}")))?;
+                        let output: ToolCallOutput =
+                            serde_json::from_value(value).map_err(|error| {
+                                ToolError::Execution(format!("插件返回格式无效：{error}"))
+                            })?;
                         Ok(ToolReply {
                             content: output.content,
                             structured: output.structured_content,
@@ -171,7 +173,7 @@ impl RegisteredMcp {
                 .targets
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| self.default_targets.clone());
-            resources.push(BrainResource {
+            resources.push(BotResource {
                 uri: spec.uri,
                 name: spec.name,
                 description: spec.description,
@@ -191,8 +193,10 @@ impl RegisteredMcp {
                             )
                             .await
                             .map_err(|error| ToolError::Execution(error.message))?;
-                        let output: ResourceReadOutput = serde_json::from_value(value)
-                            .map_err(|error| ToolError::Execution(format!("插件资源格式无效：{error}")))?;
+                        let output: ResourceReadOutput =
+                            serde_json::from_value(value).map_err(|error| {
+                                ToolError::Execution(format!("插件资源格式无效：{error}"))
+                            })?;
                         Ok(output.contents)
                     })
                 }),
@@ -206,7 +210,8 @@ impl RegisteredMcp {
 impl Drop for RegisteredMcp {
     fn drop(&mut self) {
         self.directory.replace(&self.plugin_id, Vec::new());
-        self.directory.replace_resources(&self.plugin_id, Vec::new());
+        self.directory
+            .replace_resources(&self.plugin_id, Vec::new());
     }
 }
 

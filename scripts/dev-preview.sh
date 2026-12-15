@@ -11,7 +11,7 @@ usage() {
 选项:
   --plugin <名称或路径>      仅加载指定插件（可重复传入）；名称会查找 plugins/<名称>
   --plugins-dir <目录>       指定 TETHER_PLUGINS_DIR（默认使用仓库 plugins/，与 --plugin 互斥）
-  --view <视图>              设置 TETHER_INITIAL_VIEW（command | brain_web | plugins | settings）
+  --view <视图>              设置 TETHER_INITIAL_VIEW（command | bot_web | plugins | settings）
   --open-plugins             启动时自动展开右侧插件面板（TETHER_OPEN_PLUGINS=1）
   --debug                    使用 target/debug/tether-app（不存在时自动构建）
   --release                  使用 target/release/tether-app（不存在时自动构建）
@@ -107,9 +107,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$initial_view" in
-    command|brain_web|brain-web|web|plugins|bridge|settings) ;;
+    command|bot_web|bot-web|brain_web|brain-web|web|plugins|bridge|settings) ;;
     *)
-        die "不支持的 --view 值: $initial_view（可选: command | brain_web | plugins | settings）"
+        die "不支持的 --view 值: $initial_view（可选: command | bot_web | plugins | settings）"
         ;;
 esac
 
@@ -239,13 +239,13 @@ fi
 
 db_path="$sandbox_dir/tether.db"
 plugin_settings_path="$sandbox_dir/plugin-settings.json"
-brains_config_path="$sandbox_dir/brains.json"
+bots_config_path="$sandbox_dir/bots.json"
 
 env_args=(
     "TETHER_PLUGINS_DIR=$plugins_dir"
     "TETHER_DB_PATH=$db_path"
     "TETHER_PLUGIN_SETTINGS_PATH=$plugin_settings_path"
-    "TETHER_BRAINS_CONFIG_PATH=$brains_config_path"
+    "TETHER_BOTS_CONFIG_PATH=$bots_config_path"
     "TETHER_INITIAL_VIEW=$initial_view"
 )
 if [[ $open_plugins -eq 1 ]]; then

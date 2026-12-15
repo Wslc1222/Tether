@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+
 package xyz.tether.mobile
 
 import kotlinx.serialization.SerialName
@@ -5,11 +7,15 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonTransformingSerializer
 
 @Serializable
-data class SessionOrigin(val type: String = "local", @SerialName("brain_id") val brainId: String? = null)
+data class SessionOrigin(
+    val type: String = "local",
+    @SerialName("bot_id") @JsonNames("brain_id") val botId: String? = null,
+)
 
 @Serializable
 enum class SessionStatus {
@@ -36,7 +42,7 @@ data class Session(
     @SerialName("runner_id") val runnerId: String,
     val origin: SessionOrigin = SessionOrigin(),
     val status: SessionStatus = SessionStatus.Idle,
-    @SerialName("has_brain_prompt") val hasBrainPrompt: Boolean = false,
+    @SerialName("has_bot_prompt") @JsonNames("has_brain_prompt") val hasBotPrompt: Boolean = false,
     @SerialName("external_session_id") val externalSessionId: String? = null,
     val model: String? = null,
     @SerialName("thinking_level") val thinkingLevel: String? = null,
@@ -144,7 +150,7 @@ data class RunnerAccountInfo(
 )
 
 @Serializable
-enum class BrainConnectionState {
+enum class BotConnectionState {
     @SerialName("disconnected") Disconnected,
     @SerialName("local_ready") LocalReady,
     @SerialName("connected") Connected,
@@ -152,18 +158,21 @@ enum class BrainConnectionState {
 }
 
 @Serializable
-data class BrainDescriptor(val id: String, @SerialName("display_name") val displayName: String)
+data class BotDescriptor(val id: String, @SerialName("display_name") val displayName: String)
 
 @Serializable
-data class BrainStatus(
-    @SerialName("brain_id") val brainId: String,
+data class BotStatus(
+    @SerialName("bot_id") @JsonNames("brain_id") val botId: String,
     @SerialName("display_name") val displayName: String,
-    val state: BrainConnectionState = BrainConnectionState.Disconnected,
+    val state: BotConnectionState = BotConnectionState.Disconnected,
     val detail: String? = null,
 )
 
 @Serializable
-data class BrainList(val brains: List<BrainDescriptor> = emptyList(), val statuses: List<BrainStatus> = emptyList())
+data class BotList(
+    @JsonNames("brains") val bots: List<BotDescriptor> = emptyList(),
+    val statuses: List<BotStatus> = emptyList(),
+)
 
 @Serializable
 data class ApprovalOption(val id: String, val label: String, val allow: Boolean)
@@ -263,8 +272,8 @@ data class Snapshot(
     @SerialName("workspace_activity") val workspaceActivity: Map<String, WorkspaceActivity> = emptyMap(),
     val runners: List<RunnerInfo> = emptyList(),
     val accounts: List<RunnerAccountInfo> = emptyList(),
-    val brains: List<BrainDescriptor> = emptyList(),
-    @SerialName("brain_statuses") val brainStatuses: List<BrainStatus> = emptyList(),
+    @JsonNames("brains") val bots: List<BotDescriptor> = emptyList(),
+    @SerialName("bot_statuses") @JsonNames("brain_statuses") val botStatuses: List<BotStatus> = emptyList(),
     @SerialName("pending_approvals")
     @Serializable(with = PendingApprovalsSerializer::class)
     val pendingApprovals: List<PendingApproval> = emptyList(),
@@ -352,4 +361,4 @@ data class ApprovalUpdated(@SerialName("session_id") val sessionId: String, val 
 data class QuestionUpdated(@SerialName("session_id") val sessionId: String, val question: PendingUserQuestion? = null) : EventPayload
 
 @Serializable
-internal data class BrainStatusChanged(val status: BrainStatus) : EventPayload
+internal data class BotStatusChanged(val status: BotStatus) : EventPayload

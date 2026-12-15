@@ -18,7 +18,7 @@ icon = "smartphone"
 label = "手机远控"
 mode = "popover"
 
-[[brains]]
+[[bots]]
 id = "mobile"
 display_name = "手机"
 managed = false

@@ -170,7 +170,7 @@ def _live_status(orchestrator, execution):
     return {field: state[field] for field in STATUS_FIELDS}
 
 
-def _resolve_topic(store, group, tool, args, caller_topic, *, is_brain):
+def _resolve_topic(store, group, tool, args, caller_topic, *, is_bot):
     group_id = group["id"]
     if tool in HISTORY_TOOLS and args.get("all_topics"):
         if "topic_id" in args or args.get("current_topic_only"):
@@ -197,7 +197,7 @@ def _resolve_topic(store, group, tool, args, caller_topic, *, is_brain):
         return None
     if caller_topic:
         return caller_topic
-    if is_brain and tool not in TOPIC_WRITES:
+    if is_bot and tool not in TOPIC_WRITES:
         if tool in HISTORY_TOOLS and not args.get("current_topic_only"):
             return None
         return group["active_topic_id"]
@@ -270,12 +270,12 @@ def call_tool(app, params, reply=None):
             return _tool_result(_update_member(app, group, args))
         group_id = group["id"]
         caller = params.get("caller")
-        is_brain = caller in app.brains and caller not in app.runners
+        is_bot = caller in app.bots and caller not in app.runners
         member = store.member_for_session(caller)
         caller_topic = member["topic_id"] if member and member["group_id"] == group_id else None
         topic_id = group["topic_id"]
         if tool in TOPIC_TOOLS or tool in {"archive_topic", "reopen_topic"}:
-            topic_id = _resolve_topic(store, group, tool, args, caller_topic, is_brain=is_brain)
+            topic_id = _resolve_topic(store, group, tool, args, caller_topic, is_bot=is_bot)
         if topic_id and topic_id != group["topic_id"]:
             group = store.get_group(group_id, topic_id)
         if tool == "list_topics":
@@ -400,8 +400,8 @@ def call_tool(app, params, reply=None):
             if caller_topic == topic_id:
                 instance_slot = member.get("instance_slot")
                 sender_type, sender_id, sender_name = "member", member["id"], execution_name(member, instance_slot)
-            elif is_brain:
-                sender_type, sender_id, sender_name = "brain", caller, app.brains[caller]
+            elif is_bot:
+                sender_type, sender_id, sender_name = "bot", caller, app.bots[caller]
             else:
                 sender_type, sender_id, sender_name = "member", caller, f"执行器 · {caller}"
             posted = app.orchestrator.post_message(

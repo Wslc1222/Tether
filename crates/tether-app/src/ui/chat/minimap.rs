@@ -59,7 +59,7 @@ impl ChatViewport {
                 let loaded = item.loaded;
                 let is_active = active == Some(index);
                 let color = match (is_active, item.accent, loaded) {
-                    (true, true, _) => palette.brain_accent,
+                    (true, true, _) => palette.bot_accent,
                     (true, false, _) => palette.text_primary.opacity(0.88),
                     (false, _, true) => palette.text_secondary.opacity(0.36),
                     (false, _, false) => palette.text_secondary.opacity(0.20),

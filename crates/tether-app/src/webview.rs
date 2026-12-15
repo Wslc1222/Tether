@@ -1,4 +1,4 @@
-//! 大脑网页的 macOS 原生视图。所有 AppKit / WebKit 操作都在主线程进行。
+//! Bot 网页的 macOS 原生视图。所有 AppKit / WebKit 操作都在主线程进行。
 
 use std::{
     cell::{Cell, RefCell},
@@ -31,7 +31,7 @@ use objc2_web_kit::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::Deserialize;
-use tether_brains::{BrainDescriptor, BrainWebNotification, BrainWebPresentation};
+use tether_bots::{BotDescriptor, BotWebNotification, BotWebPresentation};
 use tokio::sync::oneshot;
 use url::{Origin, Url};
 
@@ -79,8 +79,8 @@ struct NotificationMessage {
 }
 
 struct WebNotifications {
-    brain_id: String,
-    rule: Option<BrainWebNotification>,
+    bot_id: String,
+    rule: Option<BotWebNotification>,
     send: Sender<WebNotificationEvent>,
     page: RefCell<Option<PageNotifications>>,
 }
@@ -119,7 +119,7 @@ impl PageNotifications {
 fn build_notification_script(
     origin: &Origin,
     signal: NotificationSignal,
-    rule: Option<BrainWebNotification>,
+    rule: Option<BotWebNotification>,
 ) -> String {
     let origin = serde_json::json!(origin.ascii_serialization());
     match signal {
@@ -137,7 +137,7 @@ fn build_notification_script(
 
 struct PagePresentation {
     expected_url: String,
-    rule: BrainWebPresentation,
+    rule: BotWebPresentation,
     enabled: bool,
 }
 
@@ -367,7 +367,7 @@ impl TetherWebViewDelegate {
         };
         if let Some(message) = page.accept(url, signal, &json.to_string(), Instant::now()) {
             let _ = notifications.send.try_send(WebNotificationEvent {
-                brain_id: notifications.brain_id.clone(),
+                bot_id: notifications.bot_id.clone(),
                 title: message.title,
                 body: message.body,
             });
@@ -412,7 +412,7 @@ struct NativeWebView {
 impl WebView {
     pub(crate) fn new(
         window: &Window,
-        brain: &BrainDescriptor,
+        bot: &BotDescriptor,
         send: Option<Sender<WebNotificationEvent>>,
     ) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
@@ -420,8 +420,8 @@ impl WebView {
         // SAFETY: WebKit 数据存储在主线程获取。
         let data_store = unsafe { WKWebsiteDataStore::defaultDataStore(mtm) };
         let notifications = send.map(|send| WebNotifications {
-            brain_id: brain.id.to_string(),
-            rule: brain.web_notification.clone(),
+            bot_id: bot.id.to_string(),
+            rule: bot.web_notification.clone(),
             send,
             page: RefCell::new(None),
         });
@@ -569,7 +569,7 @@ impl WebView {
     pub(crate) fn navigate(
         &self,
         entry_url: &str,
-        rule: Option<BrainWebPresentation>,
+        rule: Option<BotWebPresentation>,
         notification_url: &str,
     ) -> bool {
         let native = self.native.borrow();
@@ -679,7 +679,7 @@ impl WebView {
                     .notifications
                     .as_ref()
                     .map(|notifications| WebNotifications {
-                        brain_id: notifications.brain_id.clone(),
+                        bot_id: notifications.bot_id.clone(),
                         rule: notifications.rule.clone(),
                         send: notifications.send.clone(),
                         page: RefCell::new(None),
@@ -946,7 +946,7 @@ impl Drop for WebView {
 
 fn build_presentation_script(
     expected_url: &str,
-    rule: &BrainWebPresentation,
+    rule: &BotWebPresentation,
     enabled: bool,
     diagnostics: bool,
 ) -> String {
@@ -1091,7 +1091,7 @@ fn build_presentation_script(
 
 fn build_diagnostic_script(
     presentation: Option<&PagePresentation>,
-    notification: Option<BrainWebNotification>,
+    notification: Option<BotWebNotification>,
 ) -> String {
     let (entry_url, rule, enabled) = presentation.map_or((None, None, false), |presentation| {
         (
@@ -1844,8 +1844,8 @@ pub(crate) mod tests {
         let (send, receive) = unbounded();
         let (window, gpui_view, web) = mock_gpui_webview(
             Some(WebNotifications {
-                brain_id: "im-test".into(),
-                rule: Some(BrainWebNotification {
+                bot_id: "im-test".into(),
+                rule: Some(BotWebNotification {
                     busy_selectors: std::borrow::Cow::Borrowed(&[]),
                     latest_message_selectors: std::borrow::Cow::Borrowed(&[]),
                     incoming_message_selectors: std::borrow::Cow::Borrowed(&[]),
@@ -1902,7 +1902,7 @@ pub(crate) mod tests {
             event
         });
         assert!(view.isHidden());
-        assert_eq!(event.brain_id, "im-test");
+        assert_eq!(event.bot_id, "im-test");
         assert_eq!(event.title, None);
         assert_eq!(event.body.as_deref(), Some("对方的新消息"));
         window.close();
@@ -1948,7 +1948,7 @@ pub(crate) mod tests {
         assert!(web.rebuild(RECOVERY_TEST_URL).is_none());
     }
 
-    const PREVIEW_RULE: BrainWebPresentation = BrainWebPresentation {
+    const PREVIEW_RULE: BotWebPresentation = BotWebPresentation {
         route_prefix: None,
         excluded_routes: std::borrow::Cow::Borrowed(&[]),
         target: std::borrow::Cow::Borrowed(r#"aside[data-name="a\b"]"#),
@@ -1987,7 +1987,7 @@ pub(crate) mod tests {
                 <div id="header" class="overlay" style="position-anchor: --test-header"><div id="avatar"></div></div>
             </div>"#;
         const MARKED: &str = "String(document.querySelector('#anchor').hasAttribute('data-tether-webkit-anchor-fix'))";
-        let rule = BrainWebPresentation {
+        let rule = BotWebPresentation {
             target: "aside".into(),
             content: "main".into(),
             required: std::borrow::Cow::Borrowed(&[]),
@@ -2186,7 +2186,7 @@ pub(crate) mod tests {
 
     #[test]
     fn presentation_script_collapses_the_rail_only_on_matching_routes_and_layouts() {
-        let rule = BrainWebPresentation {
+        let rule = BotWebPresentation {
             route_prefix: Some(std::borrow::Cow::Borrowed("/dots/")),
             excluded_routes: std::borrow::Cow::Borrowed(&[std::borrow::Cow::Borrowed(
                 "/dots/settings",
@@ -2344,7 +2344,7 @@ pub(crate) mod tests {
 
     #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
     pub(crate) fn presentation_script_collapses_and_restores_the_dot_shell() {
-        use tether_brains::{BrainAdapter, DotBrainAdapter};
+        use tether_bots::{BotAdapter, DotBotAdapter};
         use tether_core::{SqliteStore, TetherRuntime};
 
         const PAGE: &str = r#"<!doctype html><title>dot-shell-ready</title>
@@ -2387,7 +2387,7 @@ pub(crate) mod tests {
         "#;
 
         let runtime = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
-        let adapter = DotBrainAdapter::new(std::sync::Arc::new(runtime));
+        let adapter = DotBotAdapter::new(std::sync::Arc::new(runtime));
         let rule = adapter.descriptor().web_presentation.as_ref().unwrap();
         let url = "https://example.com/dots/home";
         let (window, _gpui_view, web) = mock_gpui_webview(None, true);
@@ -2421,7 +2421,7 @@ pub(crate) mod tests {
         let diagnostics = build_diagnostic_script(
             Some(&PagePresentation {
                 expected_url: "https://example.com/preview/home".into(),
-                rule: BrainWebPresentation {
+                rule: BotWebPresentation {
                     route_prefix: Some(std::borrow::Cow::Borrowed("/preview/")),
                     excluded_routes: std::borrow::Cow::Borrowed(&[std::borrow::Cow::Borrowed(
                         "/preview/settings",
@@ -2624,7 +2624,7 @@ pub(crate) mod tests {
         let script = build_notification_script(
             &origin,
             NotificationSignal::TurnCompleted,
-            Some(BrainWebNotification {
+            Some(BotWebNotification {
                 busy_selectors: std::borrow::Cow::Borrowed(&[std::borrow::Cow::Borrowed(
                     ".generating",
                 )]),
@@ -2820,7 +2820,7 @@ pub(crate) mod tests {
         let script = build_notification_script(
             &origin,
             NotificationSignal::TurnCompleted,
-            Some(BrainWebNotification {
+            Some(BotWebNotification {
                 busy_selectors: std::borrow::Cow::Borrowed(&[std::borrow::Cow::Borrowed(
                     ".generating",
                 )]),

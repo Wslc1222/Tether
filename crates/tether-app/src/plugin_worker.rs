@@ -30,7 +30,7 @@ mod tests;
 mod bridge;
 use crate::runner_mcp::RunnerMcpHandle;
 use bridge::DesktopBridge;
-use tether_brains::BrainManager;
+use tether_bots::BotManager;
 
 pub(crate) struct AppCall {
     pub plugin: String,
@@ -118,7 +118,7 @@ pub(crate) struct PluginWorker {
 impl PluginWorker {
     pub(crate) fn start(
         runtime: Arc<TetherRuntime>,
-        manager: Option<Arc<BrainManager>>,
+        manager: Option<Arc<BotManager>>,
         discover: impl FnOnce(Arc<TetherRuntime>, Arc<dyn HostBridge>) -> io::Result<PluginHost>
             + Send
             + 'static,
@@ -142,7 +142,7 @@ impl PluginWorker {
                             None
                         }
                     };
-                    let mut audit = runtime.brain_tools.subscribe_audit();
+                    let mut audit = runtime.bot_tools.subscribe_audit();
                     let mut statuses = manager.as_ref().map(|manager| manager.status_events());
                     let bridge = Arc::new(DesktopBridge { manager, calls: calls_send });
                     let host = match discover(runtime, bridge) {
@@ -181,7 +181,7 @@ impl PluginWorker {
                                 request
                             }
                             event = audit.recv() => {
-                                if let Ok(event) = event { host.push_brain_audit(event); }
+                                if let Ok(event) = event { host.push_bot_audit(event); }
                                 continue;
                             }
                             status = async {
@@ -191,7 +191,7 @@ impl PluginWorker {
                                 }
                             } => {
                                 match status {
-                                    Ok(status) => host.push_brain_status(serde_json::json!(status)),
+                                    Ok(status) => host.push_bot_status(serde_json::json!(status)),
                                     Err(broadcast::error::RecvError::Closed) => statuses = None,
                                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                                 }

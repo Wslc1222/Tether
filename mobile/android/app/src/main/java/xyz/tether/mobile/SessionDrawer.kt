@@ -519,8 +519,8 @@ private fun DrawerSessionRow(
         session.status == SessionStatus.Running -> "运行中" to palette.statusOk
         session.status == SessionStatus.Failed -> "失败" to palette.statusErr
         session.status == SessionStatus.Cancelled -> "已停止" to palette.textSecondary
-        session.origin.brainId == "mobile" -> "手机" to palette.textSecondary
-        else -> (session.origin.brainId ?: "本地") to palette.textSecondary
+        session.origin.botId == "mobile" -> "手机" to palette.textSecondary
+        else -> (session.origin.botId ?: "本地") to palette.textSecondary
     }
     val base = Modifier.fillMaxWidth().padding(vertical = 1.dp).clip(shape)
     Row(

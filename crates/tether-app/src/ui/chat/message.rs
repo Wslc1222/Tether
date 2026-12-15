@@ -734,15 +734,15 @@ impl TetherWindow {
                         Some(id) => format!("插件 {id}"),
                         None => self.bridge.display_name(sender).map_or_else(
                             || {
-                                origin_label(&SessionOrigin::Brain {
-                                    brain_id: sender.to_owned(),
+                                origin_label(&SessionOrigin::Bot {
+                                    bot_id: sender.to_owned(),
                                 })
                             },
                             str::to_owned,
                         ),
                     };
                     message.appearance = ChatMessageAppearance::Compact;
-                    message.accent = Some(palette.brain_accent);
+                    message.accent = Some(palette.bot_accent);
                     message.format = Some(ChatContentFormat::Markdown);
                     message.header = Some(
                         sender_header(
@@ -750,7 +750,7 @@ impl TetherWindow {
                             None,
                             plugin
                                 .is_none()
-                                .then(|| Self::brain_badge_icon(px(13.), cx).into_any_element()),
+                                .then(|| Self::bot_badge_icon(px(13.), cx).into_any_element()),
                             Some("指令"),
                             None,
                             &[],

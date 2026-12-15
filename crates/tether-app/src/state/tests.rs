@@ -318,12 +318,12 @@ fn remote_prompt_marks_a_local_session_even_before_an_upsert() {
         )
         .unwrap();
     let mut state = ConsoleState::load(&runtime).unwrap();
-    assert!(!state.active().unwrap().session.has_brain_prompt);
+    assert!(!state.active().unwrap().session.has_bot_prompt);
 
     for (sender, expected) in [
         (" USER ", false),
         ("plugin:review", false),
-        ("brain-x", true),
+        ("bot-x", true),
         ("你", true),
     ] {
         let event = SessionEvent {
@@ -340,7 +340,7 @@ fn remote_prompt_marks_a_local_session_even_before_an_upsert() {
         state
             .apply_event(&runtime, RuntimeEvent::SessionEventAppended(event), true)
             .unwrap();
-        assert_eq!(state.active().unwrap().session.has_brain_prompt, expected);
+        assert_eq!(state.active().unwrap().session.has_bot_prompt, expected);
         state
             .apply_event(
                 &runtime,
@@ -348,7 +348,7 @@ fn remote_prompt_marks_a_local_session_even_before_an_upsert() {
                 true,
             )
             .unwrap();
-        assert_eq!(state.active().unwrap().session.has_brain_prompt, expected);
+        assert_eq!(state.active().unwrap().session.has_bot_prompt, expected);
     }
 }
 
@@ -469,7 +469,7 @@ fn sidebar_timestamps_advance_only_on_terminal_events() {
         origin: SessionOrigin::Local,
         status: SessionStatus::Running,
         title_customized: false,
-        has_brain_prompt: false,
+        has_bot_prompt: false,
         external_session_id: None,
         model: None,
         thinking_level: None,
@@ -629,7 +629,7 @@ fn history_snapshot_and_queued_events_do_not_duplicate_output() {
 }
 
 #[test]
-fn external_brain_sessions_appear_live_and_resume_in_the_console() {
+fn external_bot_sessions_appear_live_and_resume_in_the_console() {
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
     let (started, running) = mpsc::channel();
     runtime.register_runner(Arc::new(TestRunner(started)));
@@ -649,12 +649,12 @@ fn external_brain_sessions_appear_live_and_resume_in_the_console() {
     let feed = runtime.subscribe();
     let mut state = ConsoleState::load(&runtime).unwrap();
 
-    // 模拟外部大脑在 MCP 入口对共享运行时发出的创建会话和提交指令操作。
-    let brain = runtime.clone();
-    let origin = SessionOrigin::Brain {
-        brain_id: "remote-test".into(),
+    // 模拟外部 Bot 在 MCP 入口对共享运行时发出的创建会话和提交指令操作。
+    let bot = runtime.clone();
+    let origin = SessionOrigin::Bot {
+        bot_id: "remote-test".into(),
     };
-    let remote = brain
+    let remote = bot
         .create_session(
             &workspace.id,
             "test",
@@ -664,7 +664,7 @@ fn external_brain_sessions_appear_live_and_resume_in_the_console() {
             None,
         )
         .unwrap();
-    let first_id = brain
+    let first_id = bot
         .send_prompt(&remote.id, "remote-test", "远程发起")
         .unwrap();
     let (first, finish_first) = running.recv_timeout(WAIT).unwrap();
@@ -933,7 +933,7 @@ fn timeline_lru_evicts_old_idle_history_and_restores_it_from_sqlite() {
                 runner_id: "test".into(),
                 origin: SessionOrigin::Local,
                 title_customized: false,
-                has_brain_prompt: false,
+                has_bot_prompt: false,
                 status: SessionStatus::Idle,
                 external_session_id: None,
                 model: None,

@@ -702,12 +702,12 @@ class RelayMacEndpoint(
         _state.value = _state.value.copy(sessionState = _state.value.sessionState.copy(accounts = accounts))
     }
 
-    suspend fun refreshBrains(expectedHostKey: String? = null) = withContext(Dispatchers.Main.immediate) {
-        val value = rpc("brains.list", expectedHostKey)
-        val brainList = WireJson.decodeFromJsonElement<BrainList>(value)
+    suspend fun refreshBots(expectedHostKey: String? = null) = withContext(Dispatchers.Main.immediate) {
+        val hostKey = requireConnected(expectedHostKey)
+        val botList = fetchBotList { method -> rpc(method, hostKey) }
         _state.value = _state.value.copy(sessionState = _state.value.sessionState.copy(
-            brains = brainList.brains,
-            brainStatuses = brainList.statuses,
+            bots = botList.bots,
+            botStatuses = botList.statuses,
         ))
     }
 
@@ -848,6 +848,18 @@ class RelayMacEndpoint(
             requests.remove(id)
         }
     }
+}
+
+internal suspend fun fetchBotList(rpc: suspend (String) -> JsonElement): BotList {
+    val result = try {
+        rpc("bots.list")
+    } catch (error: RemoteCallException) {
+        when (error.code) {
+            "not_found", "method_not_found", "unknown_method" -> rpc("brains.list")
+            else -> throw error
+        }
+    }
+    return WireJson.decodeFromJsonElement<BotList>(result)
 }
 
 internal class RemoteCallException(val code: String, message: String) : IOException(message)

@@ -28,7 +28,7 @@ label = "群聊视图"
 mode = "popover"
 
 [mcp]
-targets = ["brains", "runners"]
+targets = ["bots", "runners"]
 
 [[settings]]
 key = "context_warn_percent"

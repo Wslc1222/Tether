@@ -1,17 +1,17 @@
 # Tether 架构设计
 
-> 实现基线为 Workspace `0.1.0` 的批次 3B。桌面宿主已接入原生大脑网页、统一问答、权限审批、富内容和插件宿主。当前插件协议为 v3。验证范围见第 5 节。
+> 实现基线为 Workspace `0.1.0` 的批次 3B。桌面宿主已接入原生 Bot 网页、统一问答、权限审批、富内容和插件宿主。当前插件协议为 v3。验证范围见第 5 节。
 
 ## 1. 总体拓扑
 
 ```text
-层 1  tether-brains
-      BrainAdapter · BrainManager · 回环 MCP · 隧道 · Keychain
+层 1  tether-bots
+      BotAdapter · BotManager · 回环 MCP · 隧道 · Keychain
                               ↕ TetherRuntime / RuntimeEvent
 层 2  tether-core
       工作区 · Session · SQLite · EventBus
       tether-app
-      GPUI 指挥台 · 大脑网页 WKWebView · RichBlockRegistry · UNUserNotificationCenter
+      GPUI 指挥台 · Bot 网页 WKWebView · RichBlockRegistry · UNUserNotificationCenter
                               ↕ AgentRunner / NDJSON 声明式 UI
 层 3  tether-core::runner / tether-core::runners
       AgentRunner 契约 · agy · codex
@@ -21,17 +21,17 @@
 
 | Crate | 实现与边界 |
 | --- | --- |
-| `tether-core` | `runtime` 协调工作区白名单、会话状态与请求执行。通过 `session`、`event`、`storage` 持久化统一记录，通过 `bus` 发布 `RuntimeEvent`。依赖范围排除 UI、HTTP 框架与特定大脑 SDK。 |
-| `tether-brains` | `manager` 管理适配器描述符、配置及连接生命周期，`dot` 和 `grok` 实现传输适配，`mcp` 将远程工具调用映射到同一个 `TetherRuntime`。状态和事件由宿主订阅。 |
+| `tether-core` | `runtime` 协调工作区白名单、会话状态与请求执行。通过 `session`、`event`、`storage` 持久化统一记录，通过 `bus` 发布 `RuntimeEvent`。依赖范围排除 UI、HTTP 框架与特定 Bot SDK。 |
+| `tether-bots` | `manager` 管理适配器描述符、配置及连接生命周期，`dot` 和 `grok` 实现传输适配，`mcp` 将远程工具调用映射到同一个 `TetherRuntime`。状态和事件由宿主订阅。 |
 | `tether-plugins` | `manifest` 发现并验证清单，`host` 管理独立插件进程、生命周期、视图快照和活跃插件 WebView 的 v3 RPC 与事件投递，`rpc` 定义双向帧，`ui` 定义声明式视图。 |
-| `tether-app` | `state` 将内核事件投影为界面状态，`ui` 负责指挥台、设置及声明式插件渲染。大脑网页由 `webview` 承载，交互 HTML 由 `embed_webview` 承载，`notifications` 负责 macOS 原生交付。执行器和隧道的启动分别由 `tether-core` 和 `tether-brains` 负责。 |
+| `tether-app` | `state` 将内核事件投影为界面状态，`ui` 负责指挥台、设置及声明式插件渲染。Bot 网页由 `webview` 承载，交互 HTML 由 `embed_webview` 承载，`notifications` 负责 macOS 原生交付。执行器和隧道的启动分别由 `tether-core` 和 `tether-bots` 负责。 |
 
 ## 2. 核心设计
 
 ### 2.1 统一会话模型
 
-- `Session` 记录 `workspace_id`、`runner_id`、`origin`、`has_brain_prompt`、`external_session_id`、`model`、`thinking_level`、状态及时间戳。`origin` 为 `Local` 或 `Brain { brain_id }`，状态为 `Idle`、`Running`、`Completed`、`Failed` 或 `Cancelled`。
-- 侧栏与会话顶栏用执行器提供的 `RunnerBrand` 渲染彩色线条图标。有大脑来源或收到过大脑指令的会话在顶栏显示「来源 → 执行器」，侧栏在悬停或打开会话菜单时显示来源图标。会话列表还显示运行、未读、待回答和待确认状态。
+- `Session` 记录 `workspace_id`、`runner_id`、`origin`、`has_bot_prompt`、`external_session_id`、`model`、`thinking_level`、状态及时间戳。`origin` 为 `Local` 或 `Bot { bot_id }`，状态为 `Idle`、`Running`、`Completed`、`Failed` 或 `Cancelled`。
+- 侧栏与会话顶栏用执行器提供的 `RunnerBrand` 渲染彩色线条图标。有 Bot 来源或收到过 Bot 指令的会话在顶栏显示「来源 → 执行器」，侧栏在悬停或打开会话菜单时显示来源图标。会话列表还显示运行、未读、待回答和待确认状态。
 - Tether 只在本地 SQLite 记录自身会话及 `SessionEvent`，包括指令、图片引用、思考摘要、正文增量、工具步骤和终态结果。CLI 原生会话由各 CLI 管理，Tether 通过 `external_session_id` 续聊，或经「在系统终端打开」交回 CLI。
 - 本地输入框把模型作为显式必选项。所选模型提供思考档位时，思考程度也是必选项。新会话复用最近的有效选择，启动后可从最近的本地会话回填。远程 MCP 发起会话可省略 `model` 和 `thinking_level`，使用探测到的默认值，Runner 报告实际配置时可回填。
 - 侧栏以顶层工作区和可折叠的单层分组组织会话。工作区可跨组拖拽，工作区与分组顺序均保存在 SQLite。 工作区与工作区分组的折叠状态保存在 macOS `NSUserDefaults`，启动恢复当前会话时保留侧栏折叠状态。会话支持「最近完成」「最近创建」「按名称」「手动排序」。完成、失败、新提问和新审批推进内核的会话时间戳，并将该会话移至手动顺序首位。同工作区内拖拽会话自动进入手动排序，排序模式与手动会话顺序保存在 macOS `NSUserDefaults`。「定位当前会话」展开必要分组和分页，在侧栏滚动并短暂高亮目标，主区维持当前视图。工作区和会话的右键菜单提供所在层级的管理操作。
@@ -39,11 +39,13 @@
 - 执行器将结构化问答与权限请求分别通过 `RunnerControl` 交给内核，指挥台在输入框上方呈现行内轻卡片。统一问答支持选项和自定义答复，按执行器能力处理多选、跳过与密钥输入。
 - `SessionUsage` 保存执行器实际报告的上下文、本轮用量及累计 Token。流式更新只写内存并发布 `UsageUpdated`，在轮次结束时写入 SQLite。可选字段保留缺失状态。
 
-### 2.2 可插拔大脑层（`tether-brains`）
+### 2.2 可插拔 Bot 层（`tether-bots`）
 
-`BrainAdapter` 提供描述符、状态订阅、连接与断开、终态事件推送契约。`BrainManager` 默认注册 OpenAI Dot 和 Grok Bot。非凭据配置与自动连接偏好保存在 `brains.json`，密钥字段由 macOS Keychain 托管。
+`BotAdapter` 提供描述符、状态订阅、连接与断开、终态事件推送契约。`BotManager` 默认注册 OpenAI Dot 和 Grok Bot。非凭据配置与自动连接偏好保存在 `bots.json`，密钥字段由 macOS Keychain 托管。
 
-`BrainDescriptor` 是宿主渲染「大脑桥接」和「大脑网页」的声明式输入。宿主通过描述符与适配器状态复用同一套 UI。
+默认配置不存在时，宿主从同目录的 `brains.json` 载入旧配置，下一次保存写入 `bots.json`，保留旧文件。显式配置路径优先使用 `TETHER_BOTS_CONFIG_PATH`，其次使用 `TETHER_BRAINS_CONFIG_PATH`，两者均跳过同目录回退。Keychain 写入 `dev.tether.bots`，仅在条目不存在时读取 `dev.tether.brains`，删除时清理两个服务中的同名条目。
+
+`BotDescriptor` 是宿主渲染「Bot 桥接」和「Bot 网页」的声明式输入。宿主通过描述符与适配器状态复用同一套 UI。
 
 | 字段 | 职责 |
 | --- | --- |
@@ -72,9 +74,9 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 ### 2.4 声明式 UI 与插件协议（`tether-plugins`）
 
 - **发现**。按优先级扫描 `~/.config/tether/plugins/`、工作目录的 `plugins/`、macOS 应用包的 `Contents/Resources/plugins/` 中的 `<id>/plugin.toml`。同 ID 取首个有效清单。非空的 `TETHER_PLUGINS_DIR` 可指定唯一根目录。
-- **生命周期**。启动期加载已启用的 `startup` 插件并注册大脑描述符。`on_demand` 插件在动作或富内容请求时按需启动。ZIP 导入完成后默认为停用，启停选择持久化，重启生效。
+- **生命周期**。启动期加载已启用的 `startup` 插件并注册 Bot 描述符。`on_demand` 插件在动作或富内容请求时按需启动。ZIP 导入完成后默认为停用，启停选择持久化，重启生效。
 - **数据与控制**。子进程以当前用户身份运行，stdin/stdout 交换 v3 Request、Response、Event 三种 NDJSON 帧。初始化快照包含工作区、工作区分组、会话、执行器和账号。`RuntimeEvent` 按主题推送，流式事件需订阅 `session_events` 或 `*`。
-- **扩展边界**。插件执行器映射到 `AgentRunner` 的动态探测、命令发现、轮次、插话、取消、问答、审批、额度及终端接管。MCP 工具和资源可面向大脑与执行器注册。`HostBridge` 接收清单中的大脑描述符，转发大脑调用和桌面操作。
+- **扩展边界**。插件执行器映射到 `AgentRunner` 的动态探测、命令发现、轮次、插话、取消、问答、审批、额度及终端接管。MCP 工具和资源可面向 Bot 与执行器注册。`HostBridge` 接收清单中的 Bot 描述符，转发 Bot 调用和桌面操作。
 - **设置与呈现**。托管表单由清单描述，普通值写入配置文件，密钥交给密钥存储。8 个槽位复用 44 个 GPUI 原语，支持整树渲染和按 key 更新。插件还可提供会话标签、轮次注释、角标与富内容节点。
 - **多槽位 WebView 扩展**。默认使用路线 1 的声明式 UI。插件以 `[webview]` 声明本地 HTML 入口后，WebView 独占 `webview.slots` 指定的主视图、指挥台标签页或右侧面板，省略时为主视图。纯前端插件仅可使用主视图。WebView 和子进程复用 v3 初始化载荷及公共 RPC，各自维护主题订阅，混合插件可用 `webview.post_message` 双向通信。
 
@@ -95,7 +97,7 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 
 ### 2.5 桌面宿主原生扩展（`tether-app`）
 
-**大脑网页。** 宿主按 `brain_id` 懒加载原生 `WKWebView`，使用 WebKit 默认网站数据存储。切换大脑或离开页面时隐藏并保留已加载实例。网页持有焦点时，`performKeyEquivalent:` 护栏将按键留给 WebKit 原生编辑，方向键可正常移动光标。离开网页时恢复 GPUI 的 AppKit 第一响应者，以便输入框继续接收 IME 输入。
+**Bot 网页。** 宿主按 `bot_id` 懒加载原生 `WKWebView`，使用 WebKit 默认网站数据存储。切换 Bot 或离开页面时隐藏并保留已加载实例。网页持有焦点时，`performKeyEquivalent:` 护栏将按键留给 WebKit 原生编辑，方向键可正常移动光标。离开网页时恢复 GPUI 的 AppKit 第一响应者，以便输入框继续接收 IME 输入。
 
 **插件网页。** 桌面对接使用单一复用的原生 `WKWebView`，同一时间只激活一个插件。`tether-plugin://` 解析到当前插件根目录，静态资源须留在目录内。同插件通过标签、导航或右栏入口切换网页时，先确定目标槽位再同步原生挂载，保留页面和授权。子进程还可申请 `/_file/<token>` 临时只读文件流，工作区及近期文件授权在插件宿主校验，桌面维护每插件的句柄和 Range 分片，Quick Look 共用路径边界。PDF 由 CoreGraphics 在后台从已授权描述符按页绘制为 PNG，HTML 使用独立沙箱。严格的本地 CSP 限制资源加载，页面桥接仅接受活跃插件的本地主框架。离开所有可见槽位时停发 WebView 事件，闲置后回收实例。WebContent 终止时仅重建插件 WebView，插件子进程、主程序及运行中的 CLI 会话继续运行。
 
@@ -103,7 +105,7 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 
 **网页通知和未读。** 宿主同时接收页面世界的 `window.Notification` 桥接事件和隔离内容世界的 DOM 观测事件，校验主框架及入口同源，并在短窗口内抑制同一 URL 的跨通道重复通知。DOM 观测器既监测停止按钮等生成状态由忙转闲，也在 IM 消息区建立初始基线，增量识别底部出现且已稳定的新收到气泡。观测会排除历史气泡、用户自发消息和发送回显。
 
-启用系统提醒后，窗口未激活或用户正在查看其他内容时，`UNUserNotificationCenter` 交付 CLI 等待回答、等待确认、完成、失败及网页回复提醒。点击提醒可打开对应的会话或大脑网页。原生通知需要从具有 Bundle ID 的 `.app` 启动并获得系统授权。「设置 → 通用与对话」提供开关和测试入口，「执行器与权限」提供 macOS 权限检查和系统设置跳转。网页未读与系统提醒开关独立，宿主按 `brain_id` 记录未读，只要还有未读大脑就在左侧「大脑网页」图标上显示红点。窗口激活并查看对应网页时清除该大脑的未读。
+启用系统提醒后，窗口未激活或用户正在查看其他内容时，`UNUserNotificationCenter` 交付 CLI 等待回答、等待确认、完成、失败及网页回复提醒。点击提醒可打开对应的会话或 Bot 网页。原生通知需要从具有 Bundle ID 的 `.app` 启动并获得系统授权。「设置 → 通用与对话」提供开关和测试入口，「执行器与权限」提供 macOS 权限检查和系统设置跳转。网页未读与系统提醒开关独立，宿主按 `bot_id` 记录未读，只要还有未读 Bot 就在左侧「Bot 网页」图标上显示红点。窗口激活并查看对应网页时清除该 Bot 的未读。
 
 **富内容对话。** Markdown 通过 `RichBlockRegistry` 匹配 `RichBlockRenderer`，新增渲染器可注册到同一分派入口。内置 Mermaid 使用原生 GPUI 绘制流程图、状态图、类图、实体关系图和时序图。HTML 渲染器接受本地 HTML 文件的 `<agent-embed>` 引用、含本地路径的 `visualize` 内联指令、`html-widget` 与 `generative-ui` 代码块，以及带文档和交互标记的 `html` / `htm` 代码块。普通 HTML 示例保持代码显示。
 
@@ -121,11 +123,11 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 
 ## 3. 界面布局约定（GPUI + `gpui-kit`）
 
-- **最左导航栏**。顶部三个固定槽默认依次放置「指挥台」「大脑网页」「插件」，可拖拽重排并持久化。底部「设置」固定。「大脑桥接」位于设置页内。
-- **左侧次级侧栏**。位于最左导航栏与主区之间。指挥台使用按工作区分组的会话列表，大脑网页可收起列表。设置页在这里呈现设置分区导航，主区呈现选中的设置内容。插件主区使用 `main_view`；`sidebar_mode = "plugin"` 时次级侧栏显示 `left_sidebar`，`sessions` 保留会话列表，`none` 收起。省略该字段时按清单是否声明 `left_sidebar` 选择插件侧栏或会话列表。
-- **主区**。指挥台包含会话顶栏、消息时间线和输入框，时间线左侧的轮次缩略条与滚动联动，点击可定位轮次并按需展开分页历史。插件可在顶栏打开辅助标签页，切回会话时恢复草稿和阅读位置，有未读消息时定位最新消息。大脑网页使用单行工具栏，提供大脑切换、前进后退、刷新、在浏览器中打开等操作。可用的网页精简模式由描述符启用。
-- **顶栏**。指挥台顶栏、大脑网页工具栏、最左导航栏顶边与右侧插件面板顶栏均使用 `CHROME_TOP = 40px`。插件页的工具栏和设置页的各区块位于各自的滚动内容中。
-- **右侧插件面板**。默认收起，可从「插件」页展开。进入大脑网页时自动隐藏。
+- **最左导航栏**。顶部三个固定槽默认依次放置「指挥台」「Bot 网页」「插件」，可拖拽重排并持久化。底部「设置」固定。「Bot 桥接」位于设置页内。
+- **左侧次级侧栏**。位于最左导航栏与主区之间。指挥台使用按工作区分组的会话列表，Bot 网页可收起列表。设置页在这里呈现设置分区导航，主区呈现选中的设置内容。插件主区使用 `main_view`；`sidebar_mode = "plugin"` 时次级侧栏显示 `left_sidebar`，`sessions` 保留会话列表，`none` 收起。省略该字段时按清单是否声明 `left_sidebar` 选择插件侧栏或会话列表。
+- **主区**。指挥台包含会话顶栏、消息时间线和输入框，时间线左侧的轮次缩略条与滚动联动，点击可定位轮次并按需展开分页历史。插件可在顶栏打开辅助标签页，切回会话时恢复草稿和阅读位置，有未读消息时定位最新消息。Bot 网页使用单行工具栏，提供 Bot 切换、前进后退、刷新、在浏览器中打开等操作。可用的网页精简模式由描述符启用。
+- **顶栏**。指挥台顶栏、Bot 网页工具栏、最左导航栏顶边与右侧插件面板顶栏均使用 `CHROME_TOP = 40px`。插件页的工具栏和设置页的各区块位于各自的滚动内容中。
+- **右侧插件面板**。默认收起，可从「插件」页展开。进入 Bot 网页时自动隐藏。
 
 ## 4. 开源参考实现与选型基线
 
@@ -137,7 +139,7 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 | 多 Agent 与终端接管 | [zeronsh/zeron](https://github.com/zeronsh/zeron)、[iAmCorey/Wake](https://github.com/iAmCorey/Wake)、[penso/arbor](https://github.com/penso/arbor) | 参考多工作区会话状态、运行指示与在系统终端恢复会话的交互。 |
 | `agy` 执行器 | [tphakala/agy-mcp](https://github.com/tphakala/agy-mcp) | 参考 `stream-json` 解码、`agy -p` 的 stdin 行为和进程组清理。 |
 | `codex` 执行器 | [openai/codex](https://github.com/openai/codex) | 遵循官方 `codex app-server` JSON-RPC 协议，可用 `codex app-server generate-json-schema` 查看本机版本的定义。 |
-| `tether-brains` MCP | [modelcontextprotocol/rust-sdk](https://github.com/modelcontextprotocol/rust-sdk)（`rmcp`） | 直接依赖 `rmcp`，配合 `axum` 和 `StreamableHttpService` 提供共用的 `/mcp` 端点。 |
+| `tether-bots` MCP | [modelcontextprotocol/rust-sdk](https://github.com/modelcontextprotocol/rust-sdk)（`rmcp`） | 直接依赖 `rmcp`，配合 `axum` 和 `StreamableHttpService` 提供共用的 `/mcp` 端点。 |
 | 远程桥接与插件槽协同 | [sailry/sailry-harness](https://github.com/sailry/sailry-harness) | 参考原生桌面、远程无头宿主、MCP 与插件槽的组织方式。 |
 
 ## 5. 验证边界
@@ -146,5 +148,5 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 - `cargo test --workspace` 覆盖 SQLite、会话与执行器、MCP 回环及合成隧道、插件协议与子进程、桌面界面状态。
 - `cargo test -p tether-app --test webview_focus` 在 macOS 的 AppKit 主线程上验证真实 WebKit 的方向键、焦点恢复、WebContent 终止与刷新卡死恢复、隐藏网页 IM 增量通知，以及交互 HTML 的沙箱、测高、遮挡与放大窗生命周期。
 - 插件界面与 Python 子进程测试使用本机合成会话、用量和额度数据。账号额度未纳入真实 CLI 账号端到端验证。
-- **OpenAI Dot** 的本机与合成测试通过，另已使用真实账号验证云端桥接、大脑网页和 IM 新消息气泡触发 macOS 系统通知。
+- **OpenAI Dot** 的本机与合成测试通过，另已使用真实账号验证云端桥接、Bot 网页和 IM 新消息气泡触发 macOS 系统通知。
 - **Grok Bot** 已完成本机回环与合成测试，真实 Grok 账号的云端端到端验证待完成。

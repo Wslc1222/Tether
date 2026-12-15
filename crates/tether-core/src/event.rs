@@ -9,7 +9,7 @@ pub struct ImageAttachment {
     pub name: Option<String>,
 }
 
-/// 单条会话事件（持久化至本地 SQLite 并实时广播给 GPUI 与大脑适配器）。
+/// 单条会话事件（持久化至本地 SQLite 并实时广播给 GPUI 与 Bot 适配器）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionEvent {
     pub id: String,
@@ -29,7 +29,7 @@ pub struct SessionEventsPage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEventKind {
-    /// 用户或远程大脑发送的原始指令
+    /// 用户或远程 Bot 发送的原始指令
     Prompt {
         sender: String,
         text: String,

@@ -4,7 +4,7 @@ use std::{
 };
 
 use tether_core::{
-    is_brain_prompt_sender, ImageAttachment, PendingApproval, PendingUserQuestion, QueuedPrompt,
+    is_bot_prompt_sender, ImageAttachment, PendingApproval, PendingUserQuestion, QueuedPrompt,
     RunnerBrand, RunnerInfo, RuntimeError, RuntimeEvent, Session, SessionEvent, SessionEventKind,
     SessionOrigin, SessionStatus, StoreError, TetherRuntime, TitleGenerationConfig, Workspace,
     WorkspaceGroup,
@@ -371,7 +371,7 @@ impl ConsoleState {
             session.last_attention_at_ms = session
                 .last_attention_at_ms
                 .max(row.session.last_attention_at_ms);
-            session.has_brain_prompt |= row.session.has_brain_prompt;
+            session.has_bot_prompt |= row.session.has_bot_prompt;
             if session.status != SessionStatus::Running {
                 row.stopping = false;
             }
@@ -468,7 +468,7 @@ impl ConsoleState {
                                 || old.workspace_id != session.workspace_id
                                 || old.runner_id != session.runner_id
                                 || old.origin != session.origin
-                                || (!old.has_brain_prompt && session.has_brain_prompt)
+                                || (!old.has_bot_prompt && session.has_bot_prompt)
                                 || old.status != session.status
                                 || old.external_session_id != session.external_session_id
                                 || old.model != session.model
@@ -583,9 +583,9 @@ impl ConsoleState {
                     }
                     let unread = row.session.unread;
                     let updated_at = row.session.updated_at_ms;
-                    let brain_prompt = row.session.has_brain_prompt;
+                    let bot_prompt = row.session.has_bot_prompt;
                     if let SessionEventKind::Prompt { sender, .. } = &event.kind {
-                        row.session.has_brain_prompt |= is_brain_prompt_sender(sender);
+                        row.session.has_bot_prompt |= is_bot_prompt_sender(sender);
                         row.save_error = None;
                     }
                     if matches!(
@@ -605,7 +605,7 @@ impl ConsoleState {
                         || referenced
                         || row.session.unread != unread
                         || row.session.updated_at_ms != updated_at
-                        || row.session.has_brain_prompt != brain_prompt);
+                        || row.session.has_bot_prompt != bot_prompt);
                 }
             }
             RuntimeEvent::RequestPersistenceFailed {
@@ -636,8 +636,8 @@ impl ConsoleState {
 pub(crate) fn origin_label(origin: &SessionOrigin) -> String {
     match origin {
         SessionOrigin::Local => "本地".into(),
-        SessionOrigin::Brain { brain_id } => {
-            let mut chars = brain_id.chars();
+        SessionOrigin::Bot { bot_id } => {
+            let mut chars = bot_id.chars();
             chars
                 .next()
                 .into_iter()

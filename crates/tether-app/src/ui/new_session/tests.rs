@@ -660,8 +660,8 @@ fn initializes_draft_from_most_recent_updated_local_session_with_a_model(cx: &mu
         ("no-model", SessionOrigin::Local, None, 5, 5),
         (
             "remote",
-            SessionOrigin::Brain {
-                brain_id: "test-brain".into(),
+            SessionOrigin::Bot {
+                bot_id: "test-bot".into(),
             },
             Some("newer-model"),
             6,
@@ -675,7 +675,7 @@ fn initializes_draft_from_most_recent_updated_local_session_with_a_model(cx: &mu
                 workspace_id: workspace.id.clone(),
                 runner_id: runner.id.clone(),
                 title_customized: false,
-                has_brain_prompt: matches!(origin, SessionOrigin::Brain { .. }),
+                has_bot_prompt: matches!(origin, SessionOrigin::Bot { .. }),
                 origin,
                 status: SessionStatus::Idle,
                 external_session_id: None,

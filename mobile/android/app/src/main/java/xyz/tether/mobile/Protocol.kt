@@ -148,6 +148,7 @@ sealed interface AppFrame {
         @SerialName("since_seq") val sinceSeq: Long,
         @EncodeDefault @SerialName("snapshot_mode") val snapshotMode: String = "compact",
         @SerialName("stream_id") val streamId: String? = null,
+        @EncodeDefault val capabilities: List<String> = listOf("bots"),
     ) : AppFrame
 
     @Serializable
@@ -221,7 +222,7 @@ sealed interface AppFrame {
                 "core.permission_mode_updated" -> deserializeData<PermissionModeUpdated>()
                 "core.approval_updated" -> deserializeData<ApprovalUpdated>()
                 "core.question_updated" -> deserializeData<QuestionUpdated>()
-                "brains.status_changed" -> deserializeData<BrainStatusChanged>()
+                "bots.status_changed", "brains.status_changed" -> deserializeData<BotStatusChanged>()
                 // Queue updates have no Android surface. Their sequences still advance the cursor.
                 "plugins.changed", "plugins.view_updated", "plugins.view_patched",
                 "plugins.surface_event", "plugins.webview_event" -> deserializeData<PluginEvent>()

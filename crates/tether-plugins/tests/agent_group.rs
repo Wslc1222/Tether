@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 use tether_core::{
-    brain_tools::ToolTarget, AccessMode, AgentRunner, ApprovalDecision, ApprovalOption,
+    bot_tools::ToolTarget, AccessMode, AgentRunner, ApprovalDecision, ApprovalOption,
     CancellationToken, PermissionMode, RunnerApprovalRequest, RunnerControl, RunnerError,
     RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest, ServiceTierOption, SessionEventKind,
     SessionStatus, SqliteStore, TetherRuntime,
@@ -29,7 +29,7 @@ const PLUGIN: &str = "agent-group";
 const GROUP: &str = "发布协作";
 const RUNNER: &str = "synthetic";
 const ALT_RUNNER: &str = "synthetic-alt";
-const BRAIN: &str = "synthetic-brain";
+const BOT: &str = "synthetic-bot";
 const WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -123,12 +123,12 @@ impl HostBridge for AppBridge {
         Box::pin(async move { Ok(result) })
     }
 
-    fn call_brains(&self, plugin_id: &str, method: &str, params: Value) -> BridgeFuture {
+    fn call_bots(&self, plugin_id: &str, method: &str, params: Value) -> BridgeFuture {
         assert_eq!(
             (plugin_id, method, params),
-            (PLUGIN, "brains.list", json!({}))
+            (PLUGIN, "bots.list", json!({}))
         );
-        Box::pin(async { Ok(json!({"brains": [{"id": BRAIN, "display_name": "合成大脑"}]})) })
+        Box::pin(async { Ok(json!({"bots": [{"id": BOT, "display_name": "合成 Bot"}]})) })
     }
 }
 
@@ -428,8 +428,8 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
         timeout(WAIT, async {
             while fixture
                 .runtime
-                .brain_tools
-                .get_for(ToolTarget::Brains, "agent-group.list_groups")
+                .bot_tools
+                .get_for(ToolTarget::Bots, "agent-group.list_groups")
                 .is_none()
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -812,22 +812,18 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
     }
 
     async fn group_state(&self, group_id: &str) -> Value {
-        self.tool(
-            ToolTarget::Brains,
-            "get_group",
-            json!({"group_id": group_id}),
-        )
-        .await
+        self.tool(ToolTarget::Bots, "get_group", json!({"group_id": group_id}))
+            .await
     }
 
     async fn tool(&self, target: ToolTarget, name: &str, args: Value) -> Value {
         let tool = self
             .runtime
-            .brain_tools
+            .bot_tools
             .get_for(target, &format!("{PLUGIN}.{name}"))
             .unwrap_or_else(|| panic!("{target:?} 未注册 {name}"));
         let caller = match target {
-            ToolTarget::Brains => BRAIN,
+            ToolTarget::Bots => BOT,
             ToolTarget::Runners => RUNNER,
         };
         let result = timeout(
@@ -904,7 +900,7 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
                     "实际文件权限仍由执行器设置决定",
                     "每个槽位有独立会话",
                     "暂无上下文用量",
-                    "云端大脑 · MCP",
+                    "云端 Bot · MCP",
                     "允许并发多开",
                     "滚动摘要",
                 ] {
@@ -1275,7 +1271,7 @@ async fn blank_group_routes_incremental_mentions_until_manually_stopped() {
         .await;
     group
         .tool(
-            ToolTarget::Brains,
+            ToolTarget::Bots,
             "stop_group_relay",
             json!({"group_id": group_id, "topic_id": topic}),
         )
@@ -1567,7 +1563,7 @@ async fn planner_and_broadcast_clamp_thinking_levels_to_member_maximum() {
 
     let history = group
         .tool(
-            ToolTarget::Brains,
+            ToolTarget::Bots,
             "read_group_messages",
             json!({"group_id": group_id}),
         )
@@ -1801,7 +1797,7 @@ async fn mcp_steer_restarts_a_busy_member_and_preserves_its_queue() {
     let parallel = group.next_turn("成员 B").await;
     let queued = group
         .tool(
-            ToolTarget::Brains,
+            ToolTarget::Bots,
             "post_group_message",
             json!({"group_id": group_id, "content": "@成员 A 稍后处理"}),
         )
@@ -1812,7 +1808,7 @@ async fn mcp_steer_restarts_a_busy_member_and_preserves_its_queue() {
 
     let steered = group
         .tool(
-            ToolTarget::Brains,
+            ToolTarget::Bots,
             "post_group_message",
             json!({"group_id": group_id, "content": "@成员 A 先修正方向", "delivery_mode": "steer"}),
         )
@@ -1835,7 +1831,7 @@ async fn mcp_steer_restarts_a_busy_member_and_preserves_its_queue() {
     deferred.complete();
     group
         .tool(
-            ToolTarget::Brains,
+            ToolTarget::Bots,
             "stop_member",
             json!({"group_id": group_id, "member_name": "成员 B"}),
         )
@@ -1845,7 +1841,7 @@ async fn mcp_steer_restarts_a_busy_member_and_preserves_its_queue() {
         .await;
     let history = group
         .tool(
-            ToolTarget::Brains,
+            ToolTarget::Bots,
             "read_group_messages",
             json!({"group_id": group_id}),
         )
@@ -1871,7 +1867,7 @@ async fn host_queue_removal_and_resume_update_the_group_composer() {
     for content in ["@成员 A 从原会话移除", "@成员 A 恢复后继续"] {
         let posted = group
             .tool(
-                ToolTarget::Brains,
+                ToolTarget::Bots,
                 "post_group_message",
                 json!({"group_id": group_id, "content": content, "delivery_mode": "queue"}),
             )
@@ -2085,7 +2081,7 @@ async fn both_mcp_targets_can_discover_models_and_update_members() {
     let group = AgentGroup::start().await;
     let group_id = group.create_group().await;
     for (target, name) in [
-        (ToolTarget::Brains, "成员 A"),
+        (ToolTarget::Bots, "成员 A"),
         (ToolTarget::Runners, "成员 B"),
     ] {
         let catalog = group
@@ -2131,7 +2127,7 @@ async fn both_mcp_targets_can_discover_models_and_update_members() {
 
         let tool = group
             .runtime
-            .brain_tools
+            .bot_tools
             .get_for(target, "agent-group.update_member")
             .unwrap();
         let schema = Value::Object((*tool.input_schema).clone());
@@ -2154,7 +2150,7 @@ async fn mcp_tools_and_resources_are_callable_by_both_targets() {
     let group_args = json!({"group_id": group_id});
 
     for (target, caller, sender, content) in [
-        (ToolTarget::Brains, BRAIN, "brain", "@成员 A 大脑发起接力"),
+        (ToolTarget::Bots, BOT, "bot", "@成员 A Bot 发起接力"),
         (ToolTarget::Runners, RUNNER, "member", "执行器同步进展"),
     ] {
         let listed = group.tool(target, "list_groups", json!({})).await;
@@ -2233,7 +2229,7 @@ async fn mcp_tools_and_resources_are_callable_by_both_targets() {
         for (uri, key) in [("agent-group://groups", "groups"), (&summary_uri, "name")] {
             let resource = group
                 .runtime
-                .brain_tools
+                .bot_tools
                 .get_resource_for(target, uri)
                 .unwrap_or_else(|| panic!("{target:?} 未注册 {uri}"));
             let contents = timeout(WAIT, (resource.read)(caller.into(), uri.into()))
@@ -2386,7 +2382,7 @@ async fn composer_images_reach_the_lead_and_follow_handoffs_and_quotes() {
 
     let history = group
         .tool(
-            ToolTarget::Brains,
+            ToolTarget::Bots,
             "read_group_messages",
             json!({"group_id": group_id, "limit": 1}),
         )
@@ -2639,7 +2635,7 @@ async fn multi_instance_member_dispatches_and_stops_each_slot_independently() {
         .await;
     let messages = group
         .tool(
-            ToolTarget::Brains,
+            ToolTarget::Bots,
             "read_group_messages",
             json!({"group_id": group_id}),
         )
@@ -2723,7 +2719,7 @@ async fn parallel_topics_isolate_turns_and_archive_only_the_selected_topic() {
     assert!(!has_text(&current, "旧话题历史回复"));
     let page = group
         .tool(
-            ToolTarget::Brains,
+            ToolTarget::Bots,
             "read_group_messages",
             json!({"group_id": group_id, "current_topic_only": true, "latest": true}),
         )
@@ -2815,7 +2811,7 @@ async fn parallel_topics_isolate_turns_and_archive_only_the_selected_topic() {
 
     let archived_page = group
         .tool(
-            ToolTarget::Brains,
+            ToolTarget::Bots,
             "read_group_messages",
             json!({"group_id": group_id, "topic_id": old_topic}),
         )

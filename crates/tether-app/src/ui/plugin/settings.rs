@@ -41,10 +41,10 @@ enum SettingsOperation {
 pub(super) fn field_options(
     field: &SettingFieldSpec,
     state: &crate::state::ConsoleState,
-    brains: Option<&tether_brains::BrainManager>,
+    bots: Option<&tether_bots::BotManager>,
 ) -> Vec<SelectOption> {
     match field.kind {
-        SettingKind::Brain => brains
+        SettingKind::Bot => bots
             .map(|m| {
                 m.descriptors()
                     .into_iter()
@@ -329,7 +329,7 @@ impl PluginSettingsForm {
                 .on_change(move |checked, _, cx| change(Value::Bool(*checked), cx))
                 .into_any_element(),
             SettingKind::Select
-            | SettingKind::Brain
+            | SettingKind::Bot
             | SettingKind::Runner
             | SettingKind::Workspace => {
                 let selected = value.and_then(Value::as_str);

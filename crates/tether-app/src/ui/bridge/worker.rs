@@ -4,7 +4,7 @@ use gpui_kit::{
     base::async_util::{unbounded, Sender},
     App,
 };
-use tether_brains::{BrainError, BrainManager, BrainStatus};
+use tether_bots::{BotError, BotManager, BotStatus};
 use tokio::{runtime::Builder, sync::oneshot, task::JoinSet};
 
 use super::BridgeStartup;
@@ -18,17 +18,17 @@ pub(super) enum ConnectionAction {
 
 pub(super) enum BridgeUpdate {
     Registry,
-    Status(BrainStatus),
-    Finished(BrainStatus, ConnectionAction, Result<(), BrainError>),
+    Status(BotStatus),
+    Finished(BotStatus, ConnectionAction, Result<(), BotError>),
 }
 
-pub(super) struct BrainWorker {
-    pub(super) manager: Arc<BrainManager>,
+pub(super) struct BotWorker {
+    pub(super) manager: Arc<BotManager>,
     requests: Sender<(String, ConnectionAction)>,
 }
 
-impl BrainWorker {
-    pub(super) fn start(manager: BrainManager) -> io::Result<BridgeStartup> {
+impl BotWorker {
+    pub(super) fn start(manager: BotManager) -> io::Result<BridgeStartup> {
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let manager = Arc::new(manager);
         let (requests, receive) = unbounded::<(String, ConnectionAction)>();
@@ -37,7 +37,7 @@ impl BrainWorker {
         let (finished, stopped) = oneshot::channel();
         let background = manager.clone();
         thread::Builder::new()
-            .name("tether-brains".into())
+            .name("tether-bots".into())
             .spawn(move || {
                 runtime.block_on(async move {
                     let mut statuses = background.status_events();
@@ -78,7 +78,7 @@ impl BrainWorker {
                                         ConnectionAction::Disconnect => manager.disconnect(&id).await,
                                     };
                                     let status = manager.subscribe_status(&id)
-                                        .expect("已注册的大脑可以订阅状态");
+                                        .expect("已注册的 Bot 可以订阅状态");
                                     let snapshot = status.borrow().clone();
                                     let _ = send.try_send(BridgeUpdate::Finished(
                                         snapshot, action, result,
@@ -122,7 +122,7 @@ impl BrainWorker {
     }
 }
 
-impl Drop for BrainWorker {
+impl Drop for BotWorker {
     fn drop(&mut self) {
         self.requests.close();
     }

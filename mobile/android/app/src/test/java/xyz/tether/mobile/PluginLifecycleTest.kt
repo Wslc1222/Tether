@@ -18,7 +18,7 @@ class PluginLifecycleTest {
             {"key":"mode","kind":"select","default":[]},
             {"key":"w","kind":"workspace","default":null},
             {"key":"r","kind":"runner","default":42},
-            {"key":"b","kind":"brain","default":false},
+            {"key":"b","kind":"bot","default":false},
             {"key":"notes","kind":"textarea","default":"first\nsecond"},
             {"key":"flag","kind":"boolean","default":true}
         ]}}"""))

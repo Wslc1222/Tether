@@ -1,6 +1,6 @@
 use crate::{
     runners::{shell_quote, AgyRunner, CodexRunner},
-    session::is_brain_prompt_sender,
+    session::is_bot_prompt_sender,
     storage::now_ms,
     AccessMode, AccountState, AgentRunner, ApprovalDecision, EventBus, ImageAttachment,
     PendingApproval, PendingUserQuestion, PermissionMode, RunnerAccountInfo, RunnerBrand,
@@ -168,11 +168,11 @@ pub enum RuntimeError {
     InvalidRunnerEvent,
 }
 
-/// Tether 会话引擎。界面和大脑适配器共享同一个运行时的克隆。
+/// Tether 会话引擎。界面和 Bot 适配器共享同一个运行时的克隆。
 #[derive(Clone)]
 pub struct TetherRuntime {
     inner: Arc<RuntimeInner>,
-    pub brain_tools: Arc<crate::brain_tools::BrainTools>,
+    pub bot_tools: Arc<crate::bot_tools::BotTools>,
 }
 
 struct RuntimeInner {
@@ -250,7 +250,7 @@ impl TetherRuntime {
         store.recover_interrupted_sessions()?;
         let usages = store.session_usages()?;
         Ok(Self {
-            brain_tools: Arc::default(),
+            bot_tools: Arc::default(),
             inner: Arc::new(RuntimeInner {
                 state: Mutex::new(RuntimeState {
                     title_generation: store.title_generation_config()?,
@@ -1429,7 +1429,7 @@ impl TetherRuntime {
         } else {
             None
         };
-        session.has_brain_prompt |= is_brain_prompt_sender(&sender);
+        session.has_bot_prompt |= is_bot_prompt_sender(&sender);
         let started_at = Instant::now();
         self.record_event(
             &mut state.store,
@@ -1825,8 +1825,8 @@ impl TetherRuntime {
         // 运行时只回填缺失选项，保留会话已选定的参数。
         match event {
             RunnerEvent::SteerAccepted(steer) => {
-                let mark_brain = !session.has_brain_prompt && is_brain_prompt_sender(&steer.sender);
-                session.has_brain_prompt |= mark_brain;
+                let mark_bot = !session.has_bot_prompt && is_bot_prompt_sender(&steer.sender);
+                session.has_bot_prompt |= mark_bot;
                 return self.record_event(
                     &mut state.store,
                     session_id,
@@ -1836,7 +1836,7 @@ impl TetherRuntime {
                         text: steer.prompt,
                         images: steer.images,
                     },
-                    mark_brain.then_some((session, SessionStatus::Running)),
+                    mark_bot.then_some((session, SessionStatus::Running)),
                     None,
                 );
             }

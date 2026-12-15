@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "crates/tether-core",
-    "crates/tether-brains",
+    "crates/tether-bots",
     "crates/tether-plugins",
     "crates/tether-app",
 ]

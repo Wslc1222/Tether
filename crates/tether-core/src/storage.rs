@@ -1,5 +1,5 @@
 use crate::{
-    session::is_brain_prompt_sender, AccessMode, PermissionMode, Session, SessionChange,
+    session::is_bot_prompt_sender, AccessMode, PermissionMode, Session, SessionChange,
     SessionChangeKind, SessionChangesPage, SessionEvent, SessionEventKind, SessionEventsPage,
     SessionOrigin, SessionStatus, SessionUsage, TitleGenerationConfig, TitleGenerationMessage,
     Workspace, WorkspaceGroup,
@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     updated_at_ms INTEGER NOT NULL,
     usage_json TEXT,
     last_attention_at_ms INTEGER,
-    has_brain_prompt INTEGER NOT NULL DEFAULT 0
+    has_bot_prompt INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at_ms DESC, id);
 CREATE INDEX IF NOT EXISTS sessions_workspace_updated
@@ -235,17 +235,22 @@ impl SqliteStore {
                 [],
             )?;
         }
-        let has_brain_prompt_column: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions')
-                           WHERE name = 'has_brain_prompt')",
+        let (has_bot, has_legacy): (bool, bool) = transaction.query_row(
+            "SELECT max(name = 'has_bot_prompt'), max(name = 'has_brain_prompt')
+             FROM pragma_table_info('sessions')",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        if !has_brain_prompt_column {
+        if !has_bot && has_legacy {
+            transaction.execute(
+                "ALTER TABLE sessions RENAME COLUMN has_brain_prompt TO has_bot_prompt",
+                [],
+            )?;
+        } else if !has_bot {
             // SQLite 的 trim 默认只去掉空格。沿用原查询的 Unicode 空白和发送者判定。
             transaction.execute_batch(
-                "ALTER TABLE sessions ADD COLUMN has_brain_prompt INTEGER NOT NULL DEFAULT 0;
-                 UPDATE sessions SET has_brain_prompt = 1 WHERE id IN (
+                "ALTER TABLE sessions ADD COLUMN has_bot_prompt INTEGER NOT NULL DEFAULT 0;
+                 UPDATE sessions SET has_bot_prompt = 1 WHERE id IN (
                     SELECT e.session_id FROM session_events e
                     WHERE json_extract(e.kind, '$.type') = 'prompt'
                       AND COALESCE(json_extract(e.kind, '$.sender'), '') NOT GLOB 'plugin:*'
@@ -641,7 +646,7 @@ impl SqliteStore {
                     "UPDATE sessions SET title = ?2, title_customized = 0,
                  title_revision = title_revision + 1
                  WHERE id = ?1 AND title_revision = ?3 AND (NOT ?4 OR title_customized = 0)
-                 RETURNING {SESSION_COLUMNS}, has_brain_prompt"
+                 RETURNING {SESSION_COLUMNS}, has_bot_prompt"
                 ),
                 params![session_id, title, expected_revision, automatic],
                 read_session,
@@ -690,7 +695,7 @@ impl SqliteStore {
         Ok(self
             .db
             .prepare_cached(&format!(
-                "SELECT {SESSION_COLUMNS}, has_brain_prompt FROM sessions WHERE id = ?1"
+                "SELECT {SESSION_COLUMNS}, has_bot_prompt FROM sessions WHERE id = ?1"
             ))?
             .query_row([id], read_session)
             .optional()?)
@@ -716,7 +721,7 @@ impl SqliteStore {
             ""
         };
         let mut query = self.db.prepare_cached(&format!(
-            "SELECT {SESSION_COLUMNS}, has_brain_prompt
+            "SELECT {SESSION_COLUMNS}, has_bot_prompt
              FROM sessions {filter} ORDER BY updated_at_ms DESC, id"
         ))?;
         let rows = query.query_map(rusqlite::params_from_iter(workspace_id), read_session)?;
@@ -760,7 +765,7 @@ impl SqliteStore {
                         LIMIT 1
                     ),
                     {SESSION_COLUMNS_S},
-                    s.has_brain_prompt
+                    s.has_bot_prompt
                  FROM session_changes c
                  LEFT JOIN sessions s ON s.id = c.session_id
                  WHERE c.change_seq > ?1 AND c.workspace_id = ?2
@@ -786,7 +791,7 @@ impl SqliteStore {
                         LIMIT 1
                     ),
                     {SESSION_COLUMNS_S},
-                    s.has_brain_prompt
+                    s.has_bot_prompt
                  FROM session_changes c
                  LEFT JOIN sessions s ON s.id = c.session_id
                  WHERE c.change_seq > ?1
@@ -816,7 +821,7 @@ impl SqliteStore {
     }
 
     pub fn append_event(&self, event: &SessionEvent) -> Result<(), StoreError> {
-        if is_brain_prompt(event) {
+        if is_bot_prompt(event) {
             let transaction = self.db.unchecked_transaction()?;
             insert_event(&transaction, event, true)?;
             transaction.commit()?;
@@ -1000,7 +1005,7 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let transaction = self.db.transaction()?;
         write_session_update(&transaction, session)?;
-        insert_event(&transaction, event, is_brain_prompt(event))?;
+        insert_event(&transaction, event, is_bot_prompt(event))?;
         if let Some(usage) = usage {
             transaction.execute(
                 "UPDATE sessions SET usage_json = ?2 WHERE id = ?1",
@@ -1130,7 +1135,7 @@ fn read_session_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<Session> {
         title_customized: row.get(offset + 15)?,
         workspace_id: row.get(offset + 2)?,
         runner_id: row.get(offset + 3)?,
-        has_brain_prompt: matches!(origin, SessionOrigin::Brain { .. })
+        has_bot_prompt: matches!(origin, SessionOrigin::Bot { .. })
             || row.get::<_, bool>(offset + 16)?,
         origin,
         status: read_enum(row, offset + 5)?,
@@ -1231,11 +1236,11 @@ fn read_session_event(row: &Row<'_>) -> rusqlite::Result<SessionEvent> {
     })
 }
 
-fn is_brain_prompt(event: &SessionEvent) -> bool {
-    matches!(&event.kind, SessionEventKind::Prompt { sender, .. } if is_brain_prompt_sender(sender))
+fn is_bot_prompt(event: &SessionEvent) -> bool {
+    matches!(&event.kind, SessionEventKind::Prompt { sender, .. } if is_bot_prompt_sender(sender))
 }
 
-fn insert_event(db: &Connection, event: &SessionEvent, mark_brain: bool) -> Result<(), StoreError> {
+fn insert_event(db: &Connection, event: &SessionEvent, mark_bot: bool) -> Result<(), StoreError> {
     db.prepare_cached(
         "INSERT INTO session_events (id, session_id, request_id, timestamp_ms, kind)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1247,9 +1252,9 @@ fn insert_event(db: &Connection, event: &SessionEvent, mark_brain: bool) -> Resu
         event.timestamp_ms,
         serde_json::to_string(&event.kind)?,
     ])?;
-    if mark_brain {
+    if mark_bot {
         db.prepare_cached(
-            "UPDATE sessions SET has_brain_prompt = 1 WHERE id = ?1 AND has_brain_prompt = 0",
+            "UPDATE sessions SET has_bot_prompt = 1 WHERE id = ?1 AND has_bot_prompt = 0",
         )?
         .execute([&event.session_id])?;
     }

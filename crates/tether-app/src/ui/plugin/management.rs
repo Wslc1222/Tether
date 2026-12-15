@@ -310,7 +310,7 @@ impl TetherWindow {
                                     })),
                             )
                             .when(
-                                (!card.frontend_only() || !manifest.brains.is_empty())
+                                (!card.frontend_only() || !manifest.bots.is_empty())
                                     && snapshot.enabled != card.startup_enabled,
                                 |row| {
                                     row.child(
@@ -391,8 +391,8 @@ impl TetherWindow {
         if !manifest.runners.is_empty() {
             capabilities.push(format!("执行器 {}", manifest.runners.len()));
         }
-        if !manifest.brains.is_empty() {
-            capabilities.push(format!("大脑 {}", manifest.brains.len()));
+        if !manifest.bots.is_empty() {
+            capabilities.push(format!("Bot {}", manifest.bots.len()));
         }
         if manifest.mcp.is_some() {
             capabilities.push("MCP 已声明".into());

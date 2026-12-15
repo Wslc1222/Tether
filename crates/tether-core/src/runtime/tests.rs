@@ -187,27 +187,27 @@ fn default_runner_brands_are_available_before_detection() {
 }
 
 #[test]
-fn brain_prompt_marks_a_local_session_in_the_first_running_update() {
+fn bot_prompt_marks_a_local_session_in_the_first_running_update() {
     let (runtime, calls) = runtime();
     let directory = tempfile::tempdir().unwrap();
     let workspace = runtime
         .add_workspace(directory.path(), AccessMode::ReadOnly)
         .unwrap();
     let session = create_session(&runtime, &workspace.id, SessionOrigin::Local);
-    assert!(!session.has_brain_prompt);
+    assert!(!session.has_bot_prompt);
     let events = runtime.subscribe();
 
-    runtime.send_prompt(&session.id, "brain-x", "继续").unwrap();
+    runtime.send_prompt(&session.id, "bot-x", "继续").unwrap();
     assert!(matches!(
         events.recv_timeout(WAIT).unwrap(),
         RuntimeEvent::SessionEventAppended(event)
             if event.session_id == session.id
-                && matches!(&event.kind, SessionEventKind::Prompt { sender, .. } if sender == "brain-x")
+                && matches!(&event.kind, SessionEventKind::Prompt { sender, .. } if sender == "bot-x")
     ));
     assert!(matches!(
         events.recv_timeout(WAIT).unwrap(),
         RuntimeEvent::SessionUpserted(updated)
-            if updated.id == session.id && updated.has_brain_prompt
+            if updated.id == session.id && updated.has_bot_prompt
                 && updated.origin == SessionOrigin::Local && updated.status == SessionStatus::Running
     ));
     let call = calls.recv_timeout(WAIT).unwrap();
@@ -1059,11 +1059,11 @@ fn parallel_sessions_stream_to_every_subscriber_and_resume_with_native_id() {
     let second = create_session(
         &runtime,
         &workspace.id,
-        SessionOrigin::Brain {
-            brain_id: "brain".into(),
+        SessionOrigin::Bot {
+            bot_id: "bot".into(),
         },
     );
-    assert!(second.has_brain_prompt);
+    assert!(second.has_bot_prompt);
     assert!(runtime.terminal_handoff_command(&first.id).is_none());
     let first_request = runtime
         .send_prompt(&first.id, "本地", "读取 README")
@@ -1080,9 +1080,7 @@ fn parallel_sessions_stream_to_every_subscriber_and_resume_with_native_id() {
         Err(RuntimeError::SessionBusy(id)) if id == first.id
     ));
 
-    let second_request = runtime
-        .send_prompt(&second.id, "brain", "查看测试")
-        .unwrap();
+    let second_request = runtime.send_prompt(&second.id, "bot", "查看测试").unwrap();
     let second_call = calls.recv_timeout(WAIT).unwrap();
     assert_eq!(second_call.request.request_id, second_request);
     assert_eq!(

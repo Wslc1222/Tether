@@ -1,3 +1,4 @@
+mod legacy;
 mod surface;
 
 use std::{
@@ -83,6 +84,8 @@ enum MobileFrame {
         stream_id: Option<String>,
         #[serde(default)]
         snapshot_mode: Option<SnapshotMode>,
+        #[serde(default)]
+        capabilities: Option<Vec<String>>,
     },
     #[serde(rename = "auth.probe")]
     Probe {
@@ -125,6 +128,7 @@ enum SnapshotReply {
         device_id: String,
         since_seq: u64,
         stream_id: Option<String>,
+        supports_bots: bool,
         mode: SnapshotMode,
     },
     Rpc {
@@ -335,7 +339,7 @@ impl Bridge {
             | "plugins.surface_event"
             | "plugins.webview_event" => self.live_plugin_event(event, params),
             _ if event.starts_with("core.")
-                || event.starts_with("brains.")
+                || event.starts_with("bots.")
                 || event == "plugins.changed" =>
             {
                 let list_changed = self.snapshot.apply_event(&event, &params);
@@ -354,9 +358,23 @@ impl Bridge {
 
     fn publish_event(&mut self, event: String, data: Value) {
         let event = self.feed.push(event, data);
-        if !self.authenticated.is_empty() {
-            let conn_ids: Vec<_> = self.authenticated.keys().collect();
-            let frame = json!({"type": "relay.broadcast", "conn_ids": conn_ids, "payload": event});
+        // 正文增量等通用事件仍只广播一次。两种协议共用同一个 Feed 序号。
+        let convert = event.event.starts_with("bots.") || event.data.get("session").is_some();
+        let (legacy_ids, current_ids) = self
+            .authenticated
+            .keys()
+            .partition(|id| convert && !self.surfaces[*id].supports_bots);
+        let broadcast = |ids: Vec<&String>| {
+            (!ids.is_empty())
+                .then(|| json!({"type":"relay.broadcast","conn_ids":ids,"payload":event}))
+        };
+        let current = broadcast(current_ids);
+        let legacy = broadcast(legacy_ids);
+        if let Some(frame) = current {
+            self.send(frame);
+        }
+        if let Some(mut frame) = legacy {
+            legacy::event(&mut frame["payload"]);
             self.send(frame);
         }
     }
@@ -452,7 +470,9 @@ impl Bridge {
                         self.snapshot.apply_query(&method, result.clone());
                     }
                 }
-                self.upload_result(target, id, reply);
+                if self.is_authenticated(&target) {
+                    self.mobile_result(&target, id, &method, reply);
+                }
             }
         }
     }
@@ -478,6 +498,7 @@ impl Bridge {
                 device_id,
                 since_seq,
                 stream_id,
+                supports_bots,
                 mode,
             } => {
                 if self.outgoing.is_none()
@@ -490,7 +511,7 @@ impl Bridge {
                 {
                     return;
                 }
-                let response = json!({
+                let mut response = json!({
                     "type": "auth.ok",
                     "host_info": self.host_info(),
                     "latest_seq": self.feed.latest(),
@@ -498,8 +519,14 @@ impl Bridge {
                     "snapshot": self.snapshot.value(mode),
                     "missed_events": self.feed.missed(since_seq, stream_id.as_deref())
                 });
+                if !supports_bots {
+                    legacy::result("mobile.get_snapshot", &mut response["snapshot"]);
+                    for frame in response["missed_events"].as_array_mut().unwrap() {
+                        legacy::event(frame);
+                    }
+                }
                 if self.forward(&target, response) {
-                    self.authenticate_surface(target.conn_id, device_id);
+                    self.authenticate_surface(target.conn_id, device_id, supports_bots);
                     self.render();
                 }
             }
@@ -509,7 +536,7 @@ impl Bridge {
                     snapshot["host_info"] = self.host_info();
                     snapshot["latest_seq"] = json!(self.feed.latest());
                     snapshot["stream_id"] = json!(self.feed.stream_id());
-                    self.rpc_result(&target, id, Ok(snapshot));
+                    self.mobile_result(&target, id, "mobile.get_snapshot", Ok(snapshot));
                 }
             }
         }
@@ -599,6 +626,7 @@ impl Bridge {
                 since_seq,
                 stream_id,
                 snapshot_mode,
+                capabilities,
             }) => {
                 self.snapshot_waiters.retain(|reply| {
                     !matches!(reply, SnapshotReply::Hello { target: queued, .. } if queued.conn_id == target.conn_id)
@@ -612,6 +640,8 @@ impl Bridge {
                         device_id,
                         since_seq,
                         stream_id,
+                        supports_bots: capabilities
+                            .is_some_and(|items| items.iter().any(|item| item == "bots")),
                         mode: snapshot_mode.unwrap_or_default(),
                     }));
                 } else {
@@ -713,6 +743,11 @@ impl Bridge {
             );
             return;
         }
+        let method = if method == "brains.list" {
+            "bots.list".to_owned()
+        } else {
+            method
+        };
         match method.as_str() {
             "mobile.get_snapshot" => {
                 #[derive(Deserialize)]
@@ -736,7 +771,7 @@ impl Bridge {
                 let reply = serde_json::from_value::<Option<SessionListParams>>(params)
                     .map(|params| self.snapshot.list_sessions(params.unwrap_or_default()))
                     .map_err(|_| Error::new("invalid_params", "会话列表参数无效"));
-                self.rpc_result(&target, id, reply);
+                self.mobile_result(&target, id, &method, reply);
             }
             "mobile.ping" => {
                 let reply = params["ts"]
@@ -768,7 +803,7 @@ impl Bridge {
             _ if method.starts_with("core.")
                 || matches!(
                     method.as_str(),
-                    "brains.list"
+                    "bots.list"
                         | "plugins.list"
                         | "plugins.get_views"
                         | "plugins.dispatch_action"
@@ -790,7 +825,7 @@ impl Bridge {
                         "core.create_session" => {
                             fields
                                 .entry("origin")
-                                .or_insert_with(|| json!({"type": "brain", "brain_id": "mobile"}));
+                                .or_insert_with(|| json!({"type": "bot", "bot_id": "mobile"}));
                         }
                         "core.send_prompt" | "core.submit_follow_up" => {
                             fields.entry("sender").or_insert_with(|| json!("mobile"));
@@ -853,6 +888,21 @@ impl Bridge {
             && self.send(json!({
                 "type": "relay.forward", "conn_id": target.conn_id, "payload": payload
             }))
+    }
+
+    fn mobile_result(
+        &mut self,
+        target: &Target,
+        id: Id,
+        method: &str,
+        mut result: Result<Value, Error>,
+    ) {
+        if !self.surfaces[&target.conn_id].supports_bots {
+            if let Ok(value) = &mut result {
+                legacy::result(method, value);
+            }
+        }
+        self.rpc_result(target, id, result);
     }
 
     fn rpc_result(&mut self, target: &Target, id: Id, result: Result<Value, Error>) {

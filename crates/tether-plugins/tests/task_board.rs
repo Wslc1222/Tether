@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 use tether_core::{
-    brain_tools::ToolTarget, AccessMode, RuntimeEvent, SessionOrigin, SessionStatus, SqliteStore,
+    bot_tools::ToolTarget, AccessMode, RuntimeEvent, SessionOrigin, SessionStatus, SqliteStore,
     TetherRuntime,
 };
 use tether_plugins::{
@@ -86,7 +86,7 @@ async fn wait_for_change(
 
 async fn wait_for_tool(runtime: &TetherRuntime, target: ToolTarget, name: &str) {
     timeout(WAIT, async {
-        while runtime.brain_tools.get_for(target, name).is_none() {
+        while runtime.bot_tools.get_for(target, name).is_none() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -110,8 +110,8 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         .create_session(
             &workspace.id,
             "codex",
-            SessionOrigin::Brain {
-                brain_id: "dot".into(),
+            SessionOrigin::Bot {
+                bot_id: "dot".into(),
             },
             "修复登录状态机",
             None,
@@ -142,8 +142,8 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     })
     .await;
 
-    // 1. 验证大脑与执行器双目标均已注册全部 MCP 工具与资源
-    for target in [ToolTarget::Brains, ToolTarget::Runners] {
+    // 1. 验证 Bot 与执行器双目标均已注册全部 MCP 工具与资源
+    for target in [ToolTarget::Bots, ToolTarget::Runners] {
         for tool_name in [
             "task-board.list_tasks",
             "task-board.get_task",
@@ -155,15 +155,15 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
             wait_for_tool(&runtime, target, tool_name).await;
         }
         assert!(runtime
-            .brain_tools
+            .bot_tools
             .get_resource_for(target, "task-board://board")
             .is_some());
     }
 
-    // 2. 大脑通过 MCP 创建任务：只能新增为 todo，拒绝 status/priority/tags/title，允许 assignee/session_id
+    // 2. Bot 通过 MCP 创建任务：只能新增为 todo，拒绝 status/priority/tags/title，允许 assignee/session_id
     let create = runtime
-        .brain_tools
-        .get_for(ToolTarget::Brains, "task-board.create_task")
+        .bot_tools
+        .get_for(ToolTarget::Bots, "task-board.create_task")
         .unwrap();
     for rejected in [
         json!({ "content": "不允许状态", "status": "done" }),
@@ -207,8 +207,8 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
 
     // 同一任务的新建、状态流转和关联会话变化共用一条未读。
     let update = runtime
-        .brain_tools
-        .get_for(ToolTarget::Brains, "task-board.update_task")
+        .bot_tools
+        .get_for(ToolTarget::Bots, "task-board.update_task")
         .unwrap();
     wait_for_change(&mut changes, |c| {
         *c == PluginChange::Render(PluginSlot::LeftSidebar)
@@ -276,8 +276,8 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     assert!(main_json.to_string().contains("修复登录状态机"));
 
     let get = runtime
-        .brain_tools
-        .get_for(ToolTarget::Brains, "task-board.get_task")
+        .bot_tools
+        .get_for(ToolTarget::Bots, "task-board.get_task")
         .unwrap();
     let fetched = (get.call)(
         "dot".into(),
@@ -289,7 +289,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     assert_eq!(fetched_data["task"]["status"], "in_progress");
     assert_eq!(fetched_data["task"]["session"]["status"], "completed");
 
-    // 4. 大脑更新任务为已完成（done）
+    // 4. Bot 更新任务为已完成（done）
     let updated = (update.call)(
         "dot".into(),
         serde_json::from_value(json!({
@@ -381,7 +381,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     assert_eq!(status["kind"], "select");
     assert_eq!(status["selected"], "done");
     assert!(objects(&list_json).any(|node| node["kind"] == "scroll" && node["grow"] == true));
-    assert!(objects(&list_json).all(|node| node["tone"] != "brain" && node["label"] != "dot"));
+    assert!(objects(&list_json).all(|node| node["tone"] != "bot" && node["label"] != "dot"));
     assert!(objects(&list_json)
         .filter_map(|node| node["subtitle"].as_str())
         .all(|subtitle| !subtitle.contains("dot")));
@@ -522,8 +522,8 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
 
     // 8. 读取 MCP 资源与持久化文件，确认不存储会话聊天正文
     let resource = runtime
-        .brain_tools
-        .get_resource_for(ToolTarget::Brains, "task-board://board")
+        .bot_tools
+        .get_resource_for(ToolTarget::Bots, "task-board://board")
         .unwrap();
     let contents = (resource.read)("dot".into(), resource.uri.clone())
         .await
@@ -558,18 +558,18 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
         host2.snapshot(TASK_BOARD).unwrap().state,
         PluginState::Running
     );
-    wait_for_tool(&runtime, ToolTarget::Brains, "task-board.list_tasks").await;
+    wait_for_tool(&runtime, ToolTarget::Bots, "task-board.list_tasks").await;
 
     let list = runtime
-        .brain_tools
-        .get_for(ToolTarget::Brains, "task-board.list_tasks")
+        .bot_tools
+        .get_for(ToolTarget::Bots, "task-board.list_tasks")
         .unwrap();
     let listed = (list.call)("dot".into(), Default::default()).await.unwrap();
     assert_eq!(listed.structured.unwrap()["counts"]["done"], 1);
 
     let clear = runtime
-        .brain_tools
-        .get_for(ToolTarget::Brains, "task-board.clear_completed")
+        .bot_tools
+        .get_for(ToolTarget::Bots, "task-board.clear_completed")
         .unwrap();
     let cleared = (clear.call)("dot".into(), Default::default())
         .await
@@ -582,7 +582,7 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     assert!(host2.snapshot(TASK_BOARD).unwrap().rail_badge.is_none());
 
     let create2 = runtime
-        .brain_tools
+        .bot_tools
         .get_for(ToolTarget::Runners, "task-board.create_task")
         .unwrap();
     let temp_task = (create2.call)(
@@ -610,8 +610,8 @@ async fn task_board_mcp_crud_live_session_jump_and_persistence() {
     );
 
     let delete = runtime
-        .brain_tools
-        .get_for(ToolTarget::Brains, "task-board.delete_task")
+        .bot_tools
+        .get_for(ToolTarget::Bots, "task-board.delete_task")
         .unwrap();
     let deleted = (delete.call)(
         "dot".into(),
@@ -759,7 +759,7 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
         json!([]),
         json!([{
             "id": "linked-session", "title": "关联合成会话", "workspace_id": "ws",
-            "runner_id": "codex", "origin": {"type":"local"}, "has_brain_prompt": false,
+            "runner_id": "codex", "origin": {"type":"local"}, "has_bot_prompt": false,
             "status": "running", "unread": false, "created_at_ms": 1, "updated_at_ms": 1
         }]),
     );
@@ -899,7 +899,7 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
             1
         );
         assert!(objects(root).all(|node| node["action_id"] != "move_status"
-            && node["tone"] != "brain"
+            && node["tone"] != "bot"
             && node["label"] != "dot"
             && node["label"] != "隐藏来源"));
         assert!(objects(root)
@@ -1007,7 +1007,7 @@ fn task_board_focus_follows_visible_selection_and_workspace_filter() {
                 json!([workspace("a"), workspace("b")]),
                 json!([{
                     "id":"s","title":"会话","workspace_id":"a","runner_id":"codex","origin":{"type":"local"},
-                    "has_brain_prompt":false,"status":"running","unread":false,"created_at_ms":1,"updated_at_ms":1
+                    "has_bot_prompt":false,"status":"running","unread":false,"created_at_ms":1,"updated_at_ms":1
                 }]),
             ),
             json!({"event":"ui.slot_state","params":{"slot":"main_view","visible":true}}),
@@ -1059,7 +1059,7 @@ fn task_board_unread_tracks_active_session_changes_and_removes_cleared_tasks() {
     let session = |id: &str, title: &str, workspace_id: &str, status: &str| {
         json!({
             "id": id, "title": title, "workspace_id": workspace_id,
-            "runner_id": "codex", "origin": {"type":"local"}, "has_brain_prompt": false,
+            "runner_id": "codex", "origin": {"type":"local"}, "has_bot_prompt": false,
             "status": status, "unread": false, "created_at_ms": 1, "updated_at_ms": 1
         })
     };

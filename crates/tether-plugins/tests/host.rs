@@ -320,22 +320,22 @@ impl tether_plugins::HostBridge for TestBridge {
         Box::pin(async move { Ok(reply) })
     }
 
-    fn call_brains(
+    fn call_bots(
         &self,
         id: &str,
         method: &str,
         params: serde_json::Value,
     ) -> tether_plugins::BridgeFuture {
-        let reply = json!(["brains", id, method, params]);
+        let reply = json!(["bots", id, method, params]);
         Box::pin(async move { Ok(reply) })
     }
 
-    fn register_plugin_brain(
+    fn register_plugin_bot(
         &self,
         id: &str,
-        spec: tether_plugins::PluginBrainSpec,
-        _: Option<tether_plugins::PluginBrainHook>,
-        _: Option<tether_plugins::PluginBrainHook>,
+        spec: tether_plugins::PluginBotSpec,
+        _: Option<tether_plugins::PluginBotHook>,
+        _: Option<tether_plugins::PluginBotHook>,
     ) -> Result<(), String> {
         self.0.lock().unwrap().push((id.into(), spec.id));
         Ok(())
@@ -449,7 +449,7 @@ for line in sys.stdin:
             assert call("app.secrets_delete",key="token")["ok"]
             assert call("app.secrets_get",key="token")=={"value":None}
             assert call("app.secrets_list")=={"keys":[]}
-            for method in ["brains.list","app.toast"]:
+            for method in ["bots.list","app.toast"]:
                 assert call(method,message="测试")==[method.split(".")[0],"panel",method,{"message":"测试"}]
             item=dict(id="tag",label="标记")
             call("ui.set_session_tags",tags=[dict(session_id="s",item=item)])
@@ -482,7 +482,7 @@ for line in sys.stdin:
         seen.append(name)
 "#,
     );
-    fs::write(&manifest,fs::read_to_string(&manifest).unwrap()+"\nactivation='on_demand'\nrich_blocks=['trace']\n[[brains]]\nid='web'\ndisplay_name='网页'\n").unwrap();
+    fs::write(&manifest,fs::read_to_string(&manifest).unwrap()+"\nactivation='on_demand'\nrich_blocks=['trace']\n[[bots]]\nid='web'\ndisplay_name='网页'\n").unwrap();
     let bridge = Arc::new(TestBridge::default());
     let runtime = Arc::new(
         TetherRuntime::with_default_runners(SqliteStore::open_in_memory().unwrap()).unwrap(),
@@ -643,7 +643,7 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn mcp_tools_and_resources_serve_both_targets_and_cancel_the_matching_call() {
-    use tether_core::brain_tools::{ToolContent, ToolTarget};
+    use tether_core::bot_tools::{ToolContent, ToolTarget};
     let temp = tempfile::tempdir().unwrap();
     write_plugin(
         temp.path(),
@@ -708,11 +708,8 @@ for line in sys.stdin:
     }
     wait_log(&host, &mut changes, "tools").await;
     wait_log(&host, &mut changes, "resources").await;
-    for (target, caller) in [
-        (ToolTarget::Brains, "brain"),
-        (ToolTarget::Runners, "runner"),
-    ] {
-        let tool = rt.brain_tools.get_for(target, "catalog.echo").unwrap();
+    for (target, caller) in [(ToolTarget::Bots, "bot"), (ToolTarget::Runners, "runner")] {
+        let tool = rt.bot_tools.get_for(target, "catalog.echo").unwrap();
         let reply = (tool.call)(caller.into(), Default::default())
             .await
             .unwrap();
@@ -723,7 +720,7 @@ for line in sys.stdin:
             }]
         );
         let resource = rt
-            .brain_tools
+            .bot_tools
             .get_resource_for(target, "demo://status")
             .unwrap();
         let contents = (resource.read)(caller.into(), resource.uri.clone())
@@ -741,9 +738,9 @@ for line in sys.stdin:
         wait_log(&host, &mut changes, &format!("已取消 {caller}")).await;
     }
     assert!(host.stop_all().await.is_empty());
-    for target in [ToolTarget::Brains, ToolTarget::Runners] {
-        assert!(rt.brain_tools.list_for(target).is_empty());
-        assert!(rt.brain_tools.list_resources_for(target).is_empty());
+    for target in [ToolTarget::Bots, ToolTarget::Runners] {
+        assert!(rt.bot_tools.list_for(target).is_empty());
+        assert!(rt.bot_tools.list_resources_for(target).is_empty());
     }
 }
 

@@ -40,9 +40,56 @@ class StoreTests(unittest.TestCase):
         self.group = self.store.create_group("协作组", "workspace", "项目简介")
         self.group_id = self.group["id"]
 
+    def test_legacy_bot_messages_keep_replies_runs_indexes_and_triggers(self):
+        directory = Path(self.directory) / "legacy"
+        directory.mkdir()
+        with closing(sqlite3.connect(directory / "groups.db")) as db:
+            db.executescript(SCHEMA.replace("'bot'", "'brain'"))
+            db.executescript("""
+                INSERT INTO groups(id,name,workspace_id,created_at_ms,updated_at_ms) VALUES ('g','群','w',1,1);
+                INSERT INTO group_messages(id,group_id,sender_type,sender_name,content,status,reply_to_msg_id,
+                                           created_at_ms,updated_at_ms)
+                VALUES (7,'g','brain','Dot','原文','completed',NULL,1,1),
+                       (8,'g','user','你','回复','completed',7,2,2);
+                INSERT INTO relay_runs(id,group_id,trigger_msg_id,mode,status,created_at_ms,updated_at_ms)
+                VALUES ('r','g',7,'targeted','completed',1,1);
+                CREATE INDEX sender_lookup ON group_messages(sender_type);
+                CREATE TABLE inserted(id INTEGER);
+                CREATE TRIGGER track_message AFTER INSERT ON group_messages
+                    BEGIN INSERT INTO inserted VALUES (NEW.id); END;
+            """)
+        with closing(Store(directory)) as migrated:
+            db = migrated.connection
+            original = migrated.get_message(7)
+            self.assertEqual((original["sender_type"], original["sender_name"], original["content"]),
+                             ("bot", "Dot", "原文"))
+            self.assertEqual(migrated.get_message(8)["reply_to_msg_id"], 7)
+            self.assertEqual(migrated.get_run("r")["trigger_msg_id"], 7)
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+            self.assertIn("sender_lookup", [row["name"] for row in db.execute("PRAGMA index_list(group_messages)")])
+            new = migrated.append_message("g", "bot", "Bot", "继续")
+            self.assertEqual(db.execute("SELECT id FROM inserted").fetchone()[0], new["id"])
+            with self.assertRaises(sqlite3.IntegrityError):
+                migrated.append_message("g", "brain", "Dot", "旧格式")
+
+    def test_legacy_bot_migration_preserves_deleted_message_ids(self):
+        directory = Path(self.directory) / "deleted"
+        directory.mkdir()
+        with closing(sqlite3.connect(directory / "groups.db")) as db:
+            db.executescript(SCHEMA.replace("'bot'", "'brain'"))
+            db.executescript("""
+                INSERT INTO groups(id,name,workspace_id,created_at_ms,updated_at_ms) VALUES ('g','群','w',1,1);
+                INSERT INTO group_messages(id,group_id,sender_type,sender_name,content,status,created_at_ms,updated_at_ms)
+                VALUES (4,'g','user','你','保留','completed',1,1), (9,'g','brain','Dot','删除','completed',2,2);
+                DELETE FROM group_messages WHERE id=9;
+            """)
+        with closing(Store(directory)) as migrated:
+            self.assertEqual(migrated.append_message("g", "bot", "Bot", "继续")["id"], 10)
+
     def test_wal_reopen_and_message_order(self):
         first = self.store.append_message(self.group_id, "user", "你", "开始")
-        second = self.store.append_message(self.group_id, "brain", "大脑", "收到", mentions=["Lead"])
+        second = self.store.append_message(self.group_id, "bot", "Bot", "收到", mentions=["Lead"])
         third = self.store.append_message(self.group_id, "user", "你", "请继续", reply_to_msg_id=second["id"])
         self.assertEqual(self.store.connection.execute("PRAGMA journal_mode").fetchone()[0], "wal")
         reopened = Store(self.directory)
@@ -60,7 +107,7 @@ class StoreTests(unittest.TestCase):
         first = self.store.append_message(group_id, "user", "你", "旧话题 关键词")
         topic = self.store.create_topic(group_id)
         self.store.append_message(group_id, "system", "系统", "新话题：关键词")
-        second = self.store.append_message(group_id, "brain", "大脑", "新话题 关键词")
+        second = self.store.append_message(group_id, "bot", "Bot", "新话题 关键词")
         topics = self.store.list_topics(group_id)
         self.assertEqual([entry["id"] for entry in topics], [first["topic_id"], topic["id"]])
         summary = self.store.topic_summary(topics[0])
@@ -546,7 +593,7 @@ class PromptTests(unittest.TestCase):
             "permission_mode": "read_only",
         }
         messages = [
-            {"sender_name": "大脑", "content": "长消息\n" + "甲" * 6200 + "尾"},
+            {"sender_name": "Bot", "content": "长消息\n" + "甲" * 6200 + "尾"},
             {"sender_name": "你", "content": "收到"},
         ]
         identity = build_identity_prompt(group, member, [member])
@@ -568,7 +615,7 @@ class PromptTests(unittest.TestCase):
             "停止单个成员或槽位用 `stop_member`。\n"
             "- 查群历史用 `mcp-cli -c \"$TETHER_MCP_CONFIG\"`（`tether`）。",
         )
-        incremental = f"[大脑] {messages[0]['content']}\n\n[你] 收到"
+        incremental = f"[Bot] {messages[0]['content']}\n\n[你] 收到"
         self.assertEqual(build_prompt(messages, identity), f"{identity}\n\n---\n\n{incremental}")
         self.assertEqual(build_prompt(messages), incremental)
         self.assertEqual(build_prompt([], identity), identity)
@@ -627,7 +674,7 @@ class RelayHost:
         self.settings = DEFAULT_SETTINGS.copy()
         self.sessions = {}
         self.runners = {}
-        self.brains = {}
+        self.bots = {}
         self.requests = []
         self.notices = []
         self.patches = []
@@ -759,7 +806,7 @@ class OrchestrationTests(unittest.TestCase):
             '    @规划者[medium]\n\n@ALL[HiGh] @Codex 执行者'
         )
         self.assertEqual(
-            parse_mention_levels(content, names, "brain"),
+            parse_mention_levels(content, names, "bot"),
             {"Codex 执行者": "xhigh", "审查": "medium", "all": "high"},
         )
         self.assertEqual(parse_mention_levels(content, names, "member"),
@@ -785,7 +832,7 @@ class OrchestrationTests(unittest.TestCase):
         self.store.update_member(plain["id"], session_id=plain["session_id"])
         self.host.sessions[plain["session_id"]]["model"] = "plain"
 
-        post = self.relay.post_message(self.group_id, "@ALL【HIGH】 @验证[impossible] 检查改动", sender_type="brain")
+        post = self.relay.post_message(self.group_id, "@ALL【HIGH】 @验证[impossible] 检查改动", sender_type="bot")
         run_id = post["relay_run_id"]
         pending = {entry["member_id"]: entry["thinking_level"]
                    for entry in self.store.get_run(run_id)["pending_queue"]}
@@ -1908,7 +1955,7 @@ class OrchestrationTests(unittest.TestCase):
                 active = self.relay.turns[(self.group["topic_id"], last["id"])]
                 if stop_run:
                     result = mcp.call_tool(self.host, {
-                        "tool_name": "stop_group_relay", "caller": "brain",
+                        "tool_name": "stop_group_relay", "caller": "bot",
                         "arguments": {"group_id": self.group_id, "run_id": run_id},
                     })
                     self.assertEqual(result["structured_content"]["stopped"], 1)
@@ -2640,8 +2687,8 @@ class ProtocolTests(unittest.TestCase):
         self.addCleanup(self.plugin.store.close)
         initialization = self.frames()
         self.initial_context, = [f["params"] for f in initialization if f.get("method") == "app.set_view_context"]
-        self.reply(next(frame for frame in initialization if frame["method"] == "brains.list"),
-                   {"brains": [{"id": "brain", "display_name": "大脑"}]})
+        self.reply(next(frame for frame in initialization if frame["method"] == "bots.list"),
+                   {"bots": [{"id": "bot", "display_name": "Bot"}]})
         self.assertEqual(
             [tool["name"] for tool in self.frames()[0]["params"]["tools"]],
             [
@@ -2893,7 +2940,7 @@ class ProtocolTests(unittest.TestCase):
         self.reply(dialog, {"submitted": True, "values": {}})
         self.assertEqual(self.take_context(), [dict(context, runner_ids=[])])
 
-    def mcp_call(self, tool, caller="brain", **arguments):
+    def mcp_call(self, tool, caller="bot", **arguments):
         self.plugin.handle_frame({"id": "mcp-reply", "method": "mcp.call_tool", "params": {
             "tool_name": tool, "arguments": arguments, "caller": caller, "call_id": "call",
         }})
@@ -3495,7 +3542,7 @@ class ProtocolTests(unittest.TestCase):
         store.add_member(chosen, "开发", "runner")
         earlier = store.append_message(chosen, "user", "你", "原先的消息")
         latest = store.append_message(chosen, "member", "架构师", "先补固定底栏\n再核对间距")
-        busy_message = store.append_message(busy, "brain", "大脑", "继续工具维护")
+        busy_message = store.append_message(busy, "bot", "Bot", "继续工具维护")
         store.add_unread(empty)
         store.add_unread(busy)
         store.create_run(busy, busy_message["id"], "targeted")
@@ -3605,8 +3652,8 @@ class ProtocolTests(unittest.TestCase):
                 group_id, "member", "架构师", "先补固定底栏", sender_id=member["id"],
                 reply_to_msg_id=user["id"], session_id="arch-session", thinking_level="high",
             )
-            brain = store.append_message(
-                group_id, "brain", "大脑", "继续核对间距", reply_to_msg_id=reply["id"],
+            bot = store.append_message(
+                group_id, "bot", "Bot", "继续核对间距", reply_to_msg_id=reply["id"],
             )
             followup = store.append_message(group_id, "user", "你", "我来复核", reply_to_msg_id=user["id"])
         self.plugin.select_group(group_id)
@@ -3625,7 +3672,7 @@ class ProtocolTests(unittest.TestCase):
                           user_card["content"], user_card["timestamp"]),
                          ("chat_message", "user", "plain", "请总结", "18:27"))
         self.assertNotIn("sender", user_card)
-        for message, tone, timestamp in ((reply, "accent", "23:59"), (brain, "brain", "00:01")):
+        for message, tone, timestamp in ((reply, "accent", "23:59"), (bot, "bot", "00:01")):
             card = find_ui(flow, key=f"msg-{message['id']}")
             self.assertEqual((card["sender"]["avatar_tone"], card["timestamp"], card["content_format"],
                               card["content"]), (tone, timestamp, "markdown", message["content"]))
@@ -3636,9 +3683,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(find_ui(member_card, action_id="open_session")["payload"]["session_id"], "arch-session")
         self.assertEqual(member_card["directions"], ["↩ 你"])
         self.assertNotIn("reply_to", member_card)
-        brain_card = find_ui(flow, key=f"msg-{brain['id']}")
-        self.assertEqual(brain_card["directions"], ["↩ 架构师"])
-        self.assertNotIn("reply_to", brain_card)
+        bot_card = find_ui(flow, key=f"msg-{bot['id']}")
+        self.assertEqual(bot_card["directions"], ["↩ 架构师"])
+        self.assertNotIn("reply_to", bot_card)
         own_reply = find_ui(flow, key=f"msg-{followup['id']}")
         self.assertEqual(own_reply["reply_to"]["label"], "请总结")
 
@@ -4771,46 +4818,46 @@ class ProtocolTests(unittest.TestCase):
                                             group_id=group_id, content="@all 执行器消息")
         self.assertEqual(runner_post["message"]["mentions"], [])
         self.assertFalse(any(frame.get("method") == "core.create_session" for frame in frames))
-        self.plugin.handle_frame({"id": "brain-post", "method": "mcp.call_tool", "params": {
-            "tool_name": "post_group_message", "caller": "brain",
-            "arguments": {"group_id": group_id, "content": "@all 大脑消息"},
+        self.plugin.handle_frame({"id": "bot-post", "method": "mcp.call_tool", "params": {
+            "tool_name": "post_group_message", "caller": "bot",
+            "arguments": {"group_id": group_id, "content": "@all Bot 消息"},
         }})
         created, = self.frames()
         self.assertEqual(created["method"], "core.create_session")
         self.reply(created, {"id": "审查会话"})
         prepared = self.frames()
-        self.assertFalse(any(frame.get("id") == "brain-post" for frame in prepared))
+        self.assertFalse(any(frame.get("id") == "bot-post" for frame in prepared))
         sent = next(frame for frame in prepared if frame.get("method") == "core.send_prompt")
         self.reply(sent, {"request_id": "审查轮次"})
         response, = self.frames()
-        self.assertEqual(response["id"], "brain-post")
-        brain_post = response["result"]["structured_content"]
-        self.assertEqual(brain_post["message"]["sender_name"], "大脑")
-        self.assertEqual(brain_post["dispatches"][0]["delivery"], "started")
+        self.assertEqual(response["id"], "bot-post")
+        bot_post = response["result"]["structured_content"]
+        self.assertEqual(bot_post["message"]["sender_name"], "Bot")
+        self.assertEqual(bot_post["dispatches"][0]["delivery"], "started")
         page, _ = self.mcp_call("read_group_messages", group_id=group_id, limit=1.0)
         self.assertTrue(page["has_more"])
         self.assertEqual(page["first_id"], runner_post["message"]["id"])
         self.assertEqual(page["next_after_id"], runner_post["message"]["id"])
         next_page, _ = self.mcp_call("read_group_messages", group_id=group_id, limit=1,
                                      after_id=page["next_after_id"])
-        self.assertEqual(next_page["messages"][0]["id"], brain_post["message"]["id"])
+        self.assertEqual(next_page["messages"][0]["id"], bot_post["message"]["id"])
 
         # 按需拉取最新消息、往前翻页、按发送者过滤与多词搜索
         latest_page, _ = self.mcp_call("read_group_messages", group_id=group_id, latest=True, limit=1)
         self.assertEqual(len(latest_page["messages"]), 1)
-        self.assertEqual(latest_page["messages"][0]["id"], brain_post["message"]["id"])
+        self.assertEqual(latest_page["messages"][0]["id"], bot_post["message"]["id"])
         self.assertTrue(latest_page["has_more"])
         earlier_page, _ = self.mcp_call(
             "read_group_messages", group_id=group_id, before_id=latest_page["first_id"], latest=True, limit=5,
         )
         self.assertEqual([msg["id"] for msg in earlier_page["messages"]], [runner_post["message"]["id"]])
         self.assertFalse(earlier_page["has_more"])
-        by_sender, _ = self.mcp_call("read_group_messages", group_id=group_id, sender_name="大脑", latest=True, limit=5)
-        self.assertEqual([msg["id"] for msg in by_sender["messages"]], [brain_post["message"]["id"]])
-        found, _ = self.mcp_call("search_group_messages", group_id=group_id, query="大脑 消息")
+        by_sender, _ = self.mcp_call("read_group_messages", group_id=group_id, sender_name="Bot", latest=True, limit=5)
+        self.assertEqual([msg["id"] for msg in by_sender["messages"]], [bot_post["message"]["id"]])
+        found, _ = self.mcp_call("search_group_messages", group_id=group_id, query="Bot 消息")
         self.assertEqual(found["total_matches"], 1)
         self.assertFalse(found["truncated"])
-        self.assertEqual([msg["id"] for msg in found["messages"]], [brain_post["message"]["id"]])
+        self.assertEqual([msg["id"] for msg in found["messages"]], [bot_post["message"]["id"]])
         filtered, _ = self.mcp_call("search_group_messages", group_id=group_id, query="消息", sender_name="执行器 · local-runner")
         self.assertEqual([msg["id"] for msg in filtered["messages"]], [runner_post["message"]["id"]])
 
@@ -4818,7 +4865,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(stopped["stopped"], 1)
 
         self.plugin.handle_frame({"id": "resource", "method": "mcp.read_resource", "params": {
-            "uri": f"agent-group://group/{group_id}/summary", "caller": "brain",
+            "uri": f"agent-group://group/{group_id}/summary", "caller": "bot",
         }})
         contents = self.frames()[0]["result"]["contents"]
         self.assertEqual(json.loads(contents[0]["text"])["name"], "研发")
@@ -4857,7 +4904,7 @@ class ProtocolTests(unittest.TestCase):
 
         def follow_up(slot, host_outcome, **args):
             self.plugin.handle_frame({"id": "follow-up", "method": "mcp.call_tool", "params": {
-                "tool_name": "post_group_message", "caller": "brain",
+                "tool_name": "post_group_message", "caller": "bot",
                 "arguments": {"group_id": group_id, "content": f"@开发-{slot} 追问", **args},
             }})
             request, = self.frames()
@@ -4952,7 +4999,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(find_ui(roots["main_header"], kind="tab_strip")["items"][0]["label"], "群聊界面优化")
         self.assertFalse(store.get_topic(topic_id)["title_custom"])
 
-    def test_brain_first_post_generates_topic_title_once_and_respects_manual_rename(self):
+    def test_bot_first_post_generates_topic_title_once_and_respects_manual_rename(self):
         store = self.plugin.store
         group_id = store.create_group("研发", "ws")["id"]
         for rename in (False, True):
@@ -4960,13 +5007,13 @@ class ProtocolTests(unittest.TestCase):
                 topic_id = store.create_topic(group_id)["id"]
                 self.plugin.select_group(group_id, topic_id)
                 prompt = "分析最近的构建失败"
-                self.plugin.handle_frame({"id": "brain-post", "method": "mcp.call_tool", "params": {
-                    "tool_name": "post_group_message", "caller": "brain",
+                self.plugin.handle_frame({"id": "bot-post", "method": "mcp.call_tool", "params": {
+                    "tool_name": "post_group_message", "caller": "bot",
                     "arguments": {"group_id": group_id, "topic_id": topic_id, "content": prompt},
                 }})
                 frames = self.frames(include_title_config=True)
-                response, = [f for f in frames if f.get("id") == "brain-post"]
-                self.assertEqual(response["result"]["structured_content"]["message"]["sender_type"], "brain")
+                response, = [f for f in frames if f.get("id") == "bot-post"]
+                self.assertEqual(response["result"]["structured_content"]["message"]["sender_type"], "bot")
                 config, = [f for f in frames if f.get("method") == "core.get_title_generation_config"]
                 self.reply(config, {"enabled": True})
                 request, = self.frames()
@@ -5049,7 +5096,7 @@ class ProtocolTests(unittest.TestCase):
         self.tab_action(roots["main_header"], "rename")
         dialog = next(frame for frame in self.frames() if frame.get("method") == "ui.show_dialog")
         self.reply(dialog, {"submitted": True, "values": {"title": "自定义标题"}})
-        store.append_message(group_id, "brain", "大脑", "不覆盖手动标题")
+        store.append_message(group_id, "bot", "Bot", "不覆盖手动标题")
         self.assertEqual(store.get_topic(second)["title"], "自定义标题")
         self.tab_action(self.render()["main_header"], "select", first)
         main = self.render()["main_view"]
@@ -5321,7 +5368,7 @@ class ProtocolTests(unittest.TestCase):
         schema = next(tool["input_schema"] for tool in mcp.TOOLS if tool["name"] == "start_new_topic")
         self.assertEqual(set(schema["properties"]), {"group_id"})
 
-    def test_mcp_read_defaults_distinguish_unbound_runners_from_brains(self):
+    def test_mcp_read_defaults_distinguish_unbound_runners_from_bots(self):
         store = self.plugin.store
         group = store.create_group("研发", "ws")
         group_id, first = group["id"], group["topic_id"]
@@ -5340,7 +5387,7 @@ class ProtocolTests(unittest.TestCase):
                 mcp.call_tool(self.plugin, {"caller": "local-runner", "tool_name": tool,
                                            "arguments": {"group_id": group_id, **args}})
 
-        state, _ = self.mcp_call("get_group", caller="brain", group_id=group_id)
+        state, _ = self.mcp_call("get_group", caller="bot", group_id=group_id)
         self.assertEqual(state["topic"]["id"], second)
         for tool, args, expected in (
             ("read_group_messages", {"current_topic_only": True}, {second}),
@@ -5348,15 +5395,15 @@ class ProtocolTests(unittest.TestCase):
             ("search_group_messages", {"query": "共同关键词"}, {first, second}),
         ):
             with self.subTest(tool=tool, args=args):
-                result, _ = self.mcp_call(tool, caller="brain", group_id=group_id, **args)
+                result, _ = self.mcp_call(tool, caller="bot", group_id=group_id, **args)
                 self.assertEqual({row["topic_id"] for row in result["messages"]}, expected)
         for tool, args in (
             ("post_group_message", {"content": "等待指定话题"}),
             ("stop_member", {"member_name": "开发"}),
             ("stop_group_relay", {}),
         ):
-            with self.subTest(brain_write=tool), self.assertRaisesRegex(ValueError, "topic_id"):
-                mcp.call_tool(self.plugin, {"caller": "brain", "tool_name": tool,
+            with self.subTest(bot_write=tool), self.assertRaisesRegex(ValueError, "topic_id"):
+                mcp.call_tool(self.plugin, {"caller": "bot", "tool_name": tool,
                                            "arguments": {"group_id": group_id, **args}})
 
         for tool, args in (("read_group_messages", {}), ("search_group_messages", {"query": "共同关键词"})):
@@ -5762,7 +5809,7 @@ class ProtocolTests(unittest.TestCase):
             ))
         separator = store.create_topic(group_id)["id"]
         marker = store.append_message(group_id, "system", "系统", "新话题：关键词")
-        latest = store.append_message(group_id, "brain", "大脑", "当前 关键词")
+        latest = store.append_message(group_id, "bot", "Bot", "当前 关键词")
         self.plugin.select_group(group_id)
 
         history = self.open_history()
@@ -5819,7 +5866,7 @@ class ProtocolTests(unittest.TestCase):
         image_only = store.append_message(group_id, "user", "你", "", images=[PNG])
         member = store.append_message(group_id, "member", "开发", "长回复" * 160,
                                       session_id="original", request_id="orig-turn")
-        brain = store.append_message(group_id, "brain", "大脑", "短回复")
+        bot = store.append_message(group_id, "bot", "Bot", "短回复")
         self.plugin.sessions["original"] = {"id": "original"}
         self.plugin.select_group(group_id)
         main = self.render()["main_view"]
@@ -5830,14 +5877,14 @@ class ProtocolTests(unittest.TestCase):
             user_card = find_ui(root, key=f"msg-{user['id']}")
             self.assertEqual((user_card["role"], user_card["content_format"], user_card["copy_text"]),
                              ("user", "plain", exact))
-            for message in (image_only, member, brain):
+            for message in (image_only, member, bot):
                 self.assertNotIn("copy_text", find_ui(root, key=f"msg-{message['id']}"))
             member_card = find_ui(root, key=f"msg-{member['id']}")
             self.assertTrue(member_card["collapsed"])
             self.assertEqual(member_card["source_turn"], {"session_id": "original", "request_id": "orig-turn"})
             self.assertNotIn("process_groups", member_card)
             self.assertNotIn("changed_files", member_card)
-            self.assertEqual(find_ui(root, key=f"msg-{brain['id']}")["content_format"], "markdown")
+            self.assertEqual(find_ui(root, key=f"msg-{bot['id']}")["content_format"], "markdown")
 
         self.click(detail, "toggle_message", slot="modal")
         views = self.render()
@@ -6352,7 +6399,7 @@ class ProtocolTests(unittest.TestCase):
 
         def post(request_id, content):
             self.plugin.handle_frame({"id": request_id, "method": "mcp.call_tool", "params": {
-                "tool_name": "post_group_message", "caller": "brain", "arguments": {
+                "tool_name": "post_group_message", "caller": "bot", "arguments": {
                     "group_id": group_id, "content": content,
                 },
             }})
@@ -6427,7 +6474,7 @@ class ProtocolTests(unittest.TestCase):
         ):
             with self.subTest(call_id=call_id):
                 self.plugin.handle_frame({"id": call_id, "method": "mcp.call_tool", "params": {
-                    "tool_name": "post_group_message", "caller": "brain", "arguments": {
+                    "tool_name": "post_group_message", "caller": "bot", "arguments": {
                         "group_id": group_id, "content": "@执行者 执行", "delivery_mode": mode,
                     },
                 }})

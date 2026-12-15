@@ -1,6 +1,6 @@
 # Tether 插件协议 v3
 
-插件位于独立目录，由 `plugin.toml` 描述。桌面宿主默认以 GPUI 渲染声明式界面，`main_view`、`command_tab` 和 `right_panel` 可选用本地 WebView。`tether-plugins` 管理子进程、双向 RPC 和执行器注册，`HostBridge` 提供大脑管理与桌面操作的注入点。开发时可对 TOML 转换后的 JSON 和 v3 消息执行 Draft 2020-12 校验。跨字段引用、ID 唯一性和设置默认值还由清单加载器检查。[清单 Schema](schemas/plugin-manifest-v3.schema.json) · [协议 Schema](schemas/plugin-protocol-v3.schema.json)
+插件位于独立目录，由 `plugin.toml` 描述。桌面宿主默认以 GPUI 渲染声明式界面，`main_view`、`command_tab` 和 `right_panel` 可选用本地 WebView。`tether-plugins` 管理子进程、双向 RPC 和执行器注册，`HostBridge` 提供 Bot 管理与桌面操作的注入点。开发时可对 TOML 转换后的 JSON 和 v3 消息执行 Draft 2020-12 校验。跨字段引用、ID 唯一性和设置默认值还由清单加载器检查。[清单 Schema](schemas/plugin-manifest-v3.schema.json) · [协议 Schema](schemas/plugin-protocol-v3.schema.json)
 
 ## 清单与生命周期
 
@@ -22,9 +22,9 @@ sidebar_mode = "plugin"
 main_layout = "scroll"
 ```
 
-启动期依次扫描用户配置目录、工作目录和应用资源中的 `plugins/`，同 ID 取首个有效清单。`TETHER_PLUGINS_DIR` 可指定唯一根目录。进程以当前用户身份运行，工作目录为清单所在目录。顶层 `entry` 按命令和参数拆分。纯声明网页大脑和纯前端 WebView 插件可省略顶层 `entry`。
+启动期依次扫描用户配置目录、工作目录和应用资源中的 `plugins/`，同 ID 取首个有效清单。`TETHER_PLUGINS_DIR` 可指定唯一根目录。进程以当前用户身份运行，工作目录为清单所在目录。顶层 `entry` 按命令和参数拆分。纯声明网页 Bot 和纯前端 WebView 插件可省略顶层 `entry`。
 
-默认激活方式为 `startup`。`start_enabled_plugins` 启动已启用的启动期插件，并登记已启用插件的 `[[brains]]`。`on_demand` 插件在动作投递、富内容渲染、匹配的文件打开请求、接收 WebView 消息或显式调用 `ensure_started` 时启动。`set_slot_visible` 只更新可见性。`set_plugin_enabled` 保存启停偏好，现有进程继续运行，下次启动按保存值加载。停用插件时其活跃 WebView 停止接收事件。
+默认激活方式为 `startup`。`start_enabled_plugins` 启动已启用的启动期插件，并登记已启用插件的 `[[bots]]`。`on_demand` 插件在动作投递、富内容渲染、匹配的文件打开请求、接收 WebView 消息或显式调用 `ensure_started` 时启动。`set_slot_visible` 只更新可见性。`set_plugin_enabled` 保存启停偏好，现有进程继续运行，下次启动按保存值加载。停用插件时其活跃 WebView 停止接收事件。
 
 `install_plugin` 从 ZIP 根目录或一个一级目录读取清单，先在首个扫描根目录暂存并校验，再按插件 ID 安装。宿主拒绝越界路径、符号链接和已有 ID，新安装的插件默认为停用。迁移 v2 插件时移除 `permissions`，将版本改为 3，并改写消息收发。更新插件文件后重启 Tether 以加载新版本。
 
@@ -62,9 +62,9 @@ entry = "dist/index.html"
 ```
 
 - 可选 `webview.slots` 取顶层 `slots` 中的 `main_view`、`command_tab`、`right_panel`，不得重复，省略或空数组等同于 `["main_view"]`。仅网页包含 `main_view` 时需要 `target = "main_view"` 的 `entries.rail`。`webview.entry` 是以 `/` 分隔的插件目录相对路径，禁止绝对路径、`..` 段和 NUL。扩展名为 `.html` 或 `.htm`，忽略大小写。宿主校验真实路径严格位于插件目录内并指向常规文件。ZIP 可携带前端文件，继续沿用越界路径和符号链接拒绝规则。
-- 纯前端插件只声明 `main_view`，侧栏可用 `sessions` 或 `none`，支持 `subscribe`、`settings` 和非托管 `brains`。声明执行器、MCP、文件处理器、富内容、托管大脑、会话或消息菜单、顶栏动作、输入区状态、会话标签或轮次注释时，必须同时提供顶层 `entry`。混合插件可声明其他 GPUI 槽位。其子进程对 WebView 独占的任一槽位调用 `ui.render` 或 `ui.render_patch` 返回 `invalid_params`。
+- 纯前端插件只声明 `main_view`，侧栏可用 `sessions` 或 `none`，支持 `subscribe`、`settings` 和非托管 `bots`。声明执行器、MCP、文件处理器、富内容、托管 Bot、会话或消息菜单、顶栏动作、输入区状态、会话标签或轮次注释时，必须同时提供顶层 `entry`。混合插件可声明其他 GPUI 槽位。其子进程对 WebView 独占的任一槽位调用 `ui.render` 或 `ui.render_patch` 返回 `invalid_params`。
 - 桌面对接复用单一原生 `WKWebView`，通过 `tether-plugin://<插件 ID>/<路径>` 加载同一插件目录内的资源，使用严格的本地 CSP。同页在槽位间移动保留页面状态，选中同插件的网页标签或主视图时收起共享网页的右栏，打开右栏时共享网页的标签退到后台。离开可见槽位后停止 WebView 事件投递并在闲置时回收实例。WebContent 终止时仅重建插件 WebView。
-- `PluginHost::webview_init_payload` 创建插件数据和缓存目录，返回 `host.init` 的 `params`，含该插件的有效设置。`PluginHost::call_webview_rpc` 复用 `core.*`、`brains.*`、`app.*` 与通用 `ui.*` 处理。`runner.turn_event`、`mcp.register_tools`、`mcp.register_resources`、`mcp.tool_progress`、`ui.render`、`ui.render_patch` 在 WebView 中返回 `forbidden`。
+- `PluginHost::webview_init_payload` 创建插件数据和缓存目录，返回 `host.init` 的 `params`，含该插件的有效设置。`PluginHost::call_webview_rpc` 复用 `core.*`、`bots.*`、`app.*` 与通用 `ui.*` 处理。`runner.turn_event`、`mcp.register_tools`、`mcp.register_resources`、`mcp.tool_progress`、`ui.render`、`ui.render_patch` 在 WebView 中返回 `forbidden`。
 - `PluginHost::set_active_webview(Some(id))` 激活已启用且声明 `[webview]` 的插件，并从清单 `subscribe` 初始化订阅。传 `None` 清空活跃状态。活跃 WebView 的 `events.subscribe` 仅替换自身订阅，子进程订阅独立维护。`PluginHost::subscribe_webview_events` 提供带 `plugin_id` 的事件。`app.changed`、本插件的 `settings.updated` 和 `ui.slot_state` 始终发送给相应的活跃 WebView，其余主题事件按订阅匹配。
 
 | 方向 | 请求及结果 |
@@ -115,9 +115,9 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 普通操作按插件记录最近一次成功派发动作的来源（Unknown、Desktop、Remote）。远端动作在尚未挂载槽位时即可打开面板。明确的桌面动作优先使用桌面状态，面板和表单仅在桌面处理，即使手机仍挂载该插件。初始化、插件退出或原远端视口释放后恢复 Unknown，此时才按挂载判断归属。若最近来源为远端，或来源未知且仅有远端挂载，`app.get_state` 使用对应视口的 `right_panel`、`command_tabs`、`popover` 和 `modal`，其他字段沿用宿主基础状态。桌面不可用时以缓存的应用和动效状态为基础。面板指令与槽位可见性共同更新远端状态。多端仅挂载且没有明确远端动作来源时，读取状态和表单按调用方及视口 ID 排序选择首个适用视口。
 
-远程控制时，`ui.show_dialog` 接受与桌面相同的 DialogSpec 或 `{dialog:DialogSpec}`，格式错误返回 `invalid_params`，不会投递表单。字段 default 可以省略或为 null。boolean 接受布尔值，number 接受有限数值，text、textarea、select、runner、workspace、brain 接受字符串。select 必须提供非空 options，label 和 value 均不能是空白，value 必须唯一，除 null 外的默认项须匹配其中一个 value。必填文本的初值允许为空字符串。宿主定向发送 `kind="dialog"` 和 `params={request_id,dialog}`，等待归属视口调用 `plugins.respond_dialog`，向原插件返回 `{submitted,values}`。视口释放、桥接进程退出或等待满 10 分钟时，原插件收到 `{"submitted":false,"values":{}}`。远程控制期间不会在桌面弹出同一表单。
+远程控制时，`ui.show_dialog` 接受与桌面相同的 DialogSpec 或 `{dialog:DialogSpec}`，格式错误返回 `invalid_params`，不会投递表单。字段 default 可以省略或为 null。boolean 接受布尔值，number 接受有限数值，text、textarea、select、runner、workspace、bot 接受字符串。select 必须提供非空 options，label 和 value 均不能是空白，value 必须唯一，除 null 外的默认项须匹配其中一个 value。必填文本的初值允许为空字符串。宿主定向发送 `kind="dialog"` 和 `params={request_id,dialog}`，等待归属视口调用 `plugins.respond_dialog`，向原插件返回 `{submitted,values}`。视口释放、桥接进程退出或等待满 10 分钟时，原插件收到 `{"submitted":false,"values":{}}`。远程控制期间不会在桌面弹出同一表单。
 
-明确的远端动作调用 `app.navigate({view,plugin_id?,session_id?})` 时，只向发起视口发送 `kind="navigate"`，成功返回 `{}`。内置视图为 `command`、`plugins`、`settings`、`brain_web`。传 `plugin` 时使用 plugin_id，缺省取调用插件自身。也接受裸插件 ID 和 `plugin:<id>`，统一规范化为 `plugin:<id>`。目标须存在、启用并声明 main_view，否则返回 `not_found`。事件外层 plugin_id 是调用插件，内层 params 为 `{view,plugin_id,session_id}`，其中 plugin_id 是目标插件 ID（内置视图为 null），缺省 session_id 为 null。其余来源沿用桌面导航。
+明确的远端动作调用 `app.navigate({view,plugin_id?,session_id?})` 时，只向发起视口发送 `kind="navigate"`，成功返回 `{}`。内置视图为 `command`、`plugins`、`settings`、`bot_web`。传 `plugin` 时使用 plugin_id，缺省取调用插件自身。也接受裸插件 ID 和 `plugin:<id>`，统一规范化为 `plugin:<id>`。目标须存在、启用并声明 main_view，否则返回 `not_found`。事件外层 plugin_id 是调用插件，内层 params 为 `{view,plugin_id,session_id}`，其中 plugin_id 是目标插件 ID（内置视图为 null），缺省 session_id 为 null。其余来源沿用桌面导航。
 
 事件及其 params 如下。
 
@@ -128,7 +128,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 ## 内核调用与订阅
 
-下表列出全部内核方法。插件可以操作同一内核中的任意会话，包括由本地用户、其他插件或大脑创建的会话。
+下表列出全部内核方法。插件可以操作同一内核中的任意会话，包括由本地用户、其他插件或 Bot 创建的会话。
 
 | 对象 | 方法 |
 | --- | --- |
@@ -146,7 +146,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 `core.list_runner_commands({runner_id,workspace_id,session_id?})` 查询指定工作区和可选现有会话的斜杠命令目录。每项包含 `name`（省略开头的 `/`）、`description`、`source` 及 `kind`（`command` 或 `skill`，默认 `command`）。
 
-`list_session_changes` 按递增游标分页返回新增、更新或删除的会话变更，支持可选 `cursor`（默认 0）、`limit`（1–100，默认 50）与 `workspace_id`。创建会话传入 `workspace_id`、`runner_id`、`title`，可同时传 `origin`、`external_session_id`、`model`、`thinking_level`、`service_tier`。更新时将 `title`、`model`、`thinking_level`、`service_tier`、`unread` 中需要修改的字段与 `session_id` 平铺。省略模型或档位字段时沿用现值，传 null 或空白字符串时清除。运行中的会话禁止更新模型和档位。会话摘要和 `core.session_updated` 携带可空的 `service_tier`。
+`list_session_changes` 按递增游标分页返回新增、更新或删除的会话变更，支持可选 `cursor`（默认 0）、`limit`（1–100，默认 50）与 `workspace_id`。创建会话传入 `workspace_id`、`runner_id`、`title`，可同时传 `origin`、`external_session_id`、`model`、`thinking_level`、`service_tier`。更新时将 `title`、`model`、`thinking_level`、`service_tier`、`unread` 中需要修改的字段与 `session_id` 平铺。省略模型或档位字段时沿用现值，传 null 或空白字符串时清除。运行中的会话禁止更新模型和档位。会话摘要和 `core.session_updated` 携带可空的 `service_tier`。会话来源 `origin` 为 `{"type":"local"}` 或 `{"type":"bot","bot_id":"dot"}`。由 Bot 创建或已收到 Bot 指令的会话，其 `has_bot_prompt` 为 true。
 
 子进程和主视图 WebView 均可调用标题接口。`host.init` 快照保持原有结构，初始配置通过 `core.get_title_generation_config({})` 读取。`core.set_title_generation_config({enabled,runner_id?,model?,thinking_level?,service_tier?})` 整体替换并持久化配置。布尔值 `enabled` 必填，其余四项为可空字符串，去除首尾空白后保存，省略、传 null 或空白字符串均清除该项。两个方法均返回生效的 `TitleGenerationConfig`，包含全部五个字段。
 
@@ -181,9 +181,9 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 | `accounts`、`runners`、`workspaces` | 分别为 `core.account_updated`、`core.runners_updated`、`core.workspace_changed` |
 | `queues` | `core.queue_updated`、`core.queue_start_failed` |
 | `controls` | `core.question_updated`、`core.approval_updated`、`core.permission_mode_updated`、`core.title_generation_config_updated`。全局默认权限实际改变时发送 `{"mode": "<PermissionMode>"}`。每次成功保存标题配置后，标题事件的 `params` 直接使用与 `core.get_title_generation_config` 返回值相同的五字段对象。 |
-| `brains`、`mcp_audit` | 分别为 `brains.status_changed`、`brains.mcp_audit` |
+| `bots`、`mcp_audit` | 分别为 `bots.status_changed`、`bots.mcp_audit` |
 
-## 执行器、大脑与宿主
+## 执行器、Bot 与宿主
 
 每项 `[[runners]]` 注册为 `<插件 ID>.<执行器 ID>`。清单可声明模型与默认模型、图片、实时插话和账号探测能力，也可用 `commands` 声明静态斜杠命令，或通过 `supports_commands = true` 启用动态发现。
 
@@ -218,11 +218,22 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 | `model_service_tiers` | 模型 ID 到档位数组的映射。模型专属数组覆盖通用数组，空数组表示该模型没有档位可选。 |
 | `default_service_tier`、`model_default_service_tiers` | 执行器通用默认档位 ID 和模型 ID 到默认档位 ID 的映射。优先使用模型默认值，默认值须在对应档位数组内。 |
 
-`runner.run_turn.request.service_tier` 携带本轮生效的会话档位或单轮覆盖。值为 null 或字段缺省时由执行器决定。插件可用 `runner.turn_event` 的 `resolved_options` 事件回报 `service_tier`，宿主可回填尚未设定档位且本轮无覆盖的会话。大脑 MCP 的 `start_session` 同样接受 `service_tier`，省略时使用所选模型的可用默认档位。MCP 的 `send_message` 接受同名字段作为单轮覆盖。
+`runner.run_turn.request.service_tier` 携带本轮生效的会话档位或单轮覆盖。值为 null 或字段缺省时由执行器决定。插件可用 `runner.turn_event` 的 `resolved_options` 事件回报 `service_tier`，宿主可回填尚未设定档位且本轮无覆盖的会话。Bot MCP 的 `start_session` 同样接受 `service_tier`，省略时使用所选模型的可用默认档位。MCP 的 `send_message` 接受同名字段作为单轮覆盖。
 
-`[[brains]]` 描述 `id`、`display_name`、配置字段及可选网页入口、网页布局和通知规则。`managed = true` 时，宿主注册连接和断开钩子，通过 `brains.connect`、`brains.disconnect` 调用运行中的插件。插件发起的 `brains.*` 交给 `HostBridge::call_brains`。
+`[[bots]]` 描述 `id`、`display_name`、配置字段及可选网页入口、网页布局和通知规则。`managed = true` 时，宿主注册连接和断开钩子，通过 `bots.connect`、`bots.disconnect` 调用运行中的插件。托管回调均携带 `{bot_id}`。插件发起的 `bots.*` 交给 `HostBridge::call_bots`。
 
-`app.secrets_set({key,value})`、`app.secrets_get({key})`、`app.secrets_delete({key})`、`app.secrets_list({})` 按插件 ID 隔离运行时密钥；读取返回 `{value}`，枚举返回 `{keys}`。托管设置 `[[settings]]` 支持文本、多行文本、数字、开关、选项、执行器、工作区和大脑。密钥值交给密钥存储，设置文件记录普通设置与运行时密钥的键名。插件应避免向 `app.log` 或 stderr 输出密钥。
+| 插件请求 | 桌面宿主的返回值 |
+| --- | --- |
+| `bots.list({})` | `{bots,statuses}`，通过描述符的 `id` 与状态的 `bot_id` 关联。 |
+| `bots.connect({bot_id})`、`bots.disconnect({bot_id})` | 完成后返回 `{}`。 |
+| `bots.get_config({bot_id})` | `{values,configured_secrets}`，密钥只返回已配置的字段名。 |
+| `bots.set_config({bot_id,values})` | 保存后返回相同格式的配置快照。`values` 按字段提供文本、端口整数或用于清除配置的 null。 |
+
+`bots.status_changed` 携带 `{status}`，其中 `status` 必须包含 `bot_id`、`display_name` 和 `state`，可选字段 `detail` 提供连接详情。`bots.mcp_audit` 携带 `{audit}`，其中包含 `bot_id`、`tool_name`、`ok`、`summary` 和 `timestamp_ms`。MCP 目标默认是 `["bots","runners"]`。
+
+升级旧版 v3 插件时请同步替换 RPC、事件名与订阅主题。宿主仍能读取旧清单 `[[brains]]`、MCP 目标 `brains`、设置类型及色调 `brain`。旧图标 `brain` 显示为 `bot`，导航请求中的 `brain_web` 归一化为 `bot_web`。Schema 和新发出的协议帧使用新名称。
+
+`app.secrets_set({key,value})`、`app.secrets_get({key})`、`app.secrets_delete({key})`、`app.secrets_list({})` 按插件 ID 隔离运行时密钥；读取返回 `{value}`，枚举返回 `{keys}`。托管设置 `[[settings]]` 支持文本、多行文本、数字、开关、选项、执行器、工作区和 Bot。密钥值交给密钥存储，设置文件记录普通设置与运行时密钥的键名。插件应避免向 `app.log` 或 stderr 输出密钥。
 
 `app.log({level,message})` 进入插件日志。除远程视口路由外，其余 `app.*`（如内置面板调用的 `app.toast`）以及 `ui.show_dialog`、`ui.pick_path`、`ui.set_right_panel`、`ui.set_command_tab`、`ui.set_popover`、`ui.set_modal` 交给 `HostBridge::call_app`。具体桌面动作由注入的桥接实现决定，默认桥接返回 `unavailable`。
 
@@ -241,12 +252,12 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 `FocusContext` 为 `{view,workspace_id,session_id,runner_ids}`。workspace_id 和 session_id 可为 null，执行器列表缺省为空数组。业务焦点与键盘焦点分离，搜索、输入、临时检视器、浮卡和弹窗不改变业务焦点。保留 `PluginAppState` 及 `app.changed` 的原有含义和字段。
 
 - `app.set_view_context({workspace_id?,session_id?,runner_ids?})` 仅允许声明 `main_view` 的调用方替换自己的业务上下文，返回 `{ok:true}`。省略字段清空相应值，空对象清空业务字段。会话存在时推导所属工作区，指定不一致的工作区返回 `invalid_params`，缺失对象返回 `not_found`。切走不影响其他视图，返回时使用最近上报，停用、停止、崩溃或重启时清除。删除会话时清除对应 session_id，删除工作区时同时清除 workspace_id 和关联 session_id，后台视图同样生效。
-- `app.get_focus_context({})` 返回完整快照。指挥台使用活动会话与其所属工作区，无会话时使用草稿工作区。两种情况下 runner_ids 均列出当前所有可用执行器的 ID。插件主视图的 `view` 为 `plugin:<id>`，只使用自身上报值。未上报、设置、插件管理、大脑网页均不借用指挥台业务字段。
+- `app.get_focus_context({})` 返回完整快照。指挥台使用活动会话与其所属工作区，无会话时使用草稿工作区。两种情况下 runner_ids 均列出当前所有可用执行器的 ID。插件主视图的 `view` 为 `plugin:<id>`，只使用自身上报值。未上报、设置、插件管理、Bot 网页均不借用指挥台业务字段。
 - 子进程及活跃 WebView 显式订阅 `focus` 后，仅当有效快照改变时收到 `app.focus_changed`，其 `params` 直接为完整快照。初始值使用查询获取。远端仍遵循 V1 的共享应用上下文约定。
 
 ## MCP 工具与资源
 
-`mcp.register_tools({tools})` 和 `mcp.register_resources({resources})` 分别替换本插件的工具和资源目录。每项可指定 `targets`，缺省继承清单 `[mcp].targets`，默认同时面向 `brains` 和 `runners`。进程退出时宿主撤销注册。
+`mcp.register_tools({tools})` 和 `mcp.register_resources({resources})` 分别替换本插件的工具和资源目录。每项可指定 `targets`，缺省继承清单 `[mcp].targets`，默认同时面向 `bots` 和 `runners`。进程退出时宿主撤销注册。
 
 工具声明包含 `name`、`description`、对象类型的 `input_schema` 和可选 `timeout_ms`（1000 至 600000，默认 30000）。外部名称为 `<插件 ID>.<name>`。宿主校验参数后发送 `mcp.call_tool`，携带 `call_id`、`caller`、局部 `tool_name`、`arguments`。插件返回 `content` 和可选 `structured_content`。调用被放弃时宿主通过 `mcp.cancel_tool({call_id})` 通知插件，可用 `mcp.tool_progress` 回报进度。
 
@@ -278,7 +289,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 声明 `right_panel` 的插件可调用 `ui.set_right_panel({open, mode?, role?})`。默认以 `role = "panel"` 操作持久辅栏。`open: true` 选中调用方并打开面板。停用、未声明槽位或不适用的视图时返回 `unavailable`。`open: false` 在当前选中调用方或没有选定插件时关闭面板。兼容旧版调用中的可选 `mode` 字符串 `overlay` 或 `docked`，宿主统一按窗口宽度自动决定模式。
 
-`role = "inspector"` 允许在大脑网页以外的视图临时借用右侧区域。最多同时有一个检视器，替换时不叠栈。调用方已占据打开的持久辅栏时，检视器请求直接复用该辅栏，单次关闭即可收起。已打开的 Inspector 不因业务焦点变化而被强制自动关闭，用户可继续查看当前内容或手动关闭。持久辅栏保留原有控件和滚动状态，恢复时必须仍有效。省略 role 关闭时优先关闭调用方自己的检视器，否则按原持久辅栏归属处理。显式 role 只关闭对应层。关闭按钮、覆盖模式下的 Escape 或外部点击仅关闭最上层。切换主视图清除两层。桌面 `app.get_state.right_panel` 反映物理上可见的一层，检视中附加 `role:"inspector"`。声明式检视器只遮挡底层 WebView，保留挂载、事件、DOM 与文件授权。仅当检视器需要其他插件的 WebView 时才切换单实例网页。关闭时不恢复与已激活网页标签或主视图冲突的持久辅栏。
+`role = "inspector"` 允许在 Bot 网页以外的视图临时借用右侧区域。最多同时有一个检视器，替换时不叠栈。调用方已占据打开的持久辅栏时，检视器请求直接复用该辅栏，单次关闭即可收起。已打开的 Inspector 不因业务焦点变化而被强制自动关闭，用户可继续查看当前内容或手动关闭。持久辅栏保留原有控件和滚动状态，恢复时必须仍有效。省略 role 关闭时优先关闭调用方自己的检视器，否则按原持久辅栏归属处理。显式 role 只关闭对应层。关闭按钮、覆盖模式下的 Escape 或外部点击仅关闭最上层。切换主视图清除两层。桌面 `app.get_state.right_panel` 反映物理上可见的一层，检视中附加 `role:"inspector"`。声明式检视器只遮挡底层 WebView，保留挂载、事件、DOM 与文件授权。仅当检视器需要其他插件的 WebView 时才切换单实例网页。关闭时不恢复与已激活网页标签或主视图冲突的持久辅栏。
 
 打开或切换右侧面板的 `button` 和可点击 `box` 可声明 `right_panel_trigger: true`（默认 `false`）。宿主将该控件视为关联触发区，点击时保留右侧面板的当前状态，并照常向插件发出 `ui.action`。插件可在处理动作时调用 `ui.set_right_panel`。禁用的按钮和省略 `action_id` 的 `box` 按普通外部区域处理。
 
@@ -286,9 +297,9 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 `[[entries.header_actions]]` 通过 `placement` 和 `requires` 声明入口，宿主统一渲染图标、提示、角标与选中态。
 
-- `placement = "system"` 的入口固定在左导航栏设置按钮上方，不能声明 `requires`。仅系统浮卡始终悬浮，不自动展开或停靠，不关闭持久辅栏或检视器，也不修改业务浮卡的停靠记忆。大脑网页拒绝打开插件浮卡。
+- `placement = "system"` 的入口固定在左导航栏设置按钮上方，不能声明 `requires`。仅系统浮卡始终悬浮，不自动展开或停靠，不关闭持久辅栏或检视器，也不修改业务浮卡的停靠记忆。Bot 网页拒绝打开插件浮卡。
 - `placement` 默认 `context`。有主视图且无需求的入口只属于自己的主视图。其余入口属于上下文工具，指挥台显示满足所有需求的工具。可选 `requires` 数组中 `workspace`、`session` 分别要求有效工作区、会话，`runners` 要求非空执行器列表，不能重复。
-- 仅 `entries.rail.target = "main_view"` 可设置 `context_actions = true`，默认 false。开启后在主视图标题栏最右侧显示符合该视图业务焦点的外部工具。外部业务浮卡与指挥台遵循相同规则，宽窗停靠、窄窗悬浮，与持久辅栏和检视器互斥。业务焦点不再满足 `requires` 时，宿主关闭对应浮卡。设置、插件管理和大脑网页不显示业务工具。
+- 仅 `entries.rail.target = "main_view"` 可设置 `context_actions = true`，默认 false。开启后在主视图标题栏最右侧显示符合该视图业务焦点的外部工具。外部业务浮卡与指挥台遵循相同规则，宽窗停靠、窄窗悬浮，与持久辅栏和检视器互斥。业务焦点不再满足 `requires` 时，宿主关闭对应浮卡。设置、插件管理和 Bot 网页不显示业务工具。
 
 有符合自动展开条件的动作时，宽窗会自动停靠展开浮卡，并派发一次该动作的 `ui.action`。宿主在当前应用运行期间按视图记住最近展开的动作，优先恢复本视图内仍可停靠的记忆项。首次进入或记忆项不可用时，插件主视图优先选择自己的私有浮卡，再按插件 ID 和清单顺序选择首个可停靠的业务浮卡。右侧面板、插件弹窗或插件表单可见期间暂停自动展开。主动关闭或被上述界面替换后，当前视图保持收起，直到再次主动打开，或窗口由不可停靠变为可停靠。进入可停靠状态时，宿主清除所有视图的关闭记录。当前视图没有浮卡动作时，按导航栏、次级侧栏和 288px 浮卡计算停靠阈值。
 
@@ -324,7 +335,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 - `badge` 可提供 `action_id`、`payload` 和 `tooltip`。设置动作后点击派发 `ui.action` 并消费点击，悬停提示缺省使用 `label`。
 - `button.icon_only: true` 配合可识别的 `icon` 显示方形纯图标按钮。无障碍名称取 `label`，悬停提示优先取可选的 `tooltip`，缺省取 `label`。新增图标名为 `pencil`、`pin`、`pin-off`、`reply`、`grip-vertical`。
 - `markdown` 与主会话共用渲染器，支持高亮代码与复制、宽表横向滚动与 Markdown 源码复制、文本选择复制及链接。相对文件链接按当前工作区解析。
-- `avatar.tone` 支持 `accent`、`success`、`brain`、`info`、`warning`、`danger`、`muted`。设定色调后，背景使用 0.18 不透明度的语义色，前景使用清晰可读的同色系文字。横向排列时，可在无间距的 `row` 中从第二个带色调的头像开始设置 `overlap: true`。头像向左叠放，1.5px 分隔环使用容器背景色，头像的布局尺寸由 `size` 决定。省略色调时沿用原有头像样式。
+- `avatar.tone` 支持 `accent`、`success`、`bot`、`info`、`warning`、`danger`、`muted`。设定色调后，背景使用 0.18 不透明度的语义色，前景使用清晰可读的同色系文字。横向排列时，可在无间距的 `row` 中从第二个带色调的头像开始设置 `overlap: true`。头像向左叠放，1.5px 分隔环使用容器背景色，头像的布局尺寸由 `size` 决定。省略色调时沿用原有头像样式。
 - `scroll.grow` 为 `true` 时占用父容器的剩余空间。在 `fixed` 主区内，根 `column` 或 `box` 和内部 `scroll` 均可设置 `grow: true`，让滚动区与固定控件共享视口。纵向 `scroll` 可设置 `stick_to_bottom` 为 `true`，首次显示时定位到底部，用户靠近底部时跟随内容增长，向上滚动查阅内容时暂停跟随，回到附近后恢复。
 - `textarea.rows` 默认 3，至少为 1。`max_rows` 缺省时等于 `rows`，设置后可随内容增高至指定行数，下限为有效的 `rows`。`submit_on_enter` 默认 `false`，Cmd+Enter 沿用 `{"value":"当前文本"}` 载荷。启用后，Enter 或 Cmd+Enter 发送 `ui.action`，载荷为 `{"value":"当前文本","trigger":"submit"}`，Shift+Enter 插入换行。`emit_on_change` 默认 `true`，编辑时发送载荷 `{"value":"当前文本"}`，设为 `false` 可关闭编辑事件。
 - `textarea.borderless: true` 隐藏编辑器自身的背景、边框和焦点环，由外层 `box` 提供输入区域的样式。
@@ -343,7 +354,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 - 问答卡使用 `kind: "question"`，提供可选 `message` 和 `questions`。每题提供 `id`、`prompt`，可选 `header`、`options: [{value,label,description?}]`、`multi_select`、`allow_custom`、`secret`。无预设选项时提供文本输入，`secret` 掩码显示文本。所有题均有回答后，宿主以 `submit_action_id` 派发 `ui.action`，把完整 `answers: [{id,selected,custom_text?}]` 数组写入 `submit_payload`。对象载荷的同名字段会被覆盖，其他非空载荷置入 `value`。可选 `skip_action_id` 和 `skip_payload` 跳过整张卡片并透传载荷。空题目数组显示提示，并保留已声明的跳过和额外操作。
 - `leading_actions`、`trailing_actions` 和 `footer` 分别承载输入框左侧动作、右侧动作与底栏。可用 `ui.render_patch` 按 `key` 更新各插槽及控制卡的 `extra_actions`，保留其余节点及在用的输入状态。
 - `chat_message` 与指挥台共用消息渲染。必填 `role: "user" | "assistant" | "system"`，可选 `key` 用于按键更新。`appearance` 接受 `plain`、`compact`、`danger`、`warning`。用户普通消息使用右对齐气泡，设置 `copy_text` 后显示悬浮复制按钮。可选 `sender` 包含 `name`、`avatar_tone`、`icon`、`subtitle`、`model` 和 `badges: [{label,tone?,dot?}]`。`directions` 提供指向文本，`reply_to: {label}` 提供引用摘要。
-- `content_format` 接受 `plain` 与 `markdown`，助手正文默认 Markdown，用户正文默认可选择纯文本。`images: [{path,media_type?,alt?}]` 显示本地缩略图。`collapsed: true` 展示 `collapsed_preview` 的三行摘要，并隐藏过程、正文、图片和文件。插件通过 `actions` 声明展开或收起动作，宿主渲染 `timestamp`、`status_detail`、`status_tone` 与 `tags`。语义色接受 `muted`、`accent`、`info`、`success`、`warning`、`danger`、`brain`。
+- `content_format` 接受 `plain` 与 `markdown`，助手正文默认 Markdown，用户正文默认可选择纯文本。`images: [{path,media_type?,alt?}]` 显示本地缩略图。`collapsed: true` 展示 `collapsed_preview` 的三行摘要，并隐藏过程、正文、图片和文件。插件通过 `actions` 声明展开或收起动作，宿主渲染 `timestamp`、`status_detail`、`status_tone` 与 `tags`。语义色接受 `muted`、`accent`、`info`、`success`、`warning`、`danger`、`bot`。
 - `process_groups: [{id,live?,at_tail?,items}]` 显式声明过程组。过程项为 `{kind:"thought",id?,text}` 或 `{kind:"tool_call",id?,tool_name,summary,ok?}`。工具执行结果未确定时省略 `ok`。`changed_files` 提供路径数组。可同时使用 `source_turn: {session_id,request_id}` 引用已知本地会话。宿主分别为省略或传 null 的过程组、改动文件字段读取相应内核事件，显式空数组独立关闭该项投影。来源工作区优先用于解析相对文件路径。显式来源不可用时，绝对路径仍可使用，相对文件入口禁用。折叠的来源消息在展开时加载需要的历史。过程展开状态由宿主按消息与步骤键保留，消息移除或槽位隐藏后清理。
 - `actions` 与 `tags` 接收任意声明式节点，可通过 `ui.render_patch` 按键更新各插槽及整条消息。引用会话事件由宿主直接读取，插件进程继续通过既有核心 RPC 获取其所需数据。
 - `chat_timeline` 与指挥台共用聊天阅读区。必填 `items`，接收消息、日期分隔及其他声明式节点。可选 `header`、`footer` 接收分页或状态节点，`empty_state` 在没有条目时居中展示。可按 `key` 更新整条时间线、各插槽或其中的消息。
@@ -359,7 +370,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 ## 能力对齐与演进约束
 
-遵循 [AGENTS.md](AGENTS.md) 铁律 6：凡在 `tether-core`、`tether-brains`、`tether-app` 新增用户可见或可编排能力，默认须同步暴露到 v3 插件协议（`core.*` / `brains.*` / `app.*` / `runner.*` / `mcp.*` / `ui.*` 或事件主题），仅安全红线或纯内部实现可显式豁免。每次协议或清单扩展必须同步更新本契约文档、对应 Draft 2020-12 JSON Schema 及 `crates/tether-plugins/tests/` 中的契约与对齐测试。
+遵循 [AGENTS.md](AGENTS.md) 铁律 6：凡在 `tether-core`、`tether-bots`、`tether-app` 新增用户可见或可编排能力，默认须同步暴露到 v3 插件协议（`core.*` / `bots.*` / `app.*` / `runner.*` / `mcp.*` / `ui.*` 或事件主题），仅安全红线或纯内部实现可显式豁免。每次协议或清单扩展必须同步更新本契约文档、对应 Draft 2020-12 JSON Schema 及 `crates/tether-plugins/tests/` 中的契约与对齐测试。
 
 ## 本地沙箱预览与验收
 
@@ -369,4 +380,4 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 ./scripts/dev-preview.sh --plugin <插件名或目录> --open-plugins
 ```
 
-脚本默认复用现有 `tether-app` 二进制（只改插件脚本时无需重新编译 Rust），并自动隔离数据库、插件设置/数据/缓存与大脑配置。更多选项见 `./scripts/dev-preview.sh --help` 与 [AGENTS.md](AGENTS.md) 第 5 节。
+脚本默认复用现有 `tether-app` 二进制（只改插件脚本时无需重新编译 Rust），并自动隔离数据库、插件设置/数据/缓存与 Bot 配置。更多选项见 `./scripts/dev-preview.sh --help` 与 [AGENTS.md](AGENTS.md) 第 5 节。

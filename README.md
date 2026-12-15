@@ -1,12 +1,12 @@
 # Tether
 
-Tether 是基于 Rust 和 GPUI 的原生 macOS 多 Agent 指挥台。它把本机 CLI 和云端大脑桥接到同一套工作区与会话。
+Tether 是基于 Rust 和 GPUI 的原生 macOS 多 Agent 指挥台。它把本机 CLI 和云端 Bot 桥接到同一套工作区与会话。
 
 ## 核心能力
 
 - **多工作区指挥台**。自动探测本机 Antigravity（`agy`）、OpenAI Codex（`codex`）及其可用模型，在不同会话中并行派活、查看流式进度、取消任务或在系统终端接管。未来可通过 `AgentRunner` 接入 `pi` 等执行器。
-- **本地与云端会话同屏**。本地和远程大脑发起的任务都进入 Tether 的 SQLite 会话时间线，可直接在指挥台查看指令、工具调用和结果，并续接同一个 CLI 会话。在「设置 → 大脑桥接」管理连接，凭据由 macOS Keychain 托管。
-- **原生大脑网页与提醒**。在内置 `WKWebView` 中打开大脑网页，切换页面时保留网页实例。CLI 完成或失败、网页收到新回复时，可由 macOS 系统通知提醒。左侧「大脑网页」图标以红点标记网页未读。
+- **本地与云端会话同屏**。本地和远程 Bot 发起的任务都进入 Tether 的 SQLite 会话时间线，可直接在指挥台查看指令、工具调用和结果，并续接同一个 CLI 会话。在「设置 → Bot 桥接」管理连接，凭据由 macOS Keychain 托管。
+- **原生 Bot 网页与提醒**。在内置 `WKWebView` 中打开 Bot 网页，切换页面时保留网页实例。CLI 完成或失败、网页收到新回复时，可由 macOS 系统通知提醒。左侧「Bot 网页」图标以红点标记网页未读。
 - **富内容与插件**。对话支持图片附件、原生 GPUI Mermaid 和沙箱内嵌交互式 HTML 卡片。插件通过独立子进程和 NDJSON 提供声明式视图，由 GPUI 渲染。
 
 ## 目录结构
@@ -19,7 +19,7 @@ Tether/
 ├── ARCHITECTURE.md             # 实现架构与协议边界
 ├── crates/
 │   ├── tether-core/            # 会话、工作区、事件总线、SQLite 与 Runner
-│   ├── tether-brains/          # 大脑适配器、MCP 桥接、隧道与凭据
+│   ├── tether-bots/          # Bot 适配器、MCP 桥接、隧道与凭据
 │   ├── tether-plugins/         # 声明式 UI 协议与子进程宿主
 │   └── tether-app/             # GPUI 桌面界面与 macOS 原生集成
 ├── plugins/
@@ -37,14 +37,14 @@ Tether/
 - **M2 OpenAI Dot 桥接**。通过 `tunnel-client` 接入统一会话，支持远程派活、查询和本地续聊。
 - **M3 插件宿主与 Grok Bot**。v3 插件宿主提供五个声明式 UI 槽位、启动期加载、按需激活与 ZIP 安装，并接入 Grok Bot 的回环 MCP 与可选外置隧道。
 
-工作区内的会话支持排序、拖拽和删除。悬停时长标题横向滚动，三点按钮和右键均可打开会话菜单。轮次缩略条可跳转到指定轮次并展开所需的分页历史。大脑网页可在 WebContent 异常退出后自动重载，手动刷新时可探测卡死并重建。
+工作区内的会话支持排序、拖拽和删除。悬停时长标题横向滚动，三点按钮和右键均可打开会话菜单。轮次缩略条可跳转到指定轮次并展开所需的分页历史。Bot 网页可在 WebContent 异常退出后自动重载，手动刷新时可探测卡死并重建。
 
-| 大脑 | 本机与真实账号验证 |
+| Bot | 本机与真实账号验证 |
 | --- | --- |
-| OpenAI Dot | 本机与合成测试通过。已用真实账号完成云端桥接、大脑网页和 IM 新消息气泡触发 macOS 系统通知的实机验证。 |
+| OpenAI Dot | 本机与合成测试通过。已用真实账号完成云端桥接、Bot 网页和 IM 新消息气泡触发 macOS 系统通知的实机验证。 |
 | Grok Bot | 已完成本机回环与合成测试。真实 Grok 账号的云端端到端验证待完成。 |
 
-插件 ZIP 支持将 `plugin.toml` 与程序放在根目录或同一一级目录。导入的插件默认停用；启用偏好持久化后，重启 Tether 会按清单的 `startup` 或 `on_demand` 策略加载。v3 插件可提供执行器、大脑描述符、面向大脑与执行器的 MCP 工具和资源，以及由 GPUI 绘制的侧栏与主区视图。[插件开发与迁移说明](PLUGIN_CONTRACT.md)
+插件 ZIP 支持将 `plugin.toml` 与程序放在根目录或同一一级目录。导入的插件默认停用；启用偏好持久化后，重启 Tether 会按清单的 `startup` 或 `on_demand` 策略加载。v3 插件可提供执行器、Bot 描述符、面向 Bot 与执行器的 MCP 工具和资源，以及由 GPUI 绘制的侧栏与主区视图。[插件开发与迁移说明](PLUGIN_CONTRACT.md)
 
 插件验证可单独运行 `cargo clippy -p tether-plugins --all-targets -- -D warnings` 和 `cargo test -p tether-plugins`。测试实际启动两个内置 Python 插件，会话、账号、桌面桥接与密钥存储使用本机测试数据或替身。桌面交互、系统 Keychain 与真实云端账号另行验证。
 
@@ -84,11 +84,11 @@ cargo test -p tether-app --test webview_focus
 | --- | --- |
 | `TETHER_PLUGINS_DIR` | 非空时指定唯一插件扫描目录。默认依次扫描 `~/.config/tether/plugins/`、工作目录的 `plugins/`、应用包的 `Contents/Resources/plugins/`，同 ID 采用首个有效清单。 |
 | `TETHER_PLUGIN_SETTINGS_PATH` | 覆盖插件设置与启停状态 JSON 路径，并将插件数据与缓存隔离到同级 `plugin-data/`、`plugin-cache/`。 |
-| `TETHER_OPEN_PLUGINS=1` | 启动时展开右侧插件面板。进入大脑网页时面板自动隐藏。 |
+| `TETHER_OPEN_PLUGINS=1` | 启动时展开右侧插件面板。进入 Bot 网页时面板自动隐藏。 |
 | `TETHER_DB_PATH` | 覆盖 SQLite 路径，并将导入图片保存在数据库同级的 `attachments/`。默认数据库为 `~/.local/share/tether/tether.db`，设置绝对路径 `XDG_DATA_HOME` 时使用其下的 `tether/tether.db`。 |
-| `TETHER_BRAINS_CONFIG_PATH` | 覆盖大脑的非凭据配置文件，默认为 `~/.local/share/tether/brains.json`。 |
-| `TETHER_INITIAL_VIEW` | 指定启动页面，常用值为 `command`、`brain_web`、`plugins`、`settings`。未指定有效页面时，`TETHER_OPEN_BRAIN_WEB=1` 可直接打开大脑网页。 |
-| `TETHER_BRAIN_WEB_URL` | 开发时为首个创建的大脑网页指定一次性预览 URL。 |
-| `TETHER_WEB_DIAG_OUT` | 指定大脑网页结构诊断的输出文件，采样不包含消息正文。 |
+| `TETHER_BOTS_CONFIG_PATH` | 覆盖 Bot 的非凭据配置文件，默认为 `~/.local/share/tether/bots.json`。 |
+| `TETHER_INITIAL_VIEW` | 指定启动页面，常用值为 `command`、`bot_web`、`plugins`、`settings`。未指定有效页面时，`TETHER_OPEN_BOT_WEB=1` 可直接打开 Bot 网页。 |
+| `TETHER_BOT_WEB_URL` | 开发时为首个创建的 Bot 网页指定一次性预览 URL。 |
+| `TETHER_WEB_DIAG_OUT` | 指定 Bot 网页结构诊断的输出文件，采样不包含消息正文。 |
 
 实现细节见 [ARCHITECTURE.md](ARCHITECTURE.md)。
