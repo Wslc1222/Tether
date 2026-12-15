@@ -43,6 +43,7 @@ impl PluginSnapshot {
             "view_context":self.view_context,
             "right_panel_width":m.right_panel_width,
             "popover_size":m.popover_size,
+            "popover_header":m.popover_header,
             "rail_badge":self.rail_badge,"header_badges":self.header_badges,
             "status_items":self.status_items,"session_tags":self.session_tags
         })

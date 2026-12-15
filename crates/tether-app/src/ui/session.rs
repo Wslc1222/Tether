@@ -2059,6 +2059,7 @@ impl TetherWindow {
         .render(cx);
         let view = cx.entity().downgrade();
         let toast = (self.plugin_webview_target().is_none()
+            && !self.open_overlays.contains("plugin-modal")
             && !self.open_overlays.contains("plugin-right-panel"))
         .then(|| self.toast_element(false, window, cx))
         .flatten();

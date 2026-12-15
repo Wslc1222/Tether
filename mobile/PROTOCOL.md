@@ -309,6 +309,7 @@ Mac 插件为可重放事件分配连续递增的正整数 `seq`，转发给全�
 | `state` | stopped、running 或 crashed |
 | `slots`、`entries`、`webview` | v3 槽位名数组、入口对象、WebView 入口对象或 null |
 | `view_context` | 当前插件主视图上报的 `{view,workspace_id,session_id,runner_ids}`，未上报、停用或停止时为 null。会话或工作区删除后相应 ID 随摘要更新清除。 |
+| `popover_header` | 布尔值，旧宿主省略时按 true 处理。false 表示插件提供浮卡首行和关闭入口，入口提示仍使用动作 label。 |
 | `right_panel_width`、`popover_size` | 可空像素宽度及 sm、md、lg 之一。入口根据 entries 中的 placement、requires 与主视图的 context_actions 展示，主视图不借用指挥台的业务焦点。 |
 | `rail_badge`、`header_badges`、`status_items`、`session_tags` | 可空角标、按 action_id 索引的角标、状态项数组、按 session_id 索引的状态项 |
 
@@ -347,6 +348,8 @@ Mac 插件为可重放事件分配连续递增的正整数 `seq`，转发给全�
 | `plugins.webview_event` | `{plugin_id,event,params}` | 仅向 surface_id 对应的已认证连接投递。手机不可见内部 surface_id。 |
 
 后四类事件固定 `seq = 0`，按连接实时处理，不参与去重、游标推进或重放。只有正序号事件更新 `latest_seq` 和重连使用的 `since_seq`。客户端重连成功后丢弃旧视图基线，重新挂载可见槽位并调用 `plugins.get_views`，重新激活 WebView。挂载时可先收到首帧。若补丁缺少基线，可重新拉取该槽位。旧客户端忽略零序号事件即可。
+
+`modal` 的 `size` 支持 `sm`、`md`（默认）、`lg` 和 `full`。桌面 `full` 使用接近全屏的固定布局，移动端可按视口适配。
 
 动作首次触发 `right_panel`、`command_tab`、`popover` 或 `modal` 时，由最近的动作来源决定接收视口。宿主维护同一视口的面板状态，供插件后续调用 `app.get_state` 判断开关。客户端显示或关闭面板时仍须同步槽位可见性。Mac 主动操作时读取和更新桌面面板，不改变手机面板。只有来源未知时才按挂载关系回退。
 

@@ -36,6 +36,8 @@ pub struct PluginManifest {
     pub subscribe: Vec<String>,
     #[serde(default)]
     pub popover_size: PopoverSize,
+    #[serde(default = "default_popover_header")]
+    pub popover_header: bool,
     #[serde(default)]
     pub slots: Vec<PluginSlot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,6 +75,10 @@ impl PluginWebViewSpec {
             &self.slots
         }
     }
+}
+
+fn default_popover_header() -> bool {
+    true
 }
 
 impl PluginManifest {

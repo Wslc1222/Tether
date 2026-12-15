@@ -1485,6 +1485,11 @@ fn popover_docks_responsively_and_switches_only_by_explicit_actions(cx: &mut Tes
         let plugin = directory.path().join(id);
         fs::create_dir(&plugin).unwrap();
         let composer_footer = id == "first";
+        let header = if id == "last" {
+            "popover_header = false"
+        } else {
+            ""
+        };
         let slots = if composer_footer {
             r#"["popover", "right_panel", "modal"]"#
         } else {
@@ -1513,6 +1518,7 @@ version = "1"
 entry = "python3 main.py"
 activation = "{activation}"
 slots = {slots}
+{header}
 [entries]
 composer_footer = {composer_footer}
 [[entries.header_actions]]
@@ -1645,8 +1651,23 @@ for line in sys.stdin:
     assert!(visual.debug_bounds("plugin-popover-next").is_none());
     click(&mut visual, "plugin-header-action:last:notes");
     wait_for_plugin_text(&mut visual, "notes / header_action / popover / 1");
-    wait_for_plugin_text(&mut visual, "快速笔记");
+    assert!(visual.debug_bounds("plugin-popover-header").is_none());
+    assert!(visual.debug_bounds("close-plugin-popover").is_none());
     assert_docked(&mut visual, "last", "notes");
+    let close_notes = |visual: &mut VisualTestContext| {
+        plugin_call(
+            handle,
+            visual,
+            "last",
+            "ui.set_popover",
+            json!({"open": false}),
+        )
+        .try_recv()
+        .unwrap()
+        .unwrap();
+        closed(visual);
+    };
+    close_notes(&mut visual);
     click(&mut visual, first);
     wait_for_plugin_text(&mut visual, "activity / header_action / popover / 3");
     assert_docked(&mut visual, "first", "activity");
@@ -1678,6 +1699,13 @@ for line in sys.stdin:
     assert_docked(&mut visual, "first", "archive");
     resize(&mut visual, threshold - px(1.));
     closed(&mut visual);
+
+    click(&mut visual, "plugin-header-action:last:notes");
+    wait_for_plugin_text(&mut visual, "notes / header_action / popover / 2");
+    assert_eq!(state(&mut visual)["mode"], "overlay");
+    assert!(visual.debug_bounds("plugin-popover-header").is_none());
+    assert!(visual.debug_bounds("close-plugin-popover").is_none());
+    close_notes(&mut visual);
 
     let custom = "plugin-status-item:first:custom";
     let overlay_state =
@@ -6854,6 +6882,138 @@ for line in sys.stdin:
     call(&mut visual, "ui.set_command_tab", json!({"open":false}));
     draw(&mut visual);
     assert!(visual.debug_bounds("plugin-command-tab").is_none());
+}
+
+#[gpui_kit::test]
+fn full_modal_shares_diff_draft_with_panel_and_reports_escape(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        crate::ui::bind_diff_keys(cx);
+    });
+    let root = tempfile::tempdir().unwrap();
+    let plugin = root.path().join("review");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+protocol_version = 3
+id = "review"
+name = "审阅"
+version = "1"
+entry = "python3 main.py"
+slots = ["modal", "right_panel"]
+activation = "startup"
+"#,
+    )
+    .unwrap();
+    fs::write(plugin.join("main.py"), r#"
+import json, sys
+def send(method, **params):
+    print(json.dumps(dict(event=method,params=params)),flush=True)
+def render(slot, label):
+    editor = dict(kind="diff_editor",key="file",path="a.rs",original="old",modified="new",
+                  grow=True,revision=1,save_action_id="save",change_action_id="change")
+    children = [dict(kind="text",value=label), editor]
+    if slot == "modal":
+        files = dict(kind="scroll",grow=True,children=[dict(kind="text",value=str(i)) for i in range(100)])
+        children = [dict(kind="row",grow=True,wrap=False,align="stretch",children=[files,editor]),children[0]]
+    send("ui.render",slot=slot,root=dict(kind="column",grow=True,children=children))
+for line in sys.stdin:
+    f = json.loads(line)
+    p = f.get("params",{})
+    if f.get("event") == "host.init":
+        render("modal","审阅文件")
+        send("ui.set_modal",open=True,size="full")
+    elif f.get("event") == "ui.action":
+        assert p["slot"] == "modal",p
+        if p["action_id"] == "change" and p["payload"]["dirty"]:
+            render("modal","弹窗已修改")
+        elif p["action_id"] == "save":
+            assert p["payload"]["content"] == "draft",p
+            render("modal","收到弹窗保存")
+    elif f.get("event") == "ui.slot_state" and p["slot"] == "modal" and not p["visible"]:
+        render("right_panel","弹窗已关闭")
+        send("ui.set_right_panel",open=True,role="inspector")
+    elif f.get("event") == "host.shutdown":
+        break
+"#).unwrap();
+    let handle = start_panel_fixture(cx, root.path(), View::Settings, px(1000.));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_text(&mut visual, "审阅文件");
+    let modal = visual.debug_bounds("plugin-modal").unwrap();
+    assert_eq!(modal.size, size(px(900.), px(528.)));
+    let body = visual.debug_bounds("plugin-modal-body").unwrap();
+    for selector in ["plugin-node:scroll", "diff-modified"] {
+        let node = visual.debug_bounds(selector).unwrap();
+        assert!(
+            node.size.height > px(400.) && node.bottom() <= body.bottom(),
+            "{node:?}"
+        );
+    }
+    let editor = visual.debug_bounds("diff-modified").unwrap();
+    let position = visual.debug_bounds("plugin-node:scroll").unwrap().center();
+    visual.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+        touch_phase: TouchPhase::Moved,
+        modifiers: Default::default(),
+        source: Default::default(),
+    });
+    wait_for_plugin_text(&mut visual, "99");
+    assert_eq!(visual.debug_bounds("diff-modified").unwrap(), editor);
+    visual.simulate_resize(size(px(1600.), px(720.)));
+    draw(&mut visual);
+    assert_eq!(
+        visual.debug_bounds("plugin-modal").unwrap().size.width,
+        px(1360.)
+    );
+    visual.simulate_resize(size(px(1120.), px(720.)));
+    click(&mut visual, "diff-modified");
+    visual.simulate_keystrokes("cmd-a");
+    visual.simulate_input("draft");
+    wait_for_plugin_text(&mut visual, "弹窗已修改");
+    visual.simulate_keystrokes("cmd-s");
+    wait_for_plugin_text(&mut visual, "收到弹窗保存");
+    plugin_call(
+        handle,
+        &mut visual,
+        "review",
+        "app.toast",
+        json!({"message":"已保存 a.rs","tone":"success"}),
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    draw(&mut visual);
+    let toast = visual.update(|window, _| {
+        snapshots(window)
+            .into_iter()
+            .find(|item| item.visible() && item.label() == Some("已保存 a.rs，关闭提示"))
+            .unwrap()
+            .bounds()
+    });
+    // 点击提示与弹窗重叠的部分，不能穿透到编辑器或遮罩。
+    let position = toast.origin + point(px(12.), px(8.));
+    assert!(visual
+        .debug_bounds("plugin-modal")
+        .unwrap()
+        .contains(&position));
+    visual.simulate_click(position, Default::default());
+    draw(&mut visual);
+    assert!(handle
+        .read_with(&visual, |view, _| view.toast.is_none())
+        .unwrap());
+    assert!(visual.debug_bounds("plugin-modal").is_some());
+    visual.simulate_keystrokes("escape");
+    wait_for_plugin_text(&mut visual, "弹窗已关闭");
+    assert!(visual.debug_bounds("plugin-modal").is_none());
+    handle
+        .read_with(&visual, |view, cx| {
+            let shared = &view.plugins.cards["review"].shared_diffs.editors["key/file"];
+            assert!(shared.surface.get() == super::Surface::Slot(PluginSlot::RightPanel));
+            assert_eq!(shared.editor.read(cx).value(cx).as_ref(), "draft");
+        })
+        .unwrap();
 }
 
 #[gpui_kit::test]

@@ -28,6 +28,7 @@
     "slots": {"type": "array", "items": {"$ref": "#/$defs/Slot"}, "uniqueItems": true, "description": "声明使用的槽位。顶栏标签可在 main_header 中通过 ui.render 渲染 tab_strip。"},
     "description": {"type": "string"},
     "icon": {"type": "string"},
+    "popover_header": {"type": "boolean", "default": true, "description": "显示宿主浮卡标题和关闭按钮。设为 false 时由插件提供首行。"},
     "popover_size": {"enum": ["sm", "md", "lg"], "description": "浮卡宽度分别为 260、288 和 340px。"},
     "right_panel_width": {"type": "integer", "minimum": 280, "maximum": 720, "default": 280},
     "entries": {

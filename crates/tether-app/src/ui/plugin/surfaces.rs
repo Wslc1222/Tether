@@ -609,10 +609,12 @@ impl TetherWindow {
             .or(self.plugins.exiting_modal.as_ref())?;
         let progress = sample.progress;
         let viewport = window.viewport_size();
+        let full = modal.size == ModalSize::Full;
         let width = match modal.size {
-            ModalSize::Sm => 420.,
-            ModalSize::Md => 540.,
-            ModalSize::Lg => 680.,
+            ModalSize::Sm => px(420.),
+            ModalSize::Md => px(540.),
+            ModalSize::Lg => px(680.),
+            ModalSize::Full => (viewport.width * 0.9).min(px(1360.)),
         };
         let palette = Palette::current(cx);
         let workspace = self.plugin_markdown_workspace();
@@ -623,6 +625,7 @@ impl TetherWindow {
         let card = self.plugins.cards.get_mut(&modal.plugin_id)?;
         let content = card.render_slot(
             PluginSlot::Modal,
+            full,
             workspace.as_deref(),
             &self.state,
             &self.thumbnails,
@@ -665,9 +668,15 @@ impl TetherWindow {
                                 .debug_selector(|| "plugin-modal".into())
                                 .role(Role::Dialog)
                                 .aria_label(modal.title.clone())
-                                .w(px(width))
+                                .w(width)
                                 .max_w_full()
-                                .max_h(viewport.height * 0.82)
+                                .map(|el| {
+                                    if full {
+                                        el.h(viewport.height * 0.88)
+                                    } else {
+                                        el.max_h(viewport.height * 0.82)
+                                    }
+                                })
                                 .overflow_hidden()
                                 .rounded(RADIUS_DIALOG)
                                 .border_1()
@@ -715,8 +724,13 @@ impl TetherWindow {
                                         .debug_selector(|| "plugin-modal-body".into())
                                         .min_h_0()
                                         .min_w_0()
-                                        .p_4()
-                                        .overflow_y_scroll()
+                                        .map(|el| {
+                                            if full {
+                                                el.flex_1().p_2().overflow_hidden()
+                                            } else {
+                                                el.p_4().overflow_y_scroll()
+                                            }
+                                        })
                                         .children(content),
                                 ),
                             progress,
@@ -951,6 +965,7 @@ impl TetherWindow {
         let card = self.plugins.cards.get_mut(&plugin)?;
         let content = card.render_slot(
             PluginSlot::Popover,
+            false,
             workspace.as_deref(),
             &self.state,
             &self.thumbnails,
@@ -968,6 +983,7 @@ impl TetherWindow {
             .min(px(height_limit))
             .max(px(0.));
         let triggers = self.plugins.popover_triggers.clone();
+        let show_header = card.snapshot.manifest.popover_header;
         let card = v_flex()
             .id("plugin-popover")
             .debug_selector(|| "plugin-popover".into())
@@ -975,6 +991,7 @@ impl TetherWindow {
             .w(width)
             .max_w((viewport.width - px(24.)).max(px(0.)))
             .max_h(height)
+            .overflow_hidden()
             .rounded(RADIUS_CARD)
             .border_1()
             .border_color(palette.hairline)
@@ -1003,33 +1020,35 @@ impl TetherWindow {
                     progress,
                 )
             })
-            .child(
-                h_flex()
-                    .debug_selector(|| "plugin-popover-header".into())
-                    .h(px(32.))
-                    .flex_shrink_0()
-                    .gap_1()
-                    .px_2()
-                    .border_b_1()
-                    .border_color(palette.hairline)
-                    .child(
-                        Label::new(title)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_medium(),
-                    )
-                    .child(
-                        icon_button("close-plugin-popover", AppIcon::Close, "关闭浮卡")
-                            .debug_selector(|| "close-plugin-popover".into())
-                            .size(px(22.))
-                            .text_color(palette.text_secondary)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.dismiss_plugin_popover(cx);
-                            })),
-                    ),
-            )
+            .when(show_header, |card| {
+                card.child(
+                    h_flex()
+                        .debug_selector(|| "plugin-popover-header".into())
+                        .h(px(32.))
+                        .flex_shrink_0()
+                        .gap_1()
+                        .px_2()
+                        .border_b_1()
+                        .border_color(palette.hairline)
+                        .child(
+                            Label::new(title)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_medium(),
+                        )
+                        .child(
+                            icon_button("close-plugin-popover", AppIcon::Close, "关闭浮卡")
+                                .debug_selector(|| "close-plugin-popover".into())
+                                .size(px(22.))
+                                .text_color(palette.text_secondary)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.dismiss_plugin_popover(cx);
+                                })),
+                        ),
+                )
+            })
             .child(super::motion::enter(
                 v_flex()
                     .id(scroll_id.clone())
@@ -1126,6 +1145,7 @@ impl TetherWindow {
             .then(|| {
                 card.render_slot(
                     PluginSlot::MainHeader,
+                    false,
                     workspace.as_deref(),
                     &self.state,
                     &self.thumbnails,
@@ -1297,6 +1317,7 @@ impl TetherWindow {
             card.and_then(|card| {
                 card.render_slot(
                     slot,
+                    fixed,
                     workspace.as_deref(),
                     &self.state,
                     &self.thumbnails,

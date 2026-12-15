@@ -105,7 +105,7 @@ impl HostBridge for AppBridge {
                                 Some(format!("聊天记录 · {GROUP}").as_str())
                             );
                         }
-                        _ => panic!("未预期的弹窗尺寸"),
+                        Some(ModalSize::Sm | ModalSize::Full) | None => panic!("未预期的弹窗尺寸"),
                     }
                 }
                 self.host

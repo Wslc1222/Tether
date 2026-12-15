@@ -1016,6 +1016,7 @@ slots = ["right_panel"]
             card.and_then(|card| {
                 card.render_slot(
                     PluginSlot::RightPanel,
+                    false,
                     workspace.as_deref(),
                     &self.state,
                     &self.thumbnails,
@@ -1300,6 +1301,7 @@ impl PluginCard {
     fn render_slot(
         &mut self,
         slot: PluginSlot,
+        fixed_main: bool,
         markdown_workspace: Option<&std::path::Path>,
         console: &ConsoleState,
         thumbnails: &Rc<RefCell<attachments::ThumbnailCache>>,
@@ -1318,7 +1320,7 @@ impl PluginCard {
             PluginRenderer {
                 plugin: &self.snapshot.manifest.id,
                 slot: Surface::Slot(slot),
-                fixed_main: self.fixed_main(slot),
+                fixed_main,
                 markdown_workspace,
                 file_source: FileSource::Focus,
                 thumbnails,

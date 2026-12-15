@@ -93,6 +93,7 @@ impl TetherWindow {
                 let manifest = &snapshot.manifest;
                 let custom = card.render_slot(
                     PluginSlot::SettingsSection,
+                    false,
                     workspace.as_deref(),
                     &self.state,
                     &self.thumbnails,

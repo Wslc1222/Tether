@@ -12,9 +12,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from git_backend import Change, MAX_PREVIEW_BYTES, Repository, new_lines, save
+from git_backend import Change, MAX_PREVIEW_BYTES, Repository, discover_repositories, new_lines, save
 from main import WorkspaceDiff
-from ui import PANEL, POPOVER, TAB
+from ui import MODAL, PANEL, POPOVER, TAB
 
 
 def walk(node):
@@ -174,7 +174,7 @@ class WorkspaceDiffTests(unittest.TestCase):
             "modified": "modified", "mode": "unified", "grow": True, "revision": 1,
             "read_only": False, "soft_wrap": False, "save_action_id": "diff.save",
             "change_action_id": "diff.change",
-            "payload": {"slot": PANEL, "workspace_id": "one", "doc_id": 1},
+            "payload": {"slot": PANEL, "workspace_id": "one", "repo_id": "", "doc_id": 1},
         })
         self.assertIn("maximize-2", [b["icon"] for b in self.nodes("button")])
         self.event("ui.action", action_id="diff.expand")
@@ -187,7 +187,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("ui.slot_state", slot=TAB, visible=True)
         editor, = self.nodes("diff_editor")
         self.assertEqual(editor["mode"], "split")
-        self.assertEqual(editor["payload"], {"slot": TAB, "workspace_id": "one", "doc_id": 1})
+        self.assertEqual(editor["payload"], {"slot": TAB, "workspace_id": "one", "repo_id": "", "doc_id": 1})
         self.assertTrue(any(b.get("width") == 240 for b in self.nodes("box")))
         self.assertIn("src", [node["value"] for node in self.nodes("text")])
         self.event("ui.action", action_id="diff.search", payload={"value": "NEW"})
@@ -231,10 +231,12 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertEqual(self.nodes("diff_editor")[0]["path"], "new")
 
     def test_process_toggle_and_non_git_empty_state(self):
+        empty = self.base / "empty"
+        empty.mkdir()
         frames = [
             {"event": "host.init", "params": {
                 "protocol_version": 3, "app": {"active_workspace_id": "test"},
-                "snapshot": {"workspaces": [{"id": "test", "path": str(self.base)}]},
+                "snapshot": {"workspaces": [{"id": "test", "path": str(empty)}]},
             }},
             {"id": "focus", "ok": True, "result": {"view": "command", "workspace_id": "test"}},
             {"event": "ui.action", "params": {"source": "header_action", "slot": None, "action_id": "toggle_diff"}},
@@ -256,7 +258,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertEqual(request["method"], "app.get_state")
         self.assertEqual(rendered["params"]["slot"], PANEL)
         self.assertEqual(opened, {"event": "ui.set_right_panel", "params": {"open": True}})
-        self.assertIn("当前工作区不在 Git 仓库中", str(rendered["params"]["root"]))
+        self.assertIn("未检测到 Git 仓库", str(rendered["params"]["root"]))
         self.assertEqual(closed, {"event": "ui.set_right_panel", "params": {"open": False}})
 
     def test_legacy_toggle_uses_host_tab_list_when_local_tab_unknown(self):
@@ -313,7 +315,7 @@ class WorkspaceDiffTests(unittest.TestCase):
             self.assertEqual(self.nodes("diff_editor")[0]["revision"], revision)
             self.assertIn("文件已被外部修改，已阻止覆盖", [n["value"] for n in self.nodes("text")])
             self.assertTrue({"覆盖保存", "放弃草稿并重载"} <= {b["label"] for b in self.nodes("button")})
-            self.event("ui.action", action_id=action)
+            self.event("ui.action", action_id=action, payload=payload)
             mode = "save_ack" if action == "diff.overwrite" else "reset"
             self.assertEqual(self.nodes("diff_editor")[0]["sync_mode"], mode)
             expected = draft if action == "diff.overwrite" else external
@@ -329,7 +331,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         (self.root / "a").write_text("original")
         revision = self.plugin.revision
         self.event("ui.action", action_id="diff.save", payload=self.editor_payload(content="draft"))
-        self.event("ui.action", action_id="diff.reload")
+        self.event("ui.action", action_id="diff.reload", payload=self.editor_payload())
         editor, = self.nodes("diff_editor")
         self.assertEqual((editor["path"], editor["modified"]), ("a", "original"))
         self.assertGreater(editor["revision"], revision)
@@ -342,7 +344,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("ui.action", action_id="diff.save", payload=self.editor_payload(content="recreated"))
         self.assertFalse(file.exists())
         self.assertTrue(self.plugin.dirty)
-        self.event("ui.action", action_id="diff.overwrite")
+        self.event("ui.action", action_id="diff.overwrite", payload=self.editor_payload())
         self.assertEqual(file.read_text(), "recreated")
         self.assertFalse(self.plugin.dirty)
 
@@ -369,7 +371,7 @@ class WorkspaceDiffTests(unittest.TestCase):
             self.assertEqual(current["revision"], editor["revision"])
             self.assertEqual(current["modified"], "modified")
             self.assertTrue(self.plugin.dirty)
-        self.event("ui.action", action_id="diff.select", payload={"path": "src/new"})
+        self.event("ui.action", action_id="diff.select", payload={"repo_id": "", "path": "src/new"})
         self.assertEqual(self.frames[-1]["params"]["message"], "请先按 ⌘S 保存当前文件")
         self.assertEqual(self.plugin.preview.path, "a")
         self.event("app.focus_changed", view="command", workspace_id="two")
@@ -381,7 +383,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.start_plugin()
         (self.root / "   ").write_text("updated")
         self.event("ui.action", action_id="diff.refresh")
-        self.event("ui.action", action_id="diff.select", payload={"path": "   "})
+        self.event("ui.action", action_id="diff.select", payload={"repo_id": "", "path": "   "})
         self.assertFalse(self.nodes("diff_editor"))
         self.assertIn("该文件路径为空白字符，暂不支持预览", [n["value"] for n in self.nodes("text")])
 
@@ -434,7 +436,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertEqual(self.nodes("diff_editor")[0]["sync_mode"], "reset")
         self.event("ui.action", action_id="diff.save", payload=dict(second, content="too late"))
         self.assertEqual(other.read_text(), "workspace two")
-        self.event("ui.action", action_id="diff.select", payload={"path": "new"})
+        self.event("ui.action", action_id="diff.select", payload={"repo_id": "", "path": "new"})
         self.assertGreater(self.editor_payload()["doc_id"], refreshed["doc_id"])
         self.assertEqual(self.nodes("diff_editor")[0]["sync_mode"], "reset")
 
@@ -513,7 +515,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         button, = [n for n in self.nodes("button") if n["action_id"] == "diff.overwrite"]
         self.assertEqual(button["include_input_keys"], ["workspace-diff-editor"])
         self.event("ui.action", action_id=button["action_id"],
-                   payload={"inputs": {"workspace-diff-editor": "live draft"}})
+                   payload={**button["payload"], "inputs": {"workspace-diff-editor": "live draft"}})
         self.assertEqual(file.read_text(), "live draft")
         ack, = self.nodes("diff_editor")
         self.assertEqual(ack["sync_mode"], "save_ack")
@@ -546,13 +548,15 @@ class WorkspaceDiffTests(unittest.TestCase):
         manifest = (Path(__file__).resolve().parents[1] / "plugin.toml").read_text()
         # Python 3.9 不自带 tomllib，完整清单解析与 Schema 校验由 tether-plugins 执行。
         config, header = manifest.split("[[entries.header_actions]]")
-        self.assertIn('slots = ["popover", "right_panel", "command_tab"]', config)
-        self.assertIn('popover_size = "md"', config)
+        self.assertIn('slots = ["popover", "right_panel", "command_tab", "modal"]', config)
+        self.assertIn('popover_size = "lg"', config)
+        self.assertIn('popover_header = false', config)
+        self.assertIn('name = "代码变更"', config)
         self.assertIn('"focus"', config)
         self.assertIn('requires = ["workspace"]', header)
         self.assertIn('mode = "popover"', header)
         self.assertIn('icon = "file-diff"', header)
-        self.assertIn('label = "工作区 Diff"', header)
+        self.assertIn('label = "代码变更"', header)
         self.start_plugin(slot=None)
         self.event("ui.action", source="header_action", slot=POPOVER, action_id="toggle_diff")
         self.assertEqual([f["event"] for f in self.frames], ["ui.render"])
@@ -564,9 +568,19 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertIn(("+2", "success"), values)
         self.assertIn(("−1", "danger"), values)
         self.assertTrue(self.nodes("scroll")[0]["max_height"] > 0)
-        self.assertTrue({"右侧面板", "放大标签"} <= {b["label"] for b in self.nodes("button")})
+        first = self.frames[0]["params"]["root"]["children"][0]
+        self.assertEqual(next(n["value"] for n in walk(first) if n["kind"] == "text"), "测试")
+        buttons = [n for n in walk(first) if n["kind"] == "button"]
+        self.assertEqual(buttons, self.nodes("button"))
+        self.assertEqual([n["icon"] for n in buttons], ["refresh-cw", "panel-right", "maximize-2", "close"])
+        self.assertTrue(all(n["icon_only"] for n in buttons))
+        self.assertTrue(buttons[1]["right_panel_trigger"])
+        self.assertEqual(buttons[2]["tooltip"], "在新标签页打开")
+        self.event("ui.action", action_id=buttons[-1]["action_id"])
+        self.assertEqual(self.frames[-1], {"event": "ui.set_popover", "params": {"open": False}})
+        self.assertFalse(self.plugin.popover_visible)
 
-    def check_group_tab(self, expand_action):
+    def check_group_modal(self, expand_action):
         group = self.base / "group"
         group.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=group, check=True)
@@ -592,8 +606,13 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("ui.action", action_id=expand_action)
         self.event("ui.slot_state", slot=POPOVER, visible=False)
         self.event("ui.slot_state", slot=PANEL, visible=False)
-        self.event("app.focus_changed", view="command", workspace_id="a")
-        self.event("ui.slot_state", slot=TAB, visible=True)
+        self.assertEqual(self.plugin.slot, MODAL)
+        self.assertIn({"event": "ui.set_modal", "params": {
+            "open": True, "title": "代码变更 · group", "size": "full",
+        }}, self.frames)
+        self.event("ui.slot_state", slot=MODAL, visible=True)
+        self.assertTrue(self.nodes("scroll")[0]["grow"])
+        self.assertTrue(self.nodes("diff_editor")[0]["grow"])
         for action in (None, "diff.refresh"):
             if action:
                 self.event("ui.action", action_id=action)
@@ -613,7 +632,9 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("ui.action", action_id="diff.panel")
         self.assertEqual(self.frames[-1]["params"], {"open": True, "role": "inspector"})
         self.assertEqual(self.editor_payload()["workspace_id"], "b")
-        self.event("ui.slot_state", slot=TAB, visible=False)
+        self.assertEqual(self.frames[-2], {"event": "ui.set_modal", "params": {"open": False}})
+        self.assertFalse(any(f.get("event") == "ui.set_command_tab" for f in self.frames))
+        self.event("ui.slot_state", slot=MODAL, visible=False)
         self.event("ui.slot_state", slot=PANEL, visible=True)
         if expand_action == "overview.tab":
             self.event("ui.action", action_id="diff.change", payload=saved)
@@ -625,10 +646,10 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertEqual(self.nodes("diff_editor")[0]["modified"], "command A")
 
     def test_group_inspector_expands_and_saves_in_source_repository(self):
-        self.check_group_tab("diff.expand")
+        self.check_group_modal("diff.expand")
 
     def test_group_overview_expands_and_saves_in_source_repository(self):
-        self.check_group_tab("overview.tab")
+        self.check_group_modal("overview.tab")
 
     def test_bound_tab_rejects_workspace_relocation_and_releases_on_close(self):
         self.start_plugin()
@@ -656,8 +677,8 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("app.changed", app={"active_workspace_id": "one"})
         self.assertEqual(self.plugin.loaded_workspace_id, "two")
         self.assertEqual([item.path for item in self.plugin.changes], ["new"])
-        self.assertIn("临时检视", [b["label"] for b in self.nodes("button")])
-        self.event("ui.action", slot=POPOVER, action_id="overview.select", payload={"path": "new"})
+        self.assertIn("全宽查看", [b["label"] for b in self.nodes("button")])
+        self.event("ui.action", slot=POPOVER, action_id="overview.select", payload={"repo_id": "", "path": "new"})
         self.assertEqual(self.frames[-1], {"event": "ui.set_right_panel",
                                           "params": {"open": True, "role": "inspector"}})
         self.assertEqual(self.editor_payload()["workspace_id"], "two")
@@ -708,7 +729,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.plugin.refresh()
         labels = {n["value"] for n in self.nodes("text")}
         self.assertTrue({"当前工作区无改动", "+0", "−0"} <= labels)
-        self.assertTrue({"右侧面板", "放大标签"} <= {n["label"] for n in self.nodes("button")})
+        self.assertEqual([n["icon"] for n in self.nodes("button")], ["refresh-cw", "close"])
         (self.root / "src/new").write_text("a\nb\nc\n")
         self.event("ui.action", action_id="overview.refresh")
         self.assertIn("+3", [n["value"] for n in self.nodes("text")])
@@ -716,12 +737,12 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertIsNotNone(self.plugin.refresh_at)
         self.plugin.refresh()
         self.assertIn("子目录", [n["value"] for n in self.nodes("text")])
-        self.event("core.workspace_changed", workspaces=[{"id": "two", "path": str(self.base)}])
-        self.assertIn("当前工作区不在 Git 仓库中", [n["value"] for n in self.nodes("text")])
+        self.event("core.workspace_changed", workspaces=[{"id": "two", "path": str(self.base / "missing")}])
+        self.assertIn("未检测到 Git 仓库", [n["value"] for n in self.nodes("text")])
 
     def test_popover_file_prerenders_panel_and_tab_closes_popover(self):
         self.start_plugin(POPOVER)
-        row = next(node for node in self.nodes("box") if node.get("payload") == {"path": "src/new"})
+        row = next(node for node in self.nodes("box") if node.get("payload") == {"repo_id": "", "path": "src/new"})
         self.event("ui.action", slot=POPOVER, action_id=row["action_id"], payload=row["payload"])
         rendered, opened = self.frames[-2:]
         self.assertEqual(rendered["params"]["slot"], PANEL)
@@ -750,10 +771,10 @@ class WorkspaceDiffTests(unittest.TestCase):
             self.assertIn("有未保存草稿", [n["label"] for n in self.nodes("badge")])
             self.assertTrue(self.nodes("dot"))
             self.assertIn("+3", [n["value"] for n in self.nodes("text")])
-            self.event("ui.action", action_id="overview.select", payload={"path": "src/new"})
+            self.event("ui.action", action_id="overview.select", payload={"repo_id": "", "path": "src/new"})
             self.assertEqual(self.frames[-1]["params"]["message"], "请先按 ⌘S 保存当前文件")
             self.assertTrue(self.plugin.popover_visible)
-            self.event("ui.action", action_id=action, payload={"path": "a"})
+            self.event("ui.action", action_id=action, payload={"repo_id": "", "path": "a"})
             self.assertIs(self.plugin.preview, preview)
             self.assertEqual(self.editor_payload()["revision"], before["revision"])
             self.assertEqual(self.editor_payload()["doc_id"], before["doc_id"])
@@ -783,7 +804,7 @@ class WorkspaceDiffTests(unittest.TestCase):
                 self.event("ui.slot_state", slot=POPOVER, visible=True)
                 self.assertIsNone(self.plugin.slot)
                 self.assertTrue(self.plugin.tab_open)
-                self.event("ui.action", slot=POPOVER, action_id=action, payload={"path": "a"})
+                self.event("ui.action", slot=POPOVER, action_id=action, payload={"repo_id": "", "path": "a"})
                 rendered, closed, opened = self.frames[-3:]
                 self.assertEqual(rendered["event"], "ui.render")
                 self.assertEqual(rendered["params"]["slot"], PANEL)
@@ -856,3 +877,258 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("ui.action", action_id="overview.refresh")
         labels = {n["value"] for n in self.nodes("text")}
         self.assertTrue({"src/index.ts", "test/index.ts", "a/lib/view.py", "b/lib/view.py", "new"} <= labels)
+
+    def test_root_repository_and_its_subdirectory_skip_recursion(self):
+        sub = self.root / "src"
+        sub.mkdir()
+        self.git("init", "-q", "src/child")
+        with patch("git_backend.os.walk", side_effect=AssertionError("不应向下扫描")):
+            for workspace in (self.root, sub):
+                groups = discover_repositories(workspace)
+                self.assertEqual(list(groups), [""])
+                self.assertEqual(groups[""].repo.workspace, workspace)
+                self.assertEqual(groups[""].repo.root, self.root)
+
+    def test_recursive_discovery_limits_worktrees_and_order(self):
+        (self.root / "file").write_text("base")
+        self.commit()
+        worktree = self.base / "services/api"
+        self.git("worktree", "add", "--detach", "-q", str(worktree))
+        self.assertTrue((worktree / ".git").is_file())
+        (worktree / "file").write_text("worktree edit")
+        for relative in ("a", "z", "z/inside", "one/two/three/four", "b/c/d/e/f",
+                         ".hidden/sub", "vendor/sub", "node_modules/pkg", "build/app", "Pods/lib"):
+            self.git("init", "-q", str(self.base / relative))
+        (self.base / "z/file").write_text("new")
+        (self.base / "loop").symlink_to(self.base, target_is_directory=True)
+        (self.base / "alias").symlink_to(worktree, target_is_directory=True)
+        groups = discover_repositories(self.base)
+        self.assertEqual(list(groups), ["services/api", "z", "a", "one/two/three/four", "repo"])
+        api = groups["services/api"]
+        self.assertEqual(api.label, "services/api")
+        self.assertEqual(api.repo.preview(api.changes[0]).modified, "worktree edit")
+
+    def start_multi(self):
+        self.start_plugin(slot=None)
+        self.git("init", "-q", str(self.base / "services/api"))
+        self.git("init", "-q", str(self.base / "clean"))
+        (self.base / "services/api/a").write_text("api")
+        self.event("core.workspace_changed", workspaces=[
+            dict(id="one", name="项目", path=str(self.base)),
+        ])
+        self.event("ui.slot_state", slot=POPOVER, visible=True)
+
+    def test_overview_groups_filter_and_direct_selection(self):
+        self.start_multi()
+        headers = [n for n in self.nodes("box") if n.get("action_id") == "overview.toggle"]
+        self.assertEqual([n["payload"]["repo_id"] for n in headers], ["repo", "services/api", "clean"])
+        self.assertEqual([n["children"][0]["name"] for n in headers],
+                         ["chevron-down", "chevron-down", "chevron-right"])
+        self.assertTrue({"2/3 个仓库有改动", "无改动", "+3", "−1"} <=
+                        {n["value"] for n in self.nodes("text")})
+        self.event("ui.action", action_id="overview.toggle", payload=headers[0]["payload"])
+        rows = [n for n in self.nodes("box") if n.get("action_id") == "overview.select"]
+        self.assertEqual([n["payload"] for n in rows], [{"repo_id": "services/api", "path": "a"}])
+        self.event("ui.action", action_id="overview.toggle", payload=headers[2]["payload"])
+        self.assertIn("当前仓库无改动", [n["value"] for n in self.nodes("text")])
+        self.event("ui.action", action_id=rows[0]["action_id"], payload=rows[0]["payload"])
+        self.assertEqual(self.frames[-1]["event"], "ui.set_right_panel")
+        self.assertEqual(self.nodes("diff_editor")[0]["modified"], "api")
+        self.assertIn("项目 / services/api · 尚无提交", [n["value"] for n in self.nodes("text")])
+        self.assertEqual([n["label"] for n in self.nodes("select")[0]["options"]],
+                         ["全部", "repo", "services/api", "clean"])
+        self.event("ui.action", action_id="diff.search", payload={"value": "API"})
+        filtered = [n["payload"] for n in self.nodes("box") if n.get("action_id") == "diff.select"]
+        self.assertEqual(filtered, [rows[0]["payload"]])
+        self.event("ui.action", action_id="diff.search", payload={"value": ""})
+        self.event("ui.action", action_id="diff.filter", payload={"value": "repo"})
+        self.event("ui.action", action_id="diff.expand")
+        self.assertEqual([n["payload"]["repo_id"] for n in self.nodes("box")
+                          if n.get("action_id") == "diff.select"], ["repo", "repo"])
+
+    def test_same_name_drafts_conflicts_and_system_actions_stay_in_repo(self):
+        self.start_multi()
+        self.event("ui.action", action_id="overview.panel")
+        first = self.editor_payload()
+        target = self.base / "services/api/a"
+        self.event("ui.action", action_id="diff.select", payload={"repo_id": "services/api", "path": "a"})
+        second = self.editor_payload()
+        self.assertGreater(second["revision"], first["revision"])
+        self.assertEqual(second["repo_id"], "services/api")
+        for stale in (first, dict(second, repo_id="repo")):
+            self.event("ui.action", action_id="diff.change", payload=dict(stale, dirty=True))
+            self.event("ui.action", action_id="diff.save", payload=dict(stale, content="stale"))
+        self.assertFalse(self.plugin.dirty)
+        self.assertEqual(target.read_text(), "api")
+        self.event("ui.action", action_id="diff.change", payload=dict(second, dirty=True))
+        self.event("ui.action", action_id="diff.select", payload={"repo_id": "repo", "path": "a"})
+        self.assertEqual(self.editor_payload(), second)
+        self.event("ui.action", action_id="diff.expand")
+        for action, event in (("diff.reveal", "app.reveal_in_finder"), ("diff.open", "app.open_path")):
+            button = next(n for n in self.nodes("button") if n["action_id"] == action)
+            self.event("ui.action", action_id=action, payload=button["payload"])
+            self.assertEqual(self.frames[-1], {"event": event, "params": {"path": str(target)}})
+        target.write_text("external")
+        self.event("ui.action", action_id="diff.save", payload=dict(second, content="draft"))
+        self.assertEqual(target.read_text(), "external")
+        self.assertEqual(self.plugin.pending_conflict_content, "draft")
+        self.event("ui.action", action_id="diff.overwrite", payload=dict(second, repo_id="repo"))
+        self.assertEqual(target.read_text(), "external")
+        self.event("ui.action", action_id="diff.overwrite", payload=self.editor_payload())
+        self.assertEqual(target.read_text(), "draft")
+        self.assertEqual((self.root / "a").read_text(), "modified")
+        self.event("ui.action", action_id="diff.change", payload=self.editor_payload(dirty=False))
+        self.event("ui.action", action_id="diff.select", payload={"repo_id": "repo", "path": "a"})
+        self.assertEqual(self.nodes("diff_editor")[0]["modified"], "modified")
+
+    def test_clean_multi_and_missing_repo_hide_navigation(self):
+        self.start_multi()
+        (self.base / "services/api/a").unlink()
+        (self.root / "a").write_text("original")
+        (self.root / "src/new").unlink()
+        self.event("ui.action", action_id="overview.refresh")
+        self.assertIn("3 个仓库均无改动", [n["value"] for n in self.nodes("text")])
+        self.assertEqual([n["icon"] for n in self.nodes("button")], ["refresh-cw", "close"])
+        empty = self.base / "empty"
+        empty.mkdir()
+        self.event("core.workspace_changed", workspaces=[dict(id="one", path=str(empty))])
+        self.assertIn("未检测到 Git 仓库", [n["value"] for n in self.nodes("text")])
+        self.assertEqual([n["icon"] for n in self.nodes("button")], ["refresh-cw", "close"])
+
+    def test_modal_escape_retains_dirty_editor_and_clears_slot(self):
+        self.start_plugin(PANEL)
+        self.event("app.focus_changed", view="plugin:agent-group", workspace_id="one")
+        original = self.editor_payload()
+        self.event("ui.action", action_id="diff.change", payload=dict(original, dirty=True))
+        self.event("ui.action", action_id="diff.expand")
+        self.assertEqual(self.editor_payload(), dict(original, slot=MODAL))
+        self.event("ui.slot_state", slot=PANEL, visible=False)
+        self.event("ui.slot_state", slot=MODAL, visible=True)
+        self.event("ui.slot_state", slot=MODAL, visible=False)
+        self.assertIsNone(self.plugin.slot)
+        self.assertTrue(self.plugin.draft_protected)
+        self.event("ui.slot_state", slot=POPOVER, visible=True)
+        self.event("ui.action", action_id="overview.panel")
+        self.assertEqual(self.editor_payload(), original)
+        self.assertFalse(any(f.get("event") == "ui.set_command_tab" for f in self.frames))
+
+    def test_explicit_expand_rebinds_tab_to_current_focus(self):
+        self.start_plugin(TAB)
+        self.event("ui.slot_state", slot=POPOVER, visible=True)
+        self.event("app.focus_changed", view="command", workspace_id="two")
+        self.event("ui.action", action_id="overview.tab")
+        self.assertEqual(self.plugin.tab_workspace["id"], "two")
+        self.assertEqual(self.editor_payload()["workspace_id"], "two")
+        self.assertEqual(self.nodes("diff_editor")[0]["path"], "new")
+        self.assertEqual(self.frames[-1]["params"]["title"], "Diff · 子目录")
+
+    def test_clean_tree_keeps_hidden_draft_recoverable_through_panel_and_modal(self):
+        self.start_plugin(PANEL)
+        self.event("app.focus_changed", view="plugin:agent-group", workspace_id="one")
+        original = self.editor_payload()
+        self.event("ui.action", action_id="diff.change", payload=dict(original, dirty=True))
+        (self.root / "src/new").unlink()
+        (self.root / "a").write_text("original")
+        for action, slot in (("overview.tab", MODAL), ("overview.panel", PANEL)):
+            self.event("ui.slot_state", slot=self.plugin.slot, visible=False)
+            self.event("ui.slot_state", slot=POPOVER, visible=True)
+            self.assertFalse(self.plugin.changes)
+            self.assertIn("有未保存草稿", [n["label"] for n in self.nodes("badge")])
+            self.assertTrue({"overview.tab", "overview.panel"} <=
+                            {n["action_id"] for n in self.nodes("button")})
+            self.event("ui.action", action_id=action)
+            self.assertEqual(self.plugin.slot, slot)
+            self.assertEqual(self.editor_payload(), dict(original, slot=slot))
+        self.event("ui.action", action_id="diff.save", payload=dict(original, content="recovered"))
+        self.assertEqual((self.root / "a").read_text(), "original")
+        overwrite = next(n for n in self.nodes("button") if n["action_id"] == "diff.overwrite")
+        self.event("ui.action", action_id="diff.overwrite", payload=overwrite["payload"])
+        self.assertEqual((self.root / "a").read_text(), "recovered")
+
+    def test_clean_tree_keeps_editor_access_until_save_ack(self):
+        self.start_plugin()
+        (self.root / "src/new").unlink()
+        self.event("ui.action", action_id="diff.save", payload=self.editor_payload(content="original"))
+        ack = self.editor_payload(dirty=False)
+        self.event("ui.slot_state", slot=PANEL, visible=False)
+        self.event("ui.slot_state", slot=POPOVER, visible=True)
+        self.assertFalse(self.plugin.changes)
+        self.assertTrue({"overview.tab", "overview.panel"} <= {n["action_id"] for n in self.nodes("button")})
+        self.event("ui.action", action_id="diff.change", payload=ack)
+        self.assertEqual([n["action_id"] for n in self.nodes("button")], ["overview.refresh", "overview.close"])
+
+    def test_expand_preserves_pending_workspace_until_clean_ack(self):
+        self.start_plugin()
+        before = self.editor_payload()
+        self.event("ui.action", action_id="diff.change", payload=dict(before, dirty=True))
+        self.event("app.focus_changed", view="command", workspace_id="two")
+        self.event("ui.action", action_id="diff.expand")
+        self.event("ui.slot_state", slot=PANEL, visible=False)
+        self.event("ui.slot_state", slot=TAB, visible=True)
+        self.assertEqual(self.plugin.pending_workspace_id, "two")
+        self.assertEqual(self.editor_payload(), dict(before, slot=TAB))
+        self.event("ui.action", action_id="diff.save", payload=self.editor_payload(content="saved in one"))
+        self.assertEqual((self.root / "a").read_text(), "saved in one")
+        self.assertEqual(self.editor_payload()["workspace_id"], "one")
+        self.event("ui.action", action_id="diff.change", payload=self.editor_payload(dirty=False))
+        self.assertEqual(self.plugin.tab_workspace["id"], "two")
+        self.assertIsNone(self.plugin.pending_workspace_id)
+        self.assertEqual(self.editor_payload()["workspace_id"], "two")
+        self.assertEqual(self.editor_payload()["path"], "new")
+        self.assertEqual(self.frames[-1]["params"]["title"], "Diff · 子目录")
+
+    def test_system_file_actions_reject_moved_and_removed_workspace(self):
+        self.start_multi()
+        self.event("ui.action", action_id="overview.tab")
+        payload = self.editor_payload()
+        self.event("ui.action", action_id="diff.change", payload=dict(payload, dirty=True))
+        for workspaces in ([dict(id="one", path=str(self.root))], []):
+            self.event("core.workspace_changed", workspaces=workspaces)
+            self.frames.clear()
+            for action in ("diff.reveal", "diff.open", "diff.save"):
+                self.event("ui.action", action_id=action, payload=dict(payload, content="blocked"))
+                self.assertEqual(self.frames[-1], {"event": "app.toast", "params": {
+                    "tone": "warning", "message": "原工作区已移除或路径已变更，无法操作当前文件",
+                }})
+            self.assertFalse({"app.reveal_in_finder", "app.open_path"} & {f.get("event") for f in self.frames})
+            self.assertEqual((self.root / "a").read_text(), "modified")
+
+    def test_repository_filter_follows_first_result_and_respects_query(self):
+        self.start_multi()
+        self.event("ui.action", action_id="overview.panel")
+        self.event("ui.action", action_id="diff.filter", payload={"value": "services/api"})
+        self.assertEqual(self.editor_payload()["repo_id"], "services/api")
+        self.assertEqual(self.nodes("diff_editor")[0]["modified"], "api")
+        self.event("ui.action", action_id="diff.search", payload={"value": "NEW"})
+        self.event("ui.action", action_id="diff.filter", payload={"value": "repo"})
+        self.assertEqual(self.editor_payload()["path"], "src/new")
+        self.assertEqual(self.editor_payload()["repo_id"], "repo")
+
+    def test_refresh_replaces_disappeared_file_from_filtered_results(self):
+        self.start_multi()
+        self.event("ui.action", action_id="overview.panel")
+        self.event("ui.action", action_id="diff.filter", payload={"value": "services/api"})
+        self.assertEqual(self.editor_payload()["path"], "a")
+        api = self.base / "services/api"
+        (api / "a").unlink()
+        (api / "b").write_text("not matched")
+        (api / "data").write_text("api data")
+        self.event("ui.action", action_id="diff.search", payload={"value": "data"})
+        self.event("ui.action", action_id="diff.refresh")
+        editor, = self.nodes("diff_editor")
+        self.assertEqual(editor["payload"]["repo_id"], "services/api")
+        self.assertEqual((editor["path"], editor["modified"]), ("data", "api data"))
+
+    def test_repository_filter_warns_when_preserving_preview_or_draft(self):
+        self.start_multi()
+        self.event("ui.action", action_id="overview.tab")
+        original = self.editor_payload()
+        self.event("ui.action", action_id="diff.filter", payload={"value": "clean"})
+        self.assertEqual(self.editor_payload(), original)
+        self.assertIn("当前文件不在筛选结果中，已保留原文件预览", [n["value"] for n in self.nodes("text")])
+        self.event("ui.action", action_id="diff.change", payload=dict(original, dirty=True))
+        self.event("ui.action", action_id="diff.filter", payload={"value": "services/api"})
+        self.assertEqual(self.editor_payload(), original)
+        self.assertIn("当前文件不在筛选结果中，已保留未保存草稿", [n["value"] for n in self.nodes("text")])
+        self.event("ui.action", action_id="diff.filter", payload={"value": ""})
+        self.assertFalse(any("不在筛选结果" in n["value"] for n in self.nodes("text")))

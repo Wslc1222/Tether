@@ -1864,10 +1864,10 @@ impl Render for TetherWindow {
                 .then(|| self.session_list(window, cx).into_any_element()),
         };
         let has_composer = self.composer_id().is_some() && self.runtime.is_some();
-        let (toast, panel_toast) = if showing_web {
-            (None, None)
-        } else if overlay_panel.is_some() {
-            // 覆盖面板延迟绘制，提示也要在同一层级排到面板之后。
+        let modal = self.plugin_modal(window, cx);
+        let (toast, overlay_toast) = if modal.is_some() || (!showing_web && overlay_panel.is_some())
+        {
+            // 弹窗和遮罩的优先级为 1，提示应在它们之上，仍低于模型选择器和确认框。
             let toast = self.toast_element(false, window, cx).map(|toast| {
                 deferred(
                     div()
@@ -1877,9 +1877,11 @@ impl Render for TetherWindow {
                         .occlude()
                         .child(toast),
                 )
-                .with_priority(1)
+                .with_priority(if modal.is_some() { 3 } else { 1 })
             });
             (None, toast)
+        } else if showing_web {
+            (None, None)
         } else {
             (
                 (!has_composer)
@@ -1888,7 +1890,6 @@ impl Render for TetherWindow {
                 None,
             )
         };
-        let modal = self.plugin_modal(window, cx);
         let dialog = self
             .plugin_dialog(window, cx)
             .map(|dialog| deferred(dialog).with_priority(5));
@@ -2011,7 +2012,7 @@ impl Render for TetherWindow {
             )
             .children(docked_panel)
             .children(overlay_panel)
-            .children(panel_toast)
+            .children(overlay_toast)
             .children(overlay_popover)
             .children(modal)
             .children(dialog);

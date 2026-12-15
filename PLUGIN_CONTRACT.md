@@ -100,7 +100,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 | RPC 与参数 | 行为和结果 |
 | --- | --- |
-| `plugins.list({})` | 返回 `{plugins:[PluginRemoteSummary]}`。摘要包含 `id, name, version, description, icon, enabled, state, error_message, has_entry, slots, entries, webview, view_context, right_panel_width, popover_size, rail_badge, header_badges, status_items, session_tags`。状态为 `stopped / running / crashed`。不含启动命令、日志、设置值或密钥。 |
+| `plugins.list({})` | 返回 `{plugins:[PluginRemoteSummary]}`。摘要包含 `id, name, version, description, icon, enabled, state, error_message, has_entry, slots, entries, webview, view_context, right_panel_width, popover_size, popover_header, rail_badge, header_badges, status_items, session_tags`。状态为 `stopped / running / crashed`。不含启动命令、日志、设置值或密钥。 |
 | `plugins.get_views({plugin_id,slots?,ensure_started?})` | 返回 `{plugin_id,views,rail_badge,header_badges,status_items}`，views 按槽位名映射到 UiNode。省略 slots 取全部，ensure_started 默认 false，启用时按需启动已启用的插件。启动后首帧可通过事件异步到达。 |
 | `plugins.set_slot_visible({plugin_id,slot,visible,surface_id?})` | 仅接受目标声明的槽位。显示时按需启动已启用的插件，返回 `{visible,merged_visible}`。 |
 | `plugins.dispatch_action({plugin_id,action_id,payload?,source?,slot?,surface_id?})` | 与桌面一样投递 ui.action。source 默认 slot，payload 默认 null。返回 `{ok:true}`。 |
@@ -305,6 +305,8 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 顶栏图标打开对应浮卡页，再次点击同一入口可关闭。宿主不提供浮卡翻页，插件可自行组织内部内容。允许停靠的业务浮卡和右侧面板互斥。切换视图后按新视图的业务焦点和可用空间重新判断。
 
+清单顶层 `popover_header` 默认为 `true`。设为 `false` 后，悬浮和停靠浮卡都隐藏宿主标题、关闭按钮及分隔线，顶栏入口仍以 `header_actions.label` 显示提示。插件应在内容区提供关闭入口，调用 `ui.set_popover({open:false})`。
+
 声明 `popover` 的插件可调用 `ui.set_popover({open, action_id?})`。传 `open: true` 打开或保留指定浮卡，省略 `action_id` 时使用清单中第一个 `mode = "popover"` 动作。传 `open: false` 仅关闭调用方的浮卡。`app.dismiss_popover({})` 保留相同的关闭行为。未声明槽位返回 `forbidden`，指定的动作须为调用方清单中 `mode = "popover"` 的项，否则返回 `invalid_params`。入口不符合当前视图或业务焦点、插件已停用时返回 `unavailable`。
 
 打开或切换浮卡的 `button` 和带 `action_id` 的 `box` 可声明 `popover_trigger: true`（默认 `false`）。点击这些控件时，悬浮卡片保留当前状态，宿主照常派发 `ui.action`，插件可调用 `ui.set_popover` 控制开关或切页。禁用的按钮和省略 `action_id` 的 `box` 按普通外部区域处理。
@@ -312,7 +314,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 输入区 `StatusItem` 的 `action_id` 匹配本插件浮卡动作时，宿主切换对应浮卡并派发 `ui.action`。自定义动作的胶囊可设置 `popover_trigger: true`（默认 `false`），使点击保留浮卡当前状态。此时宿主派发 `source: "status_item"`、`slot: null` 的 `ui.action`，插件可读取 `app.get_state` 后调用 `ui.set_popover` 控制开关或切页。省略 `action_id` 的状态项按普通外部区域处理。
 
 - `ui.render({slot,root})` 替换已声明槽位的整棵树。`ui.render_patch({slot,key,node})` 替换首次匹配的子树，替换节点必须带相同的 key。找不到节点时返回 `not_found`。
-- 声明 `modal` 的插件可调用 `ui.set_modal({open,title?,size?})`。打开时关闭浮卡，并在窗口中央展示调用方的 `modal` 槽位。窗口同一时间展示一个插件弹窗。`sm`、`md`、`lg` 的目标宽度分别为 420、540、680px，随窗口缩小，最大高度为视口的 82%，内容可滚动。默认尺寸为 `md`，标题缺省或为空白时取插件名。未声明槽位返回 `forbidden`。传 `open: false` 只关闭调用方的弹窗。
+- 声明 `modal` 的插件可调用 `ui.set_modal({open,title?,size?})`。打开时关闭浮卡，并在窗口中央展示调用方的 `modal` 槽位。窗口同一时间展示一个插件弹窗。`sm`、`md`、`lg` 的目标宽度分别为 420、540、680px，随窗口缩小，最大高度为视口的 82%，内容可滚动。`full` 弹窗宽度为视口的 90%（上限 1360px），高度为视口的 88%。内容区采用固定布局，插件可用 `grow: true` 的容器、`scroll` 和 `diff_editor` 分配剩余高度并独立滚动。点击遮罩、关闭按钮或按 Esc 关闭后，插件收到 `ui.slot_state({slot:"modal",visible:false})`。默认尺寸为 `md`，标题缺省或为空白时取插件名。未声明槽位返回 `forbidden`。传 `open: false` 只关闭调用方的弹窗。
 - 关闭按钮、遮罩、Escape、视图切换和插件停止、重启或禁用都会关闭弹窗。弹窗可见性变化会发送 `ui.slot_state`。弹窗内的下拉层可先关闭，`ui.show_dialog` 可叠在弹窗上方并优先响应 Escape。
 - 45 个原语使用蛇形 `kind`。布局包括 `box`（通用弹性容器，支持 `direction`、`surface`、`padding`、`gap`、`radius`、`border`、`accent_bar`、`align`、`justify`、`grow`、`fit_content`、宽高与点击）、`row`、`column`、`grid`、`scroll`、`chat_timeline`、`collapsible`、`list`、`card`、`section`、`tabs`、`tab_strip`、`context_actions`、`divider`、`spacer`（支持 `size = "flex"`）。内容包括 `text`、`badge`、`dot`、`icon`、`alert`、`avatar`、`spinner`、`skeleton`、`kbd`、`link`、`stat`、`progress`、`key_value`、`markdown`、`image`、`code`、`table`、`log_list`、`empty_state`、`chat_message`。交互包括 `button`（支持 `primary`/`secondary`/`success`/`warning`/`info`/`danger`/`ghost`、`icon`、`size`、`full_width`）、`checkbox`、`input`、`textarea`、`diff_editor`、`chat_composer`、`select`、`switch`、`segmented`、`model_picker`。
 - `context_actions` 是仅接受可选 `key` 的叶子节点。开启 `entries.rail.context_actions` 后，桌面宿主在 `main_header` 中首个实际渲染的该节点处内联显示匹配业务上下文的外部工具。未声明或尚未渲染该节点时，工具仍追加到顶栏末尾。无可用工具、重复占位、其他槽位或使用独立顶栏的宿主（如 Android）会忽略该节点，不占容器间距。

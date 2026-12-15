@@ -128,6 +128,10 @@ impl TetherWindow {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<Div> {
+        // 弹窗打开时由窗口统一绘制提示，不在 WebView 顶栏重复显示。
+        if compact && self.open_overlays.contains("plugin-modal") {
+            return None;
+        }
         let toast = self.toast.as_ref()?;
         let palette = Palette::current(cx);
         let (icon, color) = match toast.kind {

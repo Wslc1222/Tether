@@ -62,6 +62,7 @@ async fn remote_summary_reports_background_view_context_and_invalidation() {
         root,
         "owner",
         r#"
+popover_header=false
 slots=["main_view"]
 [entries.rail]
 icon="blocks"
@@ -101,6 +102,7 @@ context_actions=true
             .find(|p| p["id"] == "owner")
             .unwrap();
         assert_eq!(summary["view_context"], expected);
+        assert_eq!(summary["popover_header"], false);
         let event = events(&reply, "plugins.changed")
             .find(|e| e["plugin_id"] == "owner" && e["change"] == change)
             .unwrap();

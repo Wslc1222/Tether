@@ -610,6 +610,12 @@ fn plugin_slots_are_synced_in_both_schemas_and_contract() {
 
 #[test]
 fn remote_surface_methods_and_events_match_schema_and_contract() {
+    for field in ["popover_size", "popover_header"] {
+        assert!(MANIFEST_SCHEMA_SRC.contains(field));
+        assert!(PROTOCOL_SCHEMA_SRC.contains(field));
+        assert!(PLUGIN_CONTRACT_DOC.contains(field));
+        assert!(include_str!("../../../mobile/PROTOCOL.md").contains(field));
+    }
     let remote = include_str!("../src/host/remote.rs");
     let surfaces = include_str!("../src/host/remote/surface.rs");
     let names: BTreeSet<_> = [remote, surfaces, PLUGIN_PROCESS_SRC]

@@ -34,6 +34,7 @@ pub enum ModalSize {
     #[default]
     Md,
     Lg,
+    Full,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

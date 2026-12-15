@@ -219,3 +219,43 @@ class Repository:
             return Preview(path, warning="非 UTF-8 文件，无法预览", read_only=True, disk_sha256=digest)
         except (ValueError, OSError) as error:
             return Preview(path, warning=str(error), read_only=True, disk_sha256=digest)
+
+
+@dataclass(frozen=True)
+class RepoGroup:
+    repo_id: str
+    label: str
+    repo: Repository
+    changes: list[Change]
+
+
+SKIP_DIRS = {
+    "node_modules", "venv", "target", "dist", "build", "__pycache__", "vendor",
+    "Pods", "DerivedData",
+}
+
+
+def discover_repositories(workspace: Path) -> dict[str, RepoGroup]:
+    workspace = workspace.resolve()
+    root = Repository.discover(workspace)
+    if root:
+        return {"": RepoGroup("", workspace.name, root, root.changes())}
+
+    groups = []
+    for directory, dirs, files in os.walk(workspace, followlinks=False):
+        current = Path(directory)
+        relative = current.relative_to(workspace)
+        if ".git" in dirs or ".git" in files:
+            dirs.clear()
+            if (current / ".git").is_symlink():
+                continue
+            repo = Repository.discover(current)
+            if repo and repo.root == current:
+                repo_id = str(relative)
+                groups.append(RepoGroup(repo_id, repo_id, repo, repo.changes()))
+        elif len(relative.parts) >= 4:
+            dirs.clear()
+        else:
+            dirs[:] = [name for name in dirs if not name.startswith(".") and name not in SKIP_DIRS]
+    groups.sort(key=lambda group: (not group.changes, group.repo_id))
+    return {group.repo_id: group for group in groups}

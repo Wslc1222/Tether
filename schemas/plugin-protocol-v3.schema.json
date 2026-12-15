@@ -506,7 +506,7 @@
             "properties": {
               "open": {"type": "boolean"},
               "title": {"type": ["string", "null"]},
-              "size": {"enum": ["sm", "md", "lg", null], "default": "md"}
+              "size": {"enum": ["sm", "md", "lg", "full", null], "default": "md"}
             },
             "additionalProperties": false,
             "required": ["open"]
@@ -2134,6 +2134,7 @@
         "webview": {"anyOf": [{"type": "object", "properties": {"entry": {"type": "string"}, "slots": {"type": "array", "uniqueItems": true, "items": {"enum": ["main_view", "command_tab", "right_panel"]}}}, "required": ["entry"], "additionalProperties": false}, {"type": "null"}]},
         "view_context": {"anyOf": [{"$ref": "#/$defs/FocusContext"}, {"type": "null"}]},
         "right_panel_width": {"type": ["integer", "null"]},
+        "popover_header": {"type": "boolean", "default": true},
         "popover_size": {"enum": ["sm", "md", "lg"]},
         "rail_badge": {"anyOf": [{"$ref": "#/$defs/RemoteBadge"}, {"type": "null"}]},
         "header_badges": {"type": "object", "additionalProperties": {"$ref": "#/$defs/RemoteBadge"}},
@@ -3319,7 +3320,7 @@
           "properties": {
             "plugin_id": {"type": "string"},
             "title": {"type": "string"},
-            "size": {"enum": ["sm", "md", "lg"]}
+            "size": {"enum": ["sm", "md", "lg", "full"]}
           },
           "required": ["plugin_id", "title", "size"],
           "additionalProperties": false

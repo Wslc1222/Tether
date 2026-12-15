@@ -1,18 +1,19 @@
 protocol_version = 3
 id = "workspace-diff"
-name = "工作区 Diff"
+name = "代码变更"
 version = "1.0.0"
 entry = "python3 -B main.py"
 description = "查看当前工作区相对 HEAD 的文件变更，直接编辑并用 ⌘S 保存。"
 icon = "file-diff"
 subscribe = ["workspaces", "sessions", "focus"]
-slots = ["popover", "right_panel", "command_tab"]
-popover_size = "md"
+slots = ["popover", "right_panel", "command_tab", "modal"]
+popover_size = "lg"
+popover_header = false
 right_panel_width = 480
 
 [[entries.header_actions]]
 id = "toggle_diff"
 requires = ["workspace"]
 icon = "file-diff"
-label = "工作区 Diff"
+label = "代码变更"
 mode = "popover"
