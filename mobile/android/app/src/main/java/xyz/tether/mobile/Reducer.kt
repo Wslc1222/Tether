@@ -302,6 +302,7 @@ object SessionReducer {
                     timeline = current.timeline?.takeUnless { it.sessionId in removedSessions },
                 )
             }
+            is PermissionModeUpdated -> current.copy(permissionMode = event.mode)
             is ApprovalUpdated -> current.copy(
                 approvals = if (event.approval == null) current.approvals - event.sessionId
                 else current.approvals + (event.sessionId to event.approval),

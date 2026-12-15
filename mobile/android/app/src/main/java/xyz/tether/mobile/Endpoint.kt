@@ -3,6 +3,7 @@ package xyz.tether.mobile
 import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
+import android.util.Log
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -711,7 +712,9 @@ class RelayMacEndpoint(
     }
 
     override suspend fun getPermissionMode(expectedHostKey: String?): PermissionMode = withContext(Dispatchers.Main.immediate) {
-        val mode = WireJson.decodeFromJsonElement<PermissionMode>(rpc("core.get_permission_mode", expectedHostKey))
+        val value = rpc("core.get_permission_mode", expectedHostKey)
+        // 裸枚举没有字段默认值，按权限事件的格式解码以兼容未知模式。
+        val mode = WireJson.decodeFromJsonElement<PermissionModeUpdated>(buildJsonObject { put("mode", value) }).mode
         _state.value = _state.value.copy(sessionState = _state.value.sessionState.copy(permissionMode = mode))
         mode
     }
@@ -720,7 +723,7 @@ class RelayMacEndpoint(
         val value = rpc("core.set_permission_mode", expectedHostKey, buildJsonObject {
             put("mode", WireJson.encodeToJsonElement(mode))
         })
-        val applied = WireJson.decodeFromJsonElement<PermissionMode>(value.jsonObject.getValue("mode"))
+        val applied = WireJson.decodeFromJsonElement<PermissionModeUpdated>(value).mode
         _state.value = _state.value.copy(sessionState = _state.value.sessionState.copy(permissionMode = applied))
     }
 
@@ -862,7 +865,8 @@ private class RelaySocket(client: OkHttpClient, request: Request) {
             }
             val frame = try {
                 WireJson.decodeFromString<RelayFrame>(text)
-            } catch (_: IllegalArgumentException) {
+            } catch (error: IllegalArgumentException) {
+                Log.w("RelaySocket", "中继帧解码失败 (${error.javaClass.simpleName})")
                 frames.close(IOException("中继返回了无法识别的协议帧"))
                 webSocket.cancel()
                 return

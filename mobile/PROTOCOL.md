@@ -170,6 +170,8 @@ tether://pair?relay=wss%3A%2F%2Frelay.example.com&host_id=mac-xxxx&code=A7K9P2&n
 若请求中的 `stream_id` 与当前实例不同，`missed_events` 返回空数组，客户端以当前 `snapshot`、`stream_id` 和 `latest_seq` 重建状态。`since_seq` 为 0 或超出 Mac 插件环形缓冲范围时也需从快照重建。其余情况按序重放 `missed_events`。
 已有缓存的客户端在 `stream_id` 相同且 `since_seq == latest_seq == 0` 时，可保留本地缓存与分页状态。
 
+`snapshot.permission_mode` 表示 Mac 的全局默认执行权限，可选值为 `cli_default`（跟随 CLI 原生）、`read_only`（只读）、`auto_execute`（自动执行）和 `full_access`（完全访问）。Android 收到未知模式或 null 时按 `cli_default` 显示，不回写主机。
+
 `snapshot_mode` 可选，支持 `"full"`（默认）和 `"compact"`。`full` 包含完整会话及用量。`compact` 包含全部运行中、待审批或待回答的会话，并为默认展开的工作区补齐至多 5 条会话，按下文的会话列表顺序选取。默认展开的工作区包括含运行中或待处理会话的全部工作区，以及按最近活动取前 2 个工作区。活动时间相同时按工作区 ID 升序选取。运行中或待处理会话达到 5 条后不再补入历史会话，超过 5 条时仍保留全部运行中或待处理会话。其余工作区的历史从 `mobile.list_sessions` 拉取。快照中的会话内联 `usage`，`compact` 的 `usages` 只含本次返回的会话。工作区、分组、执行器、账号、大脑及其状态、待审批、待回答与权限模式在两种模式下均完整下发。
 
 两种模式都汇总所有会话。`session_total` 是全局总数，`workspace_session_totals` 按工作区 ID 给出总数，`workspace_activity` 按工作区 ID 给出 `{pending, running, latest_updated_at_ms}`。同时待审批和待回答的会话在 `pending` 内只计一次。运行中且待处理的会话同时计入 `pending` 和 `running`。活动时间取会话的 `created_at_ms`、`updated_at_ms`、`last_attention_at_ms` 中的最大值，无会话时为 0。
@@ -246,7 +248,9 @@ Mac 插件为可重放事件分配连续递增的正整数 `seq`，转发给全�
   "data": { ...原样透传 Tether v3 宿主事件 params... }
 }
 ```
-涵盖事件名：`core.session_updated`、`core.session_deleted`、`core.session_event`、`core.usage_updated`、`core.account_updated`、`core.runners_updated`、`core.workspace_changed`、`core.queue_updated`、`core.question_updated`、`core.approval_updated`、`brains.status_changed`。
+涵盖事件名：`core.session_updated`、`core.session_deleted`、`core.session_event`、`core.usage_updated`、`core.account_updated`、`core.runners_updated`、`core.workspace_changed`、`core.queue_updated`、`core.question_updated`、`core.approval_updated`、`core.permission_mode_updated`、`brains.status_changed`。
+
+全局默认权限改变时，`core.permission_mode_updated` 的 `data` 形如 `{"mode":"full_access"}`。桥接和手机同步更新默认权限。该事件参与重放，不改变 `list_revision`。
 
 桥接在上述会推进列表版本的五类事件之后立即推送 `mobile.summary_updated`。它使用同一事件序列，占用紧随原事件的 `seq`，并可随 `auth.ok.missed_events` 一起重放。
 

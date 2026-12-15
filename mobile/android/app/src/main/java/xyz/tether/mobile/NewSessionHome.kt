@@ -206,6 +206,7 @@ internal fun NewSessionHome(
                                     PermissionMode.CliDefault -> "跟随 CLI"
                                     PermissionMode.ReadOnly -> "只读"
                                     PermissionMode.AutoExecute -> "自动执行"
+                                    PermissionMode.FullAccess -> "完全访问"
                                 },
                                 Modifier.clip(CircleShape).background(if (selected) palette.accentSoft else palette.insetBg)
                                     .border(1.dp, if (selected) palette.accent else palette.hairline, CircleShape)

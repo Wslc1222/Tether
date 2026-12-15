@@ -146,6 +146,7 @@ impl Snapshot {
             }
             "core.question_updated" => Some("core.list_pending_questions"),
             "core.approval_updated" => Some("core.list_pending_approvals"),
+            "core.permission_mode_updated" => Some("core.get_permission_mode"),
             "plugins.changed" => Some("plugins.list"),
             "brains.status_changed" => Some("brains.list"),
             _ => None,
@@ -267,6 +268,11 @@ impl Snapshot {
                     {
                         session["usage"] = usage.clone();
                     }
+                }
+            }
+            "core.permission_mode_updated" => {
+                if let Some(mode) = params["mode"].as_str() {
+                    self.permission_mode = mode.into();
                 }
             }
             "core.account_updated" => {
@@ -821,6 +827,27 @@ mod tests {
         ] {
             assert!(serde_json::from_value::<SessionListParams>(json!({"offset":offset})).is_err());
         }
+    }
+
+    #[test]
+    fn permission_change_survives_a_stale_snapshot_query() {
+        let mut snapshot = Snapshot::default();
+        let event = "core.permission_mode_updated";
+        let update = json!({"mode":"full_access"});
+        assert!(!snapshot.apply_event(event, &update));
+        assert_eq!(
+            snapshot.value(SnapshotMode::Compact)["permission_mode"],
+            "full_access"
+        );
+
+        let query = Snapshot::affected_query(event).unwrap();
+        assert_eq!(query, "core.get_permission_mode");
+        snapshot.apply_query(query, json!("read_only"));
+        snapshot.replay_query_event(event, &update);
+        assert_eq!(
+            snapshot.value(SnapshotMode::Full)["permission_mode"],
+            "full_access"
+        );
     }
 
     #[test]

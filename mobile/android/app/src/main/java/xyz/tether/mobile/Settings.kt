@@ -127,6 +127,7 @@ internal fun SettingsScreen(
                                         PermissionMode.CliDefault -> "跟随 CLI 原生"
                                         PermissionMode.ReadOnly -> "只读"
                                         PermissionMode.AutoExecute -> "自动执行"
+                                        PermissionMode.FullAccess -> "完全访问"
                                     },
                                 )
                             },

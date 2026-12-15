@@ -25,6 +25,7 @@ enum class PermissionMode {
     @SerialName("cli_default") CliDefault,
     @SerialName("read_only") ReadOnly,
     @SerialName("auto_execute") AutoExecute,
+    @SerialName("full_access") FullAccess,
 }
 
 @Serializable
@@ -157,7 +158,7 @@ data class BrainDescriptor(val id: String, @SerialName("display_name") val displ
 data class BrainStatus(
     @SerialName("brain_id") val brainId: String,
     @SerialName("display_name") val displayName: String,
-    val state: BrainConnectionState,
+    val state: BrainConnectionState = BrainConnectionState.Disconnected,
     val detail: String? = null,
 )
 
@@ -340,6 +341,9 @@ internal data class WorkspaceChanged(
     val workspaces: List<Workspace>,
     @SerialName("workspace_groups") val workspaceGroups: List<WorkspaceGroup> = emptyList(),
 ) : EventPayload
+
+@Serializable
+data class PermissionModeUpdated(val mode: PermissionMode = PermissionMode.CliDefault) : EventPayload
 
 @Serializable
 data class ApprovalUpdated(@SerialName("session_id") val sessionId: String, val approval: PendingApproval? = null) : EventPayload

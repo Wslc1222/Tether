@@ -15,7 +15,10 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonTransformingSerializer
 import kotlinx.serialization.json.jsonObject
 
-val WireJson = Json { ignoreUnknownKeys = true }
+val WireJson = Json {
+    ignoreUnknownKeys = true
+    coerceInputValues = true
+}
 
 class PairingRequest private constructor(
     val relay: String,
@@ -215,6 +218,7 @@ sealed interface AppFrame {
                 "core.account_updated" -> deserializeData<AccountUpdated>()
                 "core.runners_updated" -> deserializeData<RunnersUpdated>()
                 "core.workspace_changed" -> deserializeData<WorkspaceChanged>()
+                "core.permission_mode_updated" -> deserializeData<PermissionModeUpdated>()
                 "core.approval_updated" -> deserializeData<ApprovalUpdated>()
                 "core.question_updated" -> deserializeData<QuestionUpdated>()
                 "brains.status_changed" -> deserializeData<BrainStatusChanged>()

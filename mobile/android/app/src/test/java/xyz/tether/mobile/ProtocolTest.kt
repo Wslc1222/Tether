@@ -7,6 +7,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -40,6 +41,37 @@ class ProtocolTest {
         ) as AppFrame.Ok
         assertEquals("bridge-a", auth.streamId)
         assertEquals(0L, auth.latestSeq)
+    }
+
+    @Test
+    fun relayAuthAcceptsFullAccessAndFallsBackForUnknownSnapshotValues() {
+        fun snapshot(mode: String): Snapshot {
+            val frame = WireJson.decodeFromString<RelayFrame>(
+                """
+                {"type":"relay.forward","payload":{
+                  "type":"auth.ok","host_info":{"host_id":"mac-dev","host_name":"Mac"},"latest_seq":0,
+                  "snapshot":{"permission_mode":$mode,"sessions":null,
+                    "brain_statuses":[{"brain_id":"mobile","display_name":"手机","state":"future_state"}]}
+                }}
+                """.trimIndent(),
+            ) as RelayFrame.Forward
+            return (frame.payload as AppFrame.Ok).snapshot
+        }
+
+        assertEquals("\"full_access\"", WireJson.encodeToString(PermissionMode.FullAccess))
+        assertEquals(PermissionMode.FullAccess, snapshot("\"full_access\"").permissionMode)
+        val future = snapshot("\"future_mode\"")
+        assertEquals(PermissionMode.CliDefault, future.permissionMode)
+        assertEquals(BrainConnectionState.Disconnected, future.brainStatuses.single().state)
+        assertTrue(future.sessions.isEmpty())
+        assertEquals(PermissionMode.CliDefault, snapshot("null").permissionMode)
+    }
+
+    @Test
+    fun unknownRelayFrameStillFailsDecoding() {
+        assertThrows(IllegalArgumentException::class.java) {
+            WireJson.decodeFromString<RelayFrame>("""{"type":"relay.unknown"}""")
+        }
     }
 
     @Test

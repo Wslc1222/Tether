@@ -18,6 +18,19 @@ class SessionReducerTest {
     private val stream = "bridge-a"
 
     @Test
+    fun permissionEventsUpdateTheGlobalModeAndAdvanceTheCursor() {
+        val frame = WireJson.decodeFromString<AppFrame>(
+            """{"type":"event","seq":1,"event":"core.permission_mode_updated","data":{"mode":"full_access"}}""",
+        ) as AppFrame.Event
+        val updated = SessionReducer.apply(SessionState(), frame)
+        assertEquals(PermissionMode.FullAccess, updated.permissionMode)
+        assertEquals(1L, updated.latestSeq)
+
+        val future = frame.copy(seq = 2, data = JsonObject(mapOf("mode" to JsonPrimitive("future_mode"))))
+        assertEquals(PermissionMode.CliDefault, SessionReducer.apply(updated, future).permissionMode)
+    }
+
+    @Test
     fun snapshotAndReplayApplyInSequenceAndCountDistinctPendingSessions() {
         val approval = PendingApproval("a1", first.id, "r1", "审批")
         val question = PendingUserQuestion("q1", first.id, "r1", questions = emptyList())
