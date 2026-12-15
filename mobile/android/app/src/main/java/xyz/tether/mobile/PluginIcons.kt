@@ -94,7 +94,14 @@ private val pluginIcons = buildMap<String, Lazy<ImageVector>> {
     register("lock-keyhole", "M7 10V7A5 5 0 0 1 17 7V10M6 10H18Q20 10 20 12V20Q20 22 18 22H6Q4 22 4 20V12Q4 10 6 10ZM12 15V17")
     register("square-terminal", panel + "M7 8L11 12L7 16M13 16H17")
     register("cable", "M5 2V5M9 2V5M3 5H11V7A4 4 0 0 1 3 7ZM7 11V18A3 3 0 0 0 10 21H11M15 22V19M19 22V19M13 19H21V17A4 4 0 0 0 13 17ZM17 13V6A3 3 0 0 0 14 3")
-    register("bot", "M12 8V4H8M6 8H18A2 2 0 0 1 20 10V18A2 2 0 0 1 18 20H6A2 2 0 0 1 4 18V10A2 2 0 0 1 6 8ZM2 14H4M20 14H22M15 13V15M9 13V15", "brain")
+    register(
+        "bot",
+        "M12 6.5V2.5H8" +
+            "M6 6.5H18A2.5 2.5 0 0 1 20.5 9V18.5A2.5 2.5 0 0 1 18 21H6" +
+            "A2.5 2.5 0 0 1 3.5 18.5V9A2.5 2.5 0 0 1 6 6.5Z" +
+            "M2 13.75H3.5M20.5 13.75H22M9 12.25V15.25M15 12.25V15.25",
+        "brain",
+    )
     register("locate-fixed", "M20 12A8 8 0 1 1 4 12A8 8 0 1 1 20 12ZM12 2V5M12 19V22M2 12H5M19 12H22M14 12A2 2 0 1 1 10 12A2 2 0 1 1 14 12Z")
     register("dot", "M13 12A1 1 0 1 1 11 12A1 1 0 1 1 13 12Z")
 }
