@@ -324,9 +324,15 @@ fn composer_controls_fit_and_switch_runner_at_minimum_window_width(cx: &mut Test
         let workspace = visual.debug_bounds("工作区").unwrap();
         let capsule = visual.debug_bounds("model-picker").unwrap();
         let send = visual.debug_bounds("composer-action").unwrap();
-        assert!(workspace.left() >= card.left());
-        assert!(workspace.right() <= capsule.left());
-        assert!(capsule.right() <= send.left());
+        let attach = visual.debug_bounds("attach-images").unwrap();
+        let permission = visual.debug_bounds("全局权限").unwrap();
+        assert!(attach.left() >= card.left() && attach.right() < capsule.left());
+        assert!(capsule.right() <= permission.left());
+        assert!(permission.right() <= workspace.left());
+        assert!(workspace.right() <= send.left());
+        assert_eq!(send.size, size(px(30.), px(30.)));
+        assert!(card.size.height >= px(98.));
+        assert!(visual.debug_bounds("header-workspace").is_none());
         assert!(send.right() <= card.right(), "{send:?} 超出 {card:?}");
     }
 

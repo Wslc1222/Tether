@@ -799,7 +799,7 @@ impl TetherWindow {
             .child(Label::new(shown_title).w_full().truncate());
         let indicator = session_indicator(session, pending_question, pending_approval);
         let show_actions = *hovered.read(cx) || menu_open;
-        let show_bot = Self::has_bot_source(session);
+        let show_bot = show_actions && Self::has_bot_source(session);
         let actions = show_actions.then(|| self.session_actions(session, menu_open, cx));
         let located = self.located_session.as_deref() == Some(&session.id);
         let select_session = || {
@@ -930,7 +930,7 @@ impl TetherWindow {
                 }
             }))
             .child(select)
-            .when(indicator_dot.is_some() || show_actions || show_bot, |row| {
+            .when(indicator_dot.is_some() || show_actions, |row| {
                 row.child(
                     h_flex()
                         .flex_shrink_0()
@@ -942,23 +942,7 @@ impl TetherWindow {
                                 h_flex()
                                     .id("bot-badge")
                                     .debug_selector(|| format!("session-bot-badge:{id}"))
-                                    .px_1()
-                                    .rounded(px(4.))
-                                    .max_w(px(54.))
-                                    .bg(palette.bot_accent.opacity(0.07))
-                                    .child(
-                                        Label::new(match &session.origin {
-                                            SessionOrigin::Bot { bot_id } => self
-                                                .bridge
-                                                .display_name(bot_id)
-                                                .unwrap_or(bot_id)
-                                                .to_owned(),
-                                            SessionOrigin::Local => "Bot".to_owned(),
-                                        })
-                                        .text_size(px(10.5))
-                                        .text_color(palette.bot_accent)
-                                        .truncate(),
-                                    )
+                                    .child(Self::bot_badge_icon(px(13.), cx))
                                     .on_click(select_session()),
                             )
                         })
@@ -1283,7 +1267,7 @@ impl TetherWindow {
                     TextareaState::new(window, cx)
                         .auto_grow(1, 5)
                         .submit_on_enter(true)
-                        .placeholder("输入消息…")
+                        .placeholder("继续对话，或输入 / 查看命令")
                 });
                 let focus = input.read(cx).focus_handle(cx);
                 cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
@@ -1416,9 +1400,6 @@ impl TetherWindow {
                     self.state.runner_display_name(&session.runner_id)
                 )
             };
-            let permission = super::settings::permission_label(
-                session.permission_mode.unwrap_or(self.permission_mode),
-            );
             let (status, dot) = match session_indicator(
                 session,
                 row.pending_question.is_some(),
@@ -1436,10 +1417,7 @@ impl TetherWindow {
             Tab {
                 id: &session.id,
                 label: &session.title,
-                tooltip: format!(
-                    "{} · {workspace} · {source} · {permission}{status}",
-                    session.title
-                ),
+                tooltip: format!("{} · {workspace} · {source}{status}", session.title),
                 icon: None,
                 dot,
                 badge: None,
@@ -1825,7 +1803,7 @@ impl TetherWindow {
             ]
         });
         let send = quiet_button(
-            send,
+            send.size(px(30.)).rounded_full(),
             "composer-action-hover",
             if can_send {
                 (palette.accent, palette.accent_foreground)
@@ -1837,13 +1815,16 @@ impl TetherWindow {
         );
         let attach = icon_button(
             "attach-images",
-            AppIcon::Image,
+            AppIcon::Paperclip,
             if supports_images {
                 "添加图片"
             } else {
                 "当前执行器不支持图片"
             },
         )
+        .size(px(24.))
+        .text_color(palette.text_secondary)
+        .debug_selector(|| "attach-images".into())
         .disabled(!supports_images)
         .on_click(cx.listener(|view, _, window, cx| view.choose_images(window, cx)));
         let thumbnails = (!images.is_empty()).then(|| {
@@ -2069,6 +2050,7 @@ impl TetherWindow {
                                 window,
                                 cx,
                             )
+                            .pb(px(9.))
                             .capture_action(cx.listener(|view, action: &Enter, window, cx| {
                                 if !action.secondary && !action.shift {
                                     view.slash_action(SlashAction::Accept, window, cx);
@@ -2114,7 +2096,12 @@ impl TetherWindow {
                             })
                             .children(thumbnails)
                             .child(
+                                // Textarea 自带内边距，文字左缘与下方工具对齐。
                                 composer::editor_field()
+                                    .px(px(6.))
+                                    .pt(px(6.))
+                                    .pb(px(8.))
+                                    .min_h(px(59.))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|view, _, window, cx| {
@@ -2123,36 +2110,53 @@ impl TetherWindow {
                                     )
                                     .child(composer::editor(input)),
                             )
-                            .child(composer::toolbar(
-                                h_flex()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(attach.flex_shrink_0())
-                                    .children(
-                                        session
-                                            .is_none()
-                                            .then(|| self.composer_workspace(id, cx))
-                                            .flatten(),
-                                    ),
-                                h_flex()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(self.composer_options(id, session, runner, window, cx))
-                                    .children(extra_actions.into_iter().flatten())
-                                    .child(
-                                        send.flex_shrink_0()
-                                            .debug_selector(|| "composer-action".into()),
-                                    ),
-                            )),
+                            .child(
+                                composer::toolbar(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(8.))
+                                        .child(attach.flex_shrink_0())
+                                        .child(
+                                            div()
+                                                .w(px(1.))
+                                                .h(px(14.))
+                                                .flex_shrink_0()
+                                                .bg(palette.hairline),
+                                        )
+                                        .child(
+                                            self.composer_options(id, session, runner, window, cx),
+                                        )
+                                        .child(self.composer_permission(id, session, cx))
+                                        .children(
+                                            session
+                                                .is_none()
+                                                .then(|| self.composer_workspace(id, cx))
+                                                .flatten(),
+                                        ),
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .children(extra_actions.into_iter().flatten())
+                                        .child(
+                                            send.flex_shrink_0()
+                                                .debug_selector(|| "composer-action".into()),
+                                        ),
+                                )
+                                .px(px(14.)),
+                            ),
                         )
                         .children(self.slash_popup(window, cx)),
-                    footer: self.composer_footer(cx).map(IntoElement::into_any_element),
+                    footer: self
+                        .composer_footer(window, cx)
+                        .map(IntoElement::into_any_element),
                 }
                 .render(
                     SharedString::from(format!("composer-dock:{id}")),
                     window,
                     cx,
                 )
+                .pb(px(13.))
                 .children(toast.map(|toast| {
                     div()
                         .absolute()

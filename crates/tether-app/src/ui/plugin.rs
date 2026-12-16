@@ -101,6 +101,8 @@ pub(super) struct PluginsState {
     pending: Option<PluginOperation>,
     pub(super) popover: Option<PluginPopoverState>,
     last_popover: HashMap<View, (String, String)>,
+    popover_dismissed_views: HashSet<View>,
+    popover_was_dockable: Option<bool>,
     pub(super) popover_triggers: OverlayTriggers,
 }
 

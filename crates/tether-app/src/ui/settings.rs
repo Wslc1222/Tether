@@ -63,6 +63,13 @@ impl SettingsSection {
     }
 }
 
+pub(super) const PERMISSION_MODES: [PermissionMode; 4] = [
+    PermissionMode::CliDefault,
+    PermissionMode::ReadOnly,
+    PermissionMode::AutoExecute,
+    PermissionMode::FullAccess,
+];
+
 impl TetherWindow {
     pub(super) fn select_settings_section(
         &mut self,
@@ -272,16 +279,18 @@ impl TetherWindow {
         }
     }
 
+    pub(super) fn set_global_permission(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
+        if let Some(runtime) = &self.runtime {
+            runtime.set_permission_mode(mode);
+        }
+        self.apply_permission_mode(mode);
+        cx.notify();
+    }
+
     fn permission_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let slider = super::motion::SegmentSlider::new("permissions", true, window, cx);
-        let segments = [
-            PermissionMode::CliDefault,
-            PermissionMode::ReadOnly,
-            PermissionMode::AutoExecute,
-            PermissionMode::FullAccess,
-        ]
-        .map(|mode| {
+        let segments = PERMISSION_MODES.map(|mode| {
             let label = permission_label(mode);
             let selected = mode == self.permission_mode;
             let id = serialize_permission_mode(mode);
@@ -290,11 +299,7 @@ impl TetherWindow {
                     .label(label)
                     .accessibility_label(label)
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        if let Some(runtime) = &view.runtime {
-                            runtime.set_permission_mode(mode);
-                        }
-                        view.apply_permission_mode(mode);
-                        cx.notify();
+                        view.set_global_permission(mode, cx);
                     })),
                 SharedString::from(format!("permission-mode-{id}")),
                 selected,

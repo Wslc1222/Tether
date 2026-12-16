@@ -1624,45 +1624,11 @@ impl TetherWindow {
             .flex_shrink_0()
             .border_b_1()
             .border_color(palette.hairline)
-            .children(
-                session
-                    .and_then(|row| {
-                        self.state
-                            .workspaces
-                            .iter()
-                            .find(|w| w.id == row.session.workspace_id)
-                    })
-                    .or_else(|| self.draft_workspace())
-                    .map(|workspace| {
-                        h_flex()
-                            .debug_selector(|| "header-workspace".into())
-                            .min_w_0()
-                            .max_w(px(124.))
-                            .gap_1()
-                            .px_2()
-                            .h(px(22.))
-                            .rounded_full()
-                            .bg(palette.surface_bg)
-                            .text_color(palette.text_secondary)
-                            .child(Icon::new(AppIcon::FolderOpen).size(px(13.)).flex_shrink_0())
-                            .child(Label::new(workspace.name.clone()).text_xs().truncate())
-                    }),
-            )
             .child(self.session_tab(window, cx))
             .children(
                 session
                     .filter(|row| Self::has_bot_source(&row.session))
                     .map(|row| self.session_metadata(&row.session, cx)),
-            )
-            .children(
-                session
-                    .map(|row| row.session.permission_mode.unwrap_or(self.permission_mode))
-                    .or_else(|| self.session_draft.as_ref().map(|_| self.permission_mode))
-                    .map(|mode| {
-                        pill(settings::permission_label(mode), cx)
-                            .bg(palette.selected_bg())
-                            .debug_selector(|| "session-permission".into())
-                    }),
             )
             .children(session.and_then(|row| {
                 let entries = self.plugin_menu_entries(false);

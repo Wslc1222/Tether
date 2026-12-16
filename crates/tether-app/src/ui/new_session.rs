@@ -6,7 +6,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         label::Label,
         menu::{DropdownMenu, PopupMenuItem},
-        ActiveTheme, Disableable, Icon,
+        ActiveTheme, Icon,
     },
     prelude::FluentBuilder as _,
     *,
@@ -16,7 +16,13 @@ use uuid::Uuid;
 
 use crate::icons::AppIcon;
 
-use super::{model_picker::ModelPicker, palette::Palette, toast::ToastKind, TetherWindow, View};
+use super::{
+    model_picker::ModelPicker,
+    palette::{Palette, RADIUS_CONTROL},
+    settings::{permission_label, PERMISSION_MODES},
+    toast::ToastKind,
+    TetherWindow, View,
+};
 
 #[cfg(test)]
 use super::model_picker::thinking_label;
@@ -421,17 +427,63 @@ impl TetherWindow {
         Some(composer_choice(
             id,
             "工作区",
-            workspace.name.clone().into(),
+            (workspace.id.clone(), workspace.name.clone().into()),
             None,
-            Some(&workspace.id),
             choices,
-            false,
             |view, value, cx| {
                 view.activate_workspace_draft(value, cx);
                 cx.notify();
             },
             cx,
         ))
+    }
+
+    pub(super) fn composer_permission(
+        &self,
+        id: &str,
+        session: Option<&Session>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let palette = Palette::current(cx);
+        let lock = Icon::new(AppIcon::LockKeyhole)
+            .size(px(13.))
+            .flex_shrink_0()
+            .text_color(palette.text_secondary);
+        if let Some(mode) = session.and_then(|row| row.permission_mode) {
+            let title = permission_label(mode);
+            let tip = format!("当前会话单独设置为「{title}」，不随全局权限变化");
+            return h_flex()
+                .id("session-permission")
+                .debug_selector(|| "session-permission".into())
+                .h(px(28.))
+                .gap_1()
+                .px_2()
+                .rounded(RADIUS_CONTROL)
+                .bg(palette.soft_bg)
+                .text_color(palette.text_secondary)
+                .flex_shrink_0()
+                .child(lock)
+                .child(Label::new(title).text_size(px(12.)))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .into_any_element();
+        }
+        composer_choice(
+            id,
+            "全局权限",
+            (
+                self.permission_mode,
+                permission_label(self.permission_mode).into(),
+            ),
+            Some(lock.into_any_element()),
+            PERMISSION_MODES
+                .into_iter()
+                .map(|mode| (mode, permission_label(mode).into()))
+                .collect(),
+            TetherWindow::set_global_permission,
+            cx,
+        )
     }
 
     pub(super) fn composer_options(
@@ -533,32 +585,29 @@ pub(super) fn missing_composer_requirement(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-fn composer_choice(
+fn composer_choice<T: Clone + PartialEq + 'static>(
     id: &str,
     label: &'static str,
-    title: SharedString,
+    (selected, title): (T, SharedString),
     icon: Option<AnyElement>,
-    selected: Option<&str>,
-    options: Vec<(String, SharedString)>,
-    disabled: bool,
-    update: impl Fn(&mut TetherWindow, String, &mut Context<TetherWindow>) + 'static,
+    options: Vec<(T, SharedString)>,
+    update: impl Fn(&mut TetherWindow, T, &mut Context<TetherWindow>) + 'static,
     cx: &Context<TetherWindow>,
 ) -> AnyElement {
-    let disabled = disabled || options.is_empty();
     let title_with_label = format!("{label}，{title}");
-    let color = Palette::current(cx).text_secondary;
-    let color = if disabled { color.opacity(0.55) } else { color };
+    let palette = Palette::current(cx);
+    let color = palette.text_secondary;
     let trigger = Button::new(label)
         .debug_selector(|| label.into())
         .ghost()
         .h(px(28.))
         .w_full()
         .min_w_0()
-        .px_1()
+        .px_2()
+        .rounded(RADIUS_CONTROL)
+        .bg(palette.soft_bg)
         .accessibility_label(title_with_label.clone())
         .tooltip(title_with_label)
-        .disabled(disabled)
         .child(
             h_flex()
                 .min_w_0()
@@ -571,20 +620,14 @@ fn composer_choice(
                         .text_size(px(12.))
                         .text_color(color),
                 )
-                .when(!disabled, |this| {
-                    this.child(
-                        Icon::new(AppIcon::ChevronDown)
-                            .size(px(11.))
-                            .text_color(color)
-                            .flex_shrink_0(),
-                    )
-                }),
+                .child(
+                    Icon::new(AppIcon::ChevronDown)
+                        .size(px(11.))
+                        .text_color(color)
+                        .flex_shrink_0(),
+                ),
         );
-    let control = v_flex().min_w(px(28.)).max_w(px(140.));
-    if disabled {
-        return control.child(trigger).into_any_element();
-    }
-    let selected = selected.map(str::to_owned);
+    let control = v_flex().min_w(px(48.)).max_w(px(140.));
     let id = id.to_owned();
     let view = cx.weak_entity();
     let overlay_view = view.clone();
@@ -608,7 +651,7 @@ fn composer_choice(
                     options.iter().fold(
                         menu.min_w(px(160.)).scrollable(true),
                         |menu, (value, label)| {
-                            let checked = selected.as_ref() == Some(value);
+                            let checked = &selected == value;
                             let value = value.clone();
                             let view = view.clone();
                             let id = id.clone();

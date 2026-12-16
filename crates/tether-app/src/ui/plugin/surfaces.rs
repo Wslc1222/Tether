@@ -108,6 +108,26 @@ impl TetherWindow {
         action.placement == HeaderActionPlacement::System
     }
 
+    fn automatic_popovers(&self) -> impl Iterator<Item = (&String, &HeaderActionSpec)> {
+        self.plugins
+            .cards
+            .iter()
+            .filter(|(_, card)| card.popover_available())
+            .flat_map(move |(plugin, card)| {
+                card.snapshot
+                    .manifest
+                    .entries
+                    .header_actions
+                    .iter()
+                    .filter(move |action| {
+                        action.mode == HeaderActionMode::Popover
+                            && !Self::overlay_only(action)
+                            && self.context_action_allowed(card, action)
+                    })
+                    .map(move |action| (plugin, action))
+            })
+    }
+
     // 新槽位独占同一网页，其他声明式槽位和后台标签保留。
     pub(in crate::ui) fn select_webview_slot(
         &mut self,
@@ -323,7 +343,11 @@ impl TetherWindow {
         })
     }
 
-    pub(in crate::ui) fn composer_footer(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+    pub(in crate::ui) fn composer_footer(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
         let palette = Palette::current(cx);
         let items: Vec<_> =
             self.plugins
@@ -424,13 +448,46 @@ impl TetherWindow {
                     })
                 })
                 .collect();
-        (!items.is_empty()).then(|| {
+        let mut available = window.viewport_size().width - self.left_chrome_width();
+        if self.plugin_panel_visible(window) {
+            available -= self.right_panel_width(window);
+        } else if let Some(card) = self
+            .plugins
+            .popover
+            .as_ref()
+            .filter(|p| p.docked)
+            .and_then(|p| self.plugins.cards.get(&p.plugin_id))
+        {
+            available -= card.popover_width() + px(12.);
+        }
+        let show_hint = available >= px(640.);
+        (show_hint || !items.is_empty()).then(|| {
             crate::ui::chat::composer::footer()
                 .id("composer-footer")
                 .debug_selector(|| "composer-footer".into())
-                .gap_1p5()
-                .overflow_x_scroll()
-                .children(items)
+                .h(px(22.))
+                .mt(px(10.))
+                .gap_2()
+                .child(
+                    h_flex()
+                        .id("composer-status-items")
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1p5()
+                        .overflow_x_scroll()
+                        .children(items),
+                )
+                .when(show_hint, |footer| {
+                    footer.child(
+                        div()
+                            .debug_selector(|| "composer-send-hint".into())
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(palette.text_secondary)
+                            .pr(px(14.))
+                            .child("Enter 发送消息"),
+                    )
+                })
         })
     }
 
@@ -522,6 +579,7 @@ impl TetherWindow {
         if !transient {
             self.plugins.inspector = None;
             self.set_plugin_panel_open(false, cx);
+            self.plugins.popover_dismissed_views.remove(&self.view);
             self.plugins
                 .last_popover
                 .insert(self.view.clone(), (plugin.into(), action_id.into()));
@@ -543,7 +601,9 @@ impl TetherWindow {
             if transient {
                 return true;
             }
-            self.plugins.last_popover.remove(&self.view);
+            self.plugins
+                .popover_dismissed_views
+                .insert(self.view.clone());
             return true;
         }
         false
@@ -871,34 +931,57 @@ impl TetherWindow {
         }) {
             self.close_plugin_popover(cx);
         }
-        if panel_visible
+        let viewport_width = window.viewport_size().width;
+        let left_chrome = self.left_chrome_width();
+        let cards = &self.plugins.cards;
+        let can_dock = |plugin: &String| {
+            viewport_width
+                >= Self::popover_docking_threshold(left_chrome, cards[plugin].popover_width())
+        };
+        let dockable = {
+            let mut actions = self.automatic_popovers().peekable();
+            if actions.peek().is_some() {
+                actions.any(|(plugin, _)| can_dock(plugin))
+            } else {
+                viewport_width
+                    >= Self::popover_docking_threshold(
+                        px(RAIL_WIDTH + SIDEBAR_WIDTH),
+                        px(DEFAULT_POPOVER_WIDTH),
+                    )
+            }
+        };
+        if self.plugins.popover_was_dockable.replace(dockable) == Some(false) && dockable {
+            self.plugins.popover_dismissed_views.clear();
+        }
+        if !dockable
             || self.plugins.popover.is_some()
+            || self.plugins.popover_dismissed_views.contains(&self.view)
+            || panel_visible
             || self.plugins.dialog.is_some()
             || self.plugins.modal.is_some()
         {
             return;
         }
-        let Some((plugin, action)) = self.plugins.last_popover.get(&self.view) else {
-            return;
-        };
-        let Some(card) = self.plugins.cards.get(plugin) else {
-            return;
-        };
-        if card.popover_available()
-            && self.popover_can_dock(window, card.popover_width())
-            && card
-                .snapshot
-                .manifest
-                .entries
-                .header_actions
-                .iter()
-                .any(|item| {
-                    item.id == *action
-                        && item.mode == HeaderActionMode::Popover
-                        && self.context_action_allowed(card, item)
-                })
-        {
-            self.activate_plugin_header_action(&plugin.clone(), &action.clone(), true, window, cx);
+
+        let remembered = self.plugins.last_popover.get(&self.view);
+        // 同优先级保留插件 ID 和清单顺序。首次进入主视图先展示它自己的私有浮卡。
+        let preferred = self
+            .automatic_popovers()
+            .filter(|(plugin, _)| can_dock(plugin))
+            .min_by_key(|(plugin, action)| {
+                if remembered.is_some_and(|(id, key)| id == *plugin && key == &action.id) {
+                    0
+                } else if matches!(&self.view, View::Plugin(owner) if owner == *plugin)
+                    && action.requires.is_empty()
+                {
+                    1
+                } else {
+                    2
+                }
+            });
+        if let Some((plugin, action)) = preferred {
+            let (plugin, action) = (plugin.clone(), action.id.clone());
+            self.activate_plugin_header_action(&plugin, &action, true, window, cx);
         }
     }
 

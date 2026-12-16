@@ -527,7 +527,7 @@ fn completed_failed_and_new_control_requests_promote_sessions_in_each_sort_mode(
 }
 
 #[gpui_kit::test]
-fn session_badges_keep_the_bot_to_runner_chain_in_the_header_and_keep_sidebar_source_visible(
+fn session_badges_keep_the_bot_to_runner_chain_in_the_header_and_reveal_sidebar_source_on_hover(
     cx: &mut TestAppContext,
 ) {
     let store = SqliteStore::open_in_memory().unwrap();
@@ -592,7 +592,9 @@ fn session_badges_keep_the_bot_to_runner_chain_in_the_header_and_keep_sidebar_so
     let (icons, title, metadata_width) = bounds(&mut visual);
     assert_eq!(icons.size.width, px(13.5));
     assert_eq!(metadata_width, None);
-    assert!(visual.debug_bounds("session-permission").is_some());
+    assert!(visual.debug_bounds("session-permission").is_none());
+    let toolbar = visual.debug_bounds("composer-toolbar").unwrap();
+    assert!(toolbar.contains(&visual.debug_bounds("全局权限").unwrap().center()));
     handle
         .update(&mut visual, |view, _, cx| {
             view.state.active_mut().unwrap().session.permission_mode =
@@ -601,7 +603,8 @@ fn session_badges_keep_the_bot_to_runner_chain_in_the_header_and_keep_sidebar_so
         })
         .unwrap();
     assert_eq!(bounds(&mut visual).2, None);
-    assert!(visual.debug_bounds("session-permission").is_some());
+    assert!(visual.debug_bounds("全局权限").is_none());
+    assert!(toolbar.contains(&visual.debug_bounds("session-permission").unwrap().center()));
     visual.update(|window, _| {
         assert!(texts(window)
             .iter()
@@ -635,8 +638,8 @@ fn session_badges_keep_the_bot_to_runner_chain_in_the_header_and_keep_sidebar_so
         .unwrap();
     let (bot_icons, bot_title, metadata_width) = bounds(&mut visual);
     assert_eq!(bot_icons, icons);
-    assert_eq!(bot_title.left(), title.left());
-    assert!(visual.debug_bounds(sidebar_bot).is_some());
+    assert_eq!(bot_title, title);
+    assert!(visual.debug_bounds(sidebar_bot).is_none());
     assert!(visual.debug_bounds("session-source-arrow").is_some());
     assert!(visual.debug_bounds("session-permission").is_some());
     let bot_width = metadata_width.unwrap();
@@ -647,7 +650,7 @@ fn session_badges_keep_the_bot_to_runner_chain_in_the_header_and_keep_sidebar_so
     assert_eq!(hovered_title.left(), title.left());
     assert_eq!(bot.center().y, hovered_title.center().y);
     assert!(bot.left() > hovered_title.right());
-    assert!(bot.size.width <= px(54.));
+    assert_eq!(bot.size.width, px(13.));
     assert!(hovered_title.size.width < bot_title.size.width);
     visual.simulate_mouse_down(
         hovered_title.center(),
@@ -664,7 +667,7 @@ fn session_badges_keep_the_bot_to_runner_chain_in_the_header_and_keep_sidebar_so
     assert!(visual.debug_bounds(sidebar_bot).is_some());
     visual.simulate_keystrokes("escape");
     bounds(&mut visual);
-    assert!(visual.debug_bounds(sidebar_bot).is_some());
+    assert!(visual.debug_bounds(sidebar_bot).is_none());
 
     handle
         .update(&mut visual, |view, _, cx| {

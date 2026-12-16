@@ -715,6 +715,44 @@ fn settings_anchors_align_cards_and_permissions_sync_both_ways(cx: &mut TestAppC
         })
         .unwrap();
 
+    // 底部菜单与设置页共用全局权限；选完后继续在原草稿中输入。
+    let dir = tempfile::tempdir().unwrap();
+    runtime
+        .add_workspace(dir.path(), tether_core::AccessMode::ReadOnly)
+        .unwrap();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.state = crate::state::ConsoleState::load(&runtime).unwrap();
+            view.begin_session(window, cx);
+        })
+        .unwrap();
+    draw(&mut visual);
+    visual.simulate_input("草稿");
+    let trigger = visual.debug_bounds("全局权限").unwrap();
+    visual.simulate_click(trigger.center(), Default::default());
+    draw(&mut visual);
+    let read_only = visual.update(|window, _| {
+        snapshots(window)
+            .into_iter()
+            .find(|item| item.visible() && item.label() == Some("只读"))
+            .unwrap()
+            .bounds()
+    });
+    visual.simulate_click(read_only.center(), Default::default());
+    visual.run_until_parked();
+    draw(&mut visual);
+    visual.simulate_input("续写");
+    assert_eq!(runtime.permission_mode(), PermissionMode::ReadOnly);
+    handle
+        .read_with(&visual, |view, cx| {
+            assert_eq!(view.permission_mode, PermissionMode::ReadOnly);
+            assert_eq!(
+                view.drafts[view.composer_id().unwrap()].read(cx).value(),
+                "草稿续写"
+            );
+        })
+        .unwrap();
+
     #[cfg(target_os = "macos")]
     // SAFETY: 将测试前的属性列表值写回原键。
     unsafe {

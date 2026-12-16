@@ -76,6 +76,7 @@ declare_icons!(
         FileDiff,
         Maximize2,
         PanelRight,
+        Paperclip,
         Columns2,
         Rows2,
         Gauge,

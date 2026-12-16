@@ -1360,6 +1360,7 @@ label = "打开"
     let footer = visual.debug_bounds("composer-footer").unwrap();
     let composer = visual.debug_bounds("composer").unwrap();
     assert!(footer.top() >= composer.bottom());
+    assert!(visual.debug_bounds("composer-send-hint").is_none());
     assert_eq!(footer.size.height, px(22.));
     assert!(visual.debug_bounds("plugin-panel-header").is_some());
 
@@ -1486,7 +1487,10 @@ label = "打开"
         .unwrap();
     assert!(!overlay(&mut visual));
     draw(&mut visual);
-    assert!(visual.debug_bounds("composer-footer").is_none());
+    assert!(visual
+        .debug_bounds("plugin-status-item:sample:context")
+        .is_none());
+    assert!(visual.debug_bounds("composer-send-hint").is_some());
     assert!(visual
         .debug_bounds("plugin-header-action:sample:open")
         .is_none());
@@ -1585,9 +1589,6 @@ for line in sys.stdin:
     let threshold = px(crate::ui::RAIL_WIDTH + crate::ui::SIDEBAR_WIDTH + 288. + 12. + 640.);
     let handle = start_panel_fixture(cx, directory.path(), View::Command, threshold);
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    wait_for_plugin_element(&mut visual, "plugin-header-action:first:activity");
-    assert!(visual.debug_bounds("plugin-popover").is_none());
-    click(&mut visual, "plugin-header-action:first:activity");
     wait_for_plugin_text(&mut visual, "activity / header_action / popover / 1");
 
     let first = "plugin-header-action:first:activity";
@@ -1632,8 +1633,6 @@ for line in sys.stdin:
     resize(&mut visual, threshold - px(1.));
     closed(&mut visual);
     resize(&mut visual, threshold);
-    closed(&mut visual);
-    click(&mut visual, first);
     wait_for_plugin_text(&mut visual, "activity / header_action / popover / 2");
     assert_eq!(
         visual
@@ -1988,8 +1987,7 @@ for line in sys.stdin:
     let threshold = px(crate::ui::RAIL_WIDTH + crate::ui::SIDEBAR_WIDTH + 288. + 12. + 640.);
     let handle = start_panel_fixture(cx, directory.path(), View::Command, threshold);
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    wait_for_plugin_element(&mut visual, "plugin-header-action:command-card:detail");
-    assert!(visual.debug_bounds("plugin-popover").is_none());
+    wait_for_plugin_text(&mut visual, "summary");
     let navigate = |visual: &mut VisualTestContext, destination| {
         handle
             .update(visual, |view, window, cx| {
@@ -2043,9 +2041,6 @@ for line in sys.stdin:
     click(&mut visual, "plugin-header-action:command-card:detail");
     navigate(&mut visual, own_view());
     wait_for_plugin_text(&mut visual, "浮卡容器");
-    assert_eq!(active(&mut visual), None);
-    set_popover(&mut visual, "plugin-card", "summary").unwrap();
-    draw(&mut visual);
     assert_active(&mut visual, "plugin-card", "summary", true);
     let assert_dock_alignment = |visual: &mut VisualTestContext, has_header| {
         let dock = visual.debug_bounds("plugin-popover").unwrap();
@@ -2095,17 +2090,14 @@ for line in sys.stdin:
     resize(&mut visual, threshold);
     assert_eq!(active(&mut visual), None);
     navigate(&mut visual, own_view());
-    assert_eq!(active(&mut visual), None);
+    assert_active(&mut visual, "plugin-card", "detail", true);
 
     for (plugin, has_header) in [("default-header", true), ("hidden-header", false)] {
         navigate(&mut visual, View::Plugin(plugin.into()));
-        assert_eq!(active(&mut visual), None);
-        set_popover(&mut visual, plugin, "summary").unwrap();
-        draw(&mut visual);
         assert_active(&mut visual, plugin, "summary", true);
         assert_dock_alignment(&mut visual, has_header);
     }
-    // 恢复该视图显式打开的私有浮卡。
+    // command-card 排在 default-header 之前，首屏仍应优先私有浮卡。
     navigate(&mut visual, View::Plugin("default-header".into()));
     assert_active(&mut visual, "default-header", "summary", true);
     click(&mut visual, "plugin-header-action:command-card:summary");
@@ -5787,6 +5779,9 @@ for line in sys.stdin:
     wait_for_plugin_element(&mut visual, "question-input:1");
     wait_for_plugin_text(&mut visual, "补充问题");
     click_label(&mut visual, "切换查看");
+    // 标题在初始帧已出现过，等待本次异步补丁实际挂载审批按钮后再切回问答。
+    wait_for_plugin_element(&mut visual, "approval-option:0");
+    assert!(visual.debug_bounds("question-input:1").is_none());
     wait_for_plugin_text(&mut visual, "允许写入？");
     click_label(&mut visual, "切换查看");
     wait_for_plugin_element(&mut visual, "question-input:1");
@@ -7831,9 +7826,7 @@ fn context_popovers_dock_while_system_popovers_and_inspectors_preserve_owner_dra
         .unwrap();
     let header = visual.debug_bounds("plugin-main-header").unwrap();
     assert!(header.contains(&visual.debug_bounds(summary).unwrap().center()));
-    assert!(state(&mut visual)["popover"].is_null());
-    click(&mut visual, summary);
-    draw(&mut visual);
+    // 本视图没有私有浮卡，唯一满足条件的业务浮卡自动停靠。
     let assert_summary = |visual: &mut VisualTestContext, mode: &str| {
         let popover = &state(visual)["popover"];
         assert_eq!(popover["plugin_id"], "helper");
@@ -8010,7 +8003,11 @@ fn context_popovers_dock_while_system_popovers_and_inspectors_preserve_owner_dra
             .debug_bounds("plugin-header-action:helper:status")
             .is_none());
         assert!(visual.debug_bounds("plugin-right-panel").is_none());
-        assert!(visual.debug_bounds("plugin-popover").is_none());
+        if matches!(view, View::Plugin(_)) {
+            assert_summary(&mut visual, "docked");
+        } else {
+            assert!(visual.debug_bounds("plugin-popover").is_none());
+        }
     }
     let tab = |visual: &mut VisualTestContext, params| {
         plugin_call(handle, visual, "helper", "ui.set_command_tab", params)
