@@ -125,6 +125,10 @@ fn main() {
                 bundled_preview_renders_workspace_files_in_webkit,
             ),
             (
+                "visible_plugin_textarea_accepts_click_then_returns_focus",
+                plugin_webview::tests::visible_plugin_textarea_accepts_click_then_returns_focus,
+            ),
+            (
                 "preview_reparents_without_reload_and_streams_ranges",
                 plugin_webview::tests::preview_reparents_without_reload_and_streams_ranges,
             ),

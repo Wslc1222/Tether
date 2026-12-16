@@ -18,6 +18,8 @@ fn plugin_icon_resolves_bundled_rail_icons() {
         ("panel-right", AppIcon::PanelRight),
         ("columns-2", AppIcon::Columns2),
         ("rows-2", AppIcon::Rows2),
+        ("wrap-text", AppIcon::WrapText),
+        ("text-wrap", AppIcon::WrapText),
         ("messages-square", AppIcon::MessagesSquare),
         ("smartphone", AppIcon::Smartphone),
         ("square-kanban", AppIcon::SquareKanban),
@@ -132,6 +134,9 @@ use tokio::sync::oneshot;
 use super::{settings::SettingsInput, PluginCatalog, PluginWorker, TetherWindow};
 use crate::{plugin_worker::AppCall, state::ConsoleState, ui::View};
 
+const TEST_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0i0AAAAASUVORK5CYII=";
+
 fn draw(visual: &mut VisualTestContext) {
     visual.update(|window, cx| window.draw(cx).clear(cx));
 }
@@ -202,6 +207,19 @@ fn start_panel_fixture(
         view.attach_plugins(startup, window, cx);
         view
     })
+}
+
+fn wait_for_plugin_element(visual: &mut VisualTestContext, selector: &'static str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        visual.run_until_parked();
+        draw(visual);
+        if visual.debug_bounds(selector).is_some() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "等待插件控件 {selector} 超时");
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn wait_for_plugin_text(visual: &mut VisualTestContext, label: &str) {
@@ -1567,6 +1585,9 @@ for line in sys.stdin:
     let threshold = px(crate::ui::RAIL_WIDTH + crate::ui::SIDEBAR_WIDTH + 288. + 12. + 640.);
     let handle = start_panel_fixture(cx, directory.path(), View::Command, threshold);
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    wait_for_plugin_element(&mut visual, "plugin-header-action:first:activity");
+    assert!(visual.debug_bounds("plugin-popover").is_none());
+    click(&mut visual, "plugin-header-action:first:activity");
     wait_for_plugin_text(&mut visual, "activity / header_action / popover / 1");
 
     let first = "plugin-header-action:first:activity";
@@ -1611,6 +1632,8 @@ for line in sys.stdin:
     resize(&mut visual, threshold - px(1.));
     closed(&mut visual);
     resize(&mut visual, threshold);
+    closed(&mut visual);
+    click(&mut visual, first);
     wait_for_plugin_text(&mut visual, "activity / header_action / popover / 2");
     assert_eq!(
         visual
@@ -1965,7 +1988,8 @@ for line in sys.stdin:
     let threshold = px(crate::ui::RAIL_WIDTH + crate::ui::SIDEBAR_WIDTH + 288. + 12. + 640.);
     let handle = start_panel_fixture(cx, directory.path(), View::Command, threshold);
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
-    wait_for_plugin_text(&mut visual, "summary");
+    wait_for_plugin_element(&mut visual, "plugin-header-action:command-card:detail");
+    assert!(visual.debug_bounds("plugin-popover").is_none());
     let navigate = |visual: &mut VisualTestContext, destination| {
         handle
             .update(visual, |view, window, cx| {
@@ -2019,6 +2043,9 @@ for line in sys.stdin:
     click(&mut visual, "plugin-header-action:command-card:detail");
     navigate(&mut visual, own_view());
     wait_for_plugin_text(&mut visual, "浮卡容器");
+    assert_eq!(active(&mut visual), None);
+    set_popover(&mut visual, "plugin-card", "summary").unwrap();
+    draw(&mut visual);
     assert_active(&mut visual, "plugin-card", "summary", true);
     let assert_dock_alignment = |visual: &mut VisualTestContext, has_header| {
         let dock = visual.debug_bounds("plugin-popover").unwrap();
@@ -2068,14 +2095,17 @@ for line in sys.stdin:
     resize(&mut visual, threshold);
     assert_eq!(active(&mut visual), None);
     navigate(&mut visual, own_view());
-    assert_active(&mut visual, "plugin-card", "detail", true);
+    assert_eq!(active(&mut visual), None);
 
     for (plugin, has_header) in [("default-header", true), ("hidden-header", false)] {
         navigate(&mut visual, View::Plugin(plugin.into()));
+        assert_eq!(active(&mut visual), None);
+        set_popover(&mut visual, plugin, "summary").unwrap();
+        draw(&mut visual);
         assert_active(&mut visual, plugin, "summary", true);
         assert_dock_alignment(&mut visual, has_header);
     }
-    // command-card 排在 default-header 之前，首屏仍应优先私有浮卡。
+    // 恢复该视图显式打开的私有浮卡。
     navigate(&mut visual, View::Plugin("default-header".into()));
     assert_active(&mut visual, "default-header", "summary", true);
     click(&mut visual, "plugin-header-action:command-card:summary");
@@ -2585,7 +2615,7 @@ sidebar_mode = "none"
         {"kind":"box", "min_height":132, "children":[
             {"kind":"text", "key":"receipt", "value":"未提交"}
         ]},
-        {"kind":"chat_composer", "key":"composer", "input_key":"draft", "action_id":"edit", "value":"前言 @APa",
+        {"kind":"chat_composer", "key":"composer", "input_key":"draft", "action_id":"edit", "value":"", "allow_images":true,
          "rows":3, "submit_on_enter":true, "emit_on_change":false,
          "completions":[{"trigger":"@", "items":[
              {"value":"alpha_file", "label":"源码"},
@@ -2653,6 +2683,68 @@ for line in sys.stdin:
         draw(visual);
     };
     let value = |visual: &VisualTestContext| editor.read_with(visual, |input, _| input.value());
+
+    // 群聊空态快捷 @ 只改声明值，不递增 revision。下一次输入应紧跟成员名。
+    let mention = "@执行者 ";
+    let image = directory.path().join("mention.png");
+    use base64::Engine as _;
+    fs::write(
+        &image,
+        base64::engine::general_purpose::STANDARD
+            .decode(TEST_PNG)
+            .unwrap(),
+    )
+    .unwrap();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            editor.update(cx, |state, cx| state.focus(window, cx));
+            let card = view.plugins.cards.get_mut("completion-test").unwrap();
+            card.widgets
+                .get_mut(&super::Surface::Slot(PluginSlot::MainView))
+                .unwrap()
+                .textareas
+                .get_mut("key/draft")
+                .unwrap()
+                .attachments
+                .push(tether_core::ImageAttachment {
+                    path: image.clone(),
+                    name: Some("mention.png".into()),
+                    mime_type: "image/png".into(),
+                });
+            let root = Arc::make_mut(&mut card.snapshot)
+                .views
+                .get_mut(&PluginSlot::MainView)
+                .unwrap();
+            let mut composer = tree["children"][1].clone();
+            composer["value"] = json!(mention);
+            assert!(root.patch_by_key("composer", serde_json::from_value(composer).unwrap()));
+            cx.notify();
+        })
+        .unwrap();
+    draw(&mut visual);
+    assert_eq!(
+        editor.read_with(&visual, |field, _| field.cursor()),
+        mention.len()
+    );
+    visual.simulate_input("继续");
+    assert_eq!(value(&visual), "@执行者 继续");
+    assert!(visual.debug_bounds("plugin-attachment:0").is_some());
+    handle
+        .update(&mut visual, |view, _, cx| {
+            let field = view
+                .plugins
+                .widgets_mut(
+                    "completion-test",
+                    super::Surface::Slot(PluginSlot::MainView),
+                )
+                .unwrap()
+                .textareas
+                .get_mut("key/draft")
+                .unwrap();
+            assert_eq!(field.attachments.pop().unwrap().path, image);
+            cx.notify();
+        })
+        .unwrap();
 
     let joined = "前言@APa";
     edit(&mut visual, joined, joined.len()..joined.len());
@@ -2946,6 +3038,7 @@ version = "1.0"
 protocol_version = 3
 entry = "python3 main.py"
 slots = ["settings_section"]
+settings_section_position = "top"
 [[settings]]
 kind = "number"
 key = "threshold"
@@ -3040,7 +3133,21 @@ for line in sys.stdin:
             thread::sleep(Duration::from_millis(5));
         }
     };
-    click(&mut visual, "settings-nav-plugins");
+    wait(&mut visual, &mut |visual| {
+        handle
+            .read_with(visual, |view, _| view.plugins.cards.contains_key("managed"))
+            .unwrap()
+    });
+    plugin_call(
+        handle,
+        &mut visual,
+        "managed",
+        "app.navigate",
+        json!({"view":"settings","plugin_id":"managed"}),
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
     wait(&mut visual, &mut |visual| {
         visual
             .debug_bounds("plugin-setting-clear:managed:token")
@@ -4630,7 +4737,7 @@ hide_host_header = true
 "#,
     )
     .unwrap();
-    let image_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0i0AAAAASUVORK5CYII=";
+    let image_base64 = TEST_PNG;
     let image = directory.path().join("test.png");
     fs::write(&image, STANDARD.decode(image_base64).unwrap()).unwrap();
     let extra_images = [
@@ -5651,34 +5758,46 @@ for line in sys.stdin:
 
     click_label(&mut visual, "切换查看");
     wait_for_plugin_text(&mut visual, "补充问题");
-    click(&mut visual, "question-option:0:0");
     let body = visual.debug_bounds("question-scroll").unwrap();
-    let scroll_question = |visual: &mut VisualTestContext, delta| {
+    for selector in [
+        "question-option:0:0",
+        "question-option:0:1",
+        "question-option:1:0",
+    ] {
+        draw(&mut visual);
+        let option = visual.debug_bounds(selector).unwrap();
         visual.simulate_event(ScrollEvent {
             position: body.center(),
-            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+            delta: ScrollDelta::Pixels(point(px(0.), body.center().y - option.center().y)),
             modifiers: Default::default(),
             touch_phase: TouchPhase::Moved,
             source: Default::default(),
         });
-    };
-    scroll_question(&mut visual, -50.);
-    click(&mut visual, "question-option:0:1");
-    scroll_question(&mut visual, -400.);
-    click(&mut visual, "question-option:1:0");
+        draw(&mut visual);
+        let target = visual.debug_bounds(selector).unwrap().center();
+        assert!(body.contains(&target), "{selector} {body:?} {target:?}");
+        visual.simulate_click(target, Default::default());
+    }
     draw(&mut visual);
     assert!(visual.debug_bounds("question-input:1").is_some());
     visual.simulate_input("密钥");
     click_label(&mut visual, "其他页");
     wait_for_plugin_text(&mut visual, "另一页内容");
     click_label(&mut visual, "对话");
+    wait_for_plugin_element(&mut visual, "question-input:1");
     wait_for_plugin_text(&mut visual, "补充问题");
-    assert!(visual.debug_bounds("question-input:1").is_some());
     click_label(&mut visual, "切换查看");
     wait_for_plugin_text(&mut visual, "允许写入？");
     click_label(&mut visual, "切换查看");
+    wait_for_plugin_element(&mut visual, "question-input:1");
     wait_for_plugin_text(&mut visual, "补充问题");
-    assert!(visual.debug_bounds("question-input:1").is_some());
+    draw(&mut visual);
+    let submit = visual.debug_bounds("question-submit").unwrap();
+    let controls = visual.debug_bounds("composer-controls").unwrap();
+    assert!(
+        controls.contains(&submit.center()),
+        "{submit:?} {controls:?}"
+    );
     click(&mut visual, "question-submit");
     click(&mut visual, "question-dismiss");
     wait_for_plugin_text(&mut visual, "空问答");
@@ -6046,7 +6165,9 @@ main_layout = "fixed"
     let msg = |wire| serde_json::from_value::<tether_plugins::UiNode>(wire).unwrap();
     snapshot.views.insert(PluginSlot::MainView, msg(json!({
         "kind":"column","children":[
-            {"kind":"chat_message","key":"user","role":"user","content":"可选择的群聊输入","copy_text":"群聊原文"},
+            {"kind":"chat_message","key":"user","role":"user","content":"可选择的群聊输入","copy_text":"群聊原文",
+             "card_tone":"accent","actions_visibility":"hover","timestamp":"12:43"},
+            {"kind":"row","reveal_on_hover":true,"children":[{"kind":"text","value":"父容器悬停"}]},
             history,
             live
         ]
@@ -6117,8 +6238,17 @@ main_layout = "fixed"
         .unwrap();
 
     let message = visual.debug_bounds("local-prompt-text").unwrap();
+    let actions = |visual: &mut VisualTestContext| {
+        visual.update(|window, _| {
+            let painted = texts(window);
+            ["12:43", "父容器悬停"]
+                .map(|label| painted.iter().any(|t| t.visible() && t.text() == label))
+        })
+    };
+    assert_eq!(actions(&mut visual), [false, false]);
     visual.simulate_mouse_move(message.center(), None, Default::default());
     draw(&mut visual);
+    assert_eq!(actions(&mut visual), [true, true]);
     let copy = visual.update(|window, _| {
         snapshots(window)
             .into_iter()
@@ -6719,6 +6849,11 @@ for line in sys.stdin:
         else:
             assert p["source"] == "slot"
             expected = dict(path="hello.rs",extra=1,revision=3)
+            if p["action_id"]=="change":
+                assert p["payload"]["line"]==1 and p["payload"]["column"]>=1,p
+                expected.update(line=1,column=p["payload"]["column"])
+                if p["payload"]["dirty"] != (p["slot"]=="command_tab"):
+                    continue
             if p["slot"] == "right_panel":
                 if p["action_id"] == "save":
                     assert p["payload"] == dict(expected,content="x"),p
@@ -7051,6 +7186,12 @@ def render(slot,revision,modified):
                   mode="unified" if panel else "split", grow=not panel)
     children = [dict(kind="text",key="status",value="文件面板" if panel else "审阅标签"),editor]
     if panel:
+        children.append(dict(kind="row",children=[
+            dict(kind="button",label="保存草稿",diff_action="save",diff_key="file"),
+            dict(kind="button",label="放弃草稿",diff_action="discard",diff_key="file"),
+            dict(kind="button",label="更多操作",menu_items=[
+                dict(label="打开原文",action_id="open",payload=dict(file="a.rs")),
+                dict(label="删除文件",action_id="delete",tone="danger",disabled=True)])]))
         children.append(dict(kind="button",label="覆盖保存",action_id="overwrite",
                              include_input_keys=["file"],payload=dict(source="panel")))
     send(event="ui.render",params=dict(slot=slot,root=dict(kind="column",grow=True,children=children)))
@@ -7066,6 +7207,10 @@ for line in sys.stdin:
     elif frame.get("event") == "ui.action":
         action, payload = p["action_id"],p["payload"]
         if action == "save":
+            if p["slot"]=="right_panel":
+                assert payload["content"]=="xy",p
+                status("right_panel","按钮收到全文")
+                continue
             assert p["slot"]=="command_tab" and payload["content"]=="x",p
             render("command_tab",2,payload["content"])
         elif action == "change" and payload["revision"]==2:
@@ -7074,6 +7219,9 @@ for line in sys.stdin:
         elif action == "overwrite":
             assert payload == dict(source="panel",inputs=dict(file="xy")),p
             status("right_panel","已取实时全文")
+        elif action=="open":
+            assert payload == dict(file="a.rs") and p["slot"]=="right_panel",p
+            status("right_panel","已打开原文")
     elif frame.get("event")=="host.shutdown":
         break
 "#).unwrap();
@@ -7123,6 +7271,38 @@ for line in sys.stdin:
     wait_for_plugin_text(&mut visual, "已确认");
     visual.simulate_keystrokes("cmd-shift-z");
     wait_for_plugin_text(&mut visual, "有新编辑");
+    let press = |visual: &mut VisualTestContext, label: &str| {
+        draw(visual);
+        let pos = visual.update(|window, _| {
+            snapshots(window)
+                .into_iter()
+                .find(|item| item.visible() && item.label() == Some(label))
+                .unwrap_or_else(|| panic!("找不到 {label}"))
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(pos, Default::default());
+        visual.run_until_parked();
+    };
+    press(&mut visual, "保存草稿");
+    wait_for_plugin_text(&mut visual, "按钮收到全文");
+    press(&mut visual, "放弃草稿");
+    wait_for_plugin_text(&mut visual, "已确认");
+    handle
+        .read_with(&visual, |view, cx| {
+            assert_eq!(
+                view.plugins.cards["review"].shared_diffs.editors["key/file"]
+                    .editor
+                    .read(cx)
+                    .value(cx)
+                    .as_ref(),
+                "x"
+            );
+        })
+        .unwrap();
+    press(&mut visual, "更多操作");
+    press(&mut visual, "打开原文");
+    wait_for_plugin_text(&mut visual, "已打开原文");
 }
 
 #[gpui_kit::test]
@@ -7651,7 +7831,9 @@ fn context_popovers_dock_while_system_popovers_and_inspectors_preserve_owner_dra
         .unwrap();
     let header = visual.debug_bounds("plugin-main-header").unwrap();
     assert!(header.contains(&visual.debug_bounds(summary).unwrap().center()));
-    // 本视图没有私有浮卡，唯一满足条件的业务浮卡自动停靠。
+    assert!(state(&mut visual)["popover"].is_null());
+    click(&mut visual, summary);
+    draw(&mut visual);
     let assert_summary = |visual: &mut VisualTestContext, mode: &str| {
         let popover = &state(visual)["popover"];
         assert_eq!(popover["plugin_id"], "helper");
@@ -7700,6 +7882,9 @@ fn context_popovers_dock_while_system_popovers_and_inspectors_preserve_owner_dra
     assert_eq!(draft.1.as_ref(), "未提交成员");
     click(&mut visual, system);
     wait_for_plugin_text(&mut visual, "连接状态");
+    let bounds = visual.debug_bounds("plugin-popover").unwrap();
+    assert_eq!(bounds.left(), px(crate::ui::RAIL_WIDTH + 10.));
+    assert!(bounds.bottom() > visual.debug_bounds(system).unwrap().top());
     assert_eq!(state(&mut visual)["popover"]["mode"], "overlay");
     assert_eq!(state(&mut visual)["right_panel"]["plugin_id"], "owner");
     assert_eq!(state(&mut visual)["right_panel"]["open"], true);
@@ -7825,11 +8010,7 @@ fn context_popovers_dock_while_system_popovers_and_inspectors_preserve_owner_dra
             .debug_bounds("plugin-header-action:helper:status")
             .is_none());
         assert!(visual.debug_bounds("plugin-right-panel").is_none());
-        if matches!(view, View::Plugin(_)) {
-            assert_summary(&mut visual, "docked");
-        } else {
-            assert!(visual.debug_bounds("plugin-popover").is_none());
-        }
+        assert!(visual.debug_bounds("plugin-popover").is_none());
     }
     let tab = |visual: &mut VisualTestContext, params| {
         plugin_call(handle, visual, "helper", "ui.set_command_tab", params)

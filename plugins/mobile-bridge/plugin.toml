@@ -9,7 +9,9 @@ icon = "smartphone"
 remote_surface = true
 subscribe = ["*", "plugins"]
 slots = ["popover", "settings_section"]
-popover_size = "sm"
+popover_size = "md"
+popover_header = false
+settings_section_position = "top"
 
 [[entries.header_actions]]
 id = "mobile_status"

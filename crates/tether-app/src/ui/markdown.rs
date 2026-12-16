@@ -489,15 +489,16 @@ impl TetherWindow {
             .with_paragraph_gap(rems(0.45))
             .with_heading(move |level| {
                 let (size, height, gap) = match level {
-                    1 => (26., 32., 5.),
-                    2 => (24., 28., 4.),
-                    3 => (16., 20., 3.),
+                    1 => (21., 28., 6.),
+                    2 => (18., 25., 5.),
+                    3 => (16., 22., 4.),
                     4 => (14., 19., 3.),
                     _ => (13., 18., 3.),
                 };
                 StyleRefinement::default()
                     .text_size(px(size))
                     .line_height(px(height))
+                    .pt(px(gap * 2.))
                     .pb(px(gap))
                     .font_semibold()
                     .text_color(palette.md_heading)

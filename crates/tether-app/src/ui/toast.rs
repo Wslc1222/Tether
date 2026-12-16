@@ -175,8 +175,9 @@ impl TetherWindow {
                 .h(px(if compact { 28. } else { 38. }))
                 .flex_shrink_0()
                 .rounded(RADIUS_CARD)
-                .border_1()
-                .border_color(palette.control_border)
+                .when(compact, |el| {
+                    el.border_1().border_color(palette.control_border)
+                })
                 .bg(palette.surface_bg)
                 .when(!compact, |el| el.shadow_md())
                 .opacity(opacity)

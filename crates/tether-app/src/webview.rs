@@ -889,18 +889,9 @@ pub(crate) fn install_webview_key_equivalent_guard(gpui_view: &NSView) {
     };
     // 每个类的 block 捕获自己的原始 IMP，转发 super 调用时也保留正确的实现。
     let guard = RcBlock::new(move |this: &NSView, event: &NSEvent| {
-        let mut ancestor = this
-            .window()
-            .and_then(|window| window.firstResponder())
-            .and_then(|responder| responder.downcast::<NSView>().ok())
-            .filter(|responder| !std::ptr::eq(&**responder, this));
-        while let Some(view) = ancestor {
-            if view.isKindOfClass(WKWebView::class()) && !view.isHiddenOrHasHiddenAncestor() {
-                // GPUI 会把 Function 键提前送入 inputContext，干扰 WebKit 的原生编辑。
-                return Bool::NO;
-            }
-            // SAFETY: AppKit 在主线程调用 performKeyEquivalent:。
-            ancestor = unsafe { view.superview() };
+        if focused_webview(this).is_some() {
+            // GPUI 会把 Function 键提前送入 inputContext，干扰 WebKit 的原生编辑。
+            return Bool::NO;
         }
         // SAFETY: 接收者、selector 和事件与原 AppKit 调用一致。
         unsafe { forward(this, selector, event) }
@@ -913,6 +904,40 @@ pub(crate) fn install_webview_key_equivalent_guard(gpui_view: &NSView) {
         ))
     };
     originals.insert(class_key, original);
+}
+
+fn focused_webview(gpui: &NSView) -> Option<Retained<NSView>> {
+    let mut view = gpui.window()?.firstResponder()?.downcast::<NSView>().ok()?;
+    while !std::ptr::eq(&*view, gpui) {
+        if view.isKindOfClass(WKWebView::class()) && !view.isHiddenOrHasHiddenAncestor() {
+            return Some(view);
+        }
+        // SAFETY: 仅在 AppKit 主线程查询当前响应者的父视图。
+        view = unsafe { view.superview() }?;
+    }
+    None
+}
+
+pub(crate) fn capture_gpui_click(gpui: &NSView, position: gpui_kit::Point<Pixels>) {
+    let Some(web) = focused_webview(gpui) else {
+        return;
+    };
+    let Some(window) = gpui.window() else { return };
+    let Some(content) = window.contentView() else {
+        return;
+    };
+    // GPUI macOS 以 contentView 的高度翻转 NSEvent.locationInWindow。
+    // 先还原窗口坐标，再让 AppKit 处理 WebView 的局部原点及 isFlipped。
+    let location = NSPoint::new(
+        f64::from(position.x),
+        content.frame().size.height - f64::from(position.y),
+    );
+    let point = web.convertPoint_fromView(location, None);
+    // 未裁剪子视图时 visibleRect 可能大于 bounds，嵌入卡片则可能只露出一部分。
+    if web.mouse_inRect(point, web.bounds()) && web.mouse_inRect(point, web.visibleRect()) {
+        return;
+    }
+    ensure_first_responder(&window, gpui);
 }
 
 pub(crate) fn ensure_gpui_first_responder(window: &Window) {

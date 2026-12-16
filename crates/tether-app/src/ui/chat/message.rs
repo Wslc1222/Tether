@@ -46,6 +46,8 @@ pub(in crate::ui) struct Message<'a> {
     pub header: Option<AnyElement>,
     pub header_action: Option<Button>,
     pub accent: Option<Hsla>,
+    pub card_tone: Option<Hsla>,
+    pub hover_actions: bool,
     pub directions: &'a [String],
     pub quote: Option<&'a str>,
     pub content: Option<&'a str>,
@@ -75,6 +77,8 @@ impl<'a> Message<'a> {
             header: None,
             header_action: None,
             accent: None,
+            card_tone: None,
+            hover_actions: false,
             directions: &[],
             quote: None,
             content: None,
@@ -100,7 +104,8 @@ impl<'a> Message<'a> {
         let palette = Palette::current(cx);
         let user_bubble =
             self.role == ChatMessageRole::User && self.appearance == ChatMessageAppearance::Plain;
-        let system_separator = self.role == ChatMessageRole::System
+        let system_separator = self.card_tone.is_none()
+            && self.role == ChatMessageRole::System
             && self.appearance == ChatMessageAppearance::Plain
             && self.format.is_none()
             && self.header.is_none()
@@ -195,28 +200,22 @@ impl<'a> Message<'a> {
                     .line_height(px(19.))
                     .text_color(palette.text_body)
             })
-            .when(compact || alert.is_some(), |el| {
-                let stripe = alert.or(self.accent);
-                el.w_full()
-                    .rounded(RADIUS_CARD)
-                    .bg(alert.map_or(palette.soft_bg, |tone| {
-                        palette.soft_bg.blend(tone.opacity(0.055))
-                    }))
-                    .px_3()
-                    .py_3()
-                    .when_some(stripe, |el, color| {
-                        el.relative().pl_4().child(
-                            div()
-                                .absolute()
-                                .left(px(5.))
-                                .top(px(10.))
-                                .bottom(px(10.))
-                                .w(px(2.))
-                                .rounded_full()
-                                .bg(color.opacity(0.68)),
-                        )
-                    })
-            })
+            .when(
+                compact || alert.is_some() || self.card_tone.is_some(),
+                |el| {
+                    let tone = self.card_tone.or(alert).or(self.accent);
+                    el.when(!user_bubble, |el| el.w_full())
+                        .rounded(RADIUS_CARD)
+                        .bg(tone.map_or(palette.soft_bg, |color| {
+                            palette.surface_bg.blend(color.opacity(0.055))
+                        }))
+                        .px_3()
+                        .py_3()
+                        .when_some(self.card_tone, |el, color| {
+                            el.border_1().border_color(color.opacity(0.22))
+                        })
+                },
+            )
             .children(self.header.map(|sender| {
                 h_flex()
                     .w_full()
@@ -239,8 +238,8 @@ impl<'a> Message<'a> {
             )
             .children(self.quote.map(|quote| {
                 div()
-                    .border_l_2()
-                    .border_color(palette.accent)
+                    .border_1()
+                    .border_color(palette.hairline)
                     .rounded(RADIUS_MICRO)
                     .bg(if user_bubble {
                         palette.surface_bg
@@ -280,30 +279,39 @@ impl<'a> Message<'a> {
                 )
             }));
         let footer = (!self.actions.is_empty() || self.timestamp.is_some()).then(|| {
-            h_flex()
-                .gap_2()
-                .w_full()
-                .when(user_bubble, |row| row.justify_end())
-                .when(!user_bubble, |row| row.justify_between())
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .flex_wrap()
-                        .min_w_0()
-                        .children(self.actions),
-                )
-                .children(self.timestamp.map(|time| {
-                    Label::new(time.to_owned())
-                        .font_features(tabular_numbers())
-                        .text_xs()
-                        .flex_shrink_0()
-                        .text_color(palette.text_secondary)
-                }))
+            let timestamp = self.timestamp.map(|time| {
+                Label::new(time.to_owned())
+                    .font_features(tabular_numbers())
+                    .text_xs()
+                    .flex_shrink_0()
+                    .text_color(palette.text_secondary)
+            });
+            let actions = h_flex()
+                .gap_1()
+                .flex_wrap()
+                .min_w_0()
+                .children(self.actions);
+            let footer = h_flex().gap_2().w_full();
+            if self.hover_actions {
+                footer
+                    .justify_start()
+                    .invisible()
+                    .group_hover("chat-message-body", |row| row.visible())
+                    .children(timestamp)
+                    .child(actions)
+            } else {
+                footer
+                    .when(user_bubble, |row| row.justify_end())
+                    .when(!user_bubble, |row| row.justify_between())
+                    .child(actions)
+                    .children(timestamp)
+            }
         });
         let tags =
             (!self.tags.is_empty()).then(|| h_flex().flex_wrap().gap_1().children(self.tags));
         if user_bubble {
             v_flex()
+                .group("chat-message-body")
                 .w_full()
                 .gap_1()
                 .child(
@@ -351,7 +359,10 @@ impl<'a> Message<'a> {
                 .children(footer)
                 .children(tags)
         } else {
-            content.children(footer).children(tags)
+            content
+                .group("chat-message-body")
+                .children(footer)
+                .children(tags)
         }
     }
 }
@@ -695,6 +706,7 @@ impl TetherWindow {
     ) -> Stateful<Div> {
         let palette = Palette::current(cx);
         let mut message = Message::new(&event.id, ChatMessageRole::Assistant);
+        let time;
         message.workspace = workspace;
         let mut row = div().id(SharedString::from(event.id.clone()));
         match &event.kind {
@@ -751,11 +763,13 @@ impl TetherWindow {
                             plugin
                                 .is_none()
                                 .then(|| Self::bot_badge_icon(px(13.), cx).into_any_element()),
-                            Some("指令"),
+                            None,
                             None,
                             &[],
                             cx,
                         )
+                        .text_color(palette.bot_accent)
+                        .child(badge("bot-instruction", "指令", palette.bot_accent, false))
                         .into_any_element(),
                     );
                     if let Some(excerpt) = collapsed_prompt_excerpt(text) {
@@ -804,6 +818,54 @@ impl TetherWindow {
             SessionEventKind::Cancelled => message.status = Some(("已停止", Tone::Muted)),
             SessionEventKind::ThoughtDelta { .. } | SessionEventKind::ToolCall { .. } => {
                 unreachable!("思考与工具调用由过程组渲染")
+            }
+        }
+        if message.role == ChatMessageRole::Assistant {
+            if let Some(text) = message.content.filter(|text| !text.trim().is_empty()) {
+                #[cfg(target_os = "macos")]
+                {
+                    use objc2_foundation::{NSDate, NSDateFormatter, NSString};
+                    thread_local! {
+                        static CLOCK: objc2::rc::Retained<NSDateFormatter> = {
+                            let formatter = NSDateFormatter::new();
+                            formatter.setDateFormat(Some(&NSString::from_str("HH:mm")));
+                            formatter
+                        };
+                    }
+                    time = CLOCK.with(|clock| {
+                        clock
+                            .stringFromDate(&NSDate::dateWithTimeIntervalSince1970(
+                                event.timestamp_ms as f64 / 1000.,
+                            ))
+                            .to_string()
+                    });
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let minutes = event.timestamp_ms.div_euclid(60000).rem_euclid(1440);
+                    time = format!("{:02}:{:02} UTC", minutes / 60, minutes % 60);
+                }
+                message.timestamp = Some(&time);
+                message.hover_actions = true;
+                let text = text.to_owned();
+                message.actions.push(
+                    icon_button("copy-reply", AppIcon::Copy, "复制回复")
+                        .debug_selector(|| "copy-reply".into())
+                        .size(px(24.))
+                        .text_color(palette.text_secondary)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            view.toast(ToastKind::Success, "已复制回复", cx);
+                        }))
+                        .into_any_element(),
+                );
+                row = row
+                    .debug_selector(|| format!("assistant-reply:{}", event.id))
+                    .mx(px(-11.))
+                    .px(px(11.))
+                    .py_2()
+                    .rounded(RADIUS_CARD)
+                    .hover(|style| style.bg(palette.hover()));
             }
         }
         row.child(message.render(cx))

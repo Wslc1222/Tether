@@ -1048,6 +1048,12 @@ pub(crate) mod tests {
         let editor = NSTextView::initWithFrame(NSTextView::alloc(mtm), NSRect::ZERO);
         web.view.addSubview(&editor);
         assert!(window.makeFirstResponder(Some(&editor)));
+        crate::webview::capture_gpui_click(&gpui, point(px(60.), px(60.)));
+        assert_eq!(window.firstResponder().as_deref(), Some(&****editor));
+        crate::webview::capture_gpui_click(&gpui, point(px(60.), px(16.)));
+        assert_eq!(window.firstResponder().as_deref(), Some(&**gpui));
+        assert!(!web.view.isHidden());
+        assert!(window.makeFirstResponder(Some(&editor)));
         host.begin_frame(false);
         host.finish_views(|| {
             window.makeFirstResponder(Some(&gpui));

@@ -204,6 +204,46 @@ class WorkspaceDiffTests(unittest.TestCase):
             {"event": "ui.set_right_panel", "params": {"open": True}},
         ])
 
+    def test_panel_cursor_and_dirty_actions_follow_shared_editor(self):
+        self.start_plugin()
+        self.event("ui.action", action_id="diff.wrap")
+        editor, = self.nodes("diff_editor")
+        self.assertTrue(editor["soft_wrap"])
+        self.event("ui.action", action_id="diff.change", payload=self.editor_payload(dirty=True, line=3, column=2))
+        self.assertIn("行 3，列 2", [n["value"] for n in self.nodes("text")])
+        self.event("ui.action", action_id="diff.change", payload=self.editor_payload(dirty=True, line=4, column=1))
+        self.assertEqual(self.frames[-1]["event"], "ui.render_patch")
+        self.assertEqual(self.frames[-1]["params"]["node"]["value"], "行 4，列 1")
+        for slot in (PANEL, TAB):
+            if slot == TAB:
+                self.event("ui.action", action_id="diff.expand")
+                self.assertIn("行 4，列 1", [n["value"] for n in self.nodes("text")])
+            self.assertEqual({b["diff_action"]: (b["label"], b["diff_key"]) for b in self.nodes("button")
+                              if "diff_action" in b}, {"save": ("保存 ⌘S", editor["key"]),
+                                                       "discard": ("放弃改动", editor["key"])})
+        self.event("ui.action", action_id="diff.change", payload=self.editor_payload(dirty=False))
+        self.assertFalse(any("diff_action" in b for b in self.nodes("button")))
+        self.assertEqual((self.root / "a").read_text(), "modified")
+
+    def test_panel_picker_keeps_filename_and_targets_menu_after_selection(self):
+        self.start_plugin()
+        folder = self.root / "src/very/long/directory/that/would/hide/the/filename"
+        folder.mkdir(parents=True)
+        for name in ("one", "two", "Cargo.toml"):
+            (folder / name).write_text("new")
+        self.event("ui.action", action_id="diff.refresh")
+        self.event("ui.action", action_id="diff.picker")
+        self.assertTrue(self.nodes("textarea"))
+        row = next(n for n in self.nodes("box") if n.get("tooltip", "").endswith("Cargo.toml"))
+        self.assertIn("Cargo.toml", [n.get("value") for n in walk(row)])
+        self.event("ui.action", action_id=row["action_id"], payload=row["payload"])
+        self.assertFalse(self.nodes("scroll"))
+        menu, = [b["menu_items"] for b in self.nodes("button") if "menu_items" in b]
+        self.assertEqual([item["action_id"] for item in menu], ["diff.reveal", "diff.open"])
+        for item in menu:
+            self.event("ui.action", action_id=item["action_id"], payload=item["payload"])
+            self.assertEqual(self.frames[-1]["params"]["path"], str(folder / "Cargo.toml"))
+
     def test_dirty_debounce_save_and_workspace_switch(self):
         self.start_plugin()
         payload = self.editor_payload()
@@ -512,7 +552,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         file = self.root / "a"
         file.write_text("external")
         self.event("ui.action", action_id="diff.save", payload=self.editor_payload(content="outdated"))
-        button, = [n for n in self.nodes("button") if n["action_id"] == "diff.overwrite"]
+        button, = [n for n in self.nodes("button") if n.get("action_id") == "diff.overwrite"]
         self.assertEqual(button["include_input_keys"], ["workspace-diff-editor"])
         self.event("ui.action", action_id=button["action_id"],
                    payload={**button["payload"], "inputs": {"workspace-diff-editor": "live draft"}})
@@ -569,7 +609,8 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertIn(("−1", "danger"), values)
         self.assertTrue(self.nodes("scroll")[0]["max_height"] > 0)
         first = self.frames[0]["params"]["root"]["children"][0]
-        self.assertEqual(next(n["value"] for n in walk(first) if n["kind"] == "text"), "测试")
+        self.assertEqual(next(n["value"] for n in walk(first) if n["kind"] == "text"), "代码变更")
+        self.assertIn("测试", [n["value"] for n in self.nodes("text")])
         buttons = [n for n in walk(first) if n["kind"] == "button"]
         self.assertEqual(buttons, self.nodes("button"))
         self.assertEqual([n["icon"] for n in buttons], ["refresh-cw", "panel-right", "maximize-2", "close"])
@@ -924,7 +965,8 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertEqual([n["payload"]["repo_id"] for n in headers], ["repo", "services/api", "clean"])
         self.assertEqual([n["children"][0]["name"] for n in headers],
                          ["chevron-down", "chevron-down", "chevron-right"])
-        self.assertTrue({"2/3 个仓库有改动", "无改动", "+3", "−1"} <=
+        self.assertIn("2/3 仓库有改动", [n["label"] for n in self.nodes("badge")])
+        self.assertTrue({"无改动", "+3", "−1"} <=
                         {n["value"] for n in self.nodes("text")})
         self.event("ui.action", action_id="overview.toggle", payload=headers[0]["payload"])
         rows = [n for n in self.nodes("box") if n.get("action_id") == "overview.select"]
@@ -934,15 +976,23 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.event("ui.action", action_id=rows[0]["action_id"], payload=rows[0]["payload"])
         self.assertEqual(self.frames[-1]["event"], "ui.set_right_panel")
         self.assertEqual(self.nodes("diff_editor")[0]["modified"], "api")
-        self.assertIn("项目 / services/api · 尚无提交", [n["value"] for n in self.nodes("text")])
+        self.assertIn("services/api", [n["label"] for n in self.nodes("badge")])
         self.assertEqual([n["label"] for n in self.nodes("select")[0]["options"]],
-                         ["全部", "repo", "services/api", "clean"])
+                         ["全部仓库 (2/3)", "repo", "services/api", "clean"])
+        self.assertFalse(self.nodes("scroll"))
+        self.event("ui.action", action_id="diff.picker")
+        self.assertFalse(self.nodes("textarea"))
+        self.assertEqual(len([n for n in self.nodes("box") if n.get("action_id") == "diff.select"]), 3)
+        self.event("ui.action", action_id="diff.toggle", payload={"repo_id": "repo"})
+        self.assertEqual([n["payload"] for n in self.nodes("box") if n.get("action_id") == "diff.select"],
+                         [rows[0]["payload"]])
         self.event("ui.action", action_id="diff.search", payload={"value": "API"})
         filtered = [n["payload"] for n in self.nodes("box") if n.get("action_id") == "diff.select"]
         self.assertEqual(filtered, [rows[0]["payload"]])
         self.event("ui.action", action_id="diff.search", payload={"value": ""})
         self.event("ui.action", action_id="diff.filter", payload={"value": "repo"})
         self.event("ui.action", action_id="diff.expand")
+        self.assertEqual(self.nodes("select")[0]["options"][0]["label"], "全部仓库 (2/3)")
         self.assertEqual([n["payload"]["repo_id"] for n in self.nodes("box")
                           if n.get("action_id") == "diff.select"], ["repo", "repo"])
 
@@ -965,7 +1015,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         self.assertEqual(self.editor_payload(), second)
         self.event("ui.action", action_id="diff.expand")
         for action, event in (("diff.reveal", "app.reveal_in_finder"), ("diff.open", "app.open_path")):
-            button = next(n for n in self.nodes("button") if n["action_id"] == action)
+            button = next(n for n in self.nodes("button") if n.get("action_id") == action)
             self.event("ui.action", action_id=action, payload=button["payload"])
             self.assertEqual(self.frames[-1], {"event": event, "params": {"path": str(target)}})
         target.write_text("external")
@@ -987,6 +1037,7 @@ class WorkspaceDiffTests(unittest.TestCase):
         (self.root / "a").write_text("original")
         (self.root / "src/new").unlink()
         self.event("ui.action", action_id="overview.refresh")
+        self.assertIn("0/3 仓库有改动", [n["label"] for n in self.nodes("badge")])
         self.assertIn("3 个仓库均无改动", [n["value"] for n in self.nodes("text")])
         self.assertEqual([n["icon"] for n in self.nodes("button")], ["refresh-cw", "close"])
         empty = self.base / "empty"
@@ -1041,7 +1092,7 @@ class WorkspaceDiffTests(unittest.TestCase):
             self.assertEqual(self.editor_payload(), dict(original, slot=slot))
         self.event("ui.action", action_id="diff.save", payload=dict(original, content="recovered"))
         self.assertEqual((self.root / "a").read_text(), "original")
-        overwrite = next(n for n in self.nodes("button") if n["action_id"] == "diff.overwrite")
+        overwrite = next(n for n in self.nodes("button") if n.get("action_id") == "diff.overwrite")
         self.event("ui.action", action_id="diff.overwrite", payload=overwrite["payload"])
         self.assertEqual((self.root / "a").read_text(), "recovered")
 

@@ -149,12 +149,18 @@ internal val LocalPluginButtonSize = staticCompositionLocalOf { 32.dp }
 
 @Composable
 internal fun PluginUi.PluginButton(n: JsonObject) {
+    val menuItems = n.nodes("menu_items")
+    var menuOpen by remember(slot, n) { mutableStateOf(false) }
     val pick = n.str("pick_images_for_key")
     val picker = if (pick.isNotBlank()) imagePicker(pick) else null
     val label = n.str("label",n.str("tooltip"))
-    val action = {
+    val action: () -> Unit = {
         val keys = n.arr("include_input_keys").map { it.jsonPrimitive.content }
         when {
+            menuItems.isNotEmpty() -> menuOpen = true
+            n.str("diff_action").isNotBlank() && n.str("diff_key").isNotBlank() -> {
+                host.editors.findDocument(slot.id, n.str("diff_key"))?.command(n.str("diff_action"), ::send)
+            }
             picker != null -> picker()
             keys.isEmpty() -> fire(n)
             else -> {
@@ -205,23 +211,45 @@ internal fun PluginUi.PluginButton(n: JsonObject) {
         else -> Modifier
     }
     val shape = RoundedCornerShape(if (primary) 10.dp else 8.dp)
-    Row(
-        bounds.clip(shape).background(if (enabled) background else background.copy(alpha = background.alpha * .48f))
-            .clickable(enabled = enabled, role = Role.Button, onClick = action)
-            .heightIn(min = if (small && !primary) 28.dp else size)
-            .padding(horizontal = if (iconOnly) 0.dp else if (small) 6.dp else 10.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        val tint = if (enabled || primary) foreground else foreground.copy(alpha = .48f)
-        if (icon.isNotBlank()) PluginIcon(icon, tint, Modifier.size(if (size > 32.dp) 19.dp else 16.dp),
-            if (iconOnly) label.ifBlank { n.str("tooltip") } else null)
-        if (!iconOnly) Text(label, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            style = when (n.str("size")) {
-                "xs" -> MaterialTheme.typography.labelSmall
-                "sm" -> MaterialTheme.typography.labelMedium
-                else -> MaterialTheme.typography.labelLarge
-            })
+    Box {
+        Row(
+            bounds.clip(shape).background(if (enabled) background else background.copy(alpha = background.alpha * .48f))
+                .clickable(enabled = enabled, role = Role.Button, onClick = action)
+                .heightIn(min = if (small && !primary) 28.dp else size)
+                .padding(horizontal = if (iconOnly) 0.dp else if (small) 6.dp else 10.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val tint = if (enabled || primary) foreground else foreground.copy(alpha = .48f)
+            if (icon.isNotBlank()) PluginIcon(icon, tint, Modifier.size(if (size > 32.dp) 19.dp else 16.dp),
+                if (iconOnly) label.ifBlank { n.str("tooltip") } else null)
+            if (!iconOnly) Text(label, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = when (n.str("size")) {
+                    "xs" -> MaterialTheme.typography.labelSmall
+                    "sm" -> MaterialTheme.typography.labelMedium
+                    else -> MaterialTheme.typography.labelLarge
+                })
+        }
+        if (menuItems.isNotEmpty()) {
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                menuItems.forEach { item ->
+                    val itemIcon = item.str("icon")
+                    val tint = if (item.str("tone") == "danger") palette.statusErr else palette.textPrimary
+                    DropdownMenuItem(
+                        text = { Text(item.str("label"), maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                        leadingIcon = if (hasPluginIcon(itemIcon)) {
+                            { PluginIcon(itemIcon, LocalContentColor.current, Modifier.size(18.dp)) }
+                        } else null,
+                        colors = MenuDefaults.itemColors(textColor = tint, leadingIconColor = tint),
+                        enabled = !item.flag("disabled") && item.str("action_id").isNotBlank(),
+                        onClick = {
+                            menuOpen = false
+                            fire(item)
+                        },
+                    )
+                }
+            }
+        }
     }
 }
 

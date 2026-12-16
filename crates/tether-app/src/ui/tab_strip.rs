@@ -109,7 +109,7 @@ impl TabStrip<'_> {
                 .max_w(px(self.max_width))
                 .pl(px(9.))
                 .pr(px(6.))
-                .gap(px(5.))
+                .gap(px(7.))
                 .rounded(px(7.))
                 .border_1()
                 .border_color(transparent_black())
@@ -118,8 +118,8 @@ impl TabStrip<'_> {
                 .when_else(
                     selected,
                     |tab| {
-                        tab.bg(palette.soft_bg)
-                            .border_color(palette.hairline.opacity(0.7))
+                        tab.bg(palette.surface_bg)
+                            .border_color(palette.hairline)
                             .text_color(palette.text_primary)
                             .font_medium()
                     },

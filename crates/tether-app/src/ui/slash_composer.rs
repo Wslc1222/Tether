@@ -276,8 +276,6 @@ impl TetherWindow {
             .overflow_y_scroll()
             .track_scroll(&composer.scroll)
             .rounded(RADIUS_CARD)
-            .border_1()
-            .border_color(palette.control_border)
             .bg(palette.surface_bg)
             .occlude()
             .p(px(4.));

@@ -293,7 +293,7 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
                 if snap
                     .status_items
                     .iter()
-                    .any(|item| item.label == "上下文 25%")
+                    .any(|item| item.label == "上下文 25%" && item.active)
                 {
                     assert!(serde_json::to_string(tree)
                         .unwrap()
@@ -320,26 +320,32 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
             if let Some(tree) = snap.views.get(&tether_plugins::PluginSlot::Popover) {
                 let mut quota_page = false;
                 let mut runner_heading = false;
-                let mut remaining_ring = false;
+                let mut remaining_bar = false;
                 tree.visit(&mut |node| match node {
-                    UiNode::Text { value, .. } if value == "额度 · 4/4" => quota_page = true,
+                    UiNode::Segmented {
+                        selected: Some(page),
+                        action_id,
+                        ..
+                    } if page == "quota" && action_id == "set_page" => quota_page = true,
                     UiNode::Text { value, .. } if value == "测试执行器" => {
                         runner_heading = true
                     }
                     UiNode::Progress {
-                        variant: Some(tether_plugins::ui::ProgressVariant::Circle),
+                        variant: Some(tether_plugins::ui::ProgressVariant::Bar),
                         value_label: Some(value),
                         ..
-                    } if value == "20%" => remaining_ring = true,
+                    } if value == "20%" => remaining_bar = true,
                     _ => {}
                 });
                 if quota_page {
-                    assert!(runner_heading && remaining_ring);
-                    assert!(snap
-                        .status_items
-                        .iter()
-                        .any(|item| item.label == "每日 剩 20%"
-                            && item.tone.as_deref() == Some("warning")));
+                    assert!(runner_heading && remaining_bar);
+                    assert!(snap.status_items.iter().any(|item| item.label == "额度 20%"
+                        && item.active
+                        && item
+                            .tooltip
+                            .as_deref()
+                            .is_some_and(|text| text.contains("每日"))
+                        && item.tone.as_deref() == Some("warning")));
                     break;
                 }
             }

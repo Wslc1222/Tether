@@ -64,6 +64,51 @@ class PluginRegressionTest {
         "payload":{"doc_id":22,"slot":"$slot","dirty":false},"change_action_id":"changed"}"""
     )
 
+    @Test fun diffCursorUsesActiveEndAndCountsUnicodeScalarsAcrossLines() {
+        val text = "首行\r\n🙂e\u0301中\n"
+        val initial = spec(1, "auto", "").merge {
+            put("modified", text)
+            putJsonObject("payload") { put("line", 99); put("column", 99) }
+        }
+        val doc = PluginDocument(initial)
+        val afterEmoji = text.indexOf('e')
+        val selection = TextFieldValue(text, TextRange(text.length, afterEmoji))
+        val moved = doc.edit(selection)!!
+        assertFalse(moved.flag("dirty"))
+        assertEquals(2, moved.num("line"))
+        assertEquals(2, moved.num("column"))
+        assertNull(doc.edit(selection.copy(selection = TextRange(afterEmoji))))
+        assertNull(doc.edit(doc.field.copy(composition = TextRange(0, 1))))
+        val end = doc.edit(TextFieldValue(text, TextRange(text.length)))!!
+        assertEquals(3, end.num("line"))
+        assertEquals(1, end.num("column"))
+        val edited = doc.edit(TextFieldValue(text.dropLast(1), TextRange(text.length - 1)))!!
+        assertTrue(edited.flag("dirty"))
+        assertEquals(2, edited.num("line"))
+        assertEquals(5, edited.num("column"))
+        val ack = initial.merge { put("sync_mode", "save_ack"); put("revision", 2); put("modified", doc.field.text) }
+        val saved = doc.sync(ack)!!
+        assertFalse(saved.flag("dirty"))
+        assertEquals(2, saved.num("line"))
+        assertEquals(5, saved.num("column"))
+        assertNull(doc.sync(ack))
+    }
+
+    @Test fun diffEditsAtSameOffsetOnlyReportChangedCoordinatesOrDirtyState() {
+        val doc = PluginDocument(spec(1, "auto", "abc"))
+        assertFalse(doc.edit(TextFieldValue("abc", TextRange(3)))!!.flag("dirty"))
+        assertTrue(doc.edit(TextFieldValue("xyz", TextRange(3)))!!.flag("dirty"))
+        assertNull(doc.edit(TextFieldValue("xyw", TextRange(3))))
+        val moved = doc.edit(TextFieldValue("\n🙂", TextRange(3)))!!
+        assertEquals(2, moved.num("line"))
+        assertEquals(2, moved.num("column"))
+        val reset = doc.sync(spec(2, "reset", "abc"))!!
+        assertFalse(reset.flag("dirty"))
+        assertEquals(1, reset.num("line"))
+        assertEquals(1, reset.num("column"))
+        assertNull(doc.edit(doc.field))
+    }
+
     @Test fun savingDoesNotLoseTypingAndConflictUsesLatestSharedText() {
         val editors = PluginEditors()
         val panel = editors.document("p",spec(1,"auto","base"))
@@ -73,9 +118,9 @@ class PluginRegressionTest {
         assertSame(panel,tab)
         assertNull(tab.sync(tabSpec))
         val edited = TextFieldValue("saved+",TextRange(2))
-        assertNull(tab.edit(edited))
+        assertEquals(3, tab.edit(edited)!!.num("column"))
         val ack = spec(2,"save_ack","saved","command_tab")
-        assertEquals(obj("""{"doc_id":22,"path":"a.txt","slot":"command_tab","revision":2,"dirty":true}"""),tab.sync(ack))
+        assertEquals(obj("""{"doc_id":22,"path":"a.txt","slot":"command_tab","revision":2,"dirty":true,"line":1,"column":3}"""),tab.sync(ack))
         assertEquals(edited,tab.field)
         assertNull(tab.sync(ack))
         assertNull(panel.sync(spec(1,"reset","old")))
@@ -83,6 +128,33 @@ class PluginRegressionTest {
         panel.edit(TextFieldValue("after conflict"))
         assertEquals("after conflict",editors.collectInputs("p",listOf("editor"),emptyMap(),mapOf("editor" to panel)).str("editor"))
         assertNotSame(panel,editors.document("other",tabSpec))
+    }
+
+    @Test fun diffButtonsUseLiveTextAndDiscardToTheAcknowledgedRevision() {
+        val editors = PluginEditors()
+        val initial = spec(1, "auto", "A").merge { put("save_action_id", "save-file") }
+        val doc = editors.document("diff", initial)
+        val events = mutableListOf<Pair<String, JsonElement?>>()
+        val send: (String, JsonElement?) -> Unit = { action, payload -> events.add(action to payload) }
+        assertNull(editors.findDocument("other", "editor"))
+        doc.edit(TextFieldValue("B"))
+        editors.findDocument("diff", "editor")!!.command("save", send)
+        assertEquals("save-file", events.single().first)
+        assertEquals(doc.payload().merge { put("content", "B") }, events.single().second)
+        assertTrue(doc.dirty)
+        doc.edit(TextFieldValue("C\n🙂", TextRange(4)))
+        doc.sync(spec(2, "save_ack", "B"))
+        doc.command("discard", send)
+        assertEquals("B", doc.field.text)
+        assertFalse(doc.dirty)
+        assertEquals("changed", events.last().first)
+        assertEquals(doc.payload().merge { put("dirty", false); put("line", 1); put("column", 1) }, events.last().second)
+        doc.edit(TextFieldValue("D"))
+        doc.sync(initial.merge { put("revision", 2); put("read_only", true) })
+        doc.command("save", send)
+        doc.command("discard", send)
+        assertEquals("D", doc.field.text)
+        assertEquals(2, events.size)
     }
 
     @Test fun cleanAckReportsNewRevisionAndResetDiscardsWork() {

@@ -83,6 +83,7 @@ pub(super) struct PluginsState {
     install_root: Option<std::path::PathBuf>,
     // panel_plugin 与窗口的 plugin_panel_open 只描述持久辅栏。
     pub(super) panel_plugin: Option<String>,
+    parked_panels: HashMap<View, String>,
     pub(super) inspector: Option<String>,
     pub(super) panel_widths: HashMap<String, Pixels>,
     pub(super) command_tabs: Vec<CommandTab>,
@@ -100,8 +101,6 @@ pub(super) struct PluginsState {
     pending: Option<PluginOperation>,
     pub(super) popover: Option<PluginPopoverState>,
     last_popover: HashMap<View, (String, String)>,
-    popover_dismissed_views: HashSet<View>,
-    popover_was_dockable: Option<bool>,
     pub(super) popover_triggers: OverlayTriggers,
 }
 
@@ -174,8 +173,6 @@ impl Render for PluginDragPreview {
             .py_1()
             .rounded(RADIUS_CARD)
             .bg(palette.surface_bg.opacity(0.92))
-            .border_1()
-            .border_color(palette.control_border)
             .shadow_md()
             .child(
                 Icon::new(AppIcon::GripVertical)
@@ -559,8 +556,6 @@ impl PluginCompletionMenu {
                         .role(Role::ListBox)
                         .w(width)
                         .rounded(RADIUS_CARD)
-                        .border_1()
-                        .border_color(palette.control_border)
                         .bg(palette.surface_bg)
                         .shadow_md()
                         .occlude()
@@ -1872,6 +1867,22 @@ impl PluginRenderer<'_, '_> {
         rendered
     }
 
+    fn hover_parent(
+        &mut self,
+        container: Stateful<Div>,
+        children: &[UiNode],
+        path: &SharedString,
+    ) -> Stateful<Div> {
+        if !children.iter().any(reveals_on_hover) {
+            return container;
+        }
+        let state = motion::pointer_state(path.clone().into(), self.window, self.cx);
+        container.on_hover(move |hovered, window, cx| {
+            state.update(cx, |pointer, _| pointer.0 = *hovered);
+            window.refresh();
+        })
+    }
+
     fn render_aligned_children(
         &mut self,
         children: &[UiNode],
@@ -1879,10 +1890,36 @@ impl PluginRenderer<'_, '_> {
         stretch_width: bool,
     ) -> Vec<AnyElement> {
         let previous = std::mem::replace(&mut self.stretch_width, stretch_width);
+        let opacity = children.iter().any(reveals_on_hover).then(|| {
+            let state = motion::pointer_state(path.clone().into(), self.window, self.cx);
+            let over = state.read(self.cx).0;
+            motion::presence(
+                (ElementId::from("plugin-hover"), path.clone()),
+                over,
+                motion::HOVER,
+                self.window,
+                self.cx,
+            )
+            .progress
+        });
         let children = children
             .iter()
             .enumerate()
-            .filter_map(|(index, child)| self.node(child, format!("{path}/{index}").into(), false))
+            .filter_map(|(index, child)| {
+                let element = self.node(child, format!("{path}/{index}").into(), false)?;
+                Some(
+                    if let Some(alpha) = opacity.filter(|_| reveals_on_hover(child)) {
+                        div()
+                            .min_w_0()
+                            .opacity(alpha)
+                            .when(alpha <= 0., |el| el.invisible())
+                            .child(element)
+                            .into_any_element()
+                    } else {
+                        element
+                    },
+                )
+            })
             .collect();
         self.stretch_width = previous;
         children
@@ -2197,6 +2234,8 @@ impl PluginRenderer<'_, '_> {
             .on_click(self.cx.listener(move |view, _, _, cx| {
                 view.plugin_action(&plugin, &action, payload.clone(), slot.origin(), |_| {}, cx);
             }));
+        } else {
+            container = self.hover_parent(container, children, &path);
         }
         let mut container = self
             .container_interactions(container, node)
@@ -2233,7 +2272,7 @@ impl PluginRenderer<'_, '_> {
             } => {
                 let rendered = self.render_aligned_children(children, &path, false);
                 let mut container = h_flex()
-                    .id(path)
+                    .id(path.clone())
                     .min_w_0()
                     .max_w_full()
                     .gap(spacing_px(gap.as_deref(), default_gap))
@@ -2243,7 +2282,9 @@ impl PluginRenderer<'_, '_> {
                             .when(self.fixed_main || stretch_height, |el| el.min_h_0())
                     });
                 container = apply_flex_alignment(container, align.as_deref(), justify.as_deref());
-                container.children(rendered).into_any_element()
+                self.hover_parent(container, children, &path)
+                    .children(rendered)
+                    .into_any_element()
             }
             UiNode::Column {
                 children,
@@ -2259,7 +2300,7 @@ impl PluginRenderer<'_, '_> {
                     !matches!(align.as_deref(), Some("start" | "center" | "end")),
                 );
                 let mut container = v_flex()
-                    .id(path)
+                    .id(path.clone())
                     .min_w_0()
                     .max_w_full()
                     .gap(spacing_px(gap.as_deref(), default_gap))
@@ -2268,7 +2309,9 @@ impl PluginRenderer<'_, '_> {
                             .when(self.fixed_main || stretch_height, |el| el.min_h_0())
                     });
                 container = apply_flex_alignment(container, align.as_deref(), justify.as_deref());
-                container.children(rendered).into_any_element()
+                self.hover_parent(container, children, &path)
+                    .children(rendered)
+                    .into_any_element()
             }
             _ => unreachable!(),
         }
@@ -2346,6 +2389,8 @@ impl PluginRenderer<'_, '_> {
             .on_click(self.cx.listener(move |view, _, _, cx| {
                 view.plugin_action(&plugin, &action, payload.clone(), slot.origin(), |_| {}, cx);
             }));
+        } else {
+            card = self.hover_parent(card, children, &path);
         }
         self.container_interactions(card, node)
             .children(rendered)
@@ -2406,7 +2451,8 @@ impl PluginRenderer<'_, '_> {
                     .text_color(palette.text_secondary)
             }));
         v_flex()
-            .id(path)
+            .id(path.clone())
+            .map(|el| self.hover_parent(el, children, &path))
             .min_w_0()
             .max_w_full()
             .when(bg.is_none(), |el| el.pt_1())
@@ -2926,7 +2972,7 @@ impl PluginRenderer<'_, '_> {
                 if revision_changed || input.state.read(self.cx).value().as_str() != value {
                     input.state.update(self.cx, |state, cx| {
                         state.set_value(value.clone(), self.window, cx);
-                        if revision_changed && matches!(node, UiNode::ChatComposer(_)) {
+                        if matches!(node, UiNode::ChatComposer(_)) {
                             let end = state.text().len();
                             state.set_selected_range(end..end, cx);
                         }
@@ -3829,6 +3875,8 @@ impl PluginRenderer<'_, '_> {
                 icon_only,
                 tooltip,
                 pick_images_for_key,
+                menu_items,
+                diff,
                 size,
                 full_width,
                 right_panel_trigger,
@@ -3846,7 +3894,7 @@ impl PluginRenderer<'_, '_> {
                 let icon = icon.as_deref().and_then(surfaces::plugin_icon);
                 let icon_only = *icon_only == Some(true) && icon.is_some();
                 let disabled = disabled.unwrap_or(false);
-                let mut button = Button::new(path)
+                let mut button = Button::new(path.clone())
                     .min_w_0()
                     .max_w_full()
                     .disabled(disabled)
@@ -3886,78 +3934,161 @@ impl PluginRenderer<'_, '_> {
                 if let Some(icon) = icon {
                     button = button.icon(Icon::new(icon).size(px(13.)));
                 }
-                let mut button = button
-                    .when(!icon_only, |button| {
-                        if tone.as_deref() == Some("primary") {
-                            button.label(label.clone())
-                        } else {
-                            button.child(Label::new(label.clone()).min_w_0().truncate())
-                        }
-                    })
-                    .on_click(self.cx.listener(move |view, _, window, cx| {
-                        if let Some(path) = &pick_images_for_key {
-                            cx.stop_propagation();
-                            view.pick_plugin_images(&plugin, slot, path, window, cx);
-                            return;
-                        }
-                        let Some(action_id) = &action_id else { return };
-                        let mut textareas = Vec::new();
-                        let mut payload = payload.clone();
-                        if !input_keys.is_empty() {
-                            let mut inputs = serde_json::Map::new();
-                            if let Some((card, widgets)) =
-                                view.plugins.cards.get(&plugin).and_then(|card| {
-                                    card.widgets.get(&slot).map(|widgets| (card, widgets))
-                                })
-                            {
-                                for key in &input_keys {
-                                    let path = SharedString::from(format!("key/{key}"));
-                                    let value = match widgets.rendered_inputs.get(&path) {
-                                        Some(PluginInputKind::Input) => {
-                                            widgets.inputs[&path].state.read(cx).value()
-                                        }
-                                        Some(PluginInputKind::Textarea) => {
-                                            let textarea = &widgets.textareas[&path];
-                                            textareas.push(images::TextareaSubmission::new(
-                                                &plugin,
-                                                slot,
-                                                path,
-                                                textarea,
-                                                Some(key.clone()),
-                                            ));
-                                            textarea.state.read(cx).value()
-                                        }
-                                        None => {
-                                            let Some(diff) = card.shared_diffs.editors.get(&path)
-                                            else {
-                                                continue;
-                                            };
-                                            diff.editor.read(cx).value(cx)
-                                        }
-                                    };
-                                    inputs.insert(key.clone(), Value::String(value.to_string()));
+                let button = button.when(!icon_only, |button| {
+                    if tone.as_deref() == Some("primary") {
+                        button.label(label.clone())
+                    } else {
+                        button.child(Label::new(label.clone()).min_w_0().truncate())
+                    }
+                });
+                let mut button = if !menu_items.is_empty() && !disabled {
+                    let key = SharedString::from(format!("plugin/{slot:?}/{plugin}/{path}"));
+                    let menu_key = key.clone();
+                    let view = self.cx.weak_entity();
+                    let owner = view.clone();
+                    let items = menu_items.clone();
+                    button
+                        .dropdown_menu(move |menu, _, cx| {
+                            TetherWindow::clear_overlay_on_menu_release(
+                                view.clone(),
+                                menu_key.clone(),
+                                cx,
+                            );
+                            items.iter().fold(
+                                menu.min_w(px(144.)).max_w(px(320.)).scrollable(true),
+                                |menu, item| {
+                                    let label = item.label.clone();
+                                    let color = tone_color(item.tone.as_deref(), cx)
+                                        .filter(|_| !item.disabled);
+                                    let plugin = plugin.clone();
+                                    let view = view.clone();
+                                    let action = item.action_id.clone();
+                                    let payload = item.payload.clone().unwrap_or(Value::Null);
+                                    menu.item(
+                                        PopupMenuItem::element(move |_, _| {
+                                            Label::new(label.clone())
+                                                .truncate()
+                                                .when_some(color, |el, c| el.text_color(c))
+                                        })
+                                        .accessibility_label(item.label.clone())
+                                        .when_some(
+                                            item.icon.as_deref().and_then(plugin_icon),
+                                            |item, icon| item.icon(Icon::new(icon)),
+                                        )
+                                        .disabled(item.disabled)
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                let _ = view.update(cx, |view, cx| {
+                                                    view.plugin_action(
+                                                        &plugin,
+                                                        &action,
+                                                        payload.clone(),
+                                                        slot.origin(),
+                                                        |_| {},
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        ),
+                                    )
+                                },
+                            )
+                        })
+                        .on_open_change(move |open, _, cx| {
+                            let _ = owner.update(cx, |view, cx| {
+                                view.set_overlay_open(key.clone(), *open, cx)
+                            });
+                        })
+                        .into_any_element()
+                } else {
+                    let diff = diff.as_ref().map(|target| {
+                        (
+                            target.diff_action,
+                            SharedString::from(format!("key/{}", target.diff_key)),
+                        )
+                    });
+                    button
+                        .on_click(self.cx.listener(move |view, _, window, cx| {
+                            if let Some((command, key)) = &diff {
+                                cx.stop_propagation();
+                                if let Some(diff) = view
+                                    .plugins
+                                    .cards
+                                    .get(&plugin)
+                                    .and_then(|card| card.shared_diffs.editors.get(key))
+                                {
+                                    diff.editor.update(cx, |editor, cx| {
+                                        editor.command(*command, window, cx)
+                                    });
                                 }
+                                return;
                             }
-                            payload = match payload {
-                                Value::Object(mut object) => {
-                                    object.insert("inputs".into(), Value::Object(inputs));
-                                    Value::Object(object)
+                            if let Some(path) = &pick_images_for_key {
+                                cx.stop_propagation();
+                                view.pick_plugin_images(&plugin, slot, path, window, cx);
+                                return;
+                            }
+                            let Some(action_id) = &action_id else { return };
+                            let mut textareas = Vec::new();
+                            let mut payload = payload.clone();
+                            if !input_keys.is_empty() {
+                                let mut inputs = serde_json::Map::new();
+                                if let Some((card, widgets)) =
+                                    view.plugins.cards.get(&plugin).and_then(|card| {
+                                        card.widgets.get(&slot).map(|widgets| (card, widgets))
+                                    })
+                                {
+                                    for key in &input_keys {
+                                        let path = SharedString::from(format!("key/{key}"));
+                                        let value = match widgets.rendered_inputs.get(&path) {
+                                            Some(PluginInputKind::Input) => {
+                                                widgets.inputs[&path].state.read(cx).value()
+                                            }
+                                            Some(PluginInputKind::Textarea) => {
+                                                let textarea = &widgets.textareas[&path];
+                                                textareas.push(images::TextareaSubmission::new(
+                                                    &plugin,
+                                                    slot,
+                                                    path,
+                                                    textarea,
+                                                    Some(key.clone()),
+                                                ));
+                                                textarea.state.read(cx).value()
+                                            }
+                                            None => {
+                                                let Some(diff) =
+                                                    card.shared_diffs.editors.get(&path)
+                                                else {
+                                                    continue;
+                                                };
+                                                diff.editor.read(cx).value(cx)
+                                            }
+                                        };
+                                        inputs
+                                            .insert(key.clone(), Value::String(value.to_string()));
+                                    }
                                 }
-                                Value::Null => json!({"inputs": inputs}),
-                                value => json!({"value": value, "inputs": inputs}),
-                            };
-                        }
-                        view.plugin_submit_with_images(
-                            plugin.clone(),
-                            action_id.clone(),
-                            payload,
-                            textareas,
-                            slot,
-                            window,
-                            cx,
-                        );
-                    }))
-                    .into_any_element();
+                                payload = match payload {
+                                    Value::Object(mut object) => {
+                                        object.insert("inputs".into(), Value::Object(inputs));
+                                        Value::Object(object)
+                                    }
+                                    Value::Null => json!({"inputs": inputs}),
+                                    value => json!({"value": value, "inputs": inputs}),
+                                };
+                            }
+                            view.plugin_submit_with_images(
+                                plugin.clone(),
+                                action_id.clone(),
+                                payload,
+                                textareas,
+                                slot,
+                                window,
+                                cx,
+                            );
+                        }))
+                        .into_any_element()
+                };
                 if !disabled {
                     if *right_panel_trigger {
                         button = OverlayTrigger::wrap(button, self.right_panel_triggers);
@@ -4559,6 +4690,19 @@ impl Element for PluginSurfaceTree {
     ) {
         self.child.paint(window, cx);
     }
+}
+
+fn reveals_on_hover(child: &UiNode) -> bool {
+    matches!(
+        child,
+        UiNode::Box {
+            reveal_on_hover: true,
+            ..
+        } | UiNode::Row {
+            reveal_on_hover: true,
+            ..
+        }
+    )
 }
 
 fn plugin_dropdown(

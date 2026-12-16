@@ -5,31 +5,43 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>文件预览</title>
   <link rel="stylesheet" href="style.css">
+  <script defer src="icons.js"></script>
   <script defer src="render.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
   <aside hidden>
-    <div class="bar"><strong id="workspace"></strong><button id="hidden">隐藏项</button><button id="collapse" title="收起目录">×</button></div>
-    <input type="search" id="search" placeholder="搜索工作区文件" aria-label="搜索工作区文件">
-    <div id="opened"></div>
+    <div class="bar"><strong id="workspace"></strong><button id="hidden"></button><button id="collapse"></button></div>
+    <label id="lookup"><input type="search" id="search" placeholder="搜索工作区文件" aria-label="搜索工作区文件"></label>
     <nav></nav>
+    <div id="opened"></div>
+    <div id="split" role="separator" aria-label="调整目录宽度" aria-orientation="vertical" tabindex="0"></div>
   </aside>
   <main>
     <header class="bar">
-      <button id="tree" title="工作区文件">目录</button>
+      <button id="tree"></button>
       <div id="tabs"></div>
-      <button id="slot">全宽 ↗</button>
+      <div id="changes" hidden>
+        <span class="dot"></span><span class="unsaved">未保存</span>
+        <button id="discard"></button><button class="primary" id="save">保存 <kbd>⌘S</kbd></button>
+      </div>
+      <button id="slot"></button>
+      <button id="close"></button>
     </header>
-    <div id="path" class="bar"></div>
-    <div class="bar" id="tools"></div>
-    <div class="bar" id="find" hidden>
+    <div class="bar" id="toolbar" hidden>
+      <div id="tools"></div>
+      <div id="actions"></div>
+      <button id="more"></button>
+    </div>
+    <div id="menu" class="popup" hidden></div>
+    <div id="switcher" class="popup" hidden></div>
+    <div id="find" class="popup" hidden>
       <input type="search" placeholder="查找当前内容" aria-label="查找当前内容">
-      <small></small><button>↑</button><button>↓</button><button>×</button>
+      <small></small><button></button><button></button><button></button>
     </div>
     <div id="warning" hidden></div>
     <section id="canvas"><div class="empty">正在连接工作区…</div></section>
-    <footer></footer>
+    <footer hidden><span id="crumb"></span><span id="info"></span><span id="cursor"></span></footer>
   </main>
   <div id="notice" hidden role="status"></div>
 </body>

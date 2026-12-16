@@ -77,7 +77,7 @@ fn click(visual: &mut VisualTestContext, selector: &'static str) {
 }
 
 #[gpui_kit::test]
-fn card_only_submits_a_repeated_single_choice_after_all_questions_are_answered(
+fn single_choice_requires_explicit_submit_after_all_questions_are_answered(
     cx: &mut TestAppContext,
 ) {
     let fixture = QuestionFixture::start(vec![question("first", false), question("second", false)]);
@@ -87,6 +87,23 @@ fn card_only_submits_a_repeated_single_choice_after_all_questions_are_answered(
     assert!(visual.debug_bounds("session-pending-question").is_some());
     click(&mut visual, "question-submit");
     click(&mut visual, "question-option:0:0");
+    let option = visual.debug_bounds("question-option:0:0").unwrap();
+    visual.update(|window, cx| {
+        let palette = crate::ui::palette::Palette::current(cx);
+        let center = option.center().scale(window.scale_factor());
+        let quads = window.painted_quads();
+        assert!(
+            quads.iter().any(|quad| quad.bounds.contains(&center)
+                && quad.background == palette.selected_bg().into()),
+            "选中项使用柔和底色"
+        );
+        assert!(
+            quads.iter().any(|quad| quad.bounds.contains(&center)
+                && quad.border_color == palette.accent
+                && quad.border_widths.left.0 > 0.),
+            "选中项需要强调色边线"
+        );
+    });
     click(&mut visual, "question-option:0:0");
     assert!(visual.debug_bounds("question-repeat-hint").is_none());
     assert!(fixture
@@ -95,13 +112,18 @@ fn card_only_submits_a_repeated_single_choice_after_all_questions_are_answered(
         .is_some());
 
     click(&mut visual, "question-option:1:0");
-    assert!(visual.debug_bounds("question-repeat-hint").is_some());
+    assert!(visual.debug_bounds("question-repeat-hint").is_none());
     click(&mut visual, "question-option:0:1");
     assert!(fixture
         .runtime
         .pending_question(&fixture.session.id)
         .is_some());
     click(&mut visual, "question-option:0:1");
+    assert!(fixture
+        .runtime
+        .pending_question(&fixture.session.id)
+        .is_some());
+    click(&mut visual, "question-submit");
     assert_eq!(
         fixture.answers.recv_timeout(WAIT).unwrap(),
         UserQuestionResponse::Submitted(vec![
@@ -210,13 +232,19 @@ fn new_question_discards_previous_draft_and_skip_dismisses_the_request(cx: &mut 
     let composer = visual.debug_bounds("composer").unwrap();
     let scroll = visual.debug_bounds("question-scroll").unwrap();
     let skip = visual.debug_bounds("question-dismiss").unwrap();
+    let controls = visual.debug_bounds("composer-controls").unwrap();
+    assert!(controls.size.height <= px(540. * 0.36) + px(1.));
+    assert!(controls.contains(&skip.center()));
     assert_eq!(card.size.width, composer.size.width);
-    assert!(card.bottom() <= queue.top() && queue.bottom() <= composer.top());
+    assert!(
+        card.bottom() <= queue.top() && queue.bottom() <= composer.top(),
+        "{card:?} {queue:?} {composer:?}"
+    );
     assert!(scroll.size.height <= px(340.) && skip.top() >= scroll.bottom());
     assert!(composer.bottom() <= px(540.));
 
     click(&mut visual, "question-option:0:0");
-    assert!(visual.debug_bounds("question-repeat-hint").is_some());
+    assert!(visual.debug_bounds("question-repeat-hint").is_none());
     visual.simulate_event(ScrollEvent {
         position: scroll.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),

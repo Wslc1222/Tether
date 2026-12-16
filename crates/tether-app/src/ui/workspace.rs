@@ -87,8 +87,6 @@ impl Render for WorkspaceDragPreview {
             .py_1()
             .rounded(RADIUS_CARD)
             .bg(palette.surface_bg)
-            .border_1()
-            .border_color(palette.control_border)
             .shadow_md()
             .text_color(palette.text_primary)
             .child(Icon::new(self.icon).size(px(14.)).flex_shrink_0())
@@ -234,8 +232,9 @@ impl TetherWindow {
                             .child(chevron.size(px(11.)).flex_shrink_0())
                             .child(
                                 Label::new(name)
-                                    .text_size(px(13.5))
-                                    .font_semibold()
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_secondary)
+                                    .font_medium()
                                     .truncate(),
                             ),
                     )
@@ -276,6 +275,7 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) -> Popover {
         let id: SharedString = group.id.clone().into();
+        let delete_title = format!("删除分组「{}」？", group.name);
         let menu_id = id.clone();
         let view = cx.weak_entity();
         let ready = self.runtime.is_some();
@@ -319,24 +319,27 @@ impl TetherWindow {
                             let delete = PopupMenuItem::new("删除分组")
                                 .icon(Icon::new(AppIcon::Trash2))
                                 .disabled(!ready)
-                                .on_click({
-                                    let (view, id) = (view.clone(), id.clone());
-                                    move |_, _, cx| {
-                                        let _ = view.update(cx, |view, cx| {
-                                            if let Some(runtime) = &view.runtime {
-                                                if let Err(error) =
-                                                    runtime.delete_workspace_group(&id)
-                                                {
-                                                    view.toast(
-                                                        ToastKind::Warning,
-                                                        format!("删除分组失败：{error}"),
-                                                        cx,
-                                                    );
-                                                }
-                                            }
-                                        });
-                                    }
-                                });
+                                .danger().on_click({
+     let (view,id,title)=(view.clone(),id.clone(),delete_title.clone());
+     move |_,window,cx| {
+        let id=id.clone();
+        let _=view.update(cx,|_,cx|{
+            let answer=window.prompt(PromptLevel::Warning,&title, Some("组内工作区将移至顶层，保留全部会话。"), &[PromptButton::cancel("取消"),PromptButton::new("删除")],cx);
+            cx.spawn_in(window,async move |view,cx|{
+                if answer.await==Ok(1) {
+                    let _=view.update_in(cx, |view,_,cx| {
+                        if let Some(runtime)=&view.runtime {
+                            match runtime.delete_workspace_group(&id) {
+                                Ok(()) => view.toast(ToastKind::Success,"已删除分组",cx),
+                                Err(error)=>view.toast(ToastKind::Warning,format!("删除分组失败：{error}"),cx),
+                            }
+                        }
+                    });
+                }
+            }).detach();
+        });
+     }
+});
                             menu.item(rename).item(delete)
                         });
                         window
@@ -671,11 +674,20 @@ impl TetherWindow {
                             .gap(px(6.))
                             .child(chevron.size(px(11.)).flex_shrink_0())
                             .child(
+                                Icon::new(if collapsed {
+                                    AppIcon::FolderClosed
+                                } else {
+                                    AppIcon::FolderOpen
+                                })
+                                .size(px(14.))
+                                .flex_shrink_0(),
+                            )
+                            .child(
                                 Label::new(workspace.name.clone())
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(13.5))
+                                    .text_size(px(13.))
                                     .line_height(px(18.))
                                     .text_color(palette.text_primary)
                                     .font_semibold(),

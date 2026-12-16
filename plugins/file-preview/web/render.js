@@ -33,7 +33,7 @@ function highlight(node, text, lang) {
     const token = match[0];
     if (token[0] === "#" && !["python","shell","ruby","yaml","toml"].includes(lang)) continue;
     const cls = /^[#/]/.test(token) ? "comment" : /^['"`]/.test(token) ? "str" :
-      /^\d/.test(token) ? "num" : keywords.has(token) ? "key" : "";
+      /^\d/.test(token) ? "num" : keywords.has(token) ? "key" : text[match.index+token.length]==="(" ? "fn" : "";
     if (!cls) continue;
     node.append(text.slice(start, match.index), el("i", token, cls));
     start = match.index + token.length;
@@ -41,38 +41,10 @@ function highlight(node, text, lang) {
   node.append(text.slice(start));
 }
 
-function source(text, lang, anchor) {
-  const box = el("div", null, "source");
-  const wrap = button("换行", () => wrap.classList.toggle("selected", box.classList.toggle("wrap")));
-  tools.append(wrap);
-  const lines = text.split(/\r?\n/);
-  if (anchor) {
-    const line = Math.max(1, Math.min(lines.length, anchor.line));
-    const column = Math.min(lines[line-1].length+1, Math.max(1, anchor.column));
-    anchor = {line, column, end:Math.max(line, Math.min(lines.length, anchor.end))};
-  }
-  let focus;
-  lines.forEach((line, i) => {
-    const row = el("div", null, "row"), code = el("span");
-    if (i + 1 >= anchor?.line && i + 1 <= anchor.end) row.classList.add("target");
-    if (i + 1 === anchor?.line) focus = code;
-    if (text.length < 240000) highlight(code, line, lang);
-    else code.textContent = line;
-    row.append(el("b", i+1), code);
-    box.append(row);
-  });
-  canvas.append(box);
-  if (focus) requestAnimationFrame(() => {
-    if (!box.isConnected) return;
-    focus.scrollIntoView({block:"center"});
-    if (anchor.column > 1) canvas.scrollLeft = Math.max(0, (anchor.column-1)*7.25 - canvas.clientWidth/2);
-  });
-}
-
 let imageNumber = 0;
 const relativeImages = new Map();
 function inline(parent, line) {
-  const pattern = /!\[([^\]]*)\]\(([^)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*|\[([^\]]+)\]\([^)]+\)/g;
+  const pattern = /!\[([^\]]*)\]\(([^)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*|\[([^\]]+)\]\(([^)]+)\)/g;
   let start = 0;
   for (const m of line.matchAll(pattern)) {
     parent.append(line.slice(start,m.index));
@@ -92,6 +64,14 @@ function inline(parent, line) {
         if(entry.url) img.src=entry.url;
         else entry.nodes.push(img);
       }
+    } else if(m[7] && /^(https?:\/\/|mailto:)/i.test(m[7])) {
+      const link=el("a",m[6]);
+      link.href=m[7];
+      link.onclick=e=>{
+        e.preventDefault();
+        bridge.invoke("app.open_url",{url:link.href}).catch(error=>notice(error.message));
+      };
+      parent.append(link);
     } else parent.append(el(m[3] ? "strong" : m[4] ? "code" : m[5] ? "em" : "span", m[3]||m[4]||m[5]||m[6]));
     start = m.index+m[0].length;
   }
@@ -100,7 +80,10 @@ function inline(parent, line) {
 
 function markdown(parent, text, toc) {
   let fence, list;
-  for (const line of text.split(/\r?\n/)) {
+  const lines=text.split(/\r?\n/);
+  const cells=line=>line.trim().replace(/^\||\|$/g,"").split("|").map(value=>value.trim());
+  for (let n=0;n<lines.length;n++) {
+    const line=lines[n];
     if (line.startsWith("```")) {
       if (fence) fence = null;
       else { fence = el("pre"); fence.langName = line.slice(3).trim(); parent.append(fence); }
@@ -111,17 +94,41 @@ function markdown(parent, text, toc) {
     const item = /^\s*([-*+]|\d+\.)\s+(.*)/.exec(line);
     if (!item) list = null;
     if (!line) continue;
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) { parent.append(el("hr")); continue; }
+    if(line.includes("|") && lines[n+1]?.includes("|") && cells(lines[n+1]).every(v=>/^:?-{3,}:?$/.test(v))) {
+      const grid=el("table"), head=grid.createTHead().insertRow();
+      for(const label of cells(line)) {
+        const th=el("th"); inline(th,label); head.append(th);
+      }
+      const body=grid.createTBody();
+      n++;
+      while(lines[n+1]?.includes("|")) {
+        const row=body.insertRow();
+        for(const value of cells(lines[++n])) inline(row.insertCell(),value);
+      }
+      parent.append(grid);
+      continue;
+    }
     if (item) {
       if (!list) { list = el(item[1].endsWith(".") ? "ol" : "ul"); parent.append(list); }
-      const li = el("li"); list.append(li); inline(li,item[2]); continue;
+      const li = el("li"); list.append(li);
+      const task=/^\[([ xX])\]\s+(.*)/.exec(item[2]);
+      if(task) {
+        li.className="task";
+        const box=el("input");
+        box.type="checkbox"; box.checked=task[1]!==" "; box.disabled=true;
+        li.append(box);
+      }
+      inline(li,task?task[2]:item[2]); continue;
     }
     const block = el(heading ? "h"+heading[1].length : line.startsWith("> ") ? "blockquote" : "p");
     parent.append(block);
     inline(block,heading ? heading[2] : line.replace(/^> /,""));
-    if (heading && toc) toc.append(button("　".repeat(heading[1].length-1)+block.textContent, () => {
-      toc.hidden = true;
-      block.scrollIntoView();
-    }));
+    if (heading && toc) {
+      const jump=button(block.textContent,()=>{toc.hidden=true;block.scrollIntoView();});
+      jump.style.paddingLeft=heading[1].length*12+"px";
+      toc.append(jump);
+    }
   }
 }
 
@@ -177,7 +184,7 @@ function grid(doc) {
     if (db) send("page",{table:doc.table,page:page+delta});
     else { page+=delta; paint(); }
   }
-  const prev = button("‹",()=>move(-1)), next = button("›",()=>move(1));
+  const prev = action("chevron-left","上一页",()=>move(-1)), next = action("chevron-right","下一页",()=>move(1));
   tools.append(filter,prev,info,next);
   filter.oninput = () => { if (!db) page=0; paint(); };
   function paint() {
@@ -215,8 +222,10 @@ function picture(doc) {
     draw();
   }
   const label = el("small");
-  tools.append(button("适应",()=>{autoFit=true;fit();}),button("1:1",()=>{autoFit=false;x=y=0;scale=1;draw();}),label,
-    button("棋盘格",()=>stage.classList.toggle("check")));
+  tools.append(action("maximize","适应",()=>{autoFit=true;fit();}),action("square-dashed","1:1",()=>{autoFit=false;x=y=0;scale=1;draw();}),label,
+    action("zoom-out","缩小",()=>{autoFit=false;scale=Math.max(.05,scale/1.25);draw();}),
+    action("zoom-in","放大",()=>{autoFit=false;scale=Math.min(8,scale*1.25);draw();}),
+    action("grid-2x2","棋盘格",()=>stage.classList.toggle("check")));
   stage.onwheel=e=>{
     e.preventDefault();
     autoFit=false;
@@ -258,7 +267,7 @@ function render(doc) {
   const article = el("article");
   if (["pdf","media","font","image"].includes(doc.kind) && !doc.file_url) {
     canvas.append(el("div","文件地址不可用","empty"),article);
-    canvas.firstChild.append(button("系统快速查看",()=>send("quick_look"),"primary"));
+    canvas.firstChild.append(action("eye","系统快速查看",()=>send("quick_look")));
     return;
   }
   switch (doc.kind) {
@@ -266,7 +275,7 @@ function render(doc) {
       const toc = el("div",null,"toc");
       toc.hidden=true;
       canvas.append(toc,article); markdown(article,doc.source,toc);
-      if(toc.childElementCount) tools.append(button("大纲",()=>{toc.hidden=!toc.hidden;}));
+      if(toc.childElementCount) tools.append(action("list","大纲",()=>{toc.hidden=!toc.hidden;}));
       break;
     }
     case "json": {
@@ -286,9 +295,9 @@ function render(doc) {
       const image=el("img",null,"pdf-page"), status=el("small");
       // 首次成功绘制前，以失败页为翻页起点，不把它当作已显示的页面。
       let page=0,total=0,failed=0;
-      const prev=button("上一页",()=>load((page||failed)-1)), next=button("下一页",()=>load((page||failed)+1));
-      const retry=button("重试",()=>load(failed));
-      const skip=button("跳过",()=>load(failed+Math.sign(failed-page)));
+      const prev=action("chevron-left","上一页",()=>load((page||failed)-1)), next=action("chevron-right","下一页",()=>load((page||failed)+1));
+      const retry=action("refresh-cw","重试",()=>load(failed));
+      const skip=action("skip-forward","跳过",()=>load(failed+Math.sign(failed-page)));
       function load(number) {
         prev.disabled=next.disabled=true;
         retry.hidden=skip.hidden=true;
@@ -302,12 +311,12 @@ function render(doc) {
           previewUrl=URL.createObjectURL(blob);
           image.src=previewUrl;
           page=number;
-          status.textContent=page+" / "+total;
+          status.title=status.textContent=page+" / "+total;
           canvas.scrollTop=0;
         }).catch(()=>{
           if(!image.isConnected) return;
           failed=number;
-          status.textContent="第 "+number+" 页无法绘制"+(page?"，仍显示 "+page+" / "+total:total?"，共 "+total+" 页":"");
+          status.title=status.textContent="第 "+number+" 页无法绘制"+(page?"，仍显示 "+page+" / "+total:total?"，共 "+total+" 页":"");
           retry.hidden=false;
           const target=number+Math.sign(number-page);
           skip.hidden=target<1 || target>total;
@@ -316,7 +325,15 @@ function render(doc) {
           next.disabled=(page||failed)>=total;
         });
       }
-      tools.append(prev,status,next,retry,skip,el("small","完整排版可用快速查看"));
+      let scale=100;
+      const zoom=action("maximize","适应宽度",()=>resize(100));
+      function resize(value) {
+        scale=Math.max(25,Math.min(300,value));
+        image.style.width=scale+"%";
+        zoom.title="适应宽度 · 当前 "+scale+"%";
+      }
+      tools.append(prev,status,next,retry,skip,action("zoom-out","缩小",()=>resize(scale-25)),
+        zoom,action("zoom-in","放大",()=>resize(scale+25)));
       image.alt=doc.name;
       canvas.append(image); load(1); break;
     }
@@ -366,7 +383,7 @@ function render(doc) {
       });
       break;
     case "docx": case "pptx":
-      tools.append(el("small","快速查看可显示完整排版"));
+
       for(const block of doc.blocks || []) article.append(block.rows ? table([],block.rows) : el(block.heading?"h2":"p",block.text));
       doc.slides?.forEach((slide,i)=>{
         const card=el("div",null,"card"); card.append(el("small","第 "+(i+1)+" 页"));
@@ -374,7 +391,7 @@ function render(doc) {
       });
       canvas.append(article); break;
     default:
-      article.append(button("系统快速查看（Quick Look）",()=>send("quick_look"),"primary"),
+      article.append(action("eye","系统快速查看（Quick Look）",()=>send("quick_look")),
         el("p",doc.name+" · "+size(doc.size)),el("small","十六进制 · 前 4 KiB"),el("pre",doc.dump));
       canvas.append(article);
   }

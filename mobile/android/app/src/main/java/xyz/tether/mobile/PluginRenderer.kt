@@ -32,7 +32,8 @@ internal fun tone(name: String) = with(TetherPalette) {
         "warning" -> statusWarn
         "danger","error" -> statusErr
         "bot", "brain" -> botAccent
-        "accent","primary","info" -> accent
+        "accent","primary" -> accent
+        "info" -> info
         "muted","secondary" -> textSecondary
         else -> textBody
     }
@@ -305,6 +306,7 @@ private fun PluginUi.ModelPicker(n: JsonObject) {
 private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: Boolean, color: Color) {
     val kind = n.str("kind")
     val palette = TetherPalette
+    // reveal_on_hover 在触屏上保持容器和子操作常显。
     val row = kind == "row" || n.str("direction") in listOf("row","horizontal")
     val lane = n.str("surface") == "lane"
     val shape = if (n.str("radius") == "full") RoundedCornerShape(50) else RoundedCornerShape(spacing(n.str("radius","md")))

@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use serde_json::{json, Value};
 use similar::{ChangeTag, DiffTag, TextDiff};
-use tether_plugins::{DiffEditor, DiffEditorMode, DiffEditorSyncMode};
+use tether_plugins::{ui::DiffCommand, DiffEditor, DiffEditorMode, DiffEditorSyncMode};
 
 use super::palette::Palette;
 
@@ -193,6 +193,7 @@ pub(super) struct DiffView {
     spec: DiffEditor,
     panes: [Pane; 2],
     dirty: bool,
+    position: (u32, u32),
     width: Pixels,
     dark: bool,
     saved_baseline: String,
@@ -285,12 +286,19 @@ impl DiffView {
         for (side, pane) in panes.iter().enumerate() {
             subscriptions.push(cx.observe(&pane.state, move |view, _, cx| {
                 view.sync_scroll(side, cx);
+                if side == 1 && view.spec.change_action_id.is_some() {
+                    let position = view.panes[1].state.read(cx).cursor_position();
+                    if view.position != (position.line + 1, position.character + 1) {
+                        view.report_dirty(false, cx);
+                    }
+                }
             }));
         }
         let mut view = Self {
             spec: spec.clone(),
             panes,
             dirty: false,
+            position: (1, 1),
             width: px(0.),
             dark: Palette::current(cx).is_dark,
             saved_baseline: spec.modified.clone(),
@@ -307,9 +315,38 @@ impl DiffView {
         self.panes[1].state.read(cx).value()
     }
 
+    pub(super) fn command(
+        &mut self,
+        command: DiffCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.spec.read_only {
+            return;
+        }
+        match command {
+            DiffCommand::Save => {
+                if let Some(id) = &self.spec.save_action_id {
+                    self.dispatch(id, "content", json!(self.value(cx).as_ref()), cx);
+                }
+            }
+            DiffCommand::Discard => {
+                self.panes[1].state.update(cx, |state, cx| {
+                    state.set_value(self.saved_baseline.clone(), window, cx)
+                });
+                self.report_dirty(true, cx);
+                self.recompute(Duration::ZERO, cx);
+            }
+        }
+    }
+
     fn report_dirty(&mut self, confirmed: bool, cx: &mut Context<Self>) {
-        let dirty = self.panes[1].state.read(cx).text() != &self.saved_baseline;
-        if confirmed || dirty != self.dirty {
+        let editor = self.panes[1].state.read(cx);
+        let dirty = editor.text() != &self.saved_baseline;
+        let cursor = editor.cursor_position();
+        let position = (cursor.line + 1, cursor.character + 1);
+        if confirmed || dirty != self.dirty || self.position != position {
+            self.position = position;
             self.dirty = dirty;
             if let Some(id) = &self.spec.change_action_id {
                 self.dispatch(id, "dirty", json!(dirty), cx);
@@ -519,6 +556,10 @@ impl DiffView {
             .unwrap_or_default();
         payload.insert("path".into(), json!(self.spec.path));
         payload.insert("revision".into(), json!(self.spec.revision));
+        if field == "dirty" {
+            payload.insert("line".into(), json!(self.position.0));
+            payload.insert("column".into(), json!(self.position.1));
+        }
         payload.insert(field.into(), value);
         cx.emit(DiffAction {
             id: id.to_owned(),
@@ -594,10 +635,8 @@ impl Render for DiffView {
                 !self.spec.read_only && self.spec.save_action_id.is_some(),
                 |el| {
                     el.key_context("EditableDiff").on_action(cx.listener(
-                        |view, _: &SaveDiff, _, cx| {
-                            if let Some(id) = &view.spec.save_action_id {
-                                view.dispatch(id, "content", json!(view.value(cx).as_ref()), cx);
-                            }
+                        |view, _: &SaveDiff, window, cx| {
+                            view.command(DiffCommand::Save, window, cx)
                         },
                     ))
                 },
@@ -823,7 +862,7 @@ mod tests {
             assert_eq!(events.borrow().len(), before + 1);
             assert_eq!(
                 events.borrow().last().unwrap().1,
-                json!({"workspace":"current","path":"test.txt","revision":revision,"dirty":true})
+                json!({"workspace":"current","path":"test.txt","revision":revision,"dirty":true,"line":1,"column":3})
             );
         }
         handle
@@ -852,7 +891,7 @@ mod tests {
         assert_eq!(events.borrow().len(), before + 1);
         assert_eq!(
             events.borrow().last().unwrap().1,
-            json!({"workspace":"current","path":"test.txt","revision":4,"dirty":false})
+            json!({"workspace":"current","path":"test.txt","revision":4,"dirty":false,"line":1,"column":3})
         );
         visual.simulate_keystrokes("cmd-z");
         visual.update(|_, cx| assert_ne!(right.read(cx).value().as_ref(), spec.modified));

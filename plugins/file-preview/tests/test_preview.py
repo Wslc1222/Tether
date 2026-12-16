@@ -75,9 +75,30 @@ class PreviewTests(unittest.TestCase):
 
     def test_anchors(self):
         for key, expected in [("L42",(42,1,42)), ("L42C10",(42,10,42)),
-                              ("#L10-L20",(10,1,20)), ("42:8",(42,8,42))]:
+                              ("#L10-L20",(10,1,20)), ("42:8",(42,8,42)),
+                              ("#L12C3-L20",(12,3,20))]:
             self.assertEqual(tuple(parse_anchor(key).values()),expected)
         self.assertIsNone(parse_anchor("foo"))
+
+    def test_anchor_is_sent_once_per_open_even_after_multiple_saves(self):
+        path = self.put("link.py", "first\nsecond\nthird")
+        plugin = Plugin()
+        plugin.roots["project"] = self.root
+        frames = []
+        opening = dict(id="open", method="ui.open_file", params=dict(
+            path=str(path), anchor="#L2C3-L3", context=dict(workspace_id="project")))
+        with patch("main.emit", frames.append):
+            plugin.handle(opening)
+            plugin.message(dict(type="ready"))
+            for revision in (1, 2):
+                plugin.message(dict(type="save", path=str(path), revision=revision, savingSeq=revision,
+                                    content=f"first\nsecond\nthird {revision}"))
+            plugin.handle(opening)
+        states = [f["params"]["payload"] for f in frames
+                  if f.get("method") == "webview.post_message" and f["params"]["payload"]["type"] == "state"]
+        anchor = dict(line=2, column=3, end=3)
+        self.assertEqual([state["anchor"] for state in states], [anchor, None, None, anchor])
+        self.assertEqual(path.read_text(), "first\nsecond\nthird 2")
 
     def test_atomic_write_boundaries_conflicts(self):
         outside = self.put("../outside", "safe").resolve()

@@ -10,11 +10,11 @@ const assert = require("node:assert/strict");
 class Element {
   constructor(tag) {
     this.tag=tag;
-    this.style={};
+    this.style={setProperty(name,value){this[name]=value;}};
     this.childNodes=[];
     this.classes=new Set();
     this.classList={
-      add:name=>this.classes.add(name),
+      add:name=>this.classes.add(name),remove:name=>this.classes.delete(name),
       toggle:(name,on)=>on?this.classes.add(name):this.classes.delete(name)
     };
     this.isConnected=true;
@@ -23,9 +23,25 @@ class Element {
   set textContent(value) { this.childNodes=value===""?[]:[String(value)]; }
   get textContent() { return this.childNodes.map(node=>node.textContent??node).join(""); }
   setAttribute(name,value) { this[name]=value; }
-  append(...nodes) { this.childNodes.push(...nodes); }
-  replaceChildren(...nodes) { this.childNodes=nodes; }
+  append(...nodes) {
+    for(const node of nodes) {
+      if(node instanceof Element) {
+        if(node.parentNode) node.remove();
+        node.parentNode=this;
+      }
+      this.childNodes.push(node);
+    }
+  }
+  replaceChildren(...nodes) { this.childNodes=[]; this.append(...nodes); }
   querySelectorAll(name) { return name==="button"?[new Element(),new Element(),new Element()]:[]; }
+  get children() { return this.childNodes; }
+  get firstChild() { return this.childNodes[0]; }
+  get lastChild() { return this.childNodes.at(-1); }
+  prepend(node) { this.childNodes.unshift(node); }
+  remove() { this.parentNode.childNodes.splice(this.parentNode.childNodes.indexOf(this),1); }
+  setSelectionRange(start,end,direction="none") {
+    this.selectionStart=start;this.selectionEnd=end;this.selectionDirection=direction;
+  }
   focus() {}
   scrollIntoView() {}
 }
@@ -44,7 +60,7 @@ const context=vm.createContext({
   },
   document:{
     body:new Element(), documentElement:new Element(), fonts:new Set(),
-    createElement:tag=>new Element(tag),createTreeWalker:()=>({nextNode:()=>null}),
+    createElement:tag=>new Element(tag),createElementNS:(_,tag)=>new Element(tag),createTreeWalker:()=>({nextNode:()=>null}),
     querySelector:name=>{
       if(!elements.has(name)) elements.set(name,new Element(name));
       return elements.get(name);
@@ -60,7 +76,7 @@ const context=vm.createContext({
   },
   deliver:payload=>message({payload})
 });
-for(const file of ["web/render.js","web/app.js"]) {
+for(const file of ["web/icons.js","web/render.js","web/app.js"]) {
   vm.runInContext(fs.readFileSync(path.resolve(__dirname,"..",file),"utf8"),context,{filename:file});
 }
 vm.runInContext(`
@@ -127,8 +143,10 @@ assert.equal(sent.length,readOnlyCount);
 
 vm.runInContext(`
 deliver(stateFor("a.py","start"));
-paint("edit");
+assert.equal(editor.value,"start");
+assert.equal($("#changes").hidden,true);
 editor.value="first"; editor.oninput();
+assert.equal($("#changes").hidden,false);
 save();
 const req=sent.at(-1);
 assert.equal(req.type,"save");
@@ -159,6 +177,27 @@ assert.equal(dirty,false);
 query.value="first";
 query.oninput();
 assert.equal(hits.length,1);
+deliver({...stateFor("range.py",Array(25).fill("abcd").join("\\n")),anchor:{line:12,column:3,end:20}});
+assert.equal(editor.selectionStart,57);
+assert.equal(canvas.firstChild.children.filter(row=>row.classes.has("target")).length,9);
+const anchored=editor;
+for(const revision of [1,2]) {
+  editor.value+="!";editor.oninput();
+  editor.setSelectionRange(6,32,"backward");
+  editor.scrollTop=110;editor.onscroll();
+  save();
+  const saved=sent.at(-1);
+  assert.equal(saved.type,"save");
+  deliver({type:"save.result",ok:true,path:saved.path,baseRevision:revision,revision:revision+1,savingSeq:saved.savingSeq});
+  deliver({...stateFor("range.py",saved.content,revision+1),syncedSeq:saved.savingSeq});
+  assert.equal(editor,anchored);
+  assert.deepEqual([editor.selectionStart,editor.selectionEnd,editor.selectionDirection,editor.scrollTop],
+    [6,32,"backward",110]);
+}
+paint("edit");
+assert.equal(canvas.firstChild.children.some(row=>row.classes.has("target")),false,"同页重绘不应重放行号导航");
+deliver({...stateFor("range.py",editor.value,3),anchor:{line:12,column:3,end:20}});
+assert.equal(editor.selectionStart,57,"重新打开同一链接仍应导航");
 deliver({...stateFor("empty.py",""),anchor:{line:100,column:300,end:111}});
 assert.equal(hits.length,0);
 assert.equal(hit,-1);
@@ -175,12 +214,46 @@ deliver(stateFor("readme.md","# Saved",1,"markdown"));
 paint("edit");
 editor.value="# Draft"; editor.oninput(); flush(); paint("preview");
 assert.match(canvas.textContent,/Draft/);
-assert.match(tools.textContent,/草稿预览/);
+assert.equal($("#changes").hidden,false);
 deliver(stateFor("a.html","saved",1,"html"));
 paint("edit");
 editor.value="<p>draft</p>"; editor.oninput(); flush(); paint("preview");
 assert.match(canvas.childNodes[0].srcdoc,/draft/);
 assert.equal(canvas.childNodes[0].sandbox,"allow-scripts");
+const jsonFile=stateFor("pretty.json",'{"x":1}',1,"json");
+jsonFile.document.data={x:1};
+jsonFile.document.pretty=JSON.stringify(jsonFile.document.data,null,2);
+deliver(jsonFile);
+paint("pretty");
+const cleanPretty=sent.length;
+save();
+assert.equal(sent.length,cleanPretty,"格式化预览不能改写磁盘原文");
+paint("edit");
+editor.value='{"x":2}';editor.oninput();
+$("#discard").onclick();
+assert.equal(sent.at(-1).type,"reload");
+deliver(jsonFile);
+paint("edit");
+assert.equal(editor.value,jsonFile.document.source);
+editor.value='{"broken":';editor.oninput();flush();
+tools.childNodes.find(node=>node.className==="segment").children[1].onclick();
+const invalidPretty=sent.at(-1);
+assert.equal(invalidPretty.type,"draft.preview");
+deliver({...invalidPretty,document:{kind:"text",warning:"JSON error"}});
+assert.equal(activeView,"edit");
+assert.equal(editor.value,invalidPretty.content);
+assert.equal(editor.readOnly,false);
+assert.doesNotMatch(tools.textContent,/格式化/);
+assert.match($("#warning").textContent,/JSON error/);
+assert.equal(doc.pretty,JSON.stringify({x:1},null,2),"磁盘基线应保留以支持放弃草稿");
+editor.value='{"fixed":2}';editor.oninput();flush();paint("preview");
+const fixed=sent.at(-1);
+const formatted=JSON.stringify({fixed:2},null,2);
+deliver({...fixed,document:{kind:"json",pretty:formatted,data:{fixed:2}}});
+paint("pretty");
+assert.equal(editor.value,formatted);
+assert.equal(editor.readOnly,true);
+assert.equal($("#warning").hidden,true);
 deliver(stateFor("a.json","{}",1,"text"));
 paint("edit");
 editor.value="{";editor.oninput();flush();paint("preview");
@@ -188,7 +261,7 @@ const parse=sent.at(-1);
 assert.equal(parse.content,"{");
 deliver({...parse,document:{kind:"text",warning:"JSON error"}});
 assert.match($("#warning").textContent,/JSON error/);
-tools.childNodes.find(node=>node.textContent==="返回编辑").onclick();
+tools.childNodes.find(node=>node.className==="segment").lastChild.onclick();
 assert.equal(editor.value,"{");
 
 deliver(stateFor("note.md","![a](pic.png)",1,"markdown"));
@@ -271,7 +344,7 @@ assert.match(canvas.textContent,/正在解析/);
 deliver({...notebook,document:{kind:"text",warning:"Notebook 的 cells 应为数组"}});
 assert.doesNotMatch(canvas.textContent,/正在解析/);
 assert.match($("#warning").textContent,/cells/);
-tools.childNodes.find(node=>node.textContent==="返回编辑").onclick();
+tools.childNodes.find(node=>node.className==="segment").lastChild.onclick();
 assert.equal(editor.value,'{"cells":null}');
 
 deliver(stateFor("later.md","![a](missing.png)",1,"markdown"));
@@ -293,7 +366,7 @@ png.document.file_url="tether-plugin://file-preview/_file/picture";
 deliver(png);
 const stage=canvas.childNodes[0], pictureNode=stage.childNodes[0];
 const zoom=tools.childNodes.find(n=>n.tag==="small");
-const control=label=>tools.childNodes.find(n=>n.textContent===label);
+const control=label=>tools.childNodes.find(n=>n.title===label);
 pictureNode.onerror();
 assert.match($("#notice").textContent,/图片无法载入/);
 Object.assign(stage,{clientWidth:24,clientHeight:16});
@@ -380,3 +453,81 @@ vm.runInContext(`
   deliver(stateFor("end.txt","done"));
 })()
 `,context).catch(error=>{console.error(error);process.exitCode=1;});
+
+// 可选真浏览器回归：安装 playwright-core 和 Chromium 后使用 node tests/web_regression.js --layout。
+if(process.argv.includes("--layout")) (async()=>{
+  const {chromium}=require("playwright-core");
+  const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH});
+  try {
+    const page=await browser.newPage({viewport:{width:430,height:740}});
+    await page.addInitScript(()=>{
+      window.tether={
+        ready:()=>new Promise(()=>{}),postMessage:()=>Promise.resolve(),
+        on:(_,receive)=>window.deliver=payload=>receive({payload})
+      };
+    });
+    await page.goto(require("node:url").pathToFileURL(path.resolve(__dirname,"../web/index.html")).href);
+    const first='const n = 42; // '+('wrap long comments 0123456789 ').repeat(9);
+    const source=first+'\n\tprint("second line")\n'+'// next line\n'.repeat(40);
+    const file={name:"wrap.js",path:"/root/wrap.js",kind:"text",source,size:source.length,
+      revision:1,extension:"js",language:"javascript",read_only:false};
+    const frame={type:"state",root:"/root",slot:"right_panel",document:file,tabs:[file]};
+    await page.evaluate(frame=>window.deliver(frame),frame);
+    const input=page.locator("textarea");
+    const metrics=await input.evaluate(field=>{
+      const mirror=document.querySelector(".source");
+      const properties=["fontFamily","fontSize","fontStyle","fontWeight","lineHeight","letterSpacing","tabSize"];
+      const style=getComputedStyle(field);
+      return {
+        mismatch:[...mirror.querySelectorAll("i")].some(token=>properties.some(p=>getComputedStyle(token)[p]!==style[p])),
+        widthDelta:mirror.clientWidth-mirror.querySelector("b").offsetWidth-field.clientWidth,
+        heightDelta:mirror.scrollHeight-field.scrollHeight,
+        wrapped:mirror.firstChild.offsetHeight>parseFloat(style.lineHeight)
+      };
+    });
+    assert.deepEqual(metrics,{mismatch:false,widthDelta:0,heightDelta:0,wrapped:true});
+    // 从实际绘制的字符计算命中坐标，避免靠固定像素猜测光标位置。
+    const point=(selector,index)=>page.locator(selector).first().evaluate((el,index)=>{
+      const range=new Range();
+      range.setStart(el.firstChild,index);
+      range.setEnd(el.firstChild,index+1);
+      const r=range.getBoundingClientRect();
+      return {x:r.left+r.width*.15,y:r.top+r.height/2};
+    },index);
+    const start=await point(".comment",142);
+    const offset=first.indexOf("//")+142;
+    await page.mouse.click(start.x,start.y);
+    assert.equal(await input.evaluate(field=>document.activeElement===field && field.selectionStart),offset);
+    // macOS 背景点击后，WKWebView 可能收到一次落在页面外的根节点按下事件。
+    const defaults=await page.evaluate(()=>[-862,5].map(x=>document.documentElement.dispatchEvent(
+      new MouseEvent("mousedown",{bubbles:true,cancelable:true,clientX:x,clientY:10})
+    )));
+    assert.deepEqual(defaults,[false,true]);
+    await page.keyboard.type("X");
+    assert.equal(await input.inputValue(),source.slice(0,offset)+"X"+source.slice(offset));
+    const end=await point(".str",5);
+    await page.mouse.move(start.x,start.y);
+    await page.mouse.down();
+    await page.mouse.move(end.x,end.y,{steps:10});
+    await page.mouse.up();
+    const selection=await input.evaluate(field=>[document.activeElement===field,field.selectionStart,field.selectionEnd]);
+    assert.deepEqual(selection,[true,offset,source.indexOf('"second')+6]);
+    await page.evaluate(frame=>window.deliver(frame),frame);
+    assert.deepEqual(await input.evaluate(field=>[document.activeElement===field,field.selectionStart,field.selectionEnd]),selection);
+    await page.keyboard.type("Z");
+    assert.equal(await input.inputValue(),source.slice(0,offset)+"Z"+source.slice(selection[2]-1));
+    const saves=await page.evaluate(()=>{
+      const requests=[];
+      window.tether.postMessage=async m=>{if(m.type==="save") requests.push(m.content);};
+      for(const isComposing of [true,false]) {
+        editor.dispatchEvent(new KeyboardEvent("keydown",{key:"s",metaKey:true,isComposing,bubbles:true,cancelable:true}));
+        if(isComposing && requests.length) throw new Error("输入法组合中不应保存预编辑串");
+      }
+      return requests;
+    });
+    assert.deepEqual(saves,[await input.inputValue()]);
+    console.log("布局、点击直编、跨行拖选与输入法保存保护通过");
+  } finally {
+    await browser.close();
+  }
+})().catch(error=>{console.error(error);process.exitCode=1;});

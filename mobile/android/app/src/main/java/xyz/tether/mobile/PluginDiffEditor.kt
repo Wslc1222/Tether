@@ -79,14 +79,14 @@ internal fun PluginUi.DiffEditor(n: JsonObject) {
                 if (!spec.flag("read_only")) {
                     TextButton({ document.editing = !document.editing }) { Text(if (document.editing) "预览" else "编辑") }
                     if (spec.containsKey("save_action_id")) Button({
-                        send(spec.str("save_action_id"),document.payload().merge { put("content",content) })
+                        document.command("save", ::send)
                     },enabled = dirty) { Text("保存") }
                 }
                 if (!document.editing) TextButton({ split = !split }) { Text(if (split) "统一" else "并排") }
                 TextButton({ wrap = !wrap }) { Text(if (wrap) "取消换行" else "软换行") }
             }
             if (document.editing && !spec.flag("read_only")) OutlinedTextField(document.field,{ next ->
-                document.edit(next)?.let { send(spec.str("change_action_id"),it) }
+                document.edit(next)?.let { send(document.spec.str("change_action_id"),it) }
             },Modifier.fillMaxSize(),
                 textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace))
             else {

@@ -55,6 +55,9 @@ impl PluginRenderer<'_, '_> {
         let scope = format!("plugin/{}/{:?}/{path}/", self.plugin, self.slot);
         let mut message = Message::new(&scope, node.role);
         message.appearance = node.appearance.unwrap_or(ChatMessageAppearance::Plain);
+        message.card_tone = tone_color(node.card_tone.map(Tone::as_str), self.cx);
+        message.hover_actions =
+            node.actions_visibility == Some(tether_plugins::ui::ChatActionsVisibility::Hover);
         message.workspace = workspace;
         message.file_source = file_source;
         message.content = node.content.as_deref();

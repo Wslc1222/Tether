@@ -16,7 +16,7 @@ def natural(name):
 
 
 def parse_anchor(value):
-    hit = re.fullmatch(r"#?L?(\d{1,9})(?:[C:](\d{1,9})|-L?(\d{1,9}))?", value or "", re.I)
+    hit = re.fullmatch(r"#?L?(\d{1,9})(?:[C:](\d{1,9}))?(?:-L?(\d{1,9}))?", value or "", re.I)
     if not hit:
         return None
     line, column, end = map(int, hit.groups("1"))

@@ -29,6 +29,8 @@ def emit(frame):
 class Plugin:
     def __init__(self):
         self.settings = {}
+        self.width_file = None
+        self.tree_width = None
         self.roots = {}
         self.focus = {}
         self.tree_workspace_id = None
@@ -226,10 +228,11 @@ class Plugin:
     def publish(self):
         tab = self.tabs.get(self.current, {})
         payload = dict(type="state", slot=self.slot or PANEL, root=str(self.tree_root) if self.tree_root else None,
-                       hidden=self.hidden, tabs=[dict(path=str(p), name=p.name, dirty="draft" in t,
+                       hidden=self.hidden, treeWidth=self.tree_width, tabs=[dict(path=str(p), name=p.name, dirty="draft" in t,
                                                       workspace_id=t["workspace_id"])
                                                  for p, t in self.tabs.items()],
-                       document=self.document, anchor=tab.get("anchor"), draft=tab.get("draft"),
+                       # 锚点只随本次打开下发，后续保存、刷新沿用页面选区。
+                       document=self.document, anchor=tab.pop("anchor", None), draft=tab.get("draft"),
                        syncedSeq=tab.get("syncedSeq", 0))
         try:
             self.post(**payload)
@@ -312,6 +315,10 @@ class Plugin:
                 self.publish()
             else:
                 self.refresh()
+        elif action == "tree.width":
+            self.tree_width = max(128, min(480, int(m["width"])))
+            if self.width_file:
+                self.width_file.write_text(str(self.tree_width))
         elif action == "slot":
             self.show(m["slot"], moving=True)
         elif action == "browse":
@@ -466,6 +473,12 @@ class Plugin:
             self.apply_focus(p)
         elif event in ("host.init", "core.workspace_changed", "settings.updated"):
             if event == "host.init":
+                if p.get("data_dir"):
+                    self.width_file = Path(p["data_dir"]) / "tree-width"
+                    if self.width_file.is_file():
+                        width = self.width_file.read_text()
+                        if width.isdecimal() and len(width) <= 3:
+                            self.tree_width = int(width)
                 self.call("app.get_focus_context", lambda reply: self.apply_focus(reply["result"], initial=True)
                           if reply.get("ok") and not self.focus else None)
             bound_id = self.tabs.get(self.current, {}).get("workspace_id")

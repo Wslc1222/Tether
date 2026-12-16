@@ -265,6 +265,15 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 ## GPUI 视图与微型入口
 
+以下字段均为 v3 可选扩展。
+
+- 桌面端 `app.navigate({view:"settings", section?, plugin_id?})` 支持 `general`、`runners`、`bots`、`plugins`。省略两个字段保留原位置。提供 `plugin_id` 时优先定位对应的插件设置卡。目标没有托管字段且当前没有自定义设置内容时返回 `not_found`，无效分区返回 `invalid_params`。
+- 清单顶层 `settings_section_position = "top" | "bottom"` 决定 `settings_section` 在托管表单上方或下方，默认 `bottom`。
+- `button.menu_items` 为单层菜单数组。每项必填 `label` 和 `action_id`，可选 `icon`、`tone`、`disabled`（默认 false）、`payload`。非空菜单取代按钮默认点击行为，选择可用项后以该项动作和载荷派发原槽位的 `ui.action`。按钮本身可省略 `action_id`。
+- `box` 或 `row` 设置 `reveal_on_hover: true` 时，在父级 `box`、`row`、`column`、`card`、`section` 悬停时淡入，保留布局占位。缺省常显。
+- `chat_message.card_tone` 复用 `ChatMessageTone` 语义色，绘制淡色底和 1px 边框。`actions_visibility: "hover" | "always"` 控制时间与动作底栏，默认常显，悬停模式在左下角显示。
+- `composer_footer` 的 `StatusItem.active` 默认 false，为 true 时使用选中色高亮。
+
 八个槽位是 `left_sidebar`、`main_view`、`main_header`、`command_tab`、`popover`、`right_panel`、`settings_section` 和 `modal`。`entries.rail.target` 指向主区或右侧面板。`sidebar_mode` 可取 `plugin`、`sessions`、`none`，缺省时有 `left_sidebar` 槽位即使用插件侧栏，否则使用会话列表。`main_layout` 和 `hide_host_header` 仅在 `target = "main_view"` 时允许配置。默认布局 `scroll` 由宿主提供外层滚动，`fixed` 让主内容铺满视口并由内部 `scroll` 节点管理滚动。`hide_host_header = true` 隐藏宿主的插件标题栏，配合 `fixed` 时同时移除外层内边距。省略或设为 `false` 时保留原有内边距，并在未声明 `main_header` 时显示宿主标题栏。`menus.session` 和 `menus.message` 可声明上下文菜单。
 
 `main_header` 需要同时声明 `main_view` 和 `entries.rail.target = "main_view"`。该槽位随插件自己的主视图显示和隐藏，并接收对应的 `ui.slot_state`。宿主在主列顶部提供 40px 高、带底部分割线的通栏，内容由 `ui.render` 或 `ui.render_patch` 管理。槽位内容应能放入通栏高度，声明式内容可自行设置水平内边距。首帧到达前显示插件标题，混合 WebView 的紧凑提示在顶栏右侧显示。顶栏内的 `popover_trigger` 和 `right_panel_trigger` 参与宿主点击判定，动作以 `slot: "main_header"` 派发。该槽位可与 `hide_host_header = true` 和 `main_layout = "fixed"` 一起使用，主内容区的外层内边距仍由这两个字段控制。纯前端 WebView 插件继续只声明 `main_view`，混合 WebView 插件可通过子进程渲染 `main_header`。
@@ -283,7 +292,9 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 - `save_ack` 在同路径版本递增时确认保存。插件应回传实际写入的 `modified`。宿主更新已保存基准和原文，保留工作副本、光标、滚动和撤销历史，并立即向 `change_action_id` 报告一次新版本的脏状态，即使布尔值未变。需要据此切换工作区时，应等待匹配该路径和版本的 `dirty: false`。
 - `reset` 用于放弃草稿并强制重载。新版本总是以 `modified` 替换工作副本并清除脏状态，即使它与此前某次保存请求的内容完全相同。
 
-可选 `save_action_id` 在编辑区 Cmd+S 时派发 `ui.action`，槽位来源为 `source: "slot"`，载荷覆写 `path`、`content`（修改后的全文）、`revision`。可选 `change_action_id` 在相对已保存基准的脏状态翻转时立即派发，保存确认时也按新版本立即派发，覆写 `path`、`dirty`（布尔值）、`revision`。两者保留对象 `payload` 的其他字段，非对象按空对象处理，未给版本时发送 null。宿主不读取或写入该路径，插件负责保存。编辑后仅差异计算防抖约 100ms，后台计算超过预算或变更行过多时可省略词级高亮。可用图标包括 `file-diff`、`maximize-2`、`panel-right`、`columns-2` 和 `rows-2`。
+`button` 可同时设置 `diff_action: "save" | "discard"` 和 `diff_key`（同插件共享编辑器的 key），无需按钮 `action_id`。保存与 Cmd+S 共用编辑器的 `save_action_id` 及实时全文，放弃将工作副本恢复到最近确认的 `modified` 并报告状态。只读或未挂载过的编辑器不执行操作。
+
+可选 `save_action_id` 在编辑区 Cmd+S 时派发 `ui.action`，槽位来源为 `source: "slot"`，载荷覆写 `path`、`content`（修改后的全文）、`revision`。可选 `change_action_id` 在相对已保存基准的脏状态翻转或编辑侧光标移动时立即派发，保存确认时也按新版本立即派发，覆写 `path`、`dirty`（布尔值）、`revision`、`line` 与 `column`（行列从 1 开始，列按 Unicode 标量计）。两者保留对象 `payload` 的其他字段，非对象按空对象处理，未给版本时发送 null。宿主不读取或写入该路径，插件负责保存。编辑后仅差异计算防抖约 100ms，后台计算超过预算或变更行过多时可省略词级高亮。可用图标包括 `file-diff`、`maximize-2`、`panel-right`、`columns-2`、`rows-2` 和 `wrap-text`（软换行，也接受 `text-wrap`）。
 
 有主视图的插件管理自己的持久辅栏，无主视图的工具可在指挥台管理持久辅栏。在其他插件主视图打开右栏时，宿主自动将其作为检视器，保留原辅栏。
 
@@ -293,15 +304,15 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 打开或切换右侧面板的 `button` 和可点击 `box` 可声明 `right_panel_trigger: true`（默认 `false`）。宿主将该控件视为关联触发区，点击时保留右侧面板的当前状态，并照常向插件发出 `ui.action`。插件可在处理动作时调用 `ui.set_right_panel`。禁用的按钮和省略 `action_id` 的 `box` 按普通外部区域处理。
 
-右上角 `popover` 的 `sm`、`md`、`lg` 宽度分别为 260、288、340px。扣除左侧导航栏、可见的次级侧栏、卡片及右侧 12px 留白后，主区至少有 640px 时，卡片停靠在主内容区右侧，与主内容共享顶栏下方的宽度。指挥台顶栏、插件主顶栏、默认插件标题栏和独立 WebView 提示条均横跨主列，卡片顶部距离顶栏底部 6px。停靠与悬浮两种模式的卡片顶部均位于窗口内容区的 46px 处，隐藏顶栏的插件视图、插件管理页和设置页同样使用该位置。停靠态在窗口缩至阈值以下时关闭，点击外部或按 Escape 时保留。空间不足时打开浮卡会悬浮在右上角，可点击外部或按 Escape 关闭。触发区和槽位内的下拉控件可继续交互。拉宽到阈值时，允许停靠的业务浮卡自动停靠。卡片随内容定高且支持滚动。停靠态和悬浮态的高度上限分别为 560px 和 480px，随视口高度进一步收窄。
+业务浮卡 `popover` 的 `sm`、`md`、`lg` 宽度分别为 260、288、340px。扣除左侧导航栏、可见的次级侧栏、卡片及右侧 12px 留白后，主区至少有 640px 时，卡片停靠在主内容区右侧，与主内容共享顶栏下方的宽度。指挥台顶栏、插件主顶栏、默认插件标题栏和独立 WebView 提示条均横跨主列，卡片顶部距离顶栏底部 6px。停靠与悬浮两种模式的卡片顶部均位于窗口内容区的 46px 处，隐藏顶栏的插件视图、插件管理页和设置页同样使用该位置。停靠态在窗口缩至阈值以下时关闭，点击外部或按 Escape 时保留。空间不足时打开浮卡会悬浮在右上角，可点击外部或按 Escape 关闭。触发区和槽位内的下拉控件可继续交互。拉宽到阈值时，已打开的业务浮卡自动停靠。卡片随内容定高且支持滚动。停靠态和悬浮态的高度上限分别为 560px 和 480px，随视口高度进一步收窄。
 
 `[[entries.header_actions]]` 通过 `placement` 和 `requires` 声明入口，宿主统一渲染图标、提示、角标与选中态。
 
-- `placement = "system"` 的入口固定在左导航栏设置按钮上方，不能声明 `requires`。仅系统浮卡始终悬浮，不自动展开或停靠，不关闭持久辅栏或检视器，也不修改业务浮卡的停靠记忆。Bot 网页拒绝打开插件浮卡。
+- `placement = "system"` 的入口固定在左导航栏设置按钮上方，不能声明 `requires`。系统浮卡在左下角紧邻入口向上展开。仅系统浮卡始终悬浮，不自动展开或停靠，不关闭持久辅栏或检视器，也不修改业务浮卡的停靠记忆。Bot 网页拒绝打开插件浮卡。
 - `placement` 默认 `context`。有主视图且无需求的入口只属于自己的主视图。其余入口属于上下文工具，指挥台显示满足所有需求的工具。可选 `requires` 数组中 `workspace`、`session` 分别要求有效工作区、会话，`runners` 要求非空执行器列表，不能重复。
 - 仅 `entries.rail.target = "main_view"` 可设置 `context_actions = true`，默认 false。开启后默认在主视图标题栏最右侧显示符合该视图业务焦点的外部工具。外部业务浮卡与指挥台遵循相同规则，宽窗停靠、窄窗悬浮，与持久辅栏和检视器互斥。业务焦点不再满足 `requires` 时，宿主关闭对应浮卡。设置、插件管理和 Bot 网页不显示业务工具。
 
-有符合自动展开条件的动作时，宽窗会自动停靠展开浮卡，并派发一次该动作的 `ui.action`。宿主在当前应用运行期间按视图记住最近展开的动作，优先恢复本视图内仍可停靠的记忆项。首次进入或记忆项不可用时，插件主视图优先选择自己的私有浮卡，再按插件 ID 和清单顺序选择首个可停靠的业务浮卡。右侧面板、插件弹窗或插件表单可见期间暂停自动展开。主动关闭或被上述界面替换后，当前视图保持收起，直到再次主动打开，或窗口由不可停靠变为可停靠。进入可停靠状态时，宿主清除所有视图的关闭记录。当前视图没有浮卡动作时，按导航栏、次级侧栏和 288px 浮卡计算停靠阈值。
+业务浮卡首次由用户或插件显式打开，宿主在当前运行期间按视图记住最近打开的动作。回到该视图或窗口恢复可停靠宽度时，只有记忆项仍可用且满足上下文条件，宿主才恢复停靠并派发一次对应的 `ui.action`。右侧面板、插件弹窗或插件表单可见期间暂停恢复。主动关闭浮卡会清除本视图的记忆，拉宽窗口不会重新打开它。
 
 顶栏图标打开对应浮卡页，再次点击同一入口可关闭。宿主不提供浮卡翻页，插件可自行组织内部内容。允许停靠的业务浮卡和右侧面板互斥。切换视图后按新视图的业务焦点和可用空间重新判断。
 

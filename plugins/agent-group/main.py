@@ -1356,6 +1356,16 @@ class AgentGroupPlugin:
                 self.show_dialog({
                     "title": f"归档群聊「{group['name']}」？", "submit_label": "归档", "fields": [],
                 }, archive)
+            elif action == "mention_member":
+                member = self.store.get_member(payload["member_id"], topic_id=topic_id)
+                if not member or member["group_id"] != group_id:
+                    return
+                # 修改声明值即可保留宿主中的图片附件，递增 revision 会清空附件。
+                draft = self.composer_draft
+                separator = " " if draft and not draft[-1].isspace() else ""
+                self.composer_draft = self.composer_initial_value = f"{draft}{separator}@{member['display_name']} "
+                self.dirty_slots.add("main_view")
+                return
             elif action == "send" or action.startswith("send:"):
                 group = self.store.get_group(group_id, topic_id)
                 if action.startswith("send:"):
@@ -1363,6 +1373,10 @@ class AgentGroupPlugin:
                         return
                     if payload.get("trigger") != "submit":
                         self.composer_draft = payload.get("value", "")
+                        # 清空后再次点击同一成员，宿主也要能识别声明值的变化。
+                        if not self.composer_draft and self.composer_initial_value:
+                            self.composer_initial_value = ""
+                            self.dirty_slots.add("main_view")
                         members = {member["id"]: member for member in self.store.list_members(group_id, topic_id=topic_id)}
                         reference = self.store.get_message(self.reply_to_msg_id) if self.reply_to_msg_id else None
                         busy = self.orchestrator.draft_targets_busy(

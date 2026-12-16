@@ -1,6 +1,7 @@
 mod auth;
 mod bridge;
 mod feed;
+mod qr;
 mod relay;
 mod snapshot;
 mod ui;

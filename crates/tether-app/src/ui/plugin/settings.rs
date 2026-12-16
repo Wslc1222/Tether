@@ -84,6 +84,7 @@ impl TetherWindow {
         let palette = Palette::current(cx);
         let right_panel_triggers = &self.plugins.right_panel_triggers;
         let popover_triggers = &self.plugins.popover_triggers;
+        let target = self.settings_plugin_target.take();
         let mut groups = self
             .plugins
             .cards
@@ -91,7 +92,7 @@ impl TetherWindow {
             .filter_map(|card| {
                 let snapshot = card.snapshot.clone();
                 let manifest = &snapshot.manifest;
-                let custom = card.render_slot(
+                let mut custom = card.render_slot(
                     PluginSlot::SettingsSection,
                     false,
                     workspace.as_deref(),
@@ -107,6 +108,14 @@ impl TetherWindow {
                     return None;
                 }
                 let id = &manifest.id;
+                let anchor = (target.as_ref() == Some(id)).then(|| {
+                    let anchor = ScrollAnchor::for_handle(self.settings_scroll.clone());
+                    anchor.scroll_to(window, cx);
+                    window.on_next_frame(|window, _| window.refresh());
+                    anchor
+                });
+                let top = manifest.settings_section_position
+                    == tether_plugins::manifest::SettingsSectionPosition::Top;
                 let fields = manifest
                     .settings
                     .iter()
@@ -128,11 +137,16 @@ impl TetherWindow {
                 Some(
                     v_flex()
                         .id(SharedString::from(id.clone()))
+                        .anchor_scroll(anchor)
                         .gap_3()
                         .pt_3()
                         .border_t_1()
                         .border_color(palette.hairline)
                         .child(Label::new(manifest.name.clone()).text_sm().font_semibold())
+                        .when(top, |group| group.children(custom.take()))
+                        .when(top && !fields.is_empty(), |group| {
+                            group.child(div().h(px(1.)).bg(palette.hairline))
+                        })
                         .children(fields)
                         .when(!manifest.settings.is_empty(), |group| {
                             group.child(

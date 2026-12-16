@@ -23,7 +23,7 @@ struct QuestionSelection {
 }
 
 impl QuestionSelection {
-    fn click_preset(&mut self, value: &str, multi_select: bool, can_submit_all: bool) -> bool {
+    fn click_preset(&mut self, value: &str, multi_select: bool) {
         let selected = self.selected.iter().position(|option| option == value);
         if multi_select {
             if let Some(index) = selected {
@@ -31,14 +31,11 @@ impl QuestionSelection {
             } else {
                 self.selected.push(value.into());
             }
-        } else if selected.is_some() {
-            return can_submit_all;
-        } else {
+        } else if selected.is_none() {
             self.selected.clear();
             self.selected.push(value.into());
             self.custom_selected = false;
         }
-        false
     }
 
     fn select_custom(&mut self, multi_select: bool) {
@@ -181,7 +178,7 @@ pub(in crate::ui) fn question_card(
     let hint = if total == 0 {
         "暂无可填写的问题".into()
     } else if total == 1 && !draft.questions[0].multi_select {
-        "单击选中，再点已选项或点击「提交回答」".into()
+        "单选".into()
     } else {
         format!("已回答 {answered}/{total} 题")
     };
@@ -209,12 +206,17 @@ pub(in crate::ui) fn question_card(
                     .map_or("自行补充", |option| option.label.as_str())
                     .to_owned();
                 let description = option.and_then(|option| option.description.clone());
-                let show_hint = checked && can_submit_all && !multi_select && option.is_some();
+                let bg = if checked {
+                    palette.selected_bg()
+                } else {
+                    palette.surface_bg
+                };
                 let variant = ButtonCustomVariant::new(cx)
                     .foreground(palette.text_primary)
-                    .color(palette.accent.opacity(if checked { 0.55 } else { 0. }))
-                    .hover(palette.accent.opacity(0.14))
-                    .active(palette.accent.opacity(0.20));
+                    .hover_foreground(palette.text_primary)
+                    .color(bg)
+                    .hover(if checked { bg } else { palette.soft_bg })
+                    .active(palette.selected_bg());
                 let indicator = div()
                     .size(px(14.))
                     .flex_shrink_0()
@@ -240,75 +242,73 @@ pub(in crate::ui) fn question_card(
                         indicator.child(div().size(px(6.)).rounded_full().bg(palette.accent))
                     });
                 let entity = entity.clone();
-                Button::new(("question-option", option_index))
-                    .debug_selector(move || format!("question-option:{index}:{option_index}"))
-                    .custom(variant)
+                // Button 的悬停样式会覆盖描边，选中边线独立于按钮交互态。
+                div()
                     .w_full()
-                    .h_auto()
-                    .min_h(px(30.))
-                    .px_2()
-                    .py_1()
-                    .cursor_pointer()
-                    .accessibility_label(label.clone())
-                    .toggled(checked)
+                    .rounded(crate::ui::palette::RADIUS_CONTROL)
+                    .border_1()
+                    .border_color(if checked {
+                        palette.accent
+                    } else {
+                        palette.hairline
+                    })
+                    .bg(bg)
                     .child(
-                        h_flex()
+                        Button::new(("question-option", option_index))
+                            .debug_selector(move || {
+                                format!("question-option:{index}:{option_index}")
+                            })
+                            .custom(variant)
                             .w_full()
-                            .min_w_0()
-                            .gap_2()
-                            .child(indicator)
+                            .h_auto()
+                            .min_h(px(30.))
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .accessibility_label(label.clone())
+                            .toggled(checked)
                             .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(Label::new(label).text_sm())
-                                    .children(description.map(|text| {
-                                        Label::new(text)
-                                            .text_xs()
-                                            .text_color(palette.text_secondary)
-                                    })),
+                                h_flex().w_full().min_w_0().gap_2().child(indicator).child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            Label::new(label)
+                                                .text_sm()
+                                                .text_color(palette.text_primary),
+                                        )
+                                        .children(description.map(|text| {
+                                            Label::new(text)
+                                                .text_xs()
+                                                .text_color(palette.text_secondary)
+                                        })),
+                                ),
                             )
-                            .when(show_hint, |row| {
-                                row.child(
-                                    div()
-                                        .debug_selector(|| "question-repeat-hint".into())
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(palette.accent)
-                                        .child("再点一次提交"),
-                                )
+                            .on_click(move |_, window, cx| {
+                                entity.update(cx, |draft, cx| {
+                                    let field = &mut draft.fields[index];
+                                    if let Some(value) = &value {
+                                        field.selection.click_preset(value, multi_select);
+                                        if !multi_select
+                                            && !field.custom_input.read(cx).value().is_empty()
+                                        {
+                                            field.custom_input.update(cx, |input, cx| {
+                                                input.set_value("", window, cx)
+                                            });
+                                        }
+                                    } else {
+                                        field.selection.select_custom(multi_select);
+                                        // 标题占第一个子项，每题随后占选项和文本框两个位置。
+                                        draft.scroll.scroll_to_item(index * 2 + 2);
+                                        field
+                                            .custom_input
+                                            .update(cx, |input, cx| input.focus(window, cx));
+                                    }
+                                    cx.notify();
+                                });
                             }),
                     )
-                    .on_click(move |_, window, cx| {
-                        entity.update(cx, |draft, cx| {
-                            let can_submit_all = draft.answered_count(cx) == draft.fields.len();
-                            let field = &mut draft.fields[index];
-                            if let Some(value) = &value {
-                                if field
-                                    .selection
-                                    .click_preset(value, multi_select, can_submit_all)
-                                {
-                                    draft.submit(cx);
-                                    return;
-                                }
-                                if !multi_select && !field.custom_input.read(cx).value().is_empty()
-                                {
-                                    field
-                                        .custom_input
-                                        .update(cx, |input, cx| input.set_value("", window, cx));
-                                }
-                            } else {
-                                field.selection.select_custom(multi_select);
-                                // 标题占第一个子项，每题随后占选项和文本框两个位置。
-                                draft.scroll.scroll_to_item(index * 2 + 2);
-                                field
-                                    .custom_input
-                                    .update(cx, |input, cx| input.focus(window, cx));
-                            }
-                            cx.notify();
-                        });
-                    })
             });
             let options = v_flex()
                 .id(("question", index))
@@ -456,33 +456,21 @@ mod tests {
     use super::{QuestionSelection, UserQuestionAnswer};
 
     #[test]
-    fn single_choice_requires_a_repeat_on_the_current_selection() {
+    fn repeated_single_choice_stays_selected_until_explicit_submit() {
         let mut draft = QuestionSelection::default();
-        assert!(!draft.click_preset("甲", false, false));
+        draft.click_preset("甲", false);
+        draft.click_preset("甲", false);
         assert_eq!(draft.selected, ["甲"]);
-        assert!(draft.click_preset("甲", false, true));
-        assert!(!draft.click_preset("乙", false, true));
+        draft.click_preset("乙", false);
         assert_eq!(draft.selected, ["乙"]);
-        assert!(draft.click_preset("乙", false, true));
-    }
-
-    #[test]
-    fn repeat_requires_every_question_to_be_answered() {
-        let mut first = QuestionSelection::default();
-        let mut second = QuestionSelection::default();
-        assert!(!first.click_preset("甲", false, false));
-        assert!(!first.click_preset("甲", false, second.answered("")));
-        assert_eq!(first.selected, ["甲"]);
-        assert!(!second.click_preset("乙", false, false));
-        assert!(first.click_preset("甲", false, second.answered("")));
     }
 
     #[test]
     fn multi_choice_only_toggles_and_custom_answers_preserve_the_selected_values() {
         let mut multi = QuestionSelection::default();
-        assert!(!multi.click_preset("甲", true, false));
-        assert!(!multi.click_preset("乙", true, true));
-        assert!(!multi.click_preset("甲", true, true));
+        multi.click_preset("甲", true);
+        multi.click_preset("乙", true);
+        multi.click_preset("甲", true);
         multi.select_custom(true);
         assert!(multi.custom_selected);
         assert_eq!(
@@ -495,7 +483,7 @@ mod tests {
         );
 
         let mut single = QuestionSelection::default();
-        single.click_preset("甲", false, false);
+        single.click_preset("甲", false);
         single.select_custom(false);
         assert!(single.custom_selected);
         assert!(!single.answered(" \n "));

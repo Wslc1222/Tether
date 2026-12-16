@@ -352,6 +352,18 @@ impl Drop for PluginWebViewHost {
     }
 }
 
+define_class!(
+    #[unsafe(super(WKWebView))]
+    #[thread_kind = MainThreadOnly]
+    struct TetherPluginWebView;
+
+    impl TetherPluginWebView {
+        // 与同窗口的 GPUI 视图一致，窗口激活的第一次点击也要交给 WebKit。
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _: Option<&objc2_app_kit::NSEvent>) -> bool { true }
+    }
+);
+
 struct Native {
     view: Retained<WKWebView>,
     gpui: Retained<NSView>,
@@ -415,11 +427,11 @@ impl Native {
                 &WKContentWorld::defaultClientWorld(mtm),
                 &NSString::from_str(EXTERNAL_LINK),
             );
-            let view = WKWebView::initWithFrame_configuration(
-                WKWebView::alloc(mtm),
-                NSRect::ZERO,
-                &config,
-            );
+            let view: Retained<TetherPluginWebView> = msg_send![
+                super(TetherPluginWebView::alloc(mtm).set_ivars(())),
+                initWithFrame: NSRect::ZERO, configuration: &*config
+            ];
+            let view = view.into_super();
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             view.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             view.setHidden(true);
@@ -1301,7 +1313,7 @@ entry = "index.html"
         evaluate_editor_script(
             &view,
             r#"
-            Array.from(document.querySelectorAll('#tools button')).find(b=>b.textContent==='编辑').click();
+            Array.from(document.querySelectorAll('#tools button, #menu button')).find(b=>b.textContent==='源码编辑').click();
             window.field=document.querySelector('textarea');
             window.field.value='已同步';
             window.field.dispatchEvent(new Event('input'));
@@ -1340,7 +1352,7 @@ entry = "index.html"
             r#"
             window.field.value=doc.source;
             window.field.dispatchEvent(new Event('input'));
-            Array.from(document.querySelectorAll('#tools button')).find(b=>b.textContent==='返回预览').click();
+            Array.from(document.querySelectorAll('#tools button, #menu button')).find(b=>b.textContent==='阅读').click();
             'ok'"#,
         );
         wait("document.querySelector('article img')?.naturalWidth===12");
@@ -1371,7 +1383,7 @@ entry = "index.html"
         check_pdf(&view);
         evaluate_editor_script(
             &view,
-            r#"Array.from(document.querySelectorAll('#tools button')).find(b=>b.textContent==='下一页').click(); 'ok'"#,
+            r#"Array.from(document.querySelectorAll('#tools button, #menu button')).find(b=>b.getAttribute('aria-label')==='下一页').click(); 'ok'"#,
         );
         wait("document.querySelector('#tools small')?.textContent==='2 / 3' && document.querySelector('img.pdf-page')?.naturalWidth>0");
         let url = evaluate_editor_script(
@@ -1412,7 +1424,7 @@ entry = "index.html"
         wait("document.querySelector('#tools small')?.textContent==='第 1 页无法绘制，共 3 页'");
         evaluate_editor_script(
             &view,
-            r#"Array.from(document.querySelectorAll('#tools button')).find(b=>b.textContent==='跳过' && !b.hidden).click(); 'ok'"#,
+            r#"Array.from(document.querySelectorAll('#tools button, #menu button')).find(b=>b.getAttribute('aria-label')==='跳过' && !b.hidden).click(); 'ok'"#,
         );
         wait("document.querySelector('#tools small')?.textContent==='2 / 3' && document.querySelector('img.pdf-page')?.naturalWidth>0");
 
@@ -1486,6 +1498,108 @@ entry = "index.html"
         window.close();
     }
 
+    #[allow(dead_code)] // 由 webview_focus 在 AppKit 主线程调用。
+    pub(crate) fn visible_plugin_textarea_accepts_click_then_returns_focus() {
+        use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+        use objc2_foundation::{NSPoint, NSProcessInfo, NSSize};
+
+        define_class!(
+            #[unsafe(super(NSView))]
+            #[thread_kind = MainThreadOnly]
+            struct TetherClickTarget;
+
+            impl TetherClickTarget {
+                #[unsafe(method(acceptsFirstMouse:))]
+                fn accepts_first_mouse(&self, _: Option<&NSEvent>) -> bool { true }
+
+                #[unsafe(method(acceptsFirstResponder))]
+                fn accepts_first_responder(&self) -> bool { true }
+
+                #[unsafe(method(mouseDown:))]
+                fn mouse_down(&self, event: &NSEvent) {
+                    let location = event.locationInWindow();
+                    let height = self.window().unwrap().contentView().unwrap().frame().size.height;
+                    crate::webview::capture_gpui_click(
+                        self, point(px(location.x as f32), px((height - location.y) as f32)),
+                    );
+                }
+            }
+        );
+        let mtm = MainThreadMarker::new().unwrap();
+        let window = native_test_window(mtm);
+        let content = window.contentView().unwrap();
+        // SAFETY: 在主线程创建代替 GPUI 接收 mouseDown: 的 AppKit 视图。
+        let gpui: Retained<TetherClickTarget> = unsafe {
+            msg_send![
+                super(TetherClickTarget::alloc(mtm).set_ivars(())),
+                initWithFrame: content.bounds()
+            ]
+        };
+        let gpui = gpui.into_super();
+        // 视图与窗口的原点和高度均不同，能检出把窗口坐标误当作视图坐标的问题。
+        gpui.setFrame(NSRect::new(NSPoint::new(0., 14.), NSSize::new(320., 158.)));
+        content.addSubview(&gpui);
+        window.orderFront(None);
+        assert!(window.makeFirstResponder(Some(&gpui)));
+        let root = tempfile::tempdir().unwrap();
+        let page = fixture(
+            root.path(),
+            "click-test",
+            r#"<title>代码</title><textarea style="position:absolute;inset:0;width:100%;height:100%;box-sizing:border-box"></textarea>"#,
+        );
+        let host = Rc::new(RefCell::new(PluginWebViewHost::default()));
+        PluginWebViewHost::activate(&host, Some(page));
+        PluginWebViewHost::paint(
+            &host,
+            gpui.clone(),
+            Bounds::new(point(px(150.), px(32.)), size(px(170.), px(110.))),
+            Palette::new(false),
+            false,
+            Rc::new(|_, _, _, _| panic!("测试页不调用 RPC")),
+            Rc::new(|| {}),
+        );
+        let web = host.borrow().native.as_ref().unwrap().view.clone();
+        wait_title(&web, "代码");
+        assert!(!web.isHidden());
+        let now = || NSProcessInfo::processInfo().systemUptime();
+        let click = |x, y| {
+            for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+                let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                    kind, NSPoint::new(x, y), NSEventModifierFlags::empty(), now(),
+                    window.windowNumber(), None, 1, 1, 1.,
+                ).unwrap();
+                window.sendEvent(&event);
+            }
+        };
+        click(200., 44.);
+        wait_on_main_run_loop("直接点击 textarea 获得焦点", || {
+            (evaluate_editor_script(&web, "document.activeElement.tagName") == "TEXTAREA")
+                .then_some(())
+        });
+        // 复核根视图的按下捕获路径，即使接到相同按下事件也不得抢走网页焦点。
+        crate::webview::capture_gpui_click(&gpui, point(px(200.), px(156.)));
+        assert!(window
+            .firstResponder()
+            .unwrap()
+            .downcast::<NSView>()
+            .unwrap()
+            .isDescendantOf(&web));
+        let key = NSString::from_str("a");
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(), now(),
+            window.windowNumber(), None, &key, &key, false, 0,
+        ).unwrap();
+        window.sendEvent(&event);
+        wait_on_main_run_loop("输入键写入 textarea", || {
+            (evaluate_editor_script(&web, "document.querySelector('textarea').value") == "a")
+                .then_some(())
+        });
+        click(42., 38.);
+        assert!(!web.isHidden());
+        assert_eq!(window.firstResponder().as_deref(), Some(&**gpui));
+        window.close();
+    }
+
     #[allow(dead_code)]
     pub(crate) fn preview_reparents_without_reload_and_streams_ranges() {
         let (window, gpui) = test_window();
@@ -1531,7 +1645,7 @@ window.addEventListener('message', e=>{window.isolated=e.data});</script>
         PluginWebViewHost::paint(
             &host,
             gpui.clone(),
-            Bounds::new(point(px(0.), px(0.)), size(px(700.), px(420.))),
+            Bounds::new(point(px(160.), px(0.)), size(px(160.), px(200.))),
             Palette::new(false),
             false,
             dispatch.clone(),
@@ -1543,6 +1657,12 @@ window.addEventListener('message', e=>{window.isolated=e.data});</script>
         assert_eq!(evaluate_editor_script(&view, "window.marker"), marker);
         let input = NSTextView::initWithFrame(NSTextView::alloc(gpui.mtm()), NSRect::ZERO);
         view.addSubview(&input);
+        assert!(window.makeFirstResponder(Some(&input)));
+        crate::webview::capture_gpui_click(&gpui, point(px(210.), px(20.)));
+        assert_eq!(window.firstResponder().as_deref(), Some(&****input));
+        crate::webview::capture_gpui_click(&gpui, point(px(50.), px(150.)));
+        assert!(!view.isHidden());
+        assert_eq!(window.firstResponder().as_deref(), Some(&**gpui));
         assert!(window.makeFirstResponder(Some(&input)));
         paint(&host, &gpui, false, true, &dispatch);
         assert!(view.isHidden());

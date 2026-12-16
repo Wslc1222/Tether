@@ -839,6 +839,8 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
             assert_eq!(region["border"], true);
             assert_eq!(region["tone"], tone);
         }
+        let count = lane_task_ids(board, status).len().to_string();
+        assert_eq!(lane["children"][0]["children"][2]["value"], count);
         let status_dot = objects(lane).find(|node| node["kind"] == "dot").unwrap();
         assert_eq!(status_dot["tone"], tone);
         assert_eq!(status_dot["pulse"], status == "in_progress");
@@ -862,7 +864,14 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
                 card["drop_payload"],
                 json!({"status": status, "before_task_id": id})
             );
-            assert_eq!(card["height"], 112.0);
+            assert!(
+                card.get("height").is_none(),
+                "卡片高度应自适应正文与会话链接"
+            );
+            let footer = card["children"].as_array().unwrap().last().unwrap();
+            let actions = footer["children"].as_array().unwrap().last().unwrap();
+            assert_eq!(actions["kind"], "row");
+            assert_eq!(actions["reveal_on_hover"], true);
             assert!(card["action_id"].is_null());
             let title = objects(&card["children"][0])
                 .find(|node| node["kind"] == "text")
@@ -874,7 +883,7 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
                 status == "in_progress"
             );
             assert!(card.get("tone").is_none());
-            let buttons: Vec<_> = objects(card)
+            let buttons: Vec<_> = objects(actions)
                 .filter(|node| node["kind"] == "button" && node["action_id"] != "open_session")
                 .collect();
             assert_eq!(buttons.len(), 2);
@@ -883,6 +892,7 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
                 ("delete_task", "trash-2", "删除"),
             ]) {
                 assert_eq!(button["action_id"], action);
+                assert_eq!(button["payload"]["task_id"], *id);
                 assert_eq!(button["icon"], icon);
                 assert_eq!(button["label"], label);
                 assert_eq!(button["tone"], "ghost");
@@ -892,12 +902,7 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
         }
     }
     for root in main_views.iter().copied() {
-        assert_eq!(
-            objects(root)
-                .filter(|node| node["action_id"] == "new_task")
-                .count(),
-            1
-        );
+        assert!(!objects(root).any(|node| node["action_id"] == "new_task"));
         assert!(objects(root).all(|node| node["action_id"] != "move_status"
             && node["tone"] != "bot"
             && node["label"] != "dot"
@@ -909,14 +914,40 @@ fn task_board_wave_two_frames_and_lane_order_survive_restart() {
     }
     assert!(roots(&frames, "left_sidebar")
         .all(|root| objects(root).all(|node| node["action_id"] != "new_task")));
-    let toolbar_actions = &toolbar["children"][1]["children"];
-    assert_eq!(toolbar_actions[0]["action_id"], "search");
-    let add = &toolbar_actions[1];
-    assert_eq!(add["action_id"], "new_task");
-    assert_eq!(add["icon"], "plus");
-    assert_eq!(add["icon_only"], true);
-    assert_eq!(add["label"], "新建待办");
-    assert_eq!(add["tone"], "primary");
+    assert_eq!(toolbar["children"][1]["action_id"], "search");
+    assert_eq!(
+        toolbar["children"][0]["children"][0]["action_id"],
+        "set_view"
+    );
+    assert_eq!(toolbar["children"][0]["children"][1]["value"], "6 项");
+    assert_eq!(
+        main_views[6]["children"][0]["children"][0]["children"][1]["value"],
+        "4 / 7 项"
+    );
+    for root in [board, main_views[8]] {
+        assert_eq!(
+            objects(root)
+                .filter(|node| node["kind"] == "input" && node["action_id"] == "quick_add")
+                .count(),
+            1
+        );
+    }
+    let selected = objects(main_views[9])
+        .find(|node| node["key"] == "task-row-f")
+        .unwrap();
+    assert_eq!(selected["direction"], "row");
+    assert_eq!(selected["children"][0]["action_id"], "select_task");
+    let detail = &selected["children"][1];
+    assert_eq!(detail["key"], "selected-detail-f");
+    assert_eq!(detail["kind"], "row");
+    let status = objects(detail)
+        .find(|node| node["action_id"] == "change_selected_status")
+        .unwrap();
+    assert_eq!(status["selected"], "done");
+    for action in ["edit_task", "delete_task"] {
+        assert!(objects(detail)
+            .any(|node| node["action_id"] == action && node["payload"]["task_id"] == "f"));
+    }
 
     assert_eq!(lane_task_ids(board, "todo"), ["d", "a"]);
     assert_eq!(lane_task_ids(main_views[1], "in_progress"), ["b", "a", "c"]);

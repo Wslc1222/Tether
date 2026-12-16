@@ -8,7 +8,12 @@ use gpui_kit::{
 #[cfg(target_os = "macos")]
 use gpui_kit::{
     base::{h_flex, v_flex, Placement},
-    component::{button::Button, label::Label, Disableable},
+    component::{
+        button::Button,
+        label::Label,
+        menu::{DropdownMenu, PopupMenuItem},
+        Disableable, Icon,
+    },
 };
 #[cfg(all(target_os = "macos", not(test)))]
 use objc2_foundation::{NSString, NSUserDefaults};
@@ -383,30 +388,43 @@ impl TetherWindow {
                     }))
             });
         let browser_page = page.clone();
-        let navigation = [
-            (
-                "web-back",
-                AppIcon::ArrowLeft,
-                "后退",
-                WebView::go_back as fn(&WebView),
-            ),
-            (
-                "web-forward",
-                AppIcon::ArrowRight,
-                "前进",
-                WebView::go_forward,
-            ),
-        ]
-        .map(|(id, icon, label, action)| {
-            let page = page.clone();
-            web_button(id, icon, label)
-                .disabled(page.is_none())
-                .on_click(move |_, _, _| {
-                    if let Some(page) = &page {
-                        action(page);
-                    }
-                })
-        });
+        let navigation = page.clone();
+        let owner = cx.weak_entity();
+        let overlay = owner.clone();
+        let more = web_button("web-more", AppIcon::Ellipsis, "更多网页操作")
+            .dropdown_menu(move |mut menu, _, cx| {
+                Self::clear_overlay_on_menu_release(owner.clone(), "web-more", cx);
+                for (icon, label, go) in [
+                    (AppIcon::ArrowLeft, "后退", WebView::go_back as fn(&WebView)),
+                    (AppIcon::ArrowRight, "前进", WebView::go_forward),
+                ] {
+                    let page = navigation.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .icon(Icon::new(icon))
+                            .disabled(page.is_none())
+                            .on_click(move |_, _, _| {
+                                if let Some(page) = &page {
+                                    go(page);
+                                }
+                            }),
+                    );
+                }
+                let owner = owner.clone();
+                menu.item(
+                    PopupMenuItem::new("在设置中管理 Bot 桥接")
+                        .icon(Icon::new(AppIcon::Cable))
+                        .on_click(move |_, window, cx| {
+                            let _ = owner.update(cx, |view, cx| {
+                                view.show_view(View::Settings, window, cx);
+                                view.select_settings_section(super::SettingsSection::Bots, cx);
+                            });
+                        }),
+                )
+            })
+            .on_open_change(move |open, _, cx| {
+                let _ = overlay.update(cx, |v, cx| v.set_overlay_open("web-more", *open, cx));
+            });
 
         let (sessions_icon, sessions_label) = if self.web_sessions_collapsed {
             (AppIcon::PanelLeftOpen, "展开会话栏")
@@ -481,7 +499,6 @@ impl TetherWindow {
                     .gap_1()
                     .flex_shrink_0()
                     .children(presentation)
-                    .children(navigation)
                     .child(
                         web_button("web-reload", AppIcon::RefreshCw, "刷新")
                             .disabled(page.is_none() || self.bot_web.refresh.is_some())
@@ -515,14 +532,7 @@ impl TetherWindow {
                                 .detach();
                             })),
                     )
-                    .child(
-                        web_button("web-bridge", AppIcon::Cable, "在设置中管理 Bot 桥接").on_click(
-                            cx.listener(|view, _, window, cx| {
-                                view.show_view(View::Settings, window, cx);
-                                view.select_settings_section(super::SettingsSection::Bots, cx);
-                            }),
-                        ),
-                    ),
+                    .child(more),
             );
 
         let content = if self.plugin_webview_occluded() {
@@ -568,6 +578,6 @@ impl TetherWindow {
 #[cfg(target_os = "macos")]
 fn web_button(id: &'static str, icon: AppIcon, label: &'static str) -> Button {
     icon_button(id, icon, label)
-        .size(px(25.))
+        .size(px(28.))
         .tooltip_placement(Placement::Left)
 }

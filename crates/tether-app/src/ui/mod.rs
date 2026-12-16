@@ -325,6 +325,7 @@ pub(crate) struct TetherWindow {
     locate_generation: usize,
     locate_timer: Option<Task<()>>,
     show_sessions_in_sidebar: bool,
+    collapsed_sidebars: HashSet<View>,
     session_sort_mode: SessionSortMode,
     follow_up_mode: FollowUpMode,
     permission_mode: PermissionMode,
@@ -332,6 +333,7 @@ pub(crate) struct TetherWindow {
     checking_permissions: bool,
     settings_section: SettingsSection,
     settings_scroll: ScrollHandle,
+    settings_plugin_target: Option<String>,
     workspace_session_order: WorkspaceSessionOrder,
     open_overlays: HashSet<SharedString>,
     open_session_menu: Option<String>,
@@ -349,7 +351,7 @@ pub(crate) struct TetherWindow {
     session_reading_anchors: SessionReadingAnchors,
     reading_anchor_write: Option<Task<()>>,
     timeline_focus: FocusHandle,
-    _plugin_overlay_keystrokes: Subscription,
+    _window_keystrokes: Subscription,
     plugin_panel_open: bool,
     web_sessions_collapsed: bool,
     notifications: NotificationManager,
@@ -552,15 +554,47 @@ impl TetherWindow {
         view: View,
         plugin_panel_open: bool,
     ) -> Self {
-        // 统一处理浮层和补全菜单，保持窗口级退场拦截始终生效。
+        // 视图切换或没有输入焦点时也要响应窗口快捷键。原生网页持有焦点时由 WebKit 接收。
         let window_id = window.window_handle().window_id();
         let weak_view = cx.weak_entity();
-        let plugin_overlay_keystrokes = cx.intercept_keystrokes(move |event, window, cx| {
+        let window_keystrokes = cx.intercept_keystrokes(move |event, window, cx| {
             if window.window_handle().window_id() != window_id {
                 return;
             }
             let _ = weak_view.update(cx, |view, cx| {
                 if view.intercept_plugin_overlay_key(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                let key = &event.keystroke;
+                if key.modifiers.platform
+                    && !key.modifiers.alt
+                    && !key.modifiers.shift
+                    && !key.modifiers.control
+                    && !view.open_overlays.contains("plugin-modal")
+                    && view.plugins.dialog.is_none()
+                {
+                    match key.key.as_str() {
+                        "n" => view.begin_session(window, cx),
+                        "," | "4" => view.show_view(View::Settings, window, cx),
+                        "1" => view.show_view(View::Command, window, cx),
+                        "2" => view.show_view(View::BotWeb, window, cx),
+                        "3" => view.show_view(View::Plugins, window, cx),
+                        "\\" => {
+                            if view.view == View::BotWeb {
+                                view.web_sessions_collapsed = !view.web_sessions_collapsed;
+                            } else if !view.collapsed_sidebars.remove(&view.view) {
+                                if view.left_chrome_width() > px(RAIL_WIDTH) {
+                                    view.collapsed_sidebars.insert(view.view.clone());
+                                } else {
+                                    view.show_sessions_in_sidebar = true;
+                                }
+                            }
+                            cx.notify();
+                        }
+                        _ => return,
+                    }
                     window.prevent_default();
                     cx.stop_propagation();
                 }
@@ -646,6 +680,7 @@ impl TetherWindow {
             locate_generation: 0,
             locate_timer: None,
             show_sessions_in_sidebar: false,
+            collapsed_sidebars: HashSet::new(),
             session_sort_mode: SessionSortMode::default(),
             follow_up_mode: FollowUpMode::default(),
             permission_mode: PermissionMode::default(),
@@ -653,6 +688,7 @@ impl TetherWindow {
             checking_permissions: false,
             settings_section: SettingsSection::default(),
             settings_scroll: ScrollHandle::new(),
+            settings_plugin_target: None,
             workspace_session_order: WorkspaceSessionOrder::new(),
             open_overlays: HashSet::new(),
             open_session_menu: None,
@@ -670,7 +706,7 @@ impl TetherWindow {
             session_reading_anchors: SessionReadingAnchors::new(),
             reading_anchor_write: None,
             timeline_focus: cx.focus_handle(),
-            _plugin_overlay_keystrokes: plugin_overlay_keystrokes,
+            _window_keystrokes: window_keystrokes,
             plugin_panel_open,
             web_sessions_collapsed: false,
             notifications: NotificationManager::default(),
@@ -1057,6 +1093,9 @@ impl TetherWindow {
     }
 
     fn session_list_visible(&self) -> bool {
+        if self.collapsed_sidebars.contains(&self.view) {
+            return false;
+        }
         if self.show_sessions_in_sidebar {
             return true;
         }
@@ -1125,9 +1164,7 @@ impl TetherWindow {
             self.close_plugin_popover(cx);
             self.show_sessions_in_sidebar = false;
             self.workspace_group_edit = None;
-            self.plugins.inspector = None;
-            self.set_plugin_panel_open(false, cx);
-            self.plugins.panel_plugin = None;
+            self.switch_view_panel(&view, cx);
         }
         if let View::Plugin(id) = &view {
             self.select_webview_slot(id, tether_plugins::PluginSlot::MainView, cx);
@@ -1153,6 +1190,9 @@ impl TetherWindow {
     }
 
     fn left_chrome_width(&self) -> Pixels {
+        if self.collapsed_sidebars.contains(&self.view) {
+            return px(RAIL_WIDTH);
+        }
         let sidebar = self.session_list_visible()
             || self.view == View::Settings
             || matches!(&self.view, View::Plugin(id)
@@ -1197,17 +1237,14 @@ impl TetherWindow {
     }
 
     fn show_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
-        let returning = view != self.view;
-        if view == View::Command {
+        let resume_tab = self.view != View::Command && self.plugins.active_command_tab.is_some();
+        if view == View::Command && !resume_tab {
             self.plugins.select_session_tab();
         }
         self.set_view(view.clone(), window, cx);
-        if view == View::Command {
-            if let Some(id) = self.state.active().map(|row| row.session.id.clone()) {
+        if view == View::Command && !resume_tab {
+            if self.state.active().is_some() || self.session_draft.is_some() {
                 self.open_unread_session(cx);
-                if returning {
-                    self.session_viewports.remove(&id);
-                }
                 self.focus_composer(window, cx);
             } else {
                 self.begin_session(window, cx);
@@ -1382,7 +1419,7 @@ impl TetherWindow {
                 None
             };
             let colors = if active {
-                (palette.selection(), palette.accent)
+                (palette.surface_bg, palette.accent)
             } else {
                 (gpui_kit::transparent_black(), palette.text_secondary)
             };
@@ -1525,9 +1562,7 @@ impl TetherWindow {
                     .h(px(CHROME_TOP))
                     .w_full()
                     .flex_shrink_0()
-                    .bg(palette.sidebar_bg)
-                    .border_b_1()
-                    .border_color(palette.hairline),
+                    .bg(palette.sidebar_bg),
             )
             .child(
                 v_flex()
@@ -1581,12 +1616,38 @@ impl TetherWindow {
         let session = self.state.active();
         h_flex()
             .debug_selector(|| "command-header".into())
+            .bg(palette.rail_bg)
             .h(px(CHROME_TOP))
             .gap(px(8.))
             .px(px(12.))
+            .when(!self.session_list_visible(), |el| el.pl(px(28.)))
             .flex_shrink_0()
             .border_b_1()
             .border_color(palette.hairline)
+            .children(
+                session
+                    .and_then(|row| {
+                        self.state
+                            .workspaces
+                            .iter()
+                            .find(|w| w.id == row.session.workspace_id)
+                    })
+                    .or_else(|| self.draft_workspace())
+                    .map(|workspace| {
+                        h_flex()
+                            .debug_selector(|| "header-workspace".into())
+                            .min_w_0()
+                            .max_w(px(124.))
+                            .gap_1()
+                            .px_2()
+                            .h(px(22.))
+                            .rounded_full()
+                            .bg(palette.surface_bg)
+                            .text_color(palette.text_secondary)
+                            .child(Icon::new(AppIcon::FolderOpen).size(px(13.)).flex_shrink_0())
+                            .child(Label::new(workspace.name.clone()).text_xs().truncate())
+                    }),
+            )
             .child(self.session_tab(window, cx))
             .children(
                 session
@@ -1595,9 +1656,11 @@ impl TetherWindow {
             )
             .children(
                 session
-                    .and_then(|row| row.session.permission_mode)
+                    .map(|row| row.session.permission_mode.unwrap_or(self.permission_mode))
+                    .or_else(|| self.session_draft.as_ref().map(|_| self.permission_mode))
                     .map(|mode| {
                         pill(settings::permission_label(mode), cx)
+                            .bg(palette.selected_bg())
                             .debug_selector(|| "session-permission".into())
                     }),
             )
@@ -1656,8 +1719,6 @@ impl Render for RailDragPreview {
             .size(px(32.))
             .justify_center()
             .rounded(RADIUS_CARD)
-            .border_1()
-            .border_color(palette.control_border)
             .bg(palette.surface_bg)
             .shadow_sm()
             .text_color(palette.accent)
@@ -1840,6 +1901,7 @@ impl Render for TetherWindow {
         };
         let rail = self.rail(window, cx);
         let sessions = match &self.view {
+            view if self.collapsed_sidebars.contains(view) => None,
             _ if self.show_sessions_in_sidebar => {
                 Some(self.session_list(window, cx).into_any_element())
             }
@@ -1953,7 +2015,14 @@ impl Render for TetherWindow {
         {
             self.close_model_picker(window, cx, true);
         }
-        let root = h_flex()
+        let root = h_flex();
+        #[cfg(target_os = "macos")]
+        let root = root.capture_any_mouse_down(|event, window, _| {
+            if let Some(view) = crate::webview::gpui_native_view(window) {
+                crate::webview::capture_gpui_click(&view, event.position);
+            }
+        });
+        let root = root
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape"
                     && (view.finish_plugin_dialog(false, window, cx)

@@ -56,6 +56,7 @@ internal class TetherColors(val dark: Boolean) {
     val accent = color(0x4A5DB5, 0xA3AFF2)
     val accentSoft = color(0xE8ECFA, 0x262A3D)
     val accentFg = color(0xFFFFFF, 0x16171B)
+    val info = color(0x006B83, 0x72D1E8)
     val statusOk = color(0x24734C, 0x7AC8A0)
     val statusWarn = color(0xD48806, 0xF5B942)
     val pendingBadgeForeground = color(0x212631, 0x16171B)

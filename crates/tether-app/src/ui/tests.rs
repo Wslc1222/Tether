@@ -502,6 +502,16 @@ fn bot_web_shortcut_opens_settings_at_the_bot_card(cx: &mut TestAppContext) {
         TetherWindow::loading(window, cx, View::BotWeb, false)
     });
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let more = visual.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        gpui_kit::base::test_support::snapshots(window)
+            .iter()
+            .find(|item| item.label() == Some("更多网页操作"))
+            .unwrap()
+            .bounds()
+            .center()
+    });
+    visual.simulate_click(more, Default::default());
     let shortcut = visual.update(|window, cx| {
         window.draw(cx).clear(cx);
         gpui_kit::base::test_support::snapshots(window)
@@ -519,10 +529,8 @@ fn bot_web_shortcut_opens_settings_at_the_bot_card(cx: &mut TestAppContext) {
             assert_eq!(view.settings_section, super::SettingsSection::Bots);
         })
         .unwrap();
-    assert_eq!(
-        visual.debug_bounds("settings-card-bots").unwrap().top(),
-        visual.debug_bounds("settings-sections").unwrap().top()
-    );
+    let viewport = visual.debug_bounds("settings-sections").unwrap();
+    assert!(viewport.contains(&visual.debug_bounds("settings-card-bots").unwrap().center()));
 }
 
 #[gpui_kit::test]
@@ -615,10 +623,15 @@ fn settings_anchors_align_cards_and_permissions_sync_both_ways(cx: &mut TestAppC
             })
             .unwrap();
         assert_eq!(visual.debug_bounds("settings-nav-general").unwrap(), nav);
-        assert_eq!(
-            visual.debug_bounds(card_selector).unwrap().top(),
-            scroll.top()
-        );
+        let bounds = visual.debug_bounds(card_selector).unwrap();
+        if expected == SettingsSection::Plugins {
+            assert!(bounds.size.height < scroll.size.height);
+            assert!(scroll.contains(&bounds.center()));
+        } else if expected == SettingsSection::Bots {
+            assert!(scroll.contains(&bounds.center()));
+        } else {
+            assert_eq!(bounds.top(), scroll.top());
+        }
     }
     for (selector, mode) in [
         ("permission-mode-auto_execute", PermissionMode::AutoExecute),
@@ -862,12 +875,12 @@ fn title_settings_follow_runtime_updates_and_save_picker_choices(cx: &mut TestAp
             );
         }
     });
-    click(&mut visual, "title-auto-off");
+    click(&mut visual, "title-auto");
     assert_eq!(
         runtime.title_generation_config(),
         TitleGenerationConfig::default()
     );
-    click(&mut visual, "title-auto-on");
+    click(&mut visual, "title-auto");
     click(&mut visual, "model-picker");
     click(&mut visual, "model-picker-model:light");
     click(&mut visual, "model-picker");
@@ -893,4 +906,66 @@ fn title_settings_follow_runtime_updates_and_save_picker_choices(cx: &mut TestAp
         .unwrap();
     visual.run_until_parked();
     assert!(visual.debug_bounds("title-model-reset").is_some());
+}
+
+#[gpui_kit::test]
+fn command_shortcuts_preserve_the_draft_and_sidebar_preferences(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+    use tether_core::{AccessMode, SqliteStore, TetherRuntime};
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    runtime
+        .add_workspace(std::env::temp_dir(), AccessMode::ReadOnly)
+        .unwrap();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(1040.), px(720.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Settings, false);
+        view.state = crate::state::ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let press = |visual: &mut VisualTestContext, key: &str, expected: View| {
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_keystrokes(key);
+        handle
+            .read_with(visual, |view, _| assert!(view.view == expected, "{key}"))
+            .unwrap();
+    };
+    press(&mut visual, "cmd-n", View::Command);
+    visual.simulate_input("待发送");
+    press(&mut visual, "cmd-\\", View::Command);
+    handle
+        .read_with(&visual, |v, _| assert!(!v.session_list_visible()))
+        .unwrap();
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.load_test_right_panel(window, cx);
+            view.set_plugin_panel_open(true, cx);
+        })
+        .unwrap();
+    press(&mut visual, "cmd-,", View::Settings);
+    handle
+        .read_with(&visual, |v, _| assert!(!v.panel_open()))
+        .unwrap();
+    press(&mut visual, "cmd-2", View::BotWeb);
+    handle
+        .read_with(&visual, |v, _| assert!(v.session_list_visible()))
+        .unwrap();
+    press(&mut visual, "cmd-3", View::Plugins);
+    press(&mut visual, "cmd-4", View::Settings);
+    press(&mut visual, "cmd-1", View::Command);
+    handle
+        .read_with(&visual, |v, cx| {
+            assert!(v.panel_open());
+            assert!(!v.session_list_visible());
+            assert_eq!(
+                v.drafts[v.composer_id().unwrap()].read(cx).value().as_ref(),
+                "待发送"
+            );
+        })
+        .unwrap();
+    press(&mut visual, "cmd-\\", View::Command);
+    handle
+        .read_with(&visual, |v, _| assert!(v.session_list_visible()))
+        .unwrap();
 }

@@ -9,7 +9,8 @@ import sys
 import time
 
 
-MISSING = "未提供"
+MISSING = "—"
+ICONS = {"context": "layers", "cache": "archive", "perf": "clock", "quota": "gauge"}
 FOCUS_REQUEST = "initial-focus"
 SUMMARY = "usage_summary"
 REFRESH = "refresh_accounts"
@@ -96,19 +97,15 @@ def latency(ms):
     return f"{seconds}s"
 
 
-def progress(label, value, percent, tone):
+def metric(label, used, total, percent, tone, fallback=MISSING):
     if percent is None:
-        return {
-            "kind": "key_value",
-            "items": [{"key": label, "value": value, "tone": tone}],
-        }
-    return {
-        "kind": "progress",
-        "label": label,
-        "value": max(0, min(1, percent / 100)),
-        "value_label": value,
-        "tone": tone,
-    }
+        return [key_value((label, fallback))]
+    return [
+        {"kind": "stat", "label": label, "value": percent_label(percent),
+         "unit": f"{compact(used)} / {compact(total)}"},
+        {"kind": "progress", "variant": "bar", "value": max(0, min(1, percent / 100)),
+         "tone": tone, "tooltip": f"{compact(used)} / {compact(total)} ({percent_label(percent)})"},
+    ]
 
 
 def context_values(usage):
@@ -136,6 +133,8 @@ def limit_label(limit):
     if minutes and (not suffix or suffix in GENERIC_LIMIT_LABELS or suffix == duration(minutes)):
         window = "每周" if minutes == 10080 else duration(minutes)
         return f"{group} · {window}" if group else window
+    if minutes and " · " not in label:
+        return f"{label} · {duration(minutes)}"
     return label or "额度窗口"
 
 
@@ -163,6 +162,8 @@ def remaining_percent(limit):
     if limit.get("reached"):
         return 0.0
     used = limit.get("used_percent")
+    if used is None and limit.get("used") is not None and (limit.get("limit") or 0) > 0:
+        used = limit["used"] * 100 / limit["limit"]
     return max(0.0, min(100.0, 100.0 - used)) if used is not None else None
 
 
@@ -179,18 +180,10 @@ def limit_summary(limit):
 
 def context_panel(usage, warn):
     used, window, percent = context_values(usage)
-    context = MISSING
-    if used is not None:
-        context = compact(used)
-        if percent is not None:
-            context += f" / {compact(window)} ({percent_label(percent)})"
     remaining = max(0, window - used) if percent is not None else None
     turn = usage.get("last_turn") or {}
     total = usage.get("session_total") or {}
     turn_input, turn_output = normalized_input_tokens(turn), turn.get("output_tokens")
-    turn_value = MISSING
-    if turn_input is not None or turn_output is not None:
-        turn_value = f"{compact(turn_input)} / {compact(turn_output)}"
     rows = [
         ("累计输入", compact(normalized_input_tokens(total))),
         ("累计输出", compact(total.get("output_tokens"))),
@@ -199,8 +192,9 @@ def context_panel(usage, warn):
         rows.append(("累计推理", compact(total["reasoning_tokens"])))
     rows.append(("累计总计", compact(total.get("total_tokens"))))
     return [
-        progress("上下文占用", context, percent, risk(percent, warn)),
-        key_value(("剩余空间", compact(remaining)), ("本轮输入 / 输出", turn_value)),
+        *metric("上下文占用", used, window, percent, risk(percent, warn), compact(used)),
+        key_value(("本轮输入", compact(turn_input)), ("本轮输出", compact(turn_output)),
+                  ("剩余空间", compact(remaining))),
         {"kind": "divider"},
         key_value(*rows),
     ]
@@ -221,7 +215,7 @@ def cache_panel(usage):
         ("累计总输入", compact(normalized_input_tokens(total))),
     ]
     return [
-        progress("本轮缓存命中率", percent_label(percent), percent,
+        *metric("本轮缓存命中率", cached, turn_input, percent,
                  "success" if percent is not None and percent >= 50 else "info"),
         key_value(*rows),
         {"kind": "divider"},
@@ -235,43 +229,69 @@ def performance_panel(usage):
         return [text("执行器尚未提供本轮性能指标", "caption", "muted")]
 
     ttft, tps = metrics.get("ttft_ms"), metrics.get("output_tps")
-    elapsed = latency(metrics.get("duration_ms"))
-    if metrics.get("startup_ms") is not None:
-        elapsed += f" · 启动 {latency(metrics['startup_ms'])}"
-    generation, wait = latency(metrics.get("generation_ms")), latency(metrics.get("tool_and_wait_ms"))
-    breakdown = f"{generation} / {wait}" if generation != MISSING or wait != MISSING else MISSING
-    if metrics.get("tool_calls") is not None:
-        breakdown += f" · {metrics['tool_calls']} 次"
-    rows = [
-        ("首正文 (TTFAT)", latency(metrics.get("first_text_ms"))),
-        ("本轮总耗时", elapsed),
-        ("净生成 / 工具等待", breakdown),
+    kpis = [
+        {"kind": "stat", "label": "首响 TTFT", "value": latency(ttft)},
+        {"kind": "stat", "label": "净速率", "value": f"{tps:.1f}" if tps is not None else MISSING,
+         "unit": "tok/s"},
     ]
+    rows = [
+        (label, latency(metrics[key]))
+        for label, key in (("首正文", "first_text_ms"), ("本轮总耗时", "duration_ms"),
+                           ("启动", "startup_ms"), ("净生成", "generation_ms"),
+                           ("工具等待", "tool_and_wait_ms"))
+        if metrics.get(key) is not None
+    ]
+    if metrics.get("tool_calls") is not None:
+        rows.append(("工具调用", f"{metrics['tool_calls']} 次"))
     reasoning, output = metrics.get("reasoning_tokens"), metrics.get("output_tokens")
     if reasoning is not None and output is not None and output > 0:
         rows.append(("推理占比", percent_label(100 * reasoning / output)))
-    rate = f"{tps:.1f} tok/s" if tps is not None else MISSING
     if tps and tps > 0:
-        rate += f" · TPOT {1000 / tps:.0f} ms/tok"
+        rows.append(("每个 token 耗时", f"{1000 / tps:.0f} ms/tok"))
     return [
-        key_value(("TTFT 首响（含思考）", latency(ttft)), ("净输出速率", rate)),
+        {"kind": "grid", "columns": 2, "gap": "sm", "children": [
+            {"kind": "box", "surface": "inset", "padding": "sm", "radius": "md", "children": [stat]}
+            for stat in kpis
+        ]},
+        *([key_value(*rows)] if rows else []),
         {"kind": "divider"},
-        key_value(*rows),
-        text("速率已扣除工具与等待耗时", "caption", "muted"),
+        text("净速率已扣除工具与等待耗时", "caption", "muted"),
     ]
 
 
-def quota_panel(runner_id, name, account):
+def quota_tone(remaining):
+    if remaining is None:
+        return "muted"
+    if remaining <= 5:
+        return "danger"
+    return "warning" if remaining <= 20 else "info"
+
+
+def reset_caption(limit):
+    resets = limit.get("resets_at_ms")
+    if resets is None:
+        return "未计时" if remaining_percent(limit) == 100 else "重置时间未知"
+    minutes = math.ceil((resets - time.time() * 1000) / 60_000)
+    if minutes <= 0:
+        return "已到重置时间"
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    parts = [(days, "d"), (hours, "h"), (minutes if not days else 0, "m")]
+    return "".join(f"{v}{unit}" for v, unit in parts if v) + " 后重置"
+
+
+def quota_panel(name, account):
     heading = [text(name, "label")]
     plan = (account.get("plan") or {}).get("label")
     if plan:
         heading.append({"kind": "badge", "label": plan, "tone": "muted"})
+    heading.extend([{"kind": "spacer", "size": "flex"}, text("剩余额度", "caption", "muted")])
     items = [{"kind": "box", "direction": "row", "align": "center", "gap": "xs",
               "children": heading}]
     state = account.get("state")
     if state != "ok":
         status = {
-            "unsupported": MISSING,
+            "unsupported": "暂不支持额度查询",
             "signed_out": "未登录",
             "error": account.get("message") or "获取额度失败",
         }.get(state, "尚未获取")
@@ -279,61 +299,47 @@ def quota_panel(runner_id, name, account):
 
     limits = account.get("limits")
     if not limits:
-        return [*items, text(f"额度{MISSING}", "caption", "muted")]
-    now = time.time() * 1000
-    rings = []
+        return [*items, text("暂无额度数据", "caption", "muted")]
+    cards = []
     labels = [limit_label(limit) for limit in limits]
     groups = [label.split(" · ", 1)[0] for label in labels]
     for limit, label, group in zip(limits, labels, groups):
         remaining = remaining_percent(limit)
-        resets = limit.get("resets_at_ms")
-        if resets is None:
-            caption, reset_label = "重置未知", f"重置时间{MISSING}"
-            if remaining == 100:
-                caption, reset_label = "未计时", "尚未使用（未开始计时）"
-        elif resets > now:
-            minutes = math.ceil((resets - now) / 60_000)
-            reset_label = f"{duration(minutes)}后重置"
-            if minutes >= 24 * 60:
-                minutes -= minutes % 60
-            caption = duration(minutes).replace(" ", "") + "后"
-        else:
-            caption, reset_label = "已到期", "已到重置时间"
-
-        short = group
+        tone = quota_tone(remaining)
+        minutes = limit.get("window_minutes")
+        reset = reset_caption(limit)
+        short = group.replace("Gemini ", "").replace(" / ", "/")
+        suffix = ""
         if groups.count(group) > 1:
-            minutes = limit.get("window_minutes")
-            if label == group and minutes:
-                window = "每周" if minutes == 10080 else duration(minutes)
-                short = f"{group} {window}"
-                label = f"{group} · {window}"
-            else:
-                short = label.replace(" · ", " ")
-        ring = {
-            "kind": "progress", "variant": "circle", "size": "sm",
-            "label": short,
-            "value_label": percent_label(remaining) if remaining is not None else "—",
-            "caption": caption, "tooltip": f"{label} · {limit_summary(limit)} · {reset_label}",
-        }
-        if remaining is not None:
-            ring["value"] = remaining / 100.0
-        brand = label.lower()
-        if limit.get("reached"):
-            ring["tone"] = "danger"
-        elif any(word in brand for word in ("claude", "anthropic", "sonnet", "opus", "haiku")):
-            ring["color"] = "#D97757"
-        elif "gemini" in brand or "google" in brand:
-            ring["color"] = "#3B82F6" if "flash" in brand else "#6366F1"
-        elif runner_id == "codex" or any(word in brand for word in ("codex", "openai", "gpt")):
-            ring["tone"] = "neutral"
-        else:
-            ring["tone"] = "accent"
-        rings.append(ring)
-    wide_labels = len(set(groups)) < len(groups)
-    items.append({
-        "kind": "grid", "columns": 2 if len(rings) in (1, 2, 4) or wide_labels else 3,
-        "gap": "xs", "min_column_width": 76, "children": rings,
-    })
+            window = label.split(" · ")[-1]
+            if minutes == 10080:
+                window = "周"
+            elif minutes:
+                window = f"{minutes // 60}h" if minutes % 60 == 0 else f"{minutes}m"
+            short = short.split("/")[0]
+            suffix = f" {window}"
+        elif short == "每周":
+            short = "每周总额"
+        elif minutes == 300 and short == duration(minutes):
+            short = "5 小时窗"
+        # 进度条标题与百分比共用约 120px，完整窗口名保留在提示中。
+        width = sum(1 if c.isascii() else 2 for c in suffix)
+        for index, char in enumerate(short):
+            width += 1 if char.isascii() else 2
+            if width > 10:
+                short = short[:max(1, index - 1)] + "…"
+                break
+        short += suffix
+        cards.append({
+            "kind": "box", "surface": tone if tone in ("warning", "danger") else "inset",
+            "radius": "md", "padding": "xs", "children": [{
+                "kind": "progress", "variant": "bar", "label": short,
+                "value": remaining / 100 if remaining is not None else None,
+                "value_label": percent_label(remaining), "tone": tone, "caption": reset,
+                "tooltip": f"{name} · {label} · {limit_summary(limit)} · {reset}",
+            }],
+        })
+    items.append({"kind": "grid", "columns": 2, "gap": "xs", "children": cards})
     return items
 
 
@@ -348,8 +354,13 @@ class UsagePanel:
         self.settings = {}
         self.popover_visible = False
         self.page = "context"
+        self.no_session_page = "quota"
         self.refresh_requests = {}
         self.refresh_sequence = 0
+
+    @property
+    def current_page(self):
+        return self.page if self.focus and self.focus.get("session_id") else self.no_session_page
 
     def handle_reply(self, frame):
         request_id = frame["id"]
@@ -376,6 +387,8 @@ class UsagePanel:
         elif event == "app.focus_changed":
             if self.focus != params:
                 self.focus = params
+                if self.popover_visible:
+                    self.render_footer()
                 self.render_popover()
             return
         elif event == "app.changed":
@@ -399,11 +412,12 @@ class UsagePanel:
                 else:
                     session = self.sessions.setdefault(session_id, {"id": session_id})
                     session["usage"] = params["usage"]
-            if session_id == self.active_session_id:
+            focused = self.focus and session_id == self.focus.get("session_id")
+            if focused and event == "core.session_deleted":
+                self.focus = {**self.focus, "session_id": None}
+            if session_id == self.active_session_id or (focused and event == "core.session_deleted"):
                 self.render_footer()
-            if self.focus and session_id == self.focus.get("session_id"):
-                if event == "core.session_deleted":
-                    self.focus = {**self.focus, "session_id": None}
+            if focused:
                 self.render_popover()
             return
         elif event == "core.runners_updated":
@@ -416,28 +430,32 @@ class UsagePanel:
         elif event == "ui.slot_state":
             if params["slot"] == "popover" and params["visible"] != self.popover_visible:
                 self.popover_visible = params["visible"]
+                if self.focus is not None:
+                    self.render_footer()
                 self.render_popover()
             return
         elif event == "ui.action":
             action = params["action_id"]
-            if action == "open_panel":
-                panel = (params.get("payload") or {}).get("panel")
-                if panel not in PANELS or (self.focus is not None and not self.focus.get("session_id")):
+            if action == "close_panel":
+                notify("ui.set_popover", open=False)
+                return
+            if action in ("open_panel", "set_page"):
+                payload = params.get("payload") or {}
+                panel = payload.get("panel" if action == "open_panel" else "value")
+                if panel not in PANELS:
                     return
-                if self.popover_visible and self.page == panel:
+                if action == "open_panel" and self.popover_visible and self.current_page == panel:
                     notify("ui.set_popover", open=False, action_id=SUMMARY)
                     return
-                self.page = panel
-                self.render_popover()
-                notify("ui.set_popover", open=True, action_id=SUMMARY)
-                return
-            if action in ("page_prev", "page_next"):
-                if not self.focus or not self.focus.get("session_id"):
-                    return
-                pages = list(PANELS)
-                step = -1 if action == "page_prev" else 1
-                self.page = pages[(pages.index(self.page) + step) % len(pages)]
-                self.render_popover()
+                if self.focus is not None and not self.focus.get("session_id"):
+                    self.no_session_page = panel
+                else:
+                    self.page = panel
+                if self.popover_visible:
+                    self.render_footer()
+                    self.render_popover()
+                else:
+                    notify("ui.set_popover", open=True, action_id=SUMMARY)
                 return
             elif action == REFRESH:
                 runner_ids = [
@@ -471,10 +489,13 @@ class UsagePanel:
         items = []
         if self.settings.get("show_footer", True):
             def item(key, label, tooltip, *, tone="muted", panel=None):
+                panel = panel or key
                 items.append({
+                    "active": self.popover_visible and self.current_page == panel,
+                    "icon": ICONS[panel],
                     "id": key, "label": label, "tone": tone if tone in {"warning", "danger"} else "muted",
                     "tooltip": tooltip, "action_id": "open_panel",
-                    "popover_trigger": True, "payload": {"panel": panel or key},
+                    "popover_trigger": True, "payload": {"panel": panel},
                 })
 
             used, window, percent = context_values(usage)
@@ -493,7 +514,7 @@ class UsagePanel:
             if self.settings.get("show_perf_capsule", True) and (tps is not None or ttft is not None):
                 rate = f"{tps:.0f} tok/s" if tps is not None else None
                 delay = f"首响 {latency(ttft)}" if ttft is not None else None
-                item("perf", " · ".join(filter(None, (rate, delay))),
+                item("perf", rate or delay,
                      " · ".join(filter(None, (
                          f"净输出速率 {tps:.1f} tok/s" if rate else None,
                          f"TTFT 首响 {latency(ttft)}" if delay else None,
@@ -502,14 +523,14 @@ class UsagePanel:
             if account.get("state") == "ok" and limits:
                 limit = pick_footer_limit(limits, session.get("model"))
                 remaining = remaining_percent(limit)
-                tone = "muted"
-                if remaining is not None and remaining <= 20:
-                    tone = "danger" if remaining <= 5 else "warning"
-                value = f"剩 {percent_label(remaining)}" if remaining is not None else limit_summary(limit)
-                tooltip = " · ".join(
-                    f"{limit_label(entry)} {limit_summary(entry)}" for entry in limits
-                )
-                item("account", f"{limit_label(limit)} {value}", tooltip, panel="quota", tone=tone)
+                runner_id = session["runner_id"]
+                name = self.runners.get(runner_id, {}).get("display_name") or runner_id
+                tooltip = "\n".join([
+                    name, *(f"{limit_label(entry)} · {limit_summary(entry)} · {reset_caption(entry)}"
+                            for entry in limits),
+                ])
+                item("account", f"额度 {percent_label(remaining)}", tooltip,
+                     panel="quota", tone=quota_tone(remaining))
         notify("ui.set_status_items", items=items)
 
     def render_popover(self):
@@ -519,28 +540,23 @@ class UsagePanel:
         session = self.sessions.get(session_id) or {}
         usage = session.get("usage") or {}
         warn = self.settings.get("warn_context_percent", 80)
-        page = self.page if session_id else "quota"
-        title = PANELS[page]
-        left, right = [], []
-        if page == "quota":
-            right.append({"kind": "button", "label": "刷新额度", "action_id": REFRESH,
-                          "icon": "refresh-cw", "icon_only": True, "tone": "ghost", "size": "xs"})
-        if session_id:
-            title += f" · {list(PANELS).index(page) + 1}/{len(PANELS)}"
-            left.append({"kind": "button", "label": "‹", "action_id": "page_prev",
-                         "tone": "ghost", "size": "xs", "tooltip": "上一页"})
-            right.append({"kind": "button", "label": "›", "action_id": "page_next",
-                          "tone": "ghost", "size": "xs", "tooltip": "下一页"})
+        page = self.current_page
         header = {
             "kind": "box", "direction": "row", "align": "center", "gap": "xs",
             "children": [
-                {"kind": "box", "direction": "row", "width": 48, "children": left},
-                {"kind": "box", "grow": True, "children": [
-                    {**text(title, "caption"), "align": "center"},
-                ]},
-                {"kind": "box", "direction": "row", "justify": "end", "gap": "none",
-                 "width": 48, "children": right},
+                text("用量面板", "label"), {"kind": "spacer", "size": "flex"},
+                {"kind": "button", "label": "刷新额度", "action_id": REFRESH,
+                 "icon": "refresh-cw", "icon_only": True, "tone": "ghost", "size": "xs",
+                 "tooltip": "正在刷新额度…" if self.refresh_requests else "刷新额度",
+                 "disabled": bool(self.refresh_requests)},
+                {"kind": "button", "label": "关闭", "action_id": "close_panel",
+                 "icon": "close", "icon_only": True, "tone": "ghost", "size": "xs"},
             ],
+        }
+        tabs = {
+            "kind": "segmented", "key": "usage-pages", "full_width": True,
+            "action_id": "set_page", "selected": page,
+            "options": [{"value": key, "label": label} for key, label in PANELS.items()],
         }
         if page == "quota":
             active_runner = session.get("runner_id")
@@ -551,17 +567,20 @@ class UsagePanel:
             # 浮卡由宿主统一纵向滚动，避免嵌套滚动区。
             content = []
             for runner_id in runner_ids:
-                if content:
-                    content.append({"kind": "divider"})
                 name = self.runners.get(runner_id, {}).get("display_name") or runner_id
                 content.append({
                     "kind": "column", "gap": "xs",
-                    "children": quota_panel(runner_id, name, self.accounts.get(runner_id, {})),
+                    "children": quota_panel(name, self.accounts.get(runner_id, {})),
                 })
             if not runner_ids:
                 content.append(text("暂无执行器", "caption", "muted"))
-            if self.refresh_requests:
-                content.insert(0, {**text("正在刷新额度…", "caption", "muted"), "shimmer": True})
+        elif not any(usage.get(key) for key in ("context", "last_turn", "session_total", "last_turn_metrics")):
+            content = [
+                {"kind": "empty_state", "title": "发送首条消息后显示用量统计" if session_id else "选择会话后查看用量"},
+                {"kind": "divider"},
+                {"kind": "button", "label": "查看执行器额度", "icon": "gauge",
+                 "action_id": "set_page", "payload": {"value": "quota"}, "full_width": True},
+            ]
         elif page == "context":
             content = context_panel(usage, warn)
         elif page == "cache":
@@ -570,7 +589,7 @@ class UsagePanel:
             content = performance_panel(usage)
 
         root = {
-            "kind": "box", "min_height": 168, "gap": "sm", "children": [header, *content],
+            "kind": "box", "min_height": 168, "gap": "sm", "children": [header, tabs, *content],
         }
         notify("ui.render", slot="popover", root=root)
 

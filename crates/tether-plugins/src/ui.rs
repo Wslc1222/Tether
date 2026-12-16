@@ -5,13 +5,65 @@ use crate::manifest::SettingFieldSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffCommand {
+    Save,
+    Discard,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DiffTarget {
+    pub diff_action: DiffCommand,
+    pub diff_key: String,
+}
+
+fn deserialize_diff_target<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<DiffTarget>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        #[serde(default, deserialize_with = "deserialize_some")]
+        diff_action: Option<DiffCommand>,
+        #[serde(default, deserialize_with = "deserialize_some")]
+        diff_key: Option<String>,
+    }
+    let fields = Fields::deserialize(deserializer)?;
+    match (fields.diff_action, fields.diff_key) {
+        (None, None) => Ok(None),
+        (Some(diff_action), Some(diff_key)) => Ok(Some(DiffTarget {
+            diff_action,
+            diff_key,
+        })),
+        _ => Err(serde::de::Error::custom(
+            "button.diff_action 与 diff_key 必须同时提供",
+        )),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuItem {
+    pub label: String,
+    pub action_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
 mod chat;
 pub use chat::{
-    ChatAction, ChatApprovalOption, ChatComposer, ChatContentFormat, ChatControl, ChatMessage,
-    ChatMessageAppearance, ChatMessageBadge, ChatMessageImage, ChatMessageQuote, ChatMessageRole,
-    ChatMessageSender, ChatMessageTone, ChatMessageTone as Tone, ChatMinimapItem, ChatProcessGroup,
-    ChatProcessItem, ChatQueue, ChatQueueItem, ChatReply, ChatSessionTurnRef, ChatTimeline,
-    ChatTimelinePresentation,
+    ChatAction, ChatActionsVisibility, ChatApprovalOption, ChatComposer, ChatContentFormat,
+    ChatControl, ChatMessage, ChatMessageAppearance, ChatMessageBadge, ChatMessageImage,
+    ChatMessageQuote, ChatMessageRole, ChatMessageSender, ChatMessageTone, ChatMessageTone as Tone,
+    ChatMinimapItem, ChatProcessGroup, ChatProcessItem, ChatQueue, ChatQueueItem, ChatReply,
+    ChatSessionTurnRef, ChatTimeline, ChatTimelinePresentation,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -146,6 +198,8 @@ impl BadgeState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusItem {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active: bool,
     pub id: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -399,6 +453,8 @@ fn diff_path<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error
 pub enum UiNode {
     /// 通用弹性容器（参考 ChatKit Box），支持层级表面、内边距、圆角、对齐、尺寸与点击事件。
     Box {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reveal_on_hover: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enter: Option<UiEntrance>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -475,6 +531,8 @@ pub enum UiNode {
         drop_payload: Option<Value>,
     },
     Row {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reveal_on_hover: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         children: Vec<UiNode>,
@@ -864,6 +922,10 @@ pub enum UiNode {
         description: Option<String>,
     },
     Button {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        menu_items: Vec<MenuItem>,
+        #[serde(flatten, deserialize_with = "deserialize_diff_target")]
+        diff: Option<DiffTarget>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         label: String,

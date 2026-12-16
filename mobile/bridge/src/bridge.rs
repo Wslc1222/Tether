@@ -152,6 +152,7 @@ enum Call {
         request: std::sync::Arc<surface::Request>,
     },
     NavigateSettings,
+    Clipboard(&'static str),
     LoadIdentity,
     SaveIdentity(Identity),
     LoadDevices,
@@ -189,6 +190,9 @@ pub(crate) struct Bridge {
     devices: Option<Vec<Device>>,
     saving_device: Option<String>,
     pair: Option<PairCode>,
+    pairing_open: bool,
+    confirming: Option<String>,
+    paused: bool,
     notice: Option<&'static str>,
     relay_config: Option<relay::Config>,
     relay_task: Option<JoinHandle<()>>,
@@ -231,6 +235,9 @@ impl Default for Bridge {
             devices: None,
             saving_device: None,
             pair: None,
+            pairing_open: false,
+            confirming: None,
+            paused: false,
             notice: None,
             relay_config: None,
             relay_task: None,
@@ -306,6 +313,7 @@ impl Bridge {
                     self.initialized = true;
                     self.data_dir = init.data_dir;
                     self.host_version = init.host_version;
+                    self.paused = !init.settings.auto_connect.unwrap_or(true);
                     self.settings = init.settings;
                     self.snapshot.initialize(init.snapshot);
                     self.load_secret(IDENTITY_KEY, Call::LoadIdentity);
@@ -316,6 +324,9 @@ impl Bridge {
             }
             "settings.updated" => {
                 if let Ok(update) = serde_json::from_value::<SettingsUpdate>(params) {
+                    if self.settings.auto_connect != update.settings.auto_connect {
+                        self.paused = !update.settings.auto_connect.unwrap_or(true);
+                    }
                     self.settings = update.settings;
                     self.update_relay();
                     self.render();
@@ -328,6 +339,13 @@ impl Bridge {
             }
             "ui.slot_state" => {
                 if let Ok(state) = serde_json::from_value::<SlotState>(params) {
+                    if !state.visible {
+                        match state.slot.as_str() {
+                            "popover" => self.pairing_open = false,
+                            "settings_section" => self.confirming = None,
+                            _ => {}
+                        }
+                    }
                     if state.visible && SLOTS.contains(&state.slot.as_str()) {
                         self.render_slots(&[state.slot.as_str()]);
                     }
@@ -382,6 +400,14 @@ impl Bridge {
     fn call_finished(&mut self, call: Call, reply: Result<Value, Error>) {
         match call {
             Call::Mount { target, request } => self.mount_finished(target, request, reply),
+            Call::Clipboard(message) => {
+                let toast = if reply.is_ok() {
+                    json!({"message":message,"tone":"success"})
+                } else {
+                    json!({"message":"复制失败，请重试","tone":"warning"})
+                };
+                self.outbox.push(Frame::event("app.toast", toast));
+            }
             Call::NavigateSettings => {
                 if reply.is_ok() {
                     self.outbox
@@ -543,7 +569,7 @@ impl Bridge {
     }
 
     fn update_relay(&mut self) {
-        let config = if self.settings.auto_connect.unwrap_or(true) && self.devices.is_some() {
+        let config = if !self.paused && self.devices.is_some() {
             self.identity.as_ref().and_then(|identity| {
                 Some(relay::Config {
                     url: relay::parse_url(&self.settings.relay_url)?,
@@ -576,6 +602,7 @@ impl Bridge {
 
     fn clear_socket(&mut self) {
         self.outgoing = None;
+        self.pairing_open = false;
         for conn in self.surfaces.keys().cloned().collect::<Vec<_>>() {
             self.disconnect(&conn);
         }
@@ -712,6 +739,8 @@ impl Bridge {
         if let DeviceWrite::Pair { device, .. } = &change {
             updated.push(device.clone());
         }
+        self.pairing_open = false;
+        self.confirming = None;
         self.notice = None;
         self.saving_device = Some(change.id().into());
         self.save_secret(DEVICES_KEY, &updated, Call::SaveDevices(change));
@@ -922,47 +951,92 @@ impl Bridge {
 
     fn ui_action(&mut self, action: &str) {
         match action {
-            ui::STATUS_ACTION => self.render(),
+            ui::STATUS_ACTION | ui::BACK_ACTION => {
+                self.pairing_open = false;
+                self.render();
+            }
+            ui::CLOSE_ACTION => self
+                .outbox
+                .push(Frame::event("app.dismiss_popover", json!({}))),
             ui::SETTINGS_ACTION => self.call(
                 "app.navigate",
-                json!({"view": "settings"}),
+                json!({"view":"settings","plugin_id":"mobile-bridge"}),
                 Call::NavigateSettings,
             ),
-            ui::GENERATE_ACTION if self.outgoing.is_some() && self.saving_device.is_none() => {
-                match PairCode::generate(Instant::now()) {
-                    Ok(pair) => {
-                        self.pair = Some(pair);
-                        self.notice = None;
-                        self.render();
-                    }
-                    Err(_) => self.show_notice("无法生成一次性配对码。"),
+            ui::PAUSE_ACTION | ui::RECONNECT_ACTION => {
+                self.paused = action == ui::PAUSE_ACTION;
+                if !self.paused {
+                    self.relay_config = None;
                 }
+                self.update_relay();
+                self.render();
+            }
+            ui::OPEN_ACTION | ui::GENERATE_ACTION
+                if self.outgoing.is_some() && self.saving_device.is_none() =>
+            {
+                self.pairing_open = action == ui::OPEN_ACTION;
+                let now = Instant::now();
+                if !self.pairing_open
+                    || self
+                        .pair
+                        .as_ref()
+                        .is_none_or(|pair| pair.live(now).is_none())
+                {
+                    let Ok(pair) = PairCode::generate(now) else {
+                        self.show_notice("无法生成一次性配对码。");
+                        return;
+                    };
+                    self.pair = Some(pair);
+                    self.notice = None;
+                }
+                self.render();
             }
             ui::COPY_ACTION => {
-                if let Some((_, link)) = self.pair_link() {
-                    self.outbox.push(Frame::event(
+                if let Some((_, link, _)) = self.pair_link() {
+                    self.call(
                         "app.clipboard_write",
-                        json!({"text": link.as_str()}),
-                    ));
+                        json!({"text":link.as_str()}),
+                        Call::Clipboard("配对链接已复制"),
+                    );
                 }
             }
-            _ => {
+            ui::COPY_HOST_ACTION => {
+                if let Some(identity) = &self.identity {
+                    self.call(
+                        "app.clipboard_write",
+                        json!({"text":identity.host_id}),
+                        Call::Clipboard("主机 ID 已复制"),
+                    );
+                }
+            }
+            ui::CANCEL_ACTION => {
+                self.confirming = None;
+                self.render_slots(&["settings_section"]);
+            }
+            _ if self.saving_device.is_none() => {
                 if let Some(id) = action.strip_prefix(ui::REVOKE_PREFIX) {
-                    if self.saving_device.is_none()
-                        && self
-                            .devices
-                            .as_ref()
-                            .is_some_and(|devices| devices.iter().any(|device| device.id == id))
+                    if self
+                        .devices
+                        .as_ref()
+                        .is_some_and(|devices| devices.iter().any(|device| device.id == id))
                     {
+                        self.confirming = Some(id.to_owned());
+                        self.render_slots(&["settings_section"]);
+                    }
+                } else if let Some(id) = action.strip_prefix(ui::CONFIRM_PREFIX) {
+                    if self.confirming.as_deref() == Some(id) {
                         self.apply_device_change(DeviceWrite::Revoke { id: id.into() });
                     }
                 }
             }
+            _ => {}
         }
     }
 
-    fn pair_link(&self) -> Option<(&str, Url)> {
-        let code = self.pair.as_ref()?.live(Instant::now())?;
+    fn pair_link(&self) -> Option<(&str, Url, u64)> {
+        let now = Instant::now();
+        let pair = self.pair.as_ref()?;
+        let code = pair.live(now)?;
         let config = self.relay_config.as_ref()?;
         let mut url = Url::parse("tether://pair").unwrap();
         {
@@ -976,7 +1050,7 @@ impl Bridge {
                 query.append_pair("access", &config.access);
             }
         }
-        Some((code, url))
+        Some((code, url, pair.remaining(now)))
     }
 
     fn host_name(&self) -> &str {
@@ -1006,7 +1080,7 @@ impl Bridge {
             Status::Unconfigured
         } else if relay::parse_url(&self.settings.relay_url).is_none() {
             Status::InvalidAddress
-        } else if !self.settings.auto_connect.unwrap_or(true) {
+        } else if self.paused {
             Status::Paused
         } else if self.relay_config.is_none() {
             Status::Initializing
@@ -1014,7 +1088,7 @@ impl Bridge {
             Status::Reconnecting
         };
         let pair = self.pair_link();
-        let panel = ui::Panel {
+        let mut panel = ui::Panel {
             status,
             host_id: self
                 .identity
@@ -1022,7 +1096,14 @@ impl Bridge {
                 .map(|identity| identity.host_id.as_str()),
             online_count: online.len(),
             can_pair: self.outgoing.is_some() && self.saving_device.is_none(),
-            pair: pair.as_ref().map(|(code, link)| (*code, link.as_str())),
+            pairing_open: self.pairing_open,
+            confirming: self.confirming.as_deref(),
+            pair: pair.as_ref().map(|(code, link, seconds)| ui::Pair {
+                code,
+                link: link.as_str(),
+                png: crate::qr::encode(link.as_str()),
+                seconds: *seconds,
+            }),
             devices: self
                 .devices
                 .as_deref()
@@ -1040,6 +1121,7 @@ impl Bridge {
                     .then_some("请输入有效的 wss:// 或 ws:// 中继根地址。")
             }),
         };
+        panel.devices.sort_by_key(|device| !device.online);
         let frames: Vec<_> = slots
             .iter()
             .map(|slot| {
@@ -1065,13 +1147,25 @@ impl Bridge {
 
     pub(crate) fn tick(&mut self) {
         let now = Instant::now();
-        if self
-            .pair
-            .as_ref()
-            .is_some_and(|pair| pair.live(now).is_none())
-        {
-            self.pair = None;
-            self.render();
+        if let Some(pair) = &self.pair {
+            let seconds = pair.remaining(now);
+            if seconds == 0 {
+                self.pair = None;
+                self.pairing_open = false;
+                self.render();
+            } else if self.outgoing.is_some() && self.saving_device.is_none() {
+                for slot in SLOTS {
+                    if slot == "popover" && !self.pairing_open {
+                        continue;
+                    }
+                    self.outbox.push(Frame::event(
+                        "ui.render_patch",
+                        json!({
+                            "slot":slot,"key":"pair-expiry","node":ui::countdown(seconds)
+                        }),
+                    ));
+                }
+            }
         }
         while let Some(entry) = self.pending.first_entry() {
             if entry.get().0 > now {

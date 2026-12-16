@@ -756,6 +756,26 @@ with open("wire.ndjson", "w", encoding="utf-8") as wire:
             ("成员 A", RUNNER, "test-model", "high", Some("default")),
             ("成员 B", ALT_RUNNER, "alt-model", "low", None),
         ]) {
+            let menu = keyed(
+                &panel,
+                &format!("member-menu-{}", member["id"].as_str().unwrap()),
+            )
+            .unwrap();
+            assert_eq!(menu["kind"], "button");
+            assert_eq!(menu["icon"], "ellipsis");
+            let actions = menu["menu_items"].as_array().unwrap();
+            assert_eq!(actions.len(), 3);
+            for (item, expected) in
+                actions
+                    .iter()
+                    .zip(["edit_member", "save_member_as_template", "remove_member"])
+            {
+                assert_eq!(item["action_id"], expected);
+                assert_eq!(item["payload"]["group_id"], group_id);
+                assert_eq!(item["payload"]["member_id"], member["id"]);
+                assert_ne!(item["disabled"], true);
+            }
+            assert_eq!(actions[2]["tone"], "danger");
             assert!(member.get("alias").is_none());
             assert_eq!(member["display_name"], name);
             assert_eq!(member["role_prompt"], format!("处理 {name} 的分工"));
@@ -988,11 +1008,19 @@ fn find_node<'a>(root: &'a Value, predicate: &impl Fn(&Value) -> bool) -> Option
 }
 
 fn action<'a>(root: &'a Value, id: &str) -> Option<&'a Value> {
-    find_node(root, &|node| {
+    let enabled = |node: &Value| node["action_id"] == id && node["disabled"] != true;
+    let control = find_node(root, &|node| {
         matches!(node["kind"].as_str(), Some("button" | "box"))
-            && node["action_id"] == id
             && node["disabled"] != true
-    })
+            && (node["action_id"] == id
+                || node["menu_items"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(enabled)))
+    })?;
+    match control["menu_items"].as_array() {
+        Some(items) if !items.is_empty() => items.iter().find(|item| enabled(item)),
+        _ => Some(control),
+    }
 }
 
 fn keyed<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
@@ -2990,5 +3018,20 @@ async fn member_permissions_reach_runner_and_templates_use_the_modal_slot() {
     group
         .wait_view(MainHeader, |view| !topic_running(view))
         .await;
-    group.finish_with_dialogs(2).await;
+    group
+        .bridge
+        .dialog_replies
+        .lock()
+        .unwrap()
+        .push_back(("移除成员 成员 A？", json!({})));
+    group.click_from("remove_member", RightPanel, None).await;
+    group
+        .wait_view(RightPanel, |view| {
+            has_text(view, "成员 B") && !has_text(view, "成员 A")
+        })
+        .await;
+    let remaining = group.group_state(&group_id).await;
+    assert_eq!(remaining["members"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["members"][0]["display_name"], "成员 B");
+    group.finish_with_dialogs(3).await;
 }

@@ -3,6 +3,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tether_core::UserQuestion;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatActionsVisibility {
+    Always,
+    Hover,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatComposer {
@@ -163,6 +170,10 @@ pub struct ChatMessage {
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<ChatMessageAppearance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_tone: Option<ChatMessageTone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions_visibility: Option<ChatActionsVisibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<ChatMessageSender>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

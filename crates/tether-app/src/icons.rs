@@ -12,7 +12,8 @@ use gpui_kit::{
 // 界面、额外嵌入的 SVG 和回归测试共用这份清单。
 macro_rules! declare_icons {
     (default: [$($default:ident),* $(,)?], extra: [$($extra:ident),* $(,)?]) => {
-        icon_assets!(ExtraIcons, [$($extra),*]);
+        // Lucide 新版把 wrap-text 更名为 text-wrap，插件协议仍支持原名。
+        icon_assets!(ExtraIcons, [TextWrap, $($extra),*]);
 
         #[derive(Clone, Copy, PartialEq, Eq)]
         pub(crate) enum AppIcon {
@@ -20,10 +21,11 @@ macro_rules! declare_icons {
             $($extra,)*
             Bot,
             Trash2,
+            WrapText,
         }
 
         impl AppIcon {
-            pub(crate) const ALL: &[Self] = &[$(Self::$default,)* $(Self::$extra,)* Self::Bot, Self::Trash2];
+            pub(crate) const ALL: &[Self] = &[$(Self::$default,)* $(Self::$extra,)* Self::Bot, Self::Trash2, Self::WrapText];
         }
 
         impl IconNamed for AppIcon {
@@ -32,6 +34,7 @@ macro_rules! declare_icons {
                     $(Self::$default => IconName::$default.path(),)*
                     $(Self::$extra => IconName::$extra.path(),)*
                     Self::Bot => BOT_ICON_PATH.into(),
+                    Self::WrapText => IconName::TextWrap.path(),
                     Self::Trash2 => TRASH_ICON_PATH.into(),
                 }
             }

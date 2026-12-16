@@ -392,13 +392,19 @@ internal fun MobilePlugins.StatusItems(plugins: List<PluginSummary>, sessionId: 
     Row(Modifier.widthIn(max = if (tag) 108.dp else androidx.compose.ui.unit.Dp.Infinity)
         .horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),horizontalArrangement = Arrangement.spacedBy(5.dp)) {
         items.forEach { (p,item) ->
-            val color = tone(item.str("tone","muted"))
+            val active = item.flag("active")
+            val color = if (active) TetherPalette.accent else tone(item.str("tone","muted"))
+            val shape = RoundedCornerShape(10.dp)
             val action = item.str("action_id")
             val icon = item.str("icon").takeIf { !tag || hasPluginIcon(it) }.orEmpty()
             val label = item.str("label")
             Row(Modifier.widthIn(max = if (tag) 86.dp else 180.dp)
-                .clip(RoundedCornerShape(10.dp)).background(color.copy(alpha = .12f))
-                .semantics { contentDescription = item.str("tooltip",label) }
+                .clip(shape).background(if (active) TetherPalette.accentSoft else color.copy(alpha = .12f))
+                .then(if (active) Modifier.border(1.dp, color.copy(alpha = .65f), shape) else Modifier)
+                .semantics {
+                    contentDescription = item.str("tooltip",label)
+                    selected = active
+                }
                 .clickable(enabled = action.isNotEmpty()) {
                     val popover = !tag && p.headers.any { it.str("mode") == "popover" && it.str("id") == action }
                     if (popover) {

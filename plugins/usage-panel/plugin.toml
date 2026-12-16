@@ -8,6 +8,7 @@ icon = "gauge"
 subscribe = ["sessions", "usage", "runners", "accounts", "focus"]
 slots = ["popover"]
 popover_size = "md"
+popover_header = false
 
 [entries]
 composer_footer = true

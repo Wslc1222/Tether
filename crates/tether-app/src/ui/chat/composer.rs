@@ -41,9 +41,15 @@ impl Dock {
     ) -> Stateful<Div> {
         let id = id.into();
         let viewport_height = window.viewport_size().height;
+        let controls_height = viewport_height * 0.36;
+        let question_height = controls_height - px(if self.switcher.is_some() { 48. } else { 8. });
         let controls = window.with_element_namespace(id.clone(), |window| {
             [
-                ("question", self.question.map(IntoElement::into_any_element)),
+                (
+                    "question",
+                    self.question
+                        .map(|el| el.max_h(question_height).into_any_element()),
+                ),
                 ("switcher", self.switcher.map(IntoElement::into_any_element)),
                 ("queue", self.queue.map(IntoElement::into_any_element)),
                 ("approval", self.approval.map(IntoElement::into_any_element)),
@@ -68,6 +74,7 @@ impl Dock {
                     v_flex()
                         .id("composer-controls")
                         .debug_selector(|| "composer-controls".into())
+                        .max_h(controls_height)
                         .min_h_0()
                         .overflow_y_scroll()
                         .children(controls),
@@ -151,7 +158,6 @@ pub(in crate::ui) fn frame(
         .border_1()
         .border_color(color)
         .bg(palette.surface_bg)
-        .when(!cx.theme().is_dark(), |el| el.shadow_sm())
 }
 
 pub(in crate::ui) fn editor(state: &Entity<TextareaState>) -> Textarea {

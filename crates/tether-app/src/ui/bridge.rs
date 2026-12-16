@@ -714,14 +714,13 @@ impl TetherWindow {
                     .children(saved_secrets.map(|secrets| {
                         let secrets = secrets.to_vec();
                         Button::new("saved-secret")
-                            .ghost()
-                            .xsmall()
-                            .h(px(20.))
+                            .outline()
+                            .small()
+                            .h(px(28.))
                             .icon(Icon::new(AppIcon::LockKeyhole))
-                            .label("钥匙串已保存")
-                            .text_size(px(11.))
-                            .text_color(palette.text_secondary)
-                            .bg(palette.inset_bg)
+                            .label("管理钥匙串")
+                            .tooltip("查看可清除的已保存密钥")
+                            .child(Icon::new(AppIcon::ChevronDown).size(px(12.)))
                             .disabled(busy)
                             .dropdown_menu(move |menu, _, _| {
                                 secrets.iter().fold(menu, |menu, secret| {
@@ -730,6 +729,7 @@ impl TetherWindow {
                                     let view = view.clone();
                                     menu.item(
                                         PopupMenuItem::new(format!("清除{}", secret.label))
+                                            .danger()
                                             .on_click(move |_, window, cx| {
                                                 let _ = view.update(cx, |view, cx| {
                                                     view.write_bridge_config(
@@ -747,7 +747,7 @@ impl TetherWindow {
                     })),
             )
             .child(
-                Styled::h(Input::new(&field.input), px(36.))
+                Styled::h(Input::new(&field.input), px(32.))
                     .w_full()
                     .min_w_0()
                     .bg(palette.canvas_bg)

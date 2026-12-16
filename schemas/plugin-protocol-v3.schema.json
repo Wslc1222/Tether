@@ -5,6 +5,10 @@
   "oneOf": [{"$ref": "#/$defs/Request"}, {"$ref": "#/$defs/Response"}, {"$ref": "#/$defs/Event"}],
   "allOf": [
     {
+      "if": {"properties": {"method": {"const": "app.navigate"}, "params": {"required": ["view"], "properties": {"view": {"const": "settings"}}}}, "required": ["method", "params"]},
+      "then": {"properties": {"params": {"type": "object", "properties": {"section": {"enum": ["general", "runners", "bots", "plugins"]}, "plugin_id": {"type": "string"}}}}}
+    },
+    {
       "if": {"required": ["method"], "properties": {"method": {"const": "bots.list"}}},
       "then": {"properties": {"params": {"type": ["object", "null"], "additionalProperties": false}}}
     },
@@ -2134,6 +2138,7 @@
         "webview": {"anyOf": [{"type": "object", "properties": {"entry": {"type": "string"}, "slots": {"type": "array", "uniqueItems": true, "items": {"enum": ["main_view", "command_tab", "right_panel"]}}}, "required": ["entry"], "additionalProperties": false}, {"type": "null"}]},
         "view_context": {"anyOf": [{"$ref": "#/$defs/FocusContext"}, {"type": "null"}]},
         "right_panel_width": {"type": ["integer", "null"]},
+        "settings_section_position": {"enum": ["top", "bottom"], "default": "bottom"},
         "popover_header": {"type": "boolean", "default": true},
         "popover_size": {"enum": ["sm", "md", "lg"]},
         "rail_badge": {"anyOf": [{"$ref": "#/$defs/RemoteBadge"}, {"type": "null"}]},
@@ -2180,6 +2185,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "row"},
+            "reveal_on_hover": {"type": "boolean", "default": false},
             "children": {"type": "array", "items": {"$ref": "#/$defs/UiNode"}},
             "gap": {"type": ["string", "null"]},
             "align": {"type": ["string", "null"]},
@@ -2209,6 +2215,7 @@
           "type": "object",
           "properties": {
             "kind": {"const": "box"},
+            "reveal_on_hover": {"type": "boolean", "default": false},
             "enter": {"enum": ["none", "fade", "slide_up", null]},
             "visible": {"type": ["boolean", "null"]},
             "height": {"type": ["number", "null"]},
@@ -2612,6 +2619,9 @@
           "type": "object",
           "properties": {
             "kind": {"const": "button"},
+            "menu_items": {"type": "array", "items": {"$ref": "#/$defs/MenuItem"}},
+            "diff_action": {"enum": ["save", "discard"]},
+            "diff_key": {"type": "string"},
             "icon_only": {"type": ["boolean", "null"]},
             "tooltip": {"type": ["string", "null"]},
             "pick_images_for_key": {"type": ["string", "null"]},
@@ -2630,8 +2640,11 @@
           },
           "additionalProperties": false,
           "required": ["kind", "label"],
+          "dependentRequired": {"diff_action": ["diff_key"], "diff_key": ["diff_action"]},
           "anyOf": [
             {"required": ["action_id"], "properties": {"action_id": {"type": "string"}}},
+            {"required": ["menu_items"], "properties": {"menu_items": {"minItems": 1}}},
+            {"required": ["diff_action", "diff_key"]},
             {"required": ["pick_images_for_key"], "properties": {"pick_images_for_key": {"type": "string"}}}
           ]
         },
@@ -3078,6 +3091,8 @@
       "type": "object",
       "properties": {
         "kind": {"const": "chat_message"},
+        "card_tone": {"anyOf": [{"$ref": "#/$defs/ChatMessageTone"}, {"type": "null"}]},
+        "actions_visibility": {"enum": ["always", "hover", null]},
         "key": {"type": ["string", "null"]},
         "role": {"type": "string", "enum": ["user", "assistant", "system"]},
         "appearance": {"anyOf": [{"type": "string", "enum": ["plain", "compact", "danger", "warning"]}, {"type": "null"}]},
@@ -3162,9 +3177,18 @@
       "additionalProperties": false,
       "required": ["value", "label"]
     },
+    "MenuItem": {
+      "type": "object", "additionalProperties": false, "required": ["label", "action_id"],
+      "properties": {
+        "label": {"type": "string"}, "action_id": {"type": "string"},
+        "tone": {"type": ["string", "null"]}, "icon": {"type": ["string", "null"]},
+        "disabled": {"type": "boolean", "default": false}, "payload": {}
+      }
+    },
     "StatusItem": {
       "type": "object",
       "properties": {
+        "active": {"type": "boolean", "default": false},
         "id": {"type": "string"},
         "label": {"type": "string"},
         "icon": {"anyOf": [{"type": "string"}, {"type": "null"}]},

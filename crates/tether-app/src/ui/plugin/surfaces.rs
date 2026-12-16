@@ -32,8 +32,10 @@ use crate::{
 };
 
 pub(in crate::ui) fn plugin_icon(name: &str) -> Option<AppIcon> {
-    if name == "brain" {
-        return Some(AppIcon::Bot);
+    match name {
+        "brain" => return Some(AppIcon::Bot),
+        "wrap-text" => return Some(AppIcon::WrapText),
+        _ => {}
     }
     AppIcon::ALL.iter().copied().find(|icon| {
         icon.path()
@@ -104,26 +106,6 @@ impl TetherWindow {
 
     fn overlay_only(action: &HeaderActionSpec) -> bool {
         action.placement == HeaderActionPlacement::System
-    }
-
-    fn automatic_popovers(&self) -> impl Iterator<Item = (&String, &HeaderActionSpec)> {
-        self.plugins
-            .cards
-            .iter()
-            .filter(|(_, card)| card.popover_available())
-            .flat_map(move |(plugin, card)| {
-                card.snapshot
-                    .manifest
-                    .entries
-                    .header_actions
-                    .iter()
-                    .filter(move |action| {
-                        action.mode == HeaderActionMode::Popover
-                            && !Self::overlay_only(action)
-                            && self.context_action_allowed(card, action)
-                    })
-                    .map(move |action| (plugin, action))
-            })
     }
 
     // 新槽位独占同一网页，其他声明式槽位和后台标签保留。
@@ -292,14 +274,14 @@ impl TetherWindow {
                         let button = Button::new(SharedString::from(selector.clone()))
                             .debug_selector(move || selector.clone())
                             .ghost()
-                            .size(px(28.))
+                            .size(px(if system { 32. } else { 28. }))
                             .p_0()
                             .selected(selected)
                             .toggled(selected)
                             .text_color(Palette::current(cx).text_secondary)
                             .child(
                                 Icon::new(plugin_icon(&action.icon).unwrap_or(AppIcon::Blocks))
-                                    .size(px(15.)),
+                                    .size(px(if system { 17. } else { 15. })),
                             )
                             .tooltip(action.label.clone())
                             .accessibility_label(action.label.clone())
@@ -333,7 +315,7 @@ impl TetherWindow {
             .collect();
         (!buttons.is_empty()).then(|| {
             let layout = if system {
-                v_flex().items_center().gap_2()
+                v_flex().items_center().gap(px(11.))
             } else {
                 h_flex().gap_1()
             };
@@ -379,6 +361,11 @@ impl TetherWindow {
                             );
                         let background = tint.map_or(palette.soft_bg, |color| color.opacity(0.12));
                         let foreground = tint.unwrap_or(palette.text_secondary);
+                        let (background, foreground) = if item.active {
+                            (palette.selection(), palette.accent)
+                        } else {
+                            (background, foreground)
+                        };
                         let element = if let Some(action) = action {
                             let payload = item.payload.clone().unwrap_or(Value::Null);
                             Button::new(SharedString::from(selector.clone()))
@@ -535,7 +522,6 @@ impl TetherWindow {
         if !transient {
             self.plugins.inspector = None;
             self.set_plugin_panel_open(false, cx);
-            self.plugins.popover_dismissed_views.remove(&self.view);
             self.plugins
                 .last_popover
                 .insert(self.view.clone(), (plugin.into(), action_id.into()));
@@ -557,9 +543,7 @@ impl TetherWindow {
             if transient {
                 return true;
             }
-            self.plugins
-                .popover_dismissed_views
-                .insert(self.view.clone());
+            self.plugins.last_popover.remove(&self.view);
             return true;
         }
         false
@@ -679,8 +663,6 @@ impl TetherWindow {
                                 })
                                 .overflow_hidden()
                                 .rounded(RADIUS_DIALOG)
-                                .border_1()
-                                .border_color(palette.hairline)
                                 .bg(palette.surface_bg)
                                 .relative()
                                 .top(px(12. * (1. - progress)))
@@ -751,6 +733,30 @@ impl TetherWindow {
             )
             .with_priority(1),
         )
+    }
+
+    pub(in crate::ui) fn switch_view_panel(&mut self, view: &View, cx: &mut Context<Self>) {
+        if let Some(owner) = self.persistent_panel_owner().map(str::to_owned) {
+            self.plugins.parked_panels.insert(self.view.clone(), owner);
+        }
+        self.plugins.inspector = None;
+        self.set_plugin_panel_open(false, cx);
+        self.plugins.panel_plugin = None;
+        // 只恢复所属视图的持久辅栏。已激活的网页标签优先占用原生视图。
+        if let Some(id) = self.plugins.parked_panels.remove(view) {
+            if self.plugins.right_panel_allowed(&id, view)
+                && !(*view == View::Command
+                    && self.plugins.active_command_tab.as_ref() == Some(&id)
+                    && self.plugins.cards[&id]
+                        .snapshot
+                        .manifest
+                        .webview_owns(tether_plugins::PluginSlot::CommandTab))
+            {
+                self.plugins.panel_plugin = Some(id);
+                self.plugin_panel_open = true;
+                self.plugins.exiting_panel = None;
+            }
+        }
     }
 
     pub(in crate::ui) fn panel_open(&self) -> bool {
@@ -865,57 +871,34 @@ impl TetherWindow {
         }) {
             self.close_plugin_popover(cx);
         }
-        let viewport_width = window.viewport_size().width;
-        let left_chrome = self.left_chrome_width();
-        let cards = &self.plugins.cards;
-        let can_dock = |plugin: &String| {
-            viewport_width
-                >= Self::popover_docking_threshold(left_chrome, cards[plugin].popover_width())
-        };
-        let dockable = {
-            let mut actions = self.automatic_popovers().peekable();
-            if actions.peek().is_some() {
-                actions.any(|(plugin, _)| can_dock(plugin))
-            } else {
-                viewport_width
-                    >= Self::popover_docking_threshold(
-                        px(RAIL_WIDTH + SIDEBAR_WIDTH),
-                        px(DEFAULT_POPOVER_WIDTH),
-                    )
-            }
-        };
-        if self.plugins.popover_was_dockable.replace(dockable) == Some(false) && dockable {
-            self.plugins.popover_dismissed_views.clear();
-        }
-        if !dockable
+        if panel_visible
             || self.plugins.popover.is_some()
-            || self.plugins.popover_dismissed_views.contains(&self.view)
-            || panel_visible
             || self.plugins.dialog.is_some()
             || self.plugins.modal.is_some()
         {
             return;
         }
-
-        let remembered = self.plugins.last_popover.get(&self.view);
-        // 同优先级保留插件 ID 和清单顺序。首次进入主视图先展示它自己的私有浮卡。
-        let preferred = self
-            .automatic_popovers()
-            .filter(|(plugin, _)| can_dock(plugin))
-            .min_by_key(|(plugin, action)| {
-                if remembered.is_some_and(|(id, key)| id == *plugin && key == &action.id) {
-                    0
-                } else if matches!(&self.view, View::Plugin(owner) if owner == *plugin)
-                    && action.requires.is_empty()
-                {
-                    1
-                } else {
-                    2
-                }
-            });
-        if let Some((plugin, action)) = preferred {
-            let (plugin, action) = (plugin.clone(), action.id.clone());
-            self.activate_plugin_header_action(&plugin, &action, true, window, cx);
+        let Some((plugin, action)) = self.plugins.last_popover.get(&self.view) else {
+            return;
+        };
+        let Some(card) = self.plugins.cards.get(plugin) else {
+            return;
+        };
+        if card.popover_available()
+            && self.popover_can_dock(window, card.popover_width())
+            && card
+                .snapshot
+                .manifest
+                .entries
+                .header_actions
+                .iter()
+                .any(|item| {
+                    item.id == *action
+                        && item.mode == HeaderActionMode::Popover
+                        && self.context_action_allowed(card, item)
+                })
+        {
+            self.activate_plugin_header_action(&plugin.clone(), &action.clone(), true, window, cx);
         }
     }
 
@@ -928,7 +911,8 @@ impl TetherWindow {
         let plugin = popover.plugin_id.clone();
         let action_id = popover.action_id.clone();
         let width = self.plugins.cards.get(&plugin)?.popover_width();
-        let docked = !popover.transient && self.popover_can_dock(window, width);
+        let system = popover.transient;
+        let docked = !system && self.popover_can_dock(window, width);
         if !docked && popover.docked {
             self.close_plugin_popover(cx);
             return None;
@@ -993,16 +977,22 @@ impl TetherWindow {
             .max_h(height)
             .overflow_hidden()
             .rounded(RADIUS_CARD)
-            .border_1()
-            .border_color(palette.hairline)
             .bg(palette.surface_bg)
-            .when(docked, |card| card.shadow_sm())
+            .when(docked, |card| {
+                card.border_1().border_color(palette.hairline)
+            })
             .when(!docked, |card| {
                 let viewport = Bounds::new(Point::default(), viewport);
                 super::motion::moving_surface(
                     card.absolute()
-                        .top(top - px(8. * (1. - progress)))
-                        .right(px(12.))
+                        .map(|card| {
+                            if system {
+                                card.left(px(RAIL_WIDTH + 10.))
+                                    .bottom(px(52. - 8. * (1. - progress)))
+                            } else {
+                                card.top(top - px(8. * (1. - progress))).right(px(12.))
+                            }
+                        })
                         .occlude()
                         .on_mouse_down_out(cx.listener(
                             move |view, event: &MouseDownEvent, _, cx| {

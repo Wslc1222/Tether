@@ -34,6 +34,9 @@ class WorkspaceDiff:
         self.repo_id = ""
         self.repo_filter = ""
         self.expanded = {}
+        self.file_groups = {}
+        self.picker_open = False
+        self.cursor = (1, 1)
         self.changes = []
         self.preview = None
         self.revision = 0
@@ -87,6 +90,7 @@ class WorkspaceDiff:
 
     def reset_document(self, preview) -> None:
         self.preview = preview
+        self.cursor = (1, 1)
         self.revision += 1
         # 加载时的版本号即文档身份。保存只推进版本号，重载才更换身份。
         self.loaded_doc_id = self.revision
@@ -130,7 +134,8 @@ class WorkspaceDiff:
                 repo_id=self.repo_id, repo_filter=self.repo_filter, inspector=self.focus_view != "command",
                 changes=self.changes, preview=self.preview, revision=self.revision,
                 workspace_id=self.loaded_workspace_id, doc_id=self.loaded_doc_id,
-                sync_mode=self.sync_mode,
+                sync_mode=self.sync_mode, cursor=self.cursor,
+                expanded=self.file_groups, picker_open=self.picker_open,
                 mode=self.modes[self.slot], soft_wrap=self.soft_wrap, query=self.query,
                 dirty=self.dirty, hint=self.hint, empty=self.empty,
                 conflict=self.pending_conflict_content is not None,
@@ -152,6 +157,7 @@ class WorkspaceDiff:
         self.popover_visible = False
         self.slot = PANEL
         if from_overview:
+            self.picker_open = False
             self.query = self.repo_filter = ""
         if (previous is None and not from_overview) or self.target_workspace != self.workspace:
             self.refresh(opening=True)
@@ -204,6 +210,8 @@ class WorkspaceDiff:
             self.workspace = workspace
             self.query = self.repo_filter = self.repo_id = ""
             self.expanded.clear()
+            self.file_groups.clear()
+            self.picker_open = False
             self.preview = None
         if self.repo_filter not in repositories or len(repositories) < 2:
             self.repo_filter = ""
@@ -391,10 +399,11 @@ class WorkspaceDiff:
             self.popover_visible = False
             notify("ui.set_popover", open=False)
             return
-        if action == "overview.toggle":
+        if action in ("overview.toggle", "diff.toggle"):
+            expanded = self.expanded if action == "overview.toggle" else self.file_groups
             group = self.repositories.get(payload["repo_id"])
             if group:
-                self.expanded[group.repo_id] = not self.expanded.get(group.repo_id, bool(group.changes))
+                expanded[group.repo_id] = not expanded.get(group.repo_id, bool(group.changes))
                 self.render()
             return
         if action in ("overview.select", "overview.panel", "overview.tab"):
@@ -404,6 +413,7 @@ class WorkspaceDiff:
                 return
             # 使用概览刚读取的快照，先渲染再切换，整个过程不重新加载草稿。
             if action == "overview.tab":
+                self.query = self.repo_filter = ""
                 self.open_full()
             else:
                 self.open_panel()
@@ -417,22 +427,27 @@ class WorkspaceDiff:
                     or payload.get("path") != self.selected_path):
                 return
         if action in ("diff.change", "diff.save"):
-            if self.preview.read_only:
-                return
             if action == "diff.save":
-                self.save_current(payload["content"])
+                if not self.preview.read_only:
+                    self.save_current(payload["content"])
                 return
             # 切换到没有工作区的视图时，目标 ID 本身就是 None。
             switching = self.active_id != self.loaded_workspace_id
-            if self.awaiting_clean_revision is not None:
-                if payload.get("revision") != self.awaiting_clean_revision:
-                    return
-                self.awaiting_clean_revision = None
-            elif payload.get("revision") != self.revision:
+            if payload.get("revision") != self.revision:
                 return
-            elif self.dirty == payload["dirty"] and not switching:
+            cursor = (payload.get("line", self.cursor[0]), payload.get("column", self.cursor[1]))
+            dirty = payload["dirty"] and not self.preview.read_only
+            if self.awaiting_clean_revision is None and self.dirty == dirty:
+                # 光标移动只更新底栏，避免每个按键重复传输两份文件全文。
+                if cursor != self.cursor:
+                    self.cursor = cursor
+                    if self.slot:
+                        node = ui.cursor_position(cursor)
+                        notify("ui.render_patch", slot=self.slot, key=node["key"], node=node)
                 return
-            self.dirty = payload["dirty"]
+            self.awaiting_clean_revision = None
+            self.cursor = cursor
+            self.dirty = dirty
             if not self.dirty:
                 self.pending_conflict_content = None
                 # 保存确认和撤销到已保存基准都可以完成挂起的工作区切换。
@@ -451,11 +466,15 @@ class WorkspaceDiff:
             self.open_panel()
         elif action == "diff.refresh":
             self.refresh(manual=True)
+        elif action == "diff.picker":
+            self.picker_open = not self.picker_open
+            self.render()
         elif action == "diff.search":
             self.query = payload["value"]
             self.render()
         elif action == "diff.filter":
             self.repo_filter = payload["value"]
+            self.file_groups.pop(self.repo_filter, None)
             if not self.draft_protected:
                 visible = ui.visible_changes(self.repositories, self.repo_filter, self.query, self.slot)
                 if visible and not any(c.path == self.selected_path for c in visible.get(self.repo_id, ())):
@@ -464,6 +483,7 @@ class WorkspaceDiff:
             self.render()
         elif action == "diff.select":
             if self.select_file(payload["repo_id"], payload["path"]):
+                self.picker_open = False
                 self.render()
         elif action == "diff.mode":
             self.modes[self.slot] = "split" if self.modes[self.slot] == "unified" else "unified"

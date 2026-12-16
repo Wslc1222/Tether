@@ -466,6 +466,14 @@ impl SegmentSlider {
     }
 }
 
+pub(super) fn pointer_state(
+    id: ElementId,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<(bool, bool)> {
+    window.use_keyed_state((id, "pointer"), cx, |_, _| (false, false))
+}
+
 pub(super) fn interactive_surface(
     el: Stateful<Div>,
     id: impl Into<ElementId>,
@@ -475,7 +483,7 @@ pub(super) fn interactive_surface(
     cx: &mut App,
 ) -> Stateful<Div> {
     let id = id.into();
-    let state = window.use_keyed_state((id.clone(), "pointer"), cx, |_, _| (false, false));
+    let state = pointer_state(id.clone(), window, cx);
     let (over, down) = *state.read(cx);
     let target = if down {
         hovered.blend(Palette::current(cx).hover())

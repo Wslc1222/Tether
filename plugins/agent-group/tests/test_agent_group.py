@@ -2637,7 +2637,10 @@ def walk_ui(node):
     yield node
     for child in node.get("children", ()):
         yield from walk_ui(child)
-    if node["kind"] == "chat_composer":
+    if node["kind"] == "button":
+        for item in node.get("menu_items", ()):
+            yield {"kind": "menu_item", **item}
+    elif node["kind"] == "chat_composer":
         for child in (*node["leading_actions"], *node["trailing_actions"]):
             yield from walk_ui(child)
         for control in node.get("controls", ()):
@@ -3133,7 +3136,7 @@ class ProtocolTests(unittest.TestCase):
         sidebar = roots["left_sidebar"]
         header = find_ui(sidebar, key="sidebar-header")
         templates = find_ui(header, action_id="open_member_templates")
-        self.assertTrue(templates["icon_only"])
+        self.assertFalse(templates["icon_only"])
         self.assertEqual(templates["tooltip"], "成员模版 (2)")
         self.assertTrue(find_ui(header, action_id="new_group"))
         self.assertEqual([n for n in walk_ui(sidebar) if n.get("action_id") == "open_member_templates"], [templates])
@@ -3250,7 +3253,7 @@ class ProtocolTests(unittest.TestCase):
         find_ui(card, kind="badge", label="标准")
         implicit_card = find_ui(panel, key=f"panel-member-{implicit['id']}")
         find_ui(implicit_card, value="执行器 · model · 最大 high")
-        self.assertFalse(any(node["kind"] == "badge" for node in walk_ui(implicit_card)))
+        self.assertEqual([node["label"] for node in walk_ui(implicit_card) if node["kind"] == "badge"], ["审查"])
         self.action("open_member_templates", slot="left_sidebar")
         panel = self.render()["modal"]
         find_ui(find_ui(panel, key=f"panel-template-{standard_template['id']}"), value="执行器 · model · 最大 high · 标准")
@@ -3429,6 +3432,38 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual((updated["thinking_level"], updated["delegated_thinking_level"], updated["session_id"]),
                          ("low", None, "existing"))
 
+    def test_empty_topic_shortcuts_append_mentions_without_sending_or_resetting_attachments(self):
+        store = self.plugin.store
+        group = store.create_group("研发", "ws", "一起完成迭代")
+        lead = store.add_member(group["id"], "规划者", "runner", is_lead=True)
+        worker = store.add_member(group["id"], "开发", "runner", max_concurrency=3)
+        self.plugin.select_group(group["id"])
+        main = self.render()["main_view"]
+        composer = find_ui(main, kind="chat_composer")
+        empty = find_ui(main, key="chat-empty")
+        find_ui(empty, value="研发")
+        find_ui(empty, value="一起完成迭代")
+        chips = find_ui(empty, key="mention-members", wrap=True)
+        first = find_ui(chips, key=f"mention-{lead['id']}")
+        second = find_ui(chips, key=f"mention-{worker['id']}")
+        find_ui(first, value="· Lead")
+        find_ui(second, value="· 最多 3 任务")
+        self.click(first, "mention_member")
+        updated = find_ui(self.render()["main_view"], kind="chat_composer")
+        self.assertEqual((updated["value"], updated["revision"]), ("@规划者 ", composer["revision"]))
+        self.action(composer["action_id"], value="")
+        self.assertEqual(find_ui(self.render()["main_view"], kind="chat_composer")["value"], "")
+        self.click(first, "mention_member")
+        self.assertEqual(find_ui(self.render()["main_view"], kind="chat_composer")["value"], "@规划者 ")
+        self.action(composer["action_id"], value="@规划者 看看")
+        self.click(second, "mention_member")
+        self.assertEqual(find_ui(self.render()["main_view"], kind="chat_composer")["value"], "@规划者 看看 @开发 ")
+        self.assertEqual(store.list_messages(group["id"]), [])
+        another = store.create_topic(group["id"])
+        self.plugin.select_group(group["id"], another["id"])
+        self.click(first, "mention_member")
+        self.assertEqual(self.plugin.composer_draft, "")
+
     def test_member_cards_show_compact_metadata_and_active_slots(self):
         store = self.plugin.store
         group_id = store.create_group("研发", "ws")["id"]
@@ -3442,7 +3477,9 @@ class ProtocolTests(unittest.TestCase):
         for slot, status in [(1, "running"), (2, "idle")]:
             instance = store.get_or_create_instance(worker["id"], slot)
             store.update_instance(instance["id"], session_id=f"slot{slot}")
-            self.plugin.sessions[f"slot{slot}"] = {"status": status}
+            self.plugin.sessions[f"slot{slot}"] = {"status": status, "usage": {
+                "context": {"used_tokens": 72 if slot == 1 else 41, "window_tokens": 100},
+            }}
         self.plugin.select_group(group_id)
         panel = self.render()["right_panel"]
         self.assertNotIn("本群累计 Token", json.dumps(panel, ensure_ascii=False))
@@ -3453,17 +3490,26 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("跟随全局", json.dumps(card, ensure_ascii=False))
         heading = card["children"][0]
         find_ui(heading, kind="badge", label="Lead")
-        self.assertEqual([node["icon"] for node in walk_ui(heading) if node["kind"] == "button"],
-                         ["pencil", "copy", "trash-2"])
-        find_ui(card, value="上下文占用 75%", tone="warning")
+        menu, = [node for node in walk_ui(heading) if node["kind"] == "button"]
+        self.assertEqual(menu["icon"], "ellipsis")
+        self.assertEqual([item["action_id"] for item in menu["menu_items"]],
+                         ["edit_member", "save_member_as_template", "remove_member"])
+        self.assertFalse(menu["menu_items"][-1]["disabled"])
+        for item in menu["menu_items"]:
+            self.assertEqual(item["payload"], {"group_id": group_id, "topic_id": self.plugin.topic_id,
+                                               "member_id": lead["id"]})
+        find_ui(card, kind="progress", value=0.75, tone="warning")
         card = find_ui(panel, key=f"panel-member-{worker['id']}")
         find_ui(card, value="执行器 · model · 最大 high · ×5")
         find_ui(card, kind="badge", label="只读")
-        find_ui(card["children"][0], kind="dot", pulse=True)
+        find_ui(card, value="已创建 2/5")
+        find_ui(card, kind="dot", pulse=True)
         self.assertTrue(find_ui(card, action_id="remove_member")["disabled"])
         for slot, action in [(1, "stop_member"), (2, "reset_member")]:
             row = find_ui(card, key=f"panel-instance-{worker['id']}#{slot}")
-            find_ui(row, value=f"开发-{slot}")
+            find_ui(row, value=f"槽位 {slot}")
+            find_ui(row, kind="progress", variant="bar", value=0.72 if slot == 1 else 0.41,
+                    tone="warning" if slot == 1 else "accent")
             self.assertEqual(find_ui(row, action_id=action)["payload"]["instance_slot"], slot)
 
     def test_panel_toggle_and_inline_group_settings(self):
@@ -3502,9 +3548,10 @@ class ProtocolTests(unittest.TestCase):
         find_ui(history, value="共 1 个话题")
         self.assertEqual([node["name"] for node in walk_ui(history) if node["kind"] == "icon"],
                          ["messages-square", "chevron-right"])
-        save, divider, archive = settings["children"][-3:]
+        save, divider, archive_row = settings["children"][-3:]
+        archive = find_ui(archive_row, action_id="archive_group")
         self.assertEqual(divider["kind"], "divider")
-        for node, label, icon, tone in [(save, "保存更改", "check", "primary"), (archive, "归档群聊", "archive", "danger")]:
+        for node, label, icon, tone in [(save, "保存更改", "check", "primary"), (archive, "归档群聊", "archive", "ghost")]:
             self.assertEqual((node["label"], node["icon"], node["tone"], node["icon_only"]), (label, icon, tone, False))
         inputs = {"gs_name": "发布"}
         self.assertEqual(find_ui(settings, action_id="save_group_settings")["include_input_keys"], list(inputs))
@@ -3562,8 +3609,8 @@ class ProtocolTests(unittest.TestCase):
         sidebar = self.render()["left_sidebar"]
         header = find_ui(sidebar, key="sidebar-header")
         new_group = find_ui(header, action_id="new_group")
-        self.assertEqual((new_group["icon"], new_group["tone"], new_group["size"]), ("plus", "ghost", "xs"))
-        self.assertFalse(new_group.get("full_width"))
+        self.assertEqual((new_group["icon"], new_group["tone"], new_group["size"]), ("plus", "secondary", "sm"))
+        self.assertTrue(new_group["full_width"])
         workspace_a = find_ui(sidebar, key="workspace-ws")
         workspace_b = find_ui(sidebar, key="workspace-second")
         self.assertEqual(find_ui(workspace_a, value="工作区")["style"], "caption")
@@ -4362,7 +4409,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("action_id", picker)
         self.assertEqual(
             (send["icon"], send["icon_only"], send["tooltip"], send["include_input_keys"], send["tone"]),
-            ("arrow-up", True, "发送", [ui.COMPOSER_KEY], "primary"),
+            ("arrow-up", False, "发送", [ui.COMPOSER_KEY], "primary"),
         )
 
         for index, (action, content, payload) in enumerate([
@@ -4381,7 +4428,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(image["path"], message["images"][0]["path"])
             self.assertNotIn("data_base64", image)
             self.assertEqual(Path(image["path"]).read_bytes(), base64.b64decode(PNG["data_base64"]))
-            self.assertEqual(find_ui(card, action_id="reply")["icon_only"], True)
+            self.assertFalse(find_ui(card, action_id="reply")["icon_only"])
             self.assertTrue(find_ui(views["left_sidebar"], value=f"你：[图片]{' ' + content if content else ''}"))
 
         picture = store.list_messages(group_id)[0]
@@ -6117,7 +6164,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(find_ui(wave, kind="badge", label="1 进行中"))
         flow = find_ui(main, key="chat_scroll")["items"]
         self.assertEqual(flow[flow.index(wave) + 1]["key"], f"msg-{user['id']}")
-        self.assertIn("→ 执行者、验收者", find_ui(main, key=f"msg-{dispatch['id']}")["directions"])
+        self.assertIn("@交接 → 执行者、验收者", find_ui(main, key=f"msg-{dispatch['id']}")["directions"])
         self.assertIn("↩ 规划者", find_ui(main, key=f"msg-{report['id']}")["directions"])
         filters = self.open_filters()
         self.assertTrue(find_ui(find_ui(filters, key=f"member-status-{worker['id']}"), kind="dot", tone="danger"))
@@ -6129,7 +6176,15 @@ class ProtocolTests(unittest.TestCase):
         card = find_ui(main, key=f"msg-{report['id']}")
         self.assertEqual((card["appearance"], card["collapsed"]), ("compact", True))
         self.assertEqual(card["sender"]["subtitle"], "high · 已完成")
-        self.assertEqual(card["sender"]["badges"], [])
+        for message, tone, role in [(dispatch, "accent", "Lead"), (report, "info", "执行"),
+                                    (stream, "success", "验收")]:
+            bubble = find_ui(main, key=f"msg-{message['id']}")
+            self.assertEqual((bubble["card_tone"], bubble["sender"]["avatar_tone"]), (tone, tone))
+            self.assertIn({"label": role, "tone": tone}, bubble["sender"]["badges"])
+            self.assertTrue(bubble["sender"]["icon"])
+        self.assertEqual(failed_card["card_tone"], "danger")
+        for bubble in (node for node in flow if node["kind"] == "chat_message"):
+            self.assertEqual(bubble["actions_visibility"], "hover")
         self.assertNotIn("第 12 行", card["collapsed_preview"])
         self.assertNotIn("content", card)
         self.click(card, "toggle_message")

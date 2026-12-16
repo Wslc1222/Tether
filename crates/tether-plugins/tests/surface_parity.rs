@@ -637,3 +637,86 @@ fn remote_surface_methods_and_events_match_schema_and_contract() {
         assert!(PLUGIN_CONTRACT_DOC.contains(name), "契约缺少 {name}");
     }
 }
+
+#[test]
+fn desktop_controls_round_trip_and_match_both_v3_schemas() {
+    use serde_json::{json, Value};
+    use tether_plugins::{
+        manifest::SettingsSectionPosition, ui::StatusItem, PluginManifest, UiNode,
+    };
+
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let wire = jsonschema::draft202012::new(&schema).unwrap();
+    let manifest: Value = serde_json::from_str(MANIFEST_SCHEMA_SRC).unwrap();
+    let manifests = jsonschema::draft202012::new(&manifest).unwrap();
+    let mut plugin = json!({"protocol_version":3,"id":"example","name":"示例","version":"1","entry":"python3 main.py","slots":["settings_section"]});
+    for (value, expected) in [
+        (None, SettingsSectionPosition::Bottom),
+        (Some("top"), SettingsSectionPosition::Top),
+    ] {
+        if let Some(value) = value {
+            plugin["settings_section_position"] = json!(value);
+        }
+        manifests.validate(&plugin).unwrap();
+        assert_eq!(
+            serde_json::from_value::<PluginManifest>(plugin.clone())
+                .unwrap()
+                .settings_section_position,
+            expected
+        );
+    }
+    let node = json!({"kind":"box","reveal_on_hover":true,"children":[
+        {"kind":"row","reveal_on_hover":true,"children":[
+            {"kind":"button","label":"更多","menu_items":[{"label":"删除","icon":"trash","tone":"danger","disabled":true,"action_id":"delete","payload":{"file":"a"}}]},
+            {"kind":"button","label":"保存","diff_key":"a","diff_action":"save"},
+            {"kind":"button","label":"放弃","diff_key":"a","diff_action":"discard"}
+        ]},
+        {"kind":"chat_message","role":"assistant","card_tone":"accent","actions_visibility":"hover","timestamp":"12:25","content":"完成"}
+    ]});
+    assert_eq!(
+        serde_json::to_value(serde_json::from_value::<UiNode>(node.clone()).unwrap()).unwrap(),
+        node
+    );
+    let mut frame = json!({"event":"ui.render","params":{"slot":"settings_section","root":node}});
+    wire.validate(&frame).unwrap();
+    // 即使按钮有普通 action_id，也不能用它绕过 Diff 字段的成对约束。
+    for extra in [
+        json!({"diff_action":"save"}),
+        json!({"diff_key":"a"}),
+        json!({"diff_key":null,"diff_action":null}),
+        json!({"diff_kee":"a"}),
+    ] {
+        let mut invalid = json!({"kind":"button","label":"保存","action_id":"fallback"});
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let event = json!({"event":"ui.render","params":{"slot":"main_view","root":invalid}});
+        assert!(!wire.is_valid(&event), "{event}");
+        assert!(
+            serde_json::from_value::<UiNode>(invalid.clone()).is_err(),
+            "{invalid}"
+        );
+    }
+    frame["params"]["root"]["children"][0]["children"][1]["diff_action"] = json!("delete");
+    assert!(!wire.is_valid(&frame));
+    assert!(serde_json::from_value::<UiNode>(frame["params"]["root"].clone()).is_err());
+    for active in [false, true] {
+        let mut item = json!({"id":"quota","label":"额度"});
+        if active {
+            item["active"] = json!(true);
+        }
+        assert_eq!(
+            serde_json::from_value::<StatusItem>(item.clone())
+                .unwrap()
+                .active,
+            active
+        );
+        wire.validate(&json!({"event":"ui.set_status_items","params":{"items":[item]}}))
+            .unwrap();
+    }
+    let mut nav = json!({"id":1,"method":"app.navigate","params":{"view":"settings","section":"plugins","plugin_id":"example"}});
+    wire.validate(&nav).unwrap();
+    nav["params"]["section"] = json!("unknown");
+    assert!(!wire.is_valid(&nav));
+}

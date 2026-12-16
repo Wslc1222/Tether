@@ -225,7 +225,35 @@ impl TetherWindow {
                         "command" => View::Command,
                         "bot_web" | "brain_web" => View::BotWeb,
                         "plugins" => View::Plugins,
-                        "settings" => View::Settings,
+                        "settings" => {
+                            use crate::ui::SettingsSection;
+                            #[derive(Deserialize)]
+                            struct Target {
+                                section: Option<SettingsSection>,
+                                plugin_id: Option<String>,
+                            }
+                            let target = Target::deserialize(&params)
+                                .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+                            if let Some(id) = target.plugin_id {
+                                self.plugins
+                                    .cards
+                                    .get(&id)
+                                    .filter(|card| {
+                                        !card.snapshot.manifest.settings.is_empty()
+                                            || (card.running()
+                                                && card
+                                                    .snapshot
+                                                    .views
+                                                    .contains_key(&PluginSlot::SettingsSection))
+                                    })
+                                    .ok_or_else(|| RpcError::not_found("未找到目标插件设置"))?;
+                                self.select_settings_section(SettingsSection::Plugins, cx);
+                                self.settings_plugin_target = Some(id);
+                            } else if let Some(section) = target.section {
+                                self.select_settings_section(section, cx);
+                            }
+                            View::Settings
+                        }
                         id => {
                             let id = if id == "plugin" {
                                 params["plugin_id"].as_str().unwrap_or(&plugin)
@@ -257,6 +285,7 @@ impl TetherWindow {
                         "append" => true,
                         _ => return Err(RpcError::invalid_params("无效草稿模式")),
                     };
+                    self.plugins.select_session_tab();
                     self.show_view(View::Command, window, cx);
                     let id = self
                         .composer_id()

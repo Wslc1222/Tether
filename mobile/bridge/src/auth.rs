@@ -74,6 +74,13 @@ impl PairCode {
         (now < self.expires).then_some(self.value.as_str())
     }
 
+    pub(crate) fn remaining(&self, now: Instant) -> u64 {
+        self.expires
+            .saturating_duration_since(now)
+            .as_millis()
+            .div_ceil(1000) as u64
+    }
+
     pub(crate) fn consume(code: &mut Option<Self>, answer: &str, now: Instant) -> bool {
         if code
             .as_ref()

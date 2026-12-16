@@ -206,6 +206,8 @@ internal class PluginEditors {
         }
     }
 
+    fun findDocument(id: String, key: String) = documents[id to key]
+
     fun document(id: String, spec: JsonObject): PluginDocument {
         val key = spec.str("key",spec.str("path"))
         return documents.getOrPut(id to key) { PluginDocument(spec) }
@@ -219,6 +221,7 @@ internal class PluginDocument(initial: JsonObject) {
         private set
     var editing by mutableStateOf(false)
     private var baseline = initial.str("modified")
+    private var position = 1 to 1
     val dirty get() = field.text != baseline
 
     fun payload() = (spec.obj("payload") ?: JsonObject(emptyMap())).merge {
@@ -226,12 +229,45 @@ internal class PluginDocument(initial: JsonObject) {
         put("revision",spec["revision"] ?: JsonNull)
     }
 
-    private fun change() = payload().merge { put("dirty",dirty) }
+    fun command(action: String, send: (String, JsonElement?) -> Unit) {
+        if (spec.flag("read_only") || !dirty) return
+        when (action) {
+            "save" -> spec.str("save_action_id").takeIf { it.isNotBlank() }?.let { id ->
+                send(id, payload().merge { put("content", field.text) })
+            }
+            "discard" -> edit(TextFieldValue(baseline))?.let {
+                send(spec.str("change_action_id"), it)
+            }
+        }
+    }
+
+    private fun change(): JsonObject? {
+        if (spec.str("change_action_id").isBlank()) return null
+        return payload().merge {
+            put("dirty", dirty)
+            put("line", position.first)
+            put("column", position.second)
+        }
+    }
 
     fun edit(next: TextFieldValue): JsonObject? {
-        val wasDirty = dirty
+        val previous = field
         field = next
-        return if (dirty != wasDirty) change() else null
+        // Compose 的活动端是 selection.end，偏移量按 UTF-16 计。仅锚点或输入法组合区变化时不回报。
+        val cursor = next.selection.end
+        if (previous.selection.end == cursor && previous.text == next.text) return null
+        var line = 1
+        var lineStart = 0
+        for (i in 0 until cursor) {
+            if (next.text[i] == '\n') {
+                line++
+                lineStart = i + 1
+            }
+        }
+        val current = line to (next.text.codePointCount(lineStart, cursor) + 1)
+        if (position == current && (previous.text != baseline) == dirty) return null
+        position = current
+        return change()
     }
 
     // 保留原文档及动作上下文，旧槽位的布局仍由调用方从声明读取。
@@ -248,8 +284,9 @@ internal class PluginDocument(initial: JsonObject) {
         baseline = next.str("modified")
         if (ack) return change()
         field = TextFieldValue(baseline)
+        position = 1 to 1
         editing = false
-        return null
+        return if (samePath && next.str("sync_mode") == "reset") change() else null
     }
 }
 

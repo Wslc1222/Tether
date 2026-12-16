@@ -153,8 +153,8 @@ impl ModelPicker<'_> {
             window,
             cx,
         );
-        let tone = if disabled {
-            palette.text_secondary.opacity(0.65)
+        let tone = if is_open && !disabled {
+            palette.accent
         } else {
             palette.text_secondary
         };
@@ -170,7 +170,10 @@ impl ModelPicker<'_> {
             .border_color(palette.hairline)
             .bg(palette.soft_bg)
             .when(is_open && !disabled, |button| {
-                button.bg(palette.selection())
+                button
+                    .bg(palette.selected_bg())
+                    .border_color(palette.accent)
+                    .text_color(palette.accent)
             })
             .disabled(disabled)
             .tooltip(accessible.clone())
@@ -185,7 +188,11 @@ impl ModelPicker<'_> {
                             .min_w_0()
                             .truncate()
                             .text_size(px(12.))
-                            .text_color(if disabled { tone } else { palette.text_primary }),
+                            .text_color(if disabled || is_open {
+                                tone
+                            } else {
+                                palette.text_primary
+                            }),
                     )
                     .children(effort.map(|level| {
                         Label::new(format!("· {level}"))
@@ -825,8 +832,6 @@ impl PickerController {
                     .items_stretch()
                     .when(geometry.left, |el| el.flex_row_reverse())
                     .rounded(RADIUS_CARD)
-                    .border_1()
-                    .border_color(palette.control_border)
                     .bg(palette.surface_bg)
                     .h(geometry.height + px(2.))
                     .occlude()
@@ -1085,7 +1090,9 @@ impl PickerRow {
             .py_1()
             .rounded(RADIUS_CONTROL)
             .cursor_pointer()
-            .when(self.selected || cursor, |el| el.bg(palette.selection()))
+            .when(self.selected || cursor, |el| {
+                el.bg(palette.selected_bg()).text_color(palette.accent)
+            })
             .hover(|el| el.bg(palette.hover()))
             .children(self.icon)
             .child(

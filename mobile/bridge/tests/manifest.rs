@@ -20,6 +20,7 @@ fn bundled_manifest_is_valid_and_discoverable() {
     .unwrap();
     let validator = jsonschema::draft202012::new(&schema).unwrap();
     validator.validate(&manifest).unwrap();
+    assert_eq!(manifest["settings_section_position"], "top");
 
     let directory = tempfile::tempdir().unwrap();
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
@@ -55,7 +56,7 @@ fn bundled_manifest_is_valid_and_discoverable() {
         manifest.slots,
         [PluginSlot::Popover, PluginSlot::SettingsSection]
     );
-    assert_eq!(manifest.popover_size, PopoverSize::Sm);
+    assert_eq!(manifest.popover_size, PopoverSize::Md);
     assert!(manifest.entries.rail.is_none());
     let [action] = manifest.entries.header_actions.as_slice() else {
         panic!("应只声明一个手机远控浮卡入口");

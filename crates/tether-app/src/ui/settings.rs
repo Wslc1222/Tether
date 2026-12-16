@@ -8,6 +8,7 @@ use gpui_kit::{
     component::{
         button::{Button, ButtonVariants},
         label::Label,
+        switch::Switch,
         Disableable, Icon, Sizable,
     },
     prelude::FluentBuilder as _,
@@ -30,7 +31,8 @@ use super::{
     TetherWindow, CHROME_TOP, READING_WIDTH,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum SettingsSection {
     #[default]
     General,
@@ -71,6 +73,7 @@ impl TetherWindow {
             .iter()
             .position(|item| *item == section)
             .unwrap();
+        self.settings_plugin_target = None;
         self.settings_scroll.scroll_to_top_of_item(index);
         self.settings_section = section;
         cx.notify();
@@ -84,7 +87,14 @@ impl TetherWindow {
             .bg(palette.sidebar_bg)
             .border_r_1()
             .border_color(palette.hairline)
-            .pt(px(CHROME_TOP + 28.))
+            .pt(px(CHROME_TOP + 18.))
+            .child(
+                Label::new("设置")
+                    .px_2()
+                    .mb_2()
+                    .text_size(px(19.))
+                    .font_semibold(),
+            )
             .flex_shrink_0()
             .px_3()
             .gap_1()
@@ -100,6 +110,15 @@ impl TetherWindow {
                             .h(px(32.))
                             .px_3()
                             .toggled(selected)
+                            .icon(
+                                Icon::new(match section {
+                                    SettingsSection::General => AppIcon::Settings,
+                                    SettingsSection::Runners => AppIcon::SquareTerminal,
+                                    SettingsSection::Bots => AppIcon::Cable,
+                                    SettingsSection::Plugins => AppIcon::Blocks,
+                                })
+                                .size(px(14.)),
+                            )
                             .accessibility_label(section.title())
                             .child(
                                 Label::new(section.title())
@@ -115,7 +134,7 @@ impl TetherWindow {
                             button,
                             ("settings-nav", index),
                             if selected {
-                                (palette.selection(), palette.accent)
+                                (palette.selected_bg(), palette.accent)
                             } else {
                                 (transparent_black(), palette.text_secondary)
                             },
@@ -133,8 +152,6 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) -> Div {
         let palette = Palette::current(cx);
-        let top = px(CHROME_TOP + 28.);
-        let viewport_height = window.viewport_size().height - top;
         let divider = || div().w_full().h(px(1.)).bg(palette.hairline);
         let general = settings_card(palette)
             .child(
@@ -146,7 +163,7 @@ impl TetherWindow {
             .child(divider())
             .child(self.motion_settings(window, cx))
             .child(divider())
-            .child(self.notification_settings(window, cx))
+            .child(self.notification_settings(cx))
             .child(divider())
             .child(self.title_generation_settings(window, cx));
         let runners = settings_card(palette)
@@ -189,7 +206,14 @@ impl TetherWindow {
                 let view = cx.weak_entity();
                 window.on_next_frame(move |_, cx| {
                     let _ = view.update(cx, |view, cx| {
-                        let section = SettingsSection::ALL[view.settings_scroll.top_item()];
+                        let scroll = &view.settings_scroll;
+                        let section = if scroll.max_offset().y > px(0.)
+                            && -scroll.offset().y >= scroll.max_offset().y - px(1.)
+                        {
+                            SettingsSection::Plugins
+                        } else {
+                            SettingsSection::ALL[scroll.top_item()]
+                        };
                         if view.settings_section != section {
                             view.settings_section = section;
                             cx.notify();
@@ -208,21 +232,31 @@ impl TetherWindow {
                             .max_w(px(READING_WIDTH))
                             .mx_auto()
                             .flex_shrink_0()
-                            .when(section == SettingsSection::Plugins, |section| {
-                                section.min_h(viewport_height)
-                            })
                             .child(
                                 card.id(SharedString::from(format!("settings-section-{id}")))
                                     .debug_selector(move || format!("settings-card-{id}")),
                             )
                     }),
             );
-        h_flex()
+        v_flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .items_stretch()
-            .pt(top)
+            .child(
+                h_flex()
+                    .h(px(CHROME_TOP))
+                    .flex_shrink_0()
+                    .px_5()
+                    .debug_selector(|| "settings-chrome".into())
+                    .border_b_1()
+                    .border_color(palette.hairline)
+                    .child(
+                        Label::new(self.settings_section.title())
+                            .text_sm()
+                            .font_medium(),
+                    ),
+            )
+            .child(div().h(px(20.)).flex_shrink_0())
             .child(sections)
     }
 
@@ -641,36 +675,20 @@ impl TetherWindow {
     fn title_generation_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let config = &self.state.title_generation;
-        let slider = super::motion::SegmentSlider::new("title-generation", true, window, cx);
-        let segments = [
-            (true, "开启", "title-auto-on"),
-            (false, "关闭", "title-auto-off"),
-        ]
-        .map(|(enabled, label, id)| {
-            let button = Button::new(id)
-                .label(label)
-                .disabled(self.runtime.is_none())
-                .accessibility_label(format!("{label}自动生成会话标题"))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.save_title_generation(
-                        TitleGenerationConfig {
-                            enabled,
-                            ..view.state.title_generation.clone()
-                        },
-                        cx,
-                    );
-                }));
-            segment_button(
-                button,
-                id,
-                enabled == config.enabled,
-                &slider,
-                palette,
-                window,
-                cx,
-            )
-            .debug_selector(move || id.into())
-        });
+        let toggle = Switch::new("title-auto")
+            .small()
+            .checked(config.enabled)
+            .disabled(self.runtime.is_none())
+            .accessibility_label("自动生成会话标题")
+            .on_change(cx.listener(|view, enabled: &bool, _, cx| {
+                view.save_title_generation(
+                    TitleGenerationConfig {
+                        enabled: *enabled,
+                        ..view.state.title_generation.clone()
+                    },
+                    cx,
+                );
+            }));
         let selection = DraftOptions {
             runner_id: config.runner_id.clone(),
             model: config.model.clone(),
@@ -732,7 +750,7 @@ impl TetherWindow {
                                 .text_color(palette.text_secondary),
                             ),
                     )
-                    .child(segmented_control(palette, &slider, segments).flex_shrink_0()),
+                    .child(div().debug_selector(|| "title-auto".into()).child(toggle)),
             )
             .child(
                 h_flex()
@@ -767,28 +785,16 @@ impl TetherWindow {
             )
     }
 
-    fn notification_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn notification_settings(&self, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
-        let slider = super::motion::SegmentSlider::new("notifications", true, window, cx);
-        let segments = [(true, "开启"), (false, "关闭")].map(|(enabled, label)| {
-            let selected = enabled == self.notifications.enabled();
-            let button = Button::new(label)
-                .label(label)
-                .accessibility_label(format!("{label}系统提醒"))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.notifications.set_enabled(enabled);
-                    cx.notify();
-                }));
-            segment_button(
-                button,
-                ("notification-mode", enabled as usize),
-                selected,
-                &slider,
-                palette,
-                window,
-                cx,
-            )
-        });
+        let toggle = Switch::new("system-notifications")
+            .small()
+            .checked(self.notifications.enabled())
+            .accessibility_label("系统提醒")
+            .on_change(cx.listener(|view, enabled: &bool, _, cx| {
+                view.notifications.set_enabled(*enabled);
+                cx.notify();
+            }));
         h_flex()
             .items_center()
             .flex_wrap()
@@ -806,27 +812,23 @@ impl TetherWindow {
                     ),
             )
             .child(
-                h_flex()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .child(segmented_control(palette, &slider, segments))
-                    .child(
-                        Button::new("test-system-notification")
-                            .ghost()
-                            .small()
-                            .label("测试提醒")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                let test = view.notifications.test();
-                                cx.spawn(async move |view, cx| {
-                                    if let Err(error) = test.await {
-                                        let _ = view.update(cx, |view, cx| {
-                                            view.toast(ToastKind::Warning, error.message(), cx);
-                                        });
-                                    }
-                                })
-                                .detach();
-                            })),
-                    ),
+                h_flex().gap_2().flex_shrink_0().child(toggle).child(
+                    Button::new("test-system-notification")
+                        .ghost()
+                        .small()
+                        .label("测试提醒")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            let test = view.notifications.test();
+                            cx.spawn(async move |view, cx| {
+                                if let Err(error) = test.await {
+                                    let _ = view.update(cx, |view, cx| {
+                                        view.toast(ToastKind::Warning, error.message(), cx);
+                                    });
+                                }
+                            })
+                            .detach();
+                        })),
+                ),
             )
     }
 }

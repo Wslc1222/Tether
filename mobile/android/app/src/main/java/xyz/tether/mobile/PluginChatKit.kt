@@ -141,13 +141,18 @@ internal fun PluginUi.Message(n: JsonObject) {
     val user = n.str("role") == "user"
     val style = n.str("appearance")
     val palette = TetherPalette
+    val cardTone = n.str("card_tone")
+    val tint = tone(if (style == "danger" || style == "warning") style else cardTone)
+    val shape = RoundedCornerShape(14.dp)
     val bg = when {
-        style in listOf("danger","warning") -> tone(style).copy(alpha=.12f)
+        style == "danger" || style == "warning" -> tint.copy(alpha = .12f)
+        cardTone.isNotBlank() -> tint.copy(alpha = if (palette.dark) .12f else .06f)
         user -> palette.accentSoft
         else -> Color.Transparent
     }
     Column(Modifier.fillMaxWidth(),horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
-        Column(Modifier.background(bg,RoundedCornerShape(14.dp)).padding(if (style == "compact") 4.dp else 10.dp),
+        val card = if (cardTone.isNotBlank()) Modifier.border(1.dp, tint.copy(alpha = .28f), shape) else Modifier
+        Column(card.background(bg,shape).padding(if (style == "compact" && cardTone.isBlank()) 4.dp else 10.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             n.obj("sender")?.let { sender ->
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -162,7 +167,7 @@ internal fun PluginUi.Message(n: JsonObject) {
                         maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
                 }
             }
-            n.arr("directions").forEach { Text(it.jsonPrimitive.content, color = palette.textSecondary, style = MaterialTheme.typography.labelMedium) }
+            n.arr("directions").forEach { Text(it.jsonPrimitive.content, color = if (cardTone.isBlank()) palette.textSecondary else tint, style = MaterialTheme.typography.labelMedium) }
             n.obj("reply_to")?.let {
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                     PluginIcon("reply", palette.textSecondary, Modifier.size(14.dp))
@@ -198,6 +203,7 @@ internal fun PluginUi.Message(n: JsonObject) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                 if (n.str("timestamp").isNotBlank()) Text(n.str("timestamp"), style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                 if (n.str("status_detail").isNotBlank()) Text(n.str("status_detail"), style = MaterialTheme.typography.labelSmall, color = tone(n.str("status_tone","muted")))
+                // 触屏没有悬停状态，时间与 actions_visibility=hover 的操作也直接展示。
                 Nodes(n.nodes("tags"))
                 CompositionLocalProvider(LocalPluginButtonSize provides 26.dp) { Nodes(n.nodes("actions")) }
                 if (n.str("copy_text").isNotEmpty()) {

@@ -107,23 +107,28 @@ async fn run_host(
 }
 
 fn node<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
-    if root["key"] == key {
+    find_node(root, "key", key)
+}
+
+fn find_node<'a>(root: &'a Value, field: &str, value: &str) -> Option<&'a Value> {
+    if root[field] == value {
         return Some(root);
     }
     root["children"]
         .as_array()?
         .iter()
-        .find_map(|child| node(child, key))
+        .find_map(|child| find_node(child, field, value))
 }
 
 fn render(frame: &Value, slot: &str) -> bool {
     frame["event"] == "ui.render" && frame["params"]["slot"] == slot
 }
 
-fn online_summary(frame: &Value, summary: &str) -> bool {
+fn pixel_status(frame: &Value, status: &str) -> bool {
     render(frame, "popover")
-        && node(&frame["params"]["root"], "online-summary")
-            .is_some_and(|node| node["value"] == summary)
+        && node(&frame["params"]["root"], "device:pixel").is_some_and(|row| {
+            find_node(row, "value", "Pixel").is_some() && find_node(row, "value", status).is_some()
+        })
 }
 
 type Relay = WebSocketStream<TcpStream>;
@@ -241,8 +246,8 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     .await;
     host.find("online settings section", |frame| {
         render(frame, "settings_section")
-            && node(&frame["params"]["root"], "connection")
-                .is_some_and(|n| n["items"][0]["value"] == "中继在线")
+            && node(&frame["params"]["root"], "relay-status")
+                .is_some_and(|n| n["label"] == "中继在线")
     })
     .await;
 
@@ -251,7 +256,7 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     })).await;
     let popover = host
         .find("popover after header action", |frame| {
-            online_summary(frame, "暂无在线手机")
+            render(frame, "popover") && node(&frame["params"]["root"], "empty").is_some()
         })
         .await;
     let root = &popover["params"]["root"];
@@ -276,7 +281,10 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
             frame["method"] == "app.navigate"
         })
         .await;
-    assert_eq!(navigate["params"], json!({"view": "settings"}));
+    assert_eq!(
+        navigate["params"],
+        json!({"view": "settings","plugin_id":"mobile-bridge"})
+    );
     host.find("popover dismissal after navigation", |frame| {
         frame["event"] == "app.dismiss_popover"
     })
@@ -291,7 +299,11 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
                 && node(&frame["params"]["root"], "pair-link").is_some()
         })
         .await;
-    let link = node(&panel["params"]["root"], "pair-link").unwrap();
+    let root = &panel["params"]["root"];
+    let details = find_node(root, "kind", "collapsible").unwrap();
+    assert_eq!(details["default_open"], false);
+    assert_eq!(details["title"], "查看原始配对链接（含访问令牌）");
+    let link = node(details, "pair-link").unwrap();
     let link = Url::parse(link["content"].as_str().unwrap()).unwrap();
     assert_eq!((link.scheme(), link.host_str()), ("tether", Some("pair")));
     let query: HashMap<_, _> = link.query_pairs().collect();
@@ -306,10 +318,49 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     })).await;
     let copied = host
         .find("copy pairing link", |frame| {
-            frame["event"] == "app.clipboard_write"
+            frame["method"] == "app.clipboard_write"
         })
         .await;
     assert_eq!(copied["params"]["text"], link.as_str());
+    host.find("copy success", |frame| {
+        frame["event"] == "app.toast" && frame["params"]["message"] == "配对链接已复制"
+    })
+    .await;
+    host.event(
+        "ui.action",
+        json!({"action_id":"open_pairing","slot":"popover"}),
+    )
+    .await;
+    let pop = host
+        .find("pairing in popover", |frame| {
+            render(frame, "popover") && node(&frame["params"]["root"], "pair-code").is_some()
+        })
+        .await;
+    assert!(!pop.to_string().contains("tether://pair"));
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        node(&pop["params"]["root"], "pair-qr").unwrap(),
+        node(root, "pair-qr").unwrap()
+    );
+    host.find("countdown", |frame| {
+        frame["event"] == "ui.render_patch"
+            && frame["params"]["slot"] == "popover"
+            && frame["params"]["key"] == "pair-expiry"
+    })
+    .await;
+
+    host.event("ui.action", json!({"action_id":"back_to_devices"}))
+        .await;
+    host.find("back to device list", |frame| {
+        render(frame, "popover") && node(&frame["params"]["root"], "generate").is_some()
+    })
+    .await;
+    host.event("ui.action", json!({"action_id":"copy_host_id"}))
+        .await;
+    host.find("copy unabridged host ID", |frame| {
+        frame["method"] == "app.clipboard_write" && frame["params"]["text"] == host_id
+    })
+    .await;
 
     let pair = json!({"type": "auth.pair", "pair_code": code, "device_id": "pixel", "device_name": "Pixel"});
     phone_send(&mut relay, "conn-1", pair.clone()).await;
@@ -399,13 +450,13 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     );
     assert_eq!(accepted["missed_events"], json!([]));
     host.find("one online phone in popover", |frame| {
-        online_summary(frame, "1 台手机在线 · Pixel")
+        pixel_status(frame, "在线")
     })
     .await;
     host.find("one online phone in settings", |frame| {
         render(frame, "settings_section")
-            && node(&frame["params"]["root"], "connection")
-                .is_some_and(|node| node["items"][2]["value"] == "1")
+            && node(&frame["params"]["root"], "online-summary")
+                .is_some_and(|node| node["value"] == "1 / 1 台设备在线")
     })
     .await;
 
@@ -543,8 +594,8 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         json!({"type": "relay.client_disconnected", "conn_id": "conn-1"}),
     )
     .await;
-    host.find("empty online summary after disconnect", |frame| {
-        online_summary(frame, "暂无在线手机")
+    host.find("offline after disconnect", |frame| {
+        pixel_status(frame, "离线")
     })
     .await;
     let missed = json!({"session":{"id":"s1","workspace_id":"w1","title":"离线修改","status":"running","updated_at_ms":92,
@@ -589,7 +640,7 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         ])
     );
     host.find("one online phone after resuming", |frame| {
-        online_summary(frame, "1 台手机在线 · Pixel")
+        pixel_status(frame, "在线")
     })
     .await;
 
@@ -648,6 +699,32 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
     host.event("ui.action", json!({
         "action_id": "revoke_device:pixel", "slot": "settings_section", "source": "button", "payload": null
     })).await;
+    host.find("inline confirmation", |frame| {
+        render(frame, "settings_section")
+            && node(&frame["params"]["root"], "device:pixel")
+                .and_then(|row| node(row, "revoke-question"))
+                .is_some_and(|n| n["value"] == "确认吊销 Pixel？")
+    })
+    .await;
+    host.event("ui.action", json!({"action_id":"cancel_revoke"}))
+        .await;
+    host.find("cancel keeps device", |frame| {
+        render(frame, "settings_section")
+            && node(&frame["params"]["root"], "device:pixel")
+                .is_some_and(|row| node(row, "revoke-question").is_none())
+    })
+    .await;
+    host.event("ui.action", json!({"action_id":"confirm_revoke:pixel"}))
+        .await;
+    host.event("ui.action", json!({"action_id":"revoke_device:pixel"}))
+        .await;
+    host.find("ask again", |frame| {
+        render(frame, "settings_section")
+            && node(&frame["params"]["root"], "revoke-question").is_some()
+    })
+    .await;
+    host.event("ui.action", json!({"action_id":"confirm_revoke:pixel"}))
+        .await;
     let persisted = host
         .find("revoked devices persisted", |frame| {
             frame["method"] == "app.secrets_set" && frame["params"]["key"] == "paired_devices"
@@ -658,7 +735,7 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         .unwrap()
         .contains(token));
     host.find("empty online summary after revocation", |frame| {
-        online_summary(frame, "暂无在线手机")
+        render(frame, "popover") && node(&frame["params"]["root"], "empty").is_some()
     })
     .await;
     host.find("empty paired devices after revocation", |frame| {
@@ -683,6 +760,29 @@ async fn pairs_authenticates_forwards_rpc_resumes_events_and_revokes_a_phone() {
         "auth.error"
     );
 
+    host.event("ui.action", json!({"action_id":"pause_relay"}))
+        .await;
+    host.find("paused", |frame| {
+        render(frame, "popover")
+            && node(&frame["params"]["root"], "relay-status")
+                .is_some_and(|n| n["value"] == "已暂停")
+    })
+    .await;
+    host.event("ui.action", json!({"action_id":"reconnect_relay"}))
+        .await;
+    let (socket, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    let mut resumed = accept_async(socket).await.unwrap();
+    relay_send(
+        &mut resumed,
+        json!({"type":"relay.host_ready","host_id":host_id}),
+    )
+    .await;
+    host.find("reconnected", |frame| {
+        render(frame, "popover")
+            && node(&frame["params"]["root"], "relay-status")
+                .is_some_and(|n| n["value"] == "中继在线")
+    })
+    .await;
     host.event("host.shutdown", json!({})).await;
     assert!(timeout(WAIT, child.wait())
         .await

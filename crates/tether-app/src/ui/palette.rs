@@ -201,6 +201,10 @@ impl Palette {
         .into()
     }
 
+    pub(super) fn selected_bg(self) -> Hsla {
+        rgb(if self.is_dark { 0x20354B } else { 0xEAF1F9 }).into()
+    }
+
     pub(super) fn selection(self) -> Hsla {
         self.text_primary.opacity(0.065)
     }
@@ -485,6 +489,7 @@ mod tests {
                     palette.surface_bg,
                     palette.soft_bg,
                     palette.inset_bg,
+                    palette.selected_bg(),
                 ];
                 for (index, background) in surfaces.into_iter().enumerate() {
                     assert!(
@@ -525,6 +530,8 @@ mod tests {
                         palette.accent,
                         palette.sidebar_bg.blend(palette.selection()),
                     ),
+                    (palette.accent, palette.selected_bg()),
+                    (theme.muted_foreground, palette.selected_bg()),
                     (palette.accent_foreground, palette.accent),
                     (palette.accent_foreground, palette.unread_dot),
                     (theme.tab_active_foreground, theme.tab_active),

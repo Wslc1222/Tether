@@ -617,7 +617,11 @@ fn schemas_validate_bundled_manifests_and_wire_frames() {
         events.push(event);
     }
     assert!(child.wait().unwrap().success());
-    assert_eq!(events, ["ui.set_status_items", "ui.render"]);
+    // 初始化发布底栏，浮卡变为可见时先同步胶囊激活态，再发布视图。
+    assert_eq!(
+        events,
+        ["ui.set_status_items", "ui.set_status_items", "ui.render"]
+    );
     for invalid in [
         json!({"type":"init"}),
         json!({"method":"core.list_sessions"}),

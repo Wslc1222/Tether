@@ -303,8 +303,7 @@ use super::{
 };
 use super::{
     parse_workspace_session_order, serialize_workspace_session_order, sort_workspace_sessions,
-    title_marquee_duration, title_marquee_offset, title_overflow, SessionSortMode,
-    WorkspaceSessionOrder,
+    SessionSortMode, WorkspaceSessionOrder,
 };
 use crate::{
     icons::{has_runner_icon, AppIcon},
@@ -332,28 +331,6 @@ fn sidebar_session(id: &str, workspace: &str, title: &str) -> Session {
         created_at_ms: 0,
         updated_at_ms: 0,
         last_attention_at_ms: None,
-    }
-}
-
-#[test]
-fn title_marquee_requires_overflow_and_pauses_at_both_ends() {
-    assert_eq!(title_overflow(px(200.), px(0.)), None);
-    assert_eq!(title_overflow(px(100.), px(110.)), None);
-    assert_eq!(title_overflow(px(102.), px(100.)), None);
-    assert_eq!(title_overflow(px(102.5), px(100.)), Some(2.5));
-
-    let overflow = 72.;
-    let duration = title_marquee_duration(overflow);
-    for (elapsed, expected) in [
-        (0., 0.),
-        (0.34, 0.),
-        (0.85, -18.),
-        (1.35, -36.),
-        (2.35, -72.),
-        (duration - 0.01, -72.),
-        (duration, -72.),
-    ] {
-        assert!((title_marquee_offset(elapsed / duration, overflow) - expected).abs() < 0.001);
     }
 }
 
@@ -550,7 +527,7 @@ fn completed_failed_and_new_control_requests_promote_sessions_in_each_sort_mode(
 }
 
 #[gpui_kit::test]
-fn session_badges_keep_the_bot_to_runner_chain_in_the_header_and_reveal_sidebar_source_on_hover(
+fn session_badges_keep_the_bot_to_runner_chain_in_the_header_and_keep_sidebar_source_visible(
     cx: &mut TestAppContext,
 ) {
     let store = SqliteStore::open_in_memory().unwrap();
@@ -615,7 +592,7 @@ fn session_badges_keep_the_bot_to_runner_chain_in_the_header_and_reveal_sidebar_
     let (icons, title, metadata_width) = bounds(&mut visual);
     assert_eq!(icons.size.width, px(13.5));
     assert_eq!(metadata_width, None);
-    assert!(visual.debug_bounds("session-permission").is_none());
+    assert!(visual.debug_bounds("session-permission").is_some());
     handle
         .update(&mut visual, |view, _, cx| {
             view.state.active_mut().unwrap().session.permission_mode =
@@ -658,8 +635,8 @@ fn session_badges_keep_the_bot_to_runner_chain_in_the_header_and_reveal_sidebar_
         .unwrap();
     let (bot_icons, bot_title, metadata_width) = bounds(&mut visual);
     assert_eq!(bot_icons, icons);
-    assert_eq!(bot_title, title);
-    assert!(visual.debug_bounds(sidebar_bot).is_none());
+    assert_eq!(bot_title.left(), title.left());
+    assert!(visual.debug_bounds(sidebar_bot).is_some());
     assert!(visual.debug_bounds("session-source-arrow").is_some());
     assert!(visual.debug_bounds("session-permission").is_some());
     let bot_width = metadata_width.unwrap();
@@ -670,7 +647,7 @@ fn session_badges_keep_the_bot_to_runner_chain_in_the_header_and_reveal_sidebar_
     assert_eq!(hovered_title.left(), title.left());
     assert_eq!(bot.center().y, hovered_title.center().y);
     assert!(bot.left() > hovered_title.right());
-    assert_eq!(bot.size.width, px(13.));
+    assert!(bot.size.width <= px(54.));
     assert!(hovered_title.size.width < bot_title.size.width);
     visual.simulate_mouse_down(
         hovered_title.center(),
@@ -687,7 +664,7 @@ fn session_badges_keep_the_bot_to_runner_chain_in_the_header_and_reveal_sidebar_
     assert!(visual.debug_bounds(sidebar_bot).is_some());
     visual.simulate_keystrokes("escape");
     bounds(&mut visual);
-    assert!(visual.debug_bounds(sidebar_bot).is_none());
+    assert!(visual.debug_bounds(sidebar_bot).is_some());
 
     handle
         .update(&mut visual, |view, _, cx| {
@@ -960,9 +937,7 @@ fn sidebar_session_actions_copy_ids_and_restore_composer(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn sidebar_marquee_scrolls_only_overflowing_hovered_titles_without_a_tooltip(
-    cx: &mut TestAppContext,
-) {
+fn sidebar_titles_remain_stationary_and_accessible_on_hover(cx: &mut TestAppContext) {
     let store = SqliteStore::open_in_memory().unwrap();
     store
         .create_workspace(&Workspace {
@@ -1016,11 +991,11 @@ fn sidebar_marquee_scrolls_only_overflowing_hovered_titles_without_a_tooltip(
     assert!(visual.debug_bounds(marquee).is_none());
     visual.simulate_mouse_move(long.center(), None, Default::default());
     redraw(&mut visual);
-    let start = visual.debug_bounds(marquee).unwrap();
-    assert!(start.size.width > long.size.width);
+    let start = visual.debug_bounds("session-title:long").unwrap();
     visual.executor().advance_clock(Duration::from_secs(1));
     redraw(&mut visual);
-    assert!(visual.debug_bounds(marquee).unwrap().left() < start.left());
+    assert_eq!(visual.debug_bounds("session-title:long"), Some(start));
+    assert!(visual.debug_bounds(marquee).is_none());
     let label = format!("{long_title} · test-runner · 已完成");
     visual.update(|window, _| {
         let elements = snapshots(window);
@@ -1268,6 +1243,9 @@ fn sidebar_right_click_opens_actions_and_deleting_selects_the_next_composer(
         right_click(&mut visual, row.center());
         let delete = bounds(&mut visual, "删除会话").unwrap();
         visual.simulate_click(delete.center(), Default::default());
+        assert!(runtime.get_session(id).unwrap().is_some());
+        visual.simulate_prompt_answer("删除");
+        visual.run_until_parked();
         assert!(runtime.get_session(id).unwrap().is_none());
         assert!(bounds(&mut visual, "删除会话").is_none());
         handle
@@ -1800,6 +1778,14 @@ fn workspace_group_editor_and_context_menu_keep_member_sessions_when_deleted(
     context_menu(&mut visual, header);
     let delete = label(&mut visual, "删除分组");
     visual.simulate_click(delete.center(), Default::default());
+    visual.simulate_prompt_answer("取消");
+    render(&mut visual);
+    assert_eq!(runtime.list_workspace_groups().unwrap().len(), 1);
+    context_menu(&mut visual, header);
+    let delete = label(&mut visual, "删除分组");
+    visual.simulate_click(delete.center(), Default::default());
+    visual.simulate_prompt_answer("删除");
+    visual.run_until_parked();
     render(&mut visual);
     assert!(runtime.list_workspace_groups().unwrap().is_empty());
     assert!(runtime.list_workspaces().unwrap()[0].group_id.is_none());
@@ -1838,6 +1824,17 @@ fn local_message_supports_drag_selection_and_copies_its_original_text_on_hover(
                 sender: "你".into(),
                 text: original.into(),
                 images: Vec::new(),
+            },
+        })
+        .unwrap();
+    store
+        .append_event(&SessionEvent {
+            id: "reply".into(),
+            session_id: session.id.clone(),
+            request_id: Some("request".into()),
+            timestamp_ms: 1000,
+            kind: SessionEventKind::AssistantDelta {
+                text: "**回复原文**".into(),
             },
         })
         .unwrap();
@@ -1914,6 +1911,25 @@ fn local_message_supports_drag_selection_and_copies_its_original_text_on_hover(
     draw(&mut visual);
     visual
         .update(|window, _| assert!(texts(window).iter().any(|text| text.text() == "已复制消息")));
+    let reply = visual.debug_bounds("assistant-reply:reply").unwrap();
+    let copy_reply = |visual: &mut VisualTestContext| {
+        visual.update(|window, _| {
+            snapshots(window)
+                .into_iter()
+                .find(|button| button.visible() && button.label() == Some("复制回复"))
+                .map(|button| button.bounds())
+        })
+    };
+    assert!(copy_reply(&mut visual).is_none());
+    visual.simulate_mouse_move(reply.center(), None, Default::default());
+    draw(&mut visual);
+    let button = copy_reply(&mut visual).unwrap();
+    assert!(button.center().x < reply.center().x);
+    visual.simulate_click(button.center(), Default::default());
+    assert_eq!(
+        visual.read_from_clipboard().unwrap().text().as_deref(),
+        Some("**回复原文**")
+    );
 }
 
 #[test]

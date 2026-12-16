@@ -16,7 +16,7 @@ use gpui_kit::{
         h_flex,
         input::Paste,
         motion::{transition, Transition},
-        v_flex, ElementExt, StyledExt,
+        v_flex, StyledExt,
     },
     component::{
         button::{Button, ButtonCustomVariant, ButtonVariants},
@@ -64,9 +64,7 @@ use super::{
 
 const WORKSPACE_SESSION_PAGE: usize = 5;
 const SESSION_TURN_PAGE: usize = 5;
-const TITLE_MARQUEE_INITIAL_PAUSE: f32 = 0.35;
-const TITLE_MARQUEE_END_PAUSE: f32 = 0.9;
-const TITLE_MARQUEE_SPEED: f32 = 36.;
+
 const SESSION_LOCATE_FLASH: Duration = Duration::from_millis(720);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -212,20 +210,6 @@ fn grouped_workspace_sessions<'a>(
     groups
 }
 
-fn title_overflow(text_width: Pixels, container_width: Pixels) -> Option<f32> {
-    let overflow = f32::from(text_width - container_width).max(0.);
-    (container_width > Pixels::ZERO && overflow > 2.).then_some(overflow)
-}
-
-fn title_marquee_duration(overflow: f32) -> f32 {
-    TITLE_MARQUEE_INITIAL_PAUSE + overflow / TITLE_MARQUEE_SPEED + TITLE_MARQUEE_END_PAUSE
-}
-
-fn title_marquee_offset(progress: f32, overflow: f32) -> f32 {
-    let elapsed = progress * title_marquee_duration(overflow);
-    -((elapsed - TITLE_MARQUEE_INITIAL_PAUSE) * TITLE_MARQUEE_SPEED).clamp(0., overflow)
-}
-
 struct SessionDrag {
     session_id: String,
     workspace_id: String,
@@ -242,8 +226,6 @@ impl Render for SessionDragPreview {
             .max_w(px(SIDEBAR_WIDTH - 28.))
             .rounded(RADIUS_CARD)
             .bg(palette.surface_bg)
-            .border_1()
-            .border_color(palette.control_border)
             .shadow_md()
             .px_2()
             .py_1()
@@ -258,6 +240,7 @@ impl TetherWindow {
             return false;
         };
         let (id, workspace_id) = (row.session.id.clone(), row.session.workspace_id.clone());
+        self.collapsed_sidebars.remove(&self.view);
         self.expand_session_workspace(&workspace_id);
         if self.view == View::BotWeb {
             self.web_sessions_collapsed = false;
@@ -501,10 +484,74 @@ impl TetherWindow {
         v_flex()
             .w(px(SIDEBAR_WIDTH))
             .flex_shrink_0()
-            .pt(px(CHROME_TOP + 12.))
             .bg(palette.sidebar_bg)
             .border_r_1()
             .border_color(palette.hairline)
+            .child(
+                h_flex()
+                    .h(px(CHROME_TOP))
+                    .flex_shrink_0()
+                    .justify_end()
+                    .pr_2()
+                    .child(
+                        h_flex()
+                            .gap(px(2.))
+                            .child(
+                                icon_button(
+                                    "locate-active-session",
+                                    AppIcon::LocateFixed,
+                                    "定位当前会话",
+                                )
+                                .size(px(24.))
+                                .text_color(palette.text_secondary)
+                                .debug_selector(|| "locate-active-session".into())
+                                .disabled(selected_id.is_none())
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.locate_active_session(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                icon_button(
+                                    "new-workspace-group",
+                                    AppIcon::Folders,
+                                    "新建工作区分组",
+                                )
+                                .ml_1()
+                                .size(px(24.))
+                                .text_color(palette.text_secondary)
+                                .debug_selector(|| "new-workspace-group".into())
+                                .disabled(self.runtime.is_none())
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.edit_workspace_group(None, window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                icon_button("add-workspace", AppIcon::FolderPlus, "添加工作区")
+                                    .size(px(24.))
+                                    .text_color(palette.text_secondary)
+                                    .disabled(self.runtime.is_none())
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.choose_workspace_directory(window, cx)
+                                    })),
+                            )
+                            .child(
+                                icon_button("new-session", AppIcon::Plus, "新建会话")
+                                    .debug_selector(|| "new-session".into())
+                                    .ml_1()
+                                    .primary()
+                                    .disabled(
+                                        self.state.workspaces.is_empty() || self.runtime.is_none(),
+                                    )
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.begin_session(window, cx)
+                                    })),
+                            ),
+                    ),
+            )
             .child(
                 h_flex()
                     .h(px(36.))
@@ -529,67 +576,9 @@ impl TetherWindow {
                                     )),
                                 )
                             })
-                            .child(Label::new("会话").text_size(px(14.)).font_semibold()),
+                            .child(Label::new("工作区").text_size(px(13.)).font_semibold()),
                     )
-                    .child(
-                        h_flex()
-                            .gap(px(2.))
-                            .child(
-                                icon_button(
-                                    "locate-active-session",
-                                    AppIcon::LocateFixed,
-                                    "定位当前会话",
-                                )
-                                .size(px(26.))
-                                .text_color(palette.text_secondary)
-                                .debug_selector(|| "locate-active-session".into())
-                                .disabled(selected_id.is_none())
-                                .on_click(cx.listener(
-                                    |view, _, _, cx| {
-                                        view.locate_active_session(cx);
-                                    },
-                                )),
-                            )
-                            .child(self.session_sort_control(cx))
-                            .child(
-                                icon_button(
-                                    "new-workspace-group",
-                                    AppIcon::Folders,
-                                    "新建工作区分组",
-                                )
-                                .ml_1()
-                                .size(px(26.))
-                                .text_color(palette.text_secondary)
-                                .debug_selector(|| "new-workspace-group".into())
-                                .disabled(self.runtime.is_none())
-                                .on_click(cx.listener(
-                                    |view, _, window, cx| {
-                                        view.edit_workspace_group(None, window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                icon_button("add-workspace", AppIcon::FolderPlus, "添加工作区")
-                                    .size(px(26.))
-                                    .text_color(palette.text_secondary)
-                                    .disabled(self.runtime.is_none())
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.choose_workspace_directory(window, cx)
-                                    })),
-                            )
-                            .child(
-                                icon_button("new-session", AppIcon::Plus, "新建会话")
-                                    .debug_selector(|| "new-session".into())
-                                    .ml_1()
-                                    .primary()
-                                    .disabled(
-                                        self.state.workspaces.is_empty() || self.runtime.is_none(),
-                                    )
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.begin_session(window, cx)
-                                    })),
-                            ),
-                    ),
+                    .child(self.session_sort_control(cx)),
             )
             .children(
                 self.show_workspace_path
@@ -627,9 +616,11 @@ impl TetherWindow {
             .child(
                 Button::new("session-sort")
                     .ghost()
-                    .size(px(26.))
-                    .p_0()
-                    .child(Icon::new(AppIcon::ArrowUpDown).size(px(15.)))
+                    .small()
+                    .h(px(24.))
+                    .px_1()
+                    .label(current.label())
+                    .child(Icon::new(AppIcon::ChevronDown).size(px(12.)))
                     .accessibility_label("排序方式")
                     .debug_selector(|| "session-sort".into())
                     .text_color(Palette::current(cx).text_secondary)
@@ -782,89 +773,33 @@ impl TetherWindow {
         let id: SharedString = session.id.clone().into();
         let row_id = SharedString::from(format!("session-row:{id}"));
         let menu_open = self.open_session_menu.as_deref() == Some(id.as_str());
-        let (hovered, title_width, background) =
-            window.with_element_namespace(row_id.clone(), |window| {
-                let hovered = window.use_keyed_state("hovered", cx, |_, _| false);
-                let title_width = window.use_keyed_state("title-width", cx, |_, _| Pixels::ZERO);
-                let highlighted = *hovered.read(cx) || menu_open;
-                let target = match (selected, highlighted) {
-                    (true, true) => palette.selection().blend(palette.hover()),
-                    (true, false) => palette.selection(),
-                    (false, true) => palette.text_secondary.opacity(0.14),
-                    (false, false) => transparent_black(),
-                };
-                let background =
-                    transition("background", target, Transition::new(HOVER), window, cx);
-                (hovered, title_width, background)
-            });
+        let (hovered, background) = window.with_element_namespace(row_id.clone(), |window| {
+            let hovered = window.use_keyed_state("hovered", cx, |_, _| false);
+            let highlighted = *hovered.read(cx) || menu_open;
+            let target = match (selected, highlighted) {
+                (true, true) => palette.selected_bg().blend(palette.hover()),
+                (true, false) => palette.selected_bg(),
+                (false, true) => palette.hover(),
+                (false, false) => transparent_black(),
+            };
+            let background = transition("background", target, Transition::new(HOVER), window, cx);
+            (hovered, background)
+        });
         let shown_title: SharedString = session.title.replace(['\r', '\n'], " ").into();
-        let title_size = px(13.);
-        let mut font = window.text_style().font();
-        font.weight = if selected {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        };
-        let title = Label::new(shown_title.clone());
-        let marquee = if *hovered.read(cx) && !cx.reduce_motion() && !cx.has_active_drag() {
-            let runs = [TextRun {
-                len: shown_title.len(),
-                font: font.clone(),
-                color: palette.text_primary,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }];
-            let width = window
-                .text_system()
-                .shape_line(shown_title, title_size, &runs, None)
-                .width();
-            title_overflow(width, *title_width.read(cx)).map(|overflow| (width, overflow))
-        } else {
-            None
-        };
         let title = div()
             .debug_selector(|| format!("session-title:{id}"))
-            .relative()
             .flex_1()
             .min_w_0()
             .h(px(17.))
             .overflow_hidden()
             .whitespace_nowrap()
-            .text_size(title_size)
+            .text_size(px(12.5))
             .line_height(px(17.))
-            .font(font)
-            .on_prepaint(move |bounds, _, cx| {
-                title_width.update(cx, |width, cx| {
-                    if *width != bounds.size.width {
-                        *width = bounds.size.width;
-                        cx.notify();
-                    }
-                });
-            })
-            .child(match marquee {
-                Some((width, overflow)) => {
-                    let animated_id = id.clone();
-                    super::motion::looping(
-                        Some("title-marquee".into()),
-                        Duration::from_secs_f32(title_marquee_duration(overflow)),
-                        move |progress| {
-                            div()
-                                .debug_selector(|| format!("session-title-marquee:{animated_id}"))
-                                .absolute()
-                                .top_0()
-                                .w(width + px(1.))
-                                .left(px(title_marquee_offset(progress, overflow)))
-                                .child(title)
-                                .into_any_element()
-                        },
-                    )
-                }
-                None => title.w_full().truncate().into_any_element(),
-            });
+            .when(selected, |el| el.font_medium().text_color(palette.accent))
+            .child(Label::new(shown_title).w_full().truncate());
         let indicator = session_indicator(session, pending_question, pending_approval);
         let show_actions = *hovered.read(cx) || menu_open;
-        let show_bot = show_actions && Self::has_bot_source(session);
+        let show_bot = Self::has_bot_source(session);
         let actions = show_actions.then(|| self.session_actions(session, menu_open, cx));
         let located = self.located_session.as_deref() == Some(&session.id);
         let select_session = || {
@@ -995,19 +930,7 @@ impl TetherWindow {
                 }
             }))
             .child(select)
-            .when(selected, |row| {
-                row.child(
-                    div()
-                        .absolute()
-                        .left(px(1.))
-                        .top(px(9.))
-                        .bottom(px(9.))
-                        .w(px(2.))
-                        .rounded_full()
-                        .bg(palette.accent),
-                )
-            })
-            .when(indicator_dot.is_some() || show_actions, |row| {
+            .when(indicator_dot.is_some() || show_actions || show_bot, |row| {
                 row.child(
                     h_flex()
                         .flex_shrink_0()
@@ -1019,7 +942,23 @@ impl TetherWindow {
                                 h_flex()
                                     .id("bot-badge")
                                     .debug_selector(|| format!("session-bot-badge:{id}"))
-                                    .child(Self::bot_badge_icon(px(13.), cx))
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .max_w(px(54.))
+                                    .bg(palette.bot_accent.opacity(0.07))
+                                    .child(
+                                        Label::new(match &session.origin {
+                                            SessionOrigin::Bot { bot_id } => self
+                                                .bridge
+                                                .display_name(bot_id)
+                                                .unwrap_or(bot_id)
+                                                .to_owned(),
+                                            SessionOrigin::Local => "Bot".to_owned(),
+                                        })
+                                        .text_size(px(10.5))
+                                        .text_color(palette.bot_accent)
+                                        .truncate(),
+                                    )
                                     .on_click(select_session()),
                             )
                         })
@@ -1115,6 +1054,7 @@ impl TetherWindow {
             .clone()
             .filter(|id| !id.is_empty());
         let runner_id = session.runner_id.clone();
+        let delete_title = format!("删除会话「{}」？", session.title);
         let disabled = self.runtime.is_none() || session.status == SessionStatus::Running;
         let generating = self.generating_titles.contains(&session.id);
         let generation_disabled = self.runtime.is_none() || generating;
@@ -1178,22 +1118,44 @@ impl TetherWindow {
                         let delete = PopupMenuItem::new("删除会话")
                             .icon(Icon::new(AppIcon::Trash2))
                             .disabled(disabled)
+                            .danger()
                             .on_click({
-                                let (view, id) = (view.clone(), id.clone());
-                                move |_, _, cx| {
-                                    let _ = view.update(cx, |view, cx| {
-                                        if let Some(runtime) = &view.runtime {
-                                            match runtime.delete_session(id.as_str()) {
-                                                Ok(()) => {
-                                                    view.toast(ToastKind::Success, "已删除会话", cx)
-                                                }
-                                                Err(error) => view.toast(
-                                                    ToastKind::Warning,
-                                                    format!("删除会话失败：{error}"),
-                                                    cx,
-                                                ),
+                                let (view, id, title) =
+                                    (view.clone(), id.clone(), delete_title.clone());
+                                move |_, window, cx| {
+                                    let id = id.clone();
+                                    let _ = view.update(cx, |_, cx| {
+                                        let answer = window.prompt(
+                                            PromptLevel::Warning,
+                                            &title,
+                                            Some("删除后无法恢复此会话的本地记录。"),
+                                            &[
+                                                PromptButton::cancel("取消"),
+                                                PromptButton::new("删除"),
+                                            ],
+                                            cx,
+                                        );
+                                        cx.spawn_in(window, async move |view, cx| {
+                                            if answer.await == Ok(1) {
+                                                let _ = view.update_in(cx, |view, _, cx| {
+                                                    if let Some(runtime) = &view.runtime {
+                                                        match runtime.delete_session(&id) {
+                                                            Ok(()) => view.toast(
+                                                                ToastKind::Success,
+                                                                "已删除会话",
+                                                                cx,
+                                                            ),
+                                                            Err(error) => view.toast(
+                                                                ToastKind::Warning,
+                                                                format!("删除会话失败：{error}"),
+                                                                cx,
+                                                            ),
+                                                        }
+                                                    }
+                                                });
                                             }
-                                        }
+                                        })
+                                        .detach();
                                     });
                                 }
                             });
@@ -1535,7 +1497,7 @@ impl TetherWindow {
             items,
             add_tooltip: None,
             grow: true,
-            max_width: 200.,
+            max_width: 252.,
         }
         .render(
             "session-tabs".into(),
@@ -1614,6 +1576,7 @@ impl TetherWindow {
         if switched || unread {
             self.session_viewports.remove(id);
         }
+        self.plugins.select_session_tab();
         self.show_view(View::Command, window, cx);
     }
 

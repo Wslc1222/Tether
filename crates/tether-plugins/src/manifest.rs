@@ -13,6 +13,14 @@ use tether_core::bot_tools::ToolTarget;
 use tether_core::{RunnerSlashCommand, ServiceTierOption};
 use thiserror::Error;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsSectionPosition {
+    Top,
+    #[default]
+    Bottom,
+}
+
 /// 插件根目录 `plugin.toml` 清单定义（协议 v3，无权限限制）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +46,8 @@ pub struct PluginManifest {
     pub popover_size: PopoverSize,
     #[serde(default = "default_popover_header")]
     pub popover_header: bool,
+    #[serde(default)]
+    pub settings_section_position: SettingsSectionPosition,
     #[serde(default)]
     pub slots: Vec<PluginSlot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
