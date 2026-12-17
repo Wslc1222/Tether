@@ -41,7 +41,7 @@
 
 ### 2.2 可插拔 Bot 层（`tether-bots`）
 
-`BotAdapter` 提供描述符、状态订阅、连接与断开、终态事件推送契约。`BotManager` 默认注册 OpenAI Dot 和 Grok Bot。非凭据配置与自动连接偏好保存在 `bots.json`，密钥字段由 macOS Keychain 托管。
+`BotAdapter` 提供描述符、状态订阅、连接与断开、终态事件推送契约。`BotManager` 默认注册 OpenAI Dot、Grok Bot 和 Gemini Agent。非凭据配置与自动连接偏好保存在 `bots.json`，密钥字段由 macOS Keychain 托管。
 
 默认配置不存在时，宿主从同目录的 `brains.json` 载入旧配置，下一次保存写入 `bots.json`，保留旧文件。显式配置路径优先使用 `TETHER_BOTS_CONFIG_PATH`，其次使用 `TETHER_BRAINS_CONFIG_PATH`，两者均跳过同目录回退。Keychain 写入 `dev.tether.bots`，仅在条目不存在时读取 `dev.tether.brains`，删除时清理两个服务中的同名条目。
 
@@ -52,16 +52,21 @@
 | `id`、`display_name` | 稳定标识与显示名称。 |
 | `fields` | 桥接设置字段的 `id`、`label`、`kind`、`secret`、`required` 和 `default`。 |
 | `web_url` | 可选的默认网页入口。设置中的同名字段可覆盖为不含账号或密码的 HTTP(S) URL。网页入口独立于桥接连接状态。 |
-| `web_presentation` | 可选的侧栏精简规则。`route_prefix` 和 `excluded_routes` 限制同源适用路由，`target`、`content`、`required`、`flush_overlay` 和 `collapse_variable` 描述布局和折叠方式。OpenAI Dot 提供规则，Grok Bot 沿用原网页布局。 |
+| `web_presentation` | 可选的侧栏精简规则。`route_prefix` 和 `excluded_routes` 限制同源适用路由，`target`、`content`、`required`、`flush_overlay` 和 `collapse_variable` 描述布局和折叠方式。OpenAI Dot 和 Gemini Agent 提供规则，Grok Bot 沿用原网页布局。 |
 | `web_notification` | 可选的网页通知规则。`busy_selectors` 识别生成状态，`latest_message_selectors` 提取最新回复，`incoming_message_selectors` 与 `outgoing_message_selectors` 区分收发方向，`message_container_selectors` 按优先顺序定位主消息区。 |
 
-两个适配器共享基于 `axum` 和 `rmcp` 的 Streamable HTTP 服务，在 `127.0.0.1` 暴露 `/mcp`。
+内置适配器共享基于 `axum` 和 `rmcp` 的 Streamable HTTP 服务，在 `127.0.0.1` 暴露 `/mcp`。
 
 - **OpenAI Dot（`dot`）**。启动本地 MCP 后由 `tunnel-client` 建立隧道。必填 `tunnel_id` 和 `runtime_key`，可选 `local_port`、`bearer_token` 和 `web_url`。以健康探针报告控制面轮询成功作为 `Connected` 判定。隧道异常退出等故障由监督任务限次退避重连。
 - **Grok Bot（`grok`）**。本地 MCP 必须配置 `bearer_token`，可选 `local_port`、`public_base_url`、`tunnel_command` 和 `web_url`。公网入口可由 Cloudflare Tunnel 或 Tailscale Funnel 等外部转发提供。`tunnel_command` 启动的子进程通过 `TETHER_MCP_BASE_URL` 获得回环地址。通过鉴权且成功处理的 GET 或 POST 请求会将状态推进到 `Connected`，本机回环请求也可满足这一条件。
+- **Gemini Agent（`gemini`）**。必填 HTTPS 公网入口 `public_base_url` 和配对口令 `auth_passcode`。入口接受站点根地址或其 `/mcp` 地址。可选 `local_port`、`tunnel_command` 和 `web_url`。默认网页入口为 `https://gemini.google.com/agent`，精简布局同时覆盖历史对话。与 Grok 共用外置隧道监督、回环地址注入和进程组清理。监听后为 `LocalReady`，仅成功处理带有效访问令牌的 `/mcp` GET 或 POST 后转为 `Connected`。发现、注册和授权均不会触发该状态。
 - **代理边界**。启动隧道子进程时读取系统代理，代理环境只应用于其子进程，回环地址保持直连。系统代理配置由系统设置管理。
 
-MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、查询结果与历史、取消请求。`start_session` 和 `send_message` 接单后立即返回 `session_id`、`request_id` 和 `status: "running"`。内核事件驱动本地界面实时刷新，远端可通过 `get_request_result` 轮询。相关请求终态也可通过 MCP `notifications/message` 日志通知交付给已初始化且允许 Info 级日志的客户端。
+Gemini 的反代需要将 `/mcp`、`/.well-known/*` 和 `/oauth/*` 转发至同一回环监听器。公网入口的主机和 Origin 加入 MCP 白名单。未授权的 MCP 请求通过 `WWW-Authenticate` 提供受保护资源元数据地址。授权服务支持动态注册，也可成对配置 `oauth_client_id` 和 `oauth_client_secret`。动态客户端仅可使用已登记的精确回调地址，静态客户端也受 Google 回调及测试回环地址白名单限制。配对需要一次性表单、浏览器 Cookie 和口令，授权码限 60 秒内一次使用，兑换时校验 PKCE S256。授权请求仅在动态客户端登记了唯一回调地址时允许省略 `redirect_uri`。换码请求可省略 `redirect_uri`，提供时必须与本次授权的回调地址逐字匹配。
+
+`SecretStore` 的 `gemini.oauth_state` 保存动态客户端登记信息、客户端密钥摘要及令牌摘要和有效期。访问令牌有效期为 1 小时，每次成功刷新都签发新访问令牌，并将刷新令牌有效期从本次刷新起顺延 90 天。机密客户端（静态预配或机密动态注册）保留原刷新令牌，允许丢包后重试。公共客户端每次刷新都轮换刷新令牌。服务保留仍有效令牌族的旧刷新令牌摘要，同一客户端重放旧令牌时，先持久化撤销本次授权的全部访问和刷新令牌，再返回 `invalid_grant`。同一客户端的其他独立授权不受影响。普通断开和重启保留绑定，写入或清除密钥会撤销旧授权并断开。入口或静态客户端变更后重连时丢弃不匹配的绑定。v3 插件沿用 `bots.*` 配置与状态接口及 MCP 审计事件。OAuth 凭据、令牌和内部授权状态不通过插件协议返回。
+
+内置 MCP 工具通过注解区分六项只读查询与三项写操作。MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、查询结果与历史、取消请求。`start_session` 和 `send_message` 接单后立即返回 `session_id`、`request_id` 和 `status: "running"`。内核事件驱动本地界面实时刷新，远端可通过 `get_request_result` 轮询。相关请求终态也可通过 MCP `notifications/message` 日志通知交付给已初始化且允许 Info 级日志的客户端。
 
 ### 2.3 本地执行器层（`tether-core::runner`）
 
@@ -150,3 +155,4 @@ MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、�
 - 插件界面与 Python 子进程测试使用本机合成会话、用量和额度数据。账号额度未纳入真实 CLI 账号端到端验证。
 - **OpenAI Dot** 的本机与合成测试通过，另已使用真实账号验证云端桥接、Bot 网页和 IM 新消息气泡触发 macOS 系统通知。
 - **Grok Bot** 已完成本机回环与合成测试，真实 Grok 账号的云端端到端验证待完成。
+- **Gemini Agent** 的本机 HTTP 回环与合成隧道测试通过，覆盖服务发现、动态与静态客户端、长 `state`、PKCE、令牌轮换、内存凭据存储重建适配器后的授权恢复、凭据清除和进程清理。真实 Gemini 账号、公网反代、macOS Keychain 持久化及真实网页交互仍待端到端验证。

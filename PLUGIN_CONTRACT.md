@@ -259,7 +259,18 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 
 `mcp.register_tools({tools})` 和 `mcp.register_resources({resources})` 分别替换本插件的工具和资源目录。每项可指定 `targets`，缺省继承清单 `[mcp].targets`，默认同时面向 `bots` 和 `runners`。进程退出时宿主撤销注册。
 
-工具声明包含 `name`、`description`、对象类型的 `input_schema` 和可选 `timeout_ms`（1000 至 600000，默认 30000）。外部名称为 `<插件 ID>.<name>`。宿主校验参数后发送 `mcp.call_tool`，携带 `call_id`、`caller`、局部 `tool_name`、`arguments`。插件返回 `content` 和可选 `structured_content`。调用被放弃时宿主通过 `mcp.cancel_tool({call_id})` 通知插件，可用 `mcp.tool_progress` 回报进度。
+`mcp.register_tools` 中的每项工具声明（`ToolSpec`）包含 `name`、`description`、对象类型的 `input_schema`，可选 `targets`、`timeout_ms`（1000 至 600000，默认 30000）和行为提示对象 `annotations`。外部名称为 `<插件 ID>.<name>`。
+
+`annotations` 仅接受下列可选布尔字段。Bot 和执行器的 MCP `tools/list` 只返回已声明的提示，保留显式的 `false`。省略整个对象时，结果也省略 `annotations`。提示由插件提供，不改变权限、审批或参数校验。
+
+| 插件字段 | MCP 字段 | 设为 `true` 的含义 |
+| --- | --- | --- |
+| `read_only_hint` | `readOnlyHint` | 工具不会修改环境 |
+| `destructive_hint` | `destructiveHint` | 写操作可能破坏已有数据 |
+| `idempotent_hint` | `idempotentHint` | 以相同参数重复执行写操作不会产生额外影响 |
+| `open_world_hint` | `openWorldHint` | 工具可能与外部系统交互 |
+
+宿主校验参数后发送 `mcp.call_tool`，携带 `call_id`、`caller`、局部 `tool_name`、`arguments`。插件返回 `content` 和可选 `structured_content`。调用被放弃时宿主通过 `mcp.cancel_tool({call_id})` 通知插件，可用 `mcp.tool_progress` 回报进度。
 
 资源按 URI 定位，声明包含 `uri`、`name` 和可选的说明、MIME 类型、目标。宿主请求 `mcp.read_resource({caller,uri})`，响应包含 `contents` 数组，内容项提供 `uri` 及可选 `mime_type`、`text` 或 `blob`。资源读取超时为 15 秒。
 

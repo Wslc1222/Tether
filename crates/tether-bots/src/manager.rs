@@ -1,6 +1,6 @@
 use crate::{
-    set_status, BotAdapter, BotConnectionState, BotError, BotStatus, DotBotAdapter, GrokBotAdapter,
-    MacOsKeychainStore, SecretStore,
+    set_status, BotAdapter, BotConnectionState, BotError, BotStatus, DotBotAdapter,
+    GeminiBotAdapter, GrokBotAdapter, MacOsKeychainStore, SecretStore,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -278,10 +278,6 @@ impl Drop for BotManager {
 
 impl BotManager {
     pub fn open_default(runtime: Arc<TetherRuntime>) -> Result<Self, BotError> {
-        let adapters: [Arc<dyn BotAdapter>; 2] = [
-            Arc::new(DotBotAdapter::new(runtime.clone())),
-            Arc::new(GrokBotAdapter::new(runtime)),
-        ];
         let secrets: Arc<dyn SecretStore> = if env::var("TETHER_SECRET_STORE")
             .is_ok_and(|value| value.trim().eq_ignore_ascii_case("memory"))
         {
@@ -289,6 +285,11 @@ impl BotManager {
         } else {
             Arc::new(MacOsKeychainStore)
         };
+        let adapters: [Arc<dyn BotAdapter>; 3] = [
+            Arc::new(DotBotAdapter::new(runtime.clone())),
+            Arc::new(GrokBotAdapter::new(runtime.clone())),
+            Arc::new(GeminiBotAdapter::new(runtime, secrets.clone())),
+        ];
         let (path, legacy) = Self::default_config_paths()?;
         Self::open_with_fallback(path, legacy, secrets, adapters)
     }
@@ -594,7 +595,7 @@ impl BotManager {
             .ok_or_else(|| BotError::InvalidConfig("未知配置字段".into()))?;
         if field.secret {
             let account = format!("{id}.{field_id}");
-            return match value {
+            match value {
                 Some(BotConfigValue::Text(value)) if !value.trim().is_empty() => {
                     self.secrets.set(&account, &value)
                 }
@@ -603,7 +604,8 @@ impl BotManager {
                     "{}需要非空文本",
                     field.label
                 ))),
-            };
+            }?;
+            return bot.adapter.invalidate_grants();
         }
         if value.as_ref().is_some_and(|value| !field.accepts(value)) {
             let message = if field.kind == BotConfigFieldKind::WebUrl {
@@ -892,14 +894,14 @@ mod tests {
     }
 
     #[test]
-    fn open_default_exposes_dot_and_grok() {
+    fn open_default_exposes_builtin_bots() {
         const ISOLATED: &str = "TETHER_TEST_DEFAULT_BOTS_ISOLATED";
         if env::var_os(ISOLATED).is_none() {
             let directory = tempfile::tempdir().unwrap();
             let output = std::process::Command::new(env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "manager::tests::open_default_exposes_dot_and_grok",
+                    "manager::tests::open_default_exposes_builtin_bots",
                 ])
                 .env(ISOLATED, "1")
                 .env("TETHER_SECRET_STORE", "memory")
@@ -942,9 +944,13 @@ mod tests {
                 .iter()
                 .map(|bot| (bot.id.as_ref(), bot.display_name.as_ref()))
                 .collect::<Vec<_>>(),
-            [("dot", "OpenAI Dot"), ("grok", "Grok Bot")]
+            [
+                ("dot", "OpenAI Dot"),
+                ("gemini", "Gemini Agent"),
+                ("grok", "Grok Bot")
+            ]
         );
-        let fields = &descriptors[1].fields;
+        let fields = &descriptors[2].fields;
         assert_eq!(
             fields
                 .iter()
@@ -965,7 +971,7 @@ mod tests {
             Some("https://chatgpt.com/dots/home")
         );
         assert_eq!(manager.web_url("grok").as_deref(), Some("https://grok.com"));
-        assert_eq!(descriptors[1].web_presentation, None);
+        assert_eq!(descriptors[2].web_presentation, None);
         for (descriptor, busy, latest) in [
             (
                 &descriptors[0],
@@ -973,7 +979,7 @@ mod tests {
                 "[data-message-author-role='assistant']",
             ),
             (
-                &descriptors[1],
+                &descriptors[2],
                 "[aria-busy='true']",
                 "[data-testid*='message' i]",
             ),

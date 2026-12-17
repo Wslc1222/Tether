@@ -1,7 +1,7 @@
 use crate::BotError;
 use axum::{
     extract::{Request, State},
-    http::{header, Method, StatusCode},
+    http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     Router,
@@ -51,11 +51,22 @@ const RUNNER_CACHE_TTL: Duration = Duration::from_secs(15);
 type ToolResult = Result<CallToolResult, ErrorData>;
 type EventCallback = Arc<dyn Fn(&SessionEvent) -> Result<(), BotError> + Send + Sync>;
 
+#[derive(Clone)]
+pub struct BearerValidator {
+    pub validate: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    pub challenge: HeaderValue,
+}
+
 pub struct McpServerOptions {
     pub bot_id: String,
     pub port: u16,
     pub target: ToolTarget,
     pub bearer_token: Option<String>,
+    pub bearer_validator: Option<BearerValidator>,
+    /// 额外受信任的反代入口，限定 Host 和 Origin。
+    pub allowed_origins: Vec<String>,
+    /// 与 /mcp 共用监听器，自行处理鉴权。
+    pub extra_routes: Option<Router>,
     /// GET 或 POST 通过校验并获得成功响应时触发。
     pub on_request: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 适配器可接管终态推送，并使用 notifications 向活跃的 MCP 会话投递。
@@ -74,6 +85,9 @@ impl McpServerOptions {
             port,
             target,
             bearer_token: None,
+            bearer_validator: None,
+            allowed_origins: Vec::new(),
+            extra_routes: None,
             on_request: None,
             on_event: None,
             notifications: McpNotifications::default(),
@@ -127,13 +141,25 @@ impl McpServer {
         runtime: Arc<TetherRuntime>,
         options: McpServerOptions,
     ) -> Result<Self, BotError> {
-        if options.bearer_token.as_deref().is_some_and(|token| {
-            token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic())
-        }) {
-            return Err(BotError::InvalidConfig(
-                "MCP Bearer Token 格式不正确".into(),
-            ));
-        }
+        let validator = match (options.bearer_token, options.bearer_validator) {
+            (Some(_), Some(_)) => {
+                return Err(BotError::InvalidConfig("只能指定一种 MCP 鉴权方式".into()))
+            }
+            (Some(token), None) => {
+                if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+                    return Err(BotError::InvalidConfig(
+                        "MCP Bearer Token 格式不正确".into(),
+                    ));
+                }
+                Some(BearerValidator {
+                    validate: Arc::new(move |value| {
+                        value.as_bytes().ct_eq(token.as_bytes()).into()
+                    }),
+                    challenge: HeaderValue::from_static("Bearer"),
+                })
+            }
+            (None, validator) => validator,
+        };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, options.port))
             .await
             .map_err(http_error)?;
@@ -148,26 +174,52 @@ impl McpServer {
             runner_cache_expires_at: Mutex::new(Instant::now() + RUNNER_CACHE_TTL),
         });
         let handlers = state.clone();
+        let mut transport = StreamableHttpServerConfig::default()
+            .with_cancellation_token(stop.child_token())
+            .with_json_response(true)
+            .with_allowed_origins([
+                format!("http://{address}"),
+                format!("http://localhost:{}", address.port()),
+            ]);
+        for origin in options.allowed_origins {
+            let url = url::Url::parse(&origin)
+                .ok()
+                .filter(|url| {
+                    matches!(url.scheme(), "http" | "https")
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.path() == "/"
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                })
+                .ok_or_else(|| BotError::InvalidConfig("MCP 反代 Origin 无效".into()))?;
+            transport.allowed_hosts.push(url.authority().into());
+            // rmcp 中省略端口会匹配任意端口。
+            transport.allowed_origins.push(format!(
+                "{}://{}:{}",
+                url.scheme(),
+                url.host_str().unwrap(),
+                url.port_or_known_default().unwrap()
+            ));
+        }
         let service = StreamableHttpService::new(
             move || Ok(TetherMcp::from_state(handlers.clone())),
             Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default()
-                .with_cancellation_token(stop.child_token())
-                .with_json_response(true)
-                .with_allowed_origins([
-                    format!("http://{address}"),
-                    format!("http://localhost:{}", address.port()),
-                ]),
+            transport,
         );
         let router = Router::new().route_service("/mcp", service).route_layer(
             middleware::from_fn_with_state(
                 RequestPolicy {
-                    bearer_token: options.bearer_token.map(Arc::<str>::from),
+                    validator,
                     on_request: options.on_request,
                 },
                 authorize_and_observe,
             ),
         );
+        let router = match options.extra_routes {
+            Some(routes) => router.merge(routes),
+            None => router,
+        };
         let receiver = RuntimeEventRelay::subscribe(&state.runtime).map_err(http_error)?;
         let events = tokio::spawn(state.forward_events(receiver, stop.clone(), options.on_event));
         let http_stop = stop.clone();
@@ -218,7 +270,7 @@ impl Drop for McpServer {
 
 #[derive(Clone)]
 struct RequestPolicy {
-    bearer_token: Option<Arc<str>>,
+    validator: Option<BearerValidator>,
     on_request: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -228,19 +280,18 @@ async fn authorize_and_observe(
     next: Next,
 ) -> Response {
     let authorization = request.headers_mut().remove(header::AUTHORIZATION);
-    if let Some(expected) = &policy.bearer_token {
+    if let Some(validator) = policy.validator {
         let valid = authorization
             .as_ref()
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.split_once(' '))
             .is_some_and(|(scheme, token)| {
-                scheme.eq_ignore_ascii_case("Bearer")
-                    && bool::from(token.as_bytes().ct_eq(expected.as_bytes()))
+                scheme.eq_ignore_ascii_case("Bearer") && (validator.validate)(token)
             });
         if !valid {
             return (
                 StatusCode::UNAUTHORIZED,
-                [(header::WWW_AUTHENTICATE, "Bearer")],
+                [(header::WWW_AUTHENTICATE, validator.challenge)],
             )
                 .into_response();
         }
@@ -712,7 +763,15 @@ fn session_history(session: &Session, events: Vec<SessionEvent>, limit: Option<u
 
 #[tool_router]
 impl TetherMcp {
-    #[tool(description = "列出已授权的工作区、权限模式和默认执行器")]
+    #[tool(
+        description = "列出已授权的工作区、权限模式和默认执行器",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn list_workspaces(&self) -> ToolResult {
         self.with_runtime(|state| {
             let workspaces = state.runtime.list_workspaces().map_err(runtime_error)?;
@@ -723,7 +782,15 @@ impl TetherMcp {
         .await
     }
 
-    #[tool(description = "探测本机执行器及其可用模型")]
+    #[tool(
+        description = "探测本机执行器及其可用模型",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn list_runners(&self) -> ToolResult {
         self.with_runtime(|state| {
             Ok(CallToolResult::structured(
@@ -733,7 +800,15 @@ impl TetherMcp {
         .await
     }
 
-    #[tool(description = "列出 Tether 会话及其来源、状态和更新时间，可按 workspace_id 过滤")]
+    #[tool(
+        description = "列出 Tether 会话及其来源、状态和更新时间，可按 workspace_id 过滤",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn list_sessions(&self, Parameters(args): Parameters<ListSessions>) -> ToolResult {
         self.with_runtime(move |state| {
             let sessions = state.runtime.list_sessions().map_err(runtime_error)?;
@@ -746,7 +821,13 @@ impl TetherMcp {
     }
 
     #[tool(
-        description = "按持久化递增游标分页返回上次同步以来新增、更新或删除的 Tether 会话及 next_cursor，支持按 workspace_id 过滤"
+        description = "按持久化递增游标分页返回上次同步以来新增、更新或删除的 Tether 会话及 next_cursor，支持按 workspace_id 过滤",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn list_session_changes(
         &self,
@@ -766,7 +847,15 @@ impl TetherMcp {
         .await
     }
 
-    #[tool(description = "在授权工作区启动新会话，立即返回供轮询的会话和请求 ID")]
+    #[tool(
+        description = "在授权工作区启动新会话，立即返回供轮询的会话和请求 ID",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
     async fn start_session(&self, Parameters(args): Parameters<StartSession>) -> ToolResult {
         self.with_runtime(move |state| {
             if args.prompt.trim().is_empty() {
@@ -856,7 +945,15 @@ impl TetherMcp {
         .await
     }
 
-    #[tool(description = "在已有会话中发送新指令，立即返回供轮询的请求 ID")]
+    #[tool(
+        description = "在已有会话中发送新指令，立即返回供轮询的请求 ID",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
     async fn send_message(&self, Parameters(args): Parameters<SendMessage>) -> ToolResult {
         self.with_runtime(move |state| {
             let request_id = state
@@ -875,7 +972,15 @@ impl TetherMcp {
         .await
     }
 
-    #[tool(description = "查询指定请求，或查询会话最后一轮的进度和结果")]
+    #[tool(
+        description = "查询指定请求，或查询会话最后一轮的进度和结果",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn get_request_result(
         &self,
         Parameters(args): Parameters<GetRequestResult>,
@@ -933,7 +1038,13 @@ impl TetherMcp {
     }
 
     #[tool(
-        description = "按轮次读取 Tether 会话历史，返回最近的轮次并按时间升序排列（limit 默认 10，范围 1 至 50）"
+        description = "按轮次读取 Tether 会话历史，返回最近的轮次并按时间升序排列（limit 默认 10，范围 1 至 50）",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_session_history(
         &self,
@@ -951,7 +1062,15 @@ impl TetherMcp {
         .await
     }
 
-    #[tool(description = "按请求 ID 或会话 ID 取消正在运行的任务")]
+    #[tool(
+        description = "按请求 ID 或会话 ID 取消正在运行的任务",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
     async fn cancel_request(&self, Parameters(args): Parameters<CancelRequest>) -> ToolResult {
         self.with_runtime(move |state| {
             let cancelled = match (args.request_id, args.session_id) {
@@ -1296,7 +1415,17 @@ impl ServerHandler for TetherMcp {
 }
 
 fn plugin_tool(tool: tether_core::bot_tools::BotTool) -> rmcp::model::Tool {
-    rmcp::model::Tool::new(tool.name, tool.description, tool.input_schema)
+    let mut result = rmcp::model::Tool::new(tool.name, tool.description, tool.input_schema);
+    result.annotations = tool.annotations.map(|hints| {
+        rmcp::model::ToolAnnotations::from_raw(
+            None,
+            hints.read_only_hint,
+            hints.destructive_hint,
+            hints.idempotent_hint,
+            hints.open_world_hint,
+        )
+    });
+    result
 }
 
 fn plugin_resource(item: BotResource) -> rmcp::model::Resource {

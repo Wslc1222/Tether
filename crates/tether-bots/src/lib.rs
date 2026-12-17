@@ -1,17 +1,20 @@
-//! 可插拔云端 Bot 适配层（OpenAI Dot / Grok Bot / 未来任意远程入口）。
+//! 可插拔云端 Bot 适配层（OpenAI Dot / Grok Bot / Gemini Agent）。
 //!
 //! 约束：Bot 适配器只负责外部传输通道（隧道、鉴权、MCP/HTTP 协议）与
 //! `tether-core` 统一会话总线之间的双向映射，不直接依赖 UI。
 
 pub mod dot;
+pub mod gemini;
 pub mod grok;
 pub mod keychain;
 pub mod manager;
 pub mod mcp;
+mod oauth;
 pub mod proxy;
 mod tunnel;
 
 pub use dot::DotBotAdapter;
+pub use gemini::GeminiBotAdapter;
 pub use grok::GrokBotAdapter;
 pub use keychain::{MacOsKeychainStore, MemorySecretStore, SecretStore};
 pub use manager::{
@@ -74,6 +77,11 @@ pub trait BotAdapter: Send + Sync {
     /// 在 Tokio 运行时上启停服务。配置中的密钥由管理器从 SecretStore 读取。
     async fn connect(self: Arc<Self>, config: BotConfig) -> Result<(), BotError>;
     async fn disconnect(&self) -> Result<(), BotError>;
+
+    /// 密钥被替换或清除时，撤销适配器由旧凭据派生的授权。
+    fn invalidate_grants(&self) -> Result<(), BotError> {
+        Ok(())
+    }
 
     /// 将关联会话的终态事件通知给云端 Bot。
     fn push_event(&self, event: &SessionEvent) -> Result<(), BotError>;

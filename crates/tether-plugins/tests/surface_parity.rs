@@ -450,6 +450,59 @@ fn motion_preferences_and_node_fields_match_the_v3_wire_schema() {
 }
 
 #[test]
+fn mcp_tool_annotations_round_trip_and_match_the_v3_wire_schema() {
+    use serde_json::{json, Value};
+    use tether_plugins::mcp::ToolSpec;
+
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let wire = jsonschema::draft202012::new(&schema).unwrap();
+    let legacy = json!({
+        "name":"lookup", "description":"查询", "input_schema":{"type":"object"},
+        "targets":["bots"], "timeout_ms":1000
+    });
+    let register =
+        |tool: &Value| json!({"id":1,"method":"mcp.register_tools","params":{"tools":[tool]}});
+    let full = json!({
+        "read_only_hint":false, "destructive_hint":true,
+        "idempotent_hint":true, "open_world_hint":false
+    });
+    for field in full.as_object().unwrap().keys() {
+        assert!(PLUGIN_CONTRACT_DOC.contains(&format!("`{field}`")));
+    }
+    for hints in [
+        None,
+        Some(json!({})),
+        Some(json!({"open_world_hint":false})),
+        Some(full),
+    ] {
+        let mut tool = legacy.clone();
+        if let Some(hints) = hints {
+            tool["annotations"] = hints;
+        }
+        wire.validate(&register(&tool)).unwrap();
+        let parsed: ToolSpec = serde_json::from_value(tool.clone()).unwrap();
+        assert_eq!(json!(parsed), tool);
+    }
+    for invalid in [
+        json!(null),
+        json!([]),
+        json!({"read_only_hint":"true"}),
+        json!({"destructive_hint":1}),
+        json!({"idempotent_hint":null}),
+        json!({"open_world_hint":{}}),
+        json!({"readOnlyHint":true}),
+    ] {
+        let mut tool = legacy.clone();
+        tool["annotations"] = invalid;
+        assert!(!wire.is_valid(&register(&tool)), "{tool}");
+        assert!(
+            serde_json::from_value::<ToolSpec>(tool.clone()).is_err(),
+            "{tool}"
+        );
+    }
+}
+
+#[test]
 fn title_generation_frames_and_results_match_the_v3_wire_schema() {
     use serde_json::{json, Value};
     use tether_core::{GeneratedTitle, TitleGenerationConfig};

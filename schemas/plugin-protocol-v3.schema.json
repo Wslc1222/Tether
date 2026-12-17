@@ -1669,6 +1669,16 @@
                       "properties": {"type": {"const": "object"}},
                       "type": "object"
                     },
+                    "annotations": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "read_only_hint": {"type": "boolean"},
+                        "destructive_hint": {"type": "boolean"},
+                        "idempotent_hint": {"type": "boolean"},
+                        "open_world_hint": {"type": "boolean"}
+                      }
+                    },
                     "timeout_ms": {"type": ["integer", "null"], "minimum": 1000, "maximum": 600000},
                     "targets": {
                       "anyOf": [

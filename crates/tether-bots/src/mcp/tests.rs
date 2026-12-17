@@ -51,8 +51,14 @@ for line in sys.stdin:
     if msg.get('event') == 'host.init':
         assert params['protocol_version'] == 3
         schema = {'type':'object','properties':{'mode':{'type':'string'}},'required':['mode']}
-        tools = [dict(name=name, description='测试', input_schema=schema, timeout_ms=1000, targets=[target])
-                 for name, target in [('echo', 'bots'), ('local', 'runners')]]
+        tools = [
+            dict(name='echo', description='测试', input_schema=schema, timeout_ms=1000, targets=['bots']),
+            dict(name='local', description='测试', input_schema=schema, targets=['runners'],
+                 annotations=dict(read_only_hint=False, open_world_hint=True)),
+            dict(name='lookup', description='查询', input_schema=schema,
+                 annotations=dict(read_only_hint=True, destructive_hint=False,
+                                  idempotent_hint=True, open_world_hint=False)),
+        ]
         resources = [dict(uri='probe://'+target, name=target, mime_type='text/plain', targets=[target])
                      for target in ['bots', 'runners']]
         send(id='tools', method='mcp.register_tools', params=dict(tools=tools))
@@ -147,11 +153,18 @@ async fn plugin_tools_follow_the_process_across_live_mcp_sessions() {
         .unwrap();
     }
     let list = client.rpc("tools/list", json!({})).await;
-    assert!(list["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|t| t["name"] == "probe.echo" && t["inputSchema"]["required"] == json!(["mode"])));
+    let tools = list["tools"].as_array().unwrap();
+    let echo = tools.iter().find(|t| t["name"] == "probe.echo").unwrap();
+    assert_eq!(echo["inputSchema"]["required"], json!(["mode"]));
+    assert!(echo.get("annotations").is_none());
+    let lookup = tools.iter().find(|t| t["name"] == "probe.lookup").unwrap();
+    assert_eq!(
+        lookup["annotations"],
+        json!({
+            "readOnlyHint": true, "destructiveHint": false,
+            "idempotentHint": true, "openWorldHint": false
+        })
+    );
     let call = |mode: &'static str| {
         client.rpc(
             "tools/call",
@@ -263,6 +276,10 @@ async fn plugin_content_resources_and_audit_respect_the_endpoint_target() {
     let tools = runner_tools["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], "probe.local");
+    assert_eq!(
+        tools[0]["annotations"],
+        json!({"readOnlyHint":false,"openWorldHint":true})
+    );
     assert_eq!(
         request(
             "local-runner",
@@ -674,7 +691,7 @@ impl TestClient {
         request
     }
 
-    fn initialization(&self) -> RequestBuilder {
+    pub(crate) fn initialization(&self) -> RequestBuilder {
         self.request(Method::POST).json(&json!({
             "jsonrpc": "2.0",
             "id": self.next_id.fetch_add(1, Ordering::Relaxed),
@@ -1275,6 +1292,20 @@ async fn streamable_http_runs_a_bot_session_and_local_user_resumes_it() {
         ]
         .into()
     );
+    for tool in tools["tools"].as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        let read_only = !matches!(name, "start_session" | "send_message" | "cancel_request");
+        assert_eq!(
+            tool["annotations"],
+            json!({
+                "readOnlyHint": read_only,
+                "destructiveHint": !read_only,
+                "idempotentHint": read_only,
+                "openWorldHint": matches!(name, "start_session" | "send_message"),
+            }),
+            "{name}"
+        );
+    }
     let workspaces = client.call("list_workspaces", json!({})).await;
     assert_eq!(workspaces["workspaces"], json!([workspace]));
     let runners = client.call("list_runners", json!({})).await;

@@ -77,11 +77,44 @@ pub type ToolFuture = Pin<Box<dyn Future<Output = Result<ToolReply, ToolError>> 
 pub type ResourceFuture =
     Pin<Box<dyn Future<Output = Result<Vec<ResourceContent>, ToolError>> + Send>>;
 
+/// 插件声明的工具行为提示。缺省表示未声明，不作为权限依据。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BotToolAnnotations {
+    #[serde(
+        deserialize_with = "deserialize_hint",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub read_only_hint: Option<bool>,
+    #[serde(
+        deserialize_with = "deserialize_hint",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub destructive_hint: Option<bool>,
+    #[serde(
+        deserialize_with = "deserialize_hint",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub idempotent_hint: Option<bool>,
+    #[serde(
+        deserialize_with = "deserialize_hint",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub open_world_hint: Option<bool>,
+}
+
+fn deserialize_hint<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
+}
+
 #[derive(Clone)]
 pub struct BotTool {
     pub name: String,
     pub description: String,
     pub input_schema: Arc<Arguments>,
+    pub annotations: Option<BotToolAnnotations>,
     pub targets: Vec<ToolTarget>,
     pub call: Arc<dyn Fn(String, Arguments) -> ToolFuture + Send + Sync>,
 }

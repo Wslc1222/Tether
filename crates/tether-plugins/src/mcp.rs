@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tether_core::bot_tools::{
-    Arguments, BotResource, BotTool, BotTools, ResourceContent, ToolContent, ToolError, ToolReply,
-    ToolTarget,
+    Arguments, BotResource, BotTool, BotToolAnnotations, BotTools, ResourceContent, ToolContent,
+    ToolError, ToolReply, ToolTarget,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,10 +14,29 @@ pub struct ToolSpec {
     pub name: String,
     pub description: String,
     pub input_schema: Arguments,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_annotations",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub annotations: Option<BotToolAnnotations>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub targets: Option<Vec<ToolTarget>>,
+}
+
+fn deserialize_annotations<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BotToolAnnotations>, D::Error> {
+    // Serde 默认也按字段顺序接受数组，v3 只允许具名的注解对象。
+    let value = Value::deserialize(deserializer)?;
+    if !value.is_object() {
+        return Err(serde::de::Error::custom("annotations 必须是对象"));
+    }
+    BotToolAnnotations::deserialize(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +129,7 @@ impl RegisteredMcp {
                 name: spec.name,
                 description: spec.description,
                 input_schema: Arc::new(spec.input_schema),
+                annotations: spec.annotations,
                 targets,
                 call: Arc::new(move |caller_id, args| {
                     let rpc = rpc.clone();

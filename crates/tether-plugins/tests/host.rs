@@ -667,7 +667,8 @@ for line in sys.stdin:
         break
     if name=="host.init":
         emit(id="tools",method="mcp.register_tools",params=dict(tools=[
-            dict(name="echo",description="回显",input_schema={"type":"object"})]))
+            dict(name="echo",description="回显",input_schema={"type":"object"},
+                 annotations=dict(read_only_hint=True,open_world_hint=False))]))
         emit(id="resources",method="mcp.register_resources",params=dict(resources=[
             dict(uri="demo://status",name="状态")]))
     elif name=="mcp.call_tool":
@@ -710,6 +711,10 @@ for line in sys.stdin:
     wait_log(&host, &mut changes, "resources").await;
     for (target, caller) in [(ToolTarget::Bots, "bot"), (ToolTarget::Runners, "runner")] {
         let tool = rt.bot_tools.get_for(target, "catalog.echo").unwrap();
+        assert_eq!(
+            json!(tool.annotations),
+            json!({"read_only_hint":true,"open_world_hint":false})
+        );
         let reply = (tool.call)(caller.into(), Default::default())
             .await
             .unwrap();
