@@ -3,6 +3,7 @@ use std::{collections::HashMap, env, rc::Rc, time::Duration};
 
 use gpui_kit::{
     base::async_util::{unbounded, Sender},
+    prelude::FluentBuilder as _,
     *,
 };
 #[cfg(target_os = "macos")]
@@ -17,6 +18,8 @@ use gpui_kit::{
 };
 #[cfg(all(target_os = "macos", not(test)))]
 use objc2_foundation::{NSString, NSUserDefaults};
+#[cfg(target_os = "macos")]
+use tether_bots::BotConnectionState;
 use tether_bots::BotDescriptor;
 
 use crate::notifications::{
@@ -74,6 +77,17 @@ mod tests {
         state.selected = None;
         assert_eq!(candidate(&state), None);
     }
+
+    #[test]
+    fn bot_web_tooltips_distinguish_mcp_bridge_from_web_login() {
+        use super::{bot_web_bridge_tooltip, BotConnectionState};
+
+        assert!(bot_web_bridge_tooltip(BotConnectionState::Disconnected).contains("MCP 桥接"));
+        assert!(bot_web_bridge_tooltip(BotConnectionState::Disconnected).contains("网页可独立使用"));
+        assert!(bot_web_bridge_tooltip(BotConnectionState::LocalReady).contains("本地就绪"));
+        assert!(bot_web_bridge_tooltip(BotConnectionState::Connected).contains("已连接"));
+        assert!(bot_web_bridge_tooltip(BotConnectionState::Error).contains("异常"));
+    }
 }
 
 pub(super) struct BotWebState {
@@ -84,6 +98,8 @@ pub(super) struct BotWebState {
     pages: HashMap<String, BotPage>,
     #[cfg(target_os = "macos")]
     refresh: Option<Task<()>>,
+    #[cfg(target_os = "macos")]
+    navigations: Option<Sender<()>>,
     pub(super) notifications: Option<Sender<WebNotificationEvent>>,
 }
 
@@ -114,6 +130,8 @@ impl BotWebState {
             pages: HashMap::new(),
             #[cfg(target_os = "macos")]
             refresh: None,
+            #[cfg(target_os = "macos")]
+            navigations: None,
             notifications: None,
         }
     }
@@ -150,7 +168,12 @@ impl BotWebState {
             return Some(page.view.clone());
         }
 
-        let view = Rc::new(WebView::new(window, bot, self.notifications.clone())?);
+        let view = Rc::new(WebView::new(
+            window,
+            bot,
+            self.notifications.clone(),
+            self.navigations.clone(),
+        )?);
         if !self
             .preview_url
             .take()
@@ -188,6 +211,19 @@ impl BotWebState {
 
 impl TetherWindow {
     pub(super) fn subscribe_web_notifications(&mut self, window: &Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            let (nav_send, nav_receive) = unbounded::<()>();
+            self.bot_web.navigations = Some(nav_send);
+            cx.spawn_in(window, async move |view, cx| {
+                while nav_receive.recv().await.is_ok() {
+                    if view.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let (send, receive) = unbounded::<WebNotificationEvent>();
         self.bot_web.notifications = Some(send);
         cx.spawn_in(window, async move |view, cx| {
@@ -388,7 +424,10 @@ impl TetherWindow {
                     }))
             });
         let browser_page = page.clone();
+        let home_page = page.clone();
+        let off_entry = page.as_ref().is_some_and(|page| page.is_off_entry_origin());
         let navigation = page.clone();
+        let selected_bot_id = selected.as_ref().map(|bot| bot.id.to_string());
         let owner = cx.weak_entity();
         let overlay = owner.clone();
         let more = web_button("web-more", AppIcon::Ellipsis, "更多网页操作")
@@ -410,7 +449,19 @@ impl TetherWindow {
                             }),
                     );
                 }
+                let home = navigation.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("回到入口")
+                        .icon(Icon::new(AppIcon::House))
+                        .disabled(home.is_none())
+                        .on_click(move |_, _, _| {
+                            if let Some(page) = &home {
+                                page.return_home();
+                            }
+                        }),
+                );
                 let owner = owner.clone();
+                let selected_bot_id = selected_bot_id.clone();
                 menu.item(
                     PopupMenuItem::new("在设置中管理 Bot 桥接")
                         .icon(Icon::new(AppIcon::Cable))
@@ -418,6 +469,9 @@ impl TetherWindow {
                             let _ = owner.update(cx, |view, cx| {
                                 view.show_view(View::Settings, window, cx);
                                 view.select_settings_section(super::SettingsSection::Bots, cx);
+                                if let Some(id) = selected_bot_id.as_deref() {
+                                    view.select_bridge_bot(id, window, cx);
+                                }
                             });
                         }),
                 )
@@ -437,16 +491,19 @@ impl TetherWindow {
                 let id = bot.id.to_string();
                 let choice_id = SharedString::from(format!("web-choice/{id}"));
                 let active = selected.as_ref().is_some_and(|selected| selected.id == id);
-                let (status, color) = connection_appearance(state, cx);
+                let (_, color) = connection_appearance(state, cx);
+                let tooltip = bot_web_bridge_tooltip(state);
                 let button = Button::new(SharedString::from(id.clone()))
                     .h(px(26.))
                     .px(px(10.))
                     .text_size(px(12.5))
                     .flex_shrink_0()
                     .label(bot.display_name.to_string())
-                    .child(status_dot(color))
-                    .accessibility_label(format!("{}，{status}", bot.display_name))
-                    .tooltip(status)
+                    .when(state != BotConnectionState::Disconnected, |button| {
+                        button.child(status_dot(color))
+                    })
+                    .accessibility_label(format!("{}，{tooltip}", bot.display_name))
+                    .tooltip(tooltip)
                     .tooltip_placement(Placement::Left)
                     .toggled(active)
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -467,6 +524,29 @@ impl TetherWindow {
                 )
             })
             .collect::<Vec<_>>();
+        let return_home = off_entry.then(|| {
+            let button = Button::new("web-return-home")
+                .h(px(26.))
+                .px(px(8.))
+                .text_size(px(12.))
+                .flex_shrink_0()
+                .icon(Icon::new(AppIcon::House))
+                .label("回到入口")
+                .tooltip("返回当前 Bot 的默认网页入口")
+                .tooltip_placement(Placement::Left)
+                .on_click(move |_, _, _| {
+                    if let Some(page) = &home_page {
+                        page.return_home();
+                    }
+                });
+            quiet_button(
+                button,
+                "web-return-home",
+                (palette.soft_bg, palette.text_primary),
+                window,
+                cx,
+            )
+        });
         let toolbar = h_flex()
             .debug_selector(|| "bot-web-toolbar".into())
             .h(px(CHROME_TOP))
@@ -498,6 +578,7 @@ impl TetherWindow {
                 h_flex()
                     .gap_1()
                     .flex_shrink_0()
+                    .children(return_home)
                     .children(presentation)
                     .child(
                         web_button("web-reload", AppIcon::RefreshCw, "刷新")
@@ -580,4 +661,14 @@ fn web_button(id: &'static str, icon: AppIcon, label: &'static str) -> Button {
     icon_button(id, icon, label)
         .size(px(28.))
         .tooltip_placement(Placement::Left)
+}
+
+#[cfg(target_os = "macos")]
+fn bot_web_bridge_tooltip(state: BotConnectionState) -> &'static str {
+    match state {
+        BotConnectionState::Disconnected => "未启用 MCP 桥接（网页可独立使用，可在设置中配置）",
+        BotConnectionState::LocalReady => "MCP 桥接本地就绪（等待云端请求）",
+        BotConnectionState::Connected => "MCP 桥接已连接",
+        BotConnectionState::Error => "MCP 桥接连接异常",
+    }
 }

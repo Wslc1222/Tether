@@ -6,6 +6,7 @@ use std::{
     io,
     path::PathBuf,
     process::Command,
+    rc::Rc,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -25,7 +26,7 @@ use objc2_foundation::{
 };
 use objc2_web_kit::{
     WKContentWorld, WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationDelegate,
-    WKOpenPanelParameters, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate,
+    WKNavigationType, WKOpenPanelParameters, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate,
     WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
     WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
@@ -39,6 +40,7 @@ use crate::notifications::WebNotificationEvent;
 
 const NOTIFICATION_HANDLER: &str = "tetherNotify";
 const PROBE_HANDLER: &str = "tetherProbe";
+const CLOSE_HANDLER: &str = "tetherClose";
 const WEBKIT_ANCHOR_FIX: &str = include_str!("webview/anchor_fix.js");
 const NOTIFICATION_DEDUP_WINDOW: Duration = Duration::from_secs(8);
 const AUTO_RELOAD_WINDOW: Duration = Duration::from_secs(15);
@@ -135,6 +137,40 @@ fn build_notification_script(
     }
 }
 
+fn build_close_bridge_script(origin: &Origin) -> String {
+    let origin = serde_json::json!(origin.ascii_serialization());
+    format!(
+        r#"((expectedOrigin) => {{
+    if (location.origin === expectedOrigin || globalThis.__tetherCloseBridge) return;
+    const handler = window.webkit?.messageHandlers?.{CLOSE_HANDLER};
+    if (!handler) return;
+    globalThis.__tetherCloseBridge = true;
+    const original = typeof window.close === "function" ? window.close.bind(window) : null;
+    window.close = () => {{
+        handler.postMessage("close");
+        original?.();
+    }};
+}})({origin});"#
+    )
+}
+
+fn should_open_new_window_in_browser(
+    entry_url: Option<&Url>,
+    current_url: Option<&Url>,
+    target_url: &Url,
+    navigation_type: WKNavigationType,
+) -> bool {
+    if navigation_type != WKNavigationType::LinkActivated
+        || !matches!(target_url.scheme(), "http" | "https")
+    {
+        return false;
+    }
+    let target_origin = target_url.origin();
+    let same_entry = entry_url.is_some_and(|url| url.origin() == target_origin);
+    let same_current = current_url.is_some_and(|url| url.origin() == target_origin);
+    !same_entry && !same_current
+}
+
 struct PagePresentation {
     expected_url: String,
     rule: BotWebPresentation,
@@ -167,9 +203,14 @@ impl PendingProbe {
     }
 }
 
+type ExternalOpener = Rc<dyn Fn(&str)>;
+
 struct WebViewDelegateState {
+    entry_url: RefCell<Option<Url>>,
     presentation: RefCell<Option<PagePresentation>>,
     notifications: Option<WebNotifications>,
+    on_navigation: Option<Sender<()>>,
+    open_external: Option<ExternalOpener>,
     diagnostic_path: Option<PathBuf>,
     auto_reloads: RefCell<AutoReloads>,
     probe: RefCell<Option<PendingProbe>>,
@@ -207,9 +248,42 @@ define_class!(
             action: &WKNavigationAction,
             _features: &WKWindowFeatures,
         ) -> Option<Retained<WKWebView>> {
-            // WebKit 在主线程调用委托。保留新窗口请求的原始方法和请求头。
-            unsafe { view.loadRequest(&action.request()) };
+            // WebKit 在主线程调用委托。跨源外链点击交给系统浏览器，避免劫持 Bot 网页。
+            let (request, target_url, current_url, navigation_type) = unsafe {
+                let request = action.request();
+                let target_url = request
+                    .URL()
+                    .and_then(|url| url.absoluteString())
+                    .and_then(|url| Url::parse(&url.to_string()).ok());
+                let current_url = view
+                    .URL()
+                    .and_then(|url| url.absoluteString())
+                    .and_then(|url| Url::parse(&url.to_string()).ok());
+                (request, target_url, current_url, action.navigationType())
+            };
+            if let Some(target_url) = target_url.filter(|target| {
+                should_open_new_window_in_browser(
+                    self.ivars().entry_url.borrow().as_ref(),
+                    current_url.as_ref(),
+                    target,
+                    navigation_type,
+                )
+            }) {
+                if let Some(open_external) = &self.ivars().open_external {
+                    open_external(target_url.as_str());
+                } else {
+                    let _ = WebView::spawn_in_browser(target_url.as_str());
+                }
+            } else {
+                // 同源或脚本发起的新窗口请求保留原始方法和请求头，在当前视图打开。
+                unsafe { view.loadRequest(&request) };
+            }
             None
+        }
+
+        #[unsafe(method(webViewDidClose:))]
+        fn web_view_did_close(&self, view: &WKWebView) {
+            self.return_from_closed_page(view);
         }
 
         #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
@@ -255,8 +329,14 @@ define_class!(
             }
         }
 
+        #[unsafe(method(webView:didCommitNavigation:))]
+        fn did_commit_navigation(&self, _view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            self.notify_navigation();
+        }
+
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish_navigation(&self, view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            self.notify_navigation();
             // 补注入尚未初始化的文档，并同步加载期间或缓存恢复后的开关状态。
             self.sync_presentation(view);
             self.evaluate_script(view, &NSString::from_str(WEBKIT_ANCHOR_FIX));
@@ -312,6 +392,7 @@ define_class!(
                     }
                 }
                 NOTIFICATION_HANDLER => self.receive_notification(message, &body),
+                CLOSE_HANDLER => self.receive_close_request(message),
                 "tetherDiag" => {
                     if let Some(path) = &self.ivars().diagnostic_path {
                         if let Err(error) = std::fs::write(path, body.to_string()) {
@@ -326,6 +407,60 @@ define_class!(
 );
 
 impl TetherWebViewDelegate {
+    fn notify_navigation(&self) {
+        if let Some(send) = &self.ivars().on_navigation {
+            let _ = send.try_send(());
+        }
+    }
+
+    fn return_from_closed_page(&self, view: &WKWebView) {
+        // SAFETY: WebKit 在主线程调用导航回退或重新加载入口页。
+        unsafe {
+            if view.canGoBack() {
+                view.goBack();
+                return;
+            }
+            if let Some(entry_url) = self.ivars().entry_url.borrow().as_ref() {
+                if let Some(url) = navigation_url(entry_url.as_str()) {
+                    view.loadRequest(&NSURLRequest::requestWithURL(&url));
+                }
+            }
+        }
+    }
+
+    fn receive_close_request(&self, message: &WKScriptMessage) {
+        let entry_origin = self
+            .ivars()
+            .entry_url
+            .borrow()
+            .as_ref()
+            .map(Url::origin);
+        let Some(entry_origin) = entry_origin else {
+            return;
+        };
+        // SAFETY: 仅响应主框架且当前已离开 Bot 入口同源页面的 window.close() 请求。
+        let view = unsafe {
+            if !message.frameInfo().isMainFrame()
+                || message.world() != WKContentWorld::pageWorld(self.mtm())
+            {
+                return;
+            }
+            let Some(view) = message.webView() else {
+                return;
+            };
+            let current_origin = view
+                .URL()
+                .and_then(|url| url.absoluteString())
+                .and_then(|url| Url::parse(&url.to_string()).ok())
+                .map(|url| url.origin());
+            if current_origin.as_ref() == Some(&entry_origin) {
+                return;
+            }
+            view
+        };
+        self.return_from_closed_page(&view);
+    }
+
     fn cancel_probe(&self) {
         if let Some(probe) = self.ivars().probe.take() {
             probe.finish(None);
@@ -414,6 +549,7 @@ impl WebView {
         window: &Window,
         bot: &BotDescriptor,
         send: Option<Sender<WebNotificationEvent>>,
+        on_navigation: Option<Sender<()>>,
     ) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
         let view = gpui_native_view(window)?;
@@ -425,13 +561,15 @@ impl WebView {
             send,
             page: RefCell::new(None),
         });
-        Self::from_native_view(view, &data_store, notifications)
+        Self::from_native_view(view, &data_store, notifications, on_navigation, None)
     }
 
     fn from_native_view(
         gpui_view: Retained<NSView>,
         data_store: &WKWebsiteDataStore,
         notifications: Option<WebNotifications>,
+        on_navigation: Option<Sender<()>>,
+        open_external: Option<ExternalOpener>,
     ) -> Option<Self> {
         let content = gpui_view.window()?.contentView()?;
         install_webview_key_equivalent_guard(&gpui_view);
@@ -454,8 +592,11 @@ impl WebView {
             let delegate: Retained<TetherWebViewDelegate> = msg_send![
                 super(
                     TetherWebViewDelegate::alloc(mtm).set_ivars(WebViewDelegateState {
+                        entry_url: RefCell::new(None),
                         presentation: RefCell::new(None),
                         notifications,
+                        on_navigation,
+                        open_external,
                         diagnostic_path,
                         auto_reloads: RefCell::default(),
                         probe: RefCell::new(None),
@@ -468,6 +609,11 @@ impl WebView {
                 ProtocolObject::from_ref(&*delegate),
                 &WKContentWorld::defaultClientWorld(mtm),
                 &NSString::from_str(PROBE_HANDLER),
+            );
+            content_controller.addScriptMessageHandler_contentWorld_name(
+                ProtocolObject::from_ref(&*delegate),
+                &WKContentWorld::pageWorld(mtm),
+                &NSString::from_str(CLOSE_HANDLER),
             );
             if delegate.ivars().notifications.is_some() {
                 for world in [
@@ -627,6 +773,51 @@ impl WebView {
         }
     }
 
+    pub(crate) fn return_home(&self) -> bool {
+        let native = self.native.borrow();
+        let Some(native) = native.as_ref() else {
+            return false;
+        };
+        let Some(entry_url) = native.delegate.ivars().entry_url.borrow().clone() else {
+            return false;
+        };
+        let Some(url) = navigation_url(entry_url.as_str()) else {
+            return false;
+        };
+        // SAFETY: 主线程重新加载当前 Bot 的入口地址。
+        unsafe {
+            native
+                .view
+                .loadRequest(&NSURLRequest::requestWithURL(&url))
+                .is_some()
+        }
+    }
+
+    pub(crate) fn is_off_entry_origin(&self) -> bool {
+        let native = self.native.borrow();
+        let Some(native) = native.as_ref() else {
+            return false;
+        };
+        let entry_origin = native
+            .delegate
+            .ivars()
+            .entry_url
+            .borrow()
+            .as_ref()
+            .map(Url::origin);
+        let Some(entry_origin) = entry_origin else {
+            return false;
+        };
+        let Some(current) = native
+            .browser_url()
+            .and_then(|url| url.absoluteString())
+            .and_then(|url| Url::parse(&url.to_string()).ok())
+        else {
+            return false;
+        };
+        current.origin() != entry_origin
+    }
+
     pub(crate) fn browser_url(&self) -> Option<String> {
         self.native
             .borrow()
@@ -670,7 +861,7 @@ impl WebView {
     }
 
     pub(crate) fn rebuild(&self, entry_url: &str) -> Option<Self> {
-        let (gpui_view, data_store, url, presentation, notifications) = {
+        let (gpui_view, data_store, url, presentation, notifications, on_navigation, open_external) = {
             let native = self.native.borrow();
             let native = native.as_ref()?;
             let state = native.delegate.ivars();
@@ -693,11 +884,19 @@ impl WebView {
                 native.browser_url(),
                 state.presentation.take(),
                 notifications,
+                state.on_navigation.clone(),
+                state.open_external.clone(),
             )
         };
         self.close();
         let url = url.or_else(|| navigation_url(entry_url))?;
-        let replacement = Self::from_native_view(gpui_view, &data_store, notifications)?;
+        let replacement = Self::from_native_view(
+            gpui_view,
+            &data_store,
+            notifications,
+            on_navigation,
+            open_external,
+        )?;
         let started = replacement
             .native
             .borrow()
@@ -713,6 +912,11 @@ impl WebView {
         } else {
             Err(io::Error::other(format!("open 退出状态 {status}")))
         }
+    }
+
+    fn spawn_in_browser(url: &str) -> io::Result<()> {
+        Command::new("/usr/bin/open").args(["-u", url]).spawn()?;
+        Ok(())
     }
 }
 
@@ -748,16 +952,17 @@ impl NativeWebView {
         presentation: Option<PagePresentation>,
         notification_url: &str,
     ) -> bool {
+        let next_entry = Url::parse(notification_url)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "https" | "http"));
+        let previous_entry = self.delegate.ivars().entry_url.replace(next_entry.clone());
         let previous = self.delegate.ivars().presentation.replace(presentation);
         let notifications = self.delegate.ivars().notifications.as_ref();
         let previous_notifications = notifications.and_then(|notifications| {
-            let next = Url::parse(notification_url)
-                .ok()
-                .filter(|url| matches!(url.scheme(), "https" | "http"))
-                .map(|url| PageNotifications {
-                    origin: url.origin(),
-                    last_sent: HashMap::new(),
-                });
+            let next = next_entry.map(|url| PageNotifications {
+                origin: url.origin(),
+                last_sent: HashMap::new(),
+            });
             notifications.page.replace(next)
         });
         self.register_user_scripts();
@@ -768,6 +973,7 @@ impl NativeWebView {
                 .is_some()
         };
         if !started {
+            self.delegate.ivars().entry_url.replace(previous_entry);
             self.delegate.ivars().presentation.replace(previous);
             if let Some(notifications) = notifications {
                 notifications.page.replace(previous_notifications);
@@ -811,6 +1017,17 @@ impl NativeWebView {
                         &WKContentWorld::defaultClientWorld(mtm),
                     );
                 self.content_controller.addUserScript(&script);
+            }
+            if let Some(entry_url) = self.delegate.ivars().entry_url.borrow().as_ref() {
+                let close_bridge =
+                    WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                        WKUserScript::alloc(mtm),
+                        &NSString::from_str(&build_close_bridge_script(&entry_url.origin())),
+                        WKUserScriptInjectionTime::AtDocumentStart,
+                        true,
+                        &WKContentWorld::pageWorld(mtm),
+                    );
+                self.content_controller.addUserScript(&close_bridge);
             }
             if let Some(notifications) = &self.delegate.ivars().notifications {
                 if let Some(page) = notifications.page.borrow().as_ref() {
@@ -1382,6 +1599,8 @@ pub(crate) mod tests {
             gpui_view.clone().into_super().into_super().into_super(),
             &data_store,
             notifications,
+            None,
+            None,
         )
         .unwrap();
         let responder: &objc2_app_kit::NSResponder = &gpui_view;
@@ -1627,7 +1846,8 @@ pub(crate) mod tests {
 
         // SAFETY: WebKit 数据存储在主线程创建。
         let data_store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
-        let web = WebView::from_native_view(gpui_view.into_super(), &data_store, None).unwrap();
+        let web = WebView::from_native_view(gpui_view.into_super(), &data_store, None, None, None)
+            .unwrap();
         let native_state = web.native.borrow();
         let native = native_state.as_ref().unwrap();
         native.view.setFrame(frame);
@@ -1716,8 +1936,10 @@ pub(crate) mod tests {
         content.addSubview(&gpui_view);
         window.makeKeyAndOrderFront(None);
         let (old_frame, replacement, old_view, old_store) = objc2::rc::autoreleasepool(|_| {
-            let web =
-                Rc::new(WebView::from_native_view(gpui_view.clone(), &data_store, None).unwrap());
+            let web = Rc::new(
+                WebView::from_native_view(gpui_view.clone(), &data_store, None, None, None)
+                    .unwrap(),
+            );
             let old_frame = web.clone();
             web.show(Bounds::new(
                 gpui_kit::point(px(0.), px(0.)),
@@ -1968,9 +2190,369 @@ pub(crate) mod tests {
         web.toggle_presentation();
         assert!(web.presentation_enabled().is_none());
         assert!(web.browser_url().is_none());
+        assert!(!web.is_off_entry_origin());
+        assert!(!web.return_home());
         assert!(!web.navigate(RECOVERY_TEST_URL, None, RECOVERY_TEST_URL));
         assert!(web.probe_responsive(Duration::ZERO).is_none());
         assert!(web.rebuild(RECOVERY_TEST_URL).is_none());
+    }
+
+    #[test]
+    fn cross_origin_new_window_policy_separates_external_links_from_same_origin_and_popups() {
+        let entry = Url::parse("https://gemini.google.com/agent").unwrap();
+        let current_entry = Url::parse("https://gemini.google.com/app/123").unwrap();
+        let current_auth = Url::parse("https://accounts.google.com/signin").unwrap();
+        let external = Url::parse("https://mail.qq.com/confirm").unwrap();
+        let same_entry = Url::parse("https://gemini.google.com/settings").unwrap();
+        let same_auth = Url::parse("https://accounts.google.com/help").unwrap();
+        let mailto = Url::parse("mailto:test@example.com").unwrap();
+
+        assert!(should_open_new_window_in_browser(
+            Some(&entry),
+            Some(&current_entry),
+            &external,
+            WKNavigationType::LinkActivated,
+        ));
+        assert!(!should_open_new_window_in_browser(
+            Some(&entry),
+            Some(&current_entry),
+            &same_entry,
+            WKNavigationType::LinkActivated,
+        ));
+        assert!(!should_open_new_window_in_browser(
+            Some(&entry),
+            Some(&current_auth),
+            &same_auth,
+            WKNavigationType::LinkActivated,
+        ));
+        assert!(!should_open_new_window_in_browser(
+            Some(&entry),
+            Some(&current_entry),
+            &external,
+            WKNavigationType::Other,
+        ));
+        assert!(!should_open_new_window_in_browser(
+            Some(&entry),
+            Some(&current_entry),
+            &mailto,
+            WKNavigationType::LinkActivated,
+        ));
+    }
+
+    #[test]
+    fn close_bridge_script_only_posts_on_cross_origin_pages() {
+        let origin = Url::parse("https://gemini.google.com/agent")
+            .unwrap()
+            .origin();
+        let script = build_close_bridge_script(&origin);
+        let source = format!(
+            r#"
+            function visit(origin) {{
+                const location = {{origin}};
+                const posts = [];
+                let nativeClosed = 0;
+                const window = {{
+                    close() {{ nativeClosed += 1; }},
+                    webkit: {{messageHandlers: {{tetherClose: {{
+                        postMessage: (value) => posts.push(value),
+                    }}}}}},
+                }};
+                const globalThis = {{}};
+                {script}
+                window.close();
+                return {{posts, nativeClosed}};
+            }}
+            const sameOrigin = visit("https://gemini.google.com");
+            const crossOrigin = visit("https://mail.qq.com");
+            ({{toString: () => JSON.stringify({{sameOrigin, crossOrigin}})}})
+            "#
+        );
+        let result = evaluate_test_script(&NSString::from_str(&source));
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "sameOrigin": {"posts": [], "nativeClosed": 1},
+                "crossOrigin": {"posts": ["close"], "nativeClosed": 1},
+            })
+        );
+    }
+
+    struct TestHttpServer {
+        base: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for TestHttpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn serve_multi_request_fixture(routes: Vec<(&'static str, String)>) -> TestHttpServer {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::{Ipv4Addr, TcpListener},
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            },
+        };
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("监听多请求测试页面");
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let routes = Arc::new(routes);
+        let handle = std::thread::spawn(move || {
+            while !server_stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let routes = routes.clone();
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut reader = BufReader::new(&stream);
+                            let mut first = String::new();
+                            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let path = first.split_whitespace().nth(1).unwrap_or("/");
+                            let mut line = String::new();
+                            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                                if line == "\r\n" || line == "\n" {
+                                    break;
+                                }
+                                line.clear();
+                            }
+                            let mut stream = stream;
+                            if let Some((_, body)) = routes.iter().find(|(route, _)| *route == path)
+                            {
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                            } else {
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                            }
+                        });
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        TestHttpServer {
+            base,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
+    pub(crate) fn webview_routes_external_target_blank_and_recovers_on_close() {
+        let ext_server = serve_multi_request_fixture(vec![(
+            "/confirm",
+            r#"<!doctype html><title>mail-confirm</title><button id="close" onclick="window.close()">关闭</button>"#
+                .into(),
+        )]);
+        let ext_url = format!("{}/confirm", ext_server.base);
+        let entry_html = format!(
+            r#"<!doctype html><title>bot-home</title>
+               <a id="ext" target="_blank" href="{ext_url}">外链</a>
+               <a id="inframe" href="{ext_url}">同页跳转</a>"#
+        );
+        let home_server = serve_multi_request_fixture(vec![("/agent", entry_html)]);
+        let home_url = format!("{}/agent", home_server.base);
+
+        let opened = Rc::new(RefCell::new(Vec::<String>::new()));
+        let opened_capture = opened.clone();
+        let mtm = MainThreadMarker::new().expect("AppKit 测试必须在主线程运行");
+        let window = native_test_window(mtm);
+        let content = window.contentView().unwrap();
+        let frame = content.bounds();
+        let (gpui_view, data_store) = unsafe {
+            let view: Retained<MockGpuiView> = msg_send![
+                super(MockGpuiView::alloc(mtm).set_ivars(Cell::new(0))),
+                initWithFrame: frame
+            ];
+            (
+                view.into_super().into_super().into_super(),
+                WKWebsiteDataStore::nonPersistentDataStore(mtm),
+            )
+        };
+        content.addSubview(&gpui_view);
+        let web = WebView::from_native_view(
+            gpui_view,
+            &data_store,
+            None,
+            None,
+            Some(Rc::new(move |url: &str| {
+                opened_capture.borrow_mut().push(url.to_owned());
+            })),
+        )
+        .unwrap();
+        web.show(Bounds::new(
+            gpui_kit::point(px(0.), px(0.)),
+            gpui_kit::size(px(frame.size.width as f32), px(frame.size.height as f32)),
+        ));
+        assert!(web.navigate(&home_url, None, &home_url));
+        let native = web.native.borrow();
+        let view = &native.as_ref().unwrap().view;
+        wait_for_webview_title(view, "bot-home");
+        assert!(!web.is_off_entry_origin());
+
+        // 点击跨源 target="_blank" 外链：交由外部浏览器，不劫持当前 Bot 网页。
+        evaluate_editor_script(view, "document.getElementById('ext').click(); 'clicked'");
+        wait_on_main_run_loop("捕获跨源外链打开浏览器", || {
+            (!opened.borrow().is_empty()).then_some(())
+        });
+        assert_eq!(opened.borrow().as_slice(), &[ext_url.as_str()]);
+        assert!(!web.is_off_entry_origin());
+        assert_eq!(evaluate_editor_script(view, "document.title"), "bot-home");
+
+        // 若因同页跳转进入跨源页面，点击页面的 window.close() 应自动返回。
+        evaluate_editor_script(view, "document.getElementById('inframe').click(); 'nav'");
+        wait_for_webview_title(view, "mail-confirm");
+        assert!(web.is_off_entry_origin());
+        evaluate_editor_script(view, "document.getElementById('close').click(); 'closing'");
+        wait_for_webview_title(view, "bot-home");
+        assert!(!web.is_off_entry_origin());
+
+        // 再次进入跨源页面并调用 return_home()，应直接回到入口地址。
+        evaluate_editor_script(view, "document.getElementById('inframe').click(); 'nav2'");
+        wait_for_webview_title(view, "mail-confirm");
+        assert!(web.is_off_entry_origin());
+        assert!(web.return_home());
+        wait_for_webview_title(view, "bot-home");
+        assert!(!web.is_off_entry_origin());
+
+        window.close();
+        drop(home_server);
+        drop(ext_server);
+    }
+
+    #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
+    pub(crate) fn hidden_webview_notifies_for_gemini_agent_proactive_bubbles() {
+        use gpui_kit::base::async_util::unbounded;
+        use std::sync::Arc;
+        use tether_bots::{BotAdapter, GeminiBotAdapter, MemorySecretStore};
+        use tether_core::{SqliteStore, TetherRuntime};
+
+        const PAGE: &str = r#"<!doctype html><title>gemini-ready</title>
+            <main class="chat-app">
+                <aside><div aria-busy="true">侧栏加载中</div></aside>
+                <div role="log" data-testid="vega-turn-list">
+                    <div data-test-id="user-query"><div data-testid="vega-user-bubble">首屏用户消息</div></div>
+                    <div data-test-id="model-response" data-testid="vega-assistant-turn-stack" data-turn-status="settled">
+                        <div data-testid="vega-bubble-action-row">
+                            <div data-testid="vega-response-bubble"><div aria-busy="false">首屏历史回复</div></div>
+                            <div data-testid="vega-bubble-action-slot"><button>reply</button><button>more_horiz</button></div>
+                        </div>
+                    </div>
+                </div>
+            </main>
+            <script>
+                function appendUser(text) {
+                    const wrap = document.createElement('div');
+                    wrap.setAttribute('data-test-id', 'user-query');
+                    const bubble = document.createElement('div');
+                    bubble.setAttribute('data-testid', 'vega-user-bubble');
+                    bubble.textContent = text;
+                    wrap.append(bubble);
+                    document.querySelector('[data-testid="vega-turn-list"]').append(wrap);
+                    return text;
+                }
+                function appendProactive(text) {
+                    const stack = document.createElement('div');
+                    stack.setAttribute('data-test-id', 'model-response');
+                    stack.setAttribute('data-testid', 'vega-assistant-turn-stack');
+                    stack.setAttribute('data-turn-origin', 'proactive');
+                    stack.setAttribute('data-turn-status', 'settled');
+                    const row = document.createElement('div');
+                    row.setAttribute('data-testid', 'vega-bubble-action-row');
+                    const bubble = document.createElement('div');
+                    bubble.setAttribute('data-testid', 'vega-response-bubble');
+                    const content = document.createElement('div');
+                    content.setAttribute('aria-busy', 'false');
+                    content.textContent = text;
+                    bubble.append(content);
+                    const actions = document.createElement('div');
+                    actions.setAttribute('data-testid', 'vega-bubble-action-slot');
+                    actions.innerHTML = '<button>reply</button><button>more_horiz</button>';
+                    row.append(bubble, actions);
+                    stack.append(row);
+                    document.querySelector('[data-testid="vega-turn-list"]').append(stack);
+                    return text;
+                }
+            </script>"#;
+
+        let runtime =
+            Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+        let rule = GeminiBotAdapter::new(runtime, Arc::new(MemorySecretStore::default()))
+            .descriptor()
+            .web_notification
+            .clone();
+        assert!(rule.is_some());
+
+        let (url, server) = serve_webview_fixture("/agent", PAGE);
+        let (send, receive) = unbounded();
+        let (window, _gpui_view, web) = mock_gpui_webview(
+            Some(WebNotifications {
+                bot_id: "gemini".into(),
+                rule,
+                send,
+                page: RefCell::new(None),
+            }),
+            false,
+        );
+        window.makeKeyAndOrderFront(None);
+        assert!(web.navigate(&url, None, &url));
+        let native = web.native.borrow();
+        let view = &*native.as_ref().unwrap().view;
+        wait_for_webview_title(view, "gemini-ready");
+        server.join().unwrap();
+
+        let assert_quiet_for = |duration| {
+            let deadline = Instant::now() + duration;
+            wait_on_main_run_loop("Gemini 隐藏网页保持静默", || {
+                assert!(
+                    matches!(receive.try_recv(), Err(error) if error.is_empty()),
+                    "首屏历史和用户消息不应触发通知"
+                );
+                (Instant::now() >= deadline).then_some(())
+            });
+        };
+        assert_quiet_for(Duration::from_millis(3200));
+        assert_eq!(evaluate_editor_script(view, "appendUser('新的用户提问')"), "新的用户提问");
+        assert_quiet_for(Duration::from_millis(1800));
+        assert_eq!(
+            evaluate_editor_script(view, "appendProactive('Gmail 未读邮件已处理完成')"),
+            "Gmail 未读邮件已处理完成"
+        );
+        let mut next_probe = Instant::now() + Duration::from_secs(2);
+        let event = wait_on_main_run_loop("Gemini Agent 主动消息通知", || {
+            let event = receive.try_recv().ok();
+            if event.is_none() && Instant::now() >= next_probe {
+                evaluate_editor_script(view, "document.readyState");
+                next_probe = Instant::now() + Duration::from_secs(2);
+            }
+            event
+        });
+        assert_eq!(event.bot_id, "gemini");
+        assert_eq!(event.title, None);
+        assert_eq!(event.body.as_deref(), Some("Gmail 未读邮件已处理完成"));
+        window.close();
     }
 
     const PREVIEW_RULE: BotWebPresentation = BotWebPresentation {

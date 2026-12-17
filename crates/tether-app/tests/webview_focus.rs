@@ -73,6 +73,14 @@ fn main() {
                 hidden_webview_notifies_only_for_new_incoming_im_bubbles,
             ),
             (
+                "hidden_webview_notifies_for_gemini_agent_proactive_bubbles",
+                webview::tests::hidden_webview_notifies_for_gemini_agent_proactive_bubbles,
+            ),
+            (
+                "webview_routes_external_target_blank_and_recovers_on_close",
+                webview::tests::webview_routes_external_target_blank_and_recovers_on_close,
+            ),
+            (
                 "presentation_script_collapses_and_restores_the_dot_shell",
                 webview::tests::presentation_script_collapses_and_restores_the_dot_shell,
             ),

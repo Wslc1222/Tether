@@ -85,6 +85,7 @@ declare_icons!(
         Info,
         FolderPlus,
         Folders,
+        House,
         Image,
         LocateFixed,
         LockKeyhole,

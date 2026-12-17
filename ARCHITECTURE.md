@@ -102,7 +102,7 @@ Gemini 的反代需要将 `/mcp`、`/.well-known/*` 和 `/oauth/*` 转发至同�
 
 ### 2.5 桌面宿主原生扩展（`tether-app`）
 
-**Bot 网页。** 宿主按 `bot_id` 懒加载原生 `WKWebView`，使用 WebKit 默认网站数据存储。切换 Bot 或离开页面时隐藏并保留已加载实例。网页持有焦点时，`performKeyEquivalent:` 护栏将按键留给 WebKit 原生编辑，方向键可正常移动光标。离开网页时恢复 GPUI 的 AppKit 第一响应者，以便输入框继续接收 IME 输入。
+**Bot 网页。** 宿主按 `bot_id` 懒加载原生 `WKWebView`，使用 WebKit 默认网站数据存储。切换 Bot 或离开页面时隐藏并保留已加载实例。网页持有焦点时，`performKeyEquivalent:` 护栏将按键留给 WebKit 原生编辑，方向键可正常移动光标。离开网页时恢复 GPUI 的 AppKit 第一响应者，以便输入框继续接收 IME 输入。跨源新标签链接点击交由系统浏览器打开，避免劫持当前 Bot 网页；若已进入跨源页面，支持 `window.close()` 返回上一页或入口页，并在工具栏和菜单提供「回到入口」。Bot 切换按钮仅在桥接非断开时显示状态点，提示文案明确区分 MCP 桥接状态与网页登录态。
 
 **插件网页。** 桌面对接使用单一复用的原生 `WKWebView`，同一时间只激活一个插件。`tether-plugin://` 解析到当前插件根目录，静态资源须留在目录内。同插件通过标签、导航或右栏入口切换网页时，先确定目标槽位再同步原生挂载，保留页面和授权。子进程还可申请 `/_file/<token>` 临时只读文件流，工作区及近期文件授权在插件宿主校验，桌面维护每插件的句柄和 Range 分片，Quick Look 共用路径边界。PDF 由 CoreGraphics 在后台从已授权描述符按页绘制为 PNG，HTML 使用独立沙箱。严格的本地 CSP 限制资源加载，页面桥接仅接受活跃插件的本地主框架。离开所有可见槽位时停发 WebView 事件，闲置后回收实例。WebContent 终止时仅重建插件 WebView，插件子进程、主程序及运行中的 CLI 会话继续运行。
 
@@ -155,4 +155,4 @@ Gemini 的反代需要将 `/mcp`、`/.well-known/*` 和 `/oauth/*` 转发至同�
 - 插件界面与 Python 子进程测试使用本机合成会话、用量和额度数据。账号额度未纳入真实 CLI 账号端到端验证。
 - **OpenAI Dot** 的本机与合成测试通过，另已使用真实账号验证云端桥接、Bot 网页和 IM 新消息气泡触发 macOS 系统通知。
 - **Grok Bot** 已完成本机回环与合成测试，真实 Grok 账号的云端端到端验证待完成。
-- **Gemini Agent** 的本机 HTTP 回环与合成隧道测试通过，覆盖服务发现、动态与静态客户端、长 `state`、PKCE、令牌轮换、内存凭据存储重建适配器后的授权恢复、凭据清除和进程清理。真实 Gemini 账号、公网反代、macOS Keychain 持久化及真实网页交互仍待端到端验证。
+- **Gemini Agent** 的本机 HTTP 回环与合成隧道测试通过，覆盖服务发现、动态与静态客户端、长 `state`、PKCE、令牌轮换、内存凭据存储重建适配器后的授权恢复、凭据清除和进程清理；另已按实测的 `/agent` DOM 结构更新通知选择器（`vega-turn-list` / `vega-response-bubble` / `user-query`）并通过真实 WebKit 回归验证。真实 Gemini 账号、公网反代、macOS Keychain 持久化及云端 MCP 端到端链路仍待验证。

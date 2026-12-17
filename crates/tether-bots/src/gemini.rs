@@ -52,16 +52,29 @@ static GEMINI: LazyLock<BotDescriptor> = LazyLock::new(|| BotDescriptor {
         busy_selectors: Cow::Borrowed(&[
             Cow::Borrowed("button[aria-label*='Stop' i]"),
             Cow::Borrowed("button[aria-label*='停止']"),
-            Cow::Borrowed("[aria-busy='true']"),
+            Cow::Borrowed("[data-testid='vega-turn-list'] [aria-busy='true']"),
+            Cow::Borrowed("[data-testid='vega-response-bubble'] [aria-busy='true']"),
+            Cow::Borrowed("infinite-scroller.chat-history [aria-busy='true']"),
         ]),
         latest_message_selectors: Cow::Borrowed(&[
+            Cow::Borrowed("[data-testid='vega-response-bubble']"),
+            Cow::Borrowed("[data-test-id='model-response']"),
             Cow::Borrowed("model-response message-content"),
             Cow::Borrowed("model-response"),
         ]),
-        incoming_message_selectors: Cow::Borrowed(&[Cow::Borrowed("model-response")]),
-        outgoing_message_selectors: Cow::Borrowed(&[Cow::Borrowed("user-query")]),
+        incoming_message_selectors: Cow::Borrowed(&[
+            Cow::Borrowed("[data-testid='vega-response-bubble']"),
+            Cow::Borrowed("model-response"),
+        ]),
+        outgoing_message_selectors: Cow::Borrowed(&[
+            Cow::Borrowed("[data-test-id='user-query']"),
+            Cow::Borrowed("[data-testid='vega-user-bubble']"),
+            Cow::Borrowed("user-query"),
+        ]),
         message_container_selectors: Cow::Borrowed(&[
+            Cow::Borrowed("[data-testid='vega-turn-list']"),
             Cow::Borrowed("infinite-scroller.chat-history"),
+            Cow::Borrowed("main [role='log']"),
             Cow::Borrowed("main.chat-app"),
             Cow::Borrowed("main"),
         ]),

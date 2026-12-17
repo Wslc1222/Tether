@@ -272,6 +272,14 @@ impl TetherWindow {
         }
     }
 
+    pub(super) fn select_bridge_bot(&mut self, id: &str, window: &Window, cx: &mut Context<Self>) {
+        if self.bridge.cards.iter().any(|card| card.descriptor.id == id) {
+            self.bridge.selected = Some(id.to_owned());
+            self.bridge.advanced = false;
+            self.ensure_bridge_loaded(window, cx);
+        }
+    }
+
     fn load_bridge_form(&mut self, id: &str, window: &Window, cx: &mut Context<Self>) {
         let manager = self
             .bridge
