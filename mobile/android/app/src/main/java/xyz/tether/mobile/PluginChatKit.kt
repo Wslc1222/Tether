@@ -145,8 +145,7 @@ internal fun PluginUi.Message(n: JsonObject) {
     val tint = tone(if (style == "danger" || style == "warning") style else cardTone)
     val shape = RoundedCornerShape(14.dp)
     val bg = when {
-        style == "danger" || style == "warning" -> tint.copy(alpha = .12f)
-        cardTone.isNotBlank() -> tint.copy(alpha = if (palette.dark) .12f else .06f)
+        style == "danger" || style == "warning" || cardTone.isNotBlank() -> palette.softBackground(tint)
         user -> palette.accentSoft
         else -> Color.Transparent
     }
@@ -189,7 +188,7 @@ internal fun PluginUi.Message(n: JsonObject) {
                     }
                     if (expanded) g.nodes("items").forEach { item ->
                         Text(item.str("text",item.str("tool_name")+" "+item.str("summary")),
-                            color = if (item.flag("ok",true)) palette.textSecondary else palette.statusErr)
+                            color = if (item.flag("ok",true)) palette.textSecondary else palette.errorText)
                     }
                 }
                 val content = n.str("content")

@@ -16,6 +16,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.LocalTextSelectionColors
 import androidx.compose.foundation.text.selection.TextSelectionColors
+import androidx.compose.material3.Badge
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Text
@@ -37,36 +40,64 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 @Immutable
 internal class TetherColors(val dark: Boolean) {
     private fun color(light: Long, night: Long) = Color((if (dark) night else light) or 0xFF000000)
-    val canvasBg = color(0xFFFFFF, 0x16171B)
-    val railBg = color(0xEDF0F3, 0x1C1D22)
-    val sidebarBg = color(0xF4F5F7, 0x202126)
-    val surfaceBg = color(0xFFFFFF, 0x21232A)
-    val insetBg = color(0xEDF0F3, 0x292C34)
-    val hairline = color(0xE3E6EC, 0x2D3038)
-    val controlBorder = color(0xD4DAE5, 0x3A3E49)
-    val textPrimary = color(0x212631, 0xECEEF3)
-    val textBody = color(0x212631, 0xE4E7EE)
-    val textSecondary = color(0x5D687A, 0x9EA6B5)
-    val accent = color(0x4A5DB5, 0xA3AFF2)
-    val accentSoft = color(0xE8ECFA, 0x262A3D)
-    val accentFg = color(0xFFFFFF, 0x16171B)
+    val canvasBg = color(0xFAF9F7, 0x161614)
+    val railBg = color(0xF1F1EE, 0x191916)
+    val sidebarBg = color(0xF5F5F3, 0x1C1C19)
+    val surfaceBg = color(0xFFFFFF, 0x22221F)
+    val insetBg = color(0xF3F2EE, 0x2A2A26)
+    val hairline = color(0xE5E5E0, 0x2F2F2A)
+    val controlBorder = color(0xD4D4CE, 0x3E3E38)
+    val textPrimary = color(0x1A1A19, 0xF0EFEA)
+    val textBody = color(0x242422, 0xE3E3E0)
+    val textSecondary = color(0x63635E, 0xA3A39B)
+    val textMuted = color(0x6E6E68, 0x93938B)
+    val accent = color(0x235A96, 0x7CA8DA)
+    val accentSoft = color(0xEAF1F9, 0x1F2D3E)
+    val accentFg = color(0xFFFFFF, 0x11161D)
     val info = color(0x006B83, 0x72D1E8)
-    val statusOk = color(0x24734C, 0x7AC8A0)
-    val statusWarn = color(0xD48806, 0xF5B942)
-    val pendingBadgeForeground = color(0x212631, 0x16171B)
-    val statusErr = color(0xE5484D, 0xFF5C5C)
-    val codeText = color(0x1B7A54, 0x7AD1A8)
-    val codeBg = color(0xEFF5F2, 0x1D2226)
+    val statusOk = color(0x24734C, 0x6EC295)
+    val okSoft = color(0xEBF5EF, 0x182C22)
+    val warnSoft = color(0xFBF3EA, 0x2E2417)
+    val warnText = color(0x8A561D, 0xE8B26B)
+    val statusWarn = warnText
+    val pendingBadgeBg = statusWarn
+    val pendingBadgeForeground = accentFg
+    val statusErr = color(0xC83E3B, 0xF07874)
+    val errorSoft = color(0xFCEEEA, 0x341D1C)
+    val errorText = color(0x9E2624, 0xF5A3A0)
+    val onError = color(0xFFFFFF, 0x161614)
+    val codeText = color(0x375D49, 0x9DBEAB)
+    val codeBg = insetBg
     val runnerCodex = color(0x694BE0, 0xA48BFF)
     val runnerAgy = color(0x0284C7, 0x38BDF8)
-    val botAccent = color(0xD4790A, 0xF5AE52)
-    val markdownLink = color(0x3B5BDB, 0x8FA8FF)
+    val botAccent = warnText
+    val markdownLink = accent
+
+    // 用固定色对保证标签在嵌套面板内也有足够对比度。
+    fun softBackground(foreground: Color): Color = when (foreground) {
+        statusOk -> okSoft
+        warnText -> warnSoft
+        errorText, statusErr -> errorSoft
+        accent, info -> accentSoft
+        else -> insetBg
+    }
+
+    fun runnerColor(runnerId: String, brand: RunnerBrand? = null): Color {
+        val rgb = if (dark) brand?.accentDark else brand?.accentLight
+        if (rgb != null && rgb in 0..0xFFFFFFL) return Color(0xFF000000 or rgb)
+        return when (runnerId.lowercase()) {
+            "codex" -> runnerCodex
+            "agy", "antigravity" -> runnerAgy
+            else -> textSecondary
+        }
+    }
 }
 
 internal enum class Appearance(val label: String) {
@@ -81,23 +112,23 @@ internal val TetherPalette: TetherColors
     @Composable get() = LocalTetherPalette.current
 
 private val typography = Typography(
-    headlineSmall = TextStyle(fontSize = 25.sp, lineHeight = 32.sp, fontWeight = FontWeight.SemiBold),
-    titleLarge = TextStyle(fontSize = 21.sp, lineHeight = 28.sp, fontWeight = FontWeight.SemiBold),
-    titleMedium = TextStyle(fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold),
+    headlineSmall = TextStyle(fontSize = 24.sp, lineHeight = 32.sp, fontWeight = FontWeight.SemiBold),
+    titleLarge = TextStyle(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.SemiBold),
+    titleMedium = TextStyle(fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold),
     titleSmall = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold),
     bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 24.sp),
-    bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 21.sp),
-    bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 18.sp),
+    bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 20.sp),
+    bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 16.sp),
     labelLarge = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium),
     labelMedium = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium),
     labelSmall = TextStyle(fontSize = 11.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium),
 )
 private val shapes = Shapes(
-    extraSmall = RoundedCornerShape(6.dp),
+    extraSmall = RoundedCornerShape(4.dp),
     small = RoundedCornerShape(8.dp),
     medium = RoundedCornerShape(12.dp),
-    large = RoundedCornerShape(14.dp),
-    extraLarge = RoundedCornerShape(22.dp),
+    large = RoundedCornerShape(16.dp),
+    extraLarge = RoundedCornerShape(24.dp),
 )
 
 @Composable
@@ -111,12 +142,12 @@ internal fun TetherTheme(appearance: Appearance, content: @Composable () -> Unit
     val base = if (dark) darkColorScheme() else lightColorScheme()
     val colorScheme = base.copy(
         primary = palette.accent, onPrimary = palette.accentFg,
-        primaryContainer = palette.accent.copy(alpha = 0.15f), onPrimaryContainer = palette.textPrimary,
+        primaryContainer = palette.accentSoft, onPrimaryContainer = palette.accent,
         inversePrimary = if (dark) lightPalette.accent else darkPalette.accent,
         secondary = palette.accent, onSecondary = palette.accentFg,
-        secondaryContainer = palette.insetBg, onSecondaryContainer = palette.textPrimary,
+        secondaryContainer = palette.accentSoft, onSecondaryContainer = palette.accent,
         tertiary = palette.botAccent, onTertiary = palette.accentFg,
-        tertiaryContainer = palette.insetBg, onTertiaryContainer = palette.textPrimary,
+        tertiaryContainer = palette.warnSoft, onTertiaryContainer = palette.warnText,
         background = palette.canvasBg, onBackground = palette.textPrimary,
         surface = palette.surfaceBg, onSurface = palette.textPrimary,
         surfaceVariant = palette.insetBg, onSurfaceVariant = palette.textSecondary,
@@ -127,8 +158,8 @@ internal fun TetherTheme(appearance: Appearance, content: @Composable () -> Unit
         inverseSurface = if (dark) lightPalette.surfaceBg else darkPalette.surfaceBg,
         inverseOnSurface = if (dark) lightPalette.textPrimary else darkPalette.textPrimary,
         outline = palette.controlBorder, outlineVariant = palette.hairline,
-        error = palette.statusErr, onError = Color.White,
-        errorContainer = palette.statusErr.copy(alpha = 0.13f), onErrorContainer = palette.textPrimary,
+        error = palette.statusErr, onError = palette.onError,
+        errorContainer = palette.errorSoft, onErrorContainer = palette.errorText,
     )
     CompositionLocalProvider(
         LocalTetherPalette provides palette,
@@ -139,10 +170,59 @@ internal fun TetherTheme(appearance: Appearance, content: @Composable () -> Unit
 }
 
 @Composable
-internal fun RunnerColor(runnerId: String): Color = when (runnerId.lowercase()) {
-    "codex" -> TetherPalette.runnerCodex
-    "agy", "antigravity" -> TetherPalette.runnerAgy
-    else -> TetherPalette.textSecondary
+internal fun RunnerColor(runnerId: String): Color = TetherPalette.runnerColor(runnerId)
+
+@Composable
+internal fun RunnerColor(runner: RunnerInfo): Color = TetherPalette.runnerColor(runner.id, runner.brand)
+
+// 内置轮廓取自 tether-core 的 24 × 24 RunnerBrand。其他执行器使用通用终端轮廓。
+private val codexGlyph by lazy {
+    outlineVector("Codex", "M 16.06 4.97 A 4.45 4.45 0 0 1 20.11 12.00 A 4.45 4.45 0 0 1 16.06 19.03 A 4.45 4.45 0 0 1 7.94 19.03 A 4.45 4.45 0 0 1 3.89 12.00 A 4.45 4.45 0 0 1 7.94 4.97 A 4.45 4.45 0 0 1 16.06 4.97 ZM8.4 9.2 11.1 12l-2.7 2.8M12.9 14.8h3.1")
+}
+private val agyGlyph by lazy {
+    outlineVector("Antigravity", "M12 3.3c2.4 0 3.9 2.9 5.1 7.4 1 3.6 2.1 6.3 3.6 7.9.8.8.2 1.9-.9 1.8-2.2-.2-4.3-2.1-5.8-4.9-.8-1.5-1.4-2.4-2-2.4s-1.2.9-2 2.4c-1.5 2.8-3.6 4.7-5.8 4.9-1.1.1-1.7-1-.9-1.8 1.5-1.6 2.6-4.3 3.6-7.9C8.1 6.2 9.6 3.3 12 3.3z")
+}
+
+@Composable
+internal fun RunnerGlyph(runner: RunnerInfo, modifier: Modifier = Modifier) {
+    RunnerGlyph(runner.id, modifier, RunnerColor(runner))
+}
+
+@Composable
+internal fun RunnerGlyph(runnerId: String, modifier: Modifier = Modifier, tint: Color = RunnerColor(runnerId)) {
+    val glyph = when (runnerId.lowercase()) {
+        "codex" -> codexGlyph
+        "agy", "antigravity" -> agyGlyph
+        else -> pluginVector("square-terminal")
+    }
+    Icon(glyph, contentDescription = null, modifier.size(20.dp), tint)
+}
+
+@Composable
+internal fun TouchIconButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    IconButton(onClick = onClick, modifier = modifier.size(48.dp), enabled = enabled, content = content)
+}
+
+@Composable
+internal fun PendingBadge(count: Int) {
+    if (count <= 0) return
+    Badge(containerColor = TetherPalette.pendingBadgeBg, contentColor = TetherPalette.pendingBadgeForeground) {
+        Text(if (count > 99) "99+" else count.toString())
+    }
+}
+
+@Composable
+internal fun SourceTag(label: String, modifier: Modifier = Modifier) {
+    Text(
+        label, modifier.background(TetherPalette.warnSoft, CircleShape).padding(horizontal = 8.dp, vertical = 3.dp),
+        color = TetherPalette.botAccent, style = MaterialTheme.typography.labelMedium,
+        maxLines = 1, overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable
@@ -165,8 +245,14 @@ internal fun StatusDot(color: Color, modifier: Modifier = Modifier) {
 
 @Composable
 internal fun StatusPill(label: String, color: Color, modifier: Modifier = Modifier) {
+    val palette = TetherPalette
+    val foreground = when (color) {
+        palette.statusErr -> palette.errorText
+        palette.statusOk, palette.statusWarn, palette.accent -> color
+        else -> palette.textPrimary
+    }
     Row(
-        modifier.background(color.copy(alpha = if (TetherPalette.dark) 0.12f else 0.09f), CircleShape)
+        modifier.background(palette.softBackground(foreground), CircleShape)
             .padding(horizontal = 8.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -175,7 +261,7 @@ internal fun StatusPill(label: String, color: Color, modifier: Modifier = Modifi
         Text(
             label,
             style = MaterialTheme.typography.labelMedium,
-            color = if (TetherPalette.dark) color else TetherPalette.textPrimary,
+            color = foreground,
             maxLines = 1,
         )
     }

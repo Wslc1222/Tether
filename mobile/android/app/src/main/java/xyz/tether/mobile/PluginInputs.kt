@@ -194,13 +194,14 @@ internal fun PluginUi.PluginButton(n: JsonObject) {
     }.takeIf { !n.flag("icon_only") || hasPluginIcon(it) }.orEmpty()
     val iconOnly = icon.isNotBlank() && (n.flag("icon_only") || n.str("icon").isBlank() || label.isBlank())
     val background = when {
+        !enabled -> palette.insetBg
         primary -> palette.accent
         style == "secondary" -> palette.insetBg
         else -> Color.Transparent
     }
     val foreground = when {
+        !enabled -> palette.textMuted
         primary -> palette.accentFg
-        style == "danger" -> palette.statusErr
         style == "ghost" || style == "secondary" || iconOnly && style.isEmpty() -> palette.textSecondary
         else -> tone(style.ifBlank { "accent" })
     }
@@ -213,17 +214,16 @@ internal fun PluginUi.PluginButton(n: JsonObject) {
     val shape = RoundedCornerShape(if (primary) 10.dp else 8.dp)
     Box {
         Row(
-            bounds.clip(shape).background(if (enabled) background else background.copy(alpha = background.alpha * .48f))
+            bounds.clip(shape).background(background)
                 .clickable(enabled = enabled, role = Role.Button, onClick = action)
                 .heightIn(min = if (small && !primary) 28.dp else size)
                 .padding(horizontal = if (iconOnly) 0.dp else if (small) 6.dp else 10.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val tint = if (enabled || primary) foreground else foreground.copy(alpha = .48f)
-            if (icon.isNotBlank()) PluginIcon(icon, tint, Modifier.size(if (size > 32.dp) 19.dp else 16.dp),
+            if (icon.isNotBlank()) PluginIcon(icon, foreground, Modifier.size(if (size > 32.dp) 19.dp else 16.dp),
                 if (iconOnly) label.ifBlank { n.str("tooltip") } else null)
-            if (!iconOnly) Text(label, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            if (!iconOnly) Text(label, color = foreground, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 style = when (n.str("size")) {
                     "xs" -> MaterialTheme.typography.labelSmall
                     "sm" -> MaterialTheme.typography.labelMedium
@@ -234,7 +234,7 @@ internal fun PluginUi.PluginButton(n: JsonObject) {
             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                 menuItems.forEach { item ->
                     val itemIcon = item.str("icon")
-                    val tint = if (item.str("tone") == "danger") palette.statusErr else palette.textPrimary
+                    val tint = if (item.str("tone") == "danger") palette.errorText else palette.textPrimary
                     DropdownMenuItem(
                         text = { Text(item.str("label"), maxLines = 2, overflow = TextOverflow.Ellipsis) },
                         leadingIcon = if (hasPluginIcon(itemIcon)) {

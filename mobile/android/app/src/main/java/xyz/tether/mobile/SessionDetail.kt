@@ -43,7 +43,6 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -371,11 +370,7 @@ internal fun ConversationHeader(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onMenu) {
-                BadgedBox(badge = {
-                    if (pendingCount > 0) Badge(containerColor = palette.statusWarn, contentColor = palette.pendingBadgeForeground) {
-                        Text(if (pendingCount > 99) "99+" else pendingCount.toString())
-                    }
-                }) {
+                BadgedBox(badge = { PendingBadge(pendingCount) }) {
                     Icon(Icons.Filled.Menu, "工作区抽屉", Modifier.size(22.dp), palette.textPrimary)
                 }
             }

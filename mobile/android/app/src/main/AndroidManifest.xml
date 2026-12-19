@@ -8,6 +8,7 @@
     <application
         android:name=".TetherApplication"
         android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
         android:icon="@drawable/ic_tether"
         android:label="Tether"
         android:theme="@style/Theme.Tether"

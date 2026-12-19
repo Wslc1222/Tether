@@ -172,7 +172,9 @@ private fun SurfaceTitle(plugin: PluginSummary, params: JsonObject?, modifier: M
             style = MaterialTheme.typography.titleMedium, color = palette.textPrimary,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (params != null && params.str("badge").isNotBlank()) {
-            Badge(containerColor = tone(params.str("badge_tone","danger"))) { Text(params.str("badge")) }
+            Badge(containerColor = tone(params.str("badge_tone","danger")), contentColor = TetherPalette.accentFg) {
+                Text(params.str("badge"))
+            }
         }
     }
 }
@@ -399,7 +401,7 @@ internal fun MobilePlugins.StatusItems(plugins: List<PluginSummary>, sessionId: 
             val icon = item.str("icon").takeIf { !tag || hasPluginIcon(it) }.orEmpty()
             val label = item.str("label")
             Row(Modifier.widthIn(max = if (tag) 86.dp else 180.dp)
-                .clip(shape).background(if (active) TetherPalette.accentSoft else color.copy(alpha = .12f))
+                .clip(shape).background(TetherPalette.softBackground(color))
                 .then(if (active) Modifier.border(1.dp, color.copy(alpha = .65f), shape) else Modifier)
                 .semantics {
                     contentDescription = item.str("tooltip",label)

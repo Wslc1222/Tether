@@ -100,14 +100,14 @@ internal fun PluginUi.DiffEditor(n: JsonObject) {
                     items(lines) { line ->
                         val tint = when(line.sign) {
                             '+' -> TetherPalette.statusOk
-                            '-' -> TetherPalette.statusErr
+                            '-' -> TetherPalette.errorText
                             else -> TetherPalette.textBody
                         }
                         Row(Modifier.fillMaxWidth()) {
                             repeat(if (split) 2 else 1) { side ->
                                 val visible = !split || line.sign == ' ' || (line.sign == '-') == (side == 0)
                                 val scroll = if (side == 0) left else right
-                                Box(Modifier.weight(1f).background(if (line.sign == ' ' || !visible) Color.Transparent else tint.copy(alpha=.13f))) {
+                                Box(Modifier.weight(1f).background(if (line.sign == ' ' || !visible) Color.Transparent else TetherPalette.softBackground(tint))) {
                                     if (visible) Text("${line.sign} ${line.text}",
                                         if (wrap) Modifier else Modifier.pluginHorizontalScroll(scroll),
                                         color = tint,style = MaterialTheme.typography.bodySmall,fontFamily = FontFamily.Monospace)

@@ -2,8 +2,8 @@
 <resources>
     <style name="Theme.Tether" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:windowActionModeOverlay">true</item>
-        <item name="android:colorAccent">#A3AFF2</item>
+        <item name="android:colorAccent">#7CA8DA</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowBackground">#16171B</item>
+        <item name="android:windowBackground">#161614</item>
     </style>
 </resources>

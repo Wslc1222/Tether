@@ -170,7 +170,7 @@ internal fun NewSessionHome(
                                         }.heightIn(min = 36.dp).padding(horizontal = 7.dp),
                                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
-                                    StatusDot(RunnerColor(option.id))
+                                    StatusDot(RunnerColor(option))
                                     Text(option.displayName, style = MaterialTheme.typography.labelSmall,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }

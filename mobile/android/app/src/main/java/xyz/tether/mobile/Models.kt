@@ -71,6 +71,13 @@ data class WorkspaceGroup(val id: String, val name: String, @SerialName("sort_or
 data class ServiceTier(val id: String, val label: String)
 
 @Serializable
+data class RunnerBrand(
+    @SerialName("icon_svg") val iconSvg: String? = null,
+    @SerialName("accent_light") val accentLight: Long? = null,
+    @SerialName("accent_dark") val accentDark: Long? = null,
+)
+
+@Serializable
 data class RunnerInfo(
     val id: String,
     @SerialName("display_name") val displayName: String,
@@ -85,6 +92,7 @@ data class RunnerInfo(
     @SerialName("model_thinking_levels") val modelThinkingLevels: Map<String, List<String>> = emptyMap(),
     @SerialName("supports_images") val supportsImages: Boolean = false,
     @SerialName("supports_steer") val supportsSteer: Boolean = false,
+    val brand: RunnerBrand? = null,
 ) {
     fun thinkingLevelsFor(model: String?): List<String> = modelThinkingLevels[model ?: defaultModel] ?: thinkingLevels
 }

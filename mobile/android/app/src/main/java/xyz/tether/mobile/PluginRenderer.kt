@@ -30,7 +30,7 @@ internal fun tone(name: String) = with(TetherPalette) {
     when(name) {
         "success" -> statusOk
         "warning" -> statusWarn
-        "danger","error" -> statusErr
+        "danger","error" -> errorText
         "bot", "brain" -> botAccent
         "accent","primary" -> accent
         "info" -> info
@@ -157,7 +157,7 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
                     else -> MaterialTheme.typography.bodyMedium
                 })
             "badge","kbd" -> Row(
-                Modifier.background(color.copy(alpha=.12f),RoundedCornerShape(6.dp)).padding(5.dp,2.dp),
+                Modifier.background(palette.softBackground(color),RoundedCornerShape(6.dp)).padding(5.dp,2.dp),
                 horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (icon.isNotBlank()) PluginIcon(icon, color, Modifier.size(13.dp))
@@ -174,7 +174,7 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
                 }
                 val shape = RoundedCornerShape(50)
                 Box(Modifier.size(size.dp).background(palette.surfaceBg, shape)
-                    .background(color.copy(alpha=.15f),shape).border(1.dp, palette.surfaceBg, shape),
+                    .background(palette.softBackground(color),shape).border(1.dp, palette.surfaceBg, shape),
                     contentAlignment = Alignment.Center) {
                     if (icon.isNotBlank()) PluginIcon(icon, color, Modifier.size((size * .7f).dp))
                     else Text(n.str("name").take(1), color = color, style = MaterialTheme.typography.labelSmall, maxLines = 1)

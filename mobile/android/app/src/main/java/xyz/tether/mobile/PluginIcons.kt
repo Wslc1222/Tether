@@ -19,14 +19,15 @@ private const val file = "M14 2H6Q4 2 4 4V20Q4 22 6 22H18Q20 22 20 20V8L14 2V8H2
 private const val folder = "M2 18V6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18Z"
 private const val message = "M3 21V5Q3 3 5 3H19Q21 3 21 5V15Q21 17 19 17H8Z"
 
+internal fun outlineVector(name: String, path: String): ImageVector =
+    ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).addPath(
+        pathData = addPathNodes(path), stroke = SolidColor(Color.Black),
+        strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round,
+    ).build()
+
 private val pluginIcons = buildMap<String, Lazy<ImageVector>> {
     fun register(name: String, path: String, vararg aliases: String) {
-        val vector = lazy {
-            ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).addPath(
-                pathData = addPathNodes(path), stroke = SolidColor(Color.Black),
-                strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round,
-            ).build()
-        }
+        val vector = lazy { outlineVector(name, path) }
         put(name, vector)
         aliases.forEach { put(it, vector) }
     }
@@ -38,6 +39,8 @@ private val pluginIcons = buildMap<String, Lazy<ImageVector>> {
     register("square-kanban", panel + "M8 7V15M12 7V11M16 7V17", "list-checks")
     register("gauge", "M4 18A10 10 0 1 1 20 18ZM11 14L16 9", "activity")
     register("messages-square", "M2 16V5Q2 3 4 3H14Q16 3 16 5V11Q16 13 14 13H6ZM8 16Q8 18 10 18H18L22 21V10Q22 8 20 8")
+    register("house", "M3 10L12 3L21 10V21H15V14H9V21H3Z")
+    register("paperclip", "M20 11L11 20A6 6 0 0 1 2.5 11.5L11 3A4 4 0 0 1 16.7 8.7L8.2 17.2A2 2 0 0 1 5.4 14.4L14 5.8")
     register("message-square", message)
     register("message-square-code", message + "M10 7L7 10L10 13M14 7L17 10L14 13")
     register("layers", "M12 2L22 7L12 12L2 7ZM2 12L12 17L22 12M2 17L12 22L22 17")
