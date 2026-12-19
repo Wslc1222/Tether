@@ -165,10 +165,7 @@ internal fun AdaptivePageContainer(
 
 // 抽屉允许上下文动作，常驻导航轨只接收 manifest 声明的 rail 入口。
 internal fun railEntries(plugins: List<PluginSummary>): List<Pair<PluginSummary, JsonObject>> =
-    plugins.mapNotNull { plugin ->
-        if (!plugin.enabled) return@mapNotNull null
-        plugin.rail?.let { plugin to it }
-    }
+    plugins.mapNotNull(PluginActions::railEntry)
 
 @Composable
 internal fun TetherNavigationRail(

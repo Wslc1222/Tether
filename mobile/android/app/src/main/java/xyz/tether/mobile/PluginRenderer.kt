@@ -11,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
@@ -24,6 +25,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 
 @Composable
 internal fun tone(name: String) = with(TetherPalette) {
@@ -40,6 +42,8 @@ internal fun tone(name: String) = with(TetherPalette) {
 }
 
 internal class PluginUi(val host: MobilePlugins, val slot: PluginSlot, val run: PluginRun) {
+    var attempt by mutableIntStateOf(0)
+    var failure by mutableStateOf<String?>(null)
     var drag by mutableStateOf<PluginDrag?>(null)
     val drafts = mutableMapOf<String,PluginDraft>()
     val mountedInputs = mutableSetOf<String>()
@@ -60,10 +64,36 @@ private fun spacing(s: String) = when(s) {
     else -> s.toIntOrNull() ?: 0
 }.dp
 
+// 分栏优先取自身实测宽度。横向滚动轴可能无界，此时沿用最近一层的有限视口。
+internal fun pluginViewportWidth(slot: Dp, measured: Dp = Dp.Unspecified): Dp = when {
+    measured.value.isFinite() -> measured
+    slot.value.isFinite() -> slot
+    else -> 320.dp
+}
+
+@Composable
+private fun MeasuredPluginViewport(modifier: Modifier = Modifier, content: @Composable (Dp) -> Unit) {
+    BoxWithConstraints(modifier, propagateMinConstraints = true) {
+        val width = pluginViewportWidth(LocalSlotMaxWidth.current, maxWidth)
+        CompositionLocalProvider(LocalSlotMaxWidth provides width) { content(width) }
+    }
+}
+
+// 不换行的窄工具栏需要保留所有操作。滚动轴上没有可分配的剩余宽度，标题改用有限上界。
+internal fun scrollingToolbarGrowLimit(
+    viewportWidth: Dp,
+    kind: String,
+    wrap: Boolean,
+    children: List<JsonObject>,
+): Dp? {
+    if (wrap || kind == "scroll" || viewportWidth >= 600.dp || children.count { it.str("kind") == "button" } < 3) return null
+    return minOf(200.dp, viewportWidth * 0.5f)
+}
+
 // 横向 scroll 会给子节点无限宽度，内层滚动视口必须先恢复有限约束。
 @Composable
 internal fun Modifier.pluginHorizontalScroll(state: ScrollState = rememberScrollState()): Modifier =
-    widthIn(max = LocalConfiguration.current.screenWidthDp.dp).horizontalScroll(state)
+    widthIn(max = pluginViewportWidth(LocalSlotMaxWidth.current)).horizontalScroll(state)
 
 internal val JsonObject.isPluginCard: Boolean
     get() = str("kind") == "card" || str("surface") == "surface" && str("direction") != "row"
@@ -89,13 +119,15 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
     val card = n.isPluginCard
     var m = modifier
     if (n.flag("full_width")) m = m.fillMaxWidth()
+    val control = kind in listOf("button", "input", "textarea", "segmented", "select", "switch", "checkbox")
+    if (control) m = m.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
     if (n.num("max_width") > 0) m = m.widthIn(max = n.num("max_width").dp)
     if (n.num("width") > 0) {
         // 桌面工具组的固定宽度可能放不下移动端的触控区。
-        val buttonWidth = children.count { it.str("kind") == "button" } * 32
+        val buttonWidth = (children.count { it.str("kind") == "button" } * 56 - 8).coerceAtLeast(0)
         m = m.width(maxOf(n.num("width"), buttonWidth).dp)
     }
-    if (!card && n.num("height") > 0) m = m.height(n.num("height").dp)
+    if (!card && n.num("height") > 0) m = m.heightIn(min = n.num("height").dp)
     if (n.num("max_height") > 0) m = m.heightIn(max = n.num("max_height").dp)
     if (n.flag("pulse")) {
         val alpha by rememberInfiniteTransition().animateFloat(.42f,1f,infiniteRepeatable(tween(750),RepeatMode.Reverse))
@@ -117,7 +149,7 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
             "box","card","section","column","row","collapsible","scroll" -> Container(n, children, card, color)
             "grid" -> {
                 val count = n.num("columns",1).coerceAtLeast(1)
-                val gap = Arrangement.spacedBy(spacing(n.str("gap","sm")))
+                val gap = Arrangement.spacedBy(maxOf(8.dp, spacing(n.str("gap","sm"))))
                 if (count > 2 && !children.all { it.str("kind") == "progress" }) {
                     Row(Modifier.pluginHorizontalScroll(), horizontalArrangement = gap) {
                         children.forEach { Node(it, Modifier.width(280.dp)) }
@@ -134,8 +166,8 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
             "list","key_value" -> Column {
                 n.nodes("items").forEach { item ->
                     Row(Modifier.fillMaxWidth().background(if (item.flag("selected")) palette.accentSoft else Color.Transparent)
-                        .clickable(item.containsKey("action_id")) { fire(item) }.padding(8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        .clickable(item.containsKey("action_id")) { fire(item) }.heightIn(min = 48.dp).padding(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (item.str("icon").isNotBlank()) PluginIcon(item.str("icon"), tone(item.str("tone","muted")), Modifier.size(16.dp))
                         Column(Modifier.weight(1f)) {
                             Text(item.str("title",item.str("key")))
@@ -158,7 +190,7 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
                 })
             "badge","kbd" -> Row(
                 Modifier.background(palette.softBackground(color),RoundedCornerShape(6.dp)).padding(5.dp,2.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (icon.isNotBlank()) PluginIcon(icon, color, Modifier.size(13.dp))
                 if (n.flag("dot")) StatusDot(color)
@@ -182,7 +214,7 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
             }
             "icon" -> PluginIcon(n.str("name"), color, Modifier.size(n.num("size",18).dp))
             "alert","empty_state","stat" -> Column(Modifier.padding(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (icon.isNotBlank()) PluginIcon(icon, color)
                     Text(n.str("title",label),style = MaterialTheme.typography.titleMedium)
                 }
@@ -196,7 +228,7 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
                 Text(label,Modifier.clickable(!n.containsKey("action_id")) { runCatching { uri.openUri(n.str("url")) } },color = palette.markdownLink)
             }
             "progress" -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val fraction = (value.toFloatOrNull() ?: 0f).coerceIn(0f,1f)
                 if (label.isNotBlank()) Text(label, style = MaterialTheme.typography.labelMedium,
                     color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -226,23 +258,29 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
             }
             "button" -> PluginButton(n)
             "input","textarea" -> Editor(n)
-            "checkbox","switch" -> Row(verticalAlignment = Alignment.CenterVertically) {
-                val change = { checked: Boolean -> send(n.str("action_id"),(n.obj("payload") ?: JsonObject(emptyMap())).merge { put("checked",checked) }) }
-                if (kind == "checkbox") Checkbox(n.flag("checked"),change,enabled = !n.flag("disabled"))
-                else Switch(n.flag("checked"),change)
-                Text(label)
+            "checkbox","switch" -> {
+                val enabled = !n.flag("disabled")
+                val checked = n.flag("checked")
+                val role = if (kind == "checkbox") Role.Checkbox else Role.Switch
+                Row(Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).toggleable(checked, enabled, role) { value ->
+                    send(n.str("action_id"), (n.obj("payload") ?: buildJsonObject {}).merge { put("checked", value) })
+                }, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (kind == "checkbox") Checkbox(checked, null, enabled = enabled)
+                    else Switch(checked, null, enabled = enabled)
+                    Text(label)
+                }
             }
             "select","segmented" -> {
                 val options = n.nodes("options")
                 val choose = { v: String -> send(n.str("action_id"),buildJsonObject { put("value",v) }) }
                 if (kind == "segmented") FlowRow(Modifier.background(palette.insetBg, RoundedCornerShape(10.dp)).padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     options.forEach { o ->
                         val selected = o.str("value") == n.str("selected")
                         Text(o.str("label"), Modifier.clip(RoundedCornerShape(8.dp))
                             .background(if (selected) palette.surfaceBg else Color.Transparent)
-                            .selectable(selected, role = Role.Tab) { choose(o.str("value")) }
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                            .selectable(selected, role = Role.Tab) { choose(o.str("value")) }.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .padding(horizontal = 10.dp, vertical = 16.dp),
                             color = if (selected) palette.accent else palette.textSecondary,
                             style = MaterialTheme.typography.labelMedium)
                     }
@@ -252,7 +290,7 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
             "chat_timeline" -> Timeline(n)
             "chat_message" -> Message(n)
             "chat_composer" -> Composer(n)
-            "diff_editor" -> DiffEditor(n)
+            "diff_editor" -> MeasuredPluginViewport { width -> DiffEditor(n, width) }
             else -> Text("暂不支持的组件 · $kind",color = palette.textSecondary)
         }
     }
@@ -262,8 +300,10 @@ internal fun PluginUi.Node(n: JsonObject, modifier: Modifier = Modifier) {
 internal fun Choice(value: String, options: Map<String,String>, placeholder: String, enabled: Boolean = true, choose: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
-        Row(Modifier.clip(RoundedCornerShape(8.dp)).clickable(enabled = enabled, role = Role.Button) { open = true }
-            .padding(horizontal = 8.dp, vertical = 7.dp), horizontalArrangement = Arrangement.spacedBy(5.dp),
+        Row(Modifier.clip(MaterialTheme.shapes.medium).background(TetherPalette.insetBg)
+            .border(1.dp, TetherPalette.controlBorder, MaterialTheme.shapes.medium)
+            .clickable(enabled = enabled, role = Role.Button) { open = true }.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .padding(horizontal = 8.dp, vertical = 7.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             val tint = if (enabled) TetherPalette.accent else TetherPalette.textSecondary
             Text(options[value] ?: value.ifBlank { placeholder }, Modifier.weight(1f, fill = false),
@@ -291,7 +331,7 @@ private fun PluginUi.ModelPicker(n: JsonObject) {
     }
     if (n.flag("disabled")) { Text(model.ifEmpty { runner.displayName }); return }
     val defaults = if (n.flag("allow_default")) mapOf("" to "默认") else emptyMap()
-    FlowRow {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (n.flag("allow_runner_switch",true))
             Choice(runner.id,runners.associate { it.id to it.displayName },"执行器") { update(it) }
         Choice(model,defaults + (runner.detectedModels + listOfNotNull(runner.defaultModel)).associateWith { it },n.str("placeholder","模型")) { update(runner.id,it) }
@@ -334,7 +374,7 @@ private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: 
         frame = if (row) frame.pluginHorizontalScroll(state)
             else frame.heightIn(max = config.screenHeightDp.dp).verticalScroll(state)
     }
-    val spacing = spacing(n.str("gap","sm"))
+    val spacing = maxOf(8.dp, spacing(n.str("gap","sm")))
     val gap = Arrangement.spacedBy(spacing)
     if (!row) {
         val collapsible = kind == "collapsible"
@@ -342,8 +382,8 @@ private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: 
         Column(frame, verticalArrangement = gap,
             horizontalAlignment = if (n.str("align") == "center") Alignment.CenterHorizontally else Alignment.Start) {
             if (collapsible || n.str("title").isNotEmpty()) {
-                val title = if (collapsible) Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 6.dp) else Modifier
-                Row(title, horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                val title = if (collapsible) Modifier.fillMaxWidth().clickable { open = !open }.heightIn(min = 48.dp).padding(vertical = 6.dp) else Modifier
+                Row(title, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (collapsible) PluginIcon(if (open) "chevron-down" else "chevron-right", palette.textSecondary, Modifier.size(16.dp))
                     if (n.str("icon").isNotBlank()) PluginIcon(n.str("icon"), color)
                     Text(n.str("title"), style = if (collapsible) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium)
@@ -364,13 +404,13 @@ private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: 
         return
     }
 
-    val narrow = config.screenWidthDp < 600
-    val stacked = narrow && children.any { it.str("orientation") == "vertical" } && children.any { it.num("width") >= 180 }
+    val narrow = pluginViewportWidth(LocalSlotMaxWidth.current) < 600.dp
+    val split = children.any { it.str("orientation") == "vertical" } && children.any { it.num("width") >= 180 }
     val toolbar = narrow && children.any { it.str("kind") == "segmented" || it.nodes("children").any { c -> c.str("kind") == "segmented" } } &&
         children.any { it.str("kind") == "input" || it.nodes("children").any { c -> c.str("kind") == "input" } }
     val wrap = n.flag("wrap", narrow && children.size > 3 && kind == "row")
     when {
-        stacked -> Column(frame, verticalArrangement = gap) {
+        narrow && split -> Column(frame, verticalArrangement = gap) {
             children.forEach { child ->
                 when {
                     child.str("orientation") == "vertical" -> HorizontalDivider()
@@ -389,25 +429,45 @@ private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: 
                 }
             }
         toolbar || wrap -> FlowRow(frame, horizontalArrangement = Arrangement.spacedBy(maxOf(spacing, 8.dp)),
-            verticalArrangement = Arrangement.spacedBy(6.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+            verticalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
             Nodes(children)
         }
         else -> {
             val avatars = children.any { it.str("kind") == "avatar" && it.flag("overlap") } &&
                 children.all { it.str("kind") == "avatar" }
-            val scrolling = narrow && children.count { it.str("kind") == "button" } >= 4 && kind != "scroll"
-            if (scrolling) frame = frame.pluginHorizontalScroll()
             val arrangement = when {
                 avatars -> Arrangement.spacedBy((-4).dp)
                 n.str("justify") == "between" -> Arrangement.SpaceBetween
                 n.str("justify") == "end" -> Arrangement.spacedBy(spacing, Alignment.End)
                 else -> gap
             }
-            Row(frame, horizontalArrangement = arrangement, verticalAlignment = Alignment.CenterVertically) {
-                children.forEachIndexed { i,c -> key(c.str("key",i.toString())) {
-                    val grow = c.flag("grow") || c.str("size") == "flex"
-                    Node(c, if (grow && !scrolling) Modifier.weight(1f) else Modifier)
-                } }
+            val renderRow: @Composable (Modifier, Dp?) -> Unit = { modifier, growLimit ->
+                Row(modifier, horizontalArrangement = arrangement, verticalAlignment = Alignment.CenterVertically) {
+                    children.forEachIndexed { i, c -> key(c.str("key", i.toString())) {
+                        val grow = c.flag("grow") || c.str("size") == "flex"
+                        val bounds = when {
+                            !grow -> Modifier
+                            growLimit != null -> Modifier.widthIn(max = growLimit)
+                            else -> Modifier.weight(1f)
+                        }
+                        // 先让 Row 分配固定栏和剩余宽度，再让每个子栏独立判断断点。
+                        when {
+                            split && grow -> MeasuredPluginViewport(bounds) { Node(c) }
+                            split && c.num("width") > 0 ->
+                                MeasuredPluginViewport(Modifier.width(c.num("width").dp)) { Node(c) }
+                            else -> Node(c, bounds)
+                        }
+                    } }
+                }
+            }
+            if (kind != "scroll" && children.any { it.str("kind") == "button" }) {
+                // 在 padding 之后、horizontalScroll 之前测量，避免滚动轴的无限约束。
+                MeasuredPluginViewport(frame) { width ->
+                    val limit = scrollingToolbarGrowLimit(width, kind, wrap, children)
+                    renderRow(if (limit == null) Modifier else Modifier.pluginHorizontalScroll(), limit)
+                }
+            } else {
+                renderRow(frame, null)
             }
         }
     }
@@ -419,9 +479,9 @@ private fun PluginUi.Tabs(n: JsonObject) {
     val local = n.str("kind") == "tabs"
     val tabs = n.nodes(if (local) "tabs" else "items")
     var selected by remember(n.str("active_tab")) { mutableStateOf(n.str("active_tab",tabs.firstOrNull()?.str("id").orEmpty())) }
-    Column(Modifier.widthIn(max = LocalConfiguration.current.screenWidthDp.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            Row(Modifier.weight(1f).pluginHorizontalScroll(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(Modifier.widthIn(max = pluginViewportWidth(LocalSlotMaxWidth.current))) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.weight(1f).pluginHorizontalScroll(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 tabs.forEach { t ->
                     val id = t.str("id")
                     val active = if (local) id == selected else n.activeTab(t)
@@ -433,8 +493,8 @@ private fun PluginUi.Tabs(n: JsonObject) {
                             if (local) selected = id else if (!active) send(n.str("select_action_id"),payload)
                         }, onDoubleClick = {
                             send(n.str(if (active) "rename_action_id" else "select_action_id"),payload)
-                        }).padding(horizontal = 10.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        }).sizeIn(minWidth = 48.dp, minHeight = 48.dp).padding(horizontal = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (t.containsKey("dot_tone")) Node(buildJsonObject {
                             put("kind","dot"); put("tone",t.str("dot_tone")); put("pulse",t.flag("dot_pulse"))
                         })
@@ -444,14 +504,14 @@ private fun PluginUi.Tabs(n: JsonObject) {
                         if (t.str("badge").isNotBlank()) Text(t.str("badge"), color = tone(t.str("badge_tone","danger")),
                             style = MaterialTheme.typography.labelSmall)
                         if (t.flag("closable") && n.containsKey("close_action_id")) {
-                            PluginIcon(t.str("close_icon","close"), tint, Modifier.size(20.dp).clickable(role = Role.Button) {
-                                send(n.str("close_action_id"),payload)
-                            }.padding(3.dp), t.str("close_tooltip","关闭标签"))
+                            TouchIconButton({ send(n.str("close_action_id"), payload) }) {
+                                PluginIcon(t.str("close_icon","close"), tint, Modifier.size(18.dp), t.str("close_tooltip","关闭标签"))
+                            }
                         }
                     }
                 }
             }
-            if (n.containsKey("add_action_id")) IconButton({ fire(n,"add_") }, Modifier.size(32.dp)) {
+            if (n.containsKey("add_action_id")) TouchIconButton({ fire(n,"add_") }) {
                 PluginIcon("plus", palette.accent, contentDescription = n.str("add_tooltip","新建标签"))
             }
         }

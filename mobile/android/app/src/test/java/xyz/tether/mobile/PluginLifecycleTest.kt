@@ -1,6 +1,7 @@
 package xyz.tether.mobile
 
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.dp
 import java.io.IOException
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -156,16 +157,239 @@ class PluginLifecycleTest {
         windows.show(other)
         val params = obj("""{"open":true,"focus":false,"title":"文件","icon":"file-diff","badge":"2","badge_tone":"warning"}""")
         windows.update(tab,params)
-        assertEquals(listOf(other),windows.sheets)
+        assertEquals(other, windows.tab)
         assertEquals(params,windows.params[tab])
         windows.update(tab,obj("""{"open":true,"focus":false,"badge":"3"}"""))
         windows.show(tab)
-        assertEquals(listOf(tab),windows.sheets)
+        assertEquals(tab, windows.tab)
+        windows.collapseTab()
+        assertNull(windows.tab)
+        assertTrue(tab in windows.params)
+        windows.show(tab)
         assertEquals("文件",windows.params.getValue(tab).str("title"))
         assertEquals("3",windows.params.getValue(tab).str("badge"))
         windows.update(tab,obj("""{"open":false}"""))
         assertFalse(tab in windows.params)
         assertTrue(other in windows.params)
-        assertTrue(windows.sheets.isEmpty())
+        assertNull(windows.tab)
+    }
+
+    private val panel = PluginSlot("tools", "right_panel")
+    private val tabSlot = PluginSlot("tools", "command_tab")
+    private val tool = PluginSummary("tools", enabled = true, state = "running",
+        slots = listOf("right_panel", "command_tab", "popover"), panelWidth = 520)
+    private val connected = EndpointState(hostKey = "mac", phase = ConnectionPhase.CONNECTED, authentication = 7,
+        sessionState = SessionState(plugins = listOf(tool), streamId = "stream"))
+
+    @Test fun oneLogicalSlotMovesAcrossSheetDialogAndDockWithoutVisibilityChurn() {
+        val windows = PluginWindows()
+        val mounts = PluginMounts()
+        windows.show(panel)
+        for ((i, width) in listOf(412, 768, 840, 1280, 1004, 412).withIndex()) {
+            val layout = windows.layout(width.dp, listOf(tool), true)
+            val place = when (width) {
+                768 -> SlotPlace.Dialog
+                1280, 1004 -> SlotPlace.Right
+                else -> SlotPlace.Sheet
+            }
+            assertEquals(mapOf(panel to place), layout.positions)
+            val delta = mounts.reconcile(connected, layout)
+            assertEquals(if (i == 0) setOf(panel) else emptySet(), delta.mount)
+            assertTrue(delta.unmount.isEmpty())
+        }
+        windows.close(panel)
+        val empty = windows.layout(1280.dp, listOf(tool), true)
+        assertEquals(setOf(panel), mounts.reconcile(connected, empty).unmount)
+        assertTrue(mounts.reconcile(connected, empty).unmount.isEmpty())
+    }
+
+    @Test fun pluginSidebarReplacesSessionsAndRestoresAfterNarrowDock() {
+        val windows = PluginWindows()
+        val owner = tool.copy(slots = tool.slots + listOf("main_view", "main_header", "left_sidebar"),
+            entries = obj("""{"rail":{"target":"main_view","sidebar_mode":"plugin","hide_host_header":true}}"""))
+        val sidebar = PluginSlot("tools","left_sidebar")
+        windows.openMain(owner, true)
+        windows.show(panel)
+        val wide = windows.layout(1280.dp, listOf(owner), true)
+        assertEquals(LeftPane.Plugin, wide.panes.dockedLeft)
+        assertEquals(264.dp, wide.panes.leftWidth)
+        assertEquals(432.dp, wide.panes.mainWidth)
+        assertEquals(sidebar, wide.at(SlotPlace.Left))
+        assertEquals(PluginSlot("tools","main_header"), wide.at(SlotPlace.Header))
+        assertEquals(PluginSlot("tools","main_view"), wide.at(SlotPlace.Main))
+        val narrow = windows.layout(1004.dp, listOf(owner), true)
+        assertEquals(LeftPane.None, narrow.panes.dockedLeft)
+        assertEquals(420.dp, narrow.panes.mainWidth)
+        assertEquals(panel, narrow.at(SlotPlace.Right))
+        windows.close(panel)
+        assertEquals(sidebar, windows.layout(1004.dp, listOf(owner), true).at(SlotPlace.Left))
+        for ((mode, expected) in listOf("sessions" to LeftPane.Sessions, "none" to LeftPane.None)) {
+            val other = owner.copy(entries = obj("""{"rail":{"target":"main_view","sidebar_mode":"$mode"}}"""))
+            windows.openMain(other, true)
+            assertEquals(expected, windows.layout(1280.dp, listOf(other), true).panes.dockedLeft)
+        }
+    }
+
+    @Test fun inspectorAndPluginPanelsShareFocusButClosingBackgroundDoesNotStealIt() {
+        val windows = PluginWindows()
+        val inspector = SupportingPaneTarget.SessionInspector("s")
+        windows.pane.open(inspector)
+        windows.show(panel)
+        assertEquals(panel, windows.right)
+        windows.close(panel)
+        assertEquals(inspector, windows.pane.target)
+        val popover = PluginSlot("tools","popover")
+        windows.show(popover)
+        assertEquals(popover, windows.layout(1280.dp, listOf(tool), true).at(SlotPlace.Right))
+        windows.pane.open(inspector)
+        windows.close(popover)
+        assertEquals(inspector, windows.pane.target)
+        windows.pane.close()
+        assertEquals(SupportingPaneTarget.None, windows.pane.target)
+    }
+
+    @Test fun restartSnapshotAndReconnectRemountOnlyTheNewGeneration() {
+        val windows = PluginWindows()
+        val mounts = PluginMounts()
+        windows.show(panel)
+        val layout = windows.layout(1280.dp, listOf(tool), true)
+        fun sync(c: EndpointState) = mounts.reconcile(c, layout)
+        assertEquals(setOf(panel), sync(connected).mount)
+        assertTrue(sync(connected.copy(rttMs = 85)).mount.isEmpty())
+        val stopped = connected.sessionState.withPlugins(listOf(tool.copy(state = "stopped")))
+        assertTrue(sync(connected.copy(sessionState = stopped)).mount.isEmpty())
+        val running = stopped.withPlugins(listOf(tool))
+        assertEquals(setOf(panel), sync(connected.copy(sessionState = running)).mount)
+        val replacement = connected.copy(sessionState = running.copy(snapshotGeneration = 2))
+        assertEquals(setOf(panel), sync(replacement).mount)
+        assertTrue(sync(replacement.copy(phase = ConnectionPhase.RECONNECTING)).unmount.isEmpty())
+        assertEquals(setOf(panel), sync(replacement.copy(authentication = 8)).mount)
+        val refreshed = sync(replacement.copy(authentication = 9))
+        assertEquals(setOf(panel), refreshed.mount)
+        assertTrue(refreshed.unmount.isEmpty())
+    }
+
+    @Test fun webViewSlotsDefaultToMainAndTransferWithoutUnregisteringTheNewPage() {
+        for (spec in listOf("{}", """{"slots":[]}""")) {
+            val main = tool.copy(webview = obj(spec))
+            assertTrue(main.usesWebView("main_view"))
+            assertFalse(main.usesWebView("right_panel"))
+        }
+        assertFalse(tool.usesWebView("main_view"))
+        val preview = tool.copy(webview = obj("""{"entry":"web/index.html","slots":["right_panel","command_tab"]}"""))
+        assertFalse(preview.usesWebView("main_view"))
+        val windows = PluginWindows()
+        val mounts = PluginMounts()
+        val c = connected.copy(sessionState = SessionState(plugins = listOf(preview)))
+        fun sync(width: Int = 1280, connection: EndpointState = c) =
+            mounts.reconcile(connection, windows.layout(width.dp, listOf(preview), true))
+        windows.show(panel)
+        val initial = sync()
+        assertTrue(initial.webChanged)
+        assertEquals("tools", initial.web?.id)
+        assertFalse(sync(412).webChanged)
+        windows.update(tabSlot, obj("""{"open":true,"focus":false,"title":"文档"}"""))
+        assertTrue(sync().mount.isEmpty())
+        windows.show(tabSlot)
+        val move = sync()
+        assertEquals(setOf(tabSlot), move.mount)
+        assertEquals(setOf(panel), move.unmount)
+        assertFalse(move.webChanged)
+        assertFalse(move.deactivate)
+        windows.show(panel)
+        windows.close(tabSlot)
+        val back = sync()
+        assertEquals(initial.web, back.web)
+        assertFalse(back.deactivate)
+        assertFalse(back.webChanged)
+        val newAuth = c.copy(authentication = 8)
+        assertTrue(sync(connection = newAuth).webChanged)
+        windows.close(panel)
+        assertTrue(sync(connection = newAuth).deactivate)
+        assertFalse(sync(connection = newAuth).deactivate)
+    }
+
+    @Test fun reopeningAFittingSidebarDoesNotCloseTheRightPanel() {
+        val owner = tool.copy(slots = tool.slots + listOf("main_view", "left_sidebar"))
+        val windows = PluginWindows()
+        val left = PluginSlot(owner.id, "left_sidebar")
+        windows.openMain(owner, true)
+        windows.show(panel)
+        fun layout(width: Int) = windows.layout(width.dp, listOf(owner), true)
+        windows.toggleSidebar(left, layout(1280))
+        assertEquals(panel, layout(1280).at(SlotPlace.Right))
+        windows.toggleSidebar(left, layout(1280))
+        assertEquals(left, layout(1280).at(SlotPlace.Left))
+        assertEquals(panel, layout(1280).at(SlotPlace.Right))
+        windows.toggleSidebar(left, layout(1100))
+        assertEquals(left, layout(1100).at(SlotPlace.Left))
+        assertNull(windows.right)
+    }
+
+    @Test fun switchingWebPluginsActivatesOneOwnerWithoutAStaleNullAndRemountsOnRestart() {
+        val web = obj("""{"entry":"web/index.html","slots":["right_panel","command_tab"]}""")
+        val first = tool.copy(webview = web)
+        val second = first.copy(id = "other")
+        val windows = PluginWindows()
+        val mounts = PluginMounts()
+        var state = SessionState(plugins = listOf(first, second))
+        fun sync() = mounts.reconcile(connected.copy(sessionState = state), windows.layout(1280.dp, state.plugins, true))
+        windows.show(tabSlot)
+        assertEquals(first.id, sync().web?.id)
+        val other = PluginSlot(second.id, "right_panel")
+        windows.show(other)
+        val swapped = sync()
+        assertEquals(second.id, swapped.web?.id)
+        assertFalse(swapped.deactivate)
+        state = state.withPlugins(listOf(first, second.copy(state = "crashed"))).withPlugins(listOf(first, second))
+        val restart = sync()
+        assertEquals(setOf(other), restart.mount)
+        assertNotEquals(swapped.web, restart.web)
+        assertTrue(restart.webChanged)
+        windows.close(other)
+        val restored = sync()
+        assertEquals(first.id, restored.web?.id)
+        assertFalse(restored.deactivate)
+    }
+
+    @Test fun backOnlyDismissesTheForemostVisiblePanelOrTab() {
+        fun back(panel: Boolean, drawer: Boolean, tab: Boolean, inspector: Boolean = false) =
+            homeBackAction(HomePage.Conversation, false, drawer, false, inspector, panelOpen = panel, tabOpen = tab)
+        assertEquals(HomeBack.Drawer, back(true, true, true))
+        assertEquals(HomeBack.PluginPanel, back(true, false, true))
+        assertEquals(HomeBack.Tab, back(false, false, true, inspector = true))
+        assertEquals(HomeBack.Inspector, back(false, false, false, inspector = true))
+    }
+
+    @Test fun explicitFilePreviewTabWinsOverCoveredPanelAfterUsagePopover() {
+        val preview = PluginSummary(
+            "file-preview", enabled = true, state = "running", slots = listOf("command_tab", "right_panel"),
+            webview = obj("""{"entry":"web/index.html","slots":["right_panel","command_tab"]}"""),
+        )
+        val usage = PluginSummary("usage-panel", enabled = true, slots = listOf("popover"))
+        val plugins = listOf(preview, usage)
+        val windows = PluginWindows()
+        val mounts = PluginMounts()
+        val c = connected.copy(sessionState = SessionState(plugins = plugins))
+        val tab = PluginSlot(preview.id, "command_tab")
+        val right = PluginSlot(preview.id, "right_panel")
+        val popover = PluginSlot(usage.id, "popover")
+        fun focus(slot: PluginSlot): PluginLayout {
+            windows.show(slot)
+            return windows.layout(1280.dp, plugins, true)
+        }
+        assertEquals(tab, focus(tab).webSlot)
+        assertEquals(right, focus(right).webSlot)
+        val covered = focus(popover)
+        assertEquals(popover, covered.at(SlotPlace.Right))
+        mounts.reconcile(c, covered)
+        val selected = focus(tab)
+        assertEquals(tab, selected.webSlot)
+        assertEquals(tab, selected.at(SlotPlace.Tab))
+        assertNull(selected.at(SlotPlace.Right))
+        assertFalse(right in windows.params)
+        assertEquals(setOf(tab), mounts.reconcile(c, selected).mount)
+        windows.collapseTab()
+        assertNull(windows.layout(1280.dp, plugins, true).webSlot)
     }
 }

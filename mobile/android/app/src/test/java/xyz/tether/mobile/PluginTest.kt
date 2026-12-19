@@ -130,4 +130,31 @@ class PluginTest {
         assertEquals(listOf(DiffLine('+',"x")),lineDiff("","x"))
         assertEquals(DiffLine('+',""),lineDiff("abc","abc\n").last())
     }
+
+    @Test fun railAndContextActionsStaySeparateAndSystemEntriesRemainAvailable() {
+        val owner = PluginSummary("main", enabled = true, slots = listOf("main_view"),
+            entries = obj("""{"rail":{"target":"main_view","context_actions":true}}"""))
+        val context = PluginSummary("file", enabled = true,
+            entries = obj("""{"header_actions":[{"id":"preview","requires":["workspace"]}]}"""))
+        val system = PluginSummary("sys",enabled = true,
+            entries = obj("""{"header_actions":[{"id":"prefs","placement":"system","requires":["session"]}]}"""))
+        val plugins = listOf(owner, context, system, owner.copy(id = "disabled", enabled = false))
+        val actions = PluginActions(owner, setOf("workspace", "session"))
+        assertEquals(listOf("main"), railEntries(plugins).map { it.first.id })
+        assertEquals(listOf("sys"), sessionListPlugins(plugins, actions, true).map { it.plugin.id })
+        assertTrue(actions.headers(context).isEmpty())
+        assertEquals("prefs", actions.headers(system).single().str("id"))
+        val focused = PluginActions(owner.copy(viewContext = PluginViewContext(workspaceId = "w")))
+        assertEquals(listOf("file","sys"),sessionListPlugins(plugins, focused, true).map { it.plugin.id })
+    }
+
+    @Test fun sessionTagsNeverBorrowStatusItemsOrAnotherSession() {
+        val p = PluginSummary("tags", enabled = true,
+            statusItems = JsonArray(listOf(obj("""{"label":"全局"}"""))),
+            sessionTags = obj("""{"s":{"label":"任务","action_id":"open"},"t":{"label":"群聊"}}"""))
+        val plugins = listOf(p, p.copy(id = "off", enabled = false))
+        assertEquals("全局", pluginStatusItems(plugins,null).single().second.str("label"))
+        assertEquals("open", pluginStatusItems(plugins,"s").single().second.str("action_id"))
+        assertTrue(pluginStatusItems(plugins,"missing").isEmpty())
+    }
 }

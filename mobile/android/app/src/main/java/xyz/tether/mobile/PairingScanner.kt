@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -24,7 +25,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -173,17 +173,22 @@ internal fun QrScanner(
     }
 
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+        Modifier.fillMaxSize().background(TetherPalette.canvasBg).verticalScroll(rememberScrollState()),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回主机列表")
+            TouchIconButton(onClick = onBack) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "返回主机列表",
+                    tint = TetherPalette.textPrimary,
+                )
             }
-            Text("扫描配对二维码", style = MaterialTheme.typography.titleLarge)
+            Text("扫描配对二维码", style = MaterialTheme.typography.titleLarge, color = TetherPalette.textPrimary)
         }
         Column(
             Modifier.padding(horizontal = 20.dp, vertical = 12.dp).widthIn(max = 420.dp).fillMaxWidth(),
@@ -203,19 +208,26 @@ internal fun QrScanner(
                         drawRoundRect(Color.White, cornerRadius = radius, style = Stroke(2.dp.toPx()))
                     }
                 } else {
-                    CircularProgressIndicator()
+                    CircularProgressIndicator(color = TetherPalette.accent)
                 }
             }
             Text(
                 if (invalidCode) "二维码不含有效的 Tether 配对链接，请重新对准 Mac 上的配对二维码。"
-                else "将 Mac 端「设置 → 远程连接」中的配对二维码对准取景框。",
+                else "将 Mac 端「设置 → 插件设置 → 手机远控」中的配对二维码对准取景框。",
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 style = MaterialTheme.typography.bodyMedium,
-                color = if (invalidCode) MaterialTheme.colorScheme.error else TetherPalette.textSecondary,
+                color = if (invalidCode) TetherPalette.errorText else TetherPalette.textSecondary,
                 textAlign = TextAlign.Center,
             )
-            OutlinedButton(onClick = onPaste, modifier = Modifier.fillMaxWidth()) { Text("粘贴配对链接") }
-            TextButton(onClick = onManual, modifier = Modifier.fillMaxWidth()) { Text("手动输入") }
+            OutlinedButton(
+                onClick = onPaste,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                shape = MaterialTheme.shapes.medium,
+            ) { Text("粘贴配对链接") }
+            TextButton(
+                onClick = onManual,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            ) { Text("手动输入") }
         }
     }
 }

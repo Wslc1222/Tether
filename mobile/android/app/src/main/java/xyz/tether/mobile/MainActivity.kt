@@ -1,6 +1,7 @@
 package xyz.tether.mobile
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -13,6 +14,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Row
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -28,6 +35,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -57,15 +65,16 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private val conversations by lazy { ViewModelProvider(this)[ConversationStore::class.java] }
     private val app by lazy { (application as TetherApplication).container }
     private var pairingLink by mutableStateOf<String?>(null)
-    private var sessionTarget by mutableStateOf<SessionTarget?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -98,14 +107,14 @@ class MainActivity : ComponentActivity() {
         if (!uri.scheme.equals("tether", ignoreCase = true)) return
         when (intent.action) {
             Intent.ACTION_VIEW -> if (uri.host.equals("pair", ignoreCase = true)) {
-                sessionTarget = null
+                conversations.sessionTarget = null
                 pairingLink = uri.toString()
             }
             SessionNotifications.OPEN_SESSION -> if (uri.host == "session") {
                 val host = uri.getQueryParameter("host")?.takeIf(String::isNotBlank) ?: return
                 val session = uri.getQueryParameter("id")?.takeIf(String::isNotBlank) ?: return
                 pairingLink = null
-                sessionTarget = SessionTarget(host, session)
+                conversations.sessionTarget = SessionTarget(host, session)
             }
         }
     }
@@ -119,7 +128,7 @@ class MainActivity : ComponentActivity() {
         val statuses by endpoint.hostStatuses.collectAsStateWithLifecycle()
         val storageError by endpoint.storageError.collectAsStateWithLifecycle()
         val scope = rememberCoroutineScope()
-        val snackbars = remember { SnackbarHostState() }
+        val snackbars = conversations.snackbars
         val savedContent = rememberSaveableStateHolder()
         val drawer = rememberDrawerState(DrawerValue.Closed)
         val onError: (String) -> Unit = { message -> scope.launch { snackbars.showSnackbar(message) } }
@@ -135,10 +144,22 @@ class MainActivity : ComponentActivity() {
         var restoreAttempt by remember(hostKey) { mutableStateOf(0) }
         val state = connection.sessionState
 
-        val plugins = remember(hostKey) { MobilePlugins(endpoint, hostKey, scope, onError) }
+        val plugins = remember(hostKey) { conversations.plugins(endpoint, hostKey, applicationContext) }
+        DisposableEffect(plugins) {
+            onDispose {
+                if (!isChangingConfigurations) plugins.reconcile(endpoint.state.value, null)
+            }
+        }
         val forms = plugins.dialogs.bind(connection)
+        val pane = remember(hostKey, detailId) {
+            if (hostKey != null && detailId != null) conversations.session(hostKey, detailId).pane
+            else plugins.windows.commandPane
+        }
+        plugins.windows.pane = pane
+        var sessionsVisible by rememberSaveable(hostKey) { mutableStateOf(true) }
 
         fun openSession(key: String, id: String) {
+            pane.clear()
             plugins.leave()
             selectionHost = key
             detailId = id
@@ -150,6 +171,8 @@ class MainActivity : ComponentActivity() {
         }
 
         fun newSession(workspaceId: String?) {
+            pane.clear()
+            if (hostKey != null) conversations.forget(hostKey, null)
             plugins.leave()
             selectionHost = hostKey
             detailId = null
@@ -162,16 +185,17 @@ class MainActivity : ComponentActivity() {
         }
 
         fun navigate(destination: HomePage) {
+            if (destination != HomePage.Conversation) pane.clear()
             page = destination
             scope.launch { drawer.close() }
         }
 
         val onReconnect = hosts.firstOrNull { it.key == hostKey }?.let { host -> { app.connect(host) } }
-        LaunchedEffect(hostsLoaded, sessionTarget) {
+        LaunchedEffect(hostsLoaded, conversations.sessionTarget) {
             if (!hostsLoaded) return@LaunchedEffect
-            val target = sessionTarget
+            val target = conversations.sessionTarget
             if (target != null) {
-                sessionTarget = null
+                conversations.sessionTarget = null
                 val host = hosts.firstOrNull { it.key == target.hostKey }
                 if (host == null) {
                     onError("此通知对应的主机已移除，请重新配对。")
@@ -223,14 +247,6 @@ class MainActivity : ComponentActivity() {
         val currentDetail = detailId?.takeIf { selectionHost == hostKey && resolvedTarget }
         val drawerActive = drawerConsumesBack(drawer.currentValue, drawer.targetValue)
         val exitPicker = { pairingLink = null; page = page.backFromHostPicker() }
-        BackHandler(enabled = hostKey != null && (showPicker || page != HomePage.Conversation || drawerActive)) {
-            when {
-                drawerActive -> scope.launch { drawer.close() }
-                showPicker -> exitPicker()
-                else -> page = HomePage.Conversation
-            }
-        }
-
         fun enableNotifications() {
             if (app.notifications.available()) {
                 app.updateSettings { it.copy(notificationsEnabled = true) }
@@ -254,167 +270,251 @@ class MainActivity : ComponentActivity() {
             snackbarHost = { SnackbarHost(snackbars) },
         ) { padding ->
             BoxWithConstraints(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-                val drawerWidth = minOf(318.dp, maxWidth * 0.90f)
-                when {
-                    showPicker -> HostPicker(
-                        endpoint = endpoint,
-                        hosts = hosts,
-                        statuses = statuses,
-                        ready = hostsLoaded,
-                        storageError = storageError,
-                        initialPairing = pairingLink,
-                        onPairingRead = { page = page.openHostPicker(); pairingLink = null },
-                        onConnect = { host -> app.connect(host); page = HomePage.Conversation },
-                        onError = onError,
-                        onBack = if (hostKey != null) exitPicker else null,
-                    )
-                    page == HomePage.Status -> Column(Modifier.fillMaxSize()) {
-                        SecondaryHeader("主机状态与额度") { page = HomePage.Conversation }
-                        HostStatusScreen(
-                            endpoint = endpoint,
-                            notificationsEnabled = settings.notificationsEnabled,
-                            onNotificationsChanged = { enabled ->
-                                when {
-                                    !enabled -> app.updateSettings { it.copy(notificationsEnabled = false) }
-                                    Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-                                        PackageManager.PERMISSION_GRANTED -> requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                    else -> enableNotifications()
-                                }
-                            },
-                            onPickHost = { navigate(page.openHostPicker()) },
-                            onError = onError,
-                            onReconnect = onReconnect,
-                        )
+                val window = windowClassForWidth(maxWidth)
+                val activePlugin = state.plugins.find { it.enabled && it.id == plugins.active }
+                val conversation = page == HomePage.Conversation && !showPicker
+                val expanded = window == TetherWindowClass.Expanded
+                val pluginLayout = plugins.windows.layout(maxWidth, state.plugins, sessionsVisible)
+                val layout = pluginLayout.panes
+                val palette = TetherPalette
+                val theme = remember(palette) { palette.webTheme() }
+                SideEffect { plugins.reconcile(connection, pluginLayout.takeIf { conversation }, theme) }
+                val inspecting = expanded && conversation && activePlugin == null && pluginLayout.at(SlotPlace.Tab) == null && currentDetail != null &&
+                    pane.target == SupportingPaneTarget.SessionInspector(currentDetail)
+                val drawerAvailable = !expanded || (activePlugin != null && activePlugin.sidebarMode != "sessions")
+                val right = pluginLayout.at(SlotPlace.Right)
+                val left = pluginLayout.at(SlotPlace.Left)
+                val tab = pluginLayout.at(SlotPlace.Tab)
+                val back = homeBackAction(
+                    page, showPicker, drawerActive && drawerAvailable, activePlugin != null, inspecting,
+                    panelOpen = right != null, tabOpen = tab != null, sidebarOpen = left != null,
+                )
+                // Dialog、DropdownMenu 和 ModalBottomSheet 在自己的窗口先消费返回。
+                BackHandler(enabled = hostKey != null && back != HomeBack.Exit) {
+                    when (back) {
+                        HomeBack.Picker -> exitPicker()
+                        HomeBack.Inspector -> pane.close()
+                        HomeBack.PluginPanel -> right?.let(plugins.windows::close)
+                        HomeBack.PluginSidebar -> left?.let(plugins.windows::close)
+                        HomeBack.Tab -> plugins.windows.collapseTab()
+                        HomeBack.Drawer -> scope.launch { drawer.close() }
+                        HomeBack.Plugin -> plugins.leave()
+                        HomeBack.Secondary -> page = HomePage.Conversation
+                        HomeBack.Exit -> Unit
                     }
-                    page == HomePage.Settings -> Column(Modifier.fillMaxSize()) {
-                        SecondaryHeader("设置") { page = HomePage.Conversation }
-                        SettingsScreen(
-                            endpoint = endpoint,
-                            appearance = settings.appearance,
-                            onAppearanceChanged = { appearance -> app.updateSettings { it.copy(appearance = appearance) } },
-                            deviceName = settings.deviceName,
-                            onDeviceNameChanged = { name -> app.updateSettings { it.copy(deviceName = name) } },
-                            reconnectEnabled = settings.reconnectEnabled,
-                            onReconnectChanged = { enabled -> app.updateSettings { it.copy(reconnectEnabled = enabled) } },
-                            onError = onError,
-                        )
-                    }
-                    else -> {
-                        val workspace = state.sessions[currentDetail]?.workspaceId
-                        val onMenu = { scope.launch { drawer.open() }; Unit }
-                        val otherPending = (state.pendingSessionIds - currentDetail).size
-                        val activePlugin = state.plugins.find { it.enabled && it.id == plugins.active }
-                        val contextWorkspace = if (currentDetail != null) workspace
-                            else draftWorkspace ?: state.workspaces.firstOrNull()?.id
-                        val pluginActions = PluginActions(activePlugin, buildSet {
-                            if (contextWorkspace != null) add("workspace")
-                            if (currentDetail != null && currentDetail in state.sessions) add("session")
-                            if (state.runners.any(RunnerInfo::available)) add("runners")
-                        })
-                        plugins.Surfaces(connection, contextWorkspace, currentDetail, forms) { target ->
-                            plugins.leave()
-                            navigate(if (target == PluginDestination.Settings) HomePage.Settings else HomePage.Conversation)
-                            when (target) {
-                                PluginDestination.Settings -> Unit
-                                is PluginDestination.MainView -> {
-                                    if (state.plugins.any { it.id == target.pluginId && it.enabled && "main_view" in it.slots })
-                                        plugins.active = target.pluginId
-                                    else onError("目标插件主视图不可用")
-                                }
-                                is PluginDestination.Command -> target.sessionId?.let { id ->
-                                    plugins.runRpc {
-                                        val session = endpoint.findSession(id,hostKey)
-                                        if (session == null) onError("目标会话不存在")
-                                        else openSession(hostKey,session.id)
-                                    }
-                                }
-                            }
+                }
+                val drawerWidth = minOf(320.dp, (maxWidth - layout.railWidth) * 0.90f)
+                LaunchedEffect(drawerAvailable, conversation) {
+                    if (!drawerAvailable || !conversation) drawer.snapTo(DrawerValue.Closed)
+                }
+                CompositionLocalProvider(LocalWindowClass provides window) {
+                    Row(Modifier.fillMaxSize()) {
+                        if (!showPicker) {
+                            TetherNavigationRail(
+                                page = page,
+                                plugins = state.plugins,
+                                activePluginId = right?.id?.takeIf { id -> state.plugins.any { it.id == id && it.rail != null } } ?: activePlugin?.id,
+                                pendingCount = state.pendingCount,
+                                pluginsEnabled = connection.phase == ConnectionPhase.CONNECTED,
+                                onNavigate = {
+                                    if (it == HomePage.Conversation) plugins.leave()
+                                    navigate(it)
+                                },
+                                onPlugin = {
+                                    navigate(HomePage.Conversation)
+                                    plugins.open(it, expanded)
+                                },
+                            )
                         }
-                        LaunchedEffect(drawerActive, hostKey) {
-                            if (drawerActive && state.plugins.isNotEmpty() && connection.phase == ConnectionPhase.CONNECTED)
-                                plugins.runRpc { endpoint.refreshPlugins(hostKey) }
-                        }
-                        BackHandler(activePlugin != null && !drawerActive) { plugins.leave() }
-                        ModalNavigationDrawer(
-                            drawerState = drawer,
-                            gesturesEnabled = drawer.isOpen,
-                            drawerContent = {
-                                ModalDrawerSheet(
-                                    drawerState = drawer,
-                                    modifier = Modifier.width(drawerWidth),
-                                    drawerContainerColor = TetherPalette.sidebarBg,
-                                    windowInsets = WindowInsets(0, 0, 0, 0),
-                                ) {
-                                    key(hostKey) {
-                                        SessionDrawer(
-                                            connection = connection,
-                                            endpoint = endpoint,
-                                            visible = drawerActive,
-                                            sessionTags = { plugins.StatusItems(state.plugins,it) },
-                                            pluginActions = pluginActions,
-                                            onPlugin = { plugins.open(it); scope.launch { drawer.close() } },
-                                            currentSessionId = currentDetail,
-                                            currentWorkspaceId = workspace ?: draftWorkspace,
-                                            initialExpansion = { app.drawerExpansion(hostKey) },
-                                            onExpansionChanged = { app.setDrawerExpansion(hostKey, it) },
-                                            onOpenSession = { openSession(hostKey, it) },
-                                            onNewSession = { newSession(it) },
-                                            onPickHost = { navigate(page.openHostPicker()) },
-                                            onStatus = { navigate(HomePage.Status) },
-                                            onSettings = { navigate(HomePage.Settings) },
-                                        )
-                                    }
+                        Box(Modifier.weight(1f).fillMaxSize()) {
+                            when {
+                                showPicker -> HostPicker(
+                                    endpoint = endpoint,
+                                    hosts = hosts,
+                                    statuses = statuses,
+                                    ready = hostsLoaded,
+                                    storageError = storageError,
+                                    initialPairing = pairingLink,
+                                    onPairingRead = { page = page.openHostPicker(); pairingLink = null },
+                                    onConnect = { host ->
+                                        pane.clear()
+                                        app.connect(host)
+                                        page = HomePage.Conversation
+                                    },
+                                    onError = onError,
+                                    onBack = if (hostKey != null) exitPicker else null,
+                                )
+                                page == HomePage.Status -> Column(Modifier.fillMaxSize()) {
+                                    SecondaryHeader("主机状态与额度") { page = HomePage.Conversation }
+                                    HostStatusScreen(
+                                        endpoint = endpoint,
+                                        notificationsEnabled = settings.notificationsEnabled,
+                                        onNotificationsChanged = { enabled ->
+                                            when {
+                                                !enabled -> app.updateSettings { it.copy(notificationsEnabled = false) }
+                                                Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                                                    PackageManager.PERMISSION_GRANTED -> requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                                else -> enableNotifications()
+                                            }
+                                        },
+                                        onPickHost = { navigate(page.openHostPicker()) },
+                                        onError = onError,
+                                        onReconnect = onReconnect,
+                                        onOpenSettings = { navigate(HomePage.Settings) },
+                                    )
                                 }
-                            },
-                        ) {
-                            Column(Modifier.fillMaxSize()) {
-                                if (activePlugin == null) plugins.CommandTabs(state.plugins)
-                                when {
-                                    activePlugin != null -> plugins.PluginHostScreen(activePlugin, connection, pluginActions, onMenu)
-                                    restoring || restoreError != null || (connection.phase == ConnectionPhase.CONNECTED &&
-                                        (selectionHost != hostKey || !resolvedTarget)) -> Column(Modifier.fillMaxSize()) {
-                                        ConversationHeader("会话", onMenu = onMenu, pendingCount = otherPending)
-                                        ConnectionBanner(connection, onReconnect)
-                                        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                            val error = restoreError
-                                            if (error == null) CircularProgressIndicator()
-                                            else Column(
-                                                Modifier.padding(20.dp),
-                                                horizontalAlignment = Alignment.CenterHorizontally,
-                                            ) {
-                                                Text(error, color = TetherPalette.textSecondary, style = MaterialTheme.typography.bodyMedium)
-                                                TextButton(
-                                                    enabled = connection.phase == ConnectionPhase.CONNECTED,
-                                                    onClick = { restoreAttempt++ },
-                                                ) { Text("重试打开会话") }
+                                page == HomePage.Settings -> Column(Modifier.fillMaxSize()) {
+                                    SecondaryHeader("设置") { page = HomePage.Conversation }
+                                    SettingsScreen(
+                                        endpoint = endpoint,
+                                        appearance = settings.appearance,
+                                        onAppearanceChanged = { appearance -> app.updateSettings { it.copy(appearance = appearance) } },
+                                        deviceName = settings.deviceName,
+                                        onDeviceNameChanged = { name -> app.updateSettings { it.copy(deviceName = name) } },
+                                        reconnectEnabled = settings.reconnectEnabled,
+                                        onReconnectChanged = { enabled -> app.updateSettings { it.copy(reconnectEnabled = enabled) } },
+                                        onError = onError,
+                                    )
+                                }
+                                else -> {
+                                    val workspace = state.sessions[currentDetail]?.workspaceId
+                                    val onMenu: () -> Unit = {
+                                        when {
+                                            drawerAvailable -> scope.launch { drawer.open() }
+                                            layout.dockedLeft == LeftPane.None && (inspecting || right != null) -> {
+                                                if (right != null) plugins.windows.close(right) else pane.close()
+                                                sessionsVisible = true
+                                            }
+                                            else -> sessionsVisible = !sessionsVisible
+                                        }
+                                    }
+                                    val otherPending = (state.pendingSessionIds - currentDetail).size
+                                    val contextWorkspace = when {
+                                        activePlugin != null -> activePlugin.viewContext?.workspaceId
+                                        currentDetail != null -> workspace
+                                        else -> draftWorkspace ?: state.workspaces.firstOrNull()?.id
+                                    }
+                                    val contextSession = if (activePlugin != null) activePlugin.viewContext?.sessionId else currentDetail
+                                    val pluginActions = PluginActions(activePlugin, buildSet {
+                                        if (contextWorkspace != null) add("workspace")
+                                        if (currentDetail != null && currentDetail in state.sessions) add("session")
+                                        if (state.runners.any(RunnerInfo::available)) add("runners")
+                                    })
+                                    plugins.Surfaces(connection, contextWorkspace, contextSession, forms, pluginLayout) { target ->
+                                        plugins.leave()
+                                        navigate(if (target == PluginDestination.Settings) HomePage.Settings else HomePage.Conversation)
+                                        when (target) {
+                                            PluginDestination.Settings -> Unit
+                                            is PluginDestination.MainView -> {
+                                                val plugin = state.plugins.find { it.id == target.pluginId && it.enabled && "main_view" in it.slots }
+                                                if (plugin == null) onError("目标插件主视图不可用")
+                                                else plugins.windows.openMain(plugin, expanded)
+                                            }
+                                            is PluginDestination.Command -> target.sessionId?.let { id ->
+                                                plugins.runRpc {
+                                                    val session = endpoint.findSession(id,hostKey)
+                                                    if (session == null) onError("目标会话不存在")
+                                                    else openSession(hostKey,session.id)
+                                                }
                                             }
                                         }
                                     }
-                                    currentDetail != null -> savedContent.SaveableStateProvider("conversation:$hostKey:$currentDetail") {
-                                        SessionDetail(
-                                            sessionId = currentDetail,
-                                            pluginFooter = { plugins.StatusItems(state.plugins) },
-                                            pluginActions = { plugins.HeaderActions(state.plugins, pluginActions) },
-                                            endpoint = endpoint,
-                                            onMenu = onMenu,
-                                            onNewSession = { newSession(workspace) },
-                                            onDeleted = { newSession(workspace) },
-                                            onOpenSession = { openSession(hostKey, it) },
-                                            onRetry = onReconnect,
-                                            onError = onError,
-                                        )
+                                    val docked = layout.dockedLeft == LeftPane.Sessions
+                                    val showList = docked || (drawerAvailable && drawerActive)
+                                    LaunchedEffect(showList, hostKey, connection.phase) {
+                                        if (showList && state.plugins.isNotEmpty() && connection.phase == ConnectionPhase.CONNECTED)
+                                            plugins.runRpc { endpoint.refreshPlugins(hostKey) }
                                     }
-                                    else -> savedContent.SaveableStateProvider("draft:$hostKey") {
-                                        key(draftVersion) {
-                                            NewSessionHome(
+                                    val sessionList: @Composable () -> Unit = {
+                                        key(hostKey) {
+                                            SessionListPane(
+                                                connection = connection,
                                                 endpoint = endpoint,
-                                                initialWorkspaceId = draftWorkspace,
-                                                onWorkspaceSelected = { draftWorkspace = it },
-                                                onMenu = onMenu,
-                                                onPending = { openSession(hostKey, it) },
-                                                onCreated = { openSession(hostKey, it) },
-                                                onRetry = onReconnect,
+                                                visible = showList,
+                                                pluginActions = pluginActions,
+                                                sessionTags = { plugins.StatusItems(state.plugins, it) },
+                                                onPlugin = {
+                                                    plugins.open(it, expanded)
+                                                    scope.launch { drawer.close() }
+                                                },
+                                                currentSessionId = currentDetail,
+                                                currentWorkspaceId = workspace ?: draftWorkspace,
+                                                initialExpansion = { app.drawerExpansion(hostKey) },
+                                                onExpansionChanged = { app.setDrawerExpansion(hostKey, it) },
+                                                onOpenSession = { openSession(hostKey, it) },
+                                                onNewSession = { newSession(it) },
+                                                onPickHost = { navigate(page.openHostPicker()) },
+                                                onStatus = { navigate(HomePage.Status) },
+                                                onSettings = { navigate(HomePage.Settings) },
                                             )
+                                        }
+                                    }
+                                    ConversationFrame(plugins, connection, pluginLayout, drawer, drawerWidth, drawerAvailable, sessionList) {
+                                        if (activePlugin == null) plugins.CommandTabs(state.plugins)
+                                        when {
+                                            activePlugin != null -> plugins.PluginHostScreen(activePlugin, connection, pluginActions, pluginLayout, onMenu)
+                                            tab != null -> plugins.Panel(connection, pluginLayout, tab, Modifier.fillMaxSize())
+                                            restoring || restoreError != null || (connection.phase == ConnectionPhase.CONNECTED &&
+                                                (selectionHost != hostKey || !resolvedTarget)) -> Column(Modifier.fillMaxSize()) {
+                                                ConversationHeader("会话", onMenu = onMenu, pendingCount = otherPending)
+                                                ConnectionBanner(connection, onReconnect)
+                                                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                                    val error = restoreError
+                                                    if (error == null) CircularProgressIndicator()
+                                                    else Column(
+                                                        Modifier.padding(20.dp),
+                                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                                    ) {
+                                                        Text(error, color = TetherPalette.textSecondary, style = MaterialTheme.typography.bodyMedium)
+                                                        TextButton(
+                                                            enabled = connection.phase == ConnectionPhase.CONNECTED,
+                                                            onClick = { restoreAttempt++ },
+                                                        ) { Text("重试打开会话") }
+                                                    }
+                                                }
+                                            }
+                                            currentDetail != null -> savedContent.SaveableStateProvider("conversation:$hostKey:$currentDetail") {
+                                                DisposableEffect(hostKey, currentDetail) {
+                                                    onDispose {
+                                                        if (!isChangingConfigurations) endpoint.closeTimeline(currentDetail, hostKey)
+                                                    }
+                                                }
+                                                SessionDetail(
+                                                    ui = conversations.session(hostKey, currentDetail),
+                                                    layout = layout,
+                                                    pane = pane,
+                                                    sessionId = currentDetail,
+                                                    pluginFooter = { plugins.StatusItems(state.plugins) },
+                                                    pluginActions = { plugins.HeaderActions(state.plugins, pluginActions) },
+                                                    endpoint = endpoint,
+                                                    onMenu = onMenu,
+                                                    onNewSession = { newSession(workspace) },
+                                                    onDeleted = {
+                                                        conversations.forget(hostKey, currentDetail)
+                                                        newSession(workspace)
+                                                    },
+                                                    onOpenSession = { openSession(hostKey, it) },
+                                                    onRetry = onReconnect,
+                                                    onError = onError,
+                                                )
+                                            }
+                                            else -> savedContent.SaveableStateProvider("draft:$hostKey") {
+                                                key(draftVersion) {
+                                                    NewSessionHome(
+                                                        ui = conversations.session(hostKey, null),
+                                                        endpoint = endpoint,
+                                                        initialWorkspaceId = draftWorkspace,
+                                                        onWorkspaceSelected = { draftWorkspace = it },
+                                                        onMenu = onMenu,
+                                                        onPending = { openSession(hostKey, it) },
+                                                        onCreated = {
+                                                            conversations.forget(hostKey, null)
+                                                            openSession(hostKey, it)
+                                                        },
+                                                        onRetry = onReconnect,
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -425,6 +525,91 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+}
+
+// 只切换列表的挂载位置。正文始终处在同一个组合位置，避免断点变化触发时间线清理。
+@Composable
+private fun ConversationFrame(
+    plugins: MobilePlugins,
+    connection: EndpointState,
+    pluginLayout: PluginLayout,
+    drawer: DrawerState,
+    drawerWidth: Dp,
+    drawerAvailable: Boolean,
+    sessionList: @Composable () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val layout = pluginLayout.panes
+    ModalNavigationDrawer(
+        drawerState = drawer,
+        gesturesEnabled = drawerAvailable,
+        drawerContent = {
+            ModalDrawerSheet(
+                modifier = Modifier.width(drawerWidth),
+                drawerContainerColor = TetherPalette.sidebarBg,
+                windowInsets = WindowInsets(0),
+            ) {
+                if (drawerAvailable) sessionList()
+            }
+        },
+    ) {
+        Row(Modifier.fillMaxSize()) {
+            if (layout.dockedLeft == LeftPane.Sessions) Box(Modifier.width(layout.leftWidth)) { sessionList() }
+            pluginLayout.at(SlotPlace.Left)?.let {
+                plugins.Panel(connection, pluginLayout, it, Modifier.width(layout.leftWidth).fillMaxSize())
+            }
+            Column(Modifier.weight(1f).fillMaxSize()) { content() }
+            pluginLayout.at(SlotPlace.Right)?.let {
+                plugins.Panel(connection, pluginLayout, it, Modifier.width(layout.rightWidth).fillMaxSize())
+            }
+        }
+    }
+}
+
+// ViewModel 只保存在内存，旋转时沿用同一组草稿、上传缓存和提交任务。
+internal class ConversationStore : ViewModel() {
+    val snackbars = SnackbarHostState()
+    private var pluginHost: MobilePlugins? = null
+
+    fun plugins(endpoint: RelayMacEndpoint, host: String?, application: Context): MobilePlugins {
+        pluginHost?.takeIf { it.host == host }?.let { return it }
+        return MobilePlugins(endpoint, host, viewModelScope, application) { message ->
+            viewModelScope.launch { snackbars.showSnackbar(message) }
+        }.also { pluginHost = it }
+    }
+
+    var sessionTarget by mutableStateOf<SessionTarget?>(null)
+    private val sessions = mutableMapOf<Pair<String, String?>, ConversationState>()
+
+    fun session(host: String, id: String?): ConversationState =
+        sessions.getOrPut(host to id) { ConversationState(host, viewModelScope) }
+
+    fun forget(host: String, id: String?) {
+        sessions.remove(host to id)
+    }
+}
+
+internal enum class HomeBack { Picker, Inspector, PluginPanel, Drawer, PluginSidebar, Tab, Plugin, Secondary, Exit }
+
+internal fun homeBackAction(
+    page: HomePage,
+    showPicker: Boolean,
+    drawerActive: Boolean,
+    pluginActive: Boolean,
+    inspectorOpen: Boolean,
+    panelOpen: Boolean = false,
+    tabOpen: Boolean = false,
+    sidebarOpen: Boolean = false,
+): HomeBack = when {
+    showPicker -> HomeBack.Picker
+    page != HomePage.Conversation -> HomeBack.Secondary
+    inspectorOpen && !tabOpen -> HomeBack.Inspector
+    drawerActive -> HomeBack.Drawer
+    panelOpen -> HomeBack.PluginPanel
+    sidebarOpen -> HomeBack.PluginSidebar
+    tabOpen -> HomeBack.Tab
+    pluginActive -> HomeBack.Plugin
+    else -> HomeBack.Exit
 }
 
 internal enum class HomePage {

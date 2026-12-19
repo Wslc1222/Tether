@@ -1,9 +1,13 @@
 package xyz.tether.mobile
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,6 +44,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
@@ -57,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.text.DateFormat
 import java.util.Date
 
@@ -135,6 +141,7 @@ internal fun SessionTimeline(
     onOlder: () -> Unit,
     onLatest: () -> Unit,
     modifier: Modifier = Modifier,
+    runner: RunnerInfo? = null,
 ) {
     val palette = LocalTetherPalette.current
     val events = window?.events.orEmpty()
@@ -161,11 +168,11 @@ internal fun SessionTimeline(
         return
     }
     LazyColumn(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().background(palette.canvasBg),
         state = listState,
         reverseLayout = true,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(11.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         if (window?.hasNewer == true) {
             item(key = "timeline-latest") {
@@ -177,7 +184,7 @@ internal fun SessionTimeline(
         items(entries.asReversed(), key = { it.event.id }) { entry ->
             if (entry.steps.isNotEmpty()) {
                 TimelineSteps(entry.steps, running && entry == entries.lastOrNull(), runnerId)
-            } else TimelineEntryRow(entry, runnerId, runnerName, running && entry == entries.lastOrNull())
+            } else TimelineEntryRow(entry, runnerId, runnerName, runner, running && entry == entries.lastOrNull())
         }
         if (window?.hasOlder == true || error != null) {
             item(key = "timeline-older") {
@@ -194,8 +201,9 @@ internal fun SessionTimeline(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun TimelineEntryRow(entry: TimelineEntry, runnerId: String, runnerName: String, running: Boolean) {
+private fun TimelineEntryRow(entry: TimelineEntry, runnerId: String, runnerName: String, runner: RunnerInfo?, running: Boolean) {
     val palette = LocalTetherPalette.current
     val event = entry.event
     when (val kind = event.kind) {
@@ -212,12 +220,11 @@ private fun TimelineEntryRow(entry: TimelineEntry, runnerId: String, runnerName:
             val shape = RoundedCornerShape(topStart = 15.dp, topEnd = 15.dp, bottomStart = 15.dp, bottomEnd = 5.dp)
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
                 Column(
-                    Modifier.widthIn(max = 520.dp).fillMaxWidth(0.84f)
-                        .background(palette.accentSoft, shape).border(1.dp, palette.accent.copy(alpha = 0.68f), shape)
+                    Modifier.widthIn(max = 520.dp).background(palette.accentSoft, shape)
                         .padding(horizontal = 12.dp, vertical = 9.dp),
                 ) {
                     if (kind.text.isNotBlank()) {
-                        SelectionContainer { Text(kind.text, color = palette.textBody, style = MaterialTheme.typography.bodyMedium) }
+                        SelectionContainer { Text(kind.text, color = palette.textBody, style = MaterialTheme.typography.bodyLarge) }
                     }
                     kind.images.forEach { image ->
                         Row(
@@ -238,8 +245,8 @@ private fun TimelineEntryRow(entry: TimelineEntry, runnerId: String, runnerName:
             Column(Modifier.fillMaxWidth().padding(horizontal = 2.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StatusDot(RunnerColor(runnerId))
-                    Text(runnerName.ifBlank { "Agent" }, style = MaterialTheme.typography.labelLarge)
+                    RunnerGlyph(runnerId, tint = palette.runnerColor(runnerId, runner?.brand))
+                    Text(runnerName.ifBlank { "Agent" }, Modifier.weight(2f, fill = false), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     val time = remember(event.timestampMs) {
                         DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(event.timestampMs))
                     }
@@ -256,17 +263,22 @@ private fun TimelineEntryRow(entry: TimelineEntry, runnerId: String, runnerName:
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 entry.mergedText?.takeIf { it.isNotBlank() }?.let { MarkdownText(it) }
-                if (kind.changedFiles.isEmpty()) {
-                    Text("已完成", color = palette.statusOk, style = MaterialTheme.typography.labelMedium)
-                } else {
-                    TimelineDisclosure("已完成 · ${kind.changedFiles.size} 个变更文件", palette.statusOk) {
-                        SelectionContainer {
-                            Text(
-                                kind.changedFiles.joinToString("\n"),
-                                fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.textSecondary,
-                            )
+                Text("已完成", color = palette.statusOk, style = MaterialTheme.typography.labelMedium)
+                if (kind.changedFiles.isNotEmpty()) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (path in kind.changedFiles) {
+                            val shape = RoundedCornerShape(18.dp)
+                            Row(
+                                Modifier.background(palette.surfaceBg, shape).border(1.dp, palette.hairline, shape)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                PluginIcon("file-text", palette.textSecondary, Modifier.size(16.dp))
+                                SelectionContainer {
+                                    Text(path, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                                        color = palette.textBody)
+                                }
+                            }
                         }
                     }
                 }
@@ -304,7 +316,7 @@ internal fun TimelineSteps(steps: List<TimelineEntry>, running: Boolean, runnerI
     }.replace(Regex("""\s+"""), " ").trim()
     Column(Modifier.fillMaxWidth().background(palette.sidebarBg, shape).border(1.dp, palette.hairline, shape)) {
         Column(
-            Modifier.fillMaxWidth().clickable(role = Role.Button) { expanded = !expanded }
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) { expanded = !expanded }
                 .semantics { stateDescription = if (expanded) "已展开" else "已折叠" }
                 .padding(horizontal = 11.dp, vertical = 8.dp),
         ) {
@@ -341,36 +353,6 @@ internal fun TimelineSteps(steps: List<TimelineEntry>, running: Boolean, runnerI
                     }
                 } else step.mergedText?.let { MarkdownText(it) }
             }
-        }
-    }
-}
-
-@Composable
-private fun TimelineDisclosure(
-    label: String,
-    color: Color,
-    content: @Composable () -> Unit,
-) {
-    val palette = LocalTetherPalette.current
-    var expanded by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().background(palette.sidebarBg, RoundedCornerShape(9.dp))) {
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) { expanded = !expanded }
-                .semantics { stateDescription = if (expanded) "已展开" else "已折叠" }
-                .padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(label, style = MaterialTheme.typography.labelMedium, color = color)
-            Icon(
-                if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                contentDescription = null,
-                tint = color,
-                modifier = Modifier.size(19.dp),
-            )
-        }
-        if (expanded) {
-            Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) { content() }
         }
     }
 }
@@ -427,7 +409,14 @@ internal fun MarkdownText(text: String) {
                                 if (index > 0) append('\n')
                                 val title = heading.matchEntire(raw)
                                 when {
-                                    title != null -> withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = palette.textPrimary)) {
+                                    title != null -> withStyle(SpanStyle(
+                                        fontSize = when (title.groupValues[1].length) {
+                                            1 -> 22.sp
+                                            2 -> 19.sp
+                                            else -> 16.sp
+                                        },
+                                        fontWeight = FontWeight.Bold, color = palette.textPrimary,
+                                    )) {
                                         appendInline(title.groupValues[2], palette.codeText, palette.codeBg, palette.accent)
                                     }
                                     raw.startsWith("> ") -> withStyle(SpanStyle(color = palette.textSecondary, fontStyle = FontStyle.Italic)) {
@@ -444,7 +433,7 @@ internal fun MarkdownText(text: String) {
                             }
                         }
                     }
-                    Text(annotated, color = palette.textBody, style = MaterialTheme.typography.bodyMedium)
+                    Text(annotated, color = palette.textBody, style = MaterialTheme.typography.bodyLarge)
                 }
             }
         }
@@ -494,21 +483,24 @@ internal fun CodeBlock(text: String, language: String = "", modifier: Modifier =
             }
         }
     }
-    Column(modifier.fillMaxWidth().background(palette.codeBg, RoundedCornerShape(8.dp)).padding(10.dp)) {
-        if (language.isNotBlank()) {
-            Text(
-                language,
-                color = palette.textSecondary,
-                style = MaterialTheme.typography.labelSmall,
-                modifier = Modifier.padding(bottom = 5.dp),
-            )
+    val context = LocalContext.current
+    Column(modifier.fillMaxWidth().background(palette.codeBg, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(language.ifBlank { "代码" }, Modifier.weight(1f), fontFamily = FontFamily.Monospace,
+                color = palette.textSecondary, style = MaterialTheme.typography.labelMedium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            TouchIconButton(onClick = {
+                context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("代码", text))
+            }) {
+                PluginIcon("copy", palette.textSecondary, Modifier.size(20.dp), "复制代码")
+            }
         }
         Text(
             highlighted,
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            modifier = Modifier.padding(bottom = 12.dp).horizontalScroll(rememberScrollState()),
             color = if (language.isBlank()) palette.codeText else palette.textBody,
             fontFamily = FontFamily.Monospace,
-            style = MaterialTheme.typography.bodySmall,
+            style = MaterialTheme.typography.bodyMedium,
             softWrap = false,
         )
     }

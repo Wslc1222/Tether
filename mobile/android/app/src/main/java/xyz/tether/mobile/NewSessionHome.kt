@@ -1,6 +1,5 @@
 package xyz.tether.mobile
 
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,10 +37,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -52,11 +50,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun NewSessionHome(
+    ui: ConversationState,
     endpoint: SessionEndpoint,
     initialWorkspaceId: String?,
     onWorkspaceSelected: (String) -> Unit,
@@ -67,10 +65,11 @@ internal fun NewSessionHome(
 ) {
     val connection by endpoint.state.collectAsState()
     val state = connection.sessionState
-    val hostKey = connection.hostKey
+    val hostKey = ui.hostKey
     val connected = connection.phase == ConnectionPhase.CONNECTED
     val palette = TetherPalette
-    val scope = rememberCoroutineScope()
+    val compact = LocalWindowClass.current == TetherWindowClass.Compact
+    val maxWidth = if (compact) 600.dp else 640.dp
     var workspaceId by rememberSaveable(initialWorkspaceId) { mutableStateOf(initialWorkspaceId) }
     val workspace = state.workspaces.firstOrNull { it.id == workspaceId } ?: state.workspaces.firstOrNull()
     val runners = state.runners.filter(RunnerInfo::available)
@@ -88,25 +87,21 @@ internal fun NewSessionHome(
         ?: levels.firstOrNull()
     var permissionOverride by rememberSaveable { mutableStateOf<PermissionMode?>(null) }
     val permissionMode = permissionOverride ?: state.permissionMode
-    var prompt by rememberSaveable { mutableStateOf("") }
-    var attachments by remember { mutableStateOf(emptyList<Uri>()) }
-    var preparedSessionId by rememberSaveable { mutableStateOf<String?>(null) }
-    val uploaded = remember { mutableStateMapOf<Uri, ImageAttachment>() }
     val picker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(PHOTO_LIMIT),
-    ) { uris -> attachments = (attachments + uris).distinct().take(PHOTO_LIMIT) }
-    var sending by remember { mutableStateOf(false) }
-    var failure by remember { mutableStateOf<String?>(null) }
+    ) { uris -> ui.attachments = (ui.attachments + uris).distinct().take(PHOTO_LIMIT) }
+    val sending = ui.acting
+    LaunchedEffect(ui.createdSessionId) { ui.createdSessionId?.let(onCreated) }
     val configured = connected && workspace != null && runner != null
-    val canConfigure = connected && !sending && preparedSessionId == null
+    val canConfigure = connected && !sending && ui.preparedSessionId == null
     val shape = RoundedCornerShape(15.dp)
 
-    Column(Modifier.fillMaxSize().imePadding(), horizontalAlignment = Alignment.CenterHorizontally) {
-        ConversationHeader("新建远程会话", onMenu, state.pendingCount) {
-            Row(
+    ConversationViewport(Modifier.fillMaxSize().imePadding(), content = { height ->
+        ConversationHeader("新建远程会话", onMenu, state.pendingCount, compactHeight = height.compact) {
+            if (height.showExtras) Row(
                 Modifier.padding(end = 10.dp).clip(CircleShape).background(palette.surfaceBg)
                     .border(1.dp, palette.hairline, CircleShape).padding(horizontal = 10.dp, vertical = 7.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
                 StatusDot(if (connected) palette.statusOk else palette.textSecondary)
                 Text(
@@ -116,19 +111,19 @@ internal fun NewSessionHome(
                 )
             }
         }
-        OtherPendingBanner(state, null, onPending)
-        ConnectionBanner(connection, onRetry)
         Column(
-            Modifier.weight(1f).widthIn(max = 520.dp).fillMaxWidth()
-                .verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(top = 42.dp, bottom = 16.dp),
+            Modifier.weight(1f).widthIn(max = maxWidth).fillMaxWidth()
+                .verticalScroll(rememberScrollState()).padding(horizontal = if (compact) 14.dp else 20.dp).padding(top = if (compact) 16.dp else 24.dp, bottom = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            val emblem = RoundedCornerShape(17.dp)
+            if (height.showExtras) OtherPendingBanner(state, null, onPending)
+            ConnectionBanner(connection, onRetry)
+            val emblem = RoundedCornerShape(12.dp)
             Box(
-                Modifier.size(50.dp).clip(emblem).background(palette.accentSoft).border(1.dp, palette.accent, emblem),
+                Modifier.size(if (compact) 40.dp else 50.dp).clip(emblem).background(palette.accent),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("T", style = MaterialTheme.typography.headlineSmall, color = palette.accent, fontWeight = FontWeight.Bold)
+                Text("T", style = MaterialTheme.typography.headlineSmall, color = palette.accentFg, fontWeight = FontWeight.Bold)
             }
             Text(
                 "要让 Mac 上的 Agent 做什么？",
@@ -140,7 +135,7 @@ internal fun NewSessionHome(
                 textAlign = TextAlign.Center, color = palette.textSecondary,
             )
             Column(
-                Modifier.fillMaxWidth().padding(top = 22.dp).clip(shape).background(palette.surfaceBg)
+                Modifier.fillMaxWidth().padding(top = 16.dp).clip(shape).background(palette.surfaceBg)
                     .border(1.dp, palette.hairline, shape).padding(horizontal = 12.dp, vertical = 5.dp),
             ) {
                 NewSessionParameter("工作区") {
@@ -157,7 +152,7 @@ internal fun NewSessionHome(
                 HorizontalDivider(color = palette.hairline)
                 NewSessionParameter("执行器") {
                     if (runners.size == 2) {
-                        Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             runners.forEach { option ->
                                 val active = option.id == runner?.id
                                 val optionShape = RoundedCornerShape(10.dp)
@@ -167,10 +162,10 @@ internal fun NewSessionHome(
                                         .border(1.dp, if (active) palette.accent else palette.hairline, optionShape)
                                         .selectable(active, enabled = canConfigure, role = Role.RadioButton) {
                                             runnerId = option.id
-                                        }.heightIn(min = 36.dp).padding(horizontal = 7.dp),
+                                        }.heightIn(min = 48.dp).padding(horizontal = 7.dp),
                                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
-                                    StatusDot(RunnerColor(option))
+                                    RunnerGlyph(option, Modifier.size(18.dp))
                                     Text(option.displayName, style = MaterialTheme.typography.labelSmall,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
@@ -183,7 +178,7 @@ internal fun NewSessionHome(
                 }
                 HorizontalDivider(color = palette.hairline)
                 NewSessionParameter("模型 / 思考") {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         ParameterChoice(
                             text = model ?: "默认模型", options = models, enabled = canConfigure, label = { it },
                             onSelect = { modelOverride = it }, modifier = Modifier.weight(1.35f),
@@ -196,100 +191,92 @@ internal fun NewSessionHome(
                     }
                 }
                 HorizontalDivider(color = palette.hairline)
-                NewSessionParameter("执行权限") {
-                    FlowRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                NewSessionParameter("默认权限") {
+                    FlowRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         PermissionMode.entries.forEach { mode ->
                             val selected = permissionMode == mode
                             Text(
-                                when (mode) {
-                                    PermissionMode.CliDefault -> "跟随 CLI"
-                                    PermissionMode.ReadOnly -> "只读"
-                                    PermissionMode.AutoExecute -> "自动执行"
-                                    PermissionMode.FullAccess -> "完全访问"
-                                },
+                                mode.displayLabel,
                                 Modifier.clip(CircleShape).background(if (selected) palette.accentSoft else palette.insetBg)
                                     .border(1.dp, if (selected) palette.accent else palette.hairline, CircleShape)
                                     .selectable(selected, enabled = connected && !sending, role = Role.RadioButton) {
                                         permissionOverride = mode
-                                    }.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    }.heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 14.dp),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (selected) palette.accent else palette.textSecondary, maxLines = 1,
                             )
                         }
                     }
                 }
-                if (permissionOverride != null && permissionMode != state.permissionMode) {
-                    Text("发送时更新此 Mac 的默认权限", Modifier.padding(bottom = 5.dp),
-                        style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
-                }
+                Text(
+                    if (permissionOverride != null && permissionMode != state.permissionMode)
+                        "发送时将更新此 Mac 全局默认权限，影响之后的新请求。"
+                    else "此设置控制 Mac 全局默认权限，适用于之后的新请求。",
+                    Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall, color = palette.warnText,
+                )
             }
-            Column(Modifier.fillMaxWidth().padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.fillMaxWidth().padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("常用远程指令", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("检查当前分支 git status 与最近报错", "跑一遍单元测试并汇总失败项").forEach { command ->
                         Text(command, Modifier.clip(CircleShape).background(palette.railBg).border(1.dp, palette.hairline, CircleShape)
                             .clickable(enabled = !sending, role = Role.Button) {
-                                prompt = if (prompt.isBlank()) command else "${prompt.trimEnd()}\n$command"
-                            }.padding(horizontal = 12.dp, vertical = 7.dp),
+                                ui.draft = if (ui.draft.isBlank()) command else "${ui.draft.trimEnd()}\n$command"
+                            }.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 15.dp),
                             style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
                     }
                 }
             }
+            ui.failure?.let {
+                Text(it, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                    style = MaterialTheme.typography.bodySmall, color = palette.errorText)
+            }
         }
-
-        failure?.let {
-            Text(it, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
-                style = MaterialTheme.typography.bodySmall, color = palette.statusErr)
-        }
-        ConversationComposer(
-            draft = prompt,
-            onDraft = { prompt = it },
-            placeholder = if (configured) "给 ${workspace.name} 里的 ${runner.displayName} 发一条指令…" else "输入首轮指令…",
-            enabled = configured,
-            sending = sending,
-            attachments = attachments.takeIf { runner?.supportsImages == true }.orEmpty(),
-            onRemove = { uri -> attachments = attachments - uri; uploaded.remove(uri) },
-            onAttach = if (runner?.supportsImages == true) {
-                { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
-            } else null,
-            onSend = send@{
-                if (sending || workspace == null || runner == null) return@send
-                val text = prompt.trim()
-                val images = attachments.takeIf { runner.supportsImages }.orEmpty()
-                if (text.isBlank() && images.isEmpty()) return@send
-                val title = text.lineSequence().firstOrNull { it.isNotBlank() }?.take(60) ?: "截图会话"
-                sending = true
-                failure = null
-                scope.launch {
-                    try {
-                        remoteAction({ failure = it }) {
-                            val remoteImages = images.map { uri ->
-                                uploaded[uri] ?: endpoint.uploadImage(uri, expectedHostKey = hostKey)
-                                    .also { uploaded[uri] = it }
-                            }
-                            val id = preparedSessionId ?: endpoint.createSession(
-                                workspace.id, runner.id, title, model, thinking, expectedHostKey = hostKey,
-                            ).id.also { preparedSessionId = it }
-                            if (permissionOverride != null && endpoint.state.value.sessionState.permissionMode != permissionMode) {
-                                endpoint.setPermissionMode(permissionMode, expectedHostKey = hostKey)
-                            }
-                            endpoint.sendPrompt(id, text, remoteImages, expectedHostKey = hostKey)
-                            onCreated(id)
+    }, composer = { height ->
+        Column(Modifier.widthIn(max = maxWidth).fillMaxWidth()) {
+            ConversationComposer(
+                height = height,
+                draft = ui.draft,
+                onDraft = { ui.draft = it },
+                placeholder = if (configured) "给 ${workspace.name} 里的 ${runner.displayName} 发一条指令…" else "输入首轮指令…",
+                enabled = configured,
+                sending = sending,
+                metadata = listOfNotNull(connection.hostInfo?.hostName, connection.rttMs?.let { "$it ms" }, "发送后创建会话").joinToString(" · "),
+                attachments = ui.attachments.takeIf { runner?.supportsImages == true }.orEmpty(),
+                onRemove = ui::removeAttachment,
+                onAttach = if (runner?.supportsImages == true) {
+                    { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                } else null,
+                onSend = send@{
+                    if (sending || workspace == null || runner == null) return@send
+                    val text = ui.draft.trim()
+                    val images = ui.attachments.takeIf { runner.supportsImages }.orEmpty()
+                    if (text.isBlank() && images.isEmpty()) return@send
+                    val title = text.lineSequence().firstOrNull { it.isNotBlank() }?.take(60) ?: "截图会话"
+                    val updatePermission = permissionOverride != null
+                    ui.act {
+                        val remoteImages = ui.upload(endpoint, images)
+                        val id = ui.preparedSessionId ?: endpoint.createSession(
+                            workspace.id, runner.id, title, model, thinking, expectedHostKey = hostKey,
+                        ).id.also { ui.preparedSessionId = it }
+                        if (updatePermission && endpoint.state.value.sessionState.permissionMode != permissionMode) {
+                            endpoint.setPermissionMode(permissionMode, expectedHostKey = hostKey)
                         }
-                    } finally {
-                        sending = false
+                        endpoint.sendPrompt(id, text, remoteImages, expectedHostKey = hostKey)
+                        ui.clearDraft()
+                        ui.createdSessionId = id
                     }
-                }
-            },
-        )
-    }
+                },
+            )
+        }
+    })
 }
 
 @Composable
 private fun NewSessionParameter(label: String, content: @Composable () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 46.dp).padding(vertical = 4.dp),
+        Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -316,7 +303,7 @@ private fun <T> ParameterChoice(
         Row(
             Modifier.fillMaxWidth().clip(shape).background(palette.insetBg).border(1.dp, palette.controlBorder, shape)
                 .clickable(enabled && options.isNotEmpty(), role = Role.Button) { expanded = true }
-                .heightIn(min = 34.dp).padding(horizontal = 7.dp),
+                .heightIn(min = 48.dp).padding(horizontal = 7.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Text(text, Modifier.weight(1f, fill = detail == null), style = MaterialTheme.typography.labelMedium,

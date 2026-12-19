@@ -2,6 +2,8 @@ package xyz.tether.mobile
 
 import androidx.compose.runtime.*
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
@@ -40,6 +42,7 @@ data class PluginSummary(
     val webview: JsonObject? = null,
     @SerialName("view_context") val viewContext: PluginViewContext? = null,
     @SerialName("right_panel_width") val panelWidth: Int? = null,
+    @SerialName("popover_header") val popoverHeader: Boolean = true,
     @SerialName("popover_size") val popoverSize: String? = null,
     @SerialName("rail_badge") val railBadge: JsonObject? = null,
     @SerialName("header_badges") val headerBadges: JsonObject = JsonObject(emptyMap()),
@@ -50,6 +53,13 @@ data class PluginSummary(
     val headers get() = entries.nodes("header_actions")
     val target get() = rail?.str("target") ?: listOf("main_view","right_panel","popover","command_tab","modal","left_sidebar","settings_section").firstOrNull { it in slots }
 }
+
+internal fun pluginStatusItems(plugins: List<PluginSummary>, sessionId: String?) =
+    plugins.filter { it.enabled }.flatMap { p ->
+        val entries = if (sessionId != null) listOfNotNull(p.sessionTags.obj(sessionId))
+            else p.statusItems.filterIsInstance<JsonObject>()
+        entries.map { p to it }
+    }
 
 internal data class PluginDrawerEntry(val plugin: PluginSummary, val action: JsonObject? = null)
 
@@ -75,8 +85,13 @@ internal class PluginActions(private val owner: PluginSummary?, command: Set<Str
         }
     }
 
-    fun drawerEntry(plugin: PluginSummary): PluginDrawerEntry? {
-        if (!plugin.enabled) return null
+    companion object {
+        fun railEntry(plugin: PluginSummary): Pair<PluginSummary, JsonObject>? =
+            if (plugin.enabled) plugin.rail?.let { plugin to it } else null
+    }
+
+    fun drawerEntry(plugin: PluginSummary, hasRail: Boolean = false): PluginDrawerEntry? {
+        if (!plugin.enabled || (hasRail && plugin.rail != null)) return null
         if (plugin.rail != null || plugin.target == "main_view" || plugin.headers.isEmpty()) {
             return plugin.target?.let { PluginDrawerEntry(plugin) }
         }
@@ -85,6 +100,191 @@ internal class PluginActions(private val owner: PluginSummary?, command: Set<Str
 }
 
 data class PluginSlot(val id: String, val slot: String)
+
+internal fun PluginSummary.usesWebView(slot: String): Boolean {
+    val web = webview ?: return false
+    val targets = web.arr("slots")
+    return if (targets.isEmpty()) slot == "main_view" else JsonPrimitive(slot) in targets
+}
+
+internal val PluginSummary.sidebarMode: String
+    get() = rail?.str("sidebar_mode").orEmpty().ifBlank { if ("left_sidebar" in slots) "plugin" else "sessions" }
+
+internal enum class SlotPlace { Main, Header, Left, Right, Tab, Sheet, Dialog, Modal }
+
+internal data class PluginLayout(
+    val panes: PaneLayoutSpec,
+    val positions: Map<PluginSlot, SlotPlace>,
+    val webSlot: PluginSlot?,
+) {
+    fun at(place: SlotPlace) = positions.entries.firstOrNull { it.value == place }?.key
+}
+
+// params 保留后台标签的元数据。焦点不依赖窗口尺寸，只有 layout 决定槽位在哪里绘制。
+internal class PluginWindows {
+    val commandPane = SupportingPaneState()
+    var pane = commandPane
+    var active by mutableStateOf<String?>(null)
+        private set
+    var params by mutableStateOf(emptyMap<PluginSlot, JsonObject>())
+        private set
+    var tab by mutableStateOf<PluginSlot?>(null)
+        private set
+    private var left by mutableStateOf<PluginSlot?>(null)
+    private var modal by mutableStateOf<PluginSlot?>(null)
+    val right get() = (pane.target as? SupportingPaneTarget.PluginSlotPane)?.slot
+
+    fun leave() {
+        active = null
+        left = null
+        modal = null
+        tab = null
+        pane.clear()
+        params = params.filterKeys { it.slot == "command_tab" }
+    }
+
+    fun openMain(plugin: PluginSummary, expanded: Boolean) {
+        leave()
+        active = plugin.id
+        if (expanded && plugin.sidebarMode == "plugin" && "left_sidebar" in plugin.slots) {
+            show(PluginSlot(plugin.id, "left_sidebar"))
+        }
+    }
+
+    fun update(slot: PluginSlot, data: JsonObject) {
+        if (!data.flag("open", true)) return close(slot)
+        val previous = params[slot]
+        val next = if (slot.slot == "command_tab" && previous != null) JsonObject(previous + data) else data
+        params = params + (slot to next)
+        if (data.flag("focus", true)) show(slot)
+    }
+
+    fun collapseTab() { tab = null }
+
+    fun toggleSidebar(slot: PluginSlot, layout: PluginLayout) {
+        if (slot in layout.positions) return close(slot)
+        // 用户主动展开被挤掉的左栏时，只有主区无法同时容纳两栏才让出右栏。
+        if (layout.at(SlotPlace.Right) != null && layout.panes.mainWidth < MIN_MAIN_PANE_WIDTH + 264.dp) {
+            right?.let(::close)
+        }
+        show(slot)
+    }
+
+    fun close(slot: PluginSlot) {
+        params = params - slot
+        when (slot.slot) {
+            "command_tab" -> if (tab == slot) collapseTab()
+            "left_sidebar" -> if (left == slot) left = null
+            "right_panel", "popover" -> pane.close(SupportingPaneTarget.PluginSlotPane(slot))
+            else -> if (modal == slot) modal = null
+        }
+    }
+
+    fun show(slot: PluginSlot) {
+        if (slot !in params) params = params + (slot to buildJsonObject {})
+        when (slot.slot) {
+            "command_tab" -> {
+                if (active != null) leave() // 只有明确聚焦的标签才切回指挥台。
+                right?.let(::close)
+                // 关闭浮层可能恢复同插件的右栏。即使它仍被检查器遮挡，也要从恢复目标中移除。
+                close(PluginSlot(slot.id, "right_panel"))
+                close(PluginSlot(slot.id, "popover"))
+                tab = slot
+            }
+            "left_sidebar" -> left = slot
+            "right_panel", "popover" -> {
+                if (tab?.id == slot.id) collapseTab()
+                if (slot.slot == "right_panel") right?.takeIf { it.id == slot.id && it.slot == "popover" }?.let(::close)
+                pane.open(SupportingPaneTarget.PluginSlotPane(slot))
+            }
+            else -> modal = slot
+        }
+    }
+
+    fun layout(width: Dp, plugins: List<PluginSummary>, sessionsVisible: Boolean): PluginLayout {
+        val enabled = plugins.filter { it.enabled }.associateBy { it.id }
+        val main = enabled[active]
+        fun available(key: PluginSlot) = enabled[key.id]?.slots?.contains(key.slot) == true
+        val sidebar = left?.takeIf { (main == null || it.id == main.id && main.sidebarMode == "plugin") && available(it) }
+        val panel = right?.takeIf(::available)
+        val focusedTab = tab?.takeIf { main == null && available(it) }
+        val expanded = windowClassForWidth(width) == TetherWindowClass.Expanded
+        val supporting = when {
+            panel != null -> pane.target
+            expanded && main == null && focusedTab == null && pane.target is SupportingPaneTarget.SessionInspector -> pane.target
+            else -> SupportingPaneTarget.None
+        }
+        val panes = computePaneLayout(
+            width, sessionsVisible = sessionsVisible && (main == null || main.sidebarMode == "sessions"),
+            pluginLeftOpen = sidebar != null, supportingPane = supporting,
+            rightPaneWidth = (panel?.let { enabled[it.id]?.panelWidth } ?: 360).coerceIn(320, 520).dp,
+        )
+        val positions = buildMap {
+            if (main != null) {
+                put(PluginSlot(main.id, "main_view"), SlotPlace.Main)
+                if ("main_header" in main.slots) put(PluginSlot(main.id, "main_header"), SlotPlace.Header)
+            }
+            if (focusedTab != null) put(focusedTab, SlotPlace.Tab)
+            if (sidebar != null) {
+                if (panes.dockedLeft == LeftPane.Plugin) put(sidebar, SlotPlace.Left)
+                else if (panel == null) put(sidebar, SlotPlace.Sheet)
+            }
+            if (panel != null) put(panel, when {
+                panes.supportingPlacement == SupportingPanePlacement.Docked -> SlotPlace.Right
+                panes.windowClass == TetherWindowClass.Medium -> SlotPlace.Dialog
+                else -> SlotPlace.Sheet
+            })
+            modal?.takeIf(::available)?.let { put(it, SlotPlace.Modal) }
+        }
+        val web = positions.keys.lastOrNull { enabled.getValue(it.id).usesWebView(it.slot) }
+        return PluginLayout(panes, positions, web)
+    }
+}
+
+internal data class WebOwner(val id: String, val authentication: Long, val run: PluginRun, val entry: String)
+internal data class MountChanges(
+    val mount: Set<PluginSlot>,
+    val unmount: Set<PluginSlot>,
+    val web: WebOwner?,
+    val webChanged: Boolean,
+    val deactivate: Boolean,
+)
+
+/** 每个连接统一对比可见集合。位置变化不会重置挂载，换代时旧视口已由桥接释放。 */
+internal class PluginMounts {
+    private var authentication: Long? = null
+    private var mounted = emptyMap<PluginSlot, PluginRun>()
+    private var web: WebOwner? = null
+
+    fun reconcile(c: EndpointState, layout: PluginLayout?): MountChanges {
+        val auth = c.authentication.takeIf { c.phase == ConnectionPhase.CONNECTED }
+        val state = c.sessionState
+        val same = auth != null && auth == authentication
+        val before = if (same) mounted else emptyMap()
+        val visible = if (auth != null && layout != null) layout.positions.keys else emptySet()
+        val next = visible.associateWith { state.pluginRun(it.id) }
+        val mount = visible.filterTo(mutableSetOf()) { slot ->
+            val previous = before[slot]
+            previous == null || previous != next[slot] && (previous.snapshot != state.snapshotGeneration ||
+                previous.stream != state.streamId || state.plugins.any { it.id == slot.id && it.state == "running" })
+        }
+        val owner = layout?.webSlot?.takeIf { it in visible }?.let { slot ->
+            val plugin = state.plugins.first { it.id == slot.id }
+            val run = next.getValue(slot)
+            val entry = plugin.webview?.str("entry") ?: return@let null
+            when {
+                plugin.state == "crashed" -> null
+                plugin.state == "stopped" && slot !in mount && web?.run != run -> null
+                else -> WebOwner(slot.id, c.authentication, run, entry)
+            }
+        }
+        val changes = MountChanges(mount, before.keys - visible, owner, web != owner, same && web != null && owner == null)
+        mounted = next
+        authentication = auth
+        web = owner
+        return changes
+    }
+}
 
 @Serializable
 data class PluginEvent(

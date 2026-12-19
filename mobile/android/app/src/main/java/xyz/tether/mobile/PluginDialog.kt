@@ -2,6 +2,9 @@ package xyz.tether.mobile
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -114,6 +117,17 @@ internal class PluginForm(val request: JsonObject) {
 }
 
 @Composable
+internal fun pluginFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedContainerColor = TetherPalette.surfaceBg,
+    unfocusedContainerColor = TetherPalette.insetBg,
+    focusedBorderColor = TetherPalette.accent,
+    unfocusedBorderColor = TetherPalette.controlBorder,
+    focusedTextColor = TetherPalette.textPrimary,
+    unfocusedTextColor = TetherPalette.textPrimary,
+    cursorColor = TetherPalette.accent,
+)
+
+@Composable
 internal fun MobilePlugins.PluginDialog(form: PluginForm, state: SessionState, close: () -> Unit) {
     val spec = form.spec
     fun respond(submit: Boolean) {
@@ -125,6 +139,7 @@ internal fun MobilePlugins.PluginDialog(form: PluginForm, state: SessionState, c
     }
     AlertDialog(
         onDismissRequest = { respond(false) },
+        containerColor = TetherPalette.surfaceBg,
         title = { Text(spec.str("title")) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -135,9 +150,15 @@ internal fun MobilePlugins.PluginDialog(form: PluginForm, state: SessionState, c
                     val label = field.str("label") + if (field.flag("required")) " *" else ""
                     val kind = field.str("kind")
                     when (kind) {
-                        "boolean" -> Row {
+                        "boolean" -> Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+                                value.booleanOrNull == true, enabled = !form.submitting, role = Role.Switch,
+                            ) { form.values[key] = JsonPrimitive(it) },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             Text(label,Modifier.weight(1f))
-                            Switch(value.booleanOrNull == true,{ form.values[key] = JsonPrimitive(it) },enabled = !form.submitting)
+                            Switch(value.booleanOrNull == true, null, enabled = !form.submitting)
                         }
                         "select","runner","workspace","bot","brain" -> {
                             val options = when (kind) {
@@ -154,7 +175,7 @@ internal fun MobilePlugins.PluginDialog(form: PluginForm, state: SessionState, c
                         else -> {
                             val multiline = kind == "textarea" || kind == "multiline"
                             OutlinedTextField(value.contentOrNull.orEmpty(),{ form.values[key] = JsonPrimitive(it) },
-                                Modifier.fillMaxWidth(),enabled = !form.submitting,label = { Text(label) },
+                                Modifier.fillMaxWidth().heightIn(min = 48.dp), colors = pluginFieldColors(), enabled = !form.submitting,label = { Text(label) },
                                 placeholder = { Text(field.str("placeholder")) },
                                 singleLine = !multiline,minLines = if (multiline) 3 else 1,
                                 visualTransformation = if (field.flag("secret")) PasswordVisualTransformation() else VisualTransformation.None)
@@ -162,10 +183,10 @@ internal fun MobilePlugins.PluginDialog(form: PluginForm, state: SessionState, c
                     }
                     if (field.str("description").isNotBlank()) Text(field.str("description"),style = MaterialTheme.typography.bodySmall)
                 }
-                form.error?.let { Text(it,color = MaterialTheme.colorScheme.error) }
+                form.error?.let { Text(it,color = TetherPalette.errorText) }
             }
         },
-        confirmButton = { Button({ respond(true) },enabled = !form.submitting) { Text(if (form.submitting) "发送中…" else spec.str("submit_label","确认")) } },
-        dismissButton = { TextButton({ respond(false) },enabled = !form.submitting) { Text(spec.str("cancel_label","取消")) } },
+        confirmButton = { Button({ respond(true) }, Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp), enabled = !form.submitting) { Text(if (form.submitting) "发送中…" else spec.str("submit_label","确认")) } },
+        dismissButton = { TextButton({ respond(false) }, Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp), enabled = !form.submitting) { Text(spec.str("cancel_label","取消")) } },
     )
 }

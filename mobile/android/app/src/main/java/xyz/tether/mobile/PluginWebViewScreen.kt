@@ -1,7 +1,11 @@
 package xyz.tether.mobile
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
+import android.content.MutableContextWrapper
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.net.Uri
 import android.util.Base64
 import android.webkit.*
@@ -10,7 +14,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
@@ -29,7 +32,7 @@ internal fun JsonObject.androidTheme(theme: JsonObject): JsonObject {
     return if (app === this) local else merge { put("app",local) }
 }
 
-private fun TetherColors.webTheme() = buildJsonObject {
+internal fun TetherColors.webTheme() = buildJsonObject {
     val reduced = !android.animation.ValueAnimator.areAnimatorsEnabled()
     fun Color.hex() = "#%06x".format(toArgb() and 0xffffff)
     put("theme",if (dark) "dark" else "light")
@@ -49,37 +52,80 @@ private fun TetherColors.webTheme() = buildJsonObject {
     """.trimIndent())
 }
 
+// 页面属于连接代次与插件运行实例。Compose 只接管承载容器，不负责注销页面。
 @Composable
-internal fun PluginWebViewScreen(p: PluginSummary,host: MobilePlugins) {
-    var generation by remember(p.id) { mutableIntStateOf(1) }
-    DisposableEffect(p.id) {
-        onDispose { host.runRpc { host.call("webview_activate",null) } }
+internal fun PluginWebViewScreen(page: PluginPage) {
+    val error = page.error
+    if (error != null) {
+        androidx.compose.material3.TextButton({ page.retry() }) {
+            androidx.compose.material3.Text("$error · 重试")
+        }
+        return
     }
-    key(p.id,generation) {
-        PluginPage(p,host,generation) { generation++ }
-    }
+    AndroidView(
+        factory = { FrameLayout(it) },
+        modifier = Modifier.fillMaxSize(),
+        onRelease = { page.detach(it) },
+        update = { page.attach(it) },
+    )
 }
 
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-private fun PluginPage(p: PluginSummary,host: MobilePlugins,generation: Int,rebuild: () -> Unit) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val theme by rememberUpdatedState(TetherPalette.webTheme())
-    val view = remember(p.id) { WebView(context) }
-    var page by remember { mutableStateOf("") }
-    var init by remember { mutableStateOf<JsonObject?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val destroyed = remember { java.util.concurrent.atomic.AtomicBoolean() }
-    fun deliver(data: JsonObject) {
-        if (destroyed.get()) return
+internal class PluginPage(
+    val owner: WebOwner,
+    private val host: MobilePlugins,
+    application: Context,
+    private val generation: Int,
+    initialTheme: JsonObject,
+) {
+    private val context = MutableContextWrapper(application)
+    private val scope = CoroutineScope(host.scope.coroutineContext + SupervisorJob(host.scope.coroutineContext[Job]))
+    @Volatile private var theme = initialTheme
+    private val view = WebView(context)
+    private var page = ""
+    private var init: JsonObject? = null
+    var error by mutableStateOf<String?>(null)
+        private set
+    private val destroyed = java.util.concurrent.atomic.AtomicBoolean()
+    private val origin = pluginOrigin(owner.id)
+
+    private fun currentOwner(): Boolean {
+        val c = host.endpoint.state.value
+        return !destroyed.get() && c.phase == ConnectionPhase.CONNECTED && c.hostKey == host.host &&
+            c.authentication == owner.authentication && c.sessionState.pluginRun(owner.id) == owner.run
+    }
+
+    fun attach(container: FrameLayout) {
+        if (destroyed.get() || view.parent === container) return
+        (view.parent as? ViewGroup)?.removeView(view)
+        context.baseContext = container.context
+        container.addView(view, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+    }
+
+    fun detach(container: FrameLayout) {
+        if (view.parent !== container) return
+        container.removeView(view)
+        context.baseContext = container.context.applicationContext
+    }
+
+    fun updateTheme(next: JsonObject) {
+        if (theme == next) return
+        theme = next
+        if (page.isNotEmpty()) deliver(buildJsonObject { put("theme", next) })
+    }
+
+    fun retry() = host.rebuildWeb(this)
+
+    private fun deliver(data: JsonObject) {
+        if (!currentOwner()) return
         val message = data.merge { put("generation",generation); put("page",page) }
         view.evaluateJavascript("window.__tetherHostDeliver?.($message)",null)
     }
-    val origin = remember(p.id) { pluginOrigin(p.id) }
-    fun local(uri: Uri) = uri.scheme == "https" && uri.authority == Uri.parse(origin).authority &&
+
+    private fun local(uri: Uri) = uri.scheme == "https" && uri.authority == Uri.parse(origin).authority &&
         uri.pathSegments.none { it == ".." }
-    DisposableEffect(view) {
+
+    @SuppressLint("SetJavaScriptEnabled")
+    fun start() {
         view.settings.apply {
             allowContentAccess = false
             allowFileAccess = false
@@ -92,15 +138,17 @@ private fun PluginPage(p: PluginSummary,host: MobilePlugins,generation: Int,rebu
             @JavascriptInterface fun postMessage(text: String) {
                 scope.launch {
                     val msg = runCatching { WireJson.parseToJsonElement(text).jsonObject }.getOrNull() ?: return@launch
+                    if (!currentOwner() || msg.num("generation") != generation) return@launch
                     if (msg.str("kind") == "hello") {
                         page = msg.str("page")
                         return@launch
                     }
                     val current = msg.str("page")
+                    if (current != page || current.isEmpty()) return@launch
                     val result = runCatching {
                         if (msg.str("kind") == "init") requireNotNull(init).androidTheme(theme)
                         else {
-                            val response = host.call("webview_rpc",p.id) {
+                            val response = host.call("webview_rpc",owner.id) {
                                 put("method",msg.str("method"))
                                 put("params",msg.obj("params") ?: JsonObject(emptyMap()))
                             }
@@ -122,11 +170,9 @@ private fun PluginPage(p: PluginSummary,host: MobilePlugins,generation: Int,rebu
         },"TetherNative")
         view.webViewClient = object : WebViewClient() {
             override fun onRenderProcessGone(view: WebView,detail: RenderProcessGoneDetail): Boolean {
-                if (destroyed.compareAndSet(false,true)) {
-                    scope.cancel()
-                    (view.parent as? android.view.ViewGroup)?.removeView(view)
-                    view.destroy()
-                    rebuild()
+                if (!destroyed.get()) {
+                    destroy(crashed = true)
+                    host.rebuildWeb(this@PluginPage)
                 }
                 return true
             }
@@ -154,7 +200,7 @@ private fun PluginPage(p: PluginSummary,host: MobilePlugins,generation: Int,rebu
                     return WebResourceResponse("application/javascript","utf-8",context.assets.open("plugin-bridge.js"))
                 return runCatching {
                     val asset = runBlocking {
-                        host.call("read_asset",p.id) { put("path",path) }.jsonObject
+                        host.call("read_asset",owner.id) { put("path",path) }.jsonObject
                     }
                     val mime = asset.str("mime_type").substringBefore(';')
                     val bytes = Base64.decode(asset.str("data_base64"),Base64.DEFAULT)
@@ -169,37 +215,35 @@ private fun PluginPage(p: PluginSummary,host: MobilePlugins,generation: Int,rebu
                 }.getOrElse { denied() }
             }
         }
-        onDispose {
-            if (destroyed.compareAndSet(false,true)) {
-                view.stopLoading()
-                view.removeJavascriptInterface("TetherNative")
-                view.destroy()
+        scope.launch {
+            runCatching {
+                host.call("webview_activate", owner.id)
+                if (!currentOwner()) return@launch
+                init = host.call("webview_init", owner.id).jsonObject
+                if (currentOwner()) view.loadUrl(origin + owner.entry)
+            }.onFailure { if (isActive) error = it.message ?: "插件页面加载失败" }
+        }
+        scope.launch {
+            host.endpoint.liveEvents.collect { e ->
+                if (e.hostKey == host.host && e.frame.event == "plugins.webview_event" && page.isNotEmpty()) {
+                    val event = e.frame.payload as PluginEvent
+                    if (event.id == owner.id) deliver(buildJsonObject {
+                        put("event",event.event)
+                        put("params",if (event.event == "app.changed") event.params.androidTheme(theme) else event.params)
+                    })
+                }
             }
         }
     }
-    LaunchedEffect(view) {
-        runCatching {
-            host.call("webview_activate",p.id)
-            init = host.call("webview_init",p.id).jsonObject
-            if (!destroyed.get()) view.loadUrl(origin + p.webview?.str("entry"))
-        }.onFailure { if (isActive) error = it.message ?: "插件页面加载失败" }
-    }
-    LaunchedEffect(theme,page) {
-        if (page.isNotEmpty()) deliver(buildJsonObject { put("theme",theme) })
-    }
-    LaunchedEffect(view) {
-        host.endpoint.liveEvents.collect { e ->
-            if (e.hostKey == host.host && e.frame.event == "plugins.webview_event" && page.isNotEmpty()) {
-                val event = e.frame.payload as PluginEvent
-                if (event.id == p.id) deliver(buildJsonObject {
-                    put("event",event.event)
-                    put("params",if (event.event == "app.changed") event.params.androidTheme(theme) else event.params)
-                })
-            }
+
+    fun destroy(crashed: Boolean = false) {
+        if (!destroyed.compareAndSet(false, true)) return
+        scope.cancel()
+        (view.parent as? ViewGroup)?.removeView(view)
+        if (!crashed) {
+            view.stopLoading()
+            view.removeJavascriptInterface("TetherNative")
         }
-    }
-    if (error == null) AndroidView({ view },Modifier.fillMaxSize())
-    else androidx.compose.material3.TextButton(rebuild) {
-        androidx.compose.material3.Text("$error · 重试")
+        view.destroy()
     }
 }

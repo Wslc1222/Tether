@@ -1,6 +1,8 @@
 package xyz.tether.mobile
 
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.input.TextFieldValue
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -24,12 +26,23 @@ class PluginRegressionTest {
         val app = generateSequence(java.io.File("").absoluteFile) { it.parentFile }
             .first { it.resolve("mobile/android/app").isDirectory }.resolve("mobile/android/app")
         val renderers = app.resolve("src/main/java/xyz/tether/mobile").listFiles()!!.filter {
-            it.name in setOf("PluginRenderer.kt", "PluginInputs.kt", "PluginDiffEditor.kt")
+            it.name in setOf("PluginRenderer.kt", "PluginInputs.kt", "PluginDiffEditor.kt", "PluginChatKit.kt")
         }
-        assertEquals(3, renderers.size)
+        assertEquals(4, renderers.size)
         val source = renderers.joinToString("\n") { it.readText() }.filterNot { it.isWhitespace() }
         assertEquals(1, Regex("""\.horizontalScroll\(""").findAll(source).count())
-        assertTrue(source.contains("widthIn(max=LocalConfiguration.current.screenWidthDp.dp).horizontalScroll("))
+        assertFalse(source.contains("screenWidthDp"))
+        assertTrue(source.contains("widthIn(max=pluginViewportWidth(LocalSlotMaxWidth.current)).horizontalScroll("))
+        assertEquals(320.dp, pluginViewportWidth(320.dp))
+        assertEquals(872.dp, pluginViewportWidth(872.dp))
+        assertTrue(pluginViewportWidth(Dp.Unspecified).value.isFinite())
+        assertTrue(pluginViewportWidth(Dp.Infinity).value.isFinite())
+    }
+
+    @Test fun diffNumbersAdvanceOnlyOnTheSideContainingTheLine() {
+        val lines = numberedDiff("a\nb\nc", "a\nx\ny\nc")
+        assertEquals(listOf(1, 2, null, null, 3), lines.map { it.before })
+        assertEquals(listOf(1, null, 2, 3, 4), lines.map { it.after })
     }
 
     @Test fun surfacesBeforeFirstMountAreOrderedAndDoNotAdvanceFeed() {
@@ -254,5 +267,61 @@ class PluginRegressionTest {
         assertTrue(event.copy(node = timeline.merge {
             put("minimap",JsonArray(listOf(obj("""{"id":"m","loaded":false}"""))))
         }).invalidatesJump("chat","a","m"))
+    }
+
+    private fun workspaceDiffToolbar() = obj("""{
+            "kind":"row","gap":"xs","align":"center","wrap":false,"children":[
+                {"kind":"box","grow":true,"children":[{"kind":"text","value":"Tether","truncate":true}]},
+                {"kind":"box","fit_content":true,"max_width":160,"children":[{"kind":"badge","label":"main"}]},
+                {"kind":"text","value":"+24"},{"kind":"text","value":"-6"},
+                {"kind":"button","action_id":"diff.mode","icon":"columns-2","icon_only":true},
+                {"kind":"button","action_id":"diff.wrap","icon":"wrap-text","icon_only":false,"label":"软换行"},
+                {"kind":"button","action_id":"diff.refresh","icon":"refresh-cw","icon_only":true},
+                {"kind":"button","action_id":"diff.reveal","icon":"folder-open","icon_only":true},
+                {"kind":"button","action_id":"diff.open","icon":"external-link","icon_only":true},
+                {"kind":"button","action_id":"diff.panel","icon":"panel-right","icon_only":true}
+            ]}""")
+
+    @Test fun workspaceDiffToolbarScrollsWithBoundedTitleAndAllSixActions() {
+        val row = workspaceDiffToolbar()
+        val children = row.nodes("children")
+        for (panel in listOf(320, 360, 412)) {
+            val viewport = (panel - 24).dp // Panel 左右各 12dp 内边距
+            val limit = requireNotNull(scrollingToolbarGrowLimit(viewport, row.str("kind"), row.flag("wrap"), children))
+            assertTrue(limit.value.isFinite() && limit > 0.dp && limit < viewport)
+            assertTrue(limit + 48.dp * 6 + 8.dp * 6 > viewport)
+        }
+        assertNull(scrollingToolbarGrowLimit(360.dp, "row", true, children))
+        assertNull(scrollingToolbarGrowLimit(896.dp, "row", false, children))
+    }
+
+    @Test fun workspaceDiffSplitToolbarUsesMeasuredPaneAtMediumAndExpandedBoundaries() {
+        val row = workspaceDiffToolbar()
+        val children = row.nodes("children")
+        val buttons = children.filter { it.str("kind") == "button" }
+        assertEquals(6, buttons.size)
+        val controls = 48.dp * buttons.size + 8.dp * (children.size - 1)
+        for ((window, expectedSlot, expectedPane) in listOf(
+            Triple(696, 600, 332),
+            Triple(720, 624, 356),
+            Triple(768, 672, 404),
+            Triple(984, 600, 332),
+        )) {
+            val slot = computePaneLayout(window.dp).mainWidth - 24.dp
+            assertEquals(expectedSlot.dp, slot)
+            // 双栏两侧各 6dp 内边距、240dp 文件栏、分隔符两侧各 8dp 间距。
+            val pane = slot - 12.dp - 240.dp - 16.dp
+            assertEquals(expectedPane.dp, pane)
+            assertNull(scrollingToolbarGrowLimit(slot, row.str("kind"), row.flag("wrap"), children))
+            for (measured in listOf(pane, pane - 1.dp)) {
+                val viewport = pluginViewportWidth(slot, measured)
+                assertEquals(measured, viewport)
+                val limit = requireNotNull(scrollingToolbarGrowLimit(viewport, row.str("kind"), row.flag("wrap"), children))
+                assertTrue(limit.value.isFinite() && limit > 0.dp && limit <= viewport * 0.5f)
+                assertTrue(controls + limit > viewport)
+                // 水平滚动内部再遇到无界约束时仍使用右栏宽，而非回退到整页。
+                assertEquals(measured, pluginViewportWidth(viewport, Dp.Infinity))
+            }
+        }
     }
 }

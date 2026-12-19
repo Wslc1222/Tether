@@ -8,7 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -35,7 +35,6 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -55,6 +54,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,8 +66,14 @@ import kotlin.math.roundToInt
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 
+internal fun sessionListPlugins(
+    plugins: List<PluginSummary>,
+    actions: PluginActions,
+    hasRail: Boolean,
+): List<PluginDrawerEntry> = plugins.mapNotNull { actions.drawerEntry(it, hasRail) }
+
 @Composable
-internal fun SessionDrawer(
+internal fun SessionListPane(
     connection: EndpointState,
     endpoint: RelayMacEndpoint,
     visible: Boolean,
@@ -85,6 +91,7 @@ internal fun SessionDrawer(
     onSettings: () -> Unit,
 ) {
     val palette = TetherPalette
+    val hasRail = LocalWindowClass.current != TetherWindowClass.Compact
     val state = connection.sessionState
     val hostKey = connection.hostKey
     val connected = connection.phase == ConnectionPhase.CONNECTED
@@ -104,7 +111,7 @@ internal fun SessionDrawer(
     val grouped = workspaces.groupBy { workspace -> workspace.groupId?.takeIf { id -> groups.any { it.id == id } } }
     val pendingIds = state.pendingSessionIds
     val workspaceNames = workspaces.associate { it.id to it.name }
-    val runnerNames = state.runners.associate { it.id to it.displayName }
+    val runners = state.runners.associateBy(RunnerInfo::id)
     val searchKey = SessionPageKey(null, filter, search.takeIf(String::isNotEmpty))
     val searchPage = state.searchPages[searchKey]
     val searchLoad = hostKey?.let { pageLoads[SessionPageRequestKey(it, searchKey)] }
@@ -174,12 +181,12 @@ internal fun SessionDrawer(
         }
     }
 
-    Column(Modifier.fillMaxSize().imePadding().padding(top = 4.dp)) {
+    Column(Modifier.fillMaxSize().background(palette.sidebarBg).imePadding().padding(top = 8.dp)) {
         Column(Modifier.padding(horizontal = 14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     Modifier.weight(1f).clip(searchShape).background(palette.surfaceBg).border(1.dp, palette.hairline, searchShape)
-                        .clickable(role = Role.Button, onClick = onPickHost).heightIn(min = 42.dp).padding(horizontal = 10.dp),
+                        .clickable(role = Role.Button, onClick = onPickHost).heightIn(min = 48.dp).padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
@@ -189,10 +196,10 @@ internal fun SessionDrawer(
                         Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
-                    connection.rttMs?.let { Text("${it}ms", color = tint, style = MaterialTheme.typography.labelSmall) }
+                    connection.rttMs?.let { Text("${it} ms", color = tint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall) }
                     Icon(Icons.Filled.KeyboardArrowDown, "切换主机", Modifier.size(16.dp), palette.textSecondary)
                 }
-                IconButton(
+                TouchIconButton(
                     enabled = workspaces.isNotEmpty(),
                     onClick = {
                         setExpansion(
@@ -216,10 +223,10 @@ internal fun SessionDrawer(
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
                 cursorBrush = SolidColor(palette.accent),
-                modifier = Modifier.fillMaxWidth().onFocusChanged { searchFocused = it.isFocused }.padding(top = 6.dp),
+                modifier = Modifier.fillMaxWidth().onFocusChanged { searchFocused = it.isFocused }.padding(top = 8.dp),
                 decorationBox = { input ->
                     Row(
-                        Modifier.fillMaxWidth().heightIn(min = 38.dp).clip(searchShape).background(palette.surfaceBg)
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(searchShape).background(palette.surfaceBg)
                             .border(1.dp, if (searchFocused) palette.accent else palette.controlBorder, searchShape)
                             .padding(start = 10.dp, end = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -230,7 +237,7 @@ internal fun SessionDrawer(
                             if (query.isEmpty()) Text("搜索全量历史会话", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
                             input()
                         }
-                        if (query.isNotEmpty()) IconButton({ query = "" }, Modifier.size(34.dp)) {
+                        if (query.isNotEmpty()) TouchIconButton({ query = "" }) {
                             Icon(Icons.Filled.Close, "清除搜索", Modifier.size(16.dp), palette.textSecondary)
                         }
                     }
@@ -241,16 +248,16 @@ internal fun SessionDrawer(
             val counts = listOf(state.totalSessions, state.pendingCount, running)
             Row(
                 Modifier.fillMaxWidth().selectableGroup().padding(vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 SessionFilter.entries.forEach { option ->
                     val active = option == filter
                     Row(
-                        Modifier.clip(CircleShape).background(if (active) palette.accentSoft else palette.surfaceBg)
+                        Modifier.weight(1f).clip(CircleShape).background(if (active) palette.accentSoft else palette.surfaceBg)
                             .border(1.dp, if (active) palette.accent else palette.hairline, CircleShape)
-                            .selectable(active, role = Role.Tab) { filter = option }.heightIn(min = 30.dp).padding(horizontal = 9.dp),
+                            .selectable(active, role = Role.Tab) { filter = option }.heightIn(min = 48.dp).padding(horizontal = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                     ) {
                         if (option != SessionFilter.All) StatusDot(if (option == SessionFilter.Pending) palette.statusWarn else palette.statusOk)
                         Text(
@@ -264,18 +271,18 @@ internal fun SessionDrawer(
         }
 
         LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp)) {
-            val plugins = state.plugins.mapNotNull(pluginActions::drawerEntry)
+            val plugins = sessionListPlugins(state.plugins, pluginActions, hasRail)
             if (plugins.isNotEmpty()) item {
                 Text("插件", Modifier.padding(vertical = 6.dp), color = palette.textSecondary, style = MaterialTheme.typography.labelMedium)
-                Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     plugins.chunked(2).forEach { group ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             for (entry in group) {
                                 val p = entry.plugin
                                 val source = p.rail ?: entry.action
                                 val shape = RoundedCornerShape(10.dp)
                                 Row(
-                                    Modifier.weight(1f).height(38.dp).clip(shape).background(palette.surfaceBg)
+                                    Modifier.weight(1f).heightIn(min = 48.dp).clip(shape).background(palette.surfaceBg)
                                         .border(1.dp, palette.hairline, shape)
                                         .clickable(enabled = connected, role = Role.Button) { onPlugin(entry) }
                                         .padding(horizontal = 8.dp),
@@ -310,7 +317,7 @@ internal fun SessionDrawer(
                 }
                 items(searchPage?.ids.orEmpty().mapNotNull(state.sessions::get), key = { "search:${it.id}" }) { session ->
                     DrawerSessionRow(session, session.id == currentSessionId, session.id in pendingIds,
-                        runnerNames[session.runnerId], workspaceNames[session.workspaceId], now, sessionTags) { onOpenSession(session.id) }
+                        runners[session.runnerId], workspaceNames[session.workspaceId], now, sessionTags) { onOpenSession(session.id) }
                 }
                 if (searchLoad?.error != null || searchPage?.hasMore == true || (busy && searchPage != null)) item(key = "search-more") {
                     DrawerPageButton(
@@ -344,7 +351,7 @@ internal fun SessionDrawer(
                         val open = groupExpanded(groupId)
                         item(key = "group:$groupId") {
                             Row(
-                                Modifier.fillMaxWidth().heightIn(min = 34.dp).clickable(role = Role.Button) {
+                                Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) {
                                     setExpansion(expansion + ("group:$groupId" to !open))
                                 }.semantics { stateDescription = if (open) "已展开" else "已折叠" },
                                 verticalAlignment = Alignment.CenterVertically,
@@ -382,7 +389,7 @@ internal fun SessionDrawer(
                                     Modifier.weight(1f).clickable(role = Role.Button) {
                                         setExpansion(expansion + ("workspace:$id" to !open))
                                     }.semantics { stateDescription = if (open) "已展开" else "已折叠" }
-                                        .heightIn(min = 40.dp).padding(start = 6.dp),
+                                        .heightIn(min = 48.dp).padding(start = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
@@ -398,7 +405,8 @@ internal fun SessionDrawer(
                                     }
                                     Text(total.toString(), style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                                 }
-                                IconButton({ onNewSession(id) }, Modifier.size(40.dp), enabled = connected) {
+                                Spacer(Modifier.size(8.dp))
+                                TouchIconButton({ onNewSession(id) }, enabled = connected) {
                                     Icon(Icons.Filled.Add, "在 ${workspace.name} 新建会话", Modifier.size(17.dp), palette.textSecondary)
                                 }
                             }
@@ -408,7 +416,7 @@ internal fun SessionDrawer(
                             ?.filter { it.workspaceId == id && filter.matches(it, pendingIds) } ?: seed
                         items(visibleSessions, key = { "session:$id:${it.id}" }) { session ->
                             DrawerSessionRow(session, session.id == currentSessionId, session.id in pendingIds,
-                                runnerNames[session.runnerId], null, now, sessionTags) { onOpenSession(session.id) }
+                                runners[session.runnerId], null, now, sessionTags) { onOpenSession(session.id) }
                         }
                         val remaining = (total - visibleSessions.size).coerceAtLeast(0)
                         val hasMore = page?.hasMore == true || remaining > 0
@@ -479,7 +487,7 @@ internal fun SessionDrawer(
                 }
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(17.dp), palette.textSecondary)
             }
-            IconButton(onSettings, Modifier.border(1.dp, palette.hairline, searchShape)) {
+            if (!hasRail) TouchIconButton(onSettings, Modifier.border(1.dp, palette.hairline, searchShape)) {
                 Icon(Icons.Filled.Settings, "设置", tint = palette.textSecondary)
             }
         }
@@ -493,7 +501,7 @@ private fun DrawerPageButton(label: String, enabled: Boolean, more: Boolean, onC
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp).clip(shape).background(palette.railBg)
             .border(1.dp, palette.hairline, shape).clickable(enabled, role = Role.Button, onClick = onClick)
-            .heightIn(min = 34.dp).padding(horizontal = 10.dp),
+            .heightIn(min = 48.dp).padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = if (enabled) palette.accent else palette.textSecondary)
@@ -506,7 +514,7 @@ private fun DrawerSessionRow(
     session: Session,
     selected: Boolean,
     pending: Boolean,
-    runner: String?,
+    runner: RunnerInfo?,
     workspace: String?,
     now: Long,
     sessionTags: @Composable (String) -> Unit,
@@ -514,27 +522,33 @@ private fun DrawerSessionRow(
 ) {
     val palette = TetherPalette
     val shape = RoundedCornerShape(10.dp)
+    val bot = session.origin.botId?.takeUnless { it.isBlank() || it == "mobile" }
     val (status, statusColor) = when {
         pending -> "待处理" to palette.statusWarn
         session.status == SessionStatus.Running -> "运行中" to palette.statusOk
         session.status == SessionStatus.Failed -> "失败" to palette.statusErr
         session.status == SessionStatus.Cancelled -> "已停止" to palette.textSecondary
         session.origin.botId == "mobile" -> "手机" to palette.textSecondary
-        else -> (session.origin.botId ?: "本地") to palette.textSecondary
+        else -> (if (bot == null) "本地" else null) to palette.textSecondary
     }
-    val base = Modifier.fillMaxWidth().padding(vertical = 1.dp).clip(shape)
+    val base = Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(shape)
     Row(
         (if (selected) base.background(palette.accentSoft).border(1.dp, palette.accent, shape) else base)
             .selectable(selected = selected, role = Role.Button, onClick = onClick)
             .heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        StatusDot(RunnerColor(session.runnerId), Modifier.padding(top = 6.dp))
+        RunnerGlyph(session.runnerId, Modifier.padding(top = 2.dp),
+            tint = palette.runnerColor(session.runnerId, runner?.brand))
         Column(Modifier.weight(1f)) {
             Text(session.title.ifBlank { "未命名会话" }, style = MaterialTheme.typography.labelLarge,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(listOfNotNull(workspace, runner ?: session.runnerId, status).joinToString(" · "),
-                style = MaterialTheme.typography.labelSmall, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(listOfNotNull(workspace, runner?.displayName ?: session.runnerId, status).joinToString(" · "),
+                    Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelSmall,
+                    color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (bot != null) SourceTag(bot, Modifier.widthIn(max = 84.dp))
+            }
         }
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(relativeSessionTime(session.displayTimestamp, now), style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)

@@ -145,8 +145,6 @@ private fun PluginUi.imagePicker(key: String): () -> Unit {
     return { picker.launch("image/*") }
 }
 
-internal val LocalPluginButtonSize = staticCompositionLocalOf { 32.dp }
-
 @Composable
 internal fun PluginUi.PluginButton(n: JsonObject) {
     val menuItems = n.nodes("menu_items")
@@ -205,9 +203,8 @@ internal fun PluginUi.PluginButton(n: JsonObject) {
         style == "ghost" || style == "secondary" || iconOnly && style.isEmpty() -> palette.textSecondary
         else -> tone(style.ifBlank { "accent" })
     }
-    val size = LocalPluginButtonSize.current
     val bounds = when {
-        iconOnly -> Modifier.size(size)
+        iconOnly -> Modifier.size(48.dp)
         n.flag("full_width") -> Modifier.fillMaxWidth()
         else -> Modifier
     }
@@ -216,12 +213,12 @@ internal fun PluginUi.PluginButton(n: JsonObject) {
         Row(
             bounds.clip(shape).background(background)
                 .clickable(enabled = enabled, role = Role.Button, onClick = action)
-                .heightIn(min = if (small && !primary) 28.dp else size)
+                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                 .padding(horizontal = if (iconOnly) 0.dp else if (small) 6.dp else 10.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (icon.isNotBlank()) PluginIcon(icon, foreground, Modifier.size(if (size > 32.dp) 19.dp else 16.dp),
+            if (icon.isNotBlank()) PluginIcon(icon, foreground, Modifier.size(20.dp),
                 if (iconOnly) label.ifBlank { n.str("tooltip") } else null)
             if (!iconOnly) Text(label, color = foreground, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 style = when (n.str("size")) {
@@ -306,12 +303,12 @@ internal fun PluginUi.Editor(n: JsonObject) {
     fun confirm() {
         if (selected >= 0) accept(items[selected]) else send(action,draft.submit(n))
     }
-    Column {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (n.flag("allow_images")) {
             val showPicker = !composer || n.nodes("leading_actions").none { it.str("pick_images_for_key") == key }
             if (draft.images.isNotEmpty() || showPicker) Row(
                 Modifier.fillMaxWidth().pluginHorizontalScroll().padding(bottom = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
                 draft.images.forEach { image ->
                     Box(Modifier.size(66.dp).clip(RoundedCornerShape(8.dp)).clickable { draft.images.remove(image) }) {
@@ -320,7 +317,7 @@ internal fun PluginUi.Editor(n: JsonObject) {
                             .background(palette.surfaceBg, RoundedCornerShape(50)).padding(2.dp), "移除图片")
                     }
                 }
-                if (showPicker) IconButton(imagePicker(key), Modifier.size(34.dp)) {
+                if (showPicker) TouchIconButton(imagePicker(key)) {
                     PluginIcon("image", palette.textSecondary, contentDescription = "添加图片")
                 }
             }
@@ -342,7 +339,7 @@ internal fun PluginUi.Editor(n: JsonObject) {
                 }
             }
         }
-        val input = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent {
+        val input = Modifier.fillMaxWidth().heightIn(min = 48.dp).onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent {
             if (it.type != KeyEventType.KeyDown || field.composition != null) return@onPreviewKeyEvent false
             when {
                 selected >= 0 && it.key == Key.DirectionDown -> highlight = (selected + 1) % items.size
@@ -373,8 +370,8 @@ internal fun PluginUi.Editor(n: JsonObject) {
                 singleLine = single, minLines = rows, maxLines = maxRows,
                 cursorBrush = SolidColor(palette.accent), keyboardOptions = options, keyboardActions = actions,
                 decorationBox = { inner ->
-                    val frame = if (composer) Modifier.heightIn(min = 38.dp).padding(horizontal = 6.dp, vertical = 6.dp)
-                        else Modifier.height(38.dp).clip(shape).background(palette.surfaceBg)
+                    val frame = if (composer) Modifier.heightIn(min = 48.dp).padding(horizontal = 6.dp, vertical = 6.dp)
+                        else Modifier.heightIn(min = 48.dp).clip(shape).background(palette.surfaceBg)
                             .border(1.dp, if (focused) palette.accent else palette.controlBorder, shape)
                             .padding(horizontal = 10.dp)
                     Box(frame.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
@@ -385,7 +382,7 @@ internal fun PluginUi.Editor(n: JsonObject) {
                 },
             )
         } else {
-            OutlinedTextField(field, ::change, input, placeholder = { Text(placeholder, maxLines = 1) },
+            OutlinedTextField(field, ::change, input, colors = pluginFieldColors(), placeholder = { Text(placeholder, maxLines = 1) },
                 label = n["label"]?.let { { Text(n.str("label")) } }, minLines = rows, maxLines = maxRows,
                 keyboardOptions = options, keyboardActions = actions)
         }

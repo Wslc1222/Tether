@@ -1,7 +1,9 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 package xyz.tether.mobile
 
+import android.content.Context
 import android.graphics.Bitmap
+import androidx.compose.ui.unit.Dp
 import android.util.LruCache
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -19,56 +21,87 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 
-// 标签处于后台时保留入口和元数据，只有聚焦的槽位进入挂载列表。
-internal class PluginWindows {
-    var sheets by mutableStateOf(listOf<PluginSlot>())
-    var params by mutableStateOf(emptyMap<PluginSlot,JsonObject>())
-        private set
-
-    fun update(slot: PluginSlot, data: JsonObject) {
-        if (!data.flag("open",true)) return close(slot)
-        val previous = params[slot]
-        val next = if (slot.slot == "command_tab" && previous != null) JsonObject(previous + data) else data
-        params = params + (slot to next)
-        if (data.flag("focus",true)) show(slot)
-    }
-
-    fun close(slot: PluginSlot) {
-        params = params - slot
-        sheets = sheets - slot
-    }
-
-    fun show(slot: PluginSlot) {
-        if (slot.slot == "command_tab" && slot !in params)
-            params = params + (slot to JsonObject(emptyMap()))
-        sheets = when (slot.slot) {
-            "modal" -> sheets.filterNot { it.slot == "modal" } + slot
-            "command_tab" -> listOf(slot)
-            else -> sheets.filter { it.slot == "command_tab" } + slot
-        }
-    }
-}
-
 internal class MobilePlugins(
     val endpoint: RelayMacEndpoint,
     val host: String?,
     val scope: CoroutineScope,
+    private val application: Context,
     val error: (String) -> Unit,
 ) {
-    var active by mutableStateOf<String?>(null)
+    private val mounts = PluginMounts()
+    private var webPage by mutableStateOf<PluginPage?>(null)
+    private var webGeneration = 0
+    private var lastTheme = JsonObject(emptyMap())
+    val active get() = windows.active
     val windows = PluginWindows()
     val dialogs = PluginDialogs()
     val editors = PluginEditors()
-    val slots = mutableMapOf<PluginSlot,PluginUi>()
+    private val slots = mutableMapOf<PluginSlot, PluginUi>()
     var workspaceId by mutableStateOf<String?>(null)
     val imageRequests = mutableMapOf<PluginImageKey,Deferred<Bitmap?>>()
     val images = object : LruCache<PluginImageKey,Bitmap>(24 * 1024 * 1024) {
         override fun sizeOf(key: PluginImageKey, value: Bitmap) = value.byteCount
     }
 
-    fun leave() {
-        active = null
-        windows.sheets = emptyList()
+    fun leave() = windows.leave()
+
+    internal fun ui(slot: PluginSlot, run: PluginRun): PluginUi =
+        slots[slot]?.takeIf { it.run == run } ?: PluginUi(this, slot, run).also {
+            editors.bind(slot.id, run)
+            slots[slot] = it
+        }
+
+    fun reconcile(c: EndpointState, layout: PluginLayout?, theme: JsonObject = lastTheme) {
+        val changes = mounts.reconcile(c, layout)
+        lastTheme = theme
+        // 新位置先挂载，迁移中的插件不会因旧位置先隐藏而丢失页面上下文。
+        for (slot in changes.mount) mount(c, slot)
+        for (slot in changes.unmount) {
+            slots[slot]?.let { it.drag = null; it.attempt++ }
+            if (host == c.hostKey) runRpc { call("set_slot_visible", slot.id) { put("slot", slot.slot); put("visible", false) } }
+        }
+        if (changes.webChanged) {
+            webPage?.destroy()
+            webPage = changes.web?.let { PluginPage(it, this, application, ++webGeneration, theme) }
+            webPage?.start()
+            if (changes.deactivate && host == c.hostKey) runRpc { call("webview_activate", null) }
+        } else webPage?.updateTheme(theme)
+    }
+
+    internal fun mount(c: EndpointState, slot: PluginSlot) {
+        val state = c.sessionState
+        val ui = ui(slot, state.pluginRun(slot.id))
+        val web = state.plugins.first { it.id == slot.id }.usesWebView(slot.slot)
+        ui.failure = null
+        ui.attempt++
+        val attempt = ui.attempt
+        scope.launch {
+            runCatching {
+                call("set_slot_visible", slot.id) { put("slot", slot.slot); put("visible", true) }
+                if (!web && slots[slot] === ui && endpoint.state.value.authentication == c.authentication && ui.attempt == attempt)
+                    endpoint.loadPluginViews(host, slot)
+            }.onFailure {
+                if (it !is CancellationException && ui.attempt == attempt && endpoint.state.value.authentication == c.authentication)
+                    ui.failure = it.message ?: "插件视图加载失败"
+            }
+        }
+    }
+
+    fun rebuildWeb(old: PluginPage) {
+        if (webPage !== old) return
+        old.destroy()
+        webPage = PluginPage(old.owner, this, application, ++webGeneration, lastTheme)
+        webPage?.start()
+    }
+
+    @Composable
+    internal fun WebContent(slot: PluginSlot, layout: PluginLayout) {
+        val page = webPage
+        when {
+            slot != layout.webSlot -> Text("当前网页已在另一面板打开", color = TetherPalette.textSecondary)
+            page != null && page.owner.id == slot.id -> key(page) { PluginWebViewScreen(page) }
+            else -> CircularProgressIndicator(Modifier.size(24.dp))
+        }
     }
 
     fun runRpc(block: suspend () -> Unit) = scope.launch {
@@ -93,14 +126,14 @@ internal class MobilePlugins(
         }
     }
 
-    fun open(entry: PluginDrawerEntry) {
+    fun open(entry: PluginDrawerEntry, expanded: Boolean) {
         val p = entry.plugin
+        if (!p.enabled) return
         if (entry.action != null) {
             header(p, entry.action)
             return
         }
-        leave()
-        if (p.target == "main_view") active = p.id
+        if (p.target == "main_view") windows.openMain(p, expanded)
         else p.target?.let { windows.show(PluginSlot(p.id, it)) }
     }
 
@@ -127,9 +160,9 @@ internal fun MobilePlugins.HeaderActions(
     if (entries.isEmpty()) return
     val palette = TetherPalette
     if (entries.size <= directLimit) {
-        Row {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             for ((p,h) in entries) {
-                IconButton({ header(p,h) }, Modifier.size(40.dp)) {
+                TouchIconButton({ header(p,h) }) {
                     BadgedBox(badge = { PluginBadge(p.headerBadges.obj(h.str("id"))) }) {
                         PluginIcon(h.str("icon").ifBlank { p.icon }, palette.textPrimary, Modifier.size(19.dp),
                             h.str("label").ifBlank { p.name })
@@ -144,7 +177,7 @@ internal fun MobilePlugins.HeaderActions(
             badge != null && (badge.flag("dot") || badge.num("count") > 0)
         }
         Box {
-            IconButton({ open = true }, Modifier.size(40.dp)) {
+            TouchIconButton({ open = true }) {
                 BadgedBox(badge = { if (hasBadge) Badge() }) {
                     PluginIcon("blocks", palette.textPrimary, Modifier.size(19.dp), "插件操作")
                 }
@@ -166,7 +199,7 @@ internal fun MobilePlugins.HeaderActions(
 @Composable
 private fun SurfaceTitle(plugin: PluginSummary, params: JsonObject?, modifier: Modifier) {
     val palette = TetherPalette
-    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         PluginIcon(params?.str("icon")?.ifBlank { null } ?: plugin.icon, palette.textSecondary)
         Text(params?.str("title").orEmpty().ifBlank { plugin.name }, Modifier.weight(1f,fill = false),
             style = MaterialTheme.typography.titleMedium, color = palette.textPrimary,
@@ -183,7 +216,8 @@ private fun SurfaceTitle(plugin: PluginSummary, params: JsonObject?, modifier: M
 internal fun MobilePlugins.CommandTabs(plugins: List<PluginSummary>) {
     val tabs = windows.params.filterKeys { it.slot == "command_tab" }
     if (tabs.isEmpty()) return
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp)) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         for ((slot,params) in tabs) {
             val plugin = plugins.find { it.enabled && it.id == slot.id } ?: continue
             TextButton({ windows.show(slot) }) {
@@ -199,6 +233,7 @@ internal fun MobilePlugins.Surfaces(
     workspace: String?,
     session: String?,
     forms: MutableList<PluginForm>,
+    layout: PluginLayout,
     navigate: (PluginDestination) -> Unit,
 ) {
     val state = c.sessionState
@@ -225,46 +260,32 @@ internal fun MobilePlugins.Surfaces(
         }
         endpoint.consumeSurfaces(host,state.pendingSurfaces.size)
     }
-    windows.sheets.forEach { key ->
-        val p = state.plugins.find { it.id == key.id && it.enabled } ?: return@forEach
-        key(key) {
-            val params = windows.params[key]
-            val close = { windows.close(key) }
-            val palette = TetherPalette
-            val body: @Composable (Modifier) -> Unit = { bounds ->
-                Column(bounds.fillMaxWidth().navigationBarsPadding().imePadding()) {
-                    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        SurfaceTitle(p,params,Modifier.weight(1f))
-                        if (key.slot == "command_tab") TextButton({ windows.sheets = windows.sheets - key }) { Text("收起") }
-                        TextButton(close) { Text("关闭") }
-                    }
-                    HorizontalDivider(color = palette.hairline)
-                    Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                        Slot(c,p,key.slot)
-                    }
+    for ((slot, place) in layout.positions) {
+        if (place != SlotPlace.Modal && place != SlotPlace.Dialog && place != SlotPlace.Sheet) continue
+        key(slot) {
+            val close = { windows.close(slot) }
+            if (place == SlotPlace.Sheet) {
+                ModalBottomSheet(
+                    onDismissRequest = close, modifier = Modifier.statusBarsPadding(),
+                    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                    containerColor = TetherPalette.surfaceBg, contentWindowInsets = { WindowInsets(0) },
+                ) {
+                    Panel(c, layout, slot, Modifier.fillMaxWidth().fillMaxHeight(.86f).navigationBarsPadding())
                 }
-            }
-            if (key.slot in listOf("modal","command_tab")) {
+            } else {
+                val width = when (windows.params[slot]?.str("size")) {
+                    "sm" -> 420.dp
+                    "lg" -> 680.dp
+                    "full" -> Dp.Infinity
+                    else -> 540.dp
+                }
                 Dialog(close, DialogProperties(usePlatformDefaultWidth = false)) {
-                    val width = when (params?.str("size")) {
-                        "sm" -> 420.dp
-                        "lg" -> 680.dp
-                        "md" -> 540.dp
-                        else -> if (key.slot == "modal") 540.dp else androidx.compose.ui.unit.Dp.Infinity
+                    Surface(Modifier.safeDrawingPadding().padding(12.dp).widthIn(max = width).fillMaxWidth()
+                        .fillMaxHeight(if (width == Dp.Infinity) 1f else .86f),
+                        shape = MaterialTheme.shapes.large, color = TetherPalette.surfaceBg) {
+                        Panel(c, layout, slot, Modifier.fillMaxSize())
                     }
-                    val bounds = if (width == androidx.compose.ui.unit.Dp.Infinity) Modifier.fillMaxSize()
-                        else Modifier.padding(12.dp).widthIn(max = width).fillMaxHeight(.82f)
-                    Surface(bounds.statusBarsPadding()) { body(Modifier.fillMaxHeight()) }
                 }
-            } else ModalBottomSheet(
-                onDismissRequest = close,
-                modifier = Modifier.statusBarsPadding(),
-                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-                containerColor = palette.surfaceBg,
-                contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
-            ) {
-                body(Modifier.fillMaxHeight(.86f))
             }
         }
     }
@@ -274,82 +295,112 @@ internal fun MobilePlugins.Surfaces(
 }
 
 @Composable
-internal fun MobilePlugins.PluginHostScreen(p: PluginSummary, c: EndpointState, actions: PluginActions, menu: () -> Unit) {
-    key(p.id) {
-        Column(Modifier.fillMaxSize().imePadding()) {
-            val palette = TetherPalette
-            val left = "left_sidebar" in p.slots
-            val right = "right_panel" in p.slots
-            ConversationHeader(p.name, menu, c.sessionState.pendingCount) {
-                if (left) IconButton({ windows.show(PluginSlot(p.id,"left_sidebar")) }, Modifier.size(40.dp)) {
-                    PluginIcon("panel-left", palette.textPrimary, Modifier.size(19.dp), "打开左侧栏")
-                }
-                HeaderActions(c.sessionState.plugins, actions, directLimit = if (left && right) 1 else 2)
-                if (right) IconButton({ windows.show(PluginSlot(p.id,"right_panel")) }, Modifier.size(40.dp)) {
-                    PluginIcon("panel-right", palette.textPrimary, Modifier.size(19.dp), "打开右侧栏")
-                }
-            }
-            if ("main_header" in p.slots) {
-                Box(Modifier.fillMaxWidth().background(palette.surfaceBg).padding(horizontal = 12.dp, vertical = 6.dp)) {
-                    Slot(c,p,"main_header")
+internal fun MobilePlugins.Panel(c: EndpointState, layout: PluginLayout, slot: PluginSlot, modifier: Modifier) {
+    val p = c.sessionState.plugins.first { it.id == slot.id }
+    val palette = TetherPalette
+    val params = windows.params[slot]
+    val background = if (slot.slot == "left_sidebar") palette.sidebarBg else palette.surfaceBg
+    key(slot) {
+        Column(modifier.background(background).imePadding()) {
+            if (slot.slot != "popover" || p.popoverHeader) {
+                Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    SurfaceTitle(p, params, Modifier.weight(1f))
+                    if (slot.slot == "command_tab") TextButton({ windows.collapseTab() }, Modifier.heightIn(min = 48.dp)) { Text("收起") }
+                    TouchIconButton({ windows.close(slot) }) {
+                        PluginIcon("x", palette.textSecondary, Modifier.size(20.dp), "关闭")
+                    }
                 }
                 HorizontalDivider(color = palette.hairline)
             }
-            Box(Modifier.weight(1f).fillMaxWidth()) { Slot(c,p,"main_view") }
+            Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Slot(c, p, slot.slot, layout)
+            }
         }
     }
 }
 
 @Composable
-private fun MobilePlugins.Slot(c: EndpointState,p: PluginSummary,name: String) {
-    val slot = PluginSlot(p.id,name)
-    val run = c.sessionState.pluginRun(p.id)
-    val ui = slots[slot]?.takeIf { it.run == run } ?: PluginUi(this,slot,run).also {
-        editors.bind(p.id,run)
-        slots[slot] = it
-    }
-    val connected = c.phase == ConnectionPhase.CONNECTED
-    var attempt by remember(slot) { mutableIntStateOf(0) }
-    var failure by remember(ui,connected,attempt) { mutableStateOf<String?>(null) }
-    val web = name == "main_view" && p.webview != null
-    val initialRun = remember(slot,connected,c.authentication,attempt) { run }
-    LaunchedEffect(ui,connected,c.authentication,attempt) {
-        if (!connected || (initialRun != run && p.state != "running")) return@LaunchedEffect
-        runCatching {
-            call("set_slot_visible",p.id) { put("slot",name); put("visible",true) }
-            if (!web) endpoint.loadPluginViews(host,slot)
-        }.onFailure { if (it !is CancellationException) failure = it.message ?: "插件视图加载失败" }
-    }
-    DisposableEffect(this,slot,connected) {
-        onDispose {
-            ui.drag = null
-            if (connected && endpoint.state.value.phase == ConnectionPhase.CONNECTED) runRpc {
-                call("set_slot_visible",p.id) { put("slot",name); put("visible",false) }
+internal fun MobilePlugins.PluginHostScreen(
+    p: PluginSummary, c: EndpointState, actions: PluginActions, layout: PluginLayout, menu: () -> Unit,
+) {
+    key(p.id) {
+        Column(Modifier.fillMaxSize().imePadding()) {
+            val palette = TetherPalette
+            val left = "left_sidebar" in p.slots && p.sidebarMode == "plugin"
+            val right = "right_panel" in p.slots
+            val hidden = p.rail?.flag("hide_host_header") == true
+            val tools: @Composable () -> Unit = {
+                if (left) TouchIconButton({
+                    windows.toggleSidebar(PluginSlot(p.id, "left_sidebar"), layout)
+                }) { PluginIcon("panel-left", palette.textPrimary, Modifier.size(20.dp), "切换左侧栏") }
+                HeaderActions(c.sessionState.plugins, actions, directLimit = if (left && right) 1 else 2)
+                if (right) TouchIconButton({
+                    val slot = PluginSlot(p.id, "right_panel")
+                    if (windows.right == slot) windows.close(slot) else windows.show(slot)
+                }) { PluginIcon("panel-right", palette.textPrimary, Modifier.size(20.dp), "切换右侧栏") }
             }
+            if (!hidden) ConversationHeader(p.name, menu, c.sessionState.pendingCount, actions = tools)
+            if (layout.at(SlotPlace.Header) != null) {
+                Box(Modifier.fillMaxWidth().background(palette.surfaceBg).padding(horizontal = 12.dp, vertical = 6.dp)) {
+                    Slot(c, p, "main_header", layout)
+                }
+                HorizontalDivider(color = palette.hairline)
+            }
+            if (hidden) {
+                // 插件自绘标题，宿主只保留导航和上下文动作。
+                Row(Modifier.fillMaxWidth().background(palette.railBg).padding(horizontal = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TouchIconButton(menu) { PluginIcon("layers", palette.textPrimary, Modifier.size(22.dp), "工作区") }
+                    Spacer(Modifier.weight(1f))
+                    tools()
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) { Slot(c, p, "main_view", layout) }
         }
     }
+}
+
+@Composable
+private fun MobilePlugins.Slot(c: EndpointState, p: PluginSummary, name: String, layout: PluginLayout) {
+    val slot = PluginSlot(p.id, name)
+    val ui = ui(slot, c.sessionState.pluginRun(p.id))
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        CompositionLocalProvider(LocalSlotMaxWidth provides maxWidth) {
+            key(ui) { RenderSlot(c, p, ui, layout) }
+        }
+    }
+}
+
+@Composable
+private fun MobilePlugins.RenderSlot(c: EndpointState, p: PluginSummary, ui: PluginUi, layout: PluginLayout) {
+    val slot = ui.slot
+    val name = slot.slot
+    val connected = c.phase == ConnectionPhase.CONNECTED
+    val web = p.usesWebView(name)
     val root = c.sessionState.pluginViews[slot]
-    var waitingTooLong by remember(slot,attempt,root,connected) { mutableStateOf(false) }
-    LaunchedEffect(slot,attempt,root,connected) {
+    val attempt = ui.attempt
+    var waitingTooLong by remember(attempt, root, connected) { mutableStateOf(false) }
+    LaunchedEffect(attempt, root, connected, web) {
         if (connected && !web && root == null) {
             delay(15000)
             waitingTooLong = true
         }
     }
-    val problem = failure ?: p.errorMessage?.takeIf { root == null }
+    val problem = ui.failure ?: p.errorMessage?.takeIf { root == null }
         ?: if (waitingTooLong) "等待插件视图超时" else null
     if (problem != null) {
         Row {
             Text(problem,Modifier.weight(1f))
-            TextButton({ attempt++ },enabled = connected) { Text("重试") }
+            TextButton({ mount(c, slot) },enabled = connected) { Text("重试") }
         }
         return
     }
     if (web) {
-        if (connected) PluginWebViewScreen(p,this)
+        if (connected) WebContent(slot, layout)
         return
     }
-    LaunchedEffect(ui,connected) {
+    LaunchedEffect(ui, connected, c.authentication) {
         ui.sources.clear()
         ui.sourceLocks.clear()
         endpoint.liveEvents.collect { event ->
@@ -375,7 +426,7 @@ private fun MobilePlugins.Slot(c: EndpointState,p: PluginSummary,name: String) {
                 TextButton({ ui.drag = null }) { Text("取消") }
             }
             Column(if (scroll) Modifier.verticalScroll(rememberScrollState()) else Modifier) {
-                val inset = name == "main_view" && root.nodes("children").none { it.str("kind") == "chat_composer" }
+                val inset = name == "main_view" && p.rail?.flag("hide_host_header") != true && root.nodes("children").none { it.str("kind") == "chat_composer" }
                 ui.Node(root, if (inset) Modifier.padding(10.dp) else Modifier)
             }
         }
@@ -385,14 +436,10 @@ private fun MobilePlugins.Slot(c: EndpointState,p: PluginSummary,name: String) {
 @Composable
 internal fun MobilePlugins.StatusItems(plugins: List<PluginSummary>, sessionId: String? = null) {
     val tag = sessionId != null
-    val items = plugins.filter { it.enabled }.flatMap { p ->
-        val entries = if (sessionId != null) listOfNotNull(p.sessionTags.obj(sessionId))
-            else p.statusItems.filterIsInstance<JsonObject>()
-        entries.map { p to it }
-    }
+    val items = pluginStatusItems(plugins, sessionId)
     if (items.isEmpty()) return
     Row(Modifier.widthIn(max = if (tag) 108.dp else androidx.compose.ui.unit.Dp.Infinity)
-        .horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        .horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         items.forEach { (p,item) ->
             val active = item.flag("active")
             val color = if (active) TetherPalette.accent else tone(item.str("tone","muted"))
@@ -400,7 +447,7 @@ internal fun MobilePlugins.StatusItems(plugins: List<PluginSummary>, sessionId: 
             val action = item.str("action_id")
             val icon = item.str("icon").takeIf { !tag || hasPluginIcon(it) }.orEmpty()
             val label = item.str("label")
-            Row(Modifier.widthIn(max = if (tag) 86.dp else 180.dp)
+            Row(Modifier.widthIn(min = 48.dp, max = if (tag) 86.dp else 180.dp).heightIn(min = 48.dp)
                 .clip(shape).background(TetherPalette.softBackground(color))
                 .then(if (active) Modifier.border(1.dp, color.copy(alpha = .65f), shape) else Modifier)
                 .semantics {
@@ -411,8 +458,8 @@ internal fun MobilePlugins.StatusItems(plugins: List<PluginSummary>, sessionId: 
                     val popover = !tag && p.headers.any { it.str("mode") == "popover" && it.str("id") == action }
                     if (popover) {
                         val slot = PluginSlot(p.id,"popover")
-                        if (slot in windows.sheets) {
-                            windows.sheets = windows.sheets - slot
+                        if (windows.right == slot) {
+                            windows.close(slot)
                             return@clickable
                         }
                         windows.show(slot)
@@ -420,7 +467,7 @@ internal fun MobilePlugins.StatusItems(plugins: List<PluginSummary>, sessionId: 
                     dispatch(p.id,action,item["payload"],if (popover) "popover" else null,
                         if (tag) "session_tag" else "status_item")
                 }.padding(horizontal = 7.dp, vertical = if (tag) 3.dp else 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (icon.isNotBlank()) PluginIcon(icon, color, Modifier.size(if (tag) 13.dp else 15.dp))
                 if (!tag || icon.isBlank()) Text(label, color = color, style = MaterialTheme.typography.labelSmall,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)

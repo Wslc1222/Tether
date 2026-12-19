@@ -9,11 +9,17 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -31,6 +37,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -48,10 +55,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -60,7 +68,8 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -85,6 +94,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -94,12 +104,124 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 internal const val PHOTO_LIMIT = 5
 
+// 执行器可以在不同轮次复用局部 ID，提交和编辑进度必须跟随完整请求。
+internal data class ControlKey(val requestId: String, val localId: String)
+
+internal val PendingApproval.controlKey get() = ControlKey(requestId, approvalId)
+internal val PendingUserQuestion.controlKey get() = ControlKey(requestId, questionId)
+
+internal class QuestionProgress(val key: ControlKey) {
+    var page by mutableStateOf(0)
+    val selections = mutableStateMapOf<String, List<String>>()
+    val custom = mutableStateMapOf<String, String>()
+}
+
+internal data class ApprovalChoice(val optionId: String?, val label: String, val allow: Boolean)
+
+internal fun approvalChoices(approval: PendingApproval): List<ApprovalChoice> = buildList {
+    // null 是协议的显式拒绝。即使执行器同时返回 decline/cancel，也不能相互替换。
+    add(ApprovalChoice(null, "拒绝请求", false))
+    approval.options.forEach { option ->
+        add(ApprovalChoice(option.id, option.label.ifBlank { option.id }, option.allow))
+    }
+}
+
+internal class ConversationState(val hostKey: String, private val scope: CoroutineScope) {
+    val pane = SupportingPaneState()
+    var draft by mutableStateOf("")
+    var attachments by mutableStateOf(emptyList<Uri>())
+    val uploaded = mutableMapOf<Uri, ImageAttachment>()
+    var preparedSessionId by mutableStateOf<String?>(null)
+    var createdSessionId by mutableStateOf<String?>(null)
+    var deleted by mutableStateOf(false)
+    var failure by mutableStateOf<String?>(null)
+    var acting by mutableStateOf(false)
+        private set
+    var stopping by mutableStateOf(false)
+        private set
+    var submittedApproval by mutableStateOf<ControlKey?>(null)
+        private set
+    var submittedQuestion by mutableStateOf<ControlKey?>(null)
+        private set
+    private var progress: QuestionProgress? = null
+
+    fun question(key: ControlKey?): QuestionProgress? {
+        if (progress?.key != key) progress = key?.let(::QuestionProgress)
+        return progress
+    }
+
+    fun removeAttachment(uri: Uri) {
+        attachments = attachments - uri
+        uploaded.remove(uri)
+    }
+
+    suspend fun upload(endpoint: SessionEndpoint, images: List<Uri>) = images.map { uri ->
+        uploaded[uri] ?: endpoint.uploadImage(uri, expectedHostKey = hostKey).also { uploaded[uri] = it }
+    }
+
+    fun clearDraft() {
+        draft = ""
+        attachments = emptyList()
+        uploaded.clear()
+    }
+
+    fun act(action: suspend () -> Unit) {
+        if (acting) return
+        acting = true
+        failure = null
+        scope.launch {
+            try {
+                remoteAction({ failure = it }, action)
+            } finally {
+                acting = false
+            }
+        }
+    }
+
+    fun stop(endpoint: SessionEndpoint, sessionId: String) {
+        if (stopping) return
+        stopping = true
+        scope.launch {
+            try {
+                remoteAction({ failure = it }) { endpoint.cancelSession(sessionId, expectedHostKey = hostKey) }
+            } finally {
+                stopping = false
+            }
+        }
+    }
+
+    fun approve(approval: PendingApproval, choice: ApprovalChoice, submit: suspend (String?) -> Unit) {
+        if (submittedApproval == approval.controlKey) return
+        act {
+            submit(choice.optionId)
+            submittedApproval = approval.controlKey
+        }
+    }
+
+    fun answer(request: PendingUserQuestion, submit: suspend () -> Unit) {
+        if (submittedQuestion == request.controlKey) return
+        act {
+            submit()
+            submittedQuestion = request.controlKey
+            if (progress?.key == request.controlKey) {
+                progress?.custom?.clear()
+                progress?.selections?.clear()
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SessionDetail(
+internal fun SessionDetail(
+    ui: ConversationState,
+    layout: PaneLayoutSpec,
+    pane: SupportingPaneState,
     sessionId: String,
     endpoint: SessionEndpoint,
     pluginActions: @Composable () -> Unit = {},
@@ -112,60 +234,36 @@ fun SessionDetail(
     onError: (String) -> Unit,
 ) {
     val connection by endpoint.state.collectAsState()
-    val hostKey = connection.hostKey
+    val hostKey = ui.hostKey
     val state = connection.sessionState
     val session = state.sessions[sessionId]
     val runner = state.runners.firstOrNull { it.id == session?.runnerId }
     val running = session?.status == SessionStatus.Running
-    val connected = connection.phase == ConnectionPhase.CONNECTED
+    val connected = connection.hostKey == hostKey && connection.phase == ConnectionPhase.CONNECTED
     val canEdit = connected && session != null && (!running || runner?.supportsSteer == true)
-    val palette = LocalTetherPalette.current
+    val palette = TetherPalette
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val listState = rememberLazyListState()
     var menuOpen by remember { mutableStateOf(false) }
     var confirmingDeletion by remember { mutableStateOf(false) }
-    var acting by remember(sessionId) { mutableStateOf(false) }
-    var stopping by remember(sessionId) { mutableStateOf(false) }
+    val acting = ui.acting
+    val stopping = ui.stopping
     var loadingTimeline by remember(sessionId, state.snapshotGeneration) { mutableStateOf(false) }
     var timelineError by remember(sessionId, state.snapshotGeneration) { mutableStateOf<String?>(null) }
-    var draft by rememberSaveable(sessionId) { mutableStateOf("") }
-    var attachments by remember(sessionId) { mutableStateOf(emptyList<Uri>()) }
-    val uploaded = remember(sessionId) { mutableStateMapOf<Uri, ImageAttachment>() }
     val picker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(PHOTO_LIMIT),
-    ) { uris -> attachments = (attachments + uris).distinct().take(PHOTO_LIMIT) }
+    ) { uris -> ui.attachments = (ui.attachments + uris).distinct().take(PHOTO_LIMIT) }
 
-    fun act(action: suspend () -> Unit) {
-        if (acting) return
-        acting = true
-        scope.launch {
-            try {
-                remoteAction(onError, action)
-            } finally {
-                acting = false
-            }
-        }
+    LaunchedEffect(ui.failure) {
+        ui.failure?.let { onError(it); ui.failure = null }
     }
-
-    fun stop() {
-        if (stopping) return
-        stopping = true
-        val hostKey = connection.hostKey
-        scope.launch {
-            try {
-                remoteAction(onError) { endpoint.cancelSession(sessionId, expectedHostKey = hostKey) }
-            } finally {
-                stopping = false
-            }
-        }
-    }
+    LaunchedEffect(ui.deleted) { if (ui.deleted) onDeleted() }
 
     suspend fun loadTimeline(older: Boolean) {
         if (loadingTimeline) return
         loadingTimeline = true
         timelineError = null
-        val hostKey = connection.hostKey
         try {
             remoteAction({ timelineError = it }) {
                 if (older) endpoint.loadOlderTimeline(sessionId, expectedHostKey = hostKey)
@@ -180,140 +278,184 @@ fun SessionDetail(
     LaunchedEffect(sessionId, connected, state.snapshotGeneration) {
         if (connected && state.needsTimeline(sessionId)) loadTimeline(older = false)
     }
-    DisposableEffect(sessionId, hostKey, endpoint) {
-        onDispose { endpoint.closeTimeline(sessionId, hostKey) }
+    val usage = state.usages[sessionId] ?: session?.usage
+    val approval = state.approvals[sessionId]
+    val question = state.questions[sessionId]
+    val progress = ui.question(question?.controlKey)
+    val inspector = SupportingPaneTarget.SessionInspector(sessionId)
+    val inspecting = pane.target == inspector
+    val toggleInspector: (() -> Unit)? = if (layout.windowClass == TetherWindowClass.Expanded) {
+        { if (inspecting) pane.close() else pane.open(inspector) }
+    } else null
+    val controls: @Composable () -> Unit = {
+        approval?.let { item ->
+            ApprovalCard(item, connected && !ui.acting && ui.submittedApproval != item.controlKey) { choice ->
+                ui.approve(item, choice) { id ->
+                    endpoint.respondApproval(sessionId, item.approvalId, id, expectedHostKey = hostKey)
+                }
+            }
+        }
+        if (question != null && progress != null) {
+            // 密答不进入 Compose 的 savedInstanceState，包括输入法编辑状态。
+            CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+                QuestionCard(question, progress, connected && !ui.acting && ui.submittedQuestion != question.controlKey) { answers ->
+                    ui.answer(question) {
+                        endpoint.answerQuestion(sessionId, question.questionId, answers, expectedHostKey = hostKey)
+                    }
+                }
+            }
+        }
     }
-
-    Column(Modifier.fillMaxSize().imePadding()) {
-        val usage = state.usages[sessionId] ?: session?.usage
-        val contextUsage = usage?.context
-        val workspace = state.workspaces.firstOrNull { it.id == session?.workspaceId }
+    val inspectContent: @Composable () -> Unit = {
+        UsageDetails(usage)
+        controls()
+    }
+    Row(Modifier.fillMaxSize().imePadding()) {
         val model = usage?.model ?: session?.model
-        val usageText = contextUsage?.let {
-            listOfNotNull(compactTokens(it.usedTokens), it.windowTokens?.let(::compactTokens)).joinToString("/")
-        }
-        val runnerText = session?.let { listOfNotNull(runner?.displayName ?: it.runnerId, model).joinToString(" ") }
-        ConversationHeader(
-            title = session?.title?.ifBlank { "未命名会话" } ?: "会话",
-            subtitle = listOfNotNull(workspace?.name, runnerText, usageText).joinToString(" · "),
-            onMenu = onMenu,
-            pendingCount = (state.pendingSessionIds - sessionId).size,
-            usage = usage,
-        ) {
-            pluginActions()
-            IconButton(onClick = onNewSession, enabled = connected, modifier = Modifier.size(40.dp)) {
-                Box(
-                    Modifier.size(36.dp).clip(RoundedCornerShape(11.dp)).background(palette.insetBg),
-                    contentAlignment = Alignment.Center,
-                ) { Icon(Icons.Filled.Add, "新建会话", Modifier.size(20.dp)) }
-            }
-            Box {
-                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(40.dp)) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = "更多", modifier = Modifier.rotate(90f))
+        ConversationViewport(Modifier.weight(1f).fillMaxSize(), pending = approval != null || question != null, content = { height ->
+            val workspace = state.workspaces.firstOrNull { it.id == session?.workspaceId }
+            val runnerText = session?.let { listOfNotNull(runner?.displayName ?: it.runnerId, model).joinToString(" ") }
+            ConversationHeader(
+                title = session?.title?.ifBlank { "未命名会话" } ?: "会话",
+                subtitle = listOfNotNull(workspace?.name, runnerText).joinToString(" · "),
+                onMenu = onMenu,
+                pendingCount = (state.pendingSessionIds - sessionId).size,
+                usage = usage,
+                permission = state.permissionMode,
+                compactHeight = height.compact,
+                onInspect = toggleInspector,
+            ) {
+                pluginActions()
+                if (toggleInspector != null) {
+                    TouchIconButton(onClick = toggleInspector) {
+                        PluginIcon("panel-right", if (inspecting) palette.accent else palette.textSecondary,
+                            Modifier.size(22.dp), "上下文与用量")
+                    }
                 }
-                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    DropdownMenuItem(
-                        text = { Text("复制会话 ID") },
-                        onClick = {
-                            menuOpen = false
-                            context.getSystemService(ClipboardManager::class.java)
-                                .setPrimaryClip(ClipData.newPlainText("Tether 会话 ID", sessionId))
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("停止") },
-                        enabled = connected && running && !stopping,
-                        onClick = { menuOpen = false; stop() },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("删除会话", color = if (connected && !acting) palette.statusErr else palette.textSecondary) },
-                        enabled = connected && session != null && !acting,
-                        onClick = { menuOpen = false; confirmingDeletion = true },
-                    )
+                TouchIconButton(onClick = onNewSession, enabled = connected) {
+                    Box(
+                        Modifier.size(36.dp).clip(RoundedCornerShape(11.dp)).background(palette.insetBg),
+                        contentAlignment = Alignment.Center,
+                    ) { Icon(Icons.Filled.Add, "新建会话", Modifier.size(20.dp)) }
+                }
+                Box {
+                    TouchIconButton(onClick = { menuOpen = true }) {
+                        Icon(Icons.Filled.MoreVert, contentDescription = "更多", modifier = Modifier.rotate(90f))
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text("复制会话 ID") },
+                            onClick = {
+                                menuOpen = false
+                                context.getSystemService(ClipboardManager::class.java)
+                                    .setPrimaryClip(ClipData.newPlainText("Tether 会话 ID", sessionId))
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("停止") },
+                            enabled = connected && running && !stopping,
+                            onClick = { menuOpen = false; ui.stop(endpoint, sessionId) },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("删除会话", color = if (connected && !acting) palette.statusErr else palette.textSecondary) },
+                            enabled = connected && session != null && !acting,
+                            onClick = { menuOpen = false; confirmingDeletion = true },
+                        )
+                    }
                 }
             }
-        }
-        val approval = state.approvals[sessionId]
-        val question = state.questions[sessionId]
-        val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-        if (!keyboardVisible || (approval == null && question == null)) OtherPendingBanner(state, sessionId, onOpenSession)
-        ConnectionBanner(connection, onRetry)
+            Column(Modifier.weight(1f).widthIn(max = layout.readingWidth).fillMaxWidth()) {
+                if (height.showExtras) OtherPendingBanner(state, sessionId, onOpenSession)
+                ConnectionBanner(connection, onRetry)
 
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val controlMaxHeight = controlViewportHeight(maxHeight)
-            Column(Modifier.fillMaxSize()) {
-                SessionTimeline(
-                    window = state.timeline?.takeIf { it.sessionId == sessionId },
-                    listState = listState,
-                    runnerId = session?.runnerId.orEmpty(),
-                    runnerName = runner?.displayName ?: session?.runnerId.orEmpty(),
-                    running = running,
-                    loading = loadingTimeline,
-                    connected = connected,
-                    error = timelineError,
-                    onOlder = { scope.launch { loadTimeline(older = true) } },
-                    onLatest = { scope.launch { loadTimeline(older = false) } },
-                    modifier = Modifier.weight(1f),
-                )
-                if (approval != null || question != null) {
-                    Column(
-                        Modifier.fillMaxWidth().heightIn(max = controlMaxHeight)
-                            .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = if (keyboardVisible) 3.dp else 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        approval?.let { item ->
-                            ApprovalCard(item, connected && !acting) { optionId ->
-                                val hostKey = connection.hostKey
-                                act { endpoint.respondApproval(sessionId, item.approvalId, optionId, expectedHostKey = hostKey) }
-                            }
-                        }
-                        question?.let { item ->
-                            QuestionCard(item, connected && !acting) { answers ->
-                                val hostKey = connection.hostKey
-                                act { endpoint.answerQuestion(sessionId, item.questionId, answers, expectedHostKey = hostKey) }
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                    val controlMaxHeight = controlViewportHeight(maxHeight)
+                    Column(Modifier.fillMaxSize()) {
+                        SessionTimeline(
+                            window = state.timeline?.takeIf { it.sessionId == sessionId },
+                            listState = listState,
+                            runnerId = session?.runnerId.orEmpty(),
+                            runner = runner,
+                            runnerName = runner?.displayName ?: session?.runnerId.orEmpty(),
+                            running = running,
+                            loading = loadingTimeline,
+                            connected = connected,
+                            error = timelineError,
+                            onOlder = { scope.launch { loadTimeline(older = true) } },
+                            onLatest = { scope.launch { loadTimeline(older = false) } },
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (approval != null || question != null) {
+                            Column(
+                                Modifier.fillMaxWidth().heightIn(max = controlMaxHeight)
+                                    .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = if (height.compact) 3.dp else 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                controls()
                             }
                         }
                     }
                 }
             }
-        }
-        pluginFooter()
-        ConversationComposer(
-            draft = draft,
-            onDraft = { draft = it },
-            placeholder = when {
-                !connected -> "主机连接已断开"
-                running && !canEdit -> "执行器暂不支持运行中插话"
-                running -> "运行中可随时插话…"
-                else -> "输入指令…"
-            },
-            enabled = canEdit && !acting,
-            sending = acting,
-            attachments = attachments,
-            onRemove = { uri -> attachments = attachments - uri; uploaded.remove(uri) },
-            onAttach = if (runner?.supportsImages == true) {
-                { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
-            } else null,
-            onStop = if (running) ::stop else null,
-            stopEnabled = connected && !stopping,
-            onSend = if (!running || runner?.supportsSteer == true) {
-                {
-                    val prompt = draft.trim()
-                    val images = attachments
-                    act {
-                        val remoteImages = images.map { uri ->
-                            uploaded[uri] ?: endpoint.uploadImage(uri, expectedHostKey = hostKey)
-                                .also { uploaded[uri] = it }
+        }, composer = { height ->
+            Column(Modifier.widthIn(max = layout.readingWidth).fillMaxWidth()) {
+                if (height.showExtras) pluginFooter()
+                ConversationComposer(
+                    height = height,
+                    draft = ui.draft,
+                    onDraft = { ui.draft = it },
+                    placeholder = when {
+                        !connected -> "主机连接已断开"
+                        running && !canEdit -> "执行器暂不支持运行中插话"
+                        running -> "运行中可随时插话…"
+                        else -> "输入指令…"
+                    },
+                    enabled = canEdit && !acting,
+                    sending = acting,
+                    attachments = ui.attachments,
+                    onRemove = ui::removeAttachment,
+                    onAttach = if (runner?.supportsImages == true) {
+                        { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                    } else null,
+                    onStop = if (running) ({ ui.stop(endpoint, sessionId) }) else null,
+                    stopEnabled = connected && !stopping,
+                    metadata = listOfNotNull(connection.hostInfo?.hostName, if (connected) "已连接" else null,
+                        connection.rttMs?.let { "$it ms" }, model, session?.thinkingLevel?.let(::thinkingLabel)).joinToString(" · "),
+                    onSend = if (!running || runner?.supportsSteer == true) {
+                        {
+                            val prompt = ui.draft.trim()
+                            val images = ui.attachments
+                            ui.act {
+                                val remoteImages = ui.upload(endpoint, images)
+                                if (running) endpoint.submitFollowUp(sessionId, prompt, remoteImages, expectedHostKey = hostKey)
+                                else endpoint.sendPrompt(sessionId, prompt, remoteImages, expectedHostKey = hostKey)
+                                ui.clearDraft()
+                            }
                         }
-                        if (running) endpoint.submitFollowUp(sessionId, prompt, remoteImages, expectedHostKey = hostKey)
-                        else endpoint.sendPrompt(sessionId, prompt, remoteImages, expectedHostKey = hostKey)
-                        draft = ""
-                        attachments = emptyList()
-                        uploaded.clear()
+                    } else null,
+                )
+            }
+        })
+        if (inspecting && layout.windowClass == TetherWindowClass.Expanded) {
+            val inspectorBody: @Composable () -> Unit = {
+                Column(Modifier.fillMaxWidth().background(palette.surfaceBg).padding(horizontal = 16.dp)) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 60.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("上下文与用量", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        TouchIconButton(onClick = { pane.close() }) { Icon(Icons.Filled.Close, "关闭辅助栏") }
                     }
+                    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)) { inspectContent() }
                 }
-            } else null,
-        )
+            }
+            if (layout.supportingPlacement == SupportingPanePlacement.Docked) {
+                Box(Modifier.width(layout.rightWidth).fillMaxHeight().background(palette.surfaceBg)
+                    .border(1.dp, palette.hairline).padding(horizontal = 1.dp)) { inspectorBody() }
+            } else {
+                ModalBottomSheet(onDismissRequest = { pane.close() }, containerColor = palette.surfaceBg) {
+                    inspectorBody()
+                }
+            }
+        }
     }
 
     if (confirmingDeletion) {
@@ -326,16 +468,61 @@ fun SessionDetail(
                     enabled = connected && !acting,
                     onClick = {
                         confirmingDeletion = false
-                        val hostKey = connection.hostKey
-                        act {
+                        ui.act {
                             endpoint.deleteSession(sessionId, expectedHostKey = hostKey)
-                            onDeleted()
+                            ui.deleted = true
                         }
                     },
                 ) { Text("删除", color = palette.statusErr) }
             },
             dismissButton = { TextButton(onClick = { confirmingDeletion = false }) { Text("取消") } },
         )
+    }
+}
+
+internal data class ConversationHeight(
+    val compact: Boolean,
+    val minBodyHeight: Dp,
+) {
+    val draftLines get() = if (compact) 1 else 4
+    val draftMaxHeight get() = if (compact) 48.dp else 112.dp
+    val showExtras get() = !compact
+    fun bodyHeight(remaining: Dp) = maxOf(remaining, minBodyHeight)
+}
+
+// 高度已经扣除安全区和 IME。保留主内容和待处理卡各自可滚动的视口。
+internal fun conversationHeight(available: Dp, imeVisible: Boolean, pending: Boolean): ConversationHeight {
+    val compact = imeVisible || available < (if (pending) 620.dp else 540.dp)
+    // 紧凑顶栏含进度条 50dp。常规模式还须容纳权限行、跨会话提醒和连接提示。
+    val headerAndBanners = if (compact) 50.dp else 104.dp + 60.dp + 60.dp
+    val body = if (pending) 192.dp else 96.dp
+    return ConversationHeight(compact, headerAndBanners + body)
+}
+
+@Composable
+internal fun ConversationViewport(
+    modifier: Modifier,
+    pending: Boolean = false,
+    content: @Composable ColumnScope.(ConversationHeight) -> Unit,
+    composer: @Composable (ConversationHeight) -> Unit,
+) {
+    BoxWithConstraints(modifier) {
+        val spec = conversationHeight(maxHeight, WindowInsets.ime.getBottom(LocalDensity.current) > 0, pending)
+        // 极小分屏不足一行操作加一行正文时，从底部开始并允许滚到顶部。
+        val overflow = rememberScrollState()
+        val frame = if (maxHeight < 104.dp) Modifier.verticalScroll(overflow, reverseScrolling = true).height(104.dp)
+            else Modifier
+        Column(Modifier.fillMaxSize().then(frame), horizontalAlignment = Alignment.CenterHorizontally) {
+            // 先量输入卡，再分配剩余空间。滚动容器内显式给出有限高度，避免 LazyColumn 无界。
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                Column(
+                    Modifier.fillMaxSize().verticalScroll(rememberScrollState(), reverseScrolling = true)
+                        .height(spec.bodyHeight(maxHeight)),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) { content(spec) }
+            }
+            composer(spec)
+        }
     }
 }
 
@@ -347,6 +534,14 @@ private fun compactTokens(amount: Long): String = when {
     else -> "%.1fM".format(amount / 1_000_000.0)
 }
 
+internal val PermissionMode.displayLabel: String
+    get() = when (this) {
+        PermissionMode.CliDefault -> "跟随 CLI 原生"
+        PermissionMode.ReadOnly -> "只读"
+        PermissionMode.AutoExecute -> "自动执行"
+        PermissionMode.FullAccess -> "完全访问"
+    }
+
 @Composable
 internal fun ConversationHeader(
     title: String,
@@ -354,57 +549,65 @@ internal fun ConversationHeader(
     pendingCount: Int,
     subtitle: String = "",
     usage: SessionUsage? = null,
+    permission: PermissionMode? = null,
+    onInspect: (() -> Unit)? = null,
+    compactHeight: Boolean = false,
     actions: @Composable () -> Unit = {},
 ) {
     val palette = TetherPalette
     var showingUsage by remember { mutableStateOf(false) }
     val context = usage?.context
     val window = context?.windowTokens?.takeIf { it > 0 }
-    val tokens = usage?.lastTurn ?: usage?.sessionTotal
-    val input = tokens?.inputTokens?.takeIf { it > 0 }
-    val cached = tokens?.cachedInputTokens
-    val canShowUsage = context != null || tokens != null
+    val expanded = LocalWindowClass.current == TetherWindowClass.Expanded
+    val popover = !expanded && usage != null
+    LaunchedEffect(popover) { if (!popover) showingUsage = false }
     Column(Modifier.fillMaxWidth().background(palette.railBg)) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(end = 4.dp),
+            Modifier.fillMaxWidth().then(if (compactHeight) Modifier.height(48.dp) else Modifier.heightIn(min = 64.dp))
+                .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            IconButton(onClick = onMenu) {
+            TouchIconButton(onClick = onMenu) {
                 BadgedBox(badge = { PendingBadge(pendingCount) }) {
-                    Icon(Icons.Filled.Menu, "工作区抽屉", Modifier.size(22.dp), palette.textPrimary)
+                    Icon(Icons.Filled.Menu, if (expanded) "切换会话栏" else "工作区抽屉", Modifier.size(22.dp), palette.textPrimary)
                 }
             }
             Box(Modifier.weight(1f)) {
                 Column(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
-                        .clickable(enabled = canShowUsage, role = Role.Button, onClickLabel = "查看上下文和缓存用量") {
-                            showingUsage = true
-                        }.padding(vertical = 6.dp),
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = popover || onInspect != null, role = Role.Button, onClickLabel = "查看上下文与用量") {
+                            if (onInspect != null) onInspect() else showingUsage = true
+                        }.padding(vertical = 5.dp),
+                    verticalArrangement = Arrangement.Center,
                 ) {
                     Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (subtitle.isNotBlank()) {
+                    if (!compactHeight && subtitle.isNotBlank()) {
                         Text(subtitle, style = MaterialTheme.typography.labelSmall, color = palette.textSecondary,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                DropdownMenu(showingUsage, { showingUsage = false }) {
-                    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text("上下文用量", style = MaterialTheme.typography.titleSmall)
-                        if (context != null) {
-                            val capacity = window?.let { " / " + "%,d".format(it) }.orEmpty()
-                            Text("%,d".format(context.usedTokens) + capacity + " tokens", style = MaterialTheme.typography.bodySmall)
-                        }
-                        tokens?.inputTokens?.let { Text("输入 ${"%,d".format(it)}", style = MaterialTheme.typography.bodySmall) }
-                        tokens?.outputTokens?.let { Text("输出 ${"%,d".format(it)}", style = MaterialTheme.typography.bodySmall) }
-                        if (cached != null) {
-                            val hit = input?.let { " · ${(100.0 * cached / it).coerceIn(0.0, 100.0).roundToInt()}%" }.orEmpty()
-                            Text("缓存命中 ${"%,d".format(cached)}$hit", style = MaterialTheme.typography.bodySmall)
-                        }
-                        tokens?.cacheWriteTokens?.let { Text("缓存写入 ${"%,d".format(it)}", style = MaterialTheme.typography.bodySmall) }
+                DropdownMenu(showingUsage && popover, { showingUsage = false }, modifier = Modifier.widthIn(max = 340.dp)) {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("上下文与用量", style = MaterialTheme.typography.titleMedium)
+                        UsageDetails(usage)
                     }
                 }
             }
             actions()
+        }
+        if (!compactHeight && permission != null) {
+            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Mac 全局默认权限 · ${permission.displayLabel}",
+                    Modifier.weight(1f, fill = false).background(palette.accentSoft, CircleShape)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.labelMedium, color = palette.accent)
+                if (context != null) Text(
+                    listOfNotNull(compactTokens(context.usedTokens), window?.let(::compactTokens)).joinToString(" / "),
+                    style = MaterialTheme.typography.labelMedium, color = palette.textSecondary, fontFamily = FontFamily.Monospace,
+                )
+            }
         }
         if (context != null && window != null) {
             val fraction = (context.usedTokens.toDouble() / window).coerceIn(0.0, 1.0).toFloat()
@@ -412,6 +615,42 @@ internal fun ConversationHeader(
                 Box(Modifier.fillMaxWidth(fraction).height(2.dp).background(palette.accent))
             }
         } else HorizontalDivider(color = palette.hairline)
+    }
+}
+
+@Composable
+private fun UsageDetails(usage: SessionUsage?) {
+    val palette = TetherPalette
+    if (usage == null) Text("暂无用量数据", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
+    usage?.context?.let { context ->
+        val capacity = context.windowTokens?.takeIf { it > 0 }?.let { " / " + "%,d".format(it) }.orEmpty()
+        Text("上下文用量", style = MaterialTheme.typography.titleSmall)
+        Text("%,d".format(context.usedTokens) + capacity + " tokens", fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.bodyMedium, color = palette.accent)
+    }
+    for ((title, tokens) in listOf("本轮用量" to usage?.lastTurn, "会话累计" to usage?.sessionTotal)) {
+        if (tokens == null) continue
+        HorizontalDivider(color = palette.hairline)
+        Text(title, style = MaterialTheme.typography.titleSmall)
+        val input = tokens.inputTokens?.takeIf { it > 0 }
+        val cached = tokens.cachedInputTokens
+        val hit = if (input != null && cached != null) " · ${(100.0 * cached / input).coerceIn(0.0, 100.0).roundToInt()}%" else ""
+        val rows = listOf(
+            Triple("输入", tokens.inputTokens, ""),
+            Triple("输出", tokens.outputTokens, ""),
+            Triple("缓存命中", cached, hit),
+            Triple("缓存写入", tokens.cacheWriteTokens, ""),
+            Triple("推理", tokens.reasoningTokens, ""),
+            Triple("合计", tokens.totalTokens, ""),
+        )
+        for ((label, count, suffix) in rows) {
+            if (count == null) continue
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(label, style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
+                Text("%,d".format(count) + suffix,
+                    style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+            }
+        }
     }
 }
 
@@ -430,8 +669,8 @@ internal fun OtherPendingBanner(state: SessionState, currentId: String?, onOpen:
     val shape = RoundedCornerShape(10.dp)
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp).clip(shape)
-            .background(palette.statusWarn.copy(alpha = 0.08f)).border(1.dp, palette.statusWarn.copy(alpha = 0.31f), shape)
-            .clickable(role = Role.Button) { onOpen(targetId) }.heightIn(min = 32.dp).padding(horizontal = 9.dp),
+            .background(palette.warnSoft).border(1.dp, palette.statusWarn.copy(alpha = 0.31f), shape)
+            .clickable(role = Role.Button) { onOpen(targetId) }.heightIn(min = 48.dp).padding(horizontal = 9.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
         StatusDot(palette.statusWarn)
@@ -455,7 +694,8 @@ internal fun ConnectionBanner(connection: EndpointState, onRetry: (() -> Unit)?)
         else -> "主机未连接"
     }
     Row(
-        Modifier.fillMaxWidth().background(palette.railBg).heightIn(min = 34.dp).padding(horizontal = 14.dp),
+        Modifier.fillMaxWidth().background(palette.railBg).heightIn(min = 34.dp, max = 60.dp)
+            .verticalScroll(rememberScrollState()).padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
@@ -465,6 +705,7 @@ internal fun ConnectionBanner(connection: EndpointState, onRetry: (() -> Unit)?)
 
 @Composable
 internal fun ConversationComposer(
+    height: ConversationHeight,
     draft: String,
     onDraft: (String) -> Unit,
     placeholder: String,
@@ -476,70 +717,98 @@ internal fun ConversationComposer(
     onSend: (() -> Unit)?,
     onStop: (() -> Unit)? = null,
     stopEnabled: Boolean = false,
+    metadata: String? = null,
 ) {
     val palette = TetherPalette
-    val shape = RoundedCornerShape(12.dp)
-    HorizontalDivider(color = palette.hairline)
-    Column(Modifier.fillMaxWidth().background(palette.railBg).padding(horizontal = 12.dp, vertical = 6.dp)) {
-        AttachmentChips(attachments, onRemove.takeUnless { sending })
-        Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (onAttach != null) {
-                FilledIconButton(
-                    enabled = enabled && !sending && attachments.size < PHOTO_LIMIT,
-                    onClick = onAttach, shape = shape,
-                    colors = androidx.compose.material3.IconButtonDefaults.filledIconButtonColors(
-                        containerColor = palette.insetBg, contentColor = palette.textSecondary,
-                    ),
-                ) { ScreenshotIcon("添加截图") }
-            }
-            BasicTextField(
-                value = draft,
-                onValueChange = onDraft,
-                enabled = enabled && !sending,
-                textStyle = MaterialTheme.typography.bodyMedium.copy(color = palette.textPrimary),
-                minLines = 1,
-                maxLines = 4,
-                cursorBrush = SolidColor(palette.accent),
-                modifier = Modifier.weight(1f),
-                decorationBox = { inputField ->
-                    Box(
-                        Modifier.fillMaxWidth().heightIn(min = 44.dp).clip(shape).background(palette.surfaceBg)
-                            .border(1.dp, palette.controlBorder, shape).padding(horizontal = 10.dp, vertical = 9.dp),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        if (draft.isEmpty()) Text(placeholder, style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        inputField()
-                    }
-                },
-            )
-            if (onStop != null) {
-                IconButton(onClick = onStop, enabled = stopEnabled, modifier = Modifier.border(1.dp, palette.statusErr, shape)) {
-                    Canvas(Modifier.size(14.dp).semantics { contentDescription = "停止会话" }) {
-                        val radius = 3.dp.toPx()
-                        drawRoundRect(palette.statusErr, cornerRadius = CornerRadius(radius))
-                    }
+    val shape = RoundedCornerShape(18.dp)
+    val editable = enabled && !sending
+    val canSend = editable && onSend != null && (draft.isNotBlank() || attachments.isNotEmpty())
+    var attachmentMenu by remember { mutableStateOf(false) }
+    val compact = height.compact
+    val attachmentAction: @Composable () -> Unit = {
+        if (onAttach != null) Box {
+            val manage = compact && attachments.isNotEmpty()
+            val available = editable && (manage || attachments.size < PHOTO_LIMIT)
+            TouchIconButton(
+                enabled = available,
+                onClick = { if (manage) attachmentMenu = true else onAttach() },
+            ) {
+                BadgedBox(badge = { if (manage) PendingBadge(attachments.size) }) {
+                    PluginIcon("paperclip", if (available) palette.textSecondary else palette.textMuted,
+                        Modifier.size(22.dp), if (manage) "管理截图" else "添加截图")
                 }
             }
-            if (onSend != null) {
-                FilledIconButton(
-                    enabled = enabled && !sending && (draft.isNotBlank() || attachments.isNotEmpty()),
-                    onClick = onSend, shape = shape,
-                ) {
-                    if (sending) androidx.compose.material3.CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    else Canvas(Modifier.size(19.dp).semantics { contentDescription = if (onStop == null) "发送" else "发送插话" }) {
-                        val center = size.width / 2
-                        val top = size.height * 0.2f
-                        val end = size.height * 0.82f
-                        val width = 2.dp.toPx()
-                        val color = palette.accentFg
-                        drawLine(color, Offset(center, top), Offset(center, end), strokeWidth = width)
-                        drawLine(color, Offset(center, top), Offset(size.width * 0.18f, size.height / 2), strokeWidth = width)
-                        drawLine(color, Offset(center, top), Offset(size.width * 0.82f, size.height / 2), strokeWidth = width)
-                    }
+            DropdownMenu(attachmentMenu && manage, { attachmentMenu = false }) {
+                DropdownMenuItem(
+                    text = { Text("添加截图") },
+                    enabled = editable && attachments.size < PHOTO_LIMIT,
+                    onClick = { attachmentMenu = false; onAttach() },
+                )
+                attachments.forEachIndexed { index, uri ->
+                    DropdownMenuItem(
+                        text = { Text("移除截图 ${index + 1}") },
+                        enabled = !sending,
+                        onClick = { attachmentMenu = false; onRemove(uri) },
+                    )
                 }
             }
         }
+    }
+    val actions: @Composable () -> Unit = {
+        if (onStop != null) TouchIconButton(onClick = onStop, enabled = stopEnabled) {
+            Box(Modifier.size(16.dp).background(if (stopEnabled) palette.statusErr else palette.textMuted,
+                RoundedCornerShape(3.dp)).semantics { contentDescription = "停止会话" })
+        }
+        TouchIconButton(
+            enabled = canSend, onClick = { onSend?.invoke() },
+            modifier = Modifier.background(if (canSend) palette.accent else palette.insetBg, CircleShape),
+        ) {
+            if (sending) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            else PluginIcon("arrow-up", if (canSend) palette.accentFg else palette.textMuted,
+                Modifier.size(24.dp), if (onStop == null) "发送" else "发送插话")
+        }
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = if (compact) 8.dp else 14.dp, vertical = if (compact) 4.dp else 8.dp)) {
+        Column(
+            Modifier.fillMaxWidth().clip(shape).background(palette.surfaceBg)
+                .border(1.dp, palette.controlBorder, shape).padding(horizontal = 8.dp, vertical = if (compact) 0.dp else 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (!compact) AttachmentChips(attachments, onRemove.takeUnless { sending })
+            // 切换 IME 时保留输入框的组合位置与焦点，仅移动两侧的操作。
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (compact) attachmentAction()
+                BasicTextField(
+                    value = draft,
+                    onValueChange = onDraft,
+                    enabled = editable,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = palette.textPrimary),
+                    maxLines = height.draftLines,
+                    cursorBrush = SolidColor(palette.accent),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp, max = height.draftMaxHeight),
+                    decorationBox = { inputField ->
+                        Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.CenterStart) {
+                            if (draft.isEmpty()) Text(placeholder, style = MaterialTheme.typography.bodyMedium,
+                                color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            inputField()
+                        }
+                    },
+                )
+                if (compact) actions()
+            }
+            if (!compact) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                attachmentAction()
+                Spacer(Modifier.weight(1f))
+                actions()
+            }
+        }
+        if (height.showExtras && !metadata.isNullOrBlank()) Text(
+            metadata, Modifier.fillMaxWidth().padding(start = 4.dp, top = 6.dp, bottom = 2.dp),
+            style = MaterialTheme.typography.labelMedium, color = palette.textSecondary,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -548,10 +817,10 @@ internal fun ConversationComposer(
 private fun ApprovalCard(
     approval: PendingApproval,
     enabled: Boolean,
-    onDecision: (String?) -> Unit,
+    onDecision: (ApprovalChoice) -> Unit,
 ) {
     val palette = LocalTetherPalette.current
-    var expanded by rememberSaveable(approval.approvalId) { mutableStateOf(true) }
+    var expanded by rememberSaveable(approval.requestId, approval.approvalId) { mutableStateOf(true) }
     PendingControlCard {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(Icons.Filled.Lock, contentDescription = null, tint = palette.statusWarn, modifier = Modifier.size(19.dp))
@@ -563,29 +832,21 @@ private fun ApprovalCard(
         approval.detail?.takeIf { it.isNotBlank() }?.let {
             CodeBlock(it, modifier = Modifier.padding(top = 9.dp))
         }
-        fun rank(option: ApprovalOption): Int = when {
-            !option.allow -> 0
-            option.id in listOf("acceptForSession", "session", "allow_session") || option.label.contains("本会话") -> 1
-            option.id in listOf("accept", "allow_once", "turn") || option.label.contains("一次") -> 3
-            else -> 2
-        }
         FlowRow(
-            Modifier.fillMaxWidth().padding(top = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+            Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (approval.options.none { !it.allow && it.label.startsWith("拒绝") }) {
-                TextButton(onClick = { onDecision(null) }, enabled = enabled) { Text("拒绝") }
-            }
-            approval.options.sortedBy(::rank).forEach { option ->
-                val label = when (rank(option)) {
-                    1 -> "本会话允许"
-                    3 -> if (option.id == "turn") option.label else "本次允许"
-                    else -> option.label
-                }
-                when (rank(option)) {
-                    3 -> Button(onClick = { onDecision(option.id) }, enabled = enabled) { Text(label) }
-                    0 -> TextButton(onClick = { onDecision(option.id) }, enabled = enabled) { Text(label) }
-                    else -> OutlinedButton(onClick = { onDecision(option.id) }, enabled = enabled) { Text(label) }
+            for (choice in approvalChoices(approval)) {
+                val select = { onDecision(choice) }
+                val bounds = Modifier.heightIn(min = 48.dp)
+                when {
+                    !choice.allow -> TextButton(onClick = select, enabled = enabled, modifier = bounds) {
+                        Text(choice.label, color = if (enabled) palette.errorText else palette.textMuted)
+                    }
+                    choice.optionId == "accept" || choice.optionId == "turn" ->
+                        Button(onClick = select, enabled = enabled, modifier = bounds) { Text(choice.label) }
+                    else -> OutlinedButton(onClick = select, enabled = enabled, modifier = bounds) { Text(choice.label) }
                 }
             }
         }
@@ -596,19 +857,20 @@ private fun ApprovalCard(
 @Composable
 private fun QuestionCard(
     request: PendingUserQuestion,
+    progress: QuestionProgress,
     enabled: Boolean,
     onAnswer: (List<UserQuestionAnswer>?) -> Unit,
 ) {
     val palette = LocalTetherPalette.current
-    var page by remember(request.questionId) { mutableStateOf(0) }
-    val selections = remember(request.questionId) { mutableStateMapOf<String, List<String>>() }
-    val custom = remember(request.questionId) { mutableStateMapOf<String, String>() }
+    val page = progress.page
+    val selections = progress.selections
+    val custom = progress.custom
     val question = request.questions.getOrNull(page)
     val selected = question?.let { selections[it.id] }.orEmpty()
     val customText = question?.let { custom[it.id] }.orEmpty()
     val firstPage = page == 0
     val lastPage = page >= request.questions.lastIndex
-    var expanded by rememberSaveable(request.questionId) { mutableStateOf(true) }
+    var expanded by remember(request.controlKey) { mutableStateOf(true) }
     PendingControlCard {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
@@ -686,10 +948,11 @@ private fun QuestionCard(
         }
         FlowRow(
             Modifier.fillMaxWidth().padding(top = 5.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             TextButton(onClick = { onAnswer(null) }, enabled = enabled) { Text("跳过") }
-            if (!firstPage) TextButton(onClick = { page-- }, enabled = enabled) { Text("上一题") }
+            if (!firstPage) TextButton(onClick = { progress.page-- }, enabled = enabled) { Text("上一题") }
             if (question != null) {
                 Button(
                     onClick = {
@@ -698,7 +961,7 @@ private fun QuestionCard(
                                 UserQuestionAnswer(it.id, selections[it.id].orEmpty(), custom[it.id]?.takeIf(String::isNotBlank))
                             })
                         } else {
-                            page++
+                            progress.page++
                         }
                     },
                     enabled = enabled && (selected.isNotEmpty() || customText.isNotBlank()),
@@ -713,16 +976,15 @@ private fun PendingControlCard(content: @Composable () -> Unit) {
     val palette = TetherPalette
     val shape = RoundedCornerShape(14.dp)
     Column(
-        Modifier.fillMaxWidth().clip(shape).background(palette.statusWarn.copy(alpha = 0.06f))
+        Modifier.fillMaxWidth().clip(shape).background(palette.warnSoft)
             .border(1.dp, palette.statusWarn.copy(alpha = 0.34f), shape).padding(horizontal = 10.dp, vertical = 2.dp),
     ) { content() }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AttachmentChips(attachments: List<Uri>, onRemove: ((Uri) -> Unit)?) {
     if (attachments.isEmpty()) return
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         attachments.forEachIndexed { index, uri ->
             InputChip(
                 selected = false,

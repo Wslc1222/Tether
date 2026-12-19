@@ -72,24 +72,25 @@ internal fun PluginUi.Timeline(n: JsonObject) {
             jump = null
         } else if (follow && stick && items.isNotEmpty()) state.scrollToItem(items.lastIndex,100000)
     }
-    Box(Modifier.fillMaxWidth().heightIn(max = LocalConfiguration.current.screenHeightDp.dp).fillMaxHeight()) {
+    val slotWidth = pluginViewportWidth(LocalSlotMaxWidth.current)
+    Box(Modifier.widthIn(max = slotWidth).fillMaxWidth().heightIn(max = LocalConfiguration.current.screenHeightDp.dp).fillMaxHeight()) {
         val index = n.nodes("minimap")
         // 给目录留出固定高度，滚动中的文字也不会穿过按钮下方。
-        val top = if (index.isEmpty()) 0.dp else 38.dp
+        val top = if (index.isEmpty()) 0.dp else 62.dp
         LazyColumn(Modifier.fillMaxSize().padding(top = top), state,
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
             itemsIndexed(items,key = { i,item -> item.str("key","#$i") }) { _,item -> Node(item) }
         }
         if (n.arr("items").isEmpty()) n.obj("empty_state")?.let { Node(it,Modifier.align(Alignment.Center)) }
         if (index.isNotEmpty()) Box(Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 6.dp)) {
             var open by remember(anchor) { mutableStateOf(false) }
-            Box(Modifier.size(32.dp).clip(RoundedCornerShape(50))
-                .background(TetherPalette.insetBg.copy(alpha = .82f))
+            Box(Modifier.size(48.dp).clip(RoundedCornerShape(50))
+                .background(TetherPalette.insetBg)
                 .clickable(role = Role.Button) { open = true }, contentAlignment = Alignment.Center) {
-                PluginIcon("layers", TetherPalette.textSecondary, Modifier.size(16.dp), "消息目录")
+                PluginIcon("layers", TetherPalette.textSecondary, Modifier.size(20.dp), "消息目录")
             }
-            DropdownMenu(open,{ open = false }) {
+            DropdownMenu(open,{ open = false }, Modifier.widthIn(max = slotWidth)) {
                 index.forEach { e ->
                     DropdownMenuItem({ Text(e.str("preview"),maxLines = 2) },{
                         open = false
@@ -152,9 +153,9 @@ internal fun PluginUi.Message(n: JsonObject) {
     Column(Modifier.fillMaxWidth(),horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
         val card = if (cardTone.isNotBlank()) Modifier.border(1.dp, tint.copy(alpha = .28f), shape) else Modifier
         Column(card.background(bg,shape).padding(if (style == "compact" && cardTone.isBlank()) 4.dp else 10.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
             n.obj("sender")?.let { sender ->
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Node(sender.merge {
                         put("kind","avatar"); put("size",22); put("tone",sender.str("avatar_tone","accent"))
                     })
@@ -168,7 +169,7 @@ internal fun PluginUi.Message(n: JsonObject) {
             }
             n.arr("directions").forEach { Text(it.jsonPrimitive.content, color = if (cardTone.isBlank()) palette.textSecondary else tint, style = MaterialTheme.typography.labelMedium) }
             n.obj("reply_to")?.let {
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     PluginIcon("reply", palette.textSecondary, Modifier.size(14.dp))
                     Text(it.str("label"), color = palette.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.bodySmall)
@@ -181,8 +182,8 @@ internal fun PluginUi.Message(n: JsonObject) {
                 if (process || files) n.obj("source_turn")?.let { Source(it,process,files) }
                 n.nodes("process_groups").forEach { g ->
                     var expanded by remember(g.str("id")) { mutableStateOf(false) }
-                    Row(Modifier.clickable { expanded = !expanded }.padding(vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.clickable { expanded = !expanded }.heightIn(min = 48.dp).padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         PluginIcon(if (expanded) "chevron-down" else "chevron-right", palette.textSecondary, Modifier.size(14.dp))
                         Text("思考与工具 · ${g.arr("items").size} 步", color = palette.textSecondary, style = MaterialTheme.typography.labelMedium)
                     }
@@ -199,12 +200,12 @@ internal fun PluginUi.Message(n: JsonObject) {
                 n.nodes("images").forEach { PluginImage(it) }
                 n.arr("changed_files").forEach { Text(it.jsonPrimitive.content,color = palette.accent) }
             }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                 if (n.str("timestamp").isNotBlank()) Text(n.str("timestamp"), style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                 if (n.str("status_detail").isNotBlank()) Text(n.str("status_detail"), style = MaterialTheme.typography.labelSmall, color = tone(n.str("status_tone","muted")))
                 // 触屏没有悬停状态，时间与 actions_visibility=hover 的操作也直接展示。
                 Nodes(n.nodes("tags"))
-                CompositionLocalProvider(LocalPluginButtonSize provides 26.dp) { Nodes(n.nodes("actions")) }
+                Nodes(n.nodes("actions"))
                 if (n.str("copy_text").isNotEmpty()) {
                     val clipboard = LocalClipboard.current
                     Row(Modifier.clip(RoundedCornerShape(8.dp)).background(palette.insetBg.copy(alpha = .65f))
@@ -212,8 +213,8 @@ internal fun PluginUi.Message(n: JsonObject) {
                             host.scope.launch {
                                 clipboard.setClipEntry(ClipEntry(android.content.ClipData.newPlainText("消息",n.str("copy_text"))))
                             }
-                        }.height(26.dp).padding(horizontal = 7.dp),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        }.sizeIn(minWidth = 48.dp, minHeight = 48.dp).padding(horizontal = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         PluginIcon("copy", palette.textSecondary, Modifier.size(13.dp))
                         Text("复制", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                     }
@@ -231,13 +232,13 @@ internal fun PluginUi.Composer(n: JsonObject) {
         .heightIn(max = (LocalConfiguration.current.screenHeightDp * .6f).dp)) {
         HorizontalDivider(color = palette.hairline)
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            .padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             n.obj("reply_to")?.let { quote ->
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     PluginIcon("reply", palette.textSecondary, Modifier.size(16.dp))
                     Text(quote.str("label"), Modifier.weight(1f), maxLines = 2,
                         style = MaterialTheme.typography.bodySmall, overflow = TextOverflow.Ellipsis)
-                    IconButton({ fire(quote,"cancel_") }, Modifier.size(32.dp)) {
+                    TouchIconButton({ fire(quote,"cancel_") }) {
                         PluginIcon("close", palette.textSecondary, contentDescription = "取消回复")
                     }
                 }
@@ -245,8 +246,8 @@ internal fun PluginUi.Composer(n: JsonObject) {
             n.obj("queue")?.let { q ->
                 var open by remember { mutableStateOf(false) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Row(Modifier.clickable { open = !open }.padding(6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.clickable { open = !open }.heightIn(min = 48.dp).padding(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(q.str("title"), style = MaterialTheme.typography.labelMedium, color = palette.accent)
                         PluginIcon(if (open) "chevron-down" else "chevron-right", palette.accent, Modifier.size(15.dp))
                     }
@@ -266,16 +267,16 @@ internal fun PluginUi.Composer(n: JsonObject) {
                 val card = controls[n.num("active_control_index").coerceIn(0,controls.lastIndex)]
                 key(card.str("id")) {
                     Text(card.str("title")+" "+card.str("actor"),style = MaterialTheme.typography.titleMedium)
-                    if (controls.size > 1) Row(Modifier.clickable { fire(n,"next_control_") }.padding(6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (controls.size > 1) Row(Modifier.clickable { fire(n,"next_control_") }.heightIn(min = 48.dp).padding(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("还有 ${controls.size-1} 项待处理", style = MaterialTheme.typography.labelMedium, color = palette.accent)
                         PluginIcon("chevron-right", palette.accent, Modifier.size(15.dp))
                     }
                     if (card.str("kind") == "approval") {
                         Text(card.str("detail"),Modifier.heightIn(max = 130.dp).verticalScroll(rememberScrollState()),fontFamily = FontFamily.Monospace)
-                        FlowRow { card.nodes("options").forEach { PluginButton(it) } }
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { card.nodes("options").forEach { PluginButton(it) } }
                     } else Questions(card)
-                    FlowRow { Nodes(card.nodes("extra_actions")) }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { Nodes(card.nodes("extra_actions")) }
                 }
             }
             Column(Modifier.fillMaxWidth().clip(shape).background(palette.surfaceBg)
@@ -284,13 +285,11 @@ internal fun PluginUi.Composer(n: JsonObject) {
                 val leading = n.nodes("leading_actions")
                 val trailing = n.nodes("trailing_actions")
                 if (leading.isNotEmpty() || trailing.isNotEmpty()) {
-                    CompositionLocalProvider(LocalPluginButtonSize provides 34.dp) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Nodes(leading)
-                            Spacer(Modifier.weight(1f))
-                            Nodes(trailing)
-                        }
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                        Nodes(leading)
+                        Spacer(Modifier.weight(1f))
+                        Nodes(trailing)
                     }
                 }
             }
@@ -318,12 +317,12 @@ private fun PluginUi.Questions(card: JsonObject) {
                     q.flag("multi_select") -> selected + v
                     else -> listOf(v)
                 }
-            },{ Text(option.str("label")+" "+option.str("description")) })
+            },{ Text(option.str("label")+" "+option.str("description")) }, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp))
         }
         if (q.flag("allow_custom") || q.arr("options").isEmpty()) OutlinedTextField(custom[id].orEmpty(),
-            { custom[id] = it },visualTransformation = if (q.flag("secret")) PasswordVisualTransformation() else VisualTransformation.None)
+            { custom[id] = it }, colors = pluginFieldColors(), visualTransformation = if (q.flag("secret")) PasswordVisualTransformation() else VisualTransformation.None)
     }
-    Row {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Button({
             send(card.str("submit_action_id"),buildJsonObject {
                 when(val payload = card["submit_payload"]) {
@@ -340,9 +339,9 @@ private fun PluginUi.Questions(card: JsonObject) {
                     } }
                 }
             })
-        },enabled = questions.isNotEmpty() && questions.all {
+        }, modifier = Modifier.heightIn(min = 48.dp), enabled = questions.isNotEmpty() && questions.all {
             selections[it.str("id")].orEmpty().isNotEmpty() || !custom[it.str("id")].isNullOrBlank()
         }) { Text("提交") }
-        if (card.containsKey("skip_action_id")) TextButton({ fire(card,"skip_") }) { Text("跳过") }
+        if (card.containsKey("skip_action_id")) TextButton({ fire(card,"skip_") }, Modifier.heightIn(min = 48.dp)) { Text("跳过") }
     }
 }

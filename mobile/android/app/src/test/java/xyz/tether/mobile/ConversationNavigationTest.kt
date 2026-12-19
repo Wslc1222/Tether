@@ -6,10 +6,68 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConversationNavigationTest {
+    @Test
+    fun navigationBackConsumesOnlyTheFrontLayer() {
+        fun conversation(drawer: Boolean, plugin: Boolean, inspector: Boolean) =
+            homeBackAction(HomePage.Conversation, false, drawer, plugin, inspector)
+
+        assertEquals(HomeBack.Inspector, conversation(true, true, true))
+        assertEquals(HomeBack.Drawer, conversation(true, true, false))
+        assertEquals(HomeBack.Plugin, conversation(false, true, false))
+        assertEquals(HomeBack.Exit, conversation(false, false, false))
+        assertEquals(HomeBack.Picker, homeBackAction(HomePage.HostsFromStatus, true, false, false, false))
+        assertEquals(HomeBack.Secondary, homeBackAction(HomePage.Status, false, false, false, false))
+        assertEquals(HomeBack.Secondary, homeBackAction(HomePage.Settings, false, false, false, false))
+        assertEquals(HomeBack.Secondary, homeBackAction(HomePage.Status, false, false, true, false))
+    }
+
+    @Test
+    fun layoutAndSessionSwitchesKeepDraftsAndQuestionProgressIsolatedByHost() {
+        val store = ConversationStore()
+        val editing = store.session("mac-a", "s")
+        editing.draft = "保留草稿"
+        editing.pane.open(SupportingPaneTarget.SessionInspector("s"))
+        val question = requireNotNull(editing.question(ControlKey("turn", "q")))
+        question.page = 1
+        question.custom["detail"] = "仅内存"
+        val firstTurn = store.session("mac-a", null)
+        firstTurn.preparedSessionId = "pending"
+        firstTurn.draft = "首轮"
+
+        assertEquals("", store.session("mac-b", "s").draft)
+        assertEquals(SupportingPaneTarget.None, store.session("mac-b", "s").pane.target)
+        assertEquals("", store.session("mac-a", "other").draft)
+        assertNotSame(editing.uploaded, store.session("mac-b", "s").uploaded)
+        assertEquals(0, store.session("mac-b", "s").question(ControlKey("turn", "q"))?.page)
+        assertEquals("保留草稿", store.session("mac-a", "s").draft)
+        assertSame(editing.uploaded, store.session("mac-a", "s").uploaded)
+        assertSame(question, store.session("mac-a", "s").question(ControlKey("turn", "q")))
+        assertEquals("pending", store.session("mac-a", null).preparedSessionId)
+        store.forget("mac-a", "s")
+        assertEquals("", store.session("mac-a", "s").draft)
+        assertEquals("首轮", store.session("mac-a", null).draft)
+    }
+
+    @Test
+    fun drawerRetainsWorkspaceActionsWhenRailEntriesAreAlreadyVisible() {
+        val plugins = WireJson.decodeFromString<List<PluginSummary>>(
+            """[
+                {"id":"group","enabled":true,"entries":{"rail":{"target":"main_view"}}},
+                {"id":"diff","enabled":true,"entries":{"header_actions":[{"id":"toggle_diff","requires":["workspace"]}]}}
+            ]"""
+        )
+        val actions = PluginActions(null, setOf("workspace"))
+        assertEquals(listOf("group", "diff"), sessionListPlugins(plugins, actions, false).map { it.plugin.id })
+        assertEquals("toggle_diff", sessionListPlugins(plugins, actions, true).single().action?.str("id"))
+        assertTrue(sessionListPlugins(plugins, PluginActions(null), true).isEmpty())
+    }
+
     @Test
     fun drawerConsumesBackDuringOpeningAndWhileOpen() {
         assertTrue(drawerConsumesBack(DrawerValue.Closed, DrawerValue.Open))
@@ -80,5 +138,43 @@ class ConversationNavigationTest {
         assertEquals(60.dp, controlViewportHeight(60.dp))
         assertTrue(controlViewportHeight(360.dp) > 200.dp)
         assertEquals(0.dp, controlViewportHeight(0.dp))
+    }
+
+    @Test
+    fun regularHeightKeepsMetadataAndBoundsLongDrafts() {
+        val normal = conversationHeight(800.dp, imeVisible = false, pending = true)
+        assertTrue(normal.showExtras)
+        assertEquals(4, normal.draftLines)
+        assertEquals(112.dp, normal.draftMaxHeight)
+        assertEquals(560.dp, normal.bodyHeight(560.dp))
+    }
+
+    @Test
+    fun landscapeOrSplitScreenUsesOneRowForInputAndActions() {
+        for (height in listOf(360.dp, 220.dp, 120.dp)) {
+            val spec = conversationHeight(height, imeVisible = false, pending = false)
+            assertFalse(spec.showExtras)
+            assertEquals(1, spec.draftLines)
+            assertEquals(48.dp, spec.draftMaxHeight)
+            val remaining = height - spec.draftMaxHeight - 8.dp
+            // 新建页的参数区即便需要滚动，也不与发送按钮争抢高度。
+            assertTrue(spec.bodyHeight(remaining) - 50.dp >= 96.dp)
+        }
+    }
+
+    @Test
+    fun imeAndPendingControlsKeepBothScrollableViewports() {
+        for (height in listOf(720.dp, 280.dp, 176.dp, 104.dp)) {
+            val spec = conversationHeight(height, imeVisible = true, pending = true)
+            assertFalse(spec.showExtras)
+            assertEquals(1, spec.draftLines)
+            val body = spec.bodyHeight(height - 56.dp)
+            for (banner in listOf(0.dp, 60.dp)) {
+                val available = body - 50.dp - banner
+                val controls = controlViewportHeight(available)
+                assertTrue(controls >= 80.dp)
+                assertTrue(available - controls >= 48.dp)
+            }
+        }
     }
 }
