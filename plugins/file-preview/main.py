@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import base64
 import json
 import os
@@ -13,6 +14,50 @@ from fs_tree import browse, digest, inside, parse_anchor, save
 from previewers import IMAGES, parse_source, preview
 
 PANEL, TAB = "right_panel", "command_tab"
+
+
+def scope_for(context):
+    view = context.get("view", "command")
+    if view != "command":
+        return "view:" + view
+    session = context.get("session_id")
+    return "command:" + session if session else "command_draft:" + (context.get("workspace_id") or "")
+
+
+@dataclass
+class Bucket:
+    tabs: dict = field(default_factory=dict)
+    path_watermarks: dict = field(default_factory=dict)
+    current: Path | None = None
+    tree_workspace_id: str | None = None
+
+    def select(self, path, workspace_id, anchor=None):
+        self.current = path
+        self.tree_workspace_id = workspace_id
+        if path not in self.tabs:
+            watermark = self.path_watermarks.pop(path, -1)
+            self.tabs[path] = dict(revision=1, saved_seq=watermark, syncedSeq=max(0, watermark))
+        self.tabs[path].update(workspace_id=workspace_id, anchor=anchor)
+
+
+@dataclass
+class Sync:
+    deadline: float
+    scope: str
+    op_id: int
+    expected_scope: str
+
+
+@dataclass
+class SlotIntent:
+    op_id: int
+    scope: str
+    slot: str
+    opening: bool
+    inspector: bool
+    path: Path | None
+    header: bool = False
+    moving: bool = False
 
 
 class FrameTooLarge(ValueError):
@@ -33,18 +78,25 @@ class Plugin:
         self.tree_width = None
         self.roots = {}
         self.focus = {}
-        self.tree_workspace_id = None
-        self.inspector = False
-        self.slot = None
-        self.tabs = {}
-        self.current = None
+        self.focus_initialized = False
+        self.session_workspaces = {}
+        self.scopes = {}
+        self.active_scope = "command_draft:"
+        self.bucket = self.bucket_for(self.active_scope, None)
+        self.last_command_scope = None
+        self.command_tab_scope = self.pinned_tab_scope = None
+        # slot 是页面请求的布局，visible_* 只记录宿主已确认的物理状态。
+        self.slot = self.visible_slot = self.visible_scope = None
+        self.visible_inspector = self.parked_panel = False
+        self.slot_in_flight = self.desired_slot_intent = None
+        self.pending_sync = {}
+        self.state_seq = 0
         self.ready = False
         self.awaiting_mount_ready = False
         self.serial = 0
         self.callbacks = {}
         self.slot_op_id = 0
         self.visible_op_id = None
-        self.moving = False
         self.pending_hide = None
         self.grant_pending = False
         self.image_urls = {}
@@ -56,29 +108,140 @@ class Plugin:
 
     @property
     def tree_root(self):
-        return self.roots.get(self.tree_workspace_id)
+        return self.roots.get(self.bucket.tree_workspace_id)
 
-    def apply_focus(self, focus, initial=False):
-        previous = self.focus
-        self.focus = focus
-        if not previous and self.current:
-            # 旧版 open_file 可先于初始查询到达。只给省略 context 的标签补一次焦点。
-            waiting = self.tabs[self.current].get("awaiting_focus")
-            for tab in self.tabs.values():
-                if tab.pop("awaiting_focus", False):
-                    tab["workspace_id"] = focus.get("workspace_id")
-            if waiting:
-                self.tree_workspace_id = focus.get("workspace_id")
-                self.refresh()
-                return
-            if initial:
-                return
-        if (previous.get("workspace_id"), previous.get("view")) == (focus.get("workspace_id"), focus["view"]):
+    def bucket_for(self, scope, workspace_id):
+        bucket = self.scopes.pop(scope, None)
+        if bucket is None:
+            bucket = Bucket(tree_workspace_id=workspace_id)
+        self.scopes[scope] = bucket
+        return bucket
+
+    def trim(self):
+        # 保存是事件循环内的同步操作，执行期间不会进入淘汰逻辑。
+        protected = {self.active_scope, self.visible_scope, self.command_tab_scope}
+        protected.update(sync.scope for sync in self.pending_sync.values())
+        for scope, bucket in list(self.scopes.items()):
+            if len(self.scopes) <= 65:
+                break
+            if scope not in protected and not any("draft" in t for t in bucket.tabs.values()):
+                self.evict(scope)
+
+    def evict(self, scope):
+        if self.scopes.pop(scope, None) is None:
             return
-        old_root = self.tree_root
-        self.tree_workspace_id = focus.get("workspace_id")
-        if self.ready and old_root != self.tree_root:
-            self.post(type="workspace", root=str(self.tree_root) if self.tree_root else None)
+        self.post(type="scope.evict", scope=scope)
+        if scope == self.active_scope:
+            self.bucket = Bucket()
+            self.collapse(scope)
+        elif self.command_tab_scope == scope:
+            self.queue_slot(TAB, False)
+
+    def apply_focus(self, focus):
+        previous = self.focus
+        first = not self.focus_initialized
+        self.focus_initialized = True
+        self.focus = focus
+        scope = scope_for(focus)
+        workspace = focus.get("workspace_id")
+        old = self.active_scope
+        command = focus["view"] == "command"
+        if first and old == "command_draft:":
+            # 首次焦点前的空来源只补归属。只有旧宿主省略 context 时才补工作区。
+            waiting = self.bucket.tabs.get(self.bucket.current, {}).get("awaiting_focus")
+            for tab in self.bucket.tabs.values():
+                if tab.pop("awaiting_focus", False):
+                    tab["workspace_id"] = workspace
+            if waiting or not self.bucket.current:
+                self.bucket.tree_workspace_id = workspace
+            if command or waiting or not self.bucket.current:
+                self.scopes.pop(old)
+                self.scopes[scope] = self.bucket
+                self.active_scope = scope
+                if self.visible_scope == old:
+                    self.visible_scope = scope
+                if self.command_tab_scope == old:
+                    self.command_tab_scope = scope
+                if self.slot:
+                    self.refresh()
+                old = scope
+        if command and self.pinned_tab_scope:
+            # 放大引发的首次切入指挥台不改变文档归属。
+            if previous.get("view") != "command" or scope_for(previous) == scope:
+                return
+            self.pinned_tab_scope = None
+        changed_command = command and self.last_command_scope not in (None, scope)
+        if command:
+            self.last_command_scope = scope
+        if scope == old:
+            if (not command and previous.get("view") == focus["view"]
+                    and previous.get("workspace_id") != workspace):
+                self.bucket.tree_workspace_id = workspace
+                if self.ready and self.slot:
+                    self.post(type="workspace", root=str(self.tree_root) if self.tree_root else None)
+            return
+
+        if not command:
+            self.pinned_tab_scope = None
+        self.active_scope = scope
+        self.bucket = self.bucket_for(scope, workspace)
+        if command and (changed_command or self.command_tab_scope not in (None, scope)
+                        or (first and self.slot)):
+            self.collapse(old)
+        else:
+            # 一级视图的持久面板由宿主停放，不能向停放中的面板发送关闭请求。
+            panel_hidden = self.pending_hide and self.pending_hide[1] == PANEL
+            if (previous.get("view") == "command" and not self.visible_inspector
+                    and (self.visible_slot == PANEL or panel_hidden)):
+                self.parked_panel = True
+            if command:
+                self.parked_panel = False
+            self.slot_op_id += 1
+            self.desired_slot_intent = None
+            self.slot = None
+            self.visible_slot = self.visible_scope = None
+            self.release()
+            self.document = None
+        self.trim()
+
+    def collapse(self, old):
+        self.slot_op_id += 1
+        self.desired_slot_intent = None
+        mounted = self.visible_scope == old or self.slot is not None or self.command_tab_scope == old
+        self.pending_hide = None
+        self.slot = None
+        # 握手期间旧授权回执不能把旧文档发布到新桶。
+        self.generation += 1
+        self.document = None
+        self.awaiting_mount_ready = True
+        bucket = self.scopes.get(old)
+        if self.ready and bucket and mounted and any(
+                t.get("read_only") is False or "draft" in t for t in bucket.tabs.values()):
+            sync_id = self.slot_op_id
+            self.pending_sync[sync_id] = Sync(monotonic() + 0.15, old, self.slot_op_id, self.active_scope)
+            self.post(type="sync_draft", id=sync_id, scope=old)
+        else:
+            self.finish_collapse()
+
+    def finish_sync(self, sync_id, scope):
+        sync = self.pending_sync.get(sync_id)
+        if sync and sync.scope == scope:
+            del self.pending_sync[sync_id]
+            if sync.op_id == self.slot_op_id and sync.expected_scope == self.active_scope:
+                self.finish_collapse()
+            self.trim()
+
+    def finish_collapse(self):
+        self.release()
+        self.document = None
+        command = self.focus.get("view") == "command"
+        if (self.visible_slot == PANEL or (command and self.parked_panel) or
+                (self.slot_in_flight and self.slot_in_flight.slot == PANEL and self.slot_in_flight.opening)):
+            if command:
+                self.parked_panel = False
+            self.queue_slot(PANEL, False)
+        elif command and self.command_tab_scope:
+            self.queue_slot(TAB, False)
 
     def call(self, method, callback=None, **params):
         self.serial += 1
@@ -92,16 +255,27 @@ class Plugin:
             if deadline <= now:
                 del self.callbacks[key]
                 callback(dict(ok=False, error=dict(code="timeout", message="宿主响应超时")))
-        deadlines = [deadline for deadline, _ in self.callbacks.values()]
+        deadlines = []
         if self.pending_hide:
-            deadline, _, _ = self.pending_hide
+            deadline, _, _, scope, operation = self.pending_hide
             if deadline <= now:
-                self.release()
+                self.pending_hide = None
+                if operation == self.slot_op_id and scope == self.active_scope:
+                    self.release()
             else:
                 deadlines.append(deadline)
+        for sync_id, sync in list(self.pending_sync.items()):
+            if sync.deadline <= now:
+                self.finish_sync(sync_id, sync.scope)
+            else:
+                deadlines.append(sync.deadline)
+        deadlines.extend(deadline for deadline, _ in self.callbacks.values())
         return max(0, min(deadlines) - monotonic()) if deadlines else None
 
     def post(self, **payload):
+        if payload["type"] in ("state", "workspace", "layout"):
+            self.state_seq += 1
+            payload.update(scope=self.active_scope, stateSeq=self.state_seq)
         self.call("webview.post_message", payload=payload)
 
     def notice(self, text):
@@ -156,81 +330,119 @@ class Plugin:
 
         self.call("webview.grant_file_url", received, path=str(path))
 
-    def tab_header(self, callback=None):
-        self.call("ui.set_command_tab", callback, open=True, focus=callback is not None,
-                  title=self.current.name if self.current else "文件预览",
-                  badge=str(len(self.tabs)) if self.tabs else "", icon="file-text")
+    def queue_slot(self, slot, opening, inspector=False, header=False, moving=False):
+        self.desired_slot_intent = SlotIntent(self.slot_op_id, self.active_scope, slot, opening,
+                                              inspector, self.bucket.current, header, moving)
+        self.drive_slot()
+
+    def confirm_open(self, intent):
+        # 物理挂载由宿主确认，旧请求也可能在草稿握手期间完成。
+        self.visible_slot = intent.slot
+        self.visible_scope = intent.scope if intent.op_id != self.slot_op_id else self.active_scope
+        self.visible_op_id = intent.op_id
+        self.visible_inspector = intent.inspector
+
+    def drive_slot(self):
+        intent = self.desired_slot_intent
+        if not intent or self.slot_in_flight:
+            return
+        self.desired_slot_intent = None
+        self.slot_in_flight = intent
+        slot = intent.slot
+        params = dict(open=intent.opening)
+        if intent.opening and slot == TAB:
+            params.update(focus=not intent.header, icon="file-text",
+                          title=intent.path.name if intent.path else "文件预览",
+                          badge=str(len(self.bucket.tabs)) if self.bucket.tabs else "")
+            self.command_tab_scope = intent.scope
+        elif intent.opening and intent.inspector:
+            params["role"] = "inspector"
+
+        def response(frame):
+            self.slot_in_flight = None
+            timeout = (frame.get("error") or {}).get("code") == "timeout"
+            if timeout:
+                self.visible_op_id = None
+                self.visible_slot = self.visible_scope = None
+                self.visible_inspector = False
+            elif frame.get("ok") and not intent.header:
+                if intent.opening:
+                    self.confirm_open(intent)
+                elif self.visible_slot == slot:
+                    self.visible_slot = self.visible_scope = self.visible_op_id = None
+                    self.visible_inspector = False
+            if intent.op_id != self.slot_op_id:
+                self.drive_slot()
+                return
+            if not intent.opening:
+                if slot == TAB:
+                    self.command_tab_scope = self.pinned_tab_scope = None
+                if slot == PANEL and self.command_tab_scope and self.focus.get("view") == "command":
+                    self.queue_slot(TAB, False)
+            elif not intent.header:
+                if frame.get("ok") or (not timeout and self.visible_op_id == intent.op_id):
+                    foreign_tab = self.command_tab_scope not in (None, self.active_scope)
+                    if slot == PANEL and frame.get("ok") and (self.pinned_tab_scope or
+                            (foreign_tab and self.focus.get("view") == "command")):
+                        # 必须先让宿主取走返回视图，再删除后台标签。
+                        self.queue_slot(TAB, False)
+                else:
+                    self.desired_slot_intent = None
+                    if slot == TAB:
+                        self.command_tab_scope = self.pinned_tab_scope = None
+                    self.slot = self.visible_slot if intent.moving else None
+                    if self.slot:
+                        self.post(type="layout", slot=self.slot)
+                        self.notice("无法切换文件预览位置，已恢复原布局")
+                    else:
+                        self.awaiting_mount_ready = True
+                        self.release()
+                        self.call("app.toast", tone="warning", message="当前宿主无法打开文件预览槽位")
+                        if intent.path:
+                            self.call("app.reveal_in_finder", path=str(intent.path))
+            self.drive_slot()
+
+        self.call("ui.set_" + slot, response, **params)
 
     def show(self, slot, moving=False, inspector=False):
         if slot not in (PANEL, TAB):
             raise ValueError("未知槽位")
         self.slot_op_id += 1
-        operation = self.slot_op_id
-        target_path = self.current
-        previous_slot = self.slot
-        previous_inspector = self.inspector
-
-        def response(frame):
-            if operation != self.slot_op_id or self.slot != slot:
-                return
-            if frame.get("ok"):
-                self.visible_op_id = operation
-                return
-            if operation == self.visible_op_id:
-                return
-            self.moving = False
-            if moving and previous_slot:
-                self.slot = previous_slot
-                self.inspector = previous_inspector
-                self.visible_op_id = operation
-                self.post(type="layout", slot=previous_slot)
-                self.notice("无法切换文件预览位置，已恢复原布局")
-                return
-            self.slot = None
-            self.awaiting_mount_ready = True
-            self.release()
-            self.call("app.toast", tone="warning", message="当前宿主无法打开文件预览槽位")
-            if target_path:
-                self.call("app.reveal_in_finder", path=str(target_path))
-
-        # 双槽位迁移由宿主在一次 UI 更新内完成，避免出现中间的空页面。
         self.pending_hide = None
-        self.moving = moving
         self.slot = slot
-        self.inspector = inspector or self.focus.get("view", "command") != "command" or (moving and previous_inspector)
-        if slot == TAB:
-            self.tab_header(response)
-        elif self.inspector:
-            self.call("ui.set_right_panel", response, open=True, role="inspector")
-        else:
-            self.call("ui.set_right_panel", response, open=True)
+        if slot == TAB and self.active_scope.startswith("view:plugin:"):
+            self.pinned_tab_scope = self.active_scope
+        inspector = inspector or self.active_scope.startswith("view:") or (moving and self.visible_inspector)
+        self.queue_slot(slot, True, inspector, moving=moving)
         if moving:
             self.post(type="layout", slot=slot)
         else:
-            self.refresh()
+            self.refresh(update_header=False)
 
     def toggle(self, frame):
         state = frame.get("result") or {}
         panel = state.get("right_panel") or {}
         view = self.focus.get("view") or state.get("active_view")
-        if self.slot == PANEL or (panel.get("open") and panel.get("plugin_id") == "file-preview"):
-            self.call("ui.set_right_panel", open=False)
-            self.slot = None
-            self.awaiting_mount_ready = True
-            self.release()
-        elif view == "command" and any(
+        if state.get("active_view", view) != view:
+            return
+        if self.slot == PANEL or (panel.get("open") and panel.get("plugin_id") == "file-preview"
+                                  and self.visible_scope in (None, self.active_scope)):
+            self.visible_slot = PANEL
+            self.collapse(self.active_scope)
+        elif view == "command" and self.command_tab_scope in (None, self.active_scope) and any(
                 t["plugin_id"] == "file-preview" for t in state.get("command_tabs", [])):
             self.show(TAB)
         else:
-            self.tree_workspace_id = self.focus.get("workspace_id")
+            if not self.bucket.current:
+                self.bucket.tree_workspace_id = self.focus.get("workspace_id")
             self.show(PANEL, inspector=view != "command")
 
     def publish(self):
-        tab = self.tabs.get(self.current, {})
+        tab = self.bucket.tabs.get(self.bucket.current, {})
         payload = dict(type="state", slot=self.slot or PANEL, root=str(self.tree_root) if self.tree_root else None,
                        hidden=self.hidden, treeWidth=self.tree_width, tabs=[dict(path=str(p), name=p.name, dirty="draft" in t,
                                                       workspace_id=t["workspace_id"])
-                                                 for p, t in self.tabs.items()],
+                                                 for p, t in self.bucket.tabs.items()],
                        # 锚点只随本次打开下发，后续保存、刷新沿用页面选区。
                        document=self.document, anchor=tab.pop("anchor", None), draft=tab.get("draft"),
                        syncedSeq=tab.get("syncedSeq", 0))
@@ -259,8 +471,7 @@ class Plugin:
                     payload["draft64"] = base64.b64encode(payload.pop("draft").encode()).decode()
                 self.post(**payload)
 
-    def read_document(self, path):
-        tab = self.tabs[path]
+    def read_document(self, path, tab):
         if path.is_file():
             doc = preview(path, self.roots.get(tab["workspace_id"]),
                           self.settings.get("allow_edit", True), tab["revision"])
@@ -270,6 +481,7 @@ class Plugin:
         current_digest = doc.get("digest")
         if "disk_digest" in tab and tab["disk_digest"] != current_digest:
             tab["revision"] += 1
+            tab["external_revision"] = tab["revision"]
             if "draft" in tab:
                 tab["conflict"] = True
         tab.update(disk_digest=current_digest, read_only=doc["read_only"])
@@ -280,36 +492,35 @@ class Plugin:
             doc["warning"] = "文件已在外部变更，草稿已保留。请先复制草稿，再重新加载磁盘版本。"
         return doc
 
-    def refresh(self, document=None):
+    def refresh(self, document=None, update_header=True):
         self.release()
         self.document = None
-        if not self.ready:
+        if not self.ready or not self.slot:
             return
-        if self.slot == TAB:
-            self.tab_header()
-        path = self.current
+        if self.slot == TAB and update_header and not (
+                self.desired_slot_intent and not self.desired_slot_intent.header):
+            self.queue_slot(TAB, True, header=True)
+        path = self.bucket.current
         if path:
-            doc = document if document is not None else self.read_document(path)
+            doc = document if document is not None else self.read_document(path, self.bucket.tabs[path])
             self.document = doc
-            if "file_url" in doc and self.slot:
+            if "file_url" in doc:
                 self.grant(path)
                 return
         self.publish()
 
-    def select(self, path, workspace_id, anchor=None):
-        self.current = path
-        self.tree_workspace_id = workspace_id
-        self.tabs.setdefault(path, dict(revision=1)).update(workspace_id=workspace_id, anchor=anchor)
-
     def message(self, m):
         action = m["type"]
-        path = self.current
+        path = self.bucket.current
+        if (action not in ("ready", "draft", "save", "sync_draft.ack")
+                and m.get("scope", self.active_scope) != self.active_scope):
+            return
         if action == "ready":
             self.ready = True
             # 只有重挂载后的首次握手可接收提前签发的授权。再次握手时宿主可能已回收旧句柄。
             first_on_mount = self.awaiting_mount_ready
             self.awaiting_mount_ready = False
-            if self.pending_hide or (first_on_mount and self.grant_pending):
+            if not self.slot or self.pending_hide or (first_on_mount and self.grant_pending):
                 return
             if first_on_mount and self.document and self.document.get("file_url") in self.urls:
                 self.publish()
@@ -335,21 +546,27 @@ class Plugin:
             if action == "open":
                 if not target.is_absolute() or not inside(self.tree_root, target) or not target.is_file():
                     raise ValueError("只能从目录树打开工作区内文件")
-            elif target not in self.tabs:
+            elif target not in self.bucket.tabs:
                 raise ValueError("标签已关闭")
             if action == "close":
-                if "draft" in self.tabs[target] and not m.get("discard"):
+                if "draft" in self.bucket.tabs[target] and not m.get("discard"):
                     raise ValueError("请先保存或确认丢弃草稿")
-                del self.tabs[target]
+                tab = self.bucket.tabs.pop(target)
+                watermark = max(tab["saved_seq"], tab["syncedSeq"], m.get("editSeq", 0))
+                if watermark:
+                    self.bucket.path_watermarks[target] = watermark
                 if target == path:
-                    self.current = next(reversed(self.tabs), None)
-                    self.tree_workspace_id = (self.tabs[self.current]["workspace_id"] if self.current
-                                              else self.focus.get("workspace_id"))
+                    self.bucket.current = next(reversed(self.bucket.tabs), None)
+                    self.bucket.tree_workspace_id = (self.bucket.tabs[self.bucket.current]["workspace_id"]
+                                                     if self.bucket.current else self.focus.get("workspace_id"))
             else:
-                self.select(target, self.tree_workspace_id if action == "open" else self.tabs[target]["workspace_id"])
+                workspace = self.bucket.tree_workspace_id if action == "open" else self.bucket.tabs[target]["workspace_id"]
+                self.bucket.select(target, workspace)
             self.refresh()
         elif action == "reload" and path and m["path"] == str(path):
-            tab = self.tabs[path]
+            tab = self.bucket.tabs[path]
+            tab["syncedSeq"] = max(tab.get("syncedSeq", 0), m.get("editSeq", 0))
+            tab["saved_seq"] = max(tab.get("saved_seq", -1), tab["syncedSeq"])
             tab.pop("draft", None)
             tab.pop("conflict", None)
             self.refresh()
@@ -361,53 +578,80 @@ class Plugin:
                 self.post(**reply, document=dict(kind="text", warning="文件较大，已关闭结构树预览"))
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
                 self.post(**reply, document=dict(kind="text", warning=f"草稿解析失败 · {error}"))
-        elif action in ("draft", "save"):
-            target = Path(m["path"])
-            tab = self.tabs[target]
-            if action == "draft":
-                if m["revision"] != tab["revision"]:
-                    raise ValueError("版本已变更，请重新打开文件")
-                seq = m.get("editSeq", tab.get("syncedSeq", 0))
-                if seq < tab.get("syncedSeq", 0):
-                    return
-                tab["syncedSeq"] = seq
-                if m["content"] is None:
-                    tab.pop("draft", None)
-                else:
-                    tab["draft"] = m["content"]
-                    if m.get("conflict"):
-                        tab["conflict"] = True
+        elif action in ("draft", "sync_draft.ack", "save"):
+            scope = m.get("scope")
+            bucket = self.scopes.get(scope)
+            if action != "save":
+                entries = m["entries"] if action == "sync_draft.ack" else [m]
+                current_changed = False
+                for entry in entries:
+                    target = Path(entry["path"])
+                    tab = bucket.tabs.get(target) if bucket else None
+                    if not tab:
+                        continue
+                    seq = entry.get("editSeq", tab.get("syncedSeq", 0) + 1)
+                    if seq <= tab.get("saved_seq", -1) or seq < tab.get("syncedSeq", 0):
+                        continue
+                    before = tab.get("draft"), tab.get("conflict", False)
+                    tab["syncedSeq"] = seq
+                    if entry["content"] is None:
+                        tab["saved_seq"] = seq
+                        tab.pop("draft", None)
+                        tab.pop("conflict", None)
+                    else:
+                        tab["draft"] = entry["content"]
+                        if entry.get("conflict") or entry["revision"] < tab.get("external_revision", 0):
+                            tab["conflict"] = True
+                    if target == path and before != (tab.get("draft"), tab.get("conflict", False)):
+                        current_changed = True
+                if action == "sync_draft.ack":
+                    self.finish_sync(m["id"], scope)
+                    if (current_changed and scope == self.active_scope == self.visible_scope
+                            and self.ready and self.slot and self.visible_slot):
+                        self.refresh(update_header=False)
                 return
-            reply = dict(type="save.result", path=str(target), savingSeq=m.get("savingSeq"),
+
+            target = Path(m["path"])
+            tab = bucket.tabs.get(target) if bucket else None
+            reply = dict(type="save.result", scope=scope, path=str(target), savingSeq=m.get("savingSeq"),
                          baseRevision=m["revision"])
+            if not tab:
+                self.post(**reply, ok=False, revision=m["revision"], error="标签已关闭")
+                return
+            seq = m.get("savingSeq", tab.get("syncedSeq", 0))
+            active = scope == self.active_scope and target == bucket.current
             try:
                 if m["revision"] != tab["revision"] or tab.get("conflict"):
                     raise ValueError("文件版本已变更，请重新加载磁盘版本")
-                # 非当前标签也可能收到保存消息，必须按最新工作区快照重新查找绑定目录。
                 root = self.roots.get(tab["workspace_id"])
-                if root is None or tab["read_only"] or not self.settings.get("allow_edit", True):
+                if root is None or tab.get("read_only", True) or not self.settings.get("allow_edit", True):
                     raise ValueError("当前文件只读")
-                content = tab["draft"] = m["content"]
+                content = m["content"]
                 if tab["encoding"] == "utf-8-sig":
                     content = "\ufeff" + content
                 save(root, target, content, tab["digest"])
             except (ValueError, OSError) as error:
-                # 先推进磁盘版本，让保存期间的后续输入能立即同步到冲突草稿。
+                if seq >= tab.get("syncedSeq", 0) and seq > tab.get("saved_seq", -1):
+                    tab.update(draft=m["content"], syncedSeq=seq)
+                    if m["revision"] < tab.get("external_revision", 0):
+                        tab["conflict"] = True
                 updated = None
                 if m["revision"] == tab["revision"] and not tab.get("conflict"):
-                    updated = self.read_document(target)
+                    updated = self.read_document(target, tab)
                 self.post(**reply, ok=False, revision=tab["revision"], error=str(error),
                           conflict=tab.get("conflict", False))
-                if target == path and updated is not None:
+                if active and updated is not None:
                     self.refresh(updated)
                 return
             tab["revision"] += 1
-            tab["syncedSeq"] = m.get("savingSeq", tab.get("syncedSeq", 0))
+            tab["saved_seq"] = max(seq, tab.get("saved_seq", -1))
+            tab["syncedSeq"] = max(seq, tab.get("syncedSeq", 0))
             tab["disk_digest"] = tab["digest"] = digest(content.encode())
-            tab.pop("draft", None)
+            if tab["syncedSeq"] <= seq:
+                tab.pop("draft", None)
             self.post(**reply, ok=True, revision=tab["revision"])
             self.call("app.toast", tone="success", message=f"已保存 {target.name}")
-            if target == path:
+            if active:
                 self.refresh()
         elif path and m.get("path") == str(path):
             if action in ("quick_look", "open_path", "reveal_in_finder", "clipboard_write"):
@@ -420,7 +664,7 @@ class Plugin:
                 relative = Path(m["src"])
                 try:
                     image = (path.parent / relative).resolve()
-                    root = self.roots.get(self.tabs[path]["workspace_id"])
+                    root = self.roots.get(self.bucket.tabs[path]["workspace_id"])
                     if not inside(root, path):
                         root = path.parent
                     if (self.document["kind"] in ("markdown", "notebook") and not relative.is_absolute()
@@ -452,8 +696,27 @@ class Plugin:
             if handled:
                 # 仅旧宿主省略 context 时沿用焦点，显式空来源必须按只读单文件打开。
                 context = p.get("context", self.focus) or {}
-                self.select(path.resolve(), context.get("workspace_id"), parse_anchor(p.get("anchor")))
-                self.tabs[self.current]["awaiting_focus"] = "context" not in p and not self.focus
+                view = context.get("view", "command")
+                workspace = context.get("workspace_id")
+                session = context.get("session_id")
+                scope = scope_for(context)
+                if self.focus_initialized and view == "command":
+                    if session and session not in self.session_workspaces:
+                        return
+                    if not session and workspace and workspace not in self.roots:
+                        return
+                    if not session and workspace is None and self.focus.get("view") == view:
+                        scope = scope_for(self.focus)
+                        if scope not in self.scopes:
+                            return
+                bucket = self.bucket_for(scope, workspace)
+                bucket.select(path.resolve(), workspace, parse_anchor(p.get("anchor")))
+                bucket.tabs[bucket.current]["awaiting_focus"] = "context" not in p and not self.focus_initialized
+                if self.focus_initialized and (view != self.focus["view"] or scope != self.active_scope):
+                    self.trim()
+                    return
+                self.active_scope, self.bucket = scope, bucket
+                self.trim()
                 presentation = p.get("presentation")
                 inspector = (presentation == "inspector"
                              or context.get("view", "command") != "command"
@@ -471,6 +734,12 @@ class Plugin:
                     self.show(slot, inspector=inspector)
         elif event == "app.focus_changed":
             self.apply_focus(p)
+        elif event == "core.session_updated":
+            session = p["session"]
+            self.session_workspaces[session["id"]] = session["workspace_id"]
+        elif event == "core.session_deleted":
+            self.session_workspaces.pop(p["session_id"], None)
+            self.evict("command:" + p["session_id"])
         elif event in ("host.init", "core.workspace_changed", "settings.updated"):
             if event == "host.init":
                 if p.get("data_dir"):
@@ -479,42 +748,79 @@ class Plugin:
                         width = self.width_file.read_text()
                         if width.isdecimal() and len(width) <= 3:
                             self.tree_width = int(width)
-                self.call("app.get_focus_context", lambda reply: self.apply_focus(reply["result"], initial=True)
-                          if reply.get("ok") and not self.focus else None)
-            bound_id = self.tabs.get(self.current, {}).get("workspace_id")
+                self.call("app.get_focus_context", lambda reply: self.apply_focus(reply["result"])
+                          if reply.get("ok") and not self.focus_initialized else None)
+            bound_id = self.bucket.tabs.get(self.bucket.current, {}).get("workspace_id")
             previous = self.tree_root, self.roots.get(bound_id)
             if "settings" in p:
                 self.settings = p["settings"]
                 self.hidden = self.settings.get("show_hidden", False)
             snapshot = p.get("snapshot", p)
+            if event == "host.init":
+                self.session_workspaces = {s["id"]: s["workspace_id"] for s in snapshot.get("sessions", [])}
             if "workspaces" in snapshot:
+                old_roots = self.roots
                 self.roots = {w["id"]: Path(w["path"]).resolve() for w in snapshot["workspaces"]}
+                removed = old_roots.keys() - self.roots.keys()
+                for workspace in removed:
+                    self.evict("command_draft:" + workspace)
+                for session, workspace in list(self.session_workspaces.items()):
+                    if workspace in removed:
+                        del self.session_workspaces[session]
+                        self.evict("command:" + session)
             if previous != (self.tree_root, self.roots.get(bound_id)) or "settings" in p:
                 self.refresh()
         elif event == "ui.slot_state" and p["slot"] in (TAB, PANEL):
+            slot = p["slot"]
+            flight = self.slot_in_flight
+            if flight and flight.slot == slot and flight.op_id != self.slot_op_id:
+                if p["visible"] and flight.opening:
+                    self.confirm_open(flight)
+                # 旧通知只用于收起时对账，不改变新会话的布局或文档。
+                return
             if p["visible"]:
-                if self.slot is not None and self.slot != p["slot"]:
+                if self.slot is not None and self.slot != slot:
+                    return
+                sync = self.pending_sync.get(self.slot_op_id)
+                if sync:
+                    self.visible_slot, self.visible_scope = slot, sync.scope
+                    if slot == TAB:
+                        self.command_tab_scope = sync.scope
+                    return
+                if self.slot is None and (self.desired_slot_intent or flight):
                     return
                 previous = self.pending_hide
                 self.pending_hide = None
-                confirmed = self.slot == p["slot"]
-                self.slot = p["slot"]
+                confirmed = self.slot == slot
+                self.slot = self.visible_slot = slot
+                self.visible_scope = self.active_scope
                 self.visible_op_id = self.slot_op_id
-                self.moving = False
+                if slot == TAB:
+                    self.command_tab_scope = self.active_scope
+                if self.slot_in_flight and not self.slot_in_flight.header:
+                    self.visible_inspector = self.slot_in_flight.inspector
                 if confirmed:
-                    # show 已经发出布局或文件请求，授权回执可能尚未到达。
                     return
-                if previous and previous[0] > monotonic() and previous[1] != self.slot and previous[2] is self.document:
+                if (previous and previous[0] > monotonic() and previous[1] != slot
+                        and previous[2] is self.document and previous[3:] == (self.active_scope, self.slot_op_id)):
                     self.awaiting_mount_ready = False
-                    self.post(type="layout", slot=self.slot)
+                    self.post(type="layout", slot=slot)
                 else:
                     self.refresh()
-            elif self.slot == p["slot"]:
+            elif self.slot == slot:
+                if (self.slot_in_flight and self.slot_in_flight.opening and not self.slot_in_flight.header
+                        and self.visible_op_id != self.slot_op_id):
+                    # 关闭回执先于隐藏通知时，新打开请求还没有可见确认。
+                    return
+                if slot == TAB and self.pinned_tab_scope and self.focus.get("view") == "command":
+                    self.pinned_tab_scope = None
+                    self.apply_focus(self.focus)
+                    return
                 # 宿主切槽先发隐藏再发可见，期间保留文档、媒体和正在签发的 URL。
                 self.awaiting_mount_ready = True
-                self.pending_hide = (monotonic() + 0.2, self.slot, self.document)
+                self.pending_hide = (monotonic() + 0.2, slot, self.document, self.active_scope, self.slot_op_id)
                 self.visible_op_id = None
-                self.slot = None
+                self.slot = self.visible_slot = self.visible_scope = None
         elif event == "ui.action" and p["action_id"] == "toggle_preview":
             self.slot_op_id += 1
             operation = self.slot_op_id

@@ -46,6 +46,23 @@ class PreviewTests(unittest.TestCase):
             plugin.handle(dict(id=request["id"], ok=True, result=dict(view="command", workspace_id="command")))
             self.assertIsNone(plugin.tree_root)
 
+    def test_first_focus_binds_only_legacy_source_to_workspace(self):
+        path = self.put("entry.py", "text")
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit), patch("main.emit") as emit:
+                plugin = Plugin()
+                plugin.roots["project"] = self.root
+                params = dict(path=str(path))
+                if explicit:
+                    params["context"] = dict(view="command", workspace_id=None, session_id=None)
+                plugin.handle(dict(id="open", method="ui.open_file", params=params))
+                plugin.message(dict(type="ready"))
+                plugin.apply_focus(dict(view="command", workspace_id="project", session_id="a"))
+                state = emit.call_args.args[0]["params"]["payload"]
+                self.assertEqual(state["scope"], "command:a")
+                self.assertEqual(state["root"], None if explicit else str(self.root))
+                self.assertEqual(state["document"]["read_only"], explicit)
+
     def put(self, name, data):
         path = self.root / name
         path.write_bytes(data if isinstance(data, bytes) else data.encode())
@@ -91,7 +108,8 @@ class PreviewTests(unittest.TestCase):
             plugin.handle(opening)
             plugin.message(dict(type="ready"))
             for revision in (1, 2):
-                plugin.message(dict(type="save", path=str(path), revision=revision, savingSeq=revision,
+                plugin.message(dict(type="save", scope="command_draft:project", path=str(path),
+                                    revision=revision, savingSeq=revision,
                                     content=f"first\nsecond\nthird {revision}"))
             plugin.handle(opening)
         states = [f["params"]["payload"] for f in frames

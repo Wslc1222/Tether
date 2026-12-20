@@ -25,8 +25,10 @@ class ProtocolTests(unittest.TestCase):
         self.proc = subprocess.Popen([sys.executable, "-B", "main.py"], cwd=BASE, text=True,
                                      stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         self.addCleanup(self.stop)
+        self.scope = "command:a"
         self.event("host.init",app={"active_workspace_id":"one"},settings={"default_open_slot":"right_panel"},
-                   snapshot={"workspaces":[dict(id="one",path=str(self.root)),
+                   snapshot={"sessions":[dict(id="a",workspace_id="one"),dict(id="b",workspace_id="two")],
+                             "workspaces":[dict(id="one",path=str(self.root)),
                                            dict(id="two",path=str(self.other))]})
         request = self.read("app.get_focus_context")
         self.assertEqual(request["params"], {})
@@ -46,17 +48,23 @@ class ProtocolTests(unittest.TestCase):
         self.send(event=event,params=params)
 
     def web(self, action, **params):
+        if action != "ready":
+            params.setdefault("scope", self.scope)
         self.event("webview.message",payload=dict(type=action,**params))
 
-    def read(self, method=None):
+    def read(self, method=None, ack=True):
         frame = json.loads(self.proc.stdout.readline())
         if method:
             self.assertEqual(frame.get("method"),method,frame)
+        if ack and method in ("ui.set_right_panel", "ui.set_command_tab"):
+            self.send(id=frame["id"], ok=True, result={"ok": True})
         return frame
 
     def payload(self, kind="state"):
         payload = self.read("webview.post_message")["params"]["payload"]
         self.assertEqual(payload["type"],kind,payload)
+        if kind == "state":
+            self.scope = payload["scope"]
         return payload
 
     def opening(self,path,handled=True,**params):
@@ -64,7 +72,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.read(),dict(id="open",ok=True,result=dict(handled=handled)))
 
     def test_consecutive_files_reuse_visible_panel_and_one_toggle_closes_it(self):
-        context = dict(view="command", workspace_id="one")
+        context = dict(view="command", workspace_id="one", session_id="a")
         self.opening(self.a, context=context, presentation="panel")
         self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": True})
         self.event("ui.slot_state", slot="right_panel", visible=True)
@@ -81,6 +89,8 @@ class ProtocolTests(unittest.TestCase):
             "right_panel": {"open": True, "plugin_id": "file-preview"},
             "command_tabs": [{"plugin_id": "file-preview", "active": False}],
         })
+        sync = self.payload("sync_draft")
+        self.web("sync_draft.ack", id=sync["id"], entries=[])
         self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": False})
         self.event("ui.slot_state", slot="right_panel", visible=False)
         self.opening(self.b, context=context, presentation="panel")
@@ -89,7 +99,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_command_panel_hint_respects_tab_preference_and_existing_slot(self):
         self.event("settings.updated", settings={"default_open_slot": "command_tab"})
-        context = dict(view="command", workspace_id="one")
+        context = dict(view="command", workspace_id="one", session_id="a")
         self.opening(self.a, context=context, presentation="panel")
         self.assertTrue(self.read("ui.set_command_tab")["params"]["focus"])
         self.event("ui.slot_state", slot="command_tab", visible=True)
@@ -105,6 +115,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_non_command_panel_hint_overrides_tab_preference(self):
         self.event("settings.updated", settings={"default_open_slot": "command_tab"})
+        self.event("app.focus_changed", view="plugin:owner", workspace_id="one")
         self.opening(self.a, context=dict(view="plugin:owner", workspace_id="one"), presentation="panel")
         self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": True, "role": "inspector"})
 
@@ -129,18 +140,18 @@ class ProtocolTests(unittest.TestCase):
         other = self.other/"a.py"
         other.write_text("other")
         group = dict(view="plugin:agent-group", workspace_id="two", session_id="b")
+        self.event("app.focus_changed", **group)
         self.opening(other, context=group, presentation="inspector")
         self.assertEqual(self.read("ui.set_right_panel")["params"]["role"], "inspector")
         self.web("ready")
         state = self.payload()
         self.assertEqual(state["root"], str(self.other))
         self.assertFalse(state["document"]["read_only"])
-        self.event("app.focus_changed", **group)
         self.event("app.changed", app={"active_workspace_id": "one"})
         self.web("browse", id=1, query="a")
         self.assertEqual([i["path"] for i in self.payload("tree")["items"]], [str(other)])
         self.web("draft", path=str(other), revision=1, content="draft B")
-        self.event("app.focus_changed", view="command", workspace_id="one")
+        self.event("app.focus_changed", view=group["view"], workspace_id="one", session_id="a")
         self.assertEqual(self.payload("workspace")["root"], str(self.root))
         self.web("open", path=str(self.a))
         state = self.payload()
@@ -151,21 +162,22 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(restored["root"], str(self.other))
         self.assertFalse(restored["document"]["read_only"])
         self.event("app.focus_changed", view="settings", workspace_id=None)
-        self.assertIsNone(self.payload("workspace")["root"])
         self.web("save", path=str(other), revision=1, content="draft B")
         self.assertTrue(self.payload("save.result")["ok"])
         self.read("app.toast")
-        self.assertIsNone(self.payload()["root"])
         self.assertEqual(other.read_text(), "draft B")
         self.assertEqual(self.a.read_text(), "old")
 
     def test_removed_background_workspace_and_mismatched_source_cannot_save(self):
         self.start_panel(self.a)
         self.payload()
+        self.event("app.focus_changed", view="plugin:agent-group", workspace_id="two")
         self.opening(self.b, context=dict(view="plugin:agent-group", workspace_id="two"))
+        self.read("ui.set_right_panel")
         self.assertTrue(self.payload()["document"]["read_only"])
         self.event("core.workspace_changed", workspaces=[dict(id="two", path=str(self.other))])
-        self.web("save", path=str(self.a), revision=1, content="blocked")
+        self.assertEqual(self.payload("scope.evict")["scope"], "command:a")
+        self.web("save", scope="command:a", path=str(self.a), revision=1, content="blocked")
         self.assertFalse(self.payload("save.result")["ok"])
         self.assertEqual(self.a.read_text(), "old")
 
@@ -180,10 +192,16 @@ class ProtocolTests(unittest.TestCase):
         self.assertIsNone(state["tabs"][0]["workspace_id"])
         self.assertTrue(state["document"]["read_only"])
         self.event("app.focus_changed", view="command", workspace_id="one")
-        self.assertEqual(self.payload("workspace")["root"], str(self.root))
         self.web("slot", slot="right_panel")
-        self.assertEqual(self.read("ui.set_right_panel")["params"], dict(open=True, role="inspector"))
+        shrink = self.read("ui.set_right_panel", ack=False)
+        self.assertEqual(shrink["params"], dict(open=True, role="inspector"))
         self.assertEqual(self.payload("layout")["slot"], "right_panel")
+        self.event("ui.slot_state", slot="command_tab", visible=False)
+        self.event("app.focus_changed", view="plugin:owner", workspace_id="two")
+        self.web("ready")
+        self.assertIsNone(self.payload()["root"])
+        self.send(id=shrink["id"], ok=True, result={})
+        self.assertEqual(self.read("ui.set_command_tab")["params"], {"open": False})
         self.web("save", path=str(self.a), revision=1, content="blocked")
         self.assertFalse(self.payload("save.result")["ok"])
         self.assertEqual(self.a.read_text(), "old")
@@ -200,7 +218,6 @@ class ProtocolTests(unittest.TestCase):
         self.read("ui.set_command_tab")
         self.payload("layout")
         self.event("app.focus_changed", view="command", workspace_id="one")
-        self.payload("workspace")
         self.web("slot", slot="right_panel")
         self.assertEqual(self.read("ui.set_right_panel")["params"], dict(open=True, role="inspector"))
 
@@ -253,13 +270,12 @@ class ProtocolTests(unittest.TestCase):
         self.send(id=ask["id"],ok=True,result={"command_tabs":[{"plugin_id":"file-preview"}]})
         self.read("ui.set_command_tab")
         self.opening(self.a)
-        self.read("ui.set_command_tab")
         self.web("ready")
         self.read("ui.set_command_tab")
         self.assertFalse(self.payload()["document"]["read_only"])
         self.event("core.workspace_changed",workspaces=[])
-        self.read("ui.set_command_tab")
-        self.assertTrue(self.payload()["document"]["read_only"])
+        self.assertEqual(self.payload("scope.evict")["scope"],"command:a")
+        self.assertFalse(self.read("ui.set_command_tab")["params"]["open"])
         self.web("save",path=str(self.a),revision=1,content="oops")
         self.assertFalse(self.payload("save.result")["ok"])
         self.assertEqual(self.a.read_text(),"old")
@@ -289,8 +305,7 @@ class ProtocolTests(unittest.TestCase):
 
     def start_panel(self, path):
         self.opening(path)
-        request = self.read("ui.set_right_panel")
-        self.send(id=request["id"],ok=True,result={"ok":True})
+        self.read("ui.set_right_panel")
         self.web("ready")
 
     def test_external_change_revision_and_conflict(self):
@@ -349,16 +364,15 @@ class ProtocolTests(unittest.TestCase):
 
     def test_slot_out_of_order_and_target(self):
         self.opening(self.a)
-        old = self.read("ui.set_right_panel")
+        old = self.read("ui.set_right_panel", ack=False)
         self.opening(self.b)
-        new = self.read("ui.set_right_panel")
-        self.send(id=new["id"],ok=True,result={"ok":True})
         self.send(id=old["id"],ok=False,error={"code":"unavailable"})
+        self.read("ui.set_right_panel")
         self.web("ready")
         self.assertEqual(self.payload()["document"]["name"],self.b.name)
         self.event("ui.slot_state", slot="right_panel", visible=False)
         self.opening(self.a)
-        request = self.read("ui.set_right_panel")
+        request = self.read("ui.set_right_panel", ack=False)
         self.payload()
         self.web("select",path=str(self.b))
         self.payload()
@@ -435,7 +449,7 @@ class ProtocolTests(unittest.TestCase):
         self.payload()
 
     def test_live_draft_parse(self):
-        self.web("ready")
+        self.start_panel(self.a)
         self.payload()
         for ext,original,draft,field,expect in (
             ("json","{}",'{"new":1}',"data",{"new":1}),
@@ -516,7 +530,7 @@ class ProtocolTests(unittest.TestCase):
         self.event("ui.slot_state",slot="right_panel",visible=True)
         self.event("ui.slot_state",slot="right_panel",visible=False)
         self.opening(self.b)
-        self.read("ui.set_right_panel")
+        self.read("ui.set_right_panel", ack=False)
         self.payload()
         self.assertTrue(select.select([self.proc.stdout],[],[],5)[0],"历史 ready 不应阻止超时回退")
         self.assertEqual(self.read("app.toast")["params"]["tone"],"warning")
@@ -562,7 +576,7 @@ class ProtocolTests(unittest.TestCase):
         self.send(id=grant["id"],ok=True,result=dict(url=url,mime_type="image/jpeg"))
         self.assertEqual(self.payload()["document"]["file_url"],url)
         self.web("slot",slot="command_tab")
-        request = self.read("ui.set_command_tab")
+        request = self.read("ui.set_command_tab", ack=False)
         self.assertEqual(self.payload("layout")["slot"],"command_tab")
         self.send(id=request["id"],ok=False,error=dict(code="unavailable",message="无法挂载"))
         self.assertEqual(self.payload("layout")["slot"],"right_panel")
@@ -683,3 +697,261 @@ class ProtocolTests(unittest.TestCase):
             url = "tether-plugin://file-preview/_file/rebuilt-"+stage
             self.send(id=grant["id"],ok=True,result=dict(url=url,mime_type="image/png"))
             self.assertEqual(self.payload()["document"]["file_url"],url)
+
+    def focus(self, session, workspace="one"):
+        self.event("app.focus_changed", view="command", workspace_id=workspace, session_id=session)
+
+    def ack_draft(self, sync, seq=None, content=None):
+        entries = [] if seq is None else [dict(path=str(self.a), revision=1, editSeq=seq, content=content)]
+        self.web("sync_draft.ack", scope=sync["scope"], id=sync["id"], entries=entries)
+
+    def reopen(self):
+        self.event("ui.action", action_id="toggle_preview")
+        ask = self.read("app.get_state")
+        self.send(id=ask["id"], ok=True, result={"active_view": "command"})
+        self.assertTrue(self.read("ui.set_right_panel")["params"]["open"])
+        return self.payload()
+
+    def test_session_switch_collapses_both_slots_and_restores_only_on_demand(self):
+        self.start_panel(self.a)
+        first = self.payload()
+        self.web("slot", slot="command_tab")
+        self.read("ui.set_command_tab")
+        self.payload("layout")
+        self.web("slot", slot="right_panel")
+        self.read("ui.set_right_panel")
+        self.payload("layout")
+        self.focus("b", "two")
+        self.ack_draft(self.payload("sync_draft"), 11, "only A")
+        for slot in ("right_panel", "command_tab"):
+            self.assertEqual(self.read("ui.set_" + slot)["params"], {"open": False})
+        other = self.other / "other.py"
+        other.write_text("B")
+        self.opening(other)
+        self.read("ui.set_right_panel")
+        state = self.payload()
+        self.assertEqual(state["scope"], "command:b")
+        self.assertEqual([t["name"] for t in state["tabs"]], ["other.py"])
+        self.focus("a")
+        self.ack_draft(self.payload("sync_draft"))
+        self.assertFalse(self.read("ui.set_right_panel")["params"]["open"])
+        restored = self.reopen()
+        self.assertEqual(restored["scope"], "command:a")
+        self.assertEqual([t["name"] for t in restored["tabs"]], ["a.py"])
+        self.assertEqual(restored["draft"], "only A")
+        self.assertLess(first["stateSeq"], state["stateSeq"])
+        self.assertLess(state["stateSeq"], restored["stateSeq"])
+
+    def test_ack_newer_than_pending_save(self):
+        self.start_panel(self.a)
+        self.payload()
+        self.focus("b", "two")
+        self.ack_draft(self.payload("sync_draft"), 11, "eleven")
+        self.read("ui.set_right_panel")
+        self.web("save", path=str(self.a), revision=1, savingSeq=10, content="ten")
+        receipt = self.payload("save.result")
+        self.assertTrue(receipt["ok"])
+        self.assertEqual(receipt["scope"], "command:a")
+        self.read("app.toast")
+        self.focus("a")
+        restored = self.reopen()
+        self.assertEqual(self.a.read_text(), "ten")
+        self.assertEqual(restored["draft"], "eleven")
+        self.assertFalse(restored["document"]["conflict"])
+
+    def test_late_ack_after_save_and_discard(self):
+        self.start_panel(self.a)
+        self.payload()
+        self.focus("b", "two")
+        sync = self.payload("sync_draft")
+        self.web("save", path=str(self.a), revision=1, savingSeq=10, content="ten")
+        self.assertTrue(self.payload("save.result")["ok"])
+        self.read("app.toast")
+        self.ack_draft(sync, 10, "ten")
+        self.read("ui.set_right_panel")
+        self.focus("a")
+        state = self.reopen()
+        self.assertIsNone(state["draft"])
+        self.assertFalse(state["document"]["conflict"])
+        self.assertEqual(self.a.read_text(), "ten")
+        self.ack_draft(sync, 11, "eleven")
+        state = self.payload()
+        self.assertEqual(state["draft"], "eleven")
+        self.assertFalse(state["document"]["conflict"])
+        self.web("reload", path=str(self.a))
+        self.payload()
+        self.ack_draft(sync, 11, "eleven")
+        self.web("ready")
+        self.assertIsNone(self.payload()["draft"])
+
+    def test_fast_switch_late_ack_does_not_touch_c(self):
+        self.start_panel(self.a)
+        self.payload()
+        self.focus("b", "two")
+        sync = self.payload("sync_draft")
+        self.event("core.session_updated", session=dict(id="c", workspace_id="one"))
+        self.focus("c")
+        self.assertFalse(self.read("ui.set_right_panel")["params"]["open"])
+        self.opening(self.b, context=dict(view="command", session_id="c", workspace_id="one"))
+        self.read("ui.set_right_panel")
+        self.assertEqual(self.payload()["scope"], "command:c")
+        self.ack_draft(sync, 12, "A late")
+        self.web("ready")
+        self.assertEqual(self.payload()["document"]["name"], "b.md")
+        self.focus("a")
+        self.ack_draft(self.payload("sync_draft"))
+        self.read("ui.set_right_panel")
+        self.assertEqual(self.reopen()["draft"], "A late")
+
+    def test_old_panel_mount_during_sync_is_closed_after_ack(self):
+        import select
+        self.opening(self.a)
+        opening = self.read("ui.set_right_panel", ack=False)
+        self.assertTrue(opening["params"]["open"])
+        self.web("ready")
+        self.assertFalse(self.payload()["document"]["read_only"])
+        self.focus("b", "two")
+        sync = self.payload("sync_draft")
+        self.event("ui.slot_state", slot="right_panel", visible=True)
+        self.send(id=opening["id"], ok=True, result={})
+        self.ack_draft(sync, 11, "only A")
+        self.assertTrue(select.select([self.proc.stdout], [], [], 1)[0], "旧右栏未收起")
+        self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": False})
+        self.assertEqual(self.reopen()["tabs"], [])
+
+    def test_discard_close_reopen_rejects_old_ack(self):
+        self.start_panel(self.a)
+        self.payload()
+        self.web("draft", path=str(self.a), revision=1, editSeq=11, content="discard me")
+        self.focus("b", "two")
+        sync = self.payload("sync_draft")
+        self.focus("a")
+        self.assertFalse(self.read("ui.set_right_panel")["params"]["open"])
+        self.assertEqual(self.reopen()["draft"], "discard me")
+        self.web("close", path=str(self.a), discard=True)
+        self.assertEqual(self.payload()["tabs"], [])
+        self.opening(self.a)
+        self.assertIsNone(self.payload()["draft"])
+        self.ack_draft(sync, 11, "discard me")
+        self.web("select", path=str(self.a))
+        state = self.payload()
+        self.assertIsNone(state["draft"])
+        self.assertFalse(state["tabs"][0]["dirty"])
+        self.web("draft", path=str(self.a), revision=1, editSeq=12, content="fresh")
+        self.web("select", path=str(self.a))
+        self.assertEqual(self.payload()["draft"], "fresh")
+
+    def test_new_open_queued_while_previous_close_in_flight(self):
+        self.start_panel(self.a)
+        self.payload()
+        self.focus(None)
+        self.ack_draft(self.payload("sync_draft"))
+        close = self.read("ui.set_right_panel", ack=False)
+        self.assertFalse(close["params"]["open"])
+        self.opening(self.b)
+        self.assertEqual(self.payload()["scope"], "command_draft:one")
+        self.event("ui.slot_state", slot="right_panel", visible=False)
+        self.send(id=close["id"], ok=True, result={})
+        opened = self.read("ui.set_right_panel", ack=False)
+        self.assertTrue(opened["params"]["open"])
+        self.event("ui.slot_state", slot="right_panel", visible=False)
+        self.send(id=opened["id"], ok=True, result={})
+        self.web("ready")
+        self.assertEqual(self.payload()["document"]["name"], "b.md")
+
+    def test_same_file_background_save_conflicts_with_newer_draft(self):
+        self.event("core.session_updated", session=dict(id="b", workspace_id="one"))
+        self.start_panel(self.a)
+        self.payload()
+        self.focus("b")
+        self.ack_draft(self.payload("sync_draft"), 1, "A")
+        self.read("ui.set_right_panel")
+        self.opening(self.a)
+        self.read("ui.set_right_panel")
+        self.assertIsNone(self.payload()["draft"])
+        self.web("draft", path=str(self.a), revision=1, editSeq=11, content="B later")
+        self.web("save", scope="command:a", path=str(self.a), revision=1, savingSeq=1, content="A")
+        self.assertTrue(self.payload("save.result")["ok"])
+        self.read("app.toast")
+        self.web("save", path=str(self.a), revision=1, savingSeq=10, content="B early")
+        self.assertTrue(self.payload("save.result")["conflict"])
+        state = self.payload()
+        self.assertEqual(state["scope"], "command:b")
+        self.assertEqual(state["draft"], "B later")
+        self.assertTrue(state["document"]["conflict"])
+        self.assertEqual(self.a.read_text(), "A")
+
+    def test_late_open_and_deleted_session_do_not_take_over(self):
+        self.start_panel(self.a)
+        self.payload()
+        draft = dict(view="command", workspace_id="one", session_id=None)
+        self.opening(self.b, context=draft)
+        self.opening(self.b, context=dict(view="plugin:owner", workspace_id="one"))
+        self.web("ready")
+        self.assertEqual(len(self.payload()["tabs"]), 1)
+        self.focus(None)
+        self.ack_draft(self.payload("sync_draft"))
+        self.read("ui.set_right_panel")
+        self.opening(self.a, context=dict(view="command", workspace_id="one", session_id="a"))
+        state = self.reopen()
+        self.assertEqual(state["document"]["name"], "b.md")
+        self.event("core.session_deleted", session_id="a")
+        self.assertEqual(self.payload("scope.evict")["scope"], "command:a")
+        self.opening(self.b, context=dict(view="command", workspace_id="one", session_id="a"))
+        self.web("save", scope="command:a", path=str(self.b), revision=1, savingSeq=1, content="blocked")
+        self.assertEqual(self.payload("save.result")["error"], "标签已关闭")
+        self.web("ready")
+        self.assertEqual(self.payload()["scope"], "command_draft:one")
+
+    def test_pinned_tab_dismissed_by_selecting_session(self):
+        self.event("app.focus_changed", view="plugin:owner", workspace_id=None)
+        self.opening(self.a, presentation="tab")
+        self.read("ui.set_command_tab")
+        self.web("ready")
+        self.read("ui.set_command_tab")
+        self.assertEqual(self.payload()["scope"], "view:plugin:owner")
+        self.focus("a")
+        self.event("ui.slot_state", slot="command_tab", visible=False)
+        self.assertFalse(self.read("ui.set_command_tab")["params"]["open"])
+        self.assertEqual(self.reopen()["tabs"], [])
+
+    def test_parked_panel_collapses_only_on_different_session(self):
+        self.start_panel(self.a)
+        self.payload()
+        self.event("app.focus_changed", view="settings")
+        self.event("ui.slot_state", slot="right_panel", visible=False)
+        self.focus("a")
+        self.event("ui.slot_state", slot="right_panel", visible=True)
+        self.assertEqual(self.payload()["document"]["name"], "a.py")
+        self.event("ui.slot_state", slot="right_panel", visible=False)
+        self.event("app.focus_changed", view="settings")
+        self.focus("b", "two")
+        self.assertEqual(self.read("ui.set_right_panel")["params"], {"open": False})
+        self.assertEqual(self.reopen()["tabs"], [])
+
+    def test_timeout_late_ack_marks_external_change_and_does_not_reclose(self):
+        self.start_panel(self.a)
+        self.payload()
+        self.focus(None)
+        sync = self.payload("sync_draft")
+        self.assertFalse(self.read("ui.set_right_panel")["params"]["open"])
+        self.a.write_text("external")
+        self.focus("a")
+        self.assertFalse(self.reopen()["document"]["conflict"])
+        self.ack_draft(sync, 11, "late")
+        restored = self.payload()
+        self.assertTrue(restored["document"]["conflict"])
+        self.assertEqual(restored["draft"], "late")
+
+    def test_removed_workspace_evicts_draft_and_updates_inspector(self):
+        self.focus(None)
+        self.event("app.focus_changed", view="plugin:owner", workspace_id="one")
+        self.start_panel(self.a)
+        self.assertFalse(self.payload()["document"]["read_only"])
+        self.event("core.workspace_changed", workspaces=[dict(id="two", path=str(self.other))])
+        self.assertEqual({self.payload("scope.evict")["scope"] for _ in range(2)},
+                         {"command_draft:one", "command:a"})
+        state = self.payload()
+        self.assertEqual(state["scope"], "view:plugin:owner")
+        self.assertTrue(state["document"]["read_only"])
+        self.assertIsNone(state["root"])

@@ -2,11 +2,14 @@
 
 const bridge=window.tether, aside=$("aside"), nav=$("nav"), search=$("#search");
 const find=$("#find"), query=$("#find input"), tabs=$("#tabs");
+let lastStateSeq=0, lastLayoutSeq=0, lastWorkspaceSeq=0;
 let state={}, doc, toastTimer, treeTimer, request=0;
 const pending=new Map();
 let draftTimer, draft, editor, dirty=false, panel=false;
 let editSeq=0, previewId=0, parsedDraft=null;
 const saves=new Map(), edits=new Map();
+
+const fileKey=(scope,path)=>scope+"\0"+path;
 
 function size(n) {
   return n<1024 ? n+" B" : n<1048576 ? (n/1024).toFixed(1)+" KiB" : (n/1048576).toFixed(1)+" MiB";
@@ -18,7 +21,7 @@ function notice(text) {
   toastTimer=setTimeout(()=>$("#notice").hidden=true,3500);
 }
 function send(type,params={}) {
-  return bridge.postMessage({type,path:doc?.path,...params}).catch(e=>notice(e.message));
+  return bridge.postMessage({type,scope:state.scope,path:doc?.path,...params}).catch(e=>notice(e.message));
 }
 
 const split=$("#split"), switcher=$("#switcher"), menu=$("#menu"), actions=$("#actions");
@@ -181,7 +184,7 @@ function tabStrip() {
   $("#close").hidden=!panel || !doc;
   $("#changes").hidden=!dirty;
   $("#save").hidden=!!(doc?.read_only || doc?.conflict);
-  $("#save").disabled=$("#discard").disabled=saves.has(doc?.path);
+  $("#save").disabled=$("#discard").disabled=saves.has(fileKey(state.scope,doc?.path));
   const count=state.tabs.length;
   if(panel && count) {
     const title=el("small","已打开");
@@ -191,15 +194,15 @@ function tabStrip() {
     const active=tab.path===doc?.path, modified=active?dirty:tab.dirty;
     function closeTab(e) {
       flush();
-      if(saves.has(tab.path)) return notice("文件保存中，请稍候");
+      if(saves.has(fileKey(state.scope,tab.path))) return notice("文件保存中，请稍候");
       const close=e.currentTarget;
       if(modified) {
         labelIcon(close,"check","确认丢弃并关闭");
         close.classList.add("confirm");
         notice("再次点击确认丢弃改动并关闭");
-        close.onclick=()=>{ edits.delete(tab.path); send("close",{path:tab.path,discard:true}); };
+        close.onclick=()=>{ edits.delete(fileKey(state.scope,tab.path)); send("close",{path:tab.path,discard:true,editSeq}); };
         close.onblur=()=>tabStrip();
-      } else { edits.delete(tab.path); send("close",{path:tab.path}); }
+      } else { edits.delete(fileKey(state.scope,tab.path)); send("close",{path:tab.path}); }
     }
     if(panel && active) {
       const picker=button(null,()=>popup(switcher),"picker");
@@ -234,39 +237,42 @@ function editorText() {
 function flush() {
   if(!draftTimer) return;
   clearTimeout(draftTimer); draftTimer=null;
-  const local=edits.get(doc.path);
-  if(local && !saves.has(doc.path)) send("draft",local);
+  const scope=state.scope, path=doc.path, key=fileKey(scope,path);
+  const local=edits.get(key);
+  if(local && !saves.has(key)) send("draft",{scope,path,...local});
 }
 function save() {
-  if(!doc || doc.read_only || doc.conflict || saves.has(doc.path)) return;
-  if(!dirty && (!edits.has(doc.path) || !editor || editor.readOnly)) return;
+  if(!doc || doc.read_only || doc.conflict || saves.has(fileKey(state.scope,doc.path))) return;
+  if(!dirty && (!edits.has(fileKey(state.scope,doc.path)) || !editor || editor.readOnly)) return;
   const content=draft??editorText();
   clearTimeout(draftTimer); draftTimer=null;
   const path=doc.path, revision=doc.revision, savingSeq=editSeq;
-  saves.set(path,{savingSeq,revision,content});
+  const scope=state.scope;
+  saves.set(fileKey(scope,path),{scope,savingSeq,revision,content});
   $("#save").disabled=$("#discard").disabled=true;
-  bridge.postMessage({type:"save",path,revision,content,savingSeq}).catch(error=>{
-    saveResult({path,savingSeq,baseRevision:revision,revision,ok:false,error:error.message});
+  bridge.postMessage({type:"save",scope,path,revision,content,savingSeq}).catch(error=>{
+    saveResult({scope,path,savingSeq,baseRevision:revision,revision,ok:false,error:error.message});
   });
 }
 function saveResult(m) {
-  const job=saves.get(m.path);
+  const key=fileKey(m.scope,m.path), job=saves.get(key);
   if(!job || m.savingSeq!==job.savingSeq || m.baseRevision!==job.revision) return;
-  saves.delete(m.path);
-  const active=doc?.path===m.path;
-  const local=edits.get(m.path);
+  saves.delete(key);
+  const active=m.scope===state.scope && doc?.path===m.path;
+  const local=edits.get(key);
   const newer=local && local.editSeq>job.savingSeq;
   const revision=Math.max(m.revision??job.revision,active?doc.revision:0);
-  if(!m.ok) notice(m.error);
+  if(!m.ok && m.scope===state.scope) notice(m.error);
   if(newer || !m.ok) {
     const next={revision,editSeq:newer?local.editSeq:job.savingSeq,
       content:newer?local.content:job.content,conflict:!!m.conflict};
-    edits.set(m.path,next);
-    send("draft",{path:m.path,...next});
-  } else edits.delete(m.path);
+    edits.set(key,next);
+    send("draft",{scope:m.scope,path:m.path,...next});
+  } else edits.delete(key);
   if(!active) {
+    if(m.scope!==state.scope) return;
     const tab=state.tabs.find(tab=>tab.path===m.path);
-    if(tab) { tab.dirty=edits.has(m.path); tabStrip(); }
+    if(tab) { tab.dirty=edits.has(key); tabStrip(); }
     return;
   }
   clearTimeout(draftTimer); draftTimer=null;
@@ -277,7 +283,7 @@ function saveResult(m) {
     doc.conflict=true;
     doc.revision=revision;
   }
-  draft=edits.get(m.path)?.content??null;
+  draft=edits.get(key)?.content??null;
   dirty=draft!==null;
   tabStrip();
 }
@@ -294,9 +300,9 @@ function statusBar() {
 $("#save").onclick=save;
 $("#discard").onclick=()=>{
   clearTimeout(draftTimer); draftTimer=null;
-  edits.delete(doc.path);
+  edits.delete(fileKey(state.scope,doc.path));
   dirty=false; draft=null; editor=null;
-  send("reload");
+  send("reload",{editSeq});
 };
 
 let editorSize;
@@ -398,9 +404,9 @@ function edit(text,readOnly) {
     const content=editorText();
     const wasDirty=dirty;
     if(!wasDirty) for(const row of box.querySelectorAll(".target")) row.classList.remove("target");
-    dirty=saves.has(doc.path) || !!doc.conflict || content!==doc.source;
+    dirty=saves.has(fileKey(state.scope,doc.path)) || !!doc.conflict || content!==doc.source;
     draft=dirty?content:null;
-    edits.set(doc.path,{editSeq,revision:doc.revision,content:draft});
+    edits.set(fileKey(state.scope,doc.path),{editSeq,revision:doc.revision,content:draft});
     sync();
     editor.onselect();
     if(!find.hidden) query.oninput();
@@ -521,22 +527,28 @@ function update(data) {
   if(data.document?.source64) data.document.source=decodeText(data.document.source64);
   if(data.draft64) data.draft=decodeText(data.draft64);
   const layoutChanged=data.slot!==state.slot;
-  const reload=layoutChanged || state.root!==data.root || state.hidden!==data.hidden;
-  const sameFile=data.document?.path===doc?.path;
+  const changed=data.scope!==state.scope;
+  const reload=changed || layoutChanged || state.root!==data.root || state.hidden!==data.hidden;
+  const sameFile=!changed && data.document?.path===doc?.path;
   const resume=editor && sameFile;
   const sameRevision=sameFile && data.document?.revision===doc?.revision;
-  const pathKey=data.document?.path;
+  const pathKey=fileKey(data.scope,data.document?.path);
   const job=saves.get(pathKey);
   let local=edits.get(pathKey);
   const syncedSeq=data.syncedSeq??0;
   editSeq=Math.max(editSeq,syncedSeq);
   if(!sameFile) flush();
+  if(changed) {
+    resetFind();
+    nav.replaceChildren();
+    previewId++;
+  }
   if(local && !job && local.revision!==data.document.revision && local.content!==null) {
     // 冲突期间只能更新草稿，不能把新磁盘内容当成旧编辑的保存基线。
     data.document.conflict=true;
     local.revision=data.document.revision;
     local.conflict=true;
-    send("draft",{path:pathKey,...local});
+    send("draft",{scope:data.scope,path:data.document.path,...local});
   }
   if(local && (job || draftTimer || local.editSeq>syncedSeq || local.conflict)) {
     data.draft=local.content;
@@ -544,7 +556,7 @@ function update(data) {
   else if(local) {
     edits.delete(pathKey);
     local=null;
-  } else if(sameRevision && dirty) data.draft=draft;
+  } else if(sameRevision && dirty && syncedSeq<=(state.syncedSeq??0)) data.draft=draft;
   relativeImages.clear();
   if(!sameFile || data.draft!==draft) parsedDraft=null;
   state=data; doc=data.document; draft=data.draft; dirty=draft!=null;
@@ -664,13 +676,44 @@ function theme(value) {
 }
 window.addEventListener("themechange",e=>theme(e.detail.theme));
 window.addEventListener("motionchange",e=>document.documentElement.dataset.motion=e.detail.motion_mode);
+window.addEventListener("blur",flush);
 window.addEventListener("pagehide",()=>{ flush(); disposePicture?.(); releasePreviewUrl(); });
 if(bridge) {
   bridge.on("webview.message",({payload:m})=>{
     switch(m.type) {
-      case "state": update(m);break;
-      case "workspace": updateWorkspace(m.root);break;
+      case "sync_draft": {
+        if(m.scope===state.scope) { clearTimeout(draftTimer); draftTimer=null; }
+        const prefix=fileKey(m.scope,""), entries=[];
+        for(const [key,{editSeq,revision,content}] of edits) {
+          if(key.startsWith(prefix)) entries.push({path:key.slice(prefix.length),editSeq,revision,content});
+        }
+        send("sync_draft.ack",{scope:m.scope,id:m.id,entries});
+        break;
+      }
+      case "scope.evict":
+        if(m.scope===state.scope) { clearTimeout(draftTimer); draftTimer=null; }
+        for(const cache of [edits,saves]) {
+          for(const key of cache.keys()) if(key.startsWith(fileKey(m.scope,""))) cache.delete(key);
+        }
+        break;
+      case "state":
+        if(m.stateSeq<=lastStateSeq) return;
+        lastStateSeq=m.stateSeq;
+        // 增量先到时只保留它覆盖的字段，不能丢掉完整帧里的文档和草稿。
+        if(m.scope===state.scope && m.stateSeq<lastLayoutSeq) m.slot=state.slot;
+        else lastLayoutSeq=m.stateSeq;
+        if(m.scope===state.scope && m.stateSeq<lastWorkspaceSeq) m.root=state.root;
+        else lastWorkspaceSeq=m.stateSeq;
+        update(m);
+        break;
+      case "workspace":
+        if(m.scope!==state.scope || m.stateSeq<=lastWorkspaceSeq) return;
+        lastWorkspaceSeq=m.stateSeq;
+        updateWorkspace(m.root);
+        break;
       case "layout":
+        if(m.scope!==state.scope || m.stateSeq<=lastLayoutSeq) return;
+        lastLayoutSeq=m.stateSeq;
         layout(m.slot);
         tabStrip();
         if(!aside.hidden) browse();

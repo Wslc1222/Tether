@@ -48,7 +48,7 @@ class Element {
 
 const elements=new Map();
 const sent=[];
-let message;
+let message, sequence=0;
 const context=vm.createContext({
   undoFrames:process.argv.includes("--undo-refresh") ? JSON.parse(fs.readFileSync(0,"utf8")) : null,
   assert, sent, Blob, URL, resolveObjectURL, setTimeout,clearTimeout, innerWidth:880, NodeFilter:{SHOW_TEXT:4},
@@ -67,14 +67,14 @@ const context=vm.createContext({
     }
   },
   window:{
-    addEventListener(){},
+    addEventListener(name,callback){ this[name]=callback; },
     tether:{
       postMessage(frame){ sent.push(frame); return Promise.resolve(); },
       ready:()=>new Promise(()=>{}),
       on(event,fn){ message=fn; }
     }
   },
-  deliver:payload=>message({payload})
+  deliver:payload=>message({payload:{scope:"command:a",stateSeq:++sequence,...payload}})
 });
 for(const file of ["web/icons.js","web/render.js","web/app.js"]) {
   vm.runInContext(fs.readFileSync(path.resolve(__dirname,"..",file),"utf8"),context,{filename:file});
@@ -104,6 +104,28 @@ save();
 assert.equal(sent.length,beforeSave,"无本地修改时不应发送保存请求");
 `,context);
 if(context.undoFrames) process.exit(0);
+
+vm.runInContext(`
+{
+  const base=lastStateSeq;
+  deliver({...stateFor("old.py","old"),stateSeq:base+1});
+  deliver({type:"layout",stateSeq:base+3,slot:"command_tab"});
+  deliver({...stateFor("new.py","new"),stateSeq:base+2});
+  assert.equal(doc.name,"new.py");
+  assert.equal(state.slot,"command_tab");
+  deliver({type:"workspace",stateSeq:base+5,root:"/new-root"});
+  deliver({...stateFor("new.py","new"),stateSeq:base+4,draft:"late",syncedSeq:3});
+  assert.equal(editor.value,"late");
+  assert.equal(state.root,"/new-root");
+  assert.equal(state.slot,"right_panel");
+  deliver({...stateFor("new.py","new"),stateSeq:base+6,draft:"latest",syncedSeq:4});
+  deliver({type:"layout",stateSeq:base+5,slot:"command_tab"});
+  deliver({type:"workspace",stateSeq:base+5,root:"/stale"});
+  assert.equal(state.slot,"right_panel");
+  assert.equal(state.root,"/root");
+  assert.equal(editor.value,"latest");
+}
+`,context);
 
 vm.runInContext(`
 const groupFile=stateFor("group.py","from B");
@@ -406,6 +428,68 @@ assert.equal(pictureNode.onload,null);
 assert.equal(pictureNode.onerror,null);
 `,context);
 
+vm.runInContext(`
+{
+  const a="command:first", b="command:second";
+  const file=scope=>({...stateFor("same.py","base"),scope});
+  deliver(file(a));
+  editor.value="A saved"; editor.oninput(); window.blur();
+  assert.equal(sent.at(-1).type,"draft");
+  assert.equal(sent.at(-1).scope,a);
+  assert.equal(draftTimer,null);
+  save();
+  const jobA=sent.at(-1);
+  assert.equal(jobA.scope,a);
+  editor.value="A newer"; editor.oninput();
+  deliver({type:"sync_draft",scope:a,id:42});
+  const ack=sent.at(-1);
+  assert.equal(ack.type,"sync_draft.ack");
+  assert.equal(ack.scope,a);
+  assert.equal(ack.entries.length,1);
+  assert.equal(ack.entries[0].content,"A newer");
+  assert.ok(ack.entries[0].editSeq>jobA.savingSeq);
+  assert.equal(draftTimer,null);
+  treeOpen=true;
+  aside.hidden=false;
+  search.value="first"; browse();
+  const stale=sent.at(-1);
+  query.value="first"; find.hidden=false;
+  const oldSeq=lastStateSeq;
+  deliver(file(b));
+  assert.equal(search.value,"");
+  assert.ok(find.hidden);
+  assert.equal(query.value,"");
+  assert.equal(sent.at(-1).type,"browse");
+  assert.equal(sent.at(-1).scope,b);
+  deliver({type:"tree",id:stale.id,items:[{name:"stale",path:"/root/stale"}]});
+  assert.doesNotMatch(nav.textContent,/stale/);
+  assert.equal(editor.value,"base");
+  assert.equal($("#save").disabled,false);
+  editor.value="B unsaved"; editor.oninput();
+  deliver({type:"save.result",scope:a,path:jobA.path,baseRevision:1,revision:2,
+    savingSeq:jobA.savingSeq,ok:true});
+  assert.equal(sent.at(-1).scope,a);
+  assert.equal(sent.at(-1).content,"A newer");
+  assert.equal(state.tabs[0].dirty,undefined);
+  deliver({...file(a),stateSeq:oldSeq});
+  deliver({type:"layout",scope:b,slot:"command_tab",stateSeq:oldSeq});
+  deliver({type:"workspace",scope:a,root:"/wrong"});
+  assert.equal(state.scope,b);
+  assert.equal(state.slot,"right_panel");
+  assert.equal(state.root,"/root");
+  assert.equal(editor.value,"B unsaved");
+  deliver({...stateFor("same.py","A saved",2),scope:a});
+  const flushed=sent.filter(m=>m.type==="draft").at(-1);
+  assert.equal(flushed.scope,b);
+  assert.equal(flushed.content,"B unsaved");
+  assert.equal(editor.value,"A newer");
+  deliver({type:"scope.evict",scope:b});
+  deliver(file(b));
+  assert.equal(editor.value,"base");
+  treeOpen=undefined;
+}
+`,context);
+
 context.setImmediate=setImmediate;
 vm.runInContext(`
 (async()=>{
@@ -471,7 +555,7 @@ if(process.argv.includes("--layout")) (async()=>{
     const source=first+'\n\tprint("second line")\n'+'// next line\n'.repeat(40);
     const file={name:"wrap.js",path:"/root/wrap.js",kind:"text",source,size:source.length,
       revision:1,extension:"js",language:"javascript",read_only:false};
-    const frame={type:"state",root:"/root",slot:"right_panel",document:file,tabs:[file]};
+    const frame={type:"state",scope:"command:a",stateSeq:1,root:"/root",slot:"right_panel",document:file,tabs:[file]};
     await page.evaluate(frame=>window.deliver(frame),frame);
     const input=page.locator("textarea");
     const metrics=await input.evaluate(field=>{
@@ -512,7 +596,7 @@ if(process.argv.includes("--layout")) (async()=>{
     await page.mouse.up();
     const selection=await input.evaluate(field=>[document.activeElement===field,field.selectionStart,field.selectionEnd]);
     assert.deepEqual(selection,[true,offset,source.indexOf('"second')+6]);
-    await page.evaluate(frame=>window.deliver(frame),frame);
+    await page.evaluate(frame=>window.deliver(frame),{...frame,stateSeq:2});
     assert.deepEqual(await input.evaluate(field=>[document.activeElement===field,field.selectionStart,field.selectionEnd]),selection);
     await page.keyboard.type("Z");
     assert.equal(await input.inputValue(),source.slice(0,offset)+"Z"+source.slice(selection[2]-1));
