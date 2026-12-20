@@ -103,6 +103,7 @@ class ConversationNavigationTest {
             checkPair("主按钮", accentFg, accent)
             checkPair("来源", botAccent, warnSoft)
             checkPair("代码", codeText, codeBg)
+            checkPair("行内代码", codeText, inlineCodeBg)
             for (tone in listOf(accent, info, warnText, errorText, statusOk, textSecondary, textBody)) {
                 checkPair("状态标签 $tone", tone, softBackground(tone))
                 checkPair("插件角标 $tone", accentFg, tone)
@@ -176,5 +177,58 @@ class ConversationNavigationTest {
                 assertTrue(available - controls >= 48.dp)
             }
         }
+    }
+
+    @Test
+    fun compactNamesKeepHostIdentityAndHideInternalTurnIds() {
+        assertEquals("LIANGdeMacBook-Pro", shortHostName("LIANGdeMacBook-Pro.local"))
+        assertEquals("Studio", shortHostName("Studio.LOCAL."))
+        assertEquals("office.local.net", shortHostName("office.local.net"))
+        val names = mapOf("other" to "任务面板")
+        for (sender in listOf("plugin:agent-group", "plugin:agent-group:123", "plugin:agent-group:summary:abc")) {
+            assertEquals("智能体群聊", promptSourceLabel(sender, names))
+        }
+        assertEquals("任务面板", promptSourceLabel("plugin:other:55", names))
+        assertEquals("手机", promptSourceLabel("plugin:mobile-bridge", names))
+        assertEquals("Dot", promptSourceLabel("Dot", names))
+    }
+
+    @Test
+    fun ordinaryDraftsGrowToFiveLinesWithoutCrowdingPendingActions() {
+        for (ime in listOf(false, true)) {
+            val layout = conversationHeight(420.dp, imeVisible = ime, pending = false)
+            assertEquals(5, layout.draftLines)
+            assertTrue(layout.draftMaxHeight >= 22.dp * 5 + 16.dp)
+        }
+        assertEquals(1, conversationHeight(420.dp, imeVisible = true, pending = true).draftLines)
+    }
+
+    @Test
+    fun workspacePathKeepsTheProjectAndItsParent() {
+        assertEquals("~/Developer/Tether", shortWorkspacePath("/Users/example/Developer/Tether"))
+        assertEquals("~/…/Developer/Tether", shortWorkspacePath("/Users/example/src/Developer/Tether/"))
+        assertEquals("/…/开发/项目", shortWorkspacePath("/Volumes/Data/开发/项目"))
+        assertEquals("~", shortWorkspacePath("/Users/example"))
+        assertEquals("/", shortWorkspacePath("/"))
+        assertEquals("src/mobile", shortWorkspacePath("src/mobile"))
+    }
+
+    @Test
+    fun drawerReservesBothQuotaValuesIndependentlyOfNameLength() {
+        val runners = listOf(
+            RunnerInfo("agy", "Antigravity", true),
+            RunnerInfo("hidden", "不可用", false),
+            RunnerInfo("codex", "Codex", true),
+        )
+        val accounts = listOf(
+            RunnerAccountInfo("codex", limits = listOf(AccountLimit("a", "主要额度", usedPercent = 12.0))),
+            RunnerAccountInfo("agy", limits = listOf(AccountLimit("a", "主要额度", usedPercent = 1.0))),
+        )
+        val compact = drawerQuotas(runners, accounts)
+        assertEquals("Antigravity 99% · Codex 88%", compact.joinToString(" · ") { "${it.name} ${it.value}" })
+        val longName = runners.first().copy(displayName = "超长名称".repeat(10))
+        assertEquals(listOf("99%", "88%"), drawerQuotas(listOf(longName, runners.last()), accounts).map { it.value })
+        assertEquals(listOf("就绪", "未登录"), drawerQuotas(runners,
+            listOf(RunnerAccountInfo("codex", state = AccountState.SignedOut))).map { it.value })
     }
 }

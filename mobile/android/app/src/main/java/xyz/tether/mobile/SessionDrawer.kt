@@ -19,7 +19,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -66,6 +65,22 @@ import kotlin.math.roundToInt
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 
+internal data class DrawerQuota(val name: String, val value: String)
+
+internal fun drawerQuotas(runners: List<RunnerInfo>, accounts: List<RunnerAccountInfo>): List<DrawerQuota> {
+    val byId = accounts.associateBy(RunnerAccountInfo::runnerId)
+    return runners.filter(RunnerInfo::available).take(2).map { runner ->
+        val account = byId[runner.id]
+        val used = account?.limits?.mapNotNull(AccountLimit::usedPercent)?.maxOrNull()
+        val value = when {
+            used != null -> "${(100 - used).coerceIn(0.0, 100.0).roundToInt()}%"
+            account?.state == AccountState.SignedOut -> "未登录"
+            else -> "就绪"
+        }
+        DrawerQuota(runner.displayName, value)
+    }
+}
+
 internal fun sessionListPlugins(
     plugins: List<PluginSummary>,
     actions: PluginActions,
@@ -98,10 +113,12 @@ internal fun SessionListPane(
     val pageLoads by endpoint.sessionPageLoads.collectAsStateWithLifecycle()
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
-    val searchShape = RoundedCornerShape(11.dp)
+    val searchShape = RoundedCornerShape(10.dp)
+    val filterShape = RoundedCornerShape(9.dp)
     val tint = if (connected) palette.statusOk else palette.textSecondary
     var expansion by remember { mutableStateOf(initialExpansion()) }
     var query by rememberSaveable { mutableStateOf("") }
+    var pluginExpansion by rememberSaveable { mutableStateOf<Boolean?>(null) }
     var searchFocused by remember { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf(SessionFilter.All) }
     val search = query.trim()
@@ -170,30 +187,22 @@ internal fun SessionListPane(
     val anyExpanded = grouped.any { (groupId, entries) ->
         (groupId == null || groupExpanded(groupId)) && entries.any { expanded(it.id) }
     }
-    val accounts = state.accounts.associateBy(RunnerAccountInfo::runnerId)
-    val quota = state.runners.filter(RunnerInfo::available).take(2).joinToString(" · ") { runner ->
-        val account = accounts[runner.id]
-        val used = account?.limits?.mapNotNull(AccountLimit::usedPercent)?.maxOrNull()
-        when {
-            used != null -> "${runner.displayName} 剩 ${(100 - used).coerceIn(0.0, 100.0).roundToInt()}%"
-            account?.state == AccountState.SignedOut -> "${runner.displayName} 未登录"
-            else -> "${runner.displayName} 就绪"
-        }
-    }
+    val quotas = drawerQuotas(state.runners, state.accounts)
 
-    Column(Modifier.fillMaxSize().background(palette.sidebarBg).imePadding().padding(top = 8.dp)) {
-        Column(Modifier.padding(horizontal = 14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.fillMaxSize().background(palette.sidebarBg).imePadding().padding(top = 4.dp)) {
+        Column(Modifier.padding(horizontal = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
-                    Modifier.weight(1f).clip(searchShape).background(palette.surfaceBg).border(1.dp, palette.hairline, searchShape)
-                        .clickable(role = Role.Button, onClick = onPickHost).heightIn(min = 48.dp).padding(horizontal = 10.dp),
+                    Modifier.weight(1f).clickable(role = Role.Button, onClick = onPickHost)
+                        .padding(vertical = 4.dp).background(palette.surfaceBg, searchShape)
+                        .border(1.dp, palette.hairline, searchShape).heightIn(min = 40.dp).padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     StatusDot(tint)
                     Text(
-                        connection.hostInfo?.hostName ?: "切换主机",
-                        Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                        connection.hostInfo?.hostName?.let(::shortHostName) ?: "切换主机",
+                        Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                     connection.rttMs?.let { Text("${it} ms", color = tint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall) }
@@ -207,7 +216,6 @@ internal fun SessionListPane(
                                 workspaces.associate { "workspace:${it.id}" to !anyExpanded },
                         )
                     },
-                    modifier = Modifier.border(1.dp, palette.hairline, searchShape),
                 ) {
                     Icon(
                         if (anyExpanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
@@ -223,11 +231,11 @@ internal fun SessionListPane(
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
                 cursorBrush = SolidColor(palette.accent),
-                modifier = Modifier.fillMaxWidth().onFocusChanged { searchFocused = it.isFocused }.padding(top = 8.dp),
+                modifier = Modifier.fillMaxWidth().onFocusChanged { searchFocused = it.isFocused },
                 decorationBox = { input ->
                     Row(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(searchShape).background(palette.surfaceBg)
-                            .border(1.dp, if (searchFocused) palette.accent else palette.controlBorder, searchShape)
+                        Modifier.fillMaxWidth().padding(vertical = 5.dp).heightIn(min = 38.dp).background(palette.surfaceBg, searchShape)
+                            .border(1.dp, if (searchFocused) palette.accent else palette.hairline, searchShape)
                             .padding(start = 10.dp, end = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -237,7 +245,7 @@ internal fun SessionListPane(
                             if (query.isEmpty()) Text("搜索全量历史会话", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
                             input()
                         }
-                        if (query.isNotEmpty()) TouchIconButton({ query = "" }) {
+                        if (query.isNotEmpty()) TouchIconButton({ query = "" }, Modifier.size(36.dp)) {
                             Icon(Icons.Filled.Close, "清除搜索", Modifier.size(16.dp), palette.textSecondary)
                         }
                     }
@@ -247,15 +255,17 @@ internal fun SessionListPane(
                 else workspaces.sumOf { state.activity(it.id).running }
             val counts = listOf(state.totalSessions, state.pendingCount, running)
             Row(
-                Modifier.fillMaxWidth().selectableGroup().padding(vertical = 8.dp),
+                Modifier.fillMaxWidth().selectableGroup(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 SessionFilter.entries.forEach { option ->
                     val active = option == filter
                     Row(
-                        Modifier.weight(1f).clip(CircleShape).background(if (active) palette.accentSoft else palette.surfaceBg)
-                            .border(1.dp, if (active) palette.accent else palette.hairline, CircleShape)
-                            .selectable(active, role = Role.Tab) { filter = option }.heightIn(min = 48.dp).padding(horizontal = 3.dp),
+                        Modifier.weight(1f).selectable(active, role = Role.Tab) { filter = option }
+                            .padding(vertical = 8.dp)
+                            .background(if (active) palette.accentSoft else palette.surfaceBg, filterShape)
+                            .border(1.dp, if (active) palette.accent else palette.hairline, filterShape)
+                            .heightIn(min = 32.dp).padding(horizontal = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                     ) {
@@ -270,21 +280,33 @@ internal fun SessionListPane(
             HorizontalDivider(color = palette.hairline)
         }
 
-        LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp)) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp)) {
             val plugins = sessionListPlugins(state.plugins, pluginActions, hasRail)
-            if (plugins.isNotEmpty()) item {
-                Text("插件", Modifier.padding(vertical = 6.dp), color = palette.textSecondary, style = MaterialTheme.typography.labelMedium)
-                Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (plugins.isNotEmpty()) item(key = "plugins") {
+                val showPlugins = pluginExpansion ?: (plugins.size <= 4)
+                Row(
+                    Modifier.fillMaxWidth().clickable(role = Role.Button) { pluginExpansion = !showPlugins }
+                        .heightIn(min = 40.dp).padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(if (showPlugins) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        null, Modifier.size(16.dp), palette.textSecondary)
+                    Text("插件 · ${plugins.size}", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
+                        color = palette.textSecondary)
+                    Text(if (showPlugins) "收起" else "展开", style = MaterialTheme.typography.labelSmall, color = palette.accent)
+                }
+                if (showPlugins) Column(Modifier.padding(bottom = 5.dp)) {
                     plugins.chunked(2).forEach { group ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             for (entry in group) {
                                 val p = entry.plugin
                                 val source = p.rail ?: entry.action
                                 val shape = RoundedCornerShape(10.dp)
                                 Row(
-                                    Modifier.weight(1f).heightIn(min = 48.dp).clip(shape).background(palette.surfaceBg)
-                                        .border(1.dp, palette.hairline, shape)
-                                        .clickable(enabled = connected, role = Role.Button) { onPlugin(entry) }
+                                    Modifier.weight(1f).clickable(enabled = connected, role = Role.Button) { onPlugin(entry) }
+                                        .padding(vertical = 3.dp).heightIn(min = 36.dp)
+                                        .background(palette.surfaceBg, shape).border(1.dp, palette.hairline, shape)
                                         .padding(horizontal = 8.dp),
                                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -351,7 +373,7 @@ internal fun SessionListPane(
                         val open = groupExpanded(groupId)
                         item(key = "group:$groupId") {
                             Row(
-                                Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) {
+                                Modifier.fillMaxWidth().heightIn(min = 40.dp).clickable(role = Role.Button) {
                                     setExpansion(expansion + ("group:$groupId" to !open))
                                 }.semantics { stateDescription = if (open) "已展开" else "已折叠" },
                                 verticalAlignment = Alignment.CenterVertically,
@@ -380,9 +402,7 @@ internal fun SessionListPane(
                         val stale = state.needsSessionPageRefresh(key)
                         item(key = "workspace:$id") {
                             Row(
-                                Modifier.fillMaxWidth().padding(top = 5.dp).clip(searchShape)
-                                    .background(if (open) palette.sidebarBg else palette.surfaceBg)
-                                    .border(1.dp, if (open) palette.sidebarBg else palette.hairline, searchShape),
+                                Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Row(
@@ -466,7 +486,7 @@ internal fun SessionListPane(
 
         HorizontalDivider(color = palette.hairline)
         Row(
-            Modifier.fillMaxWidth().background(palette.railBg).padding(horizontal = 14.dp, vertical = 8.dp),
+            Modifier.fillMaxWidth().background(palette.railBg).padding(horizontal = 12.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -480,12 +500,25 @@ internal fun SessionListPane(
                     StatusDot(tint, Modifier.align(Alignment.TopEnd))
                 }
                 Column(Modifier.weight(1f)) {
-                    Text("主机状态与额度", style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                    Text(if (connected) quota.ifEmpty { "主机在线" } else "主机未连接",
-                        style = MaterialTheme.typography.labelSmall, color = palette.textSecondary,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("主机状态与额度", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp), palette.textSecondary)
+                    }
+                    val style = MaterialTheme.typography.labelSmall
+                    if (connected && quotas.isNotEmpty()) {
+                        // 先测量不可截断的数字与分隔符，仅让名称分配剩余宽度。
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            quotas.forEachIndexed { index, quota ->
+                                if (index > 0) Text(" · ", style = style, color = palette.textSecondary)
+                                Text(quota.name, Modifier.weight(quota.name.length + 1f, fill = false),
+                                    style = style, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(" ${quota.value}", style = style, color = palette.textSecondary, maxLines = 1)
+                            }
+                        }
+                    } else {
+                        Text(if (connected) "主机在线" else "主机未连接", style = style, color = palette.textSecondary)
+                    }
                 }
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(17.dp), palette.textSecondary)
             }
             if (!hasRail) TouchIconButton(onSettings, Modifier.border(1.dp, palette.hairline, searchShape)) {
                 Icon(Icons.Filled.Settings, "设置", tint = palette.textSecondary)
@@ -531,7 +564,7 @@ private fun DrawerSessionRow(
         session.origin.botId == "mobile" -> "手机" to palette.textSecondary
         else -> (if (bot == null) "本地" else null) to palette.textSecondary
     }
-    val base = Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(shape)
+    val base = Modifier.fillMaxWidth().padding(vertical = 1.dp).clip(shape)
     Row(
         (if (selected) base.background(palette.accentSoft).border(1.dp, palette.accent, shape) else base)
             .selectable(selected = selected, role = Role.Button, onClick = onClick)
@@ -550,10 +583,12 @@ private fun DrawerSessionRow(
                 if (bot != null) SourceTag(bot, Modifier.widthIn(max = 84.dp))
             }
         }
-        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(relativeSessionTime(session.displayTimestamp, now), style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (statusColor != palette.textSecondary) StatusDot(statusColor)
+                Text(relativeSessionTime(session.displayTimestamp, now), style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+            }
             sessionTags(session.id)
-            if (statusColor != palette.textSecondary) StatusDot(statusColor)
         }
     }
 }

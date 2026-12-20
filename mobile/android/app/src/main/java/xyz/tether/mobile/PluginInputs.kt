@@ -16,6 +16,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
@@ -145,6 +146,18 @@ private fun PluginUi.imagePicker(key: String): () -> Unit {
     return { picker.launch("image/*") }
 }
 
+// 按钮底色只绘制在内层，外层保留点击范围。嵌套的操作组继承消息或输入卡的规格。
+internal enum class PluginButtonSize(val height: Dp, val icon: Dp, val radius: Dp) {
+    Message(27.dp, 13.dp, 7.dp),
+    Composer(35.dp, 17.dp, 10.dp),
+    ExtraSmall(28.dp, 14.dp, 7.dp),
+    Small(32.dp, 16.dp, 8.dp),
+    Regular(34.dp, 18.dp, 9.dp),
+    FullWidth(44.dp, 18.dp, 10.dp),
+}
+
+internal val LocalPluginButtonSize = staticCompositionLocalOf<PluginButtonSize?> { null }
+
 @Composable
 internal fun PluginUi.PluginButton(n: JsonObject) {
     val menuItems = n.nodes("menu_items")
@@ -182,7 +195,13 @@ internal fun PluginUi.PluginButton(n: JsonObject) {
     val enabled = !n.flag("disabled")
     val style = n.str("tone")
     val primary = style == "primary"
-    val small = n.str("size") == "xs"
+    val fullWidth = n.flag("full_width")
+    val size = LocalPluginButtonSize.current ?: when {
+        fullWidth && primary -> PluginButtonSize.FullWidth
+        n.str("size") == "xs" -> PluginButtonSize.ExtraSmall
+        n.str("size") == "sm" || slot.slot == "main_header" -> PluginButtonSize.Small
+        else -> PluginButtonSize.Regular
+    }
     val icon = n.str("icon").ifBlank {
         when (label) {
             "‹" -> "chevron-left"
@@ -203,29 +222,37 @@ internal fun PluginUi.PluginButton(n: JsonObject) {
         style == "ghost" || style == "secondary" || iconOnly && style.isEmpty() -> palette.textSecondary
         else -> tone(style.ifBlank { "accent" })
     }
-    val bounds = when {
-        iconOnly -> Modifier.size(48.dp)
-        n.flag("full_width") -> Modifier.fillMaxWidth()
-        else -> Modifier
+    val shape = RoundedCornerShape(size.radius)
+    val hitWidth = when {
+        fullWidth -> Modifier.fillMaxWidth()
+        iconOnly && slot.slot == "main_header" -> Modifier.widthIn(min = 32.dp)
+        iconOnly && size != PluginButtonSize.Message -> Modifier.widthIn(min = 48.dp)
+        else -> Modifier.widthIn(min = 36.dp)
     }
-    val shape = RoundedCornerShape(if (primary) 10.dp else 8.dp)
     Box {
-        Row(
-            bounds.clip(shape).background(background)
-                .clickable(enabled = enabled, role = Role.Button, onClick = action)
-                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                .padding(horizontal = if (iconOnly) 0.dp else if (small) 6.dp else 10.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically,
+        Box(
+            hitWidth.clickable(enabled = enabled, role = Role.Button, onClick = action)
+                .heightIn(min = size.height + 6.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            if (icon.isNotBlank()) PluginIcon(icon, foreground, Modifier.size(20.dp),
-                if (iconOnly) label.ifBlank { n.str("tooltip") } else null)
-            if (!iconOnly) Text(label, color = foreground, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = when (n.str("size")) {
-                    "xs" -> MaterialTheme.typography.labelSmall
-                    "sm" -> MaterialTheme.typography.labelMedium
-                    else -> MaterialTheme.typography.labelLarge
-                })
+            val face = when {
+                iconOnly -> Modifier.size(size.height)
+                fullWidth -> Modifier.fillMaxWidth()
+                else -> Modifier
+            }
+            Row(
+                face.background(background, shape).heightIn(min = size.height)
+                    .padding(horizontal = if (iconOnly) 0.dp else 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (icon.isNotBlank()) PluginIcon(icon, foreground, Modifier.size(size.icon),
+                    if (iconOnly) label.ifBlank { n.str("tooltip") } else null)
+                if (!iconOnly) Text(label, color = foreground, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = if (size == PluginButtonSize.Message || size == PluginButtonSize.ExtraSmall ||
+                        size == PluginButtonSize.Small) MaterialTheme.typography.labelMedium
+                    else MaterialTheme.typography.labelLarge)
+            }
         }
         if (menuItems.isNotEmpty()) {
             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
@@ -281,7 +308,7 @@ internal fun PluginUi.Editor(n: JsonObject) {
     val field = draft.field
     var focused by remember { mutableStateOf(false) }
     val submit = n.flag("submit_on_enter")
-    val rows = if (single) 1 else n.num("rows",3).coerceAtLeast(1)
+    val rows = if (single || composer) 1 else n.num("rows", 3).coerceAtLeast(1)
     fun change(next: TextFieldValue) {
         draft.change(next,n)?.let { send(action,it) }
     }
@@ -339,7 +366,7 @@ internal fun PluginUi.Editor(n: JsonObject) {
                 }
             }
         }
-        val input = Modifier.fillMaxWidth().heightIn(min = 48.dp).onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent {
+        val input = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent {
             if (it.type != KeyEventType.KeyDown || field.composition != null) return@onPreviewKeyEvent false
             when {
                 selected >= 0 && it.key == Key.DirectionDown -> highlight = (selected + 1) % items.size
@@ -358,7 +385,7 @@ internal fun PluginUi.Editor(n: JsonObject) {
             else -> ImeAction.Default
         })
         val actions = KeyboardActions(onSend = { confirm() }, onDone = { confirm() })
-        val maxRows = if (single) 1 else n.num("max_rows", rows).coerceAtLeast(rows)
+        val maxRows = if (single) 1 else n.num("max_rows", if (composer) 5 else rows).coerceAtLeast(rows)
         val placeholder = n.str("placeholder").ifBlank { n.str("label") }
         if (single || composer || maxRows == 1) {
             val shape = RoundedCornerShape(10.dp)
@@ -370,8 +397,8 @@ internal fun PluginUi.Editor(n: JsonObject) {
                 singleLine = single, minLines = rows, maxLines = maxRows,
                 cursorBrush = SolidColor(palette.accent), keyboardOptions = options, keyboardActions = actions,
                 decorationBox = { inner ->
-                    val frame = if (composer) Modifier.heightIn(min = 48.dp).padding(horizontal = 6.dp, vertical = 6.dp)
-                        else Modifier.heightIn(min = 48.dp).clip(shape).background(palette.surfaceBg)
+                    val frame = if (composer) Modifier.heightIn(min = 34.dp).padding(horizontal = 6.dp, vertical = 5.dp)
+                        else Modifier.heightIn(min = 38.dp).clip(shape).background(palette.surfaceBg)
                             .border(1.dp, if (focused) palette.accent else palette.controlBorder, shape)
                             .padding(horizontal = 10.dp)
                     Box(frame.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {

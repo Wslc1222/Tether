@@ -12,6 +12,12 @@ android {
     compileSdk = 36
     buildToolsVersion = "35.0.0"
 
+    // 本机已有调试证书时，切换 ANDROID_USER_HOME 不应改变 APK 的签名身份。
+    val userDebugKey = file("${System.getProperty("user.home")}/.android/debug.keystore")
+    if (userDebugKey.isFile) {
+        signingConfigs.getByName("debug").storeFile = userDebugKey
+    }
+
     defaultConfig {
         applicationId = "xyz.tether.mobile"
         minSdk = 26

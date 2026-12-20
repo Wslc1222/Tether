@@ -2,6 +2,13 @@ package xyz.tether.mobile
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,8 +28,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -90,9 +95,8 @@ internal fun SettingsScreen(
         TetherCard {
             Text("外观模式", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
             FlowRow(
-                modifier = Modifier.padding(top = 10.dp),
+                modifier = Modifier.selectableGroup().padding(top = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Appearance.entries.forEach { mode ->
                     TetherFilterChip(
@@ -120,9 +124,8 @@ internal fun SettingsScreen(
                 color = palette.textSecondary,
             )
             FlowRow(
-                modifier = Modifier.padding(top = 10.dp),
+                modifier = Modifier.selectableGroup().padding(top = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 PermissionMode.entries.forEach { mode ->
                     TetherFilterChip(
@@ -178,9 +181,8 @@ internal fun SettingsScreen(
         TetherCard {
             Text("断线重连策略", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
             FlowRow(
-                modifier = Modifier.padding(top = 10.dp),
+                modifier = Modifier.selectableGroup().padding(top = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 TetherFilterChip(
                     selected = reconnectEnabled,
@@ -338,47 +340,33 @@ private fun SectionLabel(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun TetherFilterChip(
+internal fun TetherFilterChip(
     selected: Boolean,
     label: String,
     onClick: () -> Unit,
     enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    showCheck: Boolean = true,
 ) {
     val palette = TetherPalette
-    FilterChip(
-        selected = selected,
-        enabled = enabled,
-        onClick = onClick,
-        modifier = Modifier.heightIn(min = 48.dp),
-        shape = CircleShape,
-        leadingIcon = if (selected) {
-            {
-                PluginIcon(
-                    "check",
-                    tint = if (enabled) palette.accent else palette.textMuted,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-        } else null,
-        label = { Text(label, style = MaterialTheme.typography.labelLarge) },
-        colors = FilterChipDefaults.filterChipColors(
-            containerColor = palette.insetBg,
-            labelColor = palette.textBody,
-            selectedContainerColor = palette.accentSoft,
-            selectedLabelColor = palette.accent,
-            selectedLeadingIconColor = palette.accent,
-            disabledContainerColor = palette.insetBg.copy(alpha = 0.6f),
-            disabledLabelColor = palette.textMuted,
-            disabledSelectedContainerColor = palette.accentSoft.copy(alpha = 0.5f),
-            disabledLeadingIconColor = palette.textMuted,
-        ),
-        border = FilterChipDefaults.filterChipBorder(
-            enabled = enabled,
-            selected = selected,
-            borderColor = palette.controlBorder,
-            selectedBorderColor = palette.accent.copy(alpha = 0.65f),
-            disabledBorderColor = palette.hairline,
-            disabledSelectedBorderColor = palette.accent.copy(alpha = 0.3f),
-        ),
-    )
+    val shape = RoundedCornerShape(10.dp)
+    val color = when {
+        !enabled -> palette.textMuted
+        selected -> palette.accent
+        else -> palette.textBody
+    }
+    Row(
+        modifier.selectable(selected, enabled, Role.RadioButton, onClick)
+            .padding(vertical = 4.dp)
+            .background(if (selected) palette.accentSoft else palette.insetBg, shape)
+            .border(1.dp, if (selected) palette.accent else palette.hairline, shape)
+            .heightIn(min = 36.dp).padding(horizontal = if (showCheck) 10.dp else 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+    ) {
+        if (showCheck && selected) PluginIcon("check", color, Modifier.size(14.dp))
+        Text(label, color = color, textAlign = TextAlign.Center,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium)
+    }
 }

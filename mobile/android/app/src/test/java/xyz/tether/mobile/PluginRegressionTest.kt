@@ -21,6 +21,14 @@ class PluginRegressionTest {
         assertTrue(obj("""{"kind":"box","border":true}""").pluginBorder)
     }
 
+    @Test fun tabStripFadesOnlyWhileMoreTopicsRemainToTheRight() {
+        assertEquals(18.dp, tabStripFadeWidth(isStrip = true, count = 3, canScrollForward = true))
+        assertEquals(0.dp, tabStripFadeWidth(isStrip = true, count = 3, canScrollForward = false))
+        // 从多话题切回单话题时，即使滚动状态尚未刷新，也不能遮住弹性标题。
+        assertEquals(0.dp, tabStripFadeWidth(isStrip = true, count = 1, canScrollForward = true))
+        assertEquals(0.dp, tabStripFadeWidth(isStrip = false, count = 3, canScrollForward = true))
+    }
+
     @Test fun nestedPluginScrollsAlwaysUseBoundedViewports() {
         // JVM 单测无法挂载 Compose 窗口，检查嵌套节点没有绕过统一的宽度约束。
         val app = generateSequence(java.io.File("").absoluteFile) { it.parentFile }
@@ -323,5 +331,23 @@ class PluginRegressionTest {
                 assertEquals(measured, pluginViewportWidth(viewport, Dp.Infinity))
             }
         }
+    }
+
+    @Test fun timelineDirectoryFollowsTheCurrentTopicAndDetachesWithItsSlot() {
+        val directory = TimelineDirectory()
+        assertNull(directory.current)
+        val jumps = mutableListOf<String>()
+        val detachOld = directory.attach("old", listOf(obj("""{"id":"old-message"}"""))) { jumps += "old" }
+        val entries = listOf(obj("""{"id":"earlier","loaded":false,"on_jump_unloaded_action_id":"load"}"""),
+            obj("""{"id":"current","preview":"当前内容"}"""))
+        val detachCurrent = directory.attach("new", entries) { jumps += it.str("id") }
+        detachOld()
+        val menu = requireNotNull(directory.current)
+        assertEquals("new", menu.anchor)
+        assertEquals("load", menu.entries.first().str("on_jump_unloaded_action_id"))
+        menu.entries.forEach(menu.select)
+        assertEquals(listOf("earlier", "current"), jumps)
+        detachCurrent()
+        assertNull(directory.current)
     }
 }

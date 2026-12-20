@@ -1,7 +1,6 @@
 package xyz.tether.mobile
 
 import android.text.format.DateUtils
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,13 +25,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -61,7 +58,6 @@ internal fun HostStatusScreen(
     endpoint: SessionEndpoint,
     notificationsEnabled: Boolean,
     onNotificationsChanged: (Boolean) -> Unit,
-    onPickHost: () -> Unit,
     onError: (String) -> Unit,
     modifier: Modifier = Modifier,
     onReconnect: (() -> Unit)? = null,
@@ -89,26 +85,6 @@ internal fun HostStatusScreen(
                 remoteAction(onError) { endpoint.refreshAccounts(expectedHostKey = hostKey) }
             } finally {
                 refreshing = false
-            }
-        }
-    }
-
-    val topActionRow: @Composable () -> Unit = {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            OutlinedButton(
-                onClick = onPickHost,
-                modifier = Modifier.heightIn(min = 48.dp),
-                shape = CircleShape,
-                border = BorderStroke(1.dp, palette.controlBorder),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = palette.textPrimary),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-            ) {
-                PanelGlyph(PanelIcon.Mac, palette.textSecondary, Modifier.size(16.dp))
-                Text("切换主机", Modifier.padding(start = 8.dp))
             }
         }
     }
@@ -168,7 +144,6 @@ internal fun HostStatusScreen(
                         .padding(horizontal = 24.dp, vertical = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    topActionRow()
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -198,10 +173,9 @@ internal fun HostStatusScreen(
             AdaptivePageContainer {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    item(key = "actions") { topActionRow() }
                     item(key = "overview") { overviewCard() }
                     item(key = "accounts") { accountsCard() }
                     item(key = "bots") { botsCard() }
@@ -252,7 +226,7 @@ private fun HostOverviewCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
-                Modifier.size(40.dp).background(
+                Modifier.size(32.dp).background(
                     if (connected) palette.accentSoft else palette.insetBg,
                     MaterialTheme.shapes.medium,
                 ),
@@ -266,25 +240,21 @@ private fun HostOverviewCard(
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    host?.hostName ?: "未选择主机",
-                    style = MaterialTheme.typography.titleMedium,
+                    host?.hostName?.let(::shortHostName) ?: "未选择主机",
+                    style = MaterialTheme.typography.titleSmall,
                     color = palette.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
                 if (details.isNotEmpty()) {
                     Text(
                         details,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        style = MaterialTheme.typography.bodySmall,
                         color = palette.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
             StatusPill(statusLabel, statusColor)
         }
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(10.dp))
         Row(
             Modifier.fillMaxWidth().height(IntrinsicSize.Min),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -372,7 +342,7 @@ private fun AccountsQuotaCard(
                 }
             }
         }
-        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = palette.hairline)
+        HorizontalDivider(Modifier.padding(vertical = 6.dp), color = palette.hairline)
         if (accounts.isEmpty()) {
             Text(
                 if (connected) "主机暂无账号额度数据" else "连接主机后查看账号额度",
@@ -381,7 +351,7 @@ private fun AccountsQuotaCard(
             )
         } else {
             accounts.forEachIndexed { index, account ->
-                if (index != 0) HorizontalDivider(Modifier.padding(vertical = 12.dp), color = palette.hairline)
+                if (index != 0) HorizontalDivider(Modifier.padding(vertical = 8.dp), color = palette.hairline)
                 val runner = runnerById[account.runnerId]
                 AccountQuota(
                     account = account,
@@ -512,11 +482,11 @@ private fun PermissionQuickCard(
     ) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = 52.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
-                Modifier.size(36.dp).background(palette.insetBg, MaterialTheme.shapes.medium),
+                Modifier.size(30.dp).background(palette.insetBg, MaterialTheme.shapes.medium),
                 contentAlignment = Alignment.Center,
             ) {
                 PluginIcon("lock-keyhole", palette.textPrimary, Modifier.size(18.dp))
@@ -524,11 +494,9 @@ private fun PermissionQuickCard(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("全局默认权限", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
                 Text(
-                    if (connected) "当前主机策略：${mode.displayLabel()}" else "连接主机后可同步调整权限策略",
+                    if (connected) "适用于新发起的请求" else "连接主机后可同步调整权限策略",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
             if (connected) {
@@ -582,7 +550,7 @@ private fun AccountQuota(
         val remaining = if (limit.reached) 0.0 else consumed?.let { 100 - it.coerceIn(0.0, 100.0) }
         limit to remaining
     }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -640,13 +608,17 @@ private fun AccountQuota(
             val reset = limit.resetsAtMs?.let { timestamp ->
                 DateUtils.getRelativeTimeSpanString(timestamp, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
             }
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 if (remaining != null) {
                     LinearProgressIndicator(
                         progress = { (remaining / 100).toFloat() },
-                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape)
+                        modifier = Modifier.fillMaxWidth().height(if (index == 0) 5.dp else 3.dp).clip(CircleShape)
                             .semantics { contentDescription = limit.label },
-                        color = if (limit.reached) palette.statusErr else runnerColor,
+                        color = when {
+                            limit.reached -> palette.statusErr
+                            index == 0 -> runnerColor
+                            else -> runnerColor.copy(alpha = 0.56f)
+                        },
                         trackColor = palette.insetBg,
                         drawStopIndicator = {},
                     )

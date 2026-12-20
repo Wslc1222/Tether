@@ -345,7 +345,10 @@ class MainActivity : ComponentActivity() {
                                     onBack = if (hostKey != null) exitPicker else null,
                                 )
                                 page == HomePage.Status -> Column(Modifier.fillMaxSize()) {
-                                    SecondaryHeader("主机状态与额度") { page = HomePage.Conversation }
+                                    SecondaryHeader(
+                                        title = "主机状态与额度",
+                                        onPickHost = { navigate(page.openHostPicker()) },
+                                    ) { page = HomePage.Conversation }
                                     HostStatusScreen(
                                         endpoint = endpoint,
                                         notificationsEnabled = settings.notificationsEnabled,
@@ -357,7 +360,6 @@ class MainActivity : ComponentActivity() {
                                                 else -> enableNotifications()
                                             }
                                         },
-                                        onPickHost = { navigate(page.openHostPicker()) },
                                         onError = onError,
                                         onReconnect = onReconnect,
                                         onOpenSettings = { navigate(HomePage.Settings) },
@@ -627,9 +629,14 @@ internal fun drawerConsumesBack(current: DrawerValue, target: DrawerValue): Bool
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SecondaryHeader(title: String, onBack: () -> Unit) {
+private fun SecondaryHeader(title: String, onPickHost: (() -> Unit)? = null, onBack: () -> Unit) {
     TopAppBar(
-        title = { Text(title, style = MaterialTheme.typography.titleLarge) },
+        title = { Text(title, style = MaterialTheme.typography.titleMedium) },
+        actions = {
+            if (onPickHost != null) TextButton(onClick = onPickHost) {
+                Text("切换主机", style = MaterialTheme.typography.labelLarge, color = TetherPalette.accent)
+            }
+        },
         navigationIcon = {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回会话") }
         },

@@ -9,6 +9,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -83,7 +85,7 @@ import kotlinx.coroutines.launch
 
 private enum class PairMode { Scan, Manual, Paste }
 
-private const val PAIRING_GUIDE = "在 Mac 端打开「设置 → 插件设置 → 手机远控」，生成一次性配对码。"
+private const val PAIRING_GUIDE = "在 Mac 端打开「设置 → 插件设置 → 手机远控」\n生成一次性配对码。"
 private const val KEYSTORE_NOTE = "连接凭据由本机 Android Keystore 保护"
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -446,7 +448,7 @@ private fun HostPickerHeader(
         Icon(
             painterResource(R.drawable.ic_tether),
             contentDescription = null,
-            modifier = Modifier.size(if (expanded) 36.dp else 34.dp),
+            modifier = Modifier.size(if (expanded) 36.dp else 32.dp),
             tint = Color.Unspecified,
         )
         if (expanded) {
@@ -456,7 +458,7 @@ private fun HostPickerHeader(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "Tether · 远程连接本机多 Agent 指挥台",
+                    "Tether · 远程多 Agent 指挥台",
                     style = MaterialTheme.typography.titleLarge,
                     color = palette.textPrimary,
                     maxLines = 1,
@@ -467,11 +469,9 @@ private fun HostPickerHeader(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Text("Tether", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
                 Text(
-                    "远程连接本机多 Agent 指挥台",
+                    "远程多 Agent 指挥台",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -542,28 +542,23 @@ private fun PairedHostsSectionHeader(
 }
 
 @Composable
-private fun EmptyHostsCard() {
+private fun PairingGuide(title: String, icon: PanelIcon) {
     val palette = TetherPalette
-    TetherCard {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                Modifier.size(40.dp).background(palette.insetBg, MaterialTheme.shapes.medium),
-                contentAlignment = Alignment.Center,
-            ) {
-                PanelGlyph(PanelIcon.Mac, palette.textSecondary, Modifier.size(20.dp))
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("暂无已配对的 Mac", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                Text(
-                    PAIRING_GUIDE,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.textSecondary,
-                )
-            }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(30.dp).background(palette.accentSoft, MaterialTheme.shapes.small),
+            contentAlignment = Alignment.Center) {
+            PanelGlyph(icon, palette.accent, Modifier.size(18.dp))
         }
+        Text(title, style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+    }
+    Text(PAIRING_GUIDE, Modifier.fillMaxWidth().padding(top = 6.dp),
+        style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+}
+
+@Composable
+private fun EmptyHostsCard() {
+    TetherCard {
+        PairingGuide("暂无已配对的 Mac", PanelIcon.Mac)
     }
 }
 
@@ -580,7 +575,7 @@ private fun PairedHostCard(
     val online = status?.online == true
     val metadata = listOfNotNull(
         host.hostInfo.transport.takeIf { it.isNotBlank() },
-        status?.rttMs?.takeIf { online }?.let { "$it ms" },
+        status?.rttMs?.takeIf { online }?.let { "中继延迟 $it ms" },
         host.hostInfo.tetherVersion.takeIf { it.isNotBlank() }?.let { "Tether $it" },
     ).joinToString(" · ")
 
@@ -590,36 +585,16 @@ private fun PairedHostCard(
     ) {
         Row(
             Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                Modifier.size(40.dp).background(
-                    if (online) palette.accentSoft else palette.insetBg,
-                    MaterialTheme.shapes.medium,
-                ),
-                contentAlignment = Alignment.Center,
-            ) {
-                PanelGlyph(PanelIcon.Mac, if (online) palette.accent else palette.textSecondary, Modifier.size(20.dp))
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    host.hostInfo.hostName,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = palette.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (metadata.isNotEmpty()) {
-                    Text(
-                        metadata,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        color = palette.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
+            PanelGlyph(PanelIcon.Mac, if (online) palette.accent else palette.textSecondary, Modifier.size(20.dp))
+            Text(
+                shortHostName(host.hostInfo.hostName),
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.titleSmall,
+                color = palette.textPrimary,
+            )
             StatusPill(
                 when (status?.online) {
                     true -> "在线"
@@ -636,6 +611,9 @@ private fun PairedHostCard(
                     modifier = Modifier.size(20.dp),
                 )
             }
+        }
+        if (metadata.isNotEmpty()) {
+            Text(metadata, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
         }
         if (online && (status.runnerIds.isNotEmpty() || (status.pendingCount ?: 0) > 0)) {
             Spacer(Modifier.height(10.dp))
@@ -714,47 +692,32 @@ private fun PairingCard(
     )
 
     TetherCard {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.Top,
-        ) {
-            Box(
-                Modifier.size(40.dp).background(palette.accentSoft, MaterialTheme.shapes.medium),
-                contentAlignment = Alignment.Center,
-            ) {
-                PanelGlyph(PanelIcon.Scan, palette.accent, Modifier.size(20.dp))
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text("配对新的桌面端 Tether", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                Text(PAIRING_GUIDE, style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
-            }
-        }
-        Spacer(Modifier.height(14.dp))
-        FlowRow(
+        PairingGuide("配对新的桌面端 Tether", PanelIcon.Scan)
+        Spacer(Modifier.height(10.dp))
+        PairModeButton(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+            label = "扫描二维码",
+            selected = activeMode == PairMode.Scan,
+            enabled = !pairing,
+            onClick = onSelectScan,
+            icon = { tint -> PanelGlyph(PanelIcon.Scan, tint, Modifier.size(18.dp)) },
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PairModeButton(
-                label = "扫描二维码",
-                selected = activeMode == PairMode.Scan,
-                enabled = !pairing,
-                onClick = onSelectScan,
-                icon = { tint -> PanelGlyph(PanelIcon.Scan, tint, Modifier.size(16.dp)) },
-            )
-            PairModeButton(
-                label = "输入中继地址",
-                selected = activeMode == PairMode.Manual,
-                enabled = !pairing,
-                onClick = onSelectManual,
-                icon = { tint -> PluginIcon("globe", tint, Modifier.size(16.dp)) },
-            )
-            PairModeButton(
+                modifier = Modifier.weight(1f),
                 label = "粘贴配对链接",
                 selected = activeMode == PairMode.Paste,
                 enabled = !pairing,
                 onClick = onSelectPaste,
                 icon = { tint -> PanelGlyph(PanelIcon.Link, tint, Modifier.size(16.dp)) },
+            )
+            PairModeButton(
+                modifier = Modifier.weight(1f),
+                label = "输入中继地址",
+                selected = activeMode == PairMode.Manual,
+                enabled = !pairing,
+                onClick = onSelectManual,
+                icon = { tint -> PluginIcon("globe", tint, Modifier.size(16.dp)) },
             )
         }
 
@@ -895,6 +858,7 @@ private fun PairingCard(
 
 @Composable
 private fun PairModeButton(
+    modifier: Modifier,
     label: String,
     selected: Boolean,
     enabled: Boolean,
@@ -907,30 +871,18 @@ private fun PairModeButton(
         selected -> palette.accent
         else -> palette.textPrimary
     }
-    OutlinedButton(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = Modifier.heightIn(min = 48.dp),
-        shape = MaterialTheme.shapes.medium,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (selected && enabled) palette.accent.copy(alpha = 0.7f) else palette.controlBorder,
-        ),
-        colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = if (selected) palette.accentSoft else Color.Transparent,
-            contentColor = contentColor,
-            disabledContainerColor = palette.insetBg.copy(alpha = 0.5f),
-            disabledContentColor = palette.textMuted,
-        ),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+    val shape = MaterialTheme.shapes.medium
+    Row(
+        modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(vertical = 3.dp)
+            .background(if (selected) palette.accentSoft else palette.surfaceBg, shape)
+            .border(1.dp, if (selected && enabled) palette.accent else palette.controlBorder, shape)
+            .heightIn(min = 42.dp).padding(horizontal = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         icon(contentColor)
-        Text(
-            label,
-            Modifier.padding(start = 6.dp),
-            style = MaterialTheme.typography.labelLarge,
-            maxLines = 1,
-        )
+        Text(label, style = MaterialTheme.typography.labelLarge, color = contentColor)
     }
 }
 

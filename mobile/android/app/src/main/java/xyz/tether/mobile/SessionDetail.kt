@@ -11,7 +11,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -307,14 +306,14 @@ internal fun SessionDetail(
         }
     }
     val inspectContent: @Composable () -> Unit = {
-        UsageDetails(usage)
+        UsageDetails(usage, state.permissionMode)
         controls()
     }
     Row(Modifier.fillMaxSize().imePadding()) {
         val model = usage?.model ?: session?.model
         ConversationViewport(Modifier.weight(1f).fillMaxSize(), pending = approval != null || question != null, content = { height ->
             val workspace = state.workspaces.firstOrNull { it.id == session?.workspaceId }
-            val runnerText = session?.let { listOfNotNull(runner?.displayName ?: it.runnerId, model).joinToString(" ") }
+            val runnerText = runner?.displayName ?: session?.runnerId
             ConversationHeader(
                 title = session?.title?.ifBlank { "未命名会话" } ?: "会话",
                 subtitle = listOfNotNull(workspace?.name, runnerText).joinToString(" · "),
@@ -327,19 +326,16 @@ internal fun SessionDetail(
             ) {
                 pluginActions()
                 if (toggleInspector != null) {
-                    TouchIconButton(onClick = toggleInspector) {
+                    TouchIconButton(onClick = toggleInspector, modifier = Modifier.width(40.dp)) {
                         PluginIcon("panel-right", if (inspecting) palette.accent else palette.textSecondary,
                             Modifier.size(22.dp), "上下文与用量")
                     }
                 }
-                TouchIconButton(onClick = onNewSession, enabled = connected) {
-                    Box(
-                        Modifier.size(36.dp).clip(RoundedCornerShape(11.dp)).background(palette.insetBg),
-                        contentAlignment = Alignment.Center,
-                    ) { Icon(Icons.Filled.Add, "新建会话", Modifier.size(20.dp)) }
+                TouchIconButton(onClick = onNewSession, enabled = connected, modifier = Modifier.width(40.dp)) {
+                    Icon(Icons.Filled.Add, "新建会话", Modifier.size(21.dp), palette.textPrimary)
                 }
                 Box {
-                    TouchIconButton(onClick = { menuOpen = true }) {
+                    TouchIconButton(onClick = { menuOpen = true }, modifier = Modifier.width(40.dp)) {
                         Icon(Icons.Filled.MoreVert, contentDescription = "更多", modifier = Modifier.rotate(90f))
                     }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
@@ -376,6 +372,7 @@ internal fun SessionDetail(
                             listState = listState,
                             runnerId = session?.runnerId.orEmpty(),
                             runner = runner,
+                            plugins = state.plugins,
                             runnerName = runner?.displayName ?: session?.runnerId.orEmpty(),
                             running = running,
                             loading = loadingTimeline,
@@ -419,8 +416,9 @@ internal fun SessionDetail(
                     } else null,
                     onStop = if (running) ({ ui.stop(endpoint, sessionId) }) else null,
                     stopEnabled = connected && !stopping,
-                    metadata = listOfNotNull(connection.hostInfo?.hostName, if (connected) "已连接" else null,
-                        connection.rttMs?.let { "$it ms" }, model, session?.thinkingLevel?.let(::thinkingLabel)).joinToString(" · "),
+                    hostName = connection.hostInfo?.hostName,
+                    metadata = listOfNotNull(if (connected) "已连接" else "未连接",
+                        connection.rttMs?.takeIf { connected }?.let { "$it ms" }, model).joinToString(" · "),
                     onSend = if (!running || runner?.supportsSteer == true) {
                         {
                             val prompt = ui.draft.trim()
@@ -483,9 +481,13 @@ internal fun SessionDetail(
 internal data class ConversationHeight(
     val compact: Boolean,
     val minBodyHeight: Dp,
+    val draftLines: Int,
 ) {
-    val draftLines get() = if (compact) 1 else 4
-    val draftMaxHeight get() = if (compact) 48.dp else 112.dp
+    val draftMaxHeight get() = when (draftLines) {
+        1 -> 48.dp
+        4 -> 112.dp
+        else -> 128.dp
+    }
     val showExtras get() = !compact
     fun bodyHeight(remaining: Dp) = maxOf(remaining, minBodyHeight)
 }
@@ -493,10 +495,15 @@ internal data class ConversationHeight(
 // 高度已经扣除安全区和 IME。保留主内容和待处理卡各自可滚动的视口。
 internal fun conversationHeight(available: Dp, imeVisible: Boolean, pending: Boolean): ConversationHeight {
     val compact = imeVisible || available < (if (pending) 620.dp else 540.dp)
-    // 紧凑顶栏含进度条 50dp。常规模式还须容纳权限行、跨会话提醒和连接提示。
-    val headerAndBanners = if (compact) 50.dp else 104.dp + 60.dp + 60.dp
+    val headerAndBanners = if (compact) 50.dp else 64.dp + 60.dp + 60.dp
     val body = if (pending) 192.dp else 96.dp
-    return ConversationHeight(compact, headerAndBanners + body)
+    // 键盘弹起后若仍有足够空间，允许普通草稿增长；待处理卡保留原先的输入高度预算。
+    val lines = when {
+        compact && (pending || available < 380.dp) -> 1
+        pending -> 4
+        else -> 5
+    }
+    return ConversationHeight(compact, headerAndBanners + body, lines)
 }
 
 @Composable
@@ -559,54 +566,56 @@ internal fun ConversationHeader(
     val context = usage?.context
     val window = context?.windowTokens?.takeIf { it > 0 }
     val expanded = LocalWindowClass.current == TetherWindowClass.Expanded
-    val popover = !expanded && usage != null
+    val popover = !expanded && (usage != null || permission != null)
+    val showSubtitle = !compactHeight && (permission != null || subtitle.isNotBlank() || context != null)
+    val detailsAction = if (popover || onInspect != null) Modifier.clickable(
+        role = Role.Button, onClickLabel = "查看上下文、用量与全局权限",
+        onClick = onInspect ?: { showingUsage = true },
+    ) else Modifier
     LaunchedEffect(popover) { if (!popover) showingUsage = false }
     Column(Modifier.fillMaxWidth().background(palette.railBg)) {
-        Row(
-            Modifier.fillMaxWidth().then(if (compactHeight) Modifier.height(48.dp) else Modifier.heightIn(min = 64.dp))
-                .padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            TouchIconButton(onClick = onMenu) {
-                BadgedBox(badge = { PendingBadge(pendingCount) }) {
-                    Icon(Icons.Filled.Menu, if (expanded) "切换会话栏" else "工作区抽屉", Modifier.size(22.dp), palette.textPrimary)
+        Box(Modifier.fillMaxWidth().then(detailsAction)) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = if (compactHeight || showSubtitle) 48.dp else 54.dp)
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TouchIconButton(onClick = onMenu, modifier = Modifier.width(42.dp)) {
+                    BadgedBox(badge = { PendingBadge(pendingCount) }) {
+                        Icon(Icons.Filled.Menu, if (expanded) "切换会话栏" else "工作区抽屉", Modifier.size(21.dp), palette.textPrimary)
+                    }
                 }
-            }
-            Box(Modifier.weight(1f)) {
-                Column(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
-                        .clickable(enabled = popover || onInspect != null, role = Role.Button, onClickLabel = "查看上下文与用量") {
-                            if (onInspect != null) onInspect() else showingUsage = true
-                        }.padding(vertical = 5.dp),
-                    verticalArrangement = Arrangement.Center,
+                Box(
+                    Modifier.weight(1f).heightIn(min = 48.dp),
+                    contentAlignment = Alignment.CenterStart,
                 ) {
                     Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (!compactHeight && subtitle.isNotBlank()) {
-                        Text(subtitle, style = MaterialTheme.typography.labelSmall, color = palette.textSecondary,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    DropdownMenu(showingUsage && popover, { showingUsage = false }, modifier = Modifier.widthIn(max = 340.dp)) {
+                        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("上下文与用量", style = MaterialTheme.typography.titleMedium)
+                            UsageDetails(usage, permission)
+                        }
                     }
                 }
-                DropdownMenu(showingUsage && popover, { showingUsage = false }, modifier = Modifier.widthIn(max = 340.dp)) {
-                    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("上下文与用量", style = MaterialTheme.typography.titleMedium)
-                        UsageDetails(usage)
-                    }
-                }
+                actions()
             }
-            actions()
-        }
-        if (!compactHeight && permission != null) {
-            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Mac 全局默认权限 · ${permission.displayLabel}",
-                    Modifier.weight(1f, fill = false).background(palette.accentSoft, CircleShape)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    style = MaterialTheme.typography.labelMedium, color = palette.accent)
-                if (context != null) Text(
-                    listOfNotNull(compactTokens(context.usedTokens), window?.let(::compactTokens)).joinToString(" / "),
-                    style = MaterialTheme.typography.labelMedium, color = palette.textSecondary, fontFamily = FontFamily.Monospace,
-                )
+            if (showSubtitle) {
+                // 副标题延伸至动作图标下方，给工作区、执行器和用量留出整行宽度。
+                val summary = listOfNotNull(
+                    subtitle.takeIf(String::isNotBlank),
+                    context?.let { listOfNotNull(compactTokens(it.usedTokens), window?.let(::compactTokens)).joinToString("/") },
+                ).joinToString(" · ")
+                val titleHeight = with(LocalDensity.current) { MaterialTheme.typography.titleMedium.lineHeight.toDp() }
+                val subtitleTop = maxOf(38.dp, 26.dp + titleHeight / 2)
+                Row(Modifier.fillMaxWidth().padding(start = 46.dp, end = 8.dp, top = subtitleTop, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (summary.isNotBlank()) Text(summary, Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.labelSmall, color = palette.textSecondary,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (permission != null) Text(permission.displayLabel,
+                        Modifier.background(palette.accentSoft, RoundedCornerShape(5.dp)).padding(horizontal = 5.dp, vertical = 1.dp),
+                        style = MaterialTheme.typography.labelSmall, color = palette.accent, maxLines = 1)
+                }
             }
         }
         if (context != null && window != null) {
@@ -619,8 +628,12 @@ internal fun ConversationHeader(
 }
 
 @Composable
-private fun UsageDetails(usage: SessionUsage?) {
+private fun UsageDetails(usage: SessionUsage?, permission: PermissionMode?) {
     val palette = TetherPalette
+    if (permission != null) {
+        Text("Mac 全局默认权限 · ${permission.displayLabel}", style = MaterialTheme.typography.titleSmall, color = palette.accent)
+        Text("适用于此 Mac 新发起的执行器请求", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+    }
     if (usage == null) Text("暂无用量数据", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
     usage?.context?.let { context ->
         val capacity = context.windowTokens?.takeIf { it > 0 }?.let { " / " + "%,d".format(it) }.orEmpty()
@@ -717,10 +730,11 @@ internal fun ConversationComposer(
     onSend: (() -> Unit)?,
     onStop: (() -> Unit)? = null,
     stopEnabled: Boolean = false,
+    hostName: String? = null,
     metadata: String? = null,
 ) {
     val palette = TetherPalette
-    val shape = RoundedCornerShape(18.dp)
+    val shape = RoundedCornerShape(16.dp)
     val editable = enabled && !sending
     val canSend = editable && onSend != null && (draft.isNotBlank() || attachments.isNotEmpty())
     var attachmentMenu by remember { mutableStateOf(false) }
@@ -734,8 +748,10 @@ internal fun ConversationComposer(
                 onClick = { if (manage) attachmentMenu = true else onAttach() },
             ) {
                 BadgedBox(badge = { if (manage) PendingBadge(attachments.size) }) {
-                    PluginIcon("paperclip", if (available) palette.textSecondary else palette.textMuted,
-                        Modifier.size(22.dp), if (manage) "管理截图" else "添加截图")
+                    Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                        PluginIcon("paperclip", if (available) palette.textSecondary else palette.textMuted,
+                            Modifier.size(21.dp), if (manage) "管理截图" else "添加截图")
+                    }
                 }
             }
             DropdownMenu(attachmentMenu && manage, { attachmentMenu = false }) {
@@ -754,61 +770,59 @@ internal fun ConversationComposer(
             }
         }
     }
-    val actions: @Composable () -> Unit = {
-        if (onStop != null) TouchIconButton(onClick = onStop, enabled = stopEnabled) {
-            Box(Modifier.size(16.dp).background(if (stopEnabled) palette.statusErr else palette.textMuted,
-                RoundedCornerShape(3.dp)).semantics { contentDescription = "停止会话" })
-        }
-        TouchIconButton(
-            enabled = canSend, onClick = { onSend?.invoke() },
-            modifier = Modifier.background(if (canSend) palette.accent else palette.insetBg, CircleShape),
-        ) {
-            if (sending) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-            else PluginIcon("arrow-up", if (canSend) palette.accentFg else palette.textMuted,
-                Modifier.size(24.dp), if (onStop == null) "发送" else "发送插话")
-        }
-    }
-    Column(Modifier.fillMaxWidth().padding(horizontal = if (compact) 8.dp else 14.dp, vertical = if (compact) 4.dp else 8.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = if (compact) 8.dp else 12.dp, vertical = 4.dp)) {
         Column(
             Modifier.fillMaxWidth().clip(shape).background(palette.surfaceBg)
-                .border(1.dp, palette.controlBorder, shape).padding(horizontal = 8.dp, vertical = if (compact) 0.dp else 6.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .border(1.dp, palette.controlBorder, shape).padding(horizontal = 4.dp, vertical = if (compact) 0.dp else 3.dp),
         ) {
-            if (!compact) AttachmentChips(attachments, onRemove.takeUnless { sending })
-            // 切换 IME 时保留输入框的组合位置与焦点，仅移动两侧的操作。
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (compact) attachmentAction()
+            if (!compact && attachments.isNotEmpty()) AttachmentChips(attachments, onRemove.takeUnless { sending })
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                attachmentAction()
                 BasicTextField(
                     value = draft,
                     onValueChange = onDraft,
                     enabled = editable,
                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = palette.textPrimary),
+                    minLines = 1,
                     maxLines = height.draftLines,
                     cursorBrush = SolidColor(palette.accent),
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp, max = height.draftMaxHeight),
                     decorationBox = { inputField ->
-                        Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.CenterStart) {
+                        Box(Modifier.fillMaxWidth().padding(start = if (onAttach == null) 10.dp else 2.dp,
+                            end = 4.dp, top = 8.dp, bottom = 8.dp), contentAlignment = Alignment.CenterStart) {
                             if (draft.isEmpty()) Text(placeholder, style = MaterialTheme.typography.bodyMedium,
                                 color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             inputField()
                         }
                     },
                 )
-                if (compact) actions()
-            }
-            if (!compact) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                attachmentAction()
-                Spacer(Modifier.weight(1f))
-                actions()
+                if (onStop != null) TouchIconButton(onClick = onStop, enabled = stopEnabled) {
+                    Box(Modifier.padding(start = 4.dp).size(36.dp).background(palette.errorSoft, CircleShape)
+                        .semantics { contentDescription = "停止会话" }, contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(14.dp).background(if (stopEnabled) palette.statusErr else palette.textMuted, RoundedCornerShape(3.dp)))
+                    }
+                }
+                TouchIconButton(enabled = canSend, onClick = { onSend?.invoke() }) {
+                    Box(Modifier.padding(end = if (onStop != null) 4.dp else 0.dp).size(36.dp)
+                        .background(if (canSend) palette.accent else palette.insetBg, CircleShape),
+                        contentAlignment = Alignment.Center) {
+                        if (sending) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        else PluginIcon("arrow-up", if (canSend) palette.accentFg else palette.textMuted,
+                            Modifier.size(20.dp), if (onStop == null) "发送" else "发送插话")
+                    }
+                }
             }
         }
-        if (height.showExtras && !metadata.isNullOrBlank()) Text(
-            metadata, Modifier.fillMaxWidth().padding(start = 4.dp, top = 6.dp, bottom = 2.dp),
-            style = MaterialTheme.typography.labelMedium, color = palette.textSecondary,
-            maxLines = 1, overflow = TextOverflow.Ellipsis,
-        )
+        if (height.showExtras && !metadata.isNullOrBlank()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp).padding(top = 4.dp, bottom = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (!hostName.isNullOrBlank()) Text(shortHostName(hostName), Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.labelSmall, color = palette.textSecondary,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(metadata, Modifier.horizontalScroll(rememberScrollState()), maxLines = 1,
+                    style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+            }
+        }
     }
 }
 

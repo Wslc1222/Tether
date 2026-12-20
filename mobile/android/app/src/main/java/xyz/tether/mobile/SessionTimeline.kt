@@ -142,8 +142,10 @@ internal fun SessionTimeline(
     onLatest: () -> Unit,
     modifier: Modifier = Modifier,
     runner: RunnerInfo? = null,
+    plugins: List<PluginSummary> = emptyList(),
 ) {
     val palette = LocalTetherPalette.current
+    val pluginNames = remember(plugins) { plugins.associate { it.id to it.name } }
     val events = window?.events.orEmpty()
     val entries = remember(events) { aggregateTimeline(events) }
     if (entries.isEmpty() && window?.hasOlder != true && window?.hasNewer != true) {
@@ -171,8 +173,8 @@ internal fun SessionTimeline(
         modifier = modifier.fillMaxWidth().background(palette.canvasBg),
         state = listState,
         reverseLayout = true,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (window?.hasNewer == true) {
             item(key = "timeline-latest") {
@@ -184,7 +186,7 @@ internal fun SessionTimeline(
         items(entries.asReversed(), key = { it.event.id }) { entry ->
             if (entry.steps.isNotEmpty()) {
                 TimelineSteps(entry.steps, running && entry == entries.lastOrNull(), runnerId)
-            } else TimelineEntryRow(entry, runnerId, runnerName, runner, running && entry == entries.lastOrNull())
+            } else TimelineEntryRow(entry, runnerId, runnerName, runner, running && entry == entries.lastOrNull(), pluginNames)
         }
         if (window?.hasOlder == true || error != null) {
             item(key = "timeline-older") {
@@ -201,19 +203,30 @@ internal fun SessionTimeline(
     }
 }
 
+internal fun promptSourceLabel(sender: String, pluginNames: Map<String, String>): String = when (sender.lowercase()) {
+    "mobile", "android" -> "手机"
+    "", "你", "本地", "local", "user" -> "本地"
+    else -> if (sender.startsWith("plugin:")) {
+        // 群聊发送人还可能带条目 ID 或 summary 后缀，均不属于展示名称。
+        when (val id = sender.removePrefix("plugin:").substringBefore(':')) {
+            "mobile-bridge" -> "手机"
+            "agent-group" -> "智能体群聊"
+            else -> pluginNames[id]?.takeIf { it.isNotBlank() } ?: "插件"
+        }
+    } else sender
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun TimelineEntryRow(entry: TimelineEntry, runnerId: String, runnerName: String, runner: RunnerInfo?, running: Boolean) {
+private fun TimelineEntryRow(
+    entry: TimelineEntry, runnerId: String, runnerName: String, runner: RunnerInfo?,
+    running: Boolean, pluginNames: Map<String, String>,
+) {
     val palette = LocalTetherPalette.current
     val event = entry.event
     when (val kind = event.kind) {
         is SessionEventKind.Prompt -> {
-            val sender = kind.sender
-            val source = when (sender.lowercase()) {
-                "mobile", "android", "plugin:mobile-bridge" -> "手机"
-                "", "你", "本地", "local", "user" -> "本地"
-                else -> sender
-            }
+            val source = promptSourceLabel(kind.sender, pluginNames)
             val time = remember(event.timestampMs) {
                 DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(event.timestampMs))
             }
@@ -221,7 +234,7 @@ private fun TimelineEntryRow(entry: TimelineEntry, runnerId: String, runnerName:
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
                 Column(
                     Modifier.widthIn(max = 520.dp).background(palette.accentSoft, shape)
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
                 ) {
                     if (kind.text.isNotBlank()) {
                         SelectionContainer { Text(kind.text, color = palette.textBody, style = MaterialTheme.typography.bodyLarge) }
@@ -236,8 +249,9 @@ private fun TimelineEntryRow(entry: TimelineEntry, runnerId: String, runnerName:
                                 color = palette.textSecondary, style = MaterialTheme.typography.labelSmall)
                         }
                     }
-                    Text("$time · $source", Modifier.align(Alignment.End).padding(top = 4.dp),
-                        style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                    Text("$time · $source", Modifier.align(Alignment.End).padding(top = 2.dp),
+                        style = MaterialTheme.typography.labelSmall, color = palette.textSecondary,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -417,17 +431,17 @@ internal fun MarkdownText(text: String) {
                                         },
                                         fontWeight = FontWeight.Bold, color = palette.textPrimary,
                                     )) {
-                                        appendInline(title.groupValues[2], palette.codeText, palette.codeBg, palette.accent)
+                                        appendInline(title.groupValues[2], palette.codeText, palette.inlineCodeBg, palette.accent)
                                     }
                                     raw.startsWith("> ") -> withStyle(SpanStyle(color = palette.textSecondary, fontStyle = FontStyle.Italic)) {
-                                        appendInline(raw.removePrefix("> "), palette.codeText, palette.codeBg, palette.accent)
+                                        appendInline(raw.removePrefix("> "), palette.codeText, palette.inlineCodeBg, palette.accent)
                                     }
                                     else -> {
                                         val bullet = unorderedItem.find(raw)
                                         val display = if (bullet != null) {
                                             bullet.groupValues[1] + "• " + raw.substring(bullet.range.last + 1)
                                         } else raw
-                                        appendInline(display, palette.codeText, palette.codeBg, palette.accent)
+                                        appendInline(display, palette.codeText, palette.inlineCodeBg, palette.accent)
                                     }
                                 }
                             }
@@ -446,7 +460,7 @@ private fun AnnotatedString.Builder.appendInline(text: String, code: Color, code
         append(text.substring(start, match.range.first))
         val groups = match.groupValues
         when {
-            groups[1].isNotEmpty() -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, color = code, background = codeBg)) {
+            groups[1].isNotEmpty() -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, fontSize = 13.5.sp, color = code, background = codeBg)) {
                 append(groups[1])
             }
             groups[2].isNotEmpty() || groups[3].isNotEmpty() -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {

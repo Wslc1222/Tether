@@ -7,12 +7,16 @@ import androidx.compose.ui.unit.Dp
 import android.util.LruCache
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
@@ -153,6 +157,28 @@ internal fun PluginBadge(b: JsonObject?) {
 }
 
 @Composable
+private fun PluginUi.DirectoryButton() {
+    val menu = directory.current ?: return
+    var open by remember(menu.anchor) { mutableStateOf(false) }
+    Box {
+        TouchIconButton({ open = true }, Modifier.width(40.dp)) {
+            PluginIcon("list-checks", TetherPalette.textPrimary, Modifier.size(20.dp), "消息目录")
+        }
+        DropdownMenu(open, { open = false }, Modifier.widthIn(max = 320.dp)) {
+            menu.entries.forEach { entry ->
+                DropdownMenuItem(
+                    text = { Text(entry.str("preview"), maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                    onClick = {
+                        open = false
+                        menu.select(entry)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
 internal fun MobilePlugins.HeaderActions(
     plugins: List<PluginSummary>, actions: PluginActions, directLimit: Int = 1,
 ) {
@@ -160,9 +186,9 @@ internal fun MobilePlugins.HeaderActions(
     if (entries.isEmpty()) return
     val palette = TetherPalette
     if (entries.size <= directLimit) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row {
             for ((p,h) in entries) {
-                TouchIconButton({ header(p,h) }) {
+                TouchIconButton({ header(p,h) }, Modifier.width(40.dp)) {
                     BadgedBox(badge = { PluginBadge(p.headerBadges.obj(h.str("id"))) }) {
                         PluginIcon(h.str("icon").ifBlank { p.icon }, palette.textPrimary, Modifier.size(19.dp),
                             h.str("label").ifBlank { p.name })
@@ -177,7 +203,7 @@ internal fun MobilePlugins.HeaderActions(
             badge != null && (badge.flag("dot") || badge.num("count") > 0)
         }
         Box {
-            TouchIconButton({ open = true }) {
+            TouchIconButton({ open = true }, Modifier.width(40.dp)) {
                 BadgedBox(badge = { if (hasBadge) Badge() }) {
                     PluginIcon("blocks", palette.textPrimary, Modifier.size(19.dp), "插件操作")
                 }
@@ -306,6 +332,7 @@ internal fun MobilePlugins.Panel(c: EndpointState, layout: PluginLayout, slot: P
                 Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     SurfaceTitle(p, params, Modifier.weight(1f))
+                    ui(slot, c.sessionState.pluginRun(p.id)).DirectoryButton()
                     if (slot.slot == "command_tab") TextButton({ windows.collapseTab() }, Modifier.heightIn(min = 48.dp)) { Text("收起") }
                     TouchIconButton({ windows.close(slot) }) {
                         PluginIcon("x", palette.textSecondary, Modifier.size(20.dp), "关闭")
@@ -331,30 +358,41 @@ internal fun MobilePlugins.PluginHostScreen(
             val right = "right_panel" in p.slots
             val hidden = p.rail?.flag("hide_host_header") == true
             val tools: @Composable () -> Unit = {
+                ui(PluginSlot(p.id, "main_view"), c.sessionState.pluginRun(p.id)).DirectoryButton()
                 if (left) TouchIconButton({
                     windows.toggleSidebar(PluginSlot(p.id, "left_sidebar"), layout)
-                }) { PluginIcon("panel-left", palette.textPrimary, Modifier.size(20.dp), "切换左侧栏") }
+                }, Modifier.width(40.dp)) { PluginIcon("panel-left", palette.textPrimary, Modifier.size(20.dp), "切换左侧栏") }
                 HeaderActions(c.sessionState.plugins, actions, directLimit = if (left && right) 1 else 2)
                 if (right) TouchIconButton({
                     val slot = PluginSlot(p.id, "right_panel")
                     if (windows.right == slot) windows.close(slot) else windows.show(slot)
-                }) { PluginIcon("panel-right", palette.textPrimary, Modifier.size(20.dp), "切换右侧栏") }
+                }, Modifier.width(40.dp)) { PluginIcon("panel-right", palette.textPrimary, Modifier.size(20.dp), "切换右侧栏") }
             }
-            if (!hidden) ConversationHeader(p.name, menu, c.sessionState.pendingCount, actions = tools)
+            if (hidden) {
+                // 宿主导航始终位于插件内容上方。窄屏没有常驻导航轨，需要保留名称和抽屉入口。
+                Row(
+                    Modifier.fillMaxWidth().height(46.dp).background(palette.railBg).padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TouchIconButton(menu, Modifier.width(42.dp)) {
+                        BadgedBox(badge = { PendingBadge(c.sessionState.pendingCount) }) {
+                            Icon(Icons.Filled.Menu, "工作区抽屉", Modifier.size(21.dp), palette.textPrimary)
+                        }
+                    }
+                    if (layout.panes.windowClass == TetherWindowClass.Compact) {
+                        Text(p.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                            color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    } else Spacer(Modifier.weight(1f))
+                    tools()
+                }
+            } else {
+                ConversationHeader(p.name, menu, c.sessionState.pendingCount, actions = tools)
+            }
             if (layout.at(SlotPlace.Header) != null) {
-                Box(Modifier.fillMaxWidth().background(palette.surfaceBg).padding(horizontal = 12.dp, vertical = 6.dp)) {
+                Box(Modifier.fillMaxWidth().background(palette.surfaceBg).padding(horizontal = 6.dp, vertical = 4.dp)) {
                     Slot(c, p, "main_header", layout)
                 }
                 HorizontalDivider(color = palette.hairline)
-            }
-            if (hidden) {
-                // 插件自绘标题，宿主只保留导航和上下文动作。
-                Row(Modifier.fillMaxWidth().background(palette.railBg).padding(horizontal = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TouchIconButton(menu) { PluginIcon("layers", palette.textPrimary, Modifier.size(22.dp), "工作区") }
-                    Spacer(Modifier.weight(1f))
-                    tools()
-                }
             }
             Box(Modifier.weight(1f).fillMaxWidth()) { Slot(c, p, "main_view", layout) }
         }
@@ -438,18 +476,30 @@ internal fun MobilePlugins.StatusItems(plugins: List<PluginSummary>, sessionId: 
     val tag = sessionId != null
     val items = pluginStatusItems(plugins, sessionId)
     if (items.isEmpty()) return
-    Row(Modifier.widthIn(max = if (tag) 108.dp else androidx.compose.ui.unit.Dp.Infinity)
-        .horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    val scroll = rememberScrollState()
+    val canvas = TetherPalette.canvasBg
+    if (!tag) HorizontalDivider(color = TetherPalette.hairline)
+    Row(
+        Modifier.widthIn(max = if (tag) 88.dp else Dp.Infinity)
+            .drawWithContent {
+                drawContent()
+                if (!tag && scroll.canScrollForward) {
+                    drawRect(Brush.horizontalGradient(listOf(canvas.copy(alpha = 0f), canvas),
+                        startX = size.width - 14.dp.toPx(), endX = size.width))
+                }
+            }
+            .horizontalScroll(scroll).padding(horizontal = if (tag) 0.dp else 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (tag) 4.dp else 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         items.forEach { (p,item) ->
             val active = item.flag("active")
             val color = if (active) TetherPalette.accent else tone(item.str("tone","muted"))
-            val shape = RoundedCornerShape(10.dp)
+            val shape = RoundedCornerShape(if (tag) 6.dp else 8.dp)
             val action = item.str("action_id")
             val icon = item.str("icon").takeIf { !tag || hasPluginIcon(it) }.orEmpty()
             val label = item.str("label")
-            Row(Modifier.widthIn(min = 48.dp, max = if (tag) 86.dp else 180.dp).heightIn(min = 48.dp)
-                .clip(shape).background(TetherPalette.softBackground(color))
-                .then(if (active) Modifier.border(1.dp, color.copy(alpha = .65f), shape) else Modifier)
+            Row(Modifier.widthIn(max = if (tag) 86.dp else 180.dp)
                 .semantics {
                     contentDescription = item.str("tooltip",label)
                     selected = active
@@ -466,10 +516,14 @@ internal fun MobilePlugins.StatusItems(plugins: List<PluginSummary>, sessionId: 
                     }
                     dispatch(p.id,action,item["payload"],if (popover) "popover" else null,
                         if (tag) "session_tag" else "status_item")
-                }.padding(horizontal = 7.dp, vertical = if (tag) 3.dp else 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (icon.isNotBlank()) PluginIcon(icon, color, Modifier.size(if (tag) 13.dp else 15.dp))
-                if (!tag || icon.isBlank()) Text(label, color = color, style = MaterialTheme.typography.labelSmall,
+                }.padding(vertical = if (tag) 1.dp else 6.dp)
+                .background(TetherPalette.softBackground(color), shape)
+                .heightIn(min = if (tag) 21.dp else 27.dp)
+                .padding(horizontal = if (tag) 6.dp else 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (icon.isNotBlank()) PluginIcon(icon, color, Modifier.size(if (tag) 13.dp else 12.dp))
+                if (!tag || icon.isBlank()) Text(label, color = color,
+                    style = MaterialTheme.typography.labelSmall,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }

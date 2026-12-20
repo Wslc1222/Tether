@@ -75,6 +75,7 @@ internal class TetherColors(val dark: Boolean) {
     val onError = color(0xFFFFFF, 0x161614)
     val codeText = color(0x375D49, 0x9DBEAB)
     val codeBg = insetBg
+    val inlineCodeBg = color(0xF0F0EC, 0x242421)
     val runnerCodex = color(0x694BE0, 0xA48BFF)
     val runnerAgy = color(0x0284C7, 0x38BDF8)
     val botAccent = warnText
@@ -100,6 +101,12 @@ internal class TetherColors(val dark: Boolean) {
     }
 }
 
+// 仅精简显示名称。连接、持久化与删除确认仍使用原始主机信息。
+internal fun shortHostName(name: String): String {
+    val host = name.trim().removeSuffix(".")
+    return if (host.endsWith(".local", ignoreCase = true) && host.length > 6) host.dropLast(6) else host
+}
+
 internal enum class Appearance(val label: String) {
     System("跟随系统"), Dark("深色"), Light("浅色"),
 }
@@ -114,14 +121,14 @@ internal val TetherPalette: TetherColors
 private val typography = Typography(
     headlineSmall = TextStyle(fontSize = 24.sp, lineHeight = 32.sp, fontWeight = FontWeight.SemiBold),
     titleLarge = TextStyle(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.SemiBold),
-    titleMedium = TextStyle(fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold),
+    titleMedium = TextStyle(fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold),
     titleSmall = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold),
-    bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 24.sp),
+    bodyLarge = TextStyle(fontSize = 15.sp, lineHeight = 22.sp),
     bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 20.sp),
-    bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 16.sp),
-    labelLarge = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium),
+    bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 17.sp),
+    labelLarge = TextStyle(fontSize = 13.5.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium),
     labelMedium = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium),
-    labelSmall = TextStyle(fontSize = 11.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium),
+    labelSmall = TextStyle(fontSize = 11.sp, lineHeight = 15.sp, fontWeight = FontWeight.Medium),
 )
 private val shapes = Shapes(
     extraSmall = RoundedCornerShape(4.dp),
@@ -219,8 +226,8 @@ internal fun PendingBadge(count: Int) {
 @Composable
 internal fun SourceTag(label: String, modifier: Modifier = Modifier) {
     Text(
-        label, modifier.background(TetherPalette.warnSoft, CircleShape).padding(horizontal = 8.dp, vertical = 3.dp),
-        color = TetherPalette.botAccent, style = MaterialTheme.typography.labelMedium,
+        label, modifier.background(TetherPalette.warnSoft, RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
+        color = TetherPalette.botAccent, style = MaterialTheme.typography.labelSmall,
         maxLines = 1, overflow = TextOverflow.Ellipsis,
     )
 }
@@ -253,8 +260,8 @@ internal fun StatusPill(label: String, color: Color, modifier: Modifier = Modifi
     }
     Row(
         modifier.background(palette.softBackground(foreground), CircleShape)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+            .padding(horizontal = 7.dp, vertical = 3.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         StatusDot(color)
