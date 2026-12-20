@@ -3971,17 +3971,25 @@ class ProtocolTests(unittest.TestCase):
         store = self.plugin.store
         other = store.create_group("运营", "ws")["id"]
         group_id = store.create_group("研发", "ws")["id"]
+        topic_id = store.get_group(group_id)["topic_id"]
         member = store.add_member(group_id, "开发", "runner")
         store.update_member(member["id"], session_id="dev-session")
         self.plugin.select_group(other)
         self.plugin.sync_session_tags()
-        request, = self.frames()
+        request, notification_request = self.frames()
         tag, = request["params"]["tags"]
         self.assertEqual(tag, {"session_id": "dev-session", "item": {
             "id": "agent-group", "label": "研发 · 开发", "tooltip": "群聊：研发 · 开发",
             "icon": "messages-square", "tone": "info", "action_id": "open_group",
-            "payload": {"group_id": group_id, "topic_id": store.get_group(group_id)["topic_id"]},
+            "payload": {"group_id": group_id, "topic_id": topic_id},
         }})
+        self.assertEqual(notification_request["method"], "ui.set_session_notifications")
+        self.assertEqual(notification_request["params"], {"items": [{
+            "session_id": "dev-session",
+            "action_id": "open_group",
+            "payload": {"group_id": group_id, "topic_id": topic_id, "session_id": "dev-session"},
+            "subtitle": "研发 · 开发",
+        }]})
         frame = {"event": "ui.action", "params": {
             "source": "session_tag", "slot": None, "action_id": "open_group", "payload": tag["item"]["payload"],
         }}
@@ -3995,7 +4003,250 @@ class ProtocolTests(unittest.TestCase):
         self.plugin.select_group(other)
         self.plugin.handle_frame(frame)
         self.assertEqual(self.plugin.group_id, other)
-        self.assertEqual(self.frames(), [])
+        self.assertEqual(self.frames(), [{
+            "event": "app.toast", "params": {"message": "目标群聊或话题已不可用", "tone": "warning"},
+        }])
+
+    def test_session_notifications_sync_lifecycle(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        topic_id = store.get_group(group_id)["topic_id"]
+        member = store.add_member(group_id, "开发", "runner")
+        self.plugin.sessions["s-1"] = {"id": "s-1", "status": "idle", "model": "model", "thinking_level": "high"}
+        store.update_member(member["id"], session_id="s-1")
+        self.plugin.select_group(group_id)
+
+        def last_notifications():
+            self.plugin.flush_render()
+            matches = [f["params"]["items"] for f in self.frames() if f.get("method") == "ui.set_session_notifications"]
+            return matches[-1] if matches else None
+
+        self.plugin.sync_session_tags()
+        self.assertEqual(last_notifications(), [{
+            "session_id": "s-1", "action_id": "open_group",
+            "payload": {"group_id": group_id, "topic_id": topic_id, "session_id": "s-1"},
+            "subtitle": "研发 · 开发",
+        }])
+
+        # 有多个话题时，标题生成后自动通过 session_tags_dirty 同步新 subtitle
+        store.create_topic(group_id, "另一话题")
+        store.select_topic(group_id, topic_id)
+        self.plugin.generate_topic_title(group_id, topic_id, "实现通知路由")
+        config_req = self.title_config_request()
+        self.reply(config_req, {"enabled": True})
+        title_req = next(f for f in self.frames() if f.get("method") == "core.generate_session_title")
+        self.reply(title_req, {"title": "通知路由"})
+        self.assertEqual(last_notifications(), [{
+            "session_id": "s-1", "action_id": "open_group",
+            "payload": {"group_id": group_id, "topic_id": topic_id, "session_id": "s-1"},
+            "subtitle": "研发 · 通知路由 · 开发",
+        }])
+
+        # 空白 label 不上报 subtitle 字段
+        original_session_tags = store.session_tags
+        store.session_tags = lambda: {"s-blank": {"group_id": group_id, "topic_id": topic_id, "label": "   "}}
+        try:
+            self.plugin.sync_session_tags()
+            self.assertEqual(last_notifications(), [{
+                "session_id": "s-blank", "action_id": "open_group",
+                "payload": {"group_id": group_id, "topic_id": topic_id, "session_id": "s-blank"},
+            }])
+        finally:
+            store.session_tags = original_session_tags
+
+        # 删除会话后清空路由
+        self.plugin.handle_frame({"event": "core.session_deleted", "params": {"session_id": "s-1"}})
+        self.assertEqual(last_notifications(), [])
+
+        # 重新绑定会话后再次上报，归档群聊后清空路由
+        store.update_member(member["id"], session_id="s-2")
+        self.plugin.sync_session_tags()
+        self.assertEqual(last_notifications(), [{
+            "session_id": "s-2", "action_id": "open_group",
+            "payload": {"group_id": group_id, "topic_id": topic_id, "session_id": "s-2"},
+            "subtitle": "研发 · 通知路由 · 开发",
+        }])
+        self.action("archive_group", group_id=group_id)
+        dialog = next(f for f in self.frames() if f.get("method") == "ui.show_dialog")
+        self.reply(dialog, {"submitted": True, "values": {}})
+        self.assertEqual(last_notifications(), [])
+
+    def test_notification_open_group_switches_reopens_and_clears_unread(self):
+        store = self.plugin.store
+        self.plugin.workspaces["ws2"] = {"id": "ws2", "name": "工作区二", "path": "/tmp/ws2"}
+        other = store.create_group("运营", "ws")["id"]
+        group_id = store.create_group("研发", "ws2")["id"]
+        member = store.add_member(group_id, "开发", "runner")
+        archived_topic = member["topic_id"]
+        store.update_member(member["id"], session_id="arch-session")
+        self.plugin.sessions["arch-session"] = {
+            "id": "arch-session", "status": "idle", "unread": True, "model": "model", "thinking_level": "high",
+        }
+        store.append_message(group_id, "member", "开发", "旧话题消息", topic_id=archived_topic, session_id="arch-session")
+        active_topic = store.create_topic(group_id, "当前话题")["id"]
+        active_exec = store.get_execution(member["id"], None, topic_id=active_topic)
+        store.update_execution(active_exec, session_id="active-session")
+        self.plugin.sessions["active-session"] = {
+            "id": "active-session", "status": "idle", "unread": True, "model": "model", "thinking_level": "high",
+        }
+        store.archive_topic(group_id, archived_topic)
+        store.add_topic_unread(archived_topic)
+        store.add_topic_unread(active_topic)
+        self.plugin.dirty_unread_sessions.setdefault(archived_topic, {})["arch-session"] = "req-arch"
+        self.plugin.dirty_unread_sessions.setdefault(active_topic, {})["active-session"] = "req-active"
+
+        # 从其他视图（后台）点击通知：重开已归档话题、切换群聊并同步 view_context
+        self.plugin.select_group(other)
+        self.slot_visible("main_view", False)
+        self.frames()
+        self.plugin.handle_frame({"event": "ui.action", "params": {
+            "source": "notification", "slot": None, "action_id": "open_group",
+            "payload": {"group_id": group_id, "topic_id": archived_topic, "session_id": "arch-session"},
+        }})
+        self.assertEqual(self.plugin.group_id, group_id)
+        self.assertEqual(self.plugin.topic_id, archived_topic)
+        self.assertEqual(store.get_topic(archived_topic)["status"], "active")
+        focus, navigate = self.frames()
+        self.assertEqual(focus["method"], "app.set_view_context")
+        self.assertEqual(focus["params"], {"workspace_id": "ws2", "session_id": None, "runner_ids": ["runner"]})
+        self.assertEqual((navigate["method"], navigate["params"]), ("app.navigate", {"view": "plugin:agent-group"}))
+        # 宿主切入 plugin:agent-group 可见后清理目标话题与会话未读
+        self.slot_visible("main_view", True)
+        self.assertEqual(store.get_topic(archived_topic)["unread_count"], 0)
+        cleared = [f["params"] for f in self.frames() if f.get("method") == "core.update_session"]
+        self.assertEqual(cleared, [{"session_id": "arch-session", "unread": False, "unread_request_id": "req-arch"}])
+
+        # 已在 plugin:agent-group 内点击另一个话题的通知：立即切换并清理未读
+        self.plugin.handle_frame({"event": "ui.action", "params": {
+            "source": "notification", "slot": None, "action_id": "open_group",
+            "payload": {"group_id": group_id, "topic_id": active_topic, "session_id": "active-session"},
+        }})
+        self.assertEqual(self.plugin.topic_id, active_topic)
+        self.assertEqual(store.get_topic(active_topic)["unread_count"], 0)
+        frames = self.frames()
+        self.assertEqual([f["params"] for f in frames if f.get("method") == "core.update_session"],
+                         [{"session_id": "active-session", "unread": False, "unread_request_id": "req-active"}])
+        self.assertTrue(any(f.get("method") == "app.navigate"
+                            and f["params"] == {"view": "plugin:agent-group"} for f in frames))
+
+    def test_open_group_falls_back_to_session_or_warns_on_errors(self):
+        store = self.plugin.store
+        group_id = store.create_group("研发", "ws")["id"]
+        other_group = store.create_group("运营", "ws")["id"]
+        other_topic = store.get_group(other_group)["topic_id"]
+        archived_group = store.create_group("归档群", "ws")["id"]
+        archived_group_topic = store.get_group(archived_group)["topic_id"]
+        store.update_group(archived_group, archived=True)
+        member = store.add_member(group_id, "开发", "runner")
+        topic_id = member["topic_id"]
+        self.plugin.sessions["fallback-session"] = {
+            "id": "fallback-session", "status": "idle", "model": "model", "thinking_level": "high",
+        }
+        self.plugin.select_group(other_group)
+        self.frames()
+
+        def trigger(payload):
+            self.plugin.handle_frame({"event": "ui.action", "params": {
+                "source": "notification", "slot": None, "action_id": "open_group", "payload": payload,
+            }})
+
+        # 1. 群聊已归档 / 不存在 / 话题已删除 / 话题归属不匹配 -> 自动回退 open_session
+        for payload in (
+            {"group_id": archived_group, "topic_id": archived_group_topic, "session_id": "fallback-session"},
+            {"group_id": "missing-group", "topic_id": "missing-topic", "session_id": "fallback-session"},
+            {"group_id": group_id, "topic_id": "deleted-topic", "session_id": "fallback-session"},
+            {"group_id": group_id, "topic_id": other_topic, "session_id": "fallback-session"},
+        ):
+            trigger(payload)
+            self.assertEqual(self.plugin.group_id, other_group)
+            nav, = [f for f in self.frames() if f.get("method") == "app.navigate"]
+            self.assertEqual(nav["params"], {"view": "command", "session_id": "fallback-session"})
+
+        # 2. store.reopen_topic 抛出 ValueError 时不崩溃并回退 open_session
+        second_topic = store.create_topic(group_id, "第二个话题")["id"]
+        store.append_message(group_id, "user", "你", "保留", topic_id=topic_id)
+        store.archive_topic(group_id, topic_id)
+        original_reopen = store.reopen_topic
+
+        def fail_reopen(*_args, **_kwargs):
+            raise ValueError("模拟重开失败")
+
+        store.reopen_topic = fail_reopen
+        try:
+            trigger({"group_id": group_id, "topic_id": topic_id, "session_id": "fallback-session"})
+            nav, = [f for f in self.frames() if f.get("method") == "app.navigate"]
+            self.assertEqual(nav["params"], {"view": "command", "session_id": "fallback-session"})
+        finally:
+            store.reopen_topic = original_reopen
+
+        # 3. app.navigate 返回失败回执 -> 回退 open_session
+        trigger({"group_id": group_id, "topic_id": second_topic, "session_id": "fallback-session"})
+        nav = next(f for f in self.frames() if f.get("method") == "app.navigate")
+        self.plugin.handle_frame({"id": nav["id"], "ok": False, "error": {"message": "视图不可用"}})
+        fallback_nav, = [f for f in self.frames() if f.get("method") == "app.navigate"]
+        self.assertEqual(fallback_nav["params"], {"view": "command", "session_id": "fallback-session"})
+
+        # 4. 回退时原会话也已不可用 -> 触发明确 warning toast
+        trigger({"group_id": archived_group, "topic_id": archived_group_topic, "session_id": "gone-session"})
+        self.assertEqual(self.frames(), [{
+            "event": "app.toast", "params": {"message": "原会话已不可用", "tone": "warning"},
+        }])
+        trigger({"group_id": group_id, "topic_id": second_topic, "session_id": "gone-session"})
+        nav = next(f for f in self.frames() if f.get("method") == "app.navigate")
+        self.plugin.handle_frame({"id": nav["id"], "ok": False, "error": {"message": "视图不可用"}})
+        self.assertEqual(self.frames(), [{
+            "event": "app.toast", "params": {"message": "原会话已不可用", "tone": "warning"},
+        }])
+
+        # 5. 无 session_id 时触发 warning toast
+        trigger({"group_id": "missing-group"})
+        self.assertEqual(self.frames(), [{
+            "event": "app.toast", "params": {"message": "目标群聊或话题已不可用", "tone": "warning"},
+        }])
+        trigger({"group_id": group_id, "topic_id": second_topic, "session_id": "   "})
+        nav = next(f for f in self.frames() if f.get("method") == "app.navigate")
+        self.plugin.handle_frame({"id": nav["id"], "ok": False, "error": {"message": "视图不可用"}})
+        self.assertEqual(self.frames(), [{
+            "event": "app.toast", "params": {"message": "视图不可用", "tone": "warning"},
+        }])
+
+    def test_notification_fallback_opens_bound_member_session_without_blocking_on_option_sync(self):
+        store = self.plugin.store
+        group_id = store.create_group("归档研发群", "ws")["id"]
+        topic_id = store.get_group(group_id)["topic_id"]
+        member = store.add_member(group_id, "开发", "runner", model="model", thinking_level="high")
+        store.update_member(member["id"], session_id="bound-session")
+        self.plugin.sessions["bound-session"] = {
+            "id": "bound-session", "status": "running", "model": "model", "thinking_level": "low",
+        }
+        store.update_group(group_id, archived=True)
+        self.frames()
+
+        def trigger_notification():
+            self.plugin.handle_frame({"event": "ui.action", "params": {
+                "source": "notification", "slot": None, "action_id": "open_group",
+                "payload": {"group_id": group_id, "topic_id": topic_id, "session_id": "bound-session"},
+            }})
+
+        # 1. 已绑定成员会话运行中且存在待同步选项（thinking_level 不同）时，通知降级直接导航，不被同步挂起
+        trigger_notification()
+        frames = self.frames()
+        self.assertFalse(any(f.get("method") == "core.update_session" for f in frames))
+        nav, = [f for f in frames if f.get("method") == "app.navigate"]
+        self.assertEqual(nav["params"], {"view": "command", "session_id": "bound-session"})
+
+        # 2. 即使此前已有待同步选项且 core.update_session 失败，通知降级仍立即发出 app.navigate
+        self.plugin.sessions["bound-session"]["status"] = "idle"
+        self.plugin.orchestrator.sync_session_options("bound-session")
+        sync_req, = [f for f in self.frames() if f.get("method") == "core.update_session"]
+        self.plugin.handle_frame({"id": sync_req["id"], "ok": False, "error": {"message": "设置同步失败"}})
+        self.frames()
+
+        trigger_notification()
+        frames = self.frames()
+        self.assertFalse(any(f.get("method") == "core.update_session" for f in frames))
+        nav, = [f for f in frames if f.get("method") == "app.navigate"]
+        self.assertEqual(nav["params"], {"view": "command", "session_id": "bound-session"})
 
     def test_history_pages_preserve_bodies_when_the_combined_view_exceeds_a_frame(self):
         store = self.plugin.store

@@ -41,6 +41,15 @@ pub(super) enum SettingsSection {
     Plugins,
 }
 
+#[derive(Default)]
+pub(super) enum AttachmentStatus {
+    #[default]
+    Idle,
+    Busy,
+    Scanned(tether_core::AttachmentScan),
+    Done(String),
+}
+
 impl SettingsSection {
     const ALL: [Self; 4] = [Self::General, Self::Runners, Self::Bots, Self::Plugins];
 
@@ -172,7 +181,9 @@ impl TetherWindow {
             .child(divider())
             .child(self.notification_settings(cx))
             .child(divider())
-            .child(self.title_generation_settings(window, cx));
+            .child(self.title_generation_settings(window, cx))
+            .child(divider())
+            .child(self.attachment_settings(cx));
         let runners = settings_card(palette)
             .child(
                 Label::new(SettingsSection::Runners.title())
@@ -790,6 +801,102 @@ impl TetherWindow {
             )
     }
 
+    fn attachment_settings(&self, cx: &Context<Self>) -> Div {
+        let palette = Palette::current(cx);
+        let mut token = None;
+        let status = match &self.attachment_status {
+            AttachmentStatus::Idle => None,
+            AttachmentStatus::Busy => Some("正在核对附件…".to_owned()),
+            AttachmentStatus::Scanned(scan) => {
+                if scan.count > 0 {
+                    token = Some(scan.token.clone());
+                }
+                Some(format!(
+                    "可清理 {} 个文件，预计释放 {}。{}",
+                    scan.count,
+                    attachment_size(scan.bytes),
+                    scan.note
+                ))
+            }
+            AttachmentStatus::Done(message) => Some(message.clone()),
+        };
+        let buttons = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .child(
+                Button::new("scan-attachments")
+                    .small()
+                    .label("扫描可清理附件")
+                    .debug_selector(|| "scan-attachments".into())
+                    .disabled(
+                        self.runtime.is_none()
+                            || matches!(self.attachment_status, AttachmentStatus::Busy),
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| view.manage_attachments(None, cx))),
+            )
+            .when_some(token, |row, token| {
+                row.child(
+                    Button::new("cleanup-attachments")
+                        .small()
+                        .label("移入废纸篓清理")
+                        .debug_selector(|| "cleanup-attachments".into())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.manage_attachments(Some(token.clone()), cx)
+                        })),
+                )
+            });
+        let hint =
+            "仅清理未被引用的历史附件，不影响群聊历史图片。移入废纸篓后可恢复，清空后释放空间。";
+        v_flex()
+            .gap_2()
+            .child(Label::new("附件存储").text_sm().font_semibold())
+            .child(
+                Label::new(hint)
+                    .text_xs()
+                    .text_color(palette.text_secondary),
+            )
+            .when_some(status, |card, message| {
+                card.child(Label::new(message).text_sm())
+            })
+            .child(buttons)
+    }
+
+    fn manage_attachments(&mut self, token: Option<String>, cx: &mut Context<Self>) {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        if matches!(self.attachment_status, AttachmentStatus::Busy) {
+            return;
+        }
+        self.attachment_status = AttachmentStatus::Busy;
+        cx.notify();
+        let work = cx.background_spawn(async move {
+            if let Some(token) = token {
+                runtime.cleanup_orphan_attachments(&token).map(|result| {
+                    AttachmentStatus::Done(format!(
+                        "已移入废纸篓 {} 个文件（{}），跳过 {} 个",
+                        result.count,
+                        attachment_size(result.bytes),
+                        result.skipped
+                    ))
+                })
+            } else {
+                runtime
+                    .scan_orphan_attachments()
+                    .map(AttachmentStatus::Scanned)
+            }
+        });
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |view, cx| {
+                view.attachment_status = result
+                    .unwrap_or_else(|err| AttachmentStatus::Done(format!("附件操作失败：{err}")));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn notification_settings(&self, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let toggle = Switch::new("system-notifications")
@@ -936,4 +1043,14 @@ fn display_path(path: &Path) -> String {
             || path.display().to_string(),
             |relative| Path::new("~").join(relative).display().to_string(),
         )
+}
+
+fn attachment_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / 1048576.)
+    }
 }

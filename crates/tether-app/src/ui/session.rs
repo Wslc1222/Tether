@@ -7,7 +7,7 @@ mod tests;
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    sync::Arc,
     time::Duration,
 };
 
@@ -1107,39 +1107,13 @@ impl TetherWindow {
                                 let (view, id, title) =
                                     (view.clone(), id.clone(), delete_title.clone());
                                 move |_, window, cx| {
-                                    let id = id.clone();
-                                    let _ = view.update(cx, |_, cx| {
-                                        let answer = window.prompt(
-                                            PromptLevel::Warning,
+                                    let _ = view.update(cx, |view, cx| {
+                                        view.confirm_removal(
+                                            super::workspace::Removal::Session(id.to_string()),
                                             &title,
-                                            Some("删除后无法恢复此会话的本地记录。"),
-                                            &[
-                                                PromptButton::cancel("取消"),
-                                                PromptButton::new("删除"),
-                                            ],
+                                            window,
                                             cx,
                                         );
-                                        cx.spawn_in(window, async move |view, cx| {
-                                            if answer.await == Ok(1) {
-                                                let _ = view.update_in(cx, |view, _, cx| {
-                                                    if let Some(runtime) = &view.runtime {
-                                                        match runtime.delete_session(&id) {
-                                                            Ok(()) => view.toast(
-                                                                ToastKind::Success,
-                                                                "已删除会话",
-                                                                cx,
-                                                            ),
-                                                            Err(error) => view.toast(
-                                                                ToastKind::Warning,
-                                                                format!("删除会话失败：{error}"),
-                                                                cx,
-                                                            ),
-                                                        }
-                                                    }
-                                                });
-                                            }
-                                        })
-                                        .detach();
                                     });
                                 }
                             });
@@ -1300,19 +1274,12 @@ impl TetherWindow {
             .clone()
     }
 
-    fn discard_new_session_draft(&mut self, id: &str, directory: Option<&std::path::Path>) {
+    fn discard_new_session_draft(&mut self, id: &str) {
         self.drafts.remove(id);
-        // 仅清理这份未提交草稿导入的副本，保留原图及已发送会话的附件。
-        if let (Some(images), Some(directory)) = (self.draft_images.remove(id), directory) {
-            for image in images {
-                if image.path.parent() == Some(directory) {
-                    let _ = fs::remove_file(image.path);
-                }
-            }
-        }
+        self.draft_images.remove(id);
     }
 
-    pub(super) fn prune_workspace_drafts(&mut self, directory: Option<&std::path::Path>) {
+    pub(super) fn prune_workspace_drafts(&mut self) {
         let workspaces = &self.state.workspaces;
         let removed = |id: &str| !workspaces.iter().any(|workspace| workspace.id == id);
         let discarded: Vec<_> = self
@@ -1325,7 +1292,7 @@ impl TetherWindow {
             )
             .collect();
         for draft in discarded {
-            self.discard_new_session_draft(&draft.id, directory);
+            self.discard_new_session_draft(&draft.id);
         }
     }
 
@@ -1508,7 +1475,7 @@ impl TetherWindow {
                 if view.session_draft.take_if(|draft| draft.id == id).is_none() {
                     return;
                 }
-                view.discard_new_session_draft(id, attachments::directory().ok().as_deref());
+                view.discard_new_session_draft(id);
                 let previous = view
                     .draft_return_session
                     .take()
@@ -1995,7 +1962,7 @@ impl TetherWindow {
             id: format!("timeline:{id}").into(),
             selector: "timeline",
             viewport,
-            focus: Some(self.timeline_focus.clone()),
+            focus: self.timeline_focus.clone(),
             content,
             rail,
             sync_embeds: true,
@@ -2209,9 +2176,11 @@ impl TetherWindow {
                 index,
                 format!("移除第 {} 条待发消息", index + 1),
             )
-            .on_click(cx.listener(move |view, _, _, _| {
-                if let Some(runtime) = &view.runtime {
-                    runtime.remove_queued_prompt(&session_id, &queued_id);
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if let Some(reclaim) = view.runtime.as_ref().and_then(|runtime| {
+                    runtime.remove_queued_prompt_deferred(&session_id, &queued_id)
+                }) {
+                    cx.background_spawn(async move { reclaim() }).detach();
                 }
             }));
             composer::QueueRow {
@@ -2300,7 +2269,13 @@ impl TetherWindow {
             self.toast(ToastKind::Warning, "每条消息最多添加 6 张图片", cx);
             return;
         }
-        let save = cx.background_spawn(async move { attachments::save_images(sources, remaining) });
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let save =
+            cx.background_spawn(
+                async move { attachments::save_images(&runtime, sources, remaining) },
+            );
         cx.spawn_in(window, async move |view, cx| {
             let (mut images, mut warning) = save.await;
             let _ = view.update_in(cx, |view, _, cx| {
@@ -2319,9 +2294,6 @@ impl TetherWindow {
                     cx.notify();
                 }
             });
-            for image in images {
-                let _ = fs::remove_file(image.path);
-            }
         })
         .detach();
     }
@@ -2357,15 +2329,21 @@ impl TetherWindow {
                 return;
             }
         }
-        let images = self
-            .draft_images
-            .get(&session_id)
-            .cloned()
-            .unwrap_or_default();
-        if text.trim().is_empty() && images.is_empty() {
+        if self.submitting_images.contains(&session_id) {
             return;
         }
-        match runtime.submit_follow_up(&session_id, "你", text.as_str(), images, mode) {
+        if self
+            .draft_images
+            .get(&session_id)
+            .is_some_and(|images| !images.is_empty())
+        {
+            self.submit_draft_images(session_id, text.to_string(), Some(mode), window, cx);
+            return;
+        }
+        if text.trim().is_empty() {
+            return;
+        }
+        match runtime.submit_follow_up(&session_id, "你", text.as_str(), Vec::new(), mode) {
             Ok(outcome) => {
                 if matches!(outcome, FollowUpOutcome::Started { .. }) {
                     let row = self.state.active_mut().unwrap();
@@ -2384,6 +2362,68 @@ impl TetherWindow {
             }
             Err(error) => self.toast(ToastKind::Warning, format!("发送失败：{error}"), cx),
         }
+    }
+
+    pub(super) fn submit_draft_images(
+        &mut self,
+        id: String,
+        text: String,
+        mode: Option<FollowUpMode>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        if !self.submitting_images.insert(id.clone()) {
+            return;
+        }
+        let batch = self.draft_images[&id].clone();
+        let sources = batch
+            .iter()
+            .cloned()
+            .map(tether_core::PromptImageSource::Draft)
+            .collect();
+        let session_id = id.clone();
+        let prompt = text.clone();
+        let submit = cx.background_spawn(async move {
+            runtime.submit_image_sources(
+                &session_id,
+                "你".into(),
+                prompt,
+                sources,
+                mode,
+                None,
+                None,
+            )
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = submit.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.submitting_images.remove(&id);
+                match result {
+                    Ok(_) => {
+                        if let Some(images) = view.draft_images.get_mut(&id) {
+                            images.retain(|image| !batch.iter().any(|old| Arc::ptr_eq(old, image)));
+                            if images.is_empty() {
+                                view.draft_images.remove(&id);
+                            }
+                        }
+                        if let Some(input) = view.drafts.get(&id) {
+                            if input.read(cx).value().as_str() == text {
+                                input.update(cx, |input, cx| input.set_value("", window, cx));
+                            }
+                        }
+                        if let Some(viewport) = view.session_viewports.get(&id) {
+                            viewport.scroll_to_latest();
+                        }
+                    }
+                    Err(error) => view.toast(ToastKind::Warning, format!("发送失败：{error}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn cancel_session(&mut self, cx: &mut Context<Self>) {

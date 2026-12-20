@@ -284,7 +284,8 @@ fn oversized_request_id(prefix: &[u8]) -> Option<RpcId> {
 fn ordered_surface_call(method: &str) -> bool {
     matches!(
         method,
-        "app.set_view_context"
+        "ui.set_session_notifications"
+            | "app.set_view_context"
             | "app.get_focus_context"
             | "plugins.dispatch_action"
             | "plugins.set_slot_visible"
@@ -531,6 +532,51 @@ async fn handle_method(
         }
 
         // ---- 纯 GPUI 声明式视图与微位 ----
+        "ui.set_session_notifications" => {
+            if !ctx.dispatcher.manifest.entries.session_notifications {
+                return Err(RpcError::new(
+                    "forbidden",
+                    "插件未声明 entries.session_notifications",
+                ));
+            }
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Params {
+                items: Vec<crate::SessionNotificationRoute>,
+            }
+            // Serde 也允许用位置数组反序列化结构体，协议仅接受对象。
+            if !params.is_object()
+                || !params["items"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(Value::is_object))
+            {
+                return Err(RpcError::invalid_params("参数须为对象，items 须为对象数组"));
+            }
+            let p: Params = parse(params)?;
+            let mut routes = std::collections::BTreeMap::new();
+            for mut route in p.items {
+                route.session_id = route.session_id.trim().to_owned();
+                route.action_id = route.action_id.trim().to_owned();
+                route.subtitle = route.subtitle.map(|s| s.trim().to_owned());
+                if route.session_id.is_empty()
+                    || route.action_id.is_empty()
+                    || route.subtitle.as_deref() == Some("")
+                {
+                    return Err(RpcError::invalid_params(
+                        "session_id、action_id 和提供的 subtitle 须非空",
+                    ));
+                }
+                if routes.insert(route.session_id.clone(), route).is_some() {
+                    return Err(RpcError::invalid_params("session_id 重复"));
+                }
+            }
+            ctx.dispatcher
+                .view
+                .update(PluginChange::SessionNotifications, |data| {
+                    data.snapshot.session_notifications = routes;
+                });
+            Ok(json!({"ok":true}))
+        }
         "ui.render" => {
             #[derive(Deserialize)]
             struct Params {

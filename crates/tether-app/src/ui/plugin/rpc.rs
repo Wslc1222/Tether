@@ -1,7 +1,7 @@
 use super::settings::{PluginSettingsForm, SettingsInput};
 use super::*;
 use crate::{
-    notifications::{NotificationPayload, NotificationTarget},
+    notifications::{NotificationPayload, NotificationTarget, PluginNotification},
     plugin_worker::AppCall,
     ui::View,
 };
@@ -313,10 +313,6 @@ impl TetherWindow {
                     self.toast(kind, string("message")?.to_owned(), cx);
                 }
                 "app.notify" => {
-                    let callback = params["action_id"]
-                        .as_str()
-                        .map(|action| json!([plugin, action, params["payload"]]).to_string())
-                        .unwrap_or_default();
                     if !self.notifications.enabled() {
                         return Err(RpcError::unavailable("系统提醒已停用"));
                     }
@@ -324,7 +320,18 @@ impl TetherWindow {
                         title: string("title")?.into(),
                         subtitle: params["subtitle"].as_str().map(str::to_owned),
                         body: params["body"].as_str().unwrap_or_default().into(),
-                        target: NotificationTarget::Plugin(callback),
+                        target: match params["action_id"]
+                            .as_str()
+                            .filter(|action| !action.trim().is_empty())
+                        {
+                            None => NotificationTarget::None,
+                            Some(action) => NotificationTarget::Plugin(PluginNotification {
+                                plugin_id: plugin.clone(),
+                                action_id: action.into(),
+                                payload: params["payload"].clone(),
+                                fallback_session_id: None,
+                            }),
+                        },
                     });
                 }
                 "app.dismiss_popover" | "ui.set_popover" => {

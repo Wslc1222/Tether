@@ -21,6 +21,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::attachments::DraftImage;
 use gpui_kit::{
     base::{self, h_flex, v_flex, LogicalStyledExt, SelectableText, StyledExt, TestTextExt},
     component::{
@@ -44,7 +45,6 @@ use gpui_kit::{
     *,
 };
 use serde_json::{json, Value};
-use tether_core::ImageAttachment;
 use tether_plugins::{
     ui::{CompletionTrigger, ProgressVariant, UiEntrance},
     MainLayout, ModalSize, PluginDiscoveryIssue, PluginSlot, PluginSnapshot, PluginState,
@@ -54,6 +54,7 @@ use tether_plugins::{
 use crate::{
     attachments::{self, AttachmentSource},
     icons::AppIcon,
+    notifications::{NotificationPayload, NotificationTarget, PluginNotification},
     plugin_worker::{PluginCatalog, PluginOperation, PluginStartup, PluginWorker},
     state::ConsoleState,
 };
@@ -79,6 +80,7 @@ const MAX_PENDING_TEXTAREA_ECHOES: usize = 32;
 #[derive(Default)]
 pub(super) struct PluginsState {
     pub(super) worker: Option<PluginWorker>,
+    discovery: Option<tokio::sync::watch::Receiver<PluginCatalog>>,
     cards: BTreeMap<String, PluginCard>,
     install_root: Option<std::path::PathBuf>,
     // panel_plugin 与窗口的 plugin_panel_open 只描述持久辅栏。
@@ -277,7 +279,8 @@ struct PluginTextarea {
     submit_on_enter: bool,
     emit_on_change: bool,
     allow_images: bool,
-    attachments: Vec<ImageAttachment>,
+    attachments: Vec<DraftImage>,
+    submitted_images: Rc<[std::sync::Weak<tether_core::ManagedDraftFile>]>,
     state: Entity<TextareaState>,
     completions: Option<PluginTextareaCompletions>,
     _subscription: Subscription,
@@ -701,13 +704,18 @@ impl TetherWindow {
             .detach();
         }
         self.plugins.worker = Some(worker);
+        self.plugins.discovery = Some(updates.clone());
         let mut discovery = updates.clone();
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(call) = calls.recv().await {
                 // host.init 可以早于首次目录快照，等待清单以判断槽位是否可用。
                 let needs_catalog = matches!(
                     call.method.as_str(),
-                    "ui.set_right_panel" | "ui.set_command_tab" | "ui.set_modal" | "ui.set_popover"
+                    "app.navigate"
+                        | "ui.set_right_panel"
+                        | "ui.set_command_tab"
+                        | "ui.set_modal"
+                        | "ui.set_popover"
                 );
                 let catalog = if needs_catalog && discovery.borrow().scan == 0 {
                     discovery
@@ -1226,6 +1234,81 @@ slots = ["right_panel"]
         ))
     }
 
+    pub(super) fn open_plugin_notification(
+        &mut self,
+        callback: PluginNotification,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugins.scan == 0 {
+            if let Some(mut discovery) = self.plugins.discovery.clone() {
+                cx.spawn_in(window, async move |view, cx| {
+                    let catalog = discovery
+                        .wait_for(|catalog| catalog.scan != 0)
+                        .await
+                        .ok()
+                        .map(|catalog| catalog.clone());
+                    let _ = view.update_in(cx, |view, window, cx| {
+                        if view.plugins.scan == 0 {
+                            if let Some(catalog) = catalog {
+                                view.sync_plugin_catalog(catalog, window, cx);
+                            }
+                        }
+                        view.dispatch_plugin_notification(callback, window, cx);
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
+        self.dispatch_plugin_notification(callback, window, cx);
+    }
+
+    fn dispatch_plugin_notification(
+        &mut self,
+        callback: PluginNotification,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PluginNotification {
+            plugin_id,
+            action_id,
+            payload,
+            fallback_session_id,
+        } = callback;
+        let available = self.plugins.cards.get(&plugin_id).is_some_and(|card| {
+            card.snapshot.enabled
+                && (fallback_session_id.is_none()
+                    || (card.running() && card.snapshot.manifest.entries.session_notifications))
+        });
+        let result = self
+            .plugins
+            .worker
+            .as_ref()
+            .filter(|_| available)
+            .and_then(|worker| {
+                worker.dispatch_action(plugin_id, action_id, payload, "notification", None)
+            });
+        cx.spawn_in(window, async move |view, cx| {
+            let message = match result {
+                Some(reply) => match reply.await {
+                    Ok(Ok(())) => return,
+                    Ok(Err(error)) => format!("发送插件操作失败：{error}"),
+                    Err(_) => "插件后台已停止".into(),
+                },
+                None => "插件后台不可用".into(),
+            };
+            let _ = view.update_in(cx, |view, window, cx| {
+                if let Some(id) = fallback_session_id {
+                    view.select_session(&id, window, cx);
+                } else {
+                    view.toast(ToastKind::Warning, message, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn plugin_action(
         &mut self,
         plugin: &str,
@@ -1233,6 +1316,29 @@ slots = ["right_panel"]
         payload: Value,
         origin: (&'static str, Option<PluginSlot>),
         on_sent: impl FnOnce(&mut Self) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.plugin_action_with_result(
+            plugin,
+            action,
+            payload,
+            origin,
+            move |view, sent| {
+                if sent {
+                    on_sent(view);
+                }
+            },
+            cx,
+        );
+    }
+
+    fn plugin_action_with_result(
+        &mut self,
+        plugin: &str,
+        action: &str,
+        payload: Value,
+        origin: (&'static str, Option<PluginSlot>),
+        on_result: impl FnOnce(&mut Self, bool) + 'static,
         cx: &mut Context<Self>,
     ) {
         let Some(result) = self.plugins.worker.as_ref().and_then(|worker| {
@@ -1244,20 +1350,21 @@ slots = ["right_panel"]
                 origin.1,
             )
         }) else {
+            on_result(self, false);
             self.toast(ToastKind::Warning, "插件后台不可用", cx);
             return;
         };
         cx.spawn(async move |view, cx| {
             let result = result.await;
-            let _ = view.update(cx, |view, cx| match result {
-                Ok(Ok(())) => {
-                    on_sent(view);
-                    cx.notify();
+            let _ = view.update(cx, |view, cx| {
+                on_result(view, matches!(result, Ok(Ok(()))));
+                match result {
+                    Ok(Ok(())) => cx.notify(),
+                    Ok(Err(error)) => {
+                        view.toast(ToastKind::Warning, format!("发送插件操作失败：{error}"), cx)
+                    }
+                    Err(_) => view.toast(ToastKind::Warning, "插件后台已停止", cx),
                 }
-                Ok(Err(error)) => {
-                    view.toast(ToastKind::Warning, format!("发送插件操作失败：{error}"), cx)
-                }
-                Err(_) => view.toast(ToastKind::Warning, "插件后台已停止", cx),
             });
         })
         .detach();
@@ -1448,6 +1555,34 @@ impl PluginsState {
             })
             .map(|card| card.snapshot.manifest.id.as_str())
     }
+    pub(super) fn route_session_notification(
+        &self,
+        session_id: &str,
+        payload: &mut NotificationPayload,
+    ) {
+        // cards 是 BTreeMap，首个命中项即插件 ID 字典序最小者。
+        for (id, card) in &self.cards {
+            if !card.snapshot.enabled
+                || !card.running()
+                || !card.snapshot.manifest.entries.session_notifications
+            {
+                continue;
+            }
+            if let Some(route) = card.snapshot.session_notifications.get(session_id) {
+                payload.target = NotificationTarget::Plugin(PluginNotification {
+                    plugin_id: id.clone(),
+                    action_id: route.action_id.clone(),
+                    payload: route.payload.clone().unwrap_or_default(),
+                    fallback_session_id: Some(session_id.into()),
+                });
+                if let Some(subtitle) = &route.subtitle {
+                    payload.subtitle = Some(subtitle.clone());
+                }
+                break;
+            }
+        }
+    }
+
     fn sync(&mut self, catalog: PluginCatalog) {
         if self.scan != catalog.scan {
             self.cards.clear();
@@ -2925,6 +3060,7 @@ impl PluginRenderer<'_, '_> {
                     emit_on_change,
                     allow_images,
                     attachments: Vec::new(),
+                    submitted_images: Rc::default(),
                     completions: None,
                     _subscription: subscription,
                 }
@@ -2948,13 +3084,27 @@ impl PluginRenderer<'_, '_> {
                 state.set_submit_on_enter(submit_on_enter, cx);
             });
         }
+        let revision_changed = input.revision != *revision;
+        if !allow_images || revision_changed {
+            let submitted = std::mem::take(&mut input.submitted_images);
+            if allow_images
+                && input.action == *action_id
+                && value.is_empty()
+                && !submitted.is_empty()
+            {
+                // 同一输入框提交后的空值回显只确认这批图片，保留编码或等待回显期间新增的草稿。
+                input.attachments.retain(|image| {
+                    !submitted
+                        .iter()
+                        .any(|sent| sent.ptr_eq(&Arc::downgrade(image)))
+                });
+            } else {
+                input.attachments.clear();
+            }
+        }
         input.action.clone_from(action_id);
         input.emit_on_change = emit_on_change;
         input.allow_images = allow_images;
-        let revision_changed = input.revision != *revision;
-        if !allow_images || revision_changed {
-            input.attachments.clear();
-        }
         if !emit_on_change {
             input.pending_echoes.clear();
         }

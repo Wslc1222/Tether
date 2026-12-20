@@ -50,8 +50,8 @@ use gpui_kit::{
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSString, NSUserDefaults};
 use tether_core::{
-    FollowUpMode, ImageAttachment, PermissionMode, RuntimeError, RuntimeEvent, SessionEventKind,
-    SqliteStore, TetherRuntime,
+    FollowUpMode, PermissionMode, RuntimeError, RuntimeEvent, SessionEventKind, SqliteStore,
+    TetherRuntime,
 };
 use tether_plugins::{PluginHost, RailTarget, RightPanelMode};
 
@@ -332,6 +332,7 @@ pub(crate) struct TetherWindow {
     system_permissions: Option<SystemPermissions>,
     checking_permissions: bool,
     settings_section: SettingsSection,
+    attachment_status: settings::AttachmentStatus,
     settings_scroll: ScrollHandle,
     settings_plugin_target: Option<String>,
     workspace_session_order: WorkspaceSessionOrder,
@@ -342,7 +343,9 @@ pub(crate) struct TetherWindow {
     session_turn_limits: HashMap<String, usize>,
     drafts: HashMap<String, Entity<TextareaState>>,
     slash_composer: slash_composer::SlashComposer,
-    draft_images: HashMap<String, Vec<ImageAttachment>>,
+    draft_images: HashMap<String, Vec<crate::attachments::DraftImage>>,
+    submitting_images: HashSet<String>,
+    pending_removals: HashSet<workspace::Removal>,
     question_drafts: HashMap<String, SessionQuestionDraft>,
     expanded_events: HashMap<String, String>,
     turn_minimap: RefCell<TurnMinimap>,
@@ -515,14 +518,9 @@ impl TetherWindow {
         cx: &mut Context<Self>,
     ) {
         match action {
-            NotificationAction::Plugin(plugin, action, payload) => self.plugin_action(
-                &plugin,
-                &action,
-                payload,
-                ("notification", None),
-                |_| {},
-                cx,
-            ),
+            NotificationAction::Plugin(callback) => {
+                self.open_plugin_notification(callback, window, cx)
+            }
             NotificationAction::OpenSession(id) => self.select_session(&id, window, cx),
             NotificationAction::OpenBotWeb(id) => {
                 #[cfg(any(target_os = "macos", test))]
@@ -687,6 +685,7 @@ impl TetherWindow {
             system_permissions: None,
             checking_permissions: false,
             settings_section: SettingsSection::default(),
+            attachment_status: Default::default(),
             settings_scroll: ScrollHandle::new(),
             settings_plugin_target: None,
             workspace_session_order: WorkspaceSessionOrder::new(),
@@ -698,6 +697,8 @@ impl TetherWindow {
             drafts: HashMap::new(),
             slash_composer: slash_composer::SlashComposer::default(),
             draft_images: HashMap::new(),
+            submitting_images: HashSet::new(),
+            pending_removals: HashSet::new(),
             question_drafts: HashMap::new(),
             expanded_events: HashMap::new(),
             turn_minimap: RefCell::default(),
@@ -875,7 +876,9 @@ impl TetherWindow {
                         } => Some(format_approval_notification(runner, title, approval)),
                         _ => None,
                     };
-                    if let Some(payload) = payload {
+                    if let Some(mut payload) = payload {
+                        self.plugins
+                            .route_session_notification(session_id, &mut payload);
                         self.notifications.send(payload);
                     }
                 }
@@ -971,7 +974,7 @@ impl TetherWindow {
             }
         }
         if workspaces_changed {
-            self.prune_workspace_drafts(crate::attachments::directory().ok().as_deref());
+            self.prune_workspace_drafts();
             let workspace_exists = |id: &String| {
                 self.state
                     .workspaces

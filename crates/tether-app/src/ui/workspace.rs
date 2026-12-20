@@ -863,7 +863,7 @@ impl TetherWindow {
                                     let (view, id, name) = (view.clone(), id.to_string(), name.clone());
                                     move |_, window, cx| {
                                         let _ = view.update(cx, |view, cx| {
-                                            view.confirm_remove_workspace(id.clone(), &name, window, cx);
+                                            view.confirm_removal(Removal::Workspace(id.clone()), &format!("移除工作区「{name}」？"), window, cx);
                                         });
                                     }
                                 }))
@@ -1030,36 +1030,72 @@ impl TetherWindow {
         }
     }
 
-    fn confirm_remove_workspace(
+    pub(super) fn confirm_removal(
         &mut self,
-        id: String,
-        name: &str,
+        target: Removal,
+        title: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        if !self.pending_removals.insert(target.clone()) {
+            return;
+        }
+        let (hint, button, action, success) = match target {
+            Removal::Session(_) => (
+                "删除后无法恢复此会话的本地记录。",
+                "删除",
+                "删除会话",
+                "已删除会话",
+            ),
+            Removal::Workspace(_) => (
+                "此工作区在 Tether 中的会话和记录将被删除。",
+                "移除",
+                "移除工作区",
+                "已移除工作区",
+            ),
+        };
         let decision = window.prompt(
             PromptLevel::Warning,
-            &format!("移除工作区「{name}」？"),
-            Some("此工作区在 Tether 中的会话和记录将被删除。"),
-            &[PromptButton::cancel("取消"), PromptButton::new("移除")],
+            title,
+            Some(hint),
+            &[PromptButton::cancel("取消"), PromptButton::new(button)],
             cx,
         );
         cx.spawn_in(window, async move |view, cx| {
-            if decision.await == Ok(1) {
-                let _ = view.update_in(cx, |view, _, cx| {
-                    if let Some(runtime) = &view.runtime {
-                        match runtime.remove_workspace(&id) {
-                            Ok(()) => view.toast(ToastKind::Success, "已移除工作区", cx),
-                            Err(error) => view.toast(
-                                ToastKind::Warning,
-                                format!("移除工作区失败：{error}"),
-                                cx,
-                            ),
+            let result = if decision.await == Ok(1) {
+                let item = target.clone();
+                Some(
+                    cx.background_spawn(async move {
+                        match item {
+                            Removal::Session(id) => runtime.delete_session(&id),
+                            Removal::Workspace(id) => runtime.remove_workspace(&id),
                         }
+                    })
+                    .await,
+                )
+            } else {
+                None
+            };
+            let _ = view.update_in(cx, |view, _, cx| {
+                view.pending_removals.remove(&target);
+                match result {
+                    Some(Ok(())) => view.toast(ToastKind::Success, success, cx),
+                    Some(Err(error)) => {
+                        view.toast(ToastKind::Warning, format!("{action}失败：{error}"), cx)
                     }
-                });
-            }
+                    None => {}
+                }
+            });
         })
         .detach();
     }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum Removal {
+    Session(String),
+    Workspace(String),
 }

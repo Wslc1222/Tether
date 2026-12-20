@@ -275,7 +275,7 @@ impl TetherWindow {
         let id = session.id.clone();
         let draft_id = draft.id.clone();
         self.expand_session_workspace(&session.workspace_id);
-        let mut images = self.draft_images.remove(&draft_id).unwrap_or_default();
+        let images = self.draft_images.remove(&draft_id).unwrap_or_default();
         self.drafts.remove(&draft_id);
         self.session_draft = None;
         self.open_overlays.retain(|key| {
@@ -287,22 +287,25 @@ impl TetherWindow {
         self.open_session_menu = None;
         self.state.select_created(session);
         self.draft_return_session = None;
-        let result = self
-            .state
-            .submit_prompt_with_images(&runtime, text, &mut images);
-        if matches!(result, Ok(true)) {
-            self.last_draft_options = Some(options);
-        }
         let input = self.draft(&id, window, cx);
-        input.update(cx, |input, cx| {
-            if result.is_err() {
-                input.set_value(text, window, cx);
+        input.update(cx, |input, cx| input.focus(window, cx));
+        if has_images {
+            self.draft_images.insert(id.clone(), images);
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+            self.last_draft_options = Some(options);
+            self.submit_draft_images(id, text.to_owned(), None, window, cx);
+        } else {
+            match self
+                .state
+                .submit_prompt_with_images(&runtime, text, &mut Vec::new())
+            {
+                Ok(true) => self.last_draft_options = Some(options),
+                Err(error) => {
+                    input.update(cx, |input, cx| input.set_value(text, window, cx));
+                    self.toast(ToastKind::Warning, format!("发送失败：{error}"), cx);
+                }
+                Ok(false) => {}
             }
-            input.focus(window, cx);
-        });
-        if let Err(error) = result {
-            self.draft_images.insert(id, images);
-            self.toast(ToastKind::Warning, format!("发送失败：{error}"), cx);
         }
         cx.notify();
     }

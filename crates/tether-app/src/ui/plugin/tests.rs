@@ -5,6 +5,7 @@ use super::{
     active_tab_index, initial_panel_open, selected_option, selection_payload, SelectChoice,
 };
 use crate::test_support::painted_bounds;
+use crate::ui::chat::timeline::{hover_minimap, painted_thumb};
 
 #[test]
 fn plugin_icon_resolves_bundled_rail_icons() {
@@ -2678,15 +2679,18 @@ for line in sys.stdin:
 
     // 群聊空态快捷 @ 只改声明值，不递增 revision。下一次输入应紧跟成员名。
     let mention = "@执行者 ";
-    let image = directory.path().join("mention.png");
     use base64::Engine as _;
-    fs::write(
-        &image,
-        base64::engine::general_purpose::STANDARD
-            .decode(TEST_PNG)
-            .unwrap(),
-    )
-    .unwrap();
+    let drafts = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let draft = drafts
+        .stage_draft_image(
+            &base64::engine::general_purpose::STANDARD
+                .decode(TEST_PNG)
+                .unwrap(),
+            "image/png",
+            Some("mention.png".into()),
+        )
+        .unwrap();
+    let image = draft.path.clone();
     handle
         .update(&mut visual, |view, window, cx| {
             editor.update(cx, |state, cx| state.focus(window, cx));
@@ -2698,11 +2702,7 @@ for line in sys.stdin:
                 .get_mut("key/draft")
                 .unwrap()
                 .attachments
-                .push(tether_core::ImageAttachment {
-                    path: image.clone(),
-                    name: Some("mention.png".into()),
-                    mime_type: "image/png".into(),
-                });
+                .push(draft);
             let root = Arc::make_mut(&mut card.snapshot)
                 .views
                 .get_mut(&PluginSlot::MainView)
@@ -4705,7 +4705,6 @@ fn plugin_drop_and_image_submission_use_the_declared_action_payloads(cx: &mut Te
         component::{ActiveTheme, Theme, ThemeMode},
         Keystroke, MouseUpEvent, PlatformInput,
     };
-    use tether_core::ImageAttachment;
 
     let directory = tempfile::tempdir().unwrap();
     let plugin = directory.path().join("interaction-test");
@@ -4730,21 +4729,23 @@ hide_host_header = true
     )
     .unwrap();
     let image_base64 = TEST_PNG;
-    let image = directory.path().join("test.png");
-    fs::write(&image, STANDARD.decode(image_base64).unwrap()).unwrap();
+    let drafts = TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap();
+    let stage = |png: &str, name: &str| {
+        drafts
+            .stage_draft_image(
+                &STANDARD.decode(png).unwrap(),
+                "image/png",
+                Some(name.into()),
+            )
+            .unwrap()
+    };
+    let draft = stage(image_base64, "test.png");
+    let image = draft.path.clone();
     let extra_images = [
         ("portrait.png", "iVBORw0KGgoAAAANSUhEUgAAAAYAAAAYCAIAAABWchv0AAAAE0lEQVR4nGMI6DiAhhhGhYaeEAA0vOWByCdiuAAAAABJRU5ErkJggg=="),
         ("landscape.png", "iVBORw0KGgoAAAANSUhEUgAAABgAAAAGCAIAAABWyclEAAAAFElEQVR4nGMI6DhAFcQwahD9DAIAIrLlgQRr1MwAAAAASUVORK5CYII="),
     ]
-    .map(|(name, png)| {
-        let path = directory.path().join(name);
-        fs::write(&path, STANDARD.decode(png).unwrap()).unwrap();
-        ImageAttachment {
-            path,
-            name: Some(name.into()),
-            mime_type: "image/png".into(),
-        }
-    });
+    .map(|(name,png)|stage(png,name));
     let content = json!({
         "kind":"column","grow":true,"children":[
             {"kind":"box","width":300,"children":[
@@ -4867,7 +4868,6 @@ for line in sys.stdin:
     let badge = text_at(&mut visual, "筛选标签");
     visual.simulate_click(badge, Default::default());
 
-    let path = image.clone();
     handle
         .update(&mut visual, |view, window, cx| {
             let widgets = view
@@ -4879,11 +4879,7 @@ for line in sys.stdin:
                 .unwrap();
             let field = widgets.textareas.get_mut("key/draft").unwrap();
             field.attachments.extend(extra_images);
-            field.attachments.push(ImageAttachment {
-                path,
-                name: Some("test.png".into()),
-                mime_type: "image/png".into(),
-            });
+            field.attachments.push(draft);
             field.state.update(cx, |state, cx| state.focus(window, cx));
             cx.notify();
         })
@@ -4953,7 +4949,37 @@ for line in sys.stdin:
             .bounds()
     });
     assert_eq!(send.size, size(px(24.), px(24.)));
-    visual.simulate_click(send.center(), Default::default());
+    // 不让事件循环先跑完后台编码，在采集快照和派发动作之间追加下一条图片。
+    visual.simulate_mouse_down(send.center(), MouseButton::Left, Default::default());
+    visual.update(|window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: send.center(),
+                modifiers: Default::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+    });
+    let later = stage(image_base64, "later.png");
+    let later_path = later.path.clone();
+    handle
+        .update(&mut visual, |view, _, cx| {
+            let field = view
+                .plugins
+                .widgets_mut(
+                    "interaction-test",
+                    super::Surface::Slot(PluginSlot::MainView),
+                )
+                .unwrap()
+                .textareas
+                .get_mut("key/draft")
+                .unwrap();
+            field.attachments.push(later);
+            cx.notify();
+        })
+        .unwrap();
 
     let action_log = plugin.join("actions.txt");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -5004,7 +5030,9 @@ for line in sys.stdin:
                 let widgets = &view.plugins.cards["interaction-test"].widgets
                     [&super::Surface::Slot(PluginSlot::MainView)];
                 let field = &widgets.textareas["key/draft"];
-                field.revision == Some(2) && field.attachments.is_empty()
+                field.revision == Some(2)
+                    && field.attachments.len() == 1
+                    && field.attachments[0].path == later_path
             })
             .unwrap();
         if cleared {
@@ -5014,6 +5042,46 @@ for line in sys.stdin:
         thread::sleep(Duration::from_millis(5));
     }
 
+    assert!(!image.exists() && later_path.exists());
+    // 模拟派发失败，原图可重试。追加另一张后主动重置应清空两张草稿。
+    let worker = handle
+        .update(&mut visual, |view, _, _| {
+            view.plugins.worker.take().unwrap()
+        })
+        .unwrap();
+    visual.simulate_click(send.center(), Default::default());
+    visual.run_until_parked();
+    let extra = stage(image_base64, "after-failure.png");
+    let extra_path = extra.path.clone();
+    handle
+        .update(&mut visual, |view, _, cx| {
+            view.plugins.worker = Some(worker);
+            assert!(view.toast.is_some());
+            let field = view
+                .plugins
+                .widgets_mut(
+                    "interaction-test",
+                    super::Surface::Slot(PluginSlot::MainView),
+                )
+                .unwrap()
+                .textareas
+                .get_mut("key/draft")
+                .unwrap();
+            assert!(field.submitted_images.is_empty() && later_path.exists());
+            field.attachments.push(extra);
+            cx.notify();
+        })
+        .unwrap();
+    draw(&mut visual);
+    let reset = text_at(&mut visual, "重置附件");
+    visual.simulate_click(reset, Default::default());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while later_path.exists() || extra_path.exists() {
+        visual.run_until_parked();
+        draw(&mut visual);
+        assert!(Instant::now() < deadline, "主动重置未释放草稿");
+        thread::sleep(Duration::from_millis(5));
+    }
     // 绕过会自动执行任务队列的测试输入方法，让重渲染先于图片编码回调。
     let surface = super::Surface::Slot(PluginSlot::MainView);
     for (via_button, revision) in [(false, 10), (true, 11)] {
@@ -5024,11 +5092,7 @@ for line in sys.stdin:
                     .widgets_mut("interaction-test", surface)
                     .unwrap();
                 let field = widgets.textareas.get_mut("key/draft").unwrap();
-                field.attachments.push(ImageAttachment {
-                    path: image.clone(),
-                    name: Some("test.png".into()),
-                    mime_type: "image/png".into(),
-                });
+                field.attachments.push(stage(image_base64, "test.png"));
                 field.state.update(cx, |state, cx| state.focus(window, cx));
                 cx.notify();
             })
@@ -5084,7 +5148,7 @@ for line in sys.stdin:
         visual.run_until_parked();
     }
 
-    // 同一插件进程收到第二次 reset 后，日志已包含任何更早派发的动作。
+    // 同一插件进程收到第三次 reset 后，日志已包含任何更早派发的动作。
     let reset = text_at(&mut visual, "重置附件");
     visual.simulate_click(reset, Default::default());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -5102,7 +5166,7 @@ for line in sys.stdin:
                 .all(|action| action["action_id"] == "reset"),
             "过期的带图动作已发出：{later_actions:?}"
         );
-        if later_actions.len() == 2 {
+        if later_actions.len() == 3 {
             break;
         }
         assert!(Instant::now() < deadline, "等待插件确认最后一次操作超时");
@@ -6467,7 +6531,7 @@ for line in sys.stdin:
     event = frame.get("event")
     if event == "host.init":
         actions = [{"kind":"button","label":label,"action_id":action}
-                   for action,label in [("append","追加"),("prepend","前插"),("a","话题 A"),("b","话题 B"),("add_missing","准备缺失目标"),("late","迟到的页面")]]
+                   for action,label in [("append","追加"),("prepend","前插"),("a","话题 A"),("b","话题 B"),("add_missing","准备缺失目标"),("late","迟到的页面"),("history","浏览历史")]]
         emit("ui.render", root={"kind":"column","grow":True,"children":[
             {"kind":"row","children":actions},
             {"kind":"text","key":"receipt","value":"时间线已就绪"},timeline
@@ -6475,8 +6539,9 @@ for line in sys.stdin:
     elif event == "ui.action":
         action = frame["params"]["action_id"]
         if action == "append":
-            timeline["items"].append(item("new"))
-            timeline["minimap"].append({"id":"new","preview":"新消息"})
+            key = "new-" + str(len(timeline["items"]))
+            timeline["items"].append(item(key))
+            timeline["minimap"].append({"id":key,"preview":"新消息"})
         elif action == "prepend":
             timeline["items"].insert(0,item("prepended"))
             timeline["minimap"].insert(1,{"id":"prepended","preview":"前插消息"})
@@ -6494,10 +6559,14 @@ for line in sys.stdin:
         elif action == "late":
             timeline["items"].insert(0,item("late"))
             timeline["minimap"][0]["loaded"] = True
+        elif action == "history":
+            timeline["stick_to_bottom"] = False
         shown = timeline if action != "b" else {
             "kind":"chat_timeline","key":"feed","anchor_key":"topic-b",
             "presentation":"terminal","terminal_session_id":"unknown",
             "items":[],"empty_state":{"kind":"text","value":"另一话题暂无消息"},
+            "minimap":[{"id":"past","preview":"话题 B 的历史","loaded":False,"on_jump_unloaded_action_id":"load"},
+                       {"id":"recent","preview":"最近","loaded":False}],
         }
         emit("ui.render_patch", key="feed", node=shown)
         emit("ui.render_patch", key="receipt", node={"kind":"text","key":"receipt","value":f"完成 {action}"})
@@ -6543,10 +6612,19 @@ for line in sys.stdin:
         source: Default::default(),
     });
     draw(&mut visual);
+    let wheel_offset = scroll.offset().y;
+    let track = visual.debug_bounds("timeline-scrollbar").unwrap();
+    visual.simulate_click(
+        point(track.center().x, track.top() + px(35.)),
+        Default::default(),
+    );
+    draw(&mut visual);
     let browsing = scroll.offset().y;
-    assert!(browsing > -scroll.max_offset().y);
+    assert!(browsing > wheel_offset);
     let click_action = |visual: &mut VisualTestContext, label: &str, action: &str| {
         let position = visual.update(|window, _| {
+            // 两次追加的回执相同，等待本次操作时不能命中旧帧的文字。
+            gpui_kit::base::test_support::begin_frame(window);
             snapshots(window)
                 .into_iter()
                 .find(|item| item.label() == Some(label) && item.visible())
@@ -6563,6 +6641,7 @@ for line in sys.stdin:
     assert_eq!(scroll.offset().y, browsing);
     click_action(&mut visual, "前插", "prepend");
     assert_eq!(scroll.offset().y, browsing - px(106.));
+    hover_minimap(&mut visual);
     click(&mut visual, "turn-minimap:0");
     wait_for_plugin_text(&mut visual, "完成 load");
     draw(&mut visual);
@@ -6575,6 +6654,7 @@ for line in sys.stdin:
             .bounds()
     });
     assert!((older.top() - bounds.top()).abs() < px(24.));
+    hover_minimap(&mut visual);
     assert!(visual.debug_bounds("turn-minimap-active").is_some());
     click(&mut visual, "turn-minimap:4");
     draw(&mut visual);
@@ -6584,18 +6664,30 @@ for line in sys.stdin:
     click_action(&mut visual, "话题 B", "b");
     wait_for_plugin_text(&mut visual, "另一话题暂无消息");
     assert_eq!(handle_for(&mut visual, "topic-b").offset().y, px(0.));
+    assert!(painted_thumb(&mut visual).is_none());
     assert!(visual.debug_bounds("turn-minimap").is_none());
     assert!(visual.update(|window, _| texts(window)
         .into_iter()
         .any(|item| item.visible() && item.text() == "当前显示结构化时间线")));
+    assert!(visual.debug_bounds("turn-minimap-preview").is_none());
+    hover_minimap(&mut visual);
+    let past = visual.debug_bounds("turn-minimap:0").unwrap();
+    visual.simulate_mouse_move(past.center(), None, Default::default());
+    draw(&mut visual);
+    assert!(visual.update(|window, _| texts(window)
+        .iter()
+        .any(|t| t.visible() && t.text().contains("话题 B 的历史"))));
     click_action(&mut visual, "话题 A", "a");
+    assert!(visual.debug_bounds("turn-minimap-preview").is_none());
     assert_eq!(scroll.offset().y, reading);
     click_action(&mut visual, "准备缺失目标", "add_missing");
+    hover_minimap(&mut visual);
     click(&mut visual, "turn-minimap:0");
     wait_for_plugin_text(&mut visual, "完成 missing");
     draw(&mut visual);
     assert_eq!(scroll.offset().y, reading);
     assert!(reading > -scroll.max_offset().y);
+    hover_minimap(&mut visual);
     click(&mut visual, "turn-minimap:0");
     wait_for_plugin_text(&mut visual, "完成 unchanged");
     draw(&mut visual);
@@ -6603,6 +6695,24 @@ for line in sys.stdin:
     click_action(&mut visual, "迟到的页面", "late");
     assert_eq!(scroll.offset().y, reading - px(106.));
     assert!(scroll.offset().y > -scroll.max_offset().y);
+    click_action(&mut visual, "浏览历史", "history");
+    let thumb = painted_thumb(&mut visual).unwrap();
+    visual.simulate_mouse_down(
+        thumb.center(),
+        gpui_kit::MouseButton::Left,
+        Default::default(),
+    );
+    visual.simulate_mouse_up(
+        bounds.bottom_right(),
+        gpui_kit::MouseButton::Left,
+        Default::default(),
+    );
+    draw(&mut visual);
+    let page_bottom = scroll.offset().y;
+    assert_eq!(page_bottom, -scroll.max_offset().y);
+    click_action(&mut visual, "追加", "append");
+    assert_eq!(scroll.offset().y, page_bottom);
+    assert!(page_bottom > -scroll.max_offset().y);
 }
 
 #[gpui_kit::test]
@@ -6653,6 +6763,7 @@ for i in range(1, 34):
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     wait_for_plugin_text(&mut visual, "A-33");
     for wanted in ["A-23", "A-13"] {
+        hover_minimap(&mut visual);
         click(&mut visual, "turn-minimap:0");
         wait_for_plugin_text(&mut visual, wanted);
         draw(&mut visual);
@@ -8490,4 +8601,272 @@ for line in sys.stdin:
             );
         })
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn session_notification_routing_and_click_fallback(cx: &mut TestAppContext) {
+    use crate::notifications::{
+        NotificationAction, NotificationManager, NotificationTarget, PluginNotification,
+    };
+    use tether_core::{
+        PendingApproval, PendingUserQuestion, RuntimeEvent, SessionEvent, SessionEventKind,
+        SessionOrigin,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    runtime.register_runner(Arc::new(SettingsRunner));
+    let workspace = runtime.add_workspace(&root, AccessMode::ReadOnly).unwrap();
+    let [current, background] = ["当前", "后台"].map(|title| {
+        runtime
+            .create_session(
+                &workspace.id,
+                "settings-runner",
+                SessionOrigin::Local,
+                title,
+                None,
+                None,
+            )
+            .unwrap()
+            .id
+    });
+    for id in ["zulu", "alpha"] {
+        let path = root.join(id);
+        fs::create_dir(&path).unwrap();
+        fs::write(
+            path.join("plugin.toml"),
+            format!(
+                r#"
+protocol_version=3
+id="{id}"
+name="{id}"
+version="1"
+entry="python3 main.py"
+[entries]
+session_notifications=true
+"#
+            ),
+        )
+        .unwrap();
+        fs::write(path.join("main.py"),r#"
+import json,sys
+for line in sys.stdin:
+    frame=json.loads(line)
+    if frame.get("event")=="host.init":
+        item=dict(session_id="SESSION_ID",action_id="open",payload=[1],subtitle="项目群")
+        print(json.dumps(dict(event="ui.set_session_notifications",params=dict(items=[item]))),flush=True)
+    elif frame.get("event")=="ui.action":
+        with open("received","a") as log: print(json.dumps(frame["params"]),file=log)
+    elif frame.get("event")=="host.shutdown": break
+"#.replace("SESSION_ID",&background)).unwrap();
+    }
+    let (release, gate) = std::sync::mpsc::channel();
+    let received = root.join("alpha/received");
+    cx.executor().allow_parking();
+    let startup = PluginWorker::start(runtime.clone(), None, move |runtime, bridge| {
+        gate.recv_timeout(Duration::from_secs(10)).unwrap();
+        Ok(PluginHost::discover_in_with_settings_and_bridge(
+            runtime,
+            [&root],
+            PluginSettingsStore::new(
+                root.join("settings.json"),
+                Arc::new(MemorySecretStore::default()),
+            ),
+            bridge,
+        ))
+    });
+    let callback = PluginNotification {
+        plugin_id: "alpha".into(),
+        action_id: "open".into(),
+        payload: json!([1]),
+        fallback_session_id: Some(background.clone()),
+    };
+    let (manager, notifications) = NotificationManager::capturing_for_test();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.notifications = manager;
+        view.select_session(&current, window, cx);
+        view.attach_plugins(startup, window, cx);
+        view.open_notification(NotificationAction::Plugin(callback.clone()), window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.run_until_parked();
+    handle
+        .update(&mut visual, |view, _, _| {
+            assert_eq!(view.plugins.scan, 0);
+            assert_eq!(view.state.active().unwrap().session.id, current);
+        })
+        .unwrap();
+    release.send(()).unwrap();
+    let wait = |visual: &mut VisualTestContext, predicate: &dyn Fn(&TetherWindow) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            visual.run_until_parked();
+            if handle.update(visual, |view, _, _| predicate(view)).unwrap() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "等待通知处理超时");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&mut visual, &|view| {
+        view.plugins.cards.len() == 2
+            && view
+                .plugins
+                .cards
+                .values()
+                .all(|c| c.snapshot.session_notifications.contains_key(&background))
+            && fs::read_to_string(&received).is_ok_and(|s| s.ends_with('\n'))
+    });
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(&received).unwrap()).unwrap(),
+        json!({"source":"notification","slot":null,"payload":[1],"action_id":"open"})
+    );
+
+    let appended = |id: &str, kind| {
+        RuntimeEvent::SessionEventAppended(SessionEvent {
+            id: id.into(),
+            session_id: background.clone(),
+            timestamp_ms: 0,
+            request_id: None,
+            kind,
+        })
+    };
+    handle
+        .update(&mut visual, |view, window, cx| {
+            assert_eq!(view.state.active().unwrap().session.id, current);
+            view.sync_events(
+                [
+                    appended(
+                        "done",
+                        SessionEventKind::Completed {
+                            summary: "完成".into(),
+                            changed_files: vec![],
+                        },
+                    ),
+                    appended(
+                        "failed",
+                        SessionEventKind::Failed {
+                            message: "失败".into(),
+                        },
+                    ),
+                    RuntimeEvent::QuestionUpdated {
+                        session_id: background.clone(),
+                        question: Some(PendingUserQuestion {
+                            session_id: background.clone(),
+                            request_id: "turn".into(),
+                            question_id: "q".into(),
+                            message: Some("问题".into()),
+                            questions: vec![],
+                        }),
+                    },
+                    RuntimeEvent::ApprovalUpdated {
+                        session_id: background.clone(),
+                        approval: Some(PendingApproval {
+                            session_id: background.clone(),
+                            request_id: "turn".into(),
+                            approval_id: "a".into(),
+                            title: "确认".into(),
+                            detail: None,
+                            options: vec![],
+                        }),
+                    },
+                ]
+                .into_iter(),
+                window,
+                cx,
+            );
+            for status in ["已完成", "执行失败", "等待回答", "等待确认"] {
+                let note = notifications.try_recv().unwrap();
+                assert!(note.title.ends_with(status));
+                assert_eq!(note.subtitle.as_deref(), Some("项目群"));
+                assert_eq!(note.target, NotificationTarget::Plugin(callback.clone()));
+            }
+            for (enabled, winner) in [(false, "zulu"), (true, "alpha")] {
+                Arc::make_mut(&mut view.plugins.cards.get_mut("alpha").unwrap().snapshot).enabled =
+                    enabled;
+                view.sync_events(
+                    std::iter::once(appended(
+                        winner,
+                        SessionEventKind::Failed {
+                            message: "失败".into(),
+                        },
+                    )),
+                    window,
+                    cx,
+                );
+                let NotificationTarget::Plugin(target) = notifications.try_recv().unwrap().target
+                else {
+                    panic!()
+                };
+                assert_eq!(target.plugin_id, winner);
+            }
+        })
+        .unwrap();
+    for params in [
+        json!({"title":"无动作"}),
+        json!({"title":"空白动作","action_id":"  "}),
+        json!({"title":"普通通知","action_id":" read "}),
+    ] {
+        let mut reply = plugin_call(handle, &mut visual, "alpha", "app.notify", params);
+        assert_eq!(reply.try_recv().unwrap().unwrap(), json!({}));
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            notifications.try_recv().unwrap().target,
+            NotificationTarget::None
+        );
+    }
+    let NotificationTarget::Plugin(ordinary) = notifications.try_recv().unwrap().target else {
+        panic!()
+    };
+    assert_eq!(ordinary.action_id, " read ");
+    assert_eq!(ordinary.fallback_session_id, None);
+    handle
+        .update(&mut visual, |view, window, cx| {
+            Arc::make_mut(&mut view.plugins.cards.get_mut("alpha").unwrap().snapshot)
+                .manifest
+                .entries
+                .session_notifications = false;
+            view.open_notification(NotificationAction::Plugin(ordinary), window, cx);
+        })
+        .unwrap();
+    wait(&mut visual, &|_| {
+        fs::read_to_string(&received)
+            .unwrap()
+            .contains(r#"" read ""#)
+    });
+    for reason in ["disabled", "crashed", "undeclared", "dispatch"] {
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_session(&current, window, cx);
+                let mut target = callback.clone();
+                let mut card = view.plugins.cards.remove("alpha").unwrap();
+                let snapshot = Arc::make_mut(&mut card.snapshot);
+                snapshot.enabled = reason != "disabled";
+                snapshot.state = if reason == "crashed" {
+                    PluginState::Crashed {
+                        message: "退出".into(),
+                    }
+                } else {
+                    PluginState::Running
+                };
+                snapshot.manifest.entries.session_notifications = reason != "undeclared";
+                if reason == "dispatch" {
+                    // 目录仍有记录，但后台并不存在这个插件，强制走异步派发失败分支。
+                    target.plugin_id = "removed".into();
+                }
+                view.plugins.cards.insert(target.plugin_id.clone(), card);
+                view.open_notification(NotificationAction::Plugin(target), window, cx);
+            })
+            .unwrap();
+        wait(&mut visual, &|view| {
+            view.state.active().unwrap().session.id == background
+        });
+    }
 }

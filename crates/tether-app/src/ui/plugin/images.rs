@@ -4,15 +4,16 @@ use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tether_plugins::ui::{ImageRadius, PromptImage};
 
 use super::{
-    attachments, icon_button, radius_px, AppIcon, AttachmentSource, Context, Div, EntityId,
-    ImageAttachment, Palette, PluginInputKind, PluginRenderer, PluginTextarea, Surface,
-    TetherWindow, ToastKind, UiNode, Value, Window, RADIUS_CONTROL,
+    attachments, icon_button, radius_px, AppIcon, AttachmentSource, Context, Div, DraftImage,
+    EntityId, Palette, PluginInputKind, PluginRenderer, PluginTextarea, Surface, TetherWindow,
+    ToastKind, UiNode, Value, Window, RADIUS_CONTROL,
 };
 use gpui_kit::{
     base::h_flex,
@@ -171,7 +172,7 @@ impl TextareaTarget {
 pub(super) struct TextareaSubmission {
     target: TextareaTarget,
     key: Option<String>,
-    images: Vec<ImageAttachment>,
+    images: Vec<DraftImage>,
 }
 
 impl TextareaSubmission {
@@ -191,7 +192,7 @@ impl TextareaSubmission {
 }
 
 pub(super) fn textarea_thumbnails(
-    images: &[ImageAttachment],
+    images: &[DraftImage],
     target: TextareaTarget,
     palette: Palette,
     cx: &Context<TetherWindow>,
@@ -304,7 +305,13 @@ impl TetherWindow {
             self.toast(ToastKind::Warning, "每条消息最多添加 6 张图片", cx);
             return;
         }
-        let save = cx.background_spawn(async move { attachments::save_images(sources, remaining) });
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let save =
+            cx.background_spawn(
+                async move { attachments::save_images(&runtime, sources, remaining) },
+            );
         cx.spawn_in(window, async move |view, cx| {
             let (mut images, mut warning) = save.await;
             let _ = view.update_in(cx, |view, _, cx| {
@@ -322,9 +329,6 @@ impl TetherWindow {
                     cx.notify();
                 }
             });
-            for image in images {
-                let _ = std::fs::remove_file(image.path);
-            }
         })
         .detach();
     }
@@ -346,7 +350,14 @@ impl TetherWindow {
         }
         let (targets, images): (Vec<_>, Vec<_>) = textareas
             .into_iter()
-            .map(|textarea| (textarea.target, (textarea.key, textarea.images)))
+            .map(|textarea| {
+                let batch = textarea
+                    .images
+                    .iter()
+                    .map(Arc::downgrade)
+                    .collect::<Rc<[_]>>();
+                ((textarea.target, batch), (textarea.key, textarea.images))
+            })
             .unzip();
         let encode = cx.background_spawn(async move {
             let mut input_images = Map::new();
@@ -358,10 +369,10 @@ impl TetherWindow {
                     .into_iter()
                     .map(|image| {
                         Ok(PromptImage {
-                            media_type: image.mime_type,
+                            media_type: image.mime_type.clone(),
                             data_base64: STANDARD.encode(std::fs::read(&image.path)?),
-                            filename: image.name,
-                            path: Some(image.path),
+                            filename: image.name.clone(),
+                            path: Some(image.path.clone()),
                             width: None,
                             height: None,
                         })
@@ -382,12 +393,39 @@ impl TetherWindow {
         cx.spawn_in(window, async move |view, cx| {
             let result = encode.await;
             let _ = view.update_in(cx, |view, _, cx| {
-                if targets.iter().any(|target| target.field(view).is_none()) {
+                if targets
+                    .iter()
+                    .any(|(target, _)| target.field(view).is_none())
+                {
                     return;
                 }
                 match result {
                     Ok(payload) => {
-                        view.plugin_action(&plugin, &action, payload, slot.origin(), |_| {}, cx);
+                        // 回显可能先于派发结果抵达。按批次身份撤销，避免旧失败回调清掉新提交。
+                        for (target, batch) in &targets {
+                            if let Some(field) = target.field(view) {
+                                field.submitted_images = batch.clone();
+                            }
+                        }
+                        view.plugin_action_with_result(
+                            &plugin,
+                            &action,
+                            payload,
+                            slot.origin(),
+                            move |view, sent| {
+                                if sent {
+                                    return;
+                                }
+                                for (target, batch) in targets {
+                                    if let Some(field) = target.field(view) {
+                                        if Rc::ptr_eq(&field.submitted_images, &batch) {
+                                            field.submitted_images = Rc::default();
+                                        }
+                                    }
+                                }
+                            },
+                            cx,
+                        );
                     }
                     Err(error) => {
                         view.toast(ToastKind::Warning, format!("无法读取附件：{error}"), cx)

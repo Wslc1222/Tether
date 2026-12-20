@@ -3,16 +3,11 @@ use crate::{rpc::RpcError, ui::PromptImage};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-};
-use tempfile::NamedTempFile;
+use std::path::{Path, PathBuf};
 use tether_core::{
-    AccessMode, ApprovalDecision, FollowUpMode, ImageAttachment, PermissionMode, SessionOrigin,
-    SessionUpdate, StoreError, TetherRuntime, TitleGenerationRequest, UserQuestionAnswer,
-    UserQuestionResponse,
+    AccessMode, ApprovalDecision, FollowUpMode, FollowUpOutcome, PermissionMode, PromptImageSource,
+    SessionOrigin, SessionUpdate, StoreError, TetherRuntime, TitleGenerationRequest,
+    UserQuestionAnswer, UserQuestionResponse,
 };
 
 fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
@@ -54,70 +49,41 @@ fn runtime_err(error: tether_core::RuntimeError) -> RpcError {
     RpcError::new(code, error.to_string())
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PromptAttachment {
-    Inline(PromptImage),
-    File(ImageAttachment),
-}
-
-fn prepare_prompt_images(
-    images: Vec<PromptAttachment>,
-    directory: &Path,
-) -> Result<(Vec<ImageAttachment>, Vec<NamedTempFile>), RpcError> {
-    let mut files = Vec::new();
-    let images = images
+fn prepare_prompt_images(images: Vec<Value>) -> Result<Vec<PromptImageSource>, RpcError> {
+    images
         .into_iter()
-        .map(|image| {
-            let image = match image {
-                PromptAttachment::File(file) => return Ok(file),
-                PromptAttachment::Inline(image) => image,
-            };
-            let path = if let Some(path) = image.path.filter(|path| path.is_file()) {
-                path
-            } else {
-                let extension = match image.media_type.as_str() {
-                    "image/png" => ".png",
-                    "image/jpeg" => ".jpg",
-                    "image/webp" => ".webp",
-                    "image/gif" => ".gif",
-                    _ => return Err(RpcError::invalid_params("不支持的图片 media_type")),
-                };
-                let bytes = STANDARD
-                    .decode(image.data_base64)
-                    .map_err(|_| RpcError::invalid_params("图片 data_base64 无效"))?;
-                if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
-                    return Err(RpcError::invalid_params(
-                        "图片大小必须在 1 字节至 20 MiB 之间",
-                    ));
-                }
-                let mut file = fs::create_dir_all(directory)
-                    .and_then(|_| {
-                        tempfile::Builder::new()
-                            .suffix(extension)
-                            .tempfile_in(directory)
-                    })
-                    .map_err(|error| RpcError::internal(error.to_string()))?;
-                file.write_all(&bytes)
-                    .map_err(|error| RpcError::internal(error.to_string()))?;
-                let path = file.path().to_owned();
-                files.push(file);
-                path
-            };
-            Ok(ImageAttachment {
-                path,
+        .map(|value| {
+            if value.get("data_base64").is_none() {
+                return Ok(PromptImageSource::Borrowed(parse(value)?));
+            }
+            let image: PromptImage = parse(value)?;
+            if !matches!(
+                image.media_type.as_str(),
+                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+            ) {
+                return Err(RpcError::invalid_params("不支持的图片 media_type"));
+            }
+            let bytes = STANDARD
+                .decode(image.data_base64)
+                .map_err(|_| RpcError::invalid_params("图片 data_base64 无效"))?;
+            if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
+                return Err(RpcError::invalid_params(
+                    "图片大小必须在 1 字节至 20 MiB 之间",
+                ));
+            }
+            Ok(PromptImageSource::Inline {
+                bytes,
                 mime_type: image.media_type,
                 name: image.filename,
             })
         })
-        .collect::<Result<Vec<_>, RpcError>>()?;
-    Ok((images, files))
+        .collect()
 }
 
 pub(crate) fn dispatch_core(
     runtime: &TetherRuntime,
     plugin_id: &str,
-    data_dir: &Path,
+    _data_dir: &Path,
     method: &str,
     params: Value,
 ) -> Result<Value, RpcError> {
@@ -425,70 +391,68 @@ pub(crate) fn dispatch_core(
         "core.all_session_usages" => to_value(runtime.all_session_usages()),
 
         // ---- 会话驱动与队列 ----
-        "core.send_prompt" => {
+        "core.scan_orphan_attachments" => {
             #[derive(Deserialize)]
-            struct Params {
-                session_id: String,
-                prompt: String,
-                #[serde(default)]
-                sender: Option<String>,
-                #[serde(default)]
-                images: Vec<PromptAttachment>,
-                thinking_level: Option<String>,
-                service_tier: Option<String>,
+            #[serde(deny_unknown_fields)]
+            struct Scan {}
+            // serde 的空结构体也接受空序列，协议这里只允许对象。
+            if !params.is_object() {
+                return Err(RpcError::invalid_params("扫描参数必须为空对象"));
             }
-            let p: Params = parse(params)?;
-            let sender = p.sender.unwrap_or_else(|| format!("plugin:{plugin_id}"));
-            let (images, mut files) =
-                prepare_prompt_images(p.images, &data_dir.join("prompt-attachments"))?;
-            let request_id = runtime
-                .send_prompt_with_options(
-                    &p.session_id,
-                    sender,
-                    p.prompt,
-                    images,
-                    p.thinking_level,
-                    p.service_tier,
-                )
-                .map_err(runtime_err)?;
-            for file in &mut files {
-                file.disable_cleanup(true);
-            }
-            Ok(json!({ "request_id": request_id }))
+            let _: Scan = parse(params)?;
+            to_value(
+                runtime
+                    .scan_orphan_attachments()
+                    .map_err(|e| runtime_err(e.into()))?,
+            )
         }
-        "core.submit_follow_up" => {
+        "core.cleanup_orphan_attachments" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Cleanup {
+                token: String,
+            }
+            let p: Cleanup = parse(params)?;
+            to_value(
+                runtime
+                    .cleanup_orphan_attachments(&p.token)
+                    .map_err(|e| runtime_err(e.into()))?,
+            )
+        }
+        "core.send_prompt" | "core.submit_follow_up" => {
             #[derive(Deserialize)]
             struct Params {
                 session_id: String,
                 prompt: String,
-                #[serde(default)]
                 sender: Option<String>,
                 #[serde(default)]
-                images: Vec<PromptAttachment>,
+                images: Vec<Value>,
                 #[serde(default)]
                 mode: FollowUpMode,
                 thinking_level: Option<String>,
                 service_tier: Option<String>,
             }
             let p: Params = parse(params)?;
-            let sender = p.sender.unwrap_or_else(|| format!("plugin:{plugin_id}"));
-            let (images, mut files) =
-                prepare_prompt_images(p.images, &data_dir.join("prompt-attachments"))?;
+            let mode = (method == "core.submit_follow_up").then_some(p.mode);
             let outcome = runtime
-                .submit_follow_up_with_options(
+                .submit_image_sources(
                     &p.session_id,
-                    sender,
+                    p.sender.unwrap_or_else(|| format!("plugin:{plugin_id}")),
                     p.prompt,
-                    images,
-                    p.mode,
+                    prepare_prompt_images(p.images)?,
+                    mode,
                     p.thinking_level,
                     p.service_tier,
                 )
                 .map_err(runtime_err)?;
-            for file in &mut files {
-                file.disable_cleanup(true);
+            if mode.is_none() {
+                let FollowUpOutcome::Started { request_id } = outcome else {
+                    unreachable!()
+                };
+                Ok(json!({"request_id": request_id}))
+            } else {
+                to_value(outcome)
             }
-            to_value(outcome)
         }
         "core.list_queue" => {
             #[derive(Deserialize)]
@@ -851,25 +815,44 @@ mod tests {
     }
 
     #[test]
-    fn prompt_images_reuse_paths_and_stage_inline_bytes_until_the_rpc_succeeds() {
-        use super::{parse, prepare_prompt_images};
+    fn prompt_images_ignore_inline_paths_and_borrow_legacy_files() {
+        use super::{prepare_prompt_images, PromptImageSource};
+        let images = prepare_prompt_images(vec![
+            json!({"path":"/shared.png","mime_type":"image/png"}),
+            json!({"path":"/shared.png","media_type":"image/png","data_base64":"aW5saW5l"}),
+        ])
+        .unwrap();
+        assert!(
+            matches!(&images[0], PromptImageSource::Borrowed(i) if i.path.to_str()==Some("/shared.png"))
+        );
+        assert!(matches!(&images[1], PromptImageSource::Inline{bytes,..} if bytes==b"inline"));
+        assert!(prepare_prompt_images(vec![
+            json!({"path":"/x","mime_type":"image/png","data_base64":null})
+        ])
+        .is_err());
+    }
 
-        let directory = tempfile::tempdir().unwrap();
-        let kept = directory.path().join("existing.png");
-        std::fs::write(&kept, b"existing").unwrap();
-        let images = parse(json!([
-            {"path":kept, "mime_type":"image/png", "name":"旧格式"},
-            {"path":kept, "media_type":"image/png", "data_base64":"ZXhpc3Rpbmc=", "filename":"现有附件"},
-            {"media_type":"image/png", "data_base64":"aW5saW5l", "filename":"新附件"}
-        ])).unwrap();
-        let (attachments, files) = prepare_prompt_images(images, directory.path()).unwrap();
-        assert_eq!(attachments[0].path, kept);
-        assert_eq!(attachments[1].path, kept);
-        assert_eq!(attachments[2].name.as_deref(), Some("新附件"));
-        assert_eq!(std::fs::read(&attachments[2].path).unwrap(), b"inline");
-        drop(files);
-        assert!(!attachments[2].path.exists());
-        assert!(kept.exists());
+    #[test]
+    fn cleanup_rpc_requires_a_current_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            TetherRuntime::new(SqliteStore::open_in_memory_with_attachments(dir.path()).unwrap())
+                .unwrap();
+        let call = |method, params| dispatch_core(&runtime, "test", dir.path(), method, params);
+        let file = dir.path().join("7aa17d80-67c7-4baf-8479-5916f9a95513.png");
+        std::fs::write(&file, b"image").unwrap();
+        let scan = call("core.scan_orphan_attachments", json!({})).unwrap();
+        assert_eq!(scan["bytes"], 5);
+        assert!(call("core.scan_orphan_attachments", json!([])).is_err());
+        let err = call("core.scan_orphan_attachments", json!({"path":"/tmp"})).unwrap_err();
+        assert_eq!(err.code, "invalid_params");
+        assert!(call("core.cleanup_orphan_attachments", json!({"token":"forged"})).is_err());
+        assert!(file.exists());
+        let params = json!({"token":scan["token"]});
+        let result = call("core.cleanup_orphan_attachments", params.clone()).unwrap();
+        assert_eq!(result["count"], 1);
+        assert!(!file.exists());
+        assert!(call("core.cleanup_orphan_attachments", params).is_err());
     }
 
     #[test]

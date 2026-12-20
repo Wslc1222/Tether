@@ -344,6 +344,8 @@ pub struct PluginEntries {
     #[serde(default)]
     pub session_tags: bool,
     #[serde(default)]
+    pub session_notifications: bool,
+    #[serde(default)]
     pub turn_annotations: bool,
     #[serde(default)]
     pub header_actions: Vec<HeaderActionSpec>,
@@ -847,6 +849,13 @@ pub(crate) fn read_manifest(
         }
     }
 
+    if manifest.entries.session_notifications
+        && (manifest.entry.is_none() || manifest.activation != ActivationMode::Startup)
+    {
+        return Err(ManifestError::Invalid(
+            "entries.session_notifications 需要声明 entry 并使用 startup 激活模式",
+        ));
+    }
     if manifest.remote_surface && manifest.entry.is_none() {
         return Err(ManifestError::Invalid("remote_surface 需要声明 entry"));
     }

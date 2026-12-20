@@ -1,5 +1,5 @@
 use crate::ui::chat::message::collapsed_prompt_excerpt;
-use crate::ui::chat::timeline::active_turn_index;
+use crate::ui::chat::timeline::{active_turn_index, hover_minimap, painted_thumb};
 use std::{
     collections::HashSet,
     sync::{mpsc, Arc},
@@ -224,11 +224,9 @@ fn running_composer_supports_default_and_alternate_actions_and_removes_queue_ite
             view.follow_up_mode = FollowUpMode::Queue;
             view.draft_images.insert(
                 id.clone(),
-                vec![ImageAttachment {
-                    path,
-                    mime_type: "image/png".into(),
-                    name: None,
-                }],
+                vec![runtime
+                    .stage_draft_image(&std::fs::read(path).unwrap(), "image/png", None)
+                    .unwrap()],
             );
             cx.notify();
         })
@@ -2864,6 +2862,7 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
         draw(visual);
     };
     let assert_active = |visual: &mut VisualTestContext, selector| {
+        hover_minimap(visual);
         let active = visual.debug_bounds("turn-minimap-active").unwrap();
         let center = visual.debug_bounds(selector).unwrap().center();
         assert!((active.center().x - center.x).abs() <= px(0.5));
@@ -2873,9 +2872,13 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
     draw(&mut visual);
     assert!(visual.debug_bounds("turn-minimap").is_none());
     select("one", &mut visual);
+    assert!(painted_thumb(&mut visual).is_none());
     assert!(visual.debug_bounds("turn-minimap").is_none());
     select("many", &mut visual);
     draw(&mut visual);
+    assert!(visual.debug_bounds("turn-minimap").is_none());
+    assert!(painted_thumb(&mut visual).is_some());
+    hover_minimap(&mut visual);
     for index in 0..7 {
         let selector = format!("turn-minimap:{index}").leak();
         assert!(visual.debug_bounds(selector).is_some());
@@ -2898,7 +2901,7 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
     let first_prompt = visual.debug_bounds("turn-prompt:many-0-prompt").unwrap();
     let first_group = visual.debug_bounds("process-group:many-0-thought").unwrap();
     assert!(first_group.top() >= first_prompt.bottom());
-    assert!(first_prompt.left() > rail.right());
+    assert!(first_prompt.right() < rail.left());
     assert!(rail.bottom() < composer.top());
     assert!((first_prompt.top() - timeline.top()).abs() <= px(1.));
     handle
@@ -2936,6 +2939,7 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
 
     select("overflow", &mut visual);
     draw(&mut visual);
+    hover_minimap(&mut visual);
     let rail = visual.debug_bounds("turn-minimap").unwrap();
     let latest = visual.debug_bounds("turn-minimap:21").unwrap();
     assert!(rail.contains(&latest.center()));
@@ -2975,6 +2979,136 @@ fn minimap_jumps_across_history_and_tracks_timeline_scroll(cx: &mut TestAppConte
         .unwrap();
     draw(&mut visual);
     assert!(visual.debug_bounds("turn-minimap").is_none());
+}
+
+#[gpui_kit::test]
+fn minimap_shares_the_edge_with_dragging_and_keyboard_navigation(cx: &mut TestAppContext) {
+    let runtime = minimap_test_runtime(MINIMAP_TEST_SESSIONS);
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.select_session("overflow", window, cx);
+        view
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw = |v: &mut VisualTestContext| {
+        for _ in 0..3 {
+            v.update(|w, cx| {
+                gpui_kit::base::test_support::begin_frame(w);
+                w.draw(cx).clear(cx)
+            });
+        }
+    };
+    draw(&mut visual);
+    let scroll = handle
+        .read_with(&visual, |view, _| {
+            view.session_viewports["overflow"].timeline_scroll.clone()
+        })
+        .unwrap();
+    let timeline = visual.debug_bounds("timeline").unwrap();
+    let thumb = painted_thumb(&mut visual).unwrap();
+    assert!(thumb.size.height < timeline.size.height);
+    let hover = |v: &mut VisualTestContext, pos| {
+        v.simulate_mouse_move(pos, None, Default::default());
+        draw(v);
+    };
+    hover(&mut visual, thumb.center());
+    let rail = visual.debug_bounds("turn-minimap").unwrap();
+    assert!(rail.right() < thumb.left());
+    let pointer = rail.center();
+    hover(&mut visual, pointer);
+    let preview = |v: &mut VisualTestContext| {
+        let card = v.debug_bounds("turn-minimap-preview").unwrap();
+        assert!(card.right() < rail.left() && card.left() >= timeline.left());
+        assert!((card.center().y - pointer.y).abs() <= px(12.));
+        v.update(|window, _| {
+            texts(window)
+                .into_iter()
+                .rfind(|t| {
+                    t.visible() && card.contains(&t.bounds().center()) && t.text().contains("轮 ·")
+                })
+                .unwrap()
+                .text()
+                .to_owned()
+        })
+    };
+    let before = preview(&mut visual);
+    visual.simulate_event(ScrollEvent {
+        position: pointer,
+        delta: ScrollDelta::Pixels(point(px(0.), px(86.))),
+        modifiers: Default::default(),
+        touch_phase: TouchPhase::Moved,
+        source: Default::default(),
+    });
+    draw(&mut visual);
+    assert_ne!(preview(&mut visual), before);
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+    hover(&mut visual, thumb.center());
+    assert!(visual.debug_bounds("turn-minimap").is_some());
+    assert!(visual.debug_bounds("turn-minimap-preview").is_none());
+    hover(&mut visual, timeline.center());
+    assert!(visual.debug_bounds("turn-minimap").is_none());
+    hover(&mut visual, pointer);
+    assert!(visual.debug_bounds("turn-minimap-preview").is_some());
+    visual.simulate_mouse_down(thumb.center(), MouseButton::Left, Default::default());
+    draw(&mut visual);
+    assert!(visual.debug_bounds("turn-minimap").is_none());
+    assert!(visual.debug_bounds("turn-minimap-preview").is_none());
+    visual.simulate_mouse_move(pointer, Some(MouseButton::Left), Default::default());
+    draw(&mut visual);
+    assert!(visual.debug_bounds("turn-minimap").is_none());
+    visual.simulate_mouse_up(timeline.center(), MouseButton::Left, Default::default());
+    draw(&mut visual);
+    assert!(scroll.offset().y < px(0.) && scroll.offset().y > -scroll.max_offset().y);
+    hover(&mut visual, thumb.center());
+    assert!(visual.debug_bounds("turn-minimap").is_some());
+    visual.simulate_click(
+        point(thumb.center().x, timeline.bottom() - px(2.)),
+        Default::default(),
+    );
+    draw(&mut visual);
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+    hover(&mut visual, timeline.center());
+    handle
+        .update(&mut visual, |view, window, cx| {
+            view.timeline_focus.focus(window, cx)
+        })
+        .unwrap();
+    for _ in 0..32 {
+        visual.update(|window, cx| window.focus_next(cx));
+        draw(&mut visual);
+        if visual.debug_bounds("turn-minimap").is_some() {
+            break;
+        }
+    }
+    assert!(visual.debug_bounds("turn-minimap").is_some());
+    for key in ["enter", "up", "enter"] {
+        visual.simulate_keystrokes(key);
+        visual.simulate_event(gpui_kit::KeyUpEvent {
+            keystroke: gpui_kit::Keystroke::parse(key).unwrap(),
+        });
+        draw(&mut visual);
+        assert!(
+            visual.debug_bounds("turn-minimap-preview").is_some(),
+            "{key}"
+        );
+    }
+    let active = visual.debug_bounds("turn-minimap-active").unwrap();
+    assert!(visual
+        .debug_bounds("turn-minimap:20")
+        .unwrap()
+        .contains(&active.center()));
+    visual.simulate_keystrokes("escape");
+    draw(&mut visual);
+    assert!(visual.debug_bounds("turn-minimap").is_none());
+    assert!(handle
+        .update(&mut visual, |view, window, _| view
+            .timeline_focus
+            .is_focused(window))
+        .unwrap());
 }
 
 #[gpui_kit::test]
@@ -3032,6 +3166,7 @@ fn minimap_restores_each_session_and_follows_unread_and_live_replies(cx: &mut Te
         assert!((prompt.top() - timeline.top()).abs() <= px(1.));
     };
     let active = |visual: &mut VisualTestContext, selector| {
+        hover_minimap(visual);
         let rail = visual.debug_bounds("turn-minimap").unwrap();
         let marker = visual.debug_bounds("turn-minimap-active").unwrap();
         let item = visual.debug_bounds(selector).unwrap();
@@ -3066,7 +3201,9 @@ fn minimap_restores_each_session_and_follows_unread_and_live_replies(cx: &mut Te
         draw(visual);
     };
 
+    visual.run_until_parked();
     draw(&mut visual);
+    hover_minimap(&mut visual);
     click(&mut visual, "turn-minimap:4");
     wheel(&mut visual, "timeline", -90.);
     let (many_top, many_max) = position(&mut visual, "many");
@@ -3084,6 +3221,7 @@ fn minimap_restores_each_session_and_follows_unread_and_live_replies(cx: &mut Te
     active(&mut visual, "turn-minimap:4");
 
     click(&mut visual, "session-row:overflow");
+    hover_minimap(&mut visual);
     wheel(&mut visual, "turn-minimap", 10_000.);
     wheel(&mut visual, "turn-minimap", -8.);
     let rail = visual.debug_bounds("turn-minimap").unwrap();
@@ -3149,7 +3287,7 @@ fn persisted_turn_loads_earlier_history_and_top_aligns_even_with_a_short_tail(
     let runtime = minimap_test_runtime(&[("overflow", 22), ("short-history", 2)]);
     let events = runtime.subscribe();
     cx.update(gpui_kit::init);
-    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+    let handle = cx.open_window(size(px(820.), px(720.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, false);
         view.state = ConsoleState::load(&runtime).unwrap();
         view.state.select(&runtime, "overflow").unwrap();
@@ -3192,6 +3330,29 @@ fn persisted_turn_loads_earlier_history_and_top_aligns_even_with_a_short_tail(
         .unwrap();
     draw(&mut visual);
     assert_prompt_at_top(&mut visual, "turn-prompt:short-history-0-prompt");
+    let short = handle
+        .read_with(&visual, |view, _| {
+            view.session_viewports["short-history"]
+                .timeline_scroll
+                .clone()
+        })
+        .unwrap();
+    let range = short.max_offset().y;
+    let thumb = painted_thumb(&mut visual).unwrap();
+    let track = visual.debug_bounds("timeline-scrollbar").unwrap();
+    let top = point(thumb.center().x, track.top());
+    visual.simulate_mouse_down(thumb.center(), MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(top, Some(MouseButton::Left), Default::default());
+    draw(&mut visual);
+    assert_eq!(short.offset().y, px(0.));
+    assert_eq!(short.max_offset().y, range);
+    assert!(painted_thumb(&mut visual).is_some());
+    assert!(visual.debug_bounds("turn-minimap").is_none());
+    visual.simulate_mouse_up(top, MouseButton::Left, Default::default());
+    draw(&mut visual);
+    assert_eq!(short.max_offset().y, px(0.));
+    assert!(painted_thumb(&mut visual).is_none());
+    hover_minimap(&mut visual);
     handle
         .update(&mut visual, |view, window, cx| {
             view.show_view(View::Plugins, window, cx);
@@ -3218,6 +3379,57 @@ fn persisted_turn_loads_earlier_history_and_top_aligns_even_with_a_short_tail(
             assert!(view.session_reading_anchors.is_empty());
         })
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn timeline_slow_drag_keeps_progress_across_frames_and_recovers_when_range_disappears(
+    cx: &mut TestAppContext,
+) {
+    let runtime = minimap_test_runtime(&[("many", 7)]);
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.runtime = Some(runtime);
+        view.select_session("many", window, cx);
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let draw = |v: &mut VisualTestContext| v.update(|w, cx| w.draw(cx).clear(cx));
+    draw(&mut visual);
+    let scroll = handle
+        .read_with(&visual, |view, _| {
+            view.session_viewports["many"].timeline_scroll.clone()
+        })
+        .unwrap();
+    let bottom = painted_thumb(&mut visual).unwrap().center();
+    let track = visual.debug_bounds("timeline-scrollbar").unwrap();
+    visual.simulate_click(point(bottom.x, track.top() + px(1.)), Default::default());
+    draw(&mut visual);
+    assert_eq!(scroll.offset().y, px(0.));
+    let start = painted_thumb(&mut visual).unwrap().center();
+    visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    let mut pointer = start;
+    for step in 1..=12 {
+        let previous = scroll.offset().y;
+        pointer.y = start.y + (bottom.y - start.y) * (step as f32 / 16.);
+        visual.simulate_mouse_move(pointer, Some(MouseButton::Left), Default::default());
+        draw(&mut visual);
+        assert!(scroll.offset().y < previous, "第 {step} 帧发生停滞或回弹");
+    }
+    visual.simulate_mouse_up(pointer, MouseButton::Left, Default::default());
+    draw(&mut visual);
+    assert!((scroll.offset().y + scroll.max_offset().y * 0.75).abs() < px(1.));
+
+    // 扩大窗口让正文完全可见，GPUI 不再为该轴注册松手监听。
+    visual.simulate_mouse_down(pointer, MouseButton::Left, Default::default());
+    draw(&mut visual);
+    assert!(visual.debug_bounds("turn-minimap").is_none());
+    visual.simulate_resize(size(px(820.), px(6000.)));
+    draw(&mut visual);
+    assert_eq!(scroll.max_offset().y, px(0.));
+    visual.simulate_mouse_up(pointer, MouseButton::Left, Default::default());
+    hover_minimap(&mut visual);
 }
 
 #[gpui_kit::test]
@@ -3260,7 +3472,8 @@ fn first_open_stays_at_latest_through_multiple_layouts_without_runtime_events(
     let (top, max) = position(&mut visual);
     assert!(max > px(0.));
     assert_eq!(top, max);
-    assert!(visual.debug_bounds("turn-minimap").is_none());
+    assert!(visual.debug_bounds("turn-minimap-trigger").is_none());
+    assert!(painted_thumb(&mut visual).is_some());
 
     // 与嵌入卡片测高一样，只刷新窗口，保持视口和运行时事件不变。
     for expanded in [true, false] {
@@ -4001,7 +4214,10 @@ fn removed_workspaces_discard_only_their_unsubmitted_attachment_copies(cx: &mut 
     use crate::attachments::AttachmentSource;
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("attachments");
-    let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
+    let runtime = Arc::new(
+        TetherRuntime::new(SqliteStore::open_in_memory_with_attachments(&directory).unwrap())
+            .unwrap(),
+    );
     let [a, b, c] = ["A", "B", "C"].map(|name| {
         let path = root.path().join(name);
         std::fs::create_dir(&path).unwrap();
@@ -4011,10 +4227,14 @@ fn removed_workspaces_discard_only_their_unsubmitted_attachment_copies(cx: &mut 
     std::fs::write(&source, b"\x89PNG\r\n\x1a\n").unwrap();
     let copy = || {
         AttachmentSource::File(source.clone())
-            .save(&directory)
+            .save(&runtime)
             .unwrap()
     };
-    let submitted = copy();
+    let submitted = ImageAttachment {
+        path: source.clone(),
+        mime_type: "image/png".into(),
+        name: None,
+    };
     let (sent, requests) = mpsc::channel();
     runtime.register_runner(Arc::new(TestRunner(sent)));
     let session = runtime
@@ -4047,23 +4267,14 @@ fn removed_workspaces_discard_only_their_unsubmitted_attachment_copies(cx: &mut 
                 let id = view.composer_id().unwrap().to_owned();
                 let image = copy();
                 view.draft_images.insert(id.clone(), vec![image.clone()]);
-                (id, image.path)
+                (id, image.path.clone())
             });
-            // 即使同一目录有已提交的图片，或草稿记录还含目录外路径，也不能按目录删除。
-            view.draft_images
-                .get_mut(&a_id)
-                .unwrap()
-                .push(ImageAttachment {
-                    path: source.clone(),
-                    mime_type: "image/png".into(),
-                    name: None,
-                });
             for (workspace, id, path) in [(&a, &a_id, &a_copy), (&c, &c_id, &c_copy)] {
                 runtime.remove_workspace(&workspace.id).unwrap();
                 view.state
                     .apply_event(&runtime, RuntimeEvent::WorkspaceChanged, true)
                     .unwrap();
-                view.prune_workspace_drafts(Some(&directory));
+                view.prune_workspace_drafts();
                 assert!(!path.exists());
                 assert!(!view.drafts.contains_key(id));
                 assert!(!view.draft_images.contains_key(id));

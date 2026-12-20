@@ -21,6 +21,22 @@ const PLUGIN_PROCESS_SRC: &str = include_str!("../src/host/process.rs");
 const PLUGIN_RUNNER_SRC: &str = include_str!("../src/runner.rs");
 
 const RUNTIME_EXEMPTIONS: &[(&str, &str)] = &[
+    (
+        "remove_queued_prompt_deferred",
+        "宿主后台调度附件回收的内部入口，插件通过 core.remove_queued 同步撤队，不暴露回收闭包",
+    ),
+    (
+        "stage_draft_image",
+        "仅宿主持有的临时文件句柄，不允许插件认领路径。图片通过 PromptImage 传入",
+    ),
+    (
+        "send_prompt_with_options",
+        "借用路径便捷入口，core.send_prompt 已通过 submit_image_sources 覆盖",
+    ),
+    (
+        "submit_follow_up_with_options",
+        "借用路径便捷入口，core.submit_follow_up 已通过 submit_image_sources 覆盖",
+    ),
     ("new", "宿主初始化构造器"),
     ("open_default", "宿主初始化构造器"),
     ("with_default_runners", "宿主初始化构造器"),
@@ -51,15 +67,15 @@ const RUNTIME_EXEMPTIONS: &[(&str, &str)] = &[
     ),
     (
         "send_prompt",
-        "Rust 便捷重载，已由 core.send_prompt -> send_prompt_with_options 覆盖",
+        "Rust 便捷重载，已由 core.send_prompt -> submit_image_sources 覆盖",
     ),
     (
         "send_prompt_with_images",
-        "Rust 便捷重载，已由 core.send_prompt -> send_prompt_with_options 覆盖",
+        "Rust 便捷重载，已由 core.send_prompt -> submit_image_sources 覆盖",
     ),
     (
         "submit_follow_up",
-        "Rust 便捷重载，已由 core.submit_follow_up -> submit_follow_up_with_options 覆盖",
+        "Rust 便捷重载，已由 core.submit_follow_up -> submit_image_sources 覆盖",
     ),
     (
         "update_session_options",
@@ -772,4 +788,51 @@ fn desktop_controls_round_trip_and_match_both_v3_schemas() {
     wire.validate(&nav).unwrap();
     nav["params"]["section"] = json!("unknown");
     assert!(!wire.is_valid(&nav));
+}
+
+#[test]
+fn attachment_cleanup_frames_require_confirmation_token() {
+    use serde_json::{json, Value};
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let runtime =
+        tether_core::TetherRuntime::new(tether_core::SqliteStore::open_in_memory().unwrap())
+            .unwrap();
+    let scan = runtime.scan_orphan_attachments().unwrap();
+    let cleanup = runtime.cleanup_orphan_attachments(&scan.token).unwrap();
+    for (name, result) in [
+        ("AttachmentScan", json!(scan)),
+        ("AttachmentCleanup", json!(cleanup)),
+    ] {
+        jsonschema::draft202012::new(&schema["$defs"][name])
+            .unwrap()
+            .validate(&result)
+            .unwrap();
+    }
+    assert!(!validator.is_valid(&json!({"id":1,"method":"core.scan_orphan_attachments"})));
+    for (method, params, valid) in [
+        ("core.scan_orphan_attachments", json!({}), true),
+        ("core.scan_orphan_attachments", Value::Null, false),
+        (
+            "core.scan_orphan_attachments",
+            json!({"path":"/tmp"}),
+            false,
+        ),
+        ("core.cleanup_orphan_attachments", json!({}), false),
+        (
+            "core.cleanup_orphan_attachments",
+            json!({"token":"scan"}),
+            true,
+        ),
+        (
+            "core.cleanup_orphan_attachments",
+            json!({"token":"scan","path":"/tmp/a"}),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            validator.is_valid(&json!({"id":1,"method":method,"params":params})),
+            valid
+        );
+    }
 }

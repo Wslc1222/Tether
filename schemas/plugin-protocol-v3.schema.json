@@ -5,6 +5,38 @@
   "oneOf": [{"$ref": "#/$defs/Request"}, {"$ref": "#/$defs/Response"}, {"$ref": "#/$defs/Event"}],
   "allOf": [
     {
+      "if": {"anyOf": [
+        {"required": ["method"], "properties": {"method": {"const": "app.notify"}}},
+        {"required": ["event"], "properties": {"event": {"const": "app.notify"}}}
+      ]},
+      "then": {"required": ["params"], "properties": {"params": {
+        "description": "桌面宿主请求发送系统提醒，返回空对象不保证系统送达。停用时返回 unavailable。仅非空白 action_id 触发 notification 来源的 ui.action。",
+        "type": "object", "required": ["title"],
+        "properties": {
+          "title": {"type": "string"}, "subtitle": {"type": "string"}, "body": {"type": "string", "default": ""},
+          "action_id": {"type": "string"}, "payload": {}
+        }
+      }}}
+    },
+    {
+      "if": {"anyOf": [
+        {"required": ["method"], "properties": {"method": {"const": "ui.set_session_notifications"}}},
+        {"required": ["event"], "properties": {"event": {"const": "ui.set_session_notifications"}}}
+      ]},
+      "then": {"required": ["params"], "properties": {"params": {
+        "description": "仅声明 entries.session_notifications 的 startup 子进程可调用。按接收顺序全量替换，空数组清除，成功返回 {ok:true}。session_id 去除首尾空白后唯一。停用暂停匹配，进程退出或重启清空。冲突时选已启用且运行中的最小插件 ID，点击无法派发时回退原会话。",
+        "type": "object", "required": ["items"], "additionalProperties": false,
+        "properties": {"items": {"type": "array", "items": {
+          "type": "object", "required": ["session_id", "action_id"], "additionalProperties": false,
+          "properties": {
+            "session_id": {"type": "string", "pattern": "\\S"},
+            "action_id": {"type": "string", "pattern": "\\S"},
+            "subtitle": {"type": "string", "pattern": "\\S"}, "payload": {}
+          }
+        }}}
+      }}}
+    },
+    {
       "if": {"properties": {"method": {"const": "app.navigate"}, "params": {"required": ["view"], "properties": {"view": {"const": "settings"}}}}, "required": ["method", "params"]},
       "then": {"properties": {"params": {"type": "object", "properties": {"section": {"enum": ["general", "runners", "bots", "plugins"]}, "plugin_id": {"type": "string"}}}}}
     },
@@ -1066,6 +1098,20 @@
             "required": ["session_id"]
           }
         }
+      }
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "core.scan_orphan_attachments"}}},
+      "then": {"required": ["params"], "properties": {"params": {"type": "object", "maxProperties": 0}}}
+    },
+    {
+      "if": {"required": ["method"], "properties": {"method": {"const": "core.cleanup_orphan_attachments"}}},
+      "then": {
+        "required": ["params"],
+        "properties": {"params": {
+          "type": "object", "required": ["token"], "additionalProperties": false,
+          "properties": {"token": {"type": "string", "minLength": 1}}
+        }}
       }
     },
     {
@@ -2144,7 +2190,7 @@
         "error_message": {"type": ["string", "null"]},
         "has_entry": {"type": "boolean"},
         "slots": {"type": "array", "items": {"$ref": "#/$defs/Slot"}},
-        "entries": {"type": "object"},
+        "entries": {"type": "object", "properties": {"session_notifications": {"type": "boolean", "description": "仅公开清单声明，不包含路由明细。"}}},
         "webview": {"anyOf": [{"type": "object", "properties": {"entry": {"type": "string"}, "slots": {"type": "array", "uniqueItems": true, "items": {"enum": ["main_view", "command_tab", "right_panel"]}}}, "required": ["entry"], "additionalProperties": false}, {"type": "null"}]},
         "view_context": {"anyOf": [{"$ref": "#/$defs/FocusContext"}, {"type": "null"}]},
         "right_panel_width": {"type": ["integer", "null"]},
@@ -3683,7 +3729,30 @@
         }
       ]
     },
+    "AttachmentScan": {
+      "type": "object",
+      "required": ["token", "count", "bytes", "legacy", "unregistered", "note"],
+      "properties": {
+        "token": {"type": "string", "minLength": 1},
+        "count": {"type": "integer", "minimum": 0},
+        "bytes": {"type": "integer", "minimum": 0},
+        "legacy": {"type": "integer", "minimum": 0},
+        "unregistered": {"type": "integer", "minimum": 0},
+        "note": {"type": "string"}
+      }
+    },
+    "AttachmentCleanup": {
+      "type": "object",
+      "required": ["count", "bytes", "skipped", "reasons"],
+      "properties": {
+        "count": {"type": "integer", "minimum": 0},
+        "bytes": {"type": "integer", "minimum": 0},
+        "skipped": {"type": "integer", "minimum": 0},
+        "reasons": {"type": "array", "items": {"type": "string"}}
+      }
+    },
     "PromptImage": {
+      "description": "提交时始终从 data_base64 托管，path 仅作临时预览。",
       "type": "object",
       "properties": {
         "media_type": {"type": "string"},

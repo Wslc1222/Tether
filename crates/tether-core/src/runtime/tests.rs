@@ -427,6 +427,10 @@ fn rejects_updates_while_active_or_marked_running() {
     state.store.update_session(&session).unwrap();
     drop(state);
     assert!(matches!(
+        runtime.remove_workspace(&workspace.id),
+        Err(RuntimeError::WorkspaceBusy(id)) if id == workspace.id
+    ));
+    assert!(matches!(
         runtime.update_session_options(&session.id, None, None),
         Err(RuntimeError::SessionBusy(id)) if id == session.id
     ));
@@ -1738,6 +1742,7 @@ fn turn_metrics_use_dispatch_and_count_overlapping_pauses_once() {
         has_service_tier_override: false,
         interrupt_for_steer: false,
         requeued_steers: 0,
+        steers: VecDeque::new(),
         usage_updated: false,
         timing: TurnTiming::new(Instant::now(), None),
     };
@@ -2654,5 +2659,788 @@ fn automatic_title_runs_concurrently_once_and_respects_late_edits_and_deletion()
                 .count(),
             2
         );
+    }
+}
+
+fn attachment_runtime(root: &Path) -> (TetherRuntime, Session, mpsc::Receiver<Call>) {
+    let runtime = TetherRuntime::new(
+        SqliteStore::open_in_memory_with_attachments(root.join("attachments")).unwrap(),
+    )
+    .unwrap();
+    let (sent, calls) = mpsc::channel();
+    runtime.register_runner(Arc::new(MockRunner(sent, true, true)));
+    let ws = runtime.add_workspace(root, AccessMode::ReadOnly).unwrap();
+    let session = create_session(&runtime, &ws.id, SessionOrigin::Local);
+    (runtime, session, calls)
+}
+
+#[test]
+fn attachment_ingest_rolls_back_partial_batches_worker_and_transaction_failures() {
+    let root = tempfile::tempdir().unwrap();
+    let (runtime, s, calls) = attachment_runtime(root.path());
+    let draft = runtime
+        .stage_draft_image(b"original", "image/png", None)
+        .unwrap();
+    let submit = |sources| {
+        runtime.submit_image_sources(&s.id, "你".into(), String::new(), sources, None, None, None)
+    };
+    let source = || PromptImageSource::Draft(draft.clone());
+    let dir = draft
+        .path
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .join("sessions")
+        .join(&s.id);
+    assert!(submit(vec![
+        source(),
+        PromptImageSource::Inline {
+            bytes: vec![0],
+            mime_type: "bad".into(),
+            name: None
+        }
+    ])
+    .is_err());
+    assert!(!dir.exists());
+    runtime.inner.state.lock().unwrap().fail_worker = true;
+    assert!(matches!(
+        submit(vec![source()]),
+        Err(RuntimeError::Worker(_))
+    ));
+    assert!(!dir.exists());
+    {
+        let mut state = runtime.inner.state.lock().unwrap();
+        state.fail_worker = false;
+        state.store.db.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON session_events BEGIN SELECT RAISE(ABORT,'fail'); END;").unwrap();
+    }
+    assert!(submit(vec![source(), source()]).is_err());
+    assert!(!dir.exists() && calls.try_recv().is_err());
+    assert_eq!(fs::read(&draft.path).unwrap(), b"original");
+    assert!(runtime.list_session_events(&s.id).unwrap().is_empty());
+    let state = runtime.inner.state.lock().unwrap();
+    assert!(runtime
+        .inner
+        .attachments
+        .registered(&state.store, &s.id)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn attachment_steer_and_queue_ownership_survives_failed_start_and_delete() {
+    let root = tempfile::tempdir().unwrap();
+    let (runtime, s, calls) = attachment_runtime(root.path());
+    let events = runtime.subscribe();
+    let submit = |sender: &str, text: &str, mode| {
+        runtime
+            .submit_image_sources(
+                &s.id,
+                sender.into(),
+                text.into(),
+                vec![PromptImageSource::Inline {
+                    bytes: text.as_bytes().to_vec(),
+                    mime_type: "image/png".into(),
+                    name: None,
+                }],
+                Some(mode),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    submit("你", "start", FollowUpMode::Queue);
+    let first = calls.recv_timeout(WAIT).unwrap();
+    let dir = first.request.images[0].path.parent().unwrap();
+    for (sender, text) in [("你", "append"), ("bot-x", "record")] {
+        submit(sender, text, FollowUpMode::Steer);
+        first.finish.send(Finish::AcceptSteer).unwrap();
+        next_event(
+            &events,
+            |e| matches!(e,RuntimeEvent::SessionEventAppended(event) if matches!(&event.kind,SessionEventKind::Prompt{text:t,..} if t==text)),
+        );
+    }
+    {
+        let state = runtime.inner.state.lock().unwrap();
+        assert_eq!(
+            runtime
+                .inner
+                .attachments
+                .registered(&state.store, &s.id)
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+    submit("你", "cancel", FollowUpMode::Queue);
+    submit("你", "last", FollowUpMode::Queue);
+    submit("你", "reject", FollowUpMode::Steer);
+    submit("你", "drain", FollowUpMode::Steer);
+    assert_eq!(runtime.scan_orphan_attachments().unwrap().count, 0);
+    let cancel = runtime.list_queued_prompts(&s.id).remove(0);
+    assert!(runtime.remove_queued_prompt(&s.id, &cancel.id));
+    assert!(!cancel.images[0].path.exists());
+    first.finish.send(Finish::RejectSteer).unwrap();
+    first.finish.send(Finish::Fail).unwrap();
+    wait_status(&events, &s.id, SessionStatus::Failed);
+    let queue = runtime.list_queued_prompts(&s.id);
+    assert_eq!(
+        queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+        ["reject", "drain", "last"]
+    );
+    let sql = |sql| {
+        runtime
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .store
+            .db
+            .execute_batch(sql)
+            .unwrap()
+    };
+    sql("CREATE TRIGGER fail BEFORE INSERT ON session_attachments BEGIN SELECT RAISE(ABORT,'fail'); END;
+         CREATE TRIGGER stop BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'fail'); END;");
+    assert!(runtime.resume_queued_prompt(&s.id).is_err());
+    assert!(runtime.delete_session(&s.id).is_err());
+    assert!(runtime.remove_workspace(&s.workspace_id).is_err());
+    assert_eq!(runtime.list_queued_prompts(&s.id), queue);
+    assert!(queue.iter().all(|p| p.images[0].path.exists()));
+    sql("DROP TRIGGER fail; DROP TRIGGER stop;");
+    runtime.resume_queued_prompt(&s.id).unwrap();
+    let retry = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(retry.request.images, queue[0].images);
+    retry.finish.send(Finish::Fail).unwrap();
+    wait_status(&events, &s.id, SessionStatus::Failed);
+    runtime.remove_workspace(&s.workspace_id).unwrap();
+    assert!(!dir.exists());
+}
+
+#[test]
+fn attachment_scan_rechecks_shared_borrowed_paths_and_rejects_corrupt_history() {
+    let root = tempfile::tempdir().unwrap();
+    let (runtime, a, calls) = attachment_runtime(root.path());
+    let b = create_session(&runtime, &a.workspace_id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+    let base = root.path().join("attachments");
+    let legacy = base.join(format!("{}.png", Uuid::new_v4()));
+    let plugin = root
+        .path()
+        .join("plugins/agent-group/attachments")
+        .join(format!("{}.png", Uuid::new_v4()));
+    fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+    for p in [&legacy, &plugin, &base.join("unknown.png")] {
+        fs::write(p, b"shared").unwrap();
+    }
+    let scan = runtime.scan_orphan_attachments().unwrap();
+    assert_eq!((scan.count, scan.bytes, scan.legacy), (1, 6, 1));
+    for s in [&a, &b] {
+        let images = [&legacy, &plugin].map(|path| ImageAttachment {
+            path: path.clone(),
+            mime_type: "image/png".into(),
+            name: None,
+        });
+        runtime
+            .send_prompt_with_images(&s.id, "plugin:group", "", images.to_vec())
+            .unwrap();
+        let call = calls.recv_timeout(WAIT).unwrap();
+        assert_eq!(call.request.images, images);
+        call.finish.send(Finish::Success).unwrap();
+        wait_status(&events, &s.id, SessionStatus::Completed);
+    }
+    runtime.delete_session(&a.id).unwrap();
+    let result = runtime.cleanup_orphan_attachments(&scan.token).unwrap();
+    assert_eq!((result.count, result.skipped), (0, 1));
+    assert!(legacy.exists() && plugin.exists());
+    let extra = base.join(format!("{}.jpg", Uuid::new_v4()));
+    fs::write(&extra, b"extra").unwrap();
+    let scan = runtime.scan_orphan_attachments().unwrap();
+    assert_eq!(scan.count, 1);
+    for sql in [
+        "UPDATE session_events SET kind='{'",
+        "DROP TABLE session_events",
+    ] {
+        runtime
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .store
+            .db
+            .execute_batch(sql)
+            .unwrap();
+        assert!(runtime.scan_orphan_attachments().is_err());
+        assert!(runtime.cleanup_orphan_attachments(&scan.token).is_err());
+        assert!(extra.exists() && legacy.exists() && plugin.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn attachment_scan_skips_unrelated_files_links_and_other_databases() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let (runtime, s, calls) = attachment_runtime(root.path());
+    let (other, _, _) = attachment_runtime(root.path());
+    let events = runtime.subscribe();
+    let draft = runtime
+        .stage_draft_image(b"draft", "image/png", None)
+        .unwrap();
+    let foreign = other
+        .stage_draft_image(b"foreign", "image/png", None)
+        .unwrap();
+    assert_ne!(
+        draft.path.ancestors().nth(3),
+        foreign.path.ancestors().nth(3)
+    );
+    runtime
+        .submit_image_sources(
+            &s.id,
+            "你".into(),
+            String::new(),
+            vec![PromptImageSource::Draft(draft.clone())],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let call = calls.recv_timeout(WAIT).unwrap();
+    call.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &s.id, SessionStatus::Completed);
+    let owned = &call.request.images[0].path;
+    let dir = owned.parent().unwrap();
+    let orphan = dir.join(format!("{}.png", Uuid::new_v4()));
+    fs::write(&orphan, b"orphan").unwrap();
+    fs::write(dir.join("unknown.png"), b"unknown").unwrap();
+    symlink(&foreign.path, dir.join(format!("{}.png", Uuid::new_v4()))).unwrap();
+    symlink(dir, dir.parent().unwrap().join(Uuid::new_v4().to_string())).unwrap();
+    assert_eq!(other.scan_orphan_attachments().unwrap().count, 0);
+    let scan = runtime.scan_orphan_attachments().unwrap();
+    assert_eq!((scan.count, scan.unregistered), (1, 1));
+    let result = runtime.cleanup_orphan_attachments(&scan.token).unwrap();
+    assert_eq!((result.count, result.bytes), (1, 6));
+    assert!(!orphan.exists());
+    fs::remove_file(owned).unwrap();
+    symlink(&foreign.path, owned).unwrap();
+    runtime.delete_session(&s.id).unwrap();
+    assert!(owned.is_symlink() && dir.join("unknown.png").exists() && foreign.path.exists());
+}
+
+#[test]
+fn attachment_store_reuses_identity_and_reclaims_only_unlocked_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("db");
+    let open = || TetherRuntime::new(SqliteStore::open(&db).unwrap()).unwrap();
+    let first = open();
+    let draft = first
+        .stage_draft_image(b"first", "image/png", None)
+        .unwrap();
+    let old = draft
+        .path
+        .parent()
+        .unwrap()
+        .join(format!("{}.png", Uuid::new_v4()));
+    fs::write(&old, b"abandoned").unwrap();
+    let second = open();
+    let next = second
+        .stage_draft_image(b"second", "image/png", None)
+        .unwrap();
+    assert_ne!(next.path.parent(), draft.path.parent());
+    assert_eq!(next.path.ancestors().nth(3), draft.path.ancestors().nth(3));
+    assert!(old.exists() && draft.path.exists());
+    assert!(second.scan_orphan_attachments().is_err());
+    drop(first);
+    drop(draft);
+    let third = open();
+    assert!(!old.exists() && next.path.exists());
+    drop(third);
+    assert_eq!(second.scan_orphan_attachments().unwrap().count, 0);
+}
+
+#[test]
+fn attachment_scan_stops_when_database_identity_or_owner_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("tether.db");
+    let runtime = TetherRuntime::new(SqliteStore::open(&db).unwrap()).unwrap();
+    let path = root
+        .path()
+        .join("attachments")
+        .join(format!("{}.png", Uuid::new_v4()));
+    fs::write(&path, b"image").unwrap();
+    let scan = runtime.scan_orphan_attachments().unwrap();
+    let original = {
+        let state = runtime.inner.state.lock().unwrap();
+        state
+            .store
+            .db
+            .execute(
+                "UPDATE runtime_settings SET value=?1 WHERE key='attachment_store_id'",
+                [Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        state.store.attachment_id.to_string()
+    };
+    assert!(runtime.cleanup_orphan_attachments(&scan.token).is_err());
+    assert!(path.exists());
+    runtime
+        .inner
+        .state
+        .lock()
+        .unwrap()
+        .store
+        .db
+        .execute(
+            "UPDATE runtime_settings SET value=?1 WHERE key='attachment_store_id'",
+            [original],
+        )
+        .unwrap();
+    drop(runtime);
+    let copy = root.path().join("copy.db");
+    fs::copy(&db, &copy).unwrap();
+    let other = TetherRuntime::new(SqliteStore::open(copy).unwrap()).unwrap();
+    assert!(other.scan_orphan_attachments().is_err());
+    drop(other);
+    let reopened = TetherRuntime::new(SqliteStore::open(db).unwrap()).unwrap();
+    assert!(reopened.scan_orphan_attachments().is_err() && path.exists());
+}
+
+#[test]
+fn attachment_failed_steer_registration_keeps_the_original_queue_and_rolls_back_prompt() {
+    for sender in ["你", "bot-x"] {
+        let root = tempfile::tempdir().unwrap();
+        let (runtime, s, calls) = attachment_runtime(root.path());
+        let events = runtime.subscribe();
+        runtime.send_prompt(&s.id, "你", "start").unwrap();
+        let first = calls.recv_timeout(WAIT).unwrap();
+        for (mode, text) in [
+            (FollowUpMode::Queue, "queued"),
+            (FollowUpMode::Steer, "steer"),
+        ] {
+            let image = runtime
+                .stage_draft_image(text.as_bytes(), "image/png", None)
+                .unwrap();
+            runtime
+                .submit_image_sources(
+                    &s.id,
+                    sender.into(),
+                    text.into(),
+                    vec![PromptImageSource::Draft(image)],
+                    Some(mode),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        runtime.inner.state.lock().unwrap().store.db.execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON session_attachments BEGIN SELECT RAISE(ABORT,'fail'); END;"
+        ).unwrap();
+        first.finish.send(Finish::AcceptSteer).unwrap();
+        wait_status(&events, &s.id, SessionStatus::Failed);
+        let queue = runtime.list_queued_prompts(&s.id);
+        assert_eq!(queue.len(), 2);
+        for (prompt, text) in queue.iter().zip(["steer", "queued"]) {
+            assert_eq!(prompt.text, text);
+            assert_eq!(fs::read(&prompt.images[0].path).unwrap(), text.as_bytes());
+        }
+        let history = runtime.list_session_events(&s.id).unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|event| matches!(event.kind, SessionEventKind::Prompt { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            matches!(&history.last().unwrap().kind, SessionEventKind::Failed{message} if message.contains("fail"))
+        );
+        runtime.delete_session(&s.id).unwrap();
+        assert!(!queue[0].images[0].path.parent().unwrap().exists());
+    }
+}
+
+fn completed_attachment(
+    runtime: &TetherRuntime,
+    session: &Session,
+    calls: &mpsc::Receiver<Call>,
+) -> ImageAttachment {
+    let events = runtime.subscribe();
+    runtime
+        .submit_image_sources(
+            &session.id,
+            "你".into(),
+            String::new(),
+            vec![PromptImageSource::Inline {
+                bytes: b"owned".to_vec(),
+                mime_type: "image/png".into(),
+                name: None,
+            }],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let call = calls.recv_timeout(WAIT).unwrap();
+    call.finish.send(Finish::Success).unwrap();
+    wait_status(&events, &session.id, SessionStatus::Completed);
+    call.request.images[0].clone()
+}
+
+#[test]
+fn attachment_delete_requires_exclusive_database_identity() {
+    for scenario in ["copy", "shared", "identity", "marker"] {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("tether.db");
+        let mut runtime = TetherRuntime::new(SqliteStore::open(&db).unwrap()).unwrap();
+        let (sent, calls) = mpsc::channel();
+        runtime.register_runner(Arc::new(MockRunner(sent, true, true)));
+        let ws = runtime
+            .add_workspace(root.path(), AccessMode::ReadOnly)
+            .unwrap();
+        let a = create_session(&runtime, &ws.id, SessionOrigin::Local);
+        let b = create_session(&runtime, &ws.id, SessionOrigin::Local);
+        let first = completed_attachment(&runtime, &a, &calls);
+        let second = completed_attachment(&runtime, &b, &calls);
+        let home = first.path.ancestors().nth(3).unwrap();
+        match scenario {
+            "copy" => {
+                let copy = root.path().join("copy.db");
+                runtime
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .store
+                    .db
+                    .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+                    .unwrap();
+                drop(runtime);
+                runtime = TetherRuntime::new(SqliteStore::open(copy).unwrap()).unwrap();
+                assert!(home.join(".shared").exists());
+            }
+            "identity" => {
+                runtime
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .store
+                    .db
+                    .execute(
+                        "UPDATE runtime_settings SET value=?1 WHERE key='attachment_store_id'",
+                        [Uuid::new_v4().to_string()],
+                    )
+                    .unwrap();
+            }
+            "marker" => fs::write(home.join(".database"), b"foreign").unwrap(),
+            _ => fs::write(home.join(".shared"), b"").unwrap(),
+        }
+        runtime.delete_session(&a.id).unwrap();
+        assert!(runtime.get_session(&a.id).unwrap().is_none());
+        runtime.remove_workspace(&ws.id).unwrap();
+        assert!(runtime.get_session(&b.id).unwrap().is_none());
+        for path in [&first.path, &second.path] {
+            assert_eq!(fs::read(path).unwrap(), b"owned", "{scenario}");
+        }
+        if scenario == "copy" {
+            let original = SqliteStore::open(db).unwrap();
+            assert!(original.get_session(&a.id).unwrap().is_some());
+            assert!(original.get_session(&b.id).unwrap().is_some());
+        }
+    }
+}
+
+#[test]
+fn attachment_delete_preserves_history_queue_and_steer_borrowers() {
+    for remove_workspace in [false, true] {
+        for mode in [None, Some(FollowUpMode::Queue), Some(FollowUpMode::Steer)] {
+            let root = tempfile::tempdir().unwrap();
+            let (runtime, a, calls) = attachment_runtime(root.path());
+            let other = root.path().join("other");
+            fs::create_dir(&other).unwrap();
+            let ws = runtime.add_workspace(&other, AccessMode::ReadOnly).unwrap();
+            let b = create_session(&runtime, &ws.id, SessionOrigin::Local);
+            let image = completed_attachment(&runtime, &a, &calls);
+            let mut borrowed = image.clone();
+            #[cfg(unix)]
+            if remove_workspace {
+                borrowed.path = other.join("alias.png");
+                std::os::unix::fs::symlink(&image.path, &borrowed.path).unwrap();
+            }
+            let events = runtime.subscribe();
+            let call = if let Some(mode) = mode {
+                runtime.send_prompt(&b.id, "你", "start").unwrap();
+                let call = calls.recv_timeout(WAIT).unwrap();
+                runtime
+                    .submit_follow_up(&b.id, "plugin:test", "", vec![borrowed], mode)
+                    .unwrap();
+                Some(call)
+            } else {
+                runtime
+                    .send_prompt_with_images(&b.id, "plugin:test", "", vec![borrowed])
+                    .unwrap();
+                calls
+                    .recv_timeout(WAIT)
+                    .unwrap()
+                    .finish
+                    .send(Finish::Success)
+                    .unwrap();
+                wait_status(&events, &b.id, SessionStatus::Completed);
+                None
+            };
+            if remove_workspace {
+                runtime.remove_workspace(&a.workspace_id).unwrap();
+            } else {
+                runtime.delete_session(&a.id).unwrap();
+            }
+            assert_eq!(fs::read(&image.path).unwrap(), b"owned");
+            assert_eq!(runtime.scan_orphan_attachments().unwrap().count, 0);
+            if let Some(call) = call {
+                call.finish.send(Finish::Fail).unwrap();
+                wait_status(&events, &b.id, SessionStatus::Failed);
+            }
+            runtime.delete_session(&b.id).unwrap();
+            let scan = runtime.scan_orphan_attachments().unwrap();
+            assert_eq!((scan.unregistered, scan.bytes), (1, 5));
+            let result = runtime.cleanup_orphan_attachments(&scan.token).unwrap();
+            assert_eq!(result.count, 1);
+            assert!(!image.path.exists());
+        }
+    }
+}
+
+#[test]
+fn attachment_delete_skips_files_when_remaining_events_cannot_be_verified() {
+    for sql in [
+        "UPDATE session_events SET kind='{'",
+        "DROP TABLE session_events",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (runtime, a, calls) = attachment_runtime(root.path());
+        let b = create_session(&runtime, &a.workspace_id, SessionOrigin::Local);
+        let first = completed_attachment(&runtime, &a, &calls);
+        completed_attachment(&runtime, &b, &calls);
+        runtime
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .store
+            .db
+            .execute_batch(sql)
+            .unwrap();
+        runtime.delete_session(&a.id).unwrap();
+        assert!(first.path.exists());
+    }
+}
+
+#[test]
+fn attachment_scan_excludes_legacy_files_if_an_unmigrated_database_appears() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("tether.db");
+    let runtime = TetherRuntime::new(SqliteStore::open(&db).unwrap()).unwrap();
+    let base = root.path().join("attachments");
+    let legacy = base.join(format!("{}.png", Uuid::new_v4()));
+    fs::write(&legacy, b"old").unwrap();
+    let scan = runtime.scan_orphan_attachments().unwrap();
+    assert_eq!(scan.legacy, 1);
+    let old = root.path().join("old-backup");
+    let old_db = rusqlite::Connection::open(&old).unwrap();
+    old_db
+        .execute_batch("CREATE TABLE session_events (kind TEXT NOT NULL)")
+        .unwrap();
+    old_db.execute("INSERT INTO session_events VALUES (?1)",[serde_json::json!({
+        "type":"prompt","sender":"你","text":"","images":[{"path":legacy,"mime_type":"image/png"}]
+    }).to_string()]).unwrap();
+    drop(old_db);
+    assert_eq!(
+        runtime
+            .cleanup_orphan_attachments(&scan.token)
+            .unwrap()
+            .skipped,
+        1
+    );
+    let id = runtime.inner.state.lock().unwrap().store.attachment_id;
+    let session = base.join(format!("stores/{id}/sessions/{}", Uuid::new_v4()));
+    fs::create_dir_all(&session).unwrap();
+    let orphan = session.join(format!("{}.jpg", Uuid::new_v4()));
+    fs::write(&orphan, b"orphan").unwrap();
+    let scan = runtime.scan_orphan_attachments().unwrap();
+    assert_eq!((scan.legacy, scan.unregistered), (0, 1));
+    assert!(scan
+        .note
+        .contains("检测到同目录存在其他数据库，已跳过历史扁平附件扫描"));
+    let result = runtime.cleanup_orphan_attachments(&scan.token).unwrap();
+    assert_eq!(result.count, 1);
+    assert!(!orphan.exists() && legacy.exists());
+    fs::remove_file(old).unwrap();
+    assert!(root.path().join("tether.db-wal").exists());
+    let scan = runtime.scan_orphan_attachments().unwrap();
+    assert_eq!(scan.legacy, 1);
+    assert_eq!(
+        runtime
+            .cleanup_orphan_attachments(&scan.token)
+            .unwrap()
+            .count,
+        1
+    );
+    assert!(!legacy.exists());
+}
+
+#[test]
+fn attachment_shutdown_keeps_published_queue_files_until_references_are_checked() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("tether.db");
+    let runtime = TetherRuntime::new(SqliteStore::open(&db).unwrap()).unwrap();
+    let (started, calls) = mpsc::channel();
+    runtime.register_runner(Arc::new(MockRunner(started, true, true)));
+    let ws = runtime
+        .add_workspace(root.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let a = create_session(&runtime, &ws.id, SessionOrigin::Local);
+    let b = create_session(&runtime, &ws.id, SessionOrigin::Local);
+    let events = runtime.subscribe();
+    runtime.send_prompt(&a.id, "你", "正在执行").unwrap();
+    let _running = calls.recv_timeout(WAIT).unwrap();
+    for name in ["借用后退出", "借用后撤队", "未借用撤队", "未借用退出"] {
+        runtime
+            .submit_image_sources(
+                &a.id,
+                "你".into(),
+                name.into(),
+                vec![PromptImageSource::Inline {
+                    bytes: name.as_bytes().to_vec(),
+                    mime_type: "image/png".into(),
+                    name: None,
+                }],
+                Some(FollowUpMode::Queue),
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    let queue = runtime.list_queued_prompts(&a.id);
+    let borrowed = queue[..2]
+        .iter()
+        .map(|q| q.images[0].clone())
+        .collect::<Vec<_>>();
+    runtime
+        .send_prompt_with_images(&b.id, "plugin:test", "", borrowed.clone())
+        .unwrap();
+    calls
+        .recv_timeout(WAIT)
+        .unwrap()
+        .finish
+        .send(Finish::Success)
+        .unwrap();
+    wait_status(&events, &b.id, SessionStatus::Completed);
+    assert!(runtime.cancel_session(&a.id));
+    wait_status(&events, &a.id, SessionStatus::Cancelled);
+    for item in &queue[1..3] {
+        assert!(runtime.remove_queued_prompt(&a.id, &item.id));
+    }
+    assert!(borrowed[1].path.exists());
+    assert!(!queue[2].images[0].path.exists());
+    assert_eq!(runtime.list_queued_prompts(&a.id).len(), 2);
+    let store = Arc::downgrade(&runtime.inner.attachments);
+    drop(runtime);
+    let deadline = Instant::now() + WAIT;
+    while store.upgrade().is_some() {
+        assert!(Instant::now() < deadline, "等待运行时退出超时");
+        thread::yield_now();
+    }
+    let reopened = TetherRuntime::new(SqliteStore::open(db).unwrap()).unwrap();
+    let history = reopened.list_session_events(&b.id).unwrap();
+    let SessionEventKind::Prompt { images, .. } = &history[0].kind else {
+        panic!("缺少借用指令")
+    };
+    assert_eq!(images, &borrowed);
+    for (item, image) in queue.iter().zip(images) {
+        assert_eq!(fs::read(&image.path).unwrap(), item.text.as_bytes());
+    }
+    let scan = reopened.scan_orphan_attachments().unwrap();
+    assert_eq!(scan.unregistered, 1);
+    assert_eq!(
+        reopened
+            .cleanup_orphan_attachments(&scan.token)
+            .unwrap()
+            .count,
+        1
+    );
+    assert!(!queue[3].images[0].path.exists());
+    assert!(images.iter().all(|image| image.path.exists()));
+}
+
+#[test]
+fn withdrawn_prompt_cannot_start_while_attachment_cleanup_is_deferred() {
+    let root = tempfile::tempdir().unwrap();
+    let (runtime, session, calls) = attachment_runtime(root.path());
+    let id = &session.id;
+    let events = runtime.subscribe();
+    runtime.send_prompt(id, "你", "start").unwrap();
+    let first = calls.recv_timeout(WAIT).unwrap();
+    let image = runtime
+        .stage_draft_image(b"cancel", "image/png", None)
+        .unwrap();
+    runtime
+        .submit_image_sources(
+            id,
+            "你".into(),
+            "withdraw".into(),
+            vec![PromptImageSource::Draft(image)],
+            Some(FollowUpMode::Queue),
+            None,
+            None,
+        )
+        .unwrap();
+    runtime
+        .submit_follow_up(id, "你", "next", vec![], FollowUpMode::Queue)
+        .unwrap();
+    first.finish.send(Finish::Fail).unwrap();
+    wait_status(&events, id, SessionStatus::Failed);
+    let queue = runtime.list_queued_prompts(id);
+    let updates = runtime.subscribe();
+    let reclaim = runtime
+        .remove_queued_prompt_deferred(id, &queue[0].id)
+        .unwrap();
+    assert!(
+        matches!(updates.try_recv(),Ok(RuntimeEvent::QueueUpdated{queued,..}) if queued==queue[1..])
+    );
+    runtime.resume_queued_prompt(id).unwrap().unwrap();
+    let next = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(next.request.prompt, "next");
+    assert!(queue[0].images[0].path.exists());
+    reclaim();
+    assert!(!queue[0].images[0].path.exists());
+    next.finish.send(Finish::Success).unwrap();
+    wait_status(&events, id, SessionStatus::Completed);
+}
+
+#[test]
+fn deletion_events_precede_blocked_attachment_maintenance() {
+    for workspace in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (runtime, session, calls) = attachment_runtime(root.path());
+        let image = completed_attachment(&runtime, &session, &calls);
+        let events = runtime.subscribe();
+        let lock = runtime.inner.attachments.maintenance().unwrap();
+        let worker = runtime.clone();
+        let target = session.clone();
+        let deletion = thread::spawn(move || {
+            if workspace {
+                worker.remove_workspace(&target.workspace_id)
+            } else {
+                worker.delete_session(&target.id)
+            }
+        });
+        let event = events.recv_timeout(WAIT).unwrap();
+        if workspace {
+            assert!(matches!(event, RuntimeEvent::WorkspaceChanged));
+        } else {
+            assert!(matches!(event,RuntimeEvent::SessionDeleted(id) if id==session.id));
+        }
+        assert!(runtime.get_session(&session.id).unwrap().is_none());
+        assert!(!deletion.is_finished() && image.path.exists());
+        drop(lock);
+        deletion.join().unwrap().unwrap();
+        assert!(!image.path.exists());
     }
 }

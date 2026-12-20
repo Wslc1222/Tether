@@ -2,6 +2,8 @@
 //!
 //! 约束：零 UI、特定云端 Bot 与 HTTP 框架依赖。
 
+mod attachments;
+pub use attachments::{AttachmentCleanup, AttachmentScan, ManagedDraftFile, PromptImageSource};
 pub mod bot_tools;
 pub mod bus;
 pub mod event;

@@ -136,6 +136,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 | 会话 | `core.list_sessions`、`core.list_session_changes`、`core.get_session`、`core.create_session`、`core.update_session`、`core.delete_session` |
 | 会话标题 | `core.get_title_generation_config`、`core.set_title_generation_config`、`core.generate_session_title` |
 | 历史与用量 | `core.list_session_events`、`core.session_timeline`、`core.session_usage`、`core.all_session_usages` |
+| 附件存储 | `core.scan_orphan_attachments`、`core.cleanup_orphan_attachments` |
 | 轮次与队列 | `core.send_prompt`、`core.submit_follow_up`、`core.list_queue`、`core.remove_queued`、`core.resume_queue`、`core.cancel_session`、`core.cancel_request` |
 | 用户控制 | `core.list_pending_questions`、`core.answer_question`、`core.list_pending_approvals`、`core.respond_approval` |
 | 执行环境 | `core.get_permission_mode`、`core.set_permission_mode`、`core.terminal_handoff_command`、`core.list_runners`、`core.detect_runners`、`core.list_runner_commands`、`core.list_accounts`、`core.refresh_account` |
@@ -168,6 +169,8 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 `core.list_session_events({session_id,before_id?,limit?})` 按 SQLite 写入顺序返回事件。`before_id` 和 `limit` 均省略或为 null 时，沿用完整事件数组。提供任一分页参数时，返回 `{events,has_older,has_newer}`。`limit` 默认 50，取值裁剪到 1–200。省略 `before_id` 时取最新一页，`has_newer` 为 `false`。向前翻页时使用当前页首条事件的 `id` 作为排他锚点，返回该事件之前的最近一页。`has_older` 表示页前还有事件。有效锚点计入页后的事件，即使返回空页，`has_newer` 仍为 `true`。锚点不存在或属于其他会话时返回 `not_found`。
 
 `core.send_prompt({session_id,prompt,sender?,images?,thinking_level?,service_tier?})` 启动轮次并返回 `request_id`。`core.submit_follow_up({session_id,prompt,sender?,images?,mode?,thinking_level?,service_tier?})` 支持 `steer`（默认）和 `queue`，返回的 `outcome` 区分启动、实时插话与排队。`thinking_level` 和 `service_tier` 去除首尾空白后只覆盖该轮，省略、传 null 或空白字符串时沿用会话档位。会话档位为空时由执行器解析默认档位。活跃轮次收到带档位覆盖的追加指令时，指令进入队尾并在新轮次生效，即使 `mode` 为 `steer`。`core.list_queue` 的返回数组及 `core.queue_updated` 的 `queued` 数组中，每条排队指令包含 `id`、`session_id`、`sender`、`text`，并按需携带 `images` 和本轮的 `thinking_level` 和 `service_tier`。
+
+`core.scan_orphan_attachments({})` 要求显式传入 `params: {}`，拒绝省略、null 和未知字段。只读返回 `{token,count,bytes,legacy,unregistered,note}`，后两项计数分别为历史扁平与本库未登记图片。仅在用户确认后调用 `core.cleanup_orphan_attachments({token})`。运行时只接受最近一次扫描的一次性令牌，复核事件、队列、插话、索引与文件变化后处理原候选的子集，返回 `{count,bytes,skipped,reasons}`。macOS 将图片移入废纸篓，bytes 是移入的字节数，清空废纸篓后才释放磁盘空间。检测到同目录其他 SQLite 库或共用默认附件目录的旧库时，跳过历史扁平附件并在 `note` 说明，仍扫描本库托管目录。插件自有目录及无法确认所属库的旧 prompt-attachments 不参与扫描。
 
 问答按 `session_id + question_id` 提交 `answers`，传 null 表示关闭。审批按 `session_id + approval_id` 提交 `option_id`，传 null 表示拒绝。
 
@@ -246,6 +249,21 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 插件可通过 `app.set_motion_mode({mode})` 切换宿主动画档位。通过清单或 `events.subscribe` 显式订阅 `motion` 后，子进程与活跃 WebView 会收到 `app.motion_changed`，载荷为 `{motion_mode, reduce_motion}`。通配订阅 `*` 不包含此主题。初始值通过 `app.get_state({})` 读取。
 
 桌面宿主的 `app.get_state({})` 还返回 `right_panel: {open, mode, plugin_id}`、`popover` 和 `modal`。`right_panel.open` 表示右侧面板当前是否可见，`mode` 为 `overlay` 或 `docked`，无选定插件时 `plugin_id` 为 null。`popover` 打开时为 `{plugin_id, action_id, mode, pinned}`，其中 `mode` 为 `docked` 或 `overlay`。`pinned` 是 v3 过渡兼容布尔字段，等价于 `mode == "docked"`。`modal` 打开时为 `{plugin_id, title, size}`。两者关闭时各自返回 null。
+
+## 系统提醒与会话点击路由
+
+桌面宿主接受 `app.notify({title,subtitle?,body?,action_id?,payload?})`。标题必填，前四个字段均为字符串，正文默认空字符串，payload 可为任意 JSON。系统提醒开关关闭时返回 `unavailable`。成功返回 `{}` 仅表示已请求发送，系统授权和实际送达没有回执。省略 action_id 或仅含空白时点击无动作。否则点击向原插件派发 `ui.action`，携带 `{action_id,payload,source:"notification",slot:null}`，缺省 payload 为 null。插件不可用或派发失败时显示警告。这类通知无需声明会话路由。
+
+具有顶层 `entry` 且使用 `activation = "startup"`（默认）的插件可设置 `entries.session_notifications = true`（默认 false）。只有该插件的子进程可以发送以下请求，未声明能力或从桌面、远程 WebView 直接调用均返回 `forbidden`。
+
+```json
+{"id":1,"method":"ui.set_session_notifications","params":{"items":[{"session_id":"s1","action_id":"open_topic","payload":{"topic_id":"t1"},"subtitle":"项目群"}]}}
+```
+
+- 请求按接收顺序全量替换本插件路由，返回 `{"ok":true}`。传入 `{"items":[]}` 清空。session_id、action_id 必填，subtitle 可省略，三者均为去除首尾空白后非空的字符串。payload 可为任意 JSON。参数或条目含未知字段、字段无效或同批 session_id 重复时返回 `invalid_params`，保留原表。
+- 路由只在进程内存中有效，停止、崩溃或重启时清空，启动后需重新上报。仅保存停用偏好即暂停匹配，同一进程重新启用恢复匹配。远程摘要 entries 仅公开能力声明，更新路由不会触发 `plugins.changed`，也不会广播明细。
+- 会话完成、失败、等待回答、等待确认仍遵循原有提醒开关与可见性规则。发送时按插件 ID 字典序选择第一个已启用、运行中且声明能力并匹配该会话的插件。提供 subtitle 时替换副标题，其余文案不变。未命中时点击打开原会话。
+- 点击使用发送时保存的插件、动作和 payload，冷启动等待首次目录同步。目标仍启用、运行且声明能力时按上述 notification 来源派发，无需等待路由重新上报。插件缺失、停用、退出、撤销声明、后台不可用或派发失败时打开原会话，原会话已删除时显示提示。派发成功仅表示动作已入队。
 
 ## 业务焦点
 
@@ -370,9 +388,9 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 - 候选打开时，上下方向键移动选中项，Escape 关闭本次补全。Enter、Tab 或点击接受候选，将光标所在词原位替换为 `trigger` 和 `value`，并在文本末尾自动补一个空格。用于接受候选的 Enter 由补全处理，不会提交输入框。输入变化仍遵循 `emit_on_change`。
 - `textarea.value` 或可选的无符号 64 位整数 `revision` 发生变化时，`ui.render` 和 `ui.render_patch` 都可同步声明值。两者保持相同时保留本地编辑。启用 `emit_on_change` 时只上报已上屏文本。同一 `revision` 内，变化后的声明值如果匹配最近尚未确认的编辑事件，宿主会确认该事件及此前的事件并保留当前编辑、光标和组字。插件主动设置曾上报过的值时应递增 `revision`，以明确覆盖本地编辑。提交后递增 `revision` 并声明 `value: ""` 可清空编辑器，即使上一次声明值也是空字符串。
 - `button.include_input_keys` 接收键名数组。数组非空时，点击会按 `key` 优先读取同插件、同槽位当前渲染的 `input` 或 `textarea`，也可跨槽位读取同插件共享 `diff_editor` 可编辑侧的实时全文。覆盖保存时可用 `include_input_keys: ["workspace-diff-editor"]` 取得冲突后继续编辑的内容。未找到的键会被略过。`ui.action.payload` 的 `inputs` 对象保存这些值。原载荷为对象时以采集结果覆盖其 `inputs` 字段，省略原载荷或传 null 时只发送 `inputs`，为其他类型时原载荷放入 `value` 字段。省略此属性或传空数组时直接使用原载荷。
-- `textarea.allow_images` 默认 `false`。启用后，聚焦时可用 Cmd+V 粘贴图片，也可拖入本地图片文件。输入框上方显示可删除的缩略图。每个输入框可附 6 张图片，单张最大 20 MiB。声明的 `revision` 变化时清空附件。
+- `textarea.allow_images` 默认 `false`。启用后，聚焦时可用 Cmd+V 粘贴图片，也可拖入本地图片文件。输入框上方显示可删除的缩略图。每个输入框可附 6 张图片，单张最大 20 MiB。同一输入框带图提交后，保持 `action_id` 并更新 `revision`、回显空值表示确认该批附件，期间新追加的图片会保留。派发失败时撤销该批次的确认标记，草稿保留供重试。无待确认批次时更新 `revision`、切换动作并更新 `revision` 或禁用图片会清空附件。
 - `button.pick_images_for_key: "draft"` 打开系统文件选择器，选中的图片追加到同插件、同槽位中 `key: "draft"` 且允许图片的输入框。此按钮可省略 `action_id`。同时提供两字段时点击由宿主处理。
-- 图片对象格式为 `{"media_type":"image/png","data_base64":"<标准 Base64>","filename":"图.png","width":640,"height":480,"path":"/本地/图.png"}`，仅 `media_type` 和 `data_base64` 必填。宿主生成的对象可直接传给 `core.send_prompt` 和 `core.submit_follow_up` 的 `images`。两种 RPC 同时兼容旧的 `{path,mime_type,name?}`。新对象提供现有文件路径时复用该文件，缺少可用路径时保存 Base64 图片。插件传回内容较大的图片帧时，`core.send_prompt`、`core.submit_follow_up`、`plugins.dispatch_action`、`ui.render` 和 `ui.render_patch` 的 NDJSON 行上限为 162 MiB，其余操作沿用 2 MiB。超限请求返回 `payload_too_large`。为使宿主在丢弃超长行时仍能识别请求，发送方应把 id 和 method 放在大载荷之前。
+- 图片对象格式为 `{"media_type":"image/png","data_base64":"<标准 Base64>","filename":"图.png","width":640,"height":480,"path":"/本地/图.png"}`，仅 `media_type` 和 `data_base64` 必填。宿主生成的对象可直接传给 `core.send_prompt` 和 `core.submit_follow_up` 的 `images`。两种 RPC 同时兼容旧的 `{path,mime_type,name?}`。宿主输入框的 path 是临时路径，移除或清空草稿后可失效。含 data_base64 时只使用解码内容，按会话托管新副本。旧式路径仅借用，原件由提供方管理，删除会话时保留。插件传回内容较大的图片帧时，`core.send_prompt`、`core.submit_follow_up`、`plugins.dispatch_action`、`ui.render` 和 `ui.render_patch` 的 NDJSON 行上限为 162 MiB，其余操作沿用 2 MiB。超限请求返回 `payload_too_large`。为使宿主在丢弃超长行时仍能识别请求，发送方应把 id 和 method 放在大载荷之前。
 - Enter 提交有图片时发出 `{"value":"","trigger":"submit","images":[<图片对象>]}`，允许空文本。按钮采集有图片的输入框时发出 `{"inputs":{"draft":""},"input_images":{"draft":[<图片对象>]}}`。宿主只将有附件的键放进 `input_images`，无附件时省略该字段。原载荷中同名的 `input_images` 会被采集值替换，已有的 `images` 字段按原载荷透传。
 - `chat_composer` 复用指挥台输入框和行内控制卡。必填 `input_key`、`value` 和 `action_id`，可选 `key` 定位整棵节点。按钮用 `input_key` 采集草稿和图片或打开图片选择器。`placeholder`、`rows`、`max_rows`、`submit_on_enter`、`emit_on_change`、`revision`、`completions`、`allow_images` 及动作载荷沿用 `textarea`。同一插件槽位内为各输入框使用不同的输入键，并在需要保留草稿的刷新中保持该键稳定。
 - `reply_to` 提供 `label`、`cancel_action_id` 和可选 `cancel_payload`。`queue` 提供 `title`、可选的头部 `resume` 动作与 `items`。队列项提供 `id`、`preview`、`remove_action_id`，可选 `target`、无符号 32 位整数 `image_count`、`paused_hint`、`resume` 和 `remove_payload`。`resume` 接收 `{label, action_id, payload?}`。
@@ -386,7 +404,7 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 - `actions` 与 `tags` 接收任意声明式节点，可通过 `ui.render_patch` 按键更新各插槽及整条消息。引用会话事件由宿主直接读取，插件进程继续通过既有核心 RPC 获取其所需数据。
 - `chat_timeline` 与指挥台共用聊天阅读区。必填 `items`，接收消息、日期分隔及其他声明式节点。可选 `header`、`footer` 接收分页或状态节点，`empty_state` 在没有条目时居中展示。可按 `key` 更新整条时间线、各插槽或其中的消息。
 - `anchor_key` 为阅读位置的语义键，例如群聊 ID 与当前话题 ID 的组合。宿主按插件、槽位、时间线及阅读键隔离卷动和跟随状态。`stick_to_bottom` 默认 `true`。滚离底部时保留在读条目，回到底部后恢复跟随。插件从 `false` 恢复为 `true` 时回到最新内容。
-- `minimap` 提供左侧跳转索引。每项的 `id` 对应 `items` 中某个条目的 `key`，`preview` 用于提示。可选 `loaded` 默认 `true`，`accent` 和 `substantial` 分别标明高亮及较长条目。未加载项可声明 `on_jump_unloaded_action_id` 与 `on_jump_unloaded_payload`，由插件分页加载。响应应保持同一阅读键及索引 ID，并为返回的目标条目使用该键，宿主在新布局中定位。替换时间线或槽位后目标仍缺失或尚未加载时，宿主结束本次跳转并保持浏览位置。消息子节点补丁不结束分页等待。
+- `minimap` 提供时间线右侧的跳转索引。至少两项时，悬停右缘或用键盘聚焦「对话轮次跳转」即可展开，即使当前页不足一屏也可使用。索引可独立滚动，悬停或聚焦条目时在左侧即时显示预览。正文溢出时右侧常驻淡色滑块，拖拽期间收起索引与预览。设置 `stick_to_bottom: false` 时，拖到当前页底部仍保留浏览位置。每项的 `id` 对应 `items` 中某个条目的 `key`，`preview` 用于提示。可选 `loaded` 默认 `true`，`accent` 和 `substantial` 分别标明高亮及较长条目。未加载项可声明 `on_jump_unloaded_action_id` 与 `on_jump_unloaded_payload`，由插件分页加载。响应应保持同一阅读键及索引 ID，并为返回的目标条目使用该键，宿主在新布局中定位。替换时间线或槽位后目标仍缺失或尚未加载时，宿主结束本次跳转并保持浏览位置。消息子节点补丁不结束分页等待。
 - `presentation` 默认为 `structured`。预留的 `terminal` 在当前 GUI 中继续显示结构化条目。提供有效的 `terminal_session_id` 时，可由用户点击系统终端接管。协议字段可供未来非 GUI / TUI 渲染器消费。原生终端展示由后续宿主在显式的 PTY 生命周期、输入、大小、退出与权限边界上挂载，插件声明仅表达展示意图。
 - `image` 格式为 `{kind:"image",key?,path?,data_url?,media_type?,data_base64?,alt?,width?,height?,max_width?,max_height?,radius?}`。尺寸为像素，`radius` 接受像素数值或 `none`、`sm`、`md`、`lg`、`full`。图片来源可为现有本地 `path`、`data:<MIME>;base64,<数据>`，或 `media_type` 加 `data_base64`。宿主优先使用现有路径并支持点击打开。加载失败时显示含 `alt` 的占位。
 - `ui.set_status_items({items})` 更新输入区状态项，最多 6 个。`ui.set_session_tags({tags})` 替换会话标签集合。`ui.set_turn_annotations({session_id,request_id,items})` 更新指定轮次的注释，最多 4 项，空数组清除。`ui.set_badge` 设置 `rail` 或 `header` 的点状或计数角标，后者需要 `action_id`。

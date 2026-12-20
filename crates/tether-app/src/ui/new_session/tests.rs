@@ -5,9 +5,9 @@ use std::{
 };
 
 use tether_core::{
-    AccessMode, AgentRunner, CancellationToken, ImageAttachment, RunnerError, RunnerEvent,
-    RunnerOutcome, RunnerRequest, Session, SessionEventKind, SessionOrigin, SessionStatus,
-    SqliteStore, TetherRuntime, Workspace,
+    AccessMode, AgentRunner, CancellationToken, RunnerError, RunnerEvent, RunnerOutcome,
+    RunnerRequest, Session, SessionEventKind, SessionOrigin, SessionStatus, SqliteStore,
+    TetherRuntime, Workspace,
 };
 
 use gpui_kit::{
@@ -132,12 +132,10 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
     runtime
         .move_workspace(&workspace.id, Some(&group.id), None)
         .unwrap();
-    let image = ImageAttachment {
-        path: directory.path().join("test.png"),
-        mime_type: "image/png".into(),
-        name: None,
-    };
-    fs::write(&image.path, b"\x89PNG\r\n\x1a\n").unwrap();
+    let image = runtime
+        .stage_draft_image(b"image", "image/png", None)
+        .unwrap();
+    let draft_path = image.path.clone();
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(820.), px(540.)), |window, cx| {
         let mut view = TetherWindow::loading(window, cx, View::Command, false);
@@ -232,7 +230,7 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
             assert_eq!(draft.options.thinking_level.as_deref(), Some("high"));
             assert_eq!(draft.options.service_tier.as_deref(), Some("priority"));
             let id = draft.id.clone();
-            view.draft_images.insert(id.clone(), vec![image.clone()]);
+            view.draft_images.insert(id.clone(), vec![image]);
 
             view.submit_prompt(window, cx);
 
@@ -241,6 +239,8 @@ fn submits_a_draft_as_a_new_session_and_its_first_prompt(cx: &mut TestAppContext
         })
         .unwrap();
 
+    cx.run_until_parked();
+    assert!(!draft_path.exists());
     let sessions = runtime.list_sessions().unwrap();
     assert_eq!(sessions.len(), 2);
     // 两次发送在不同的工作线程上，按会话定位实际收到的请求。
@@ -739,12 +739,9 @@ fn sidebar_drafts_keep_text_images_and_submission_in_their_workspace(cx: &mut Te
             )
             .unwrap()
     });
-    let image = ImageAttachment {
-        path: root.path().join("A.png"),
-        mime_type: "image/png".into(),
-        name: Some("A.png".into()),
-    };
-    fs::write(&image.path, b"\x89PNG\r\n\x1a\n").unwrap();
+    let image = runtime
+        .stage_draft_image(b"image", "image/png", Some("A.png".into()))
+        .unwrap();
     let events = runtime.subscribe();
     cx.update(gpui_kit::init);
     let handle = cx.open_window(size(px(1100.), px(650.)), |window, cx| {
@@ -794,12 +791,9 @@ fn sidebar_drafts_keep_text_images_and_submission_in_their_workspace(cx: &mut Te
         })
         .unwrap();
     visual.simulate_input("QA draft for B");
-    let image_b = ImageAttachment {
-        path: root.path().join("B.png"),
-        name: Some("B.png".into()),
-        ..image.clone()
-    };
-    fs::copy(&image.path, &image_b.path).unwrap();
+    let image_b = runtime
+        .stage_draft_image(b"image", "image/png", Some("B.png".into()))
+        .unwrap();
     handle
         .update(&mut visual, |view, _, _| {
             view.draft_images
@@ -815,10 +809,7 @@ fn sidebar_drafts_keep_text_images_and_submission_in_their_workspace(cx: &mut Te
                 view.drafts[&draft_a].read(cx).value().as_ref(),
                 "QA draft for A"
             );
-            assert_eq!(
-                view.draft_images[&draft_a].as_slice(),
-                std::slice::from_ref(&image)
-            );
+            assert!(Arc::ptr_eq(&view.draft_images[&draft_a][0], &image));
             view.submit_prompt(window, cx);
             assert!(!view.drafts.contains_key(&draft_a));
             assert!(!view.draft_images.contains_key(&draft_a));
@@ -829,13 +820,15 @@ fn sidebar_drafts_keep_text_images_and_submission_in_their_workspace(cx: &mut Te
             );
         })
         .unwrap();
+    visual.run_until_parked();
     let call = calls.recv_timeout(Duration::from_secs(3)).unwrap();
     assert_eq!(
         call.workspace_path,
         root.path().join("A").canonicalize().unwrap()
     );
     assert_eq!(call.prompt, "QA draft for A");
-    assert_eq!(call.images, [image]);
+    assert_ne!(call.images[0].path, image.path);
+    assert_eq!(fs::read(&call.images[0].path).unwrap(), b"image");
     click(&mut visual, row_b);
     click(&mut visual, "new-session");
     handle
@@ -846,7 +839,7 @@ fn sidebar_drafts_keep_text_images_and_submission_in_their_workspace(cx: &mut Te
                 view.drafts[&draft_b].read(cx).value().as_ref(),
                 "QA draft for B"
             );
-            assert_eq!(view.draft_images[&draft_b], [image_b]);
+            assert!(Arc::ptr_eq(&view.draft_images[&draft_b][0], &image_b));
         })
         .unwrap();
     click(&mut visual, format!("plugin-tab-close:{draft_b}").leak());
@@ -859,4 +852,85 @@ fn sidebar_drafts_keep_text_images_and_submission_in_their_workspace(cx: &mut Te
             assert!(!view.draft_images.contains_key(&draft_b));
         })
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn submitting_images_preserves_later_edits_and_session_deletion_releases_both_copies(
+    cx: &mut TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(
+        TetherRuntime::new(
+            SqliteStore::open_in_memory_with_attachments(root.path().join("attachments")).unwrap(),
+        )
+        .unwrap(),
+    );
+    let (sent, requests) = mpsc::channel();
+    let runner = Arc::new(TestRunner(sent));
+    let info = runner.detect();
+    runtime.register_runner(runner);
+    let workspace = runtime
+        .add_workspace(root.path(), AccessMode::ReadOnly)
+        .unwrap();
+    let session = runtime
+        .create_session(
+            &workspace.id,
+            "test-runner",
+            SessionOrigin::Local,
+            "测试",
+            Some("test-model".into()),
+            Some("high".into()),
+        )
+        .unwrap();
+    let id = session.id.clone();
+    let events = runtime.subscribe();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(960.), px(600.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.state = ConsoleState::load(&runtime).unwrap();
+        view.state.runners = vec![info];
+        view.runtime = Some(runtime.clone());
+        view.restore_startup_session(window, cx);
+        view.draft(&id, window, cx);
+        view
+    });
+    let (first, later) = handle
+        .update(cx, |view, window, cx| {
+            let first = crate::attachments::AttachmentSource::Bytes(b"\x89PNG\r\n\x1a\n".to_vec())
+                .save(&runtime)
+                .unwrap();
+            let later = runtime
+                .stage_draft_image(b"later", "image/png", None)
+                .unwrap();
+            let paths = (first.path.clone(), later.path.clone());
+            view.draft_images.insert(id.clone(), vec![first]);
+            view.submit_prompt(window, cx);
+            view.draft_images.get_mut(&id).unwrap().push(later);
+            view.drafts[&id].update(cx, |input, cx| input.set_value("下一条", window, cx));
+            paths
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let request = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+    let owned = &request.images[0].path;
+    assert!(!first.exists() && later.exists() && owned.exists());
+    handle
+        .update(cx, |view, _, cx| {
+            assert_eq!(view.drafts[&id].read(cx).value().as_str(), "下一条");
+            assert_eq!(view.draft_images[&id].len(), 1);
+        })
+        .unwrap();
+    loop {
+        if matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(),tether_core::RuntimeEvent::SessionUpserted(s) if s.status==SessionStatus::Completed)
+        {
+            break;
+        }
+    }
+    runtime.delete_session(&id).unwrap();
+    handle
+        .update(cx, |view, window, cx| {
+            view.sync_events(events.try_iter(), window, cx)
+        })
+        .unwrap();
+    assert!(!later.exists() && !owned.parent().unwrap().exists());
 }

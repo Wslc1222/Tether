@@ -46,6 +46,7 @@ impl PluginRenderer<'_, '_> {
         path: SharedString,
     ) -> AnyElement {
         let anchor = SharedString::from(node.anchor_key.clone().unwrap_or_default());
+        let scope = SharedString::from(format!("{}:{path}:{anchor}", path.len()));
         let cache = self
             .widgets
             .timeline_views
@@ -239,14 +240,14 @@ impl PluginRenderer<'_, '_> {
                     cx.notify();
                 });
             });
-            viewport.rail(&path, entries, jump, self.window, self.cx)
+            viewport.rail(&scope, entries, jump, self.window, self.cx)
         });
 
         Timeline {
-            id: path,
+            id: scope,
             selector: "plugin-node:chat-timeline",
             viewport: view.viewport,
-            focus: Some(view.focus),
+            focus: view.focus,
             content,
             rail,
             sync_embeds: self.slot == Surface::Slot(PluginSlot::MainView),

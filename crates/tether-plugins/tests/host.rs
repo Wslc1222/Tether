@@ -986,3 +986,127 @@ for line in sys.stdin:
         1
     );
 }
+
+#[test]
+fn session_notifications_require_a_startup_process() {
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-manifest-v3.schema.json"
+    ))
+    .unwrap();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_plugin(dir.path(), "routing", "");
+    fs::write(path.with_file_name("index.html"), "").unwrap();
+    for (entry, mode, valid) in [
+        (true, "startup", true),
+        (true, "on_demand", false),
+        (false, "startup", false),
+    ] {
+        let mut manifest = json!({
+            "protocol_version":3,"id":"routing","name":"提醒","version":"1","activation":mode,
+            "slots":["main_view"],"webview":{"entry":"index.html"},
+            "entries":{"session_notifications":true,"rail":{"icon":"list","label":"提醒","target":"main_view"}}
+        });
+        if entry {
+            manifest["entry"] = json!("python3 main.py");
+        }
+        assert_eq!(validator.is_valid(&manifest), valid);
+        fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
+        let host = discover(runtime(), dir.path(), [dir.path()]);
+        assert_eq!(host.snapshot("routing").is_some(), valid);
+    }
+}
+
+#[tokio::test]
+async fn session_notification_routes_are_ordered_atomic_and_process_scoped() {
+    for allowed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_plugin(
+            dir.path(),
+            "routing",
+            r#"
+import json, sys, os
+def send(i, params):
+    print(json.dumps(dict(id=i,method='ui.set_session_notifications',params=params)),flush=True)
+def expect(i, error=None):
+    response=json.loads(sys.stdin.readline())
+    assert response['id']==i, response
+    if error:
+        assert response['error']['code']==error, response
+    else:
+        assert response['result']=={'ok':True}, response
+assert json.loads(sys.stdin.readline())['event']=='host.init'
+item=dict(session_id=' s ',action_id=' open ',subtitle=' 群 ',payload=[1])
+if os.path.exists('allowed'):
+    for i in range(40):
+        send(i,dict(items=[dict(item,session_id=str(i))]))
+    send(40,dict(items=[]))
+    send(41,dict(items=[item]))
+    for i in range(42):
+        expect(i)
+    for params in [[[]], dict(items=[['s','open',None]]), dict(items={}),
+                   dict(items=[item,dict(item,session_id='s')]),dict(items=[],extra=True),
+                   *[dict(items=[dict(item,**{k:' '})]) for k in ('action_id','session_id','subtitle','extra')]]:
+        send(42,params)
+        expect(42,'invalid_params')
+else:
+    send(0,dict(items=[item]))
+    expect(0,'forbidden')
+print(json.dumps(dict(event='app.log',params=dict(level='info',message='checked'))),flush=True)
+for line in sys.stdin:
+    if json.loads(line)['event']=='ui.action': sys.exit(1)
+"#,
+        );
+        if allowed {
+            fs::write(path.with_file_name("allowed"), "").unwrap();
+            fs::write(
+                &path,
+                format!(
+                    "{}\n[entries]\nsession_notifications=true",
+                    fs::read_to_string(&path).unwrap()
+                ),
+            )
+            .unwrap();
+        }
+        let host = discover(runtime(), dir.path(), [dir.path()]);
+        let mut changes = host.subscribe();
+        host.start_enabled_plugins().await;
+        wait_change(&mut changes, "routing", |change| {
+            *change == PluginChange::Logs
+                && host
+                    .snapshot("routing")
+                    .unwrap()
+                    .logs
+                    .iter()
+                    .any(|log| log.message == "checked")
+        })
+        .await;
+        let routes = host.snapshot("routing").unwrap().session_notifications;
+        assert_eq!(routes.len(), usize::from(allowed));
+        if allowed {
+            assert_eq!(routes["s"].action_id, "open");
+            assert_eq!(routes["s"].subtitle.as_deref(), Some("群"));
+            assert_eq!(routes["s"].payload, Some(json!([1])));
+            for enabled in [false, true] {
+                host.set_plugin_enabled("routing", enabled).unwrap();
+                assert_eq!(
+                    host.snapshot("routing").unwrap().session_notifications,
+                    routes
+                );
+            }
+            host.dispatch_action_from("routing", "exit", json!(null), "notification", None)
+                .await
+                .unwrap();
+            wait_change(&mut changes, "routing", |change| {
+                matches!(change, PluginChange::State(PluginState::Crashed { .. }))
+            })
+            .await;
+            assert!(host
+                .snapshot("routing")
+                .unwrap()
+                .session_notifications
+                .is_empty());
+        }
+        host.stop_all().await;
+    }
+}

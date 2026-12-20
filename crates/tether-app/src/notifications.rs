@@ -9,7 +9,17 @@ use tether_core::{PendingApproval, PendingUserQuestion, SessionEventKind};
 pub(crate) enum NotificationTarget {
     Session(String),
     BotWeb(String),
-    Plugin(String),
+    Plugin(PluginNotification),
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PluginNotification {
+    pub plugin_id: String,
+    pub action_id: String,
+    pub payload: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_session_id: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -25,7 +35,7 @@ pub(crate) struct NotificationPayload {
 pub(crate) enum NotificationAction {
     OpenSession(String),
     OpenBotWeb(String),
-    Plugin(String, String, serde_json::Value),
+    Plugin(PluginNotification),
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -38,9 +48,19 @@ impl NotificationAction {
     fn from_user_info(kind: Option<&str>, id: Option<String>) -> Option<Self> {
         let id = id.filter(|id| !id.trim().is_empty())?;
         match kind? {
-            "plugin" => serde_json::from_str(&id)
-                .ok()
-                .map(|(owner, action, payload)| Self::Plugin(owner, action, payload)),
+            "plugin" => {
+                // serde 的结构体反序列化也接受按字段顺序排列的旧三元组。
+                let mut callback: PluginNotification = serde_json::from_str(&id).ok()?;
+                callback.plugin_id = callback.plugin_id.trim().to_owned();
+                if callback.plugin_id.is_empty() || callback.action_id.trim().is_empty() {
+                    return None;
+                }
+                callback.fallback_session_id = callback
+                    .fallback_session_id
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty());
+                Some(Self::Plugin(callback))
+            }
             SESSION_KIND => Some(Self::OpenSession(id)),
             BOT_WEB_KIND | "brain_web" => Some(Self::OpenBotWeb(id)),
             _ => None,
@@ -580,15 +600,18 @@ mod macos {
             }
             content.setBody(&NSString::from_str(body));
             content.setSound(Some(&UNNotificationSound::defaultSound()));
-            if let Some(target) = target {
-                let (kind, id) = match target {
-                    NotificationTarget::Plugin(callback) => ("plugin", callback),
-                    NotificationTarget::Session(id) => (SESSION_KIND, id),
-                    NotificationTarget::BotWeb(id) => (BOT_WEB_KIND, id),
-                };
+            let user_info = match target {
+                Some(NotificationTarget::Plugin(callback)) => serde_json::to_string(callback)
+                    .ok()
+                    .map(|id| ("plugin", id)),
+                Some(NotificationTarget::Session(id)) => Some((SESSION_KIND, id.clone())),
+                Some(NotificationTarget::BotWeb(id)) => Some((BOT_WEB_KIND, id.clone())),
+                Some(NotificationTarget::None) | None => None,
+            };
+            if let Some((kind, id)) = user_info {
                 let info = NSDictionary::from_retained_objects(
                     &[&*NSString::from_str("kind"), &*NSString::from_str("id")],
-                    &[NSString::from_str(kind), NSString::from_str(id)],
+                    &[NSString::from_str(kind), NSString::from_str(&id)],
                 );
                 // SAFETY: 擦除字典的泛型参数仅放宽类型。NSString 键值可作为属性列表传递。
                 unsafe { content.setUserInfo(&Retained::cast_unchecked::<NSDictionary>(info)) };
@@ -625,6 +648,38 @@ mod tests {
             (NativeStatus::Ephemeral, NotificationAccess::Authorized),
         ] {
             assert_eq!(macos::notification_access(native), expected);
+        }
+    }
+
+    #[test]
+    fn plugin_callbacks_read_legacy_tuples_and_named_objects() {
+        let parse = |id: &str| NotificationAction::from_user_info(Some("plugin"), Some(id.into()));
+        let mut callback = PluginNotification {
+            plugin_id: "owner".into(),
+            action_id: " open ".into(),
+            payload: serde_json::json!([1]),
+            fallback_session_id: None,
+        };
+        for input in [
+            r#"["owner"," open ",[1]]"#,
+            r#"{"plugin_id":" owner ","action_id":" open ","payload":[1],"fallback_session_id":" "}"#,
+        ] {
+            assert_eq!(
+                parse(input),
+                Some(NotificationAction::Plugin(callback.clone()))
+            );
+        }
+        callback.fallback_session_id = Some("session".into());
+        let encoded = serde_json::to_string(&callback).unwrap();
+        assert!(encoded.starts_with('{'));
+        assert_eq!(parse(&encoded), Some(NotificationAction::Plugin(callback)));
+        for invalid in [
+            r#"[" ","open",null]"#,
+            r#"["owner"," ",null]"#,
+            r#"{"plugin_id":"owner","action_id":" ","payload":null}"#,
+            "",
+        ] {
+            assert_eq!(parse(invalid), None);
         }
     }
 

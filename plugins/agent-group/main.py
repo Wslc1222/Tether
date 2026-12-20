@@ -298,19 +298,36 @@ class AgentGroupPlugin:
 
     def sync_session_tags(self):
         self.session_tags_dirty = False
-        tags = [{
-            "session_id": session_id,
-            "item": {
-                "id": "agent-group",
-                "label": tag["label"],
-                "tooltip": f"群聊：{tag['label']}",
-                "icon": "messages-square",
-                "tone": "info",
+        tags = []
+        notifications = []
+        for session_id, tag in self.store.session_tags().items():
+            tags.append({
+                "session_id": session_id,
+                "item": {
+                    "id": "agent-group",
+                    "label": tag["label"],
+                    "tooltip": f"群聊：{tag['label']}",
+                    "icon": "messages-square",
+                    "tone": "info",
+                    "action_id": "open_group",
+                    "payload": {"group_id": tag["group_id"], "topic_id": tag["topic_id"]},
+                },
+            })
+            notification = {
+                "session_id": session_id,
                 "action_id": "open_group",
-                "payload": {"group_id": tag["group_id"], "topic_id": tag["topic_id"]},
-            },
-        } for session_id, tag in self.store.session_tags().items()]
+                "payload": {
+                    "group_id": tag["group_id"],
+                    "topic_id": tag["topic_id"],
+                    "session_id": session_id,
+                },
+            }
+            subtitle = (tag.get("label") or "").strip()
+            if subtitle:
+                notification["subtitle"] = subtitle
+            notifications.append(notification)
         self.rpc("ui.set_session_tags", {"tags": tags})
+        self.rpc("ui.set_session_notifications", {"items": notifications})
 
     def update_app(self, state):
         self.active_workspace_id = state.get("active_workspace_id")
@@ -1040,7 +1057,7 @@ class AgentGroupPlugin:
         mcp.register_resources(self)
         self.toast("群设置已保存", "success")
 
-    def open_session(self, session_id):
+    def open_session(self, session_id, *, sync_options=True):
         if not session_id or session_id not in self.sessions:
             self.toast("原会话已不可用", "warning")
             return
@@ -1052,10 +1069,47 @@ class AgentGroupPlugin:
         def navigate():
             self.rpc("app.navigate", {"view": "command", "session_id": session_id}, opened)
 
-        if self.store.member_for_session(session_id):
+        if sync_options and self.store.member_for_session(session_id):
             self.orchestrator.sync_session_options(session_id, navigate)
         else:
             navigate()
+
+    def open_group(self, payload):
+        def fallback(message="目标群聊或话题已不可用"):
+            session_id = payload.get("session_id")
+            if isinstance(session_id, str) and session_id.strip():
+                self.open_session(session_id, sync_options=False)
+            else:
+                self.toast(message, "warning")
+
+        group_id = payload.get("group_id")
+        try:
+            group = self.store.get_group(group_id) if isinstance(group_id, str) and group_id else None
+        except ValueError:
+            group = None
+        if not group or group["archived"]:
+            fallback()
+            return
+        topic_id = payload.get("topic_id")
+        if topic_id:
+            topic = self.store.get_topic(topic_id) if isinstance(topic_id, str) else None
+            if not topic or topic["group_id"] != group["id"]:
+                fallback()
+                return
+            if topic["status"] != "active":
+                try:
+                    self.store.reopen_topic(group["id"], topic_id)
+                except ValueError:
+                    fallback()
+                    return
+        self.select_group(group["id"], topic_id)
+        self.sync_view_context(*self.selected_group())
+
+        def navigated(ok, _result, error):
+            if not ok:
+                fallback(error.get("message") or "无法打开目标群聊")
+
+        self.rpc("app.navigate", {"view": "plugin:agent-group"}, navigated)
 
     def handle_history_action(self, action, payload):
         history = self.history
@@ -1127,16 +1181,12 @@ class AgentGroupPlugin:
             self.dirty_slots.add("popover")
         elif action == "new_group":
             self.new_group()
-        elif action in ("select_group", "open_group"):
+        elif action == "select_group":
             group = self.store.get_group(payload["group_id"])
             if group and not group["archived"]:
-                topic_id = payload.get("topic_id")
-                if action == "open_group" and topic_id:
-                    self.store.reopen_topic(group["id"], topic_id)
-                self.select_group(group["id"], topic_id)
-                if action == "open_group":
-                    self.sync_view_context(*self.selected_group())
-                    self.rpc("app.navigate", {"view": "plugin:agent-group"})
+                self.select_group(group["id"], payload.get("topic_id"))
+        elif action == "open_group":
+            self.open_group(payload)
         elif action == "open_session":
             self.open_session(payload["session_id"])
         elif slot == "modal" and self.modal_kind == "history":

@@ -1,4 +1,5 @@
 use super::*;
+use uuid::Uuid;
 
 const PNG: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0,
@@ -29,7 +30,7 @@ fn identifies_supported_magic_and_rejects_misleading_extensions() {
 #[test]
 fn persists_a_normalized_copy_and_rejects_invalid_and_oversized_sources() {
     let directory = tempfile::tempdir().unwrap();
-    let storage = directory.path().join("attachments");
+    let storage = TetherRuntime::new(tether_core::SqliteStore::open_in_memory().unwrap()).unwrap();
     let original = directory.path().join("截图.PNG");
     fs::write(&original, PNG).unwrap();
     let attachment = AttachmentSource::File(original.clone())
@@ -37,7 +38,8 @@ fn persists_a_normalized_copy_and_rejects_invalid_and_oversized_sources() {
         .unwrap();
     fs::remove_file(&original).unwrap();
     assert_eq!(fs::read(&attachment.path).unwrap(), PNG);
-    assert_eq!(attachment.path.parent(), Some(storage.as_path()));
+    let run = attachment.path.parent().unwrap();
+    assert_eq!(run.parent().unwrap().file_name().unwrap(), "drafts");
     assert_eq!(attachment.path.extension().unwrap(), "png");
     assert!(Uuid::parse_str(attachment.path.file_stem().unwrap().to_str().unwrap()).is_ok());
     assert_eq!(attachment.name.as_deref(), Some("截图.PNG"));
@@ -59,7 +61,9 @@ fn persists_a_normalized_copy_and_rejects_invalid_and_oversized_sources() {
         .unwrap_err()
         .to_string()
         .contains("20 MiB"));
-    assert_eq!(fs::read_dir(storage).unwrap().count(), 1);
+    let path = attachment.path.clone();
+    drop(attachment);
+    assert!(!path.exists());
 }
 
 #[cfg(target_os = "macos")]
@@ -68,7 +72,7 @@ fn normalizes_native_tiff_clipboard_data_to_png() {
     use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
     use objc2_foundation::{NSData, NSDictionary};
 
-    let directory = tempfile::tempdir().unwrap();
+    let runtime = TetherRuntime::new(tether_core::SqliteStore::open_in_memory().unwrap()).unwrap();
     let original = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(PNG)).unwrap();
     let tiff = unsafe {
         original
@@ -76,7 +80,7 @@ fn normalizes_native_tiff_clipboard_data_to_png() {
     }
     .unwrap();
     let attachment = AttachmentSource::Bitmap(tiff.to_vec())
-        .save(directory.path())
+        .save(&runtime)
         .unwrap();
     assert_eq!(attachment.mime_type, "image/png");
     assert_eq!(
@@ -175,7 +179,7 @@ fn gif_frames_are_cropped_with_delays_and_visible_images_are_never_evicted() {
 #[cfg(target_os = "macos")]
 #[test]
 fn extreme_aspect_ratios_keep_cover_resolution_and_center_detail() {
-    let directory = tempfile::tempdir().unwrap();
+    let runtime = TetherRuntime::new(tether_core::SqliteStore::open_in_memory().unwrap()).unwrap();
     let renderer = SvgRenderer::new(Arc::new(()));
     for (width, height) in [(1920u32, 240u32), (240, 1920)] {
         let mut bitmap = vec![0; 54 + width as usize * height as usize * 4];
@@ -201,9 +205,7 @@ fn extreme_aspect_ratios_keep_cover_resolution_and_center_detail() {
                 &[255, 0, 0, 255]
             });
         }
-        let original = AttachmentSource::Bitmap(bitmap)
-            .save(directory.path())
-            .unwrap();
+        let original = AttachmentSource::Bitmap(bitmap).save(&runtime).unwrap();
         for target in [ThumbnailSize::Chat, ThumbnailSize::Composer] {
             let key = ThumbnailKey {
                 path: original.path.clone(),

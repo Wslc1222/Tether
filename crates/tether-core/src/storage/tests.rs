@@ -284,7 +284,7 @@ fn preserves_append_order_and_rolls_back_session_update_on_event_conflict() {
     );
 
     session.status = SessionStatus::Running;
-    assert!(store.record_event(&session, &events[0], None).is_err());
+    assert!(store.record_event(&session, &events[0], None, &[]).is_err());
     assert_eq!(
         store.get_session(&session.id).unwrap().unwrap().status,
         SessionStatus::Idle
@@ -560,13 +560,13 @@ fn tracks_monotonic_session_changes_across_mutations_reopen_and_backfill() {
     s1.status = SessionStatus::Running;
     s1.updated_at_ms = 500;
     store
-        .record_event(&s1, &event("ev-1", "s1", 500), None)
+        .record_event(&s1, &event("ev-1", "s1", 500), None, &[])
         .unwrap();
     s1.status = SessionStatus::Completed;
     s1.updated_at_ms = 600;
     let mut ev2 = event("ev-2", "s1", 600);
     ev2.request_id = Some("req-latest".into());
-    store.record_event(&s1, &ev2, None).unwrap();
+    store.record_event(&s1, &ev2, None, &[]).unwrap();
 
     let after_events = store
         .list_session_changes(p2.next_cursor, 50, None)

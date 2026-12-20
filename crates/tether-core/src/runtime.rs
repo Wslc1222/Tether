@@ -1,13 +1,15 @@
 use crate::{
+    attachments::{AttachmentStore, PendingFiles, UnpublishedFiles},
     runners::{shell_quote, AgyRunner, CodexRunner},
     session::is_bot_prompt_sender,
     storage::now_ms,
-    AccessMode, AccountState, AgentRunner, ApprovalDecision, EventBus, ImageAttachment,
-    PendingApproval, PendingUserQuestion, PermissionMode, RunnerAccountInfo, RunnerBrand,
-    RunnerControl, RunnerError, RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest,
-    RunnerSlashCommand, RunnerSteer, RuntimeEvent, Session, SessionEvent, SessionEventKind,
-    SessionEventsPage, SessionOrigin, SessionStatus, SessionUsage, SqliteStore, StoreError,
-    TokenBreakdown, TurnMetrics, UserQuestionResponse, Workspace, WorkspaceGroup,
+    AccessMode, AccountState, AgentRunner, ApprovalDecision, AttachmentCleanup, AttachmentScan,
+    EventBus, ImageAttachment, ManagedDraftFile, PendingApproval, PendingUserQuestion,
+    PermissionMode, PromptImageSource, RunnerAccountInfo, RunnerBrand, RunnerControl, RunnerError,
+    RunnerEvent, RunnerInfo, RunnerOutcome, RunnerRequest, RunnerSlashCommand, RunnerSteer,
+    RuntimeEvent, Session, SessionEvent, SessionEventKind, SessionEventsPage, SessionOrigin,
+    SessionStatus, SessionUsage, SqliteStore, StoreError, TokenBreakdown, TurnMetrics,
+    UserQuestionResponse, Workspace, WorkspaceGroup,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -176,6 +178,7 @@ pub struct TetherRuntime {
 }
 
 struct RuntimeInner {
+    attachments: Arc<AttachmentStore>,
     state: Mutex<RuntimeState>,
     runners: Mutex<BTreeMap<String, RegisteredRunner>>,
     bus: EventBus,
@@ -195,13 +198,15 @@ struct AccountCache {
 }
 
 struct RuntimeState {
+    #[cfg(test)]
+    fail_worker: bool,
     usages: HashMap<String, SessionUsage>,
     store: SqliteStore,
     title_generation: TitleGenerationConfig,
     permission_mode: PermissionMode,
     runner_env: BTreeMap<String, String>,
     active: HashMap<String, ActiveRequest>,
-    queues: HashMap<String, VecDeque<QueuedPrompt>>,
+    queues: HashMap<String, VecDeque<(QueuedPrompt, PendingFiles)>>,
 }
 
 struct ActiveRequest {
@@ -217,6 +222,7 @@ struct ActiveRequest {
     has_service_tier_override: bool,
     interrupt_for_steer: bool,
     requeued_steers: usize,
+    steers: VecDeque<(RunnerSteer, PendingFiles)>,
     usage_updated: bool,
     timing: TurnTiming,
 }
@@ -252,7 +258,10 @@ impl TetherRuntime {
         Ok(Self {
             bot_tools: Arc::default(),
             inner: Arc::new(RuntimeInner {
+                attachments: AttachmentStore::open(&store).map_err(StoreError::Io)?,
                 state: Mutex::new(RuntimeState {
+                    #[cfg(test)]
+                    fail_worker: false,
                     title_generation: store.title_generation_config()?,
                     store,
                     usages,
@@ -744,14 +753,31 @@ impl TetherRuntime {
         let mut state = self.inner.state.lock().unwrap();
         state.ensure_workspace_idle(id)?;
         let sessions = state.store.list_sessions(Some(id))?;
+        let mut files = Vec::new();
+        for session in &sessions {
+            if session.status == SessionStatus::Running {
+                return Err(RuntimeError::WorkspaceBusy(id.into()));
+            }
+            files.extend(
+                self.inner
+                    .attachments
+                    .registered(&state.store, &session.id)?,
+            );
+        }
         if !state.store.remove_workspace(id)? {
             return Err(RuntimeError::WorkspaceNotFound(id.into()));
         }
         for session in sessions {
-            state.queues.remove(&session.id);
+            if let Some(queue) = state.queues.remove(&session.id) {
+                for (_, pending) in queue {
+                    files.extend(pending.paths);
+                }
+            }
             state.usages.remove(&session.id);
         }
         self.inner.bus.publish(RuntimeEvent::WorkspaceChanged);
+        drop(state);
+        self.reclaim_attachments(files);
         Ok(())
     }
 
@@ -863,14 +889,24 @@ impl TetherRuntime {
         if state.active.contains_key(session_id) || session.status == SessionStatus::Running {
             return Err(RuntimeError::SessionBusy(session_id.into()));
         }
+        let mut files = self
+            .inner
+            .attachments
+            .registered(&state.store, session_id)?;
         if !state.store.delete_session(session_id)? {
             return Err(RuntimeError::SessionNotFound(session_id.into()));
         }
-        state.queues.remove(session_id);
+        if let Some(queue) = state.queues.remove(session_id) {
+            for (_, pending) in queue {
+                files.extend(pending.paths);
+            }
+        }
         state.usages.remove(session_id);
         self.inner
             .bus
             .publish(RuntimeEvent::SessionDeleted(session_id.into()));
+        drop(state);
+        self.reclaim_attachments(files);
         Ok(())
     }
 
@@ -996,6 +1032,68 @@ impl TetherRuntime {
         ))
     }
 
+    /// 创建仅由当前宿主持有的临时草稿，最后一个句柄释放时清理。
+    pub fn stage_draft_image(
+        &self,
+        bytes: &[u8],
+        mime_type: &str,
+        name: Option<String>,
+    ) -> std::io::Result<Arc<ManagedDraftFile>> {
+        self.inner.attachments.stage(bytes, mime_type, name)
+    }
+
+    fn with_attachment_references<T>(
+        &self,
+        operation: impl FnOnce(&AttachmentStore, HashSet<std::ffi::OsString>) -> std::io::Result<T>,
+    ) -> Result<T, StoreError> {
+        let attachments = &self.inner.attachments;
+        let _gate = attachments.gate.write().unwrap();
+        let _lock = attachments.maintenance()?;
+        let mut refs = HashSet::new();
+        {
+            let state = self.inner.state.lock().unwrap();
+            for (prompt, _) in state.queues.values().flatten() {
+                refs.extend(prompt.images.iter().map(|i| i.path.clone()));
+            }
+            for (steer, _) in state.active.values().flat_map(|a| &a.steers) {
+                refs.extend(steer.images.iter().map(|i| i.path.clone()));
+            }
+        }
+        if !attachments.disk_references(&mut refs)? {
+            attachments.read_references(&self.inner.state.lock().unwrap().store.db, &mut refs)?;
+        }
+        Ok(operation(
+            attachments,
+            AttachmentStore::referenced_names(refs),
+        )?)
+    }
+
+    fn reclaim_attachments(&self, mut files: Vec<String>) {
+        if files.is_empty() {
+            return;
+        }
+        // 删除事务已提交。无法核实归属或剩余引用时，保留文件供后续显式扫描。
+        let _ = self.with_attachment_references(|attachments, names| {
+            files.retain(|rel| {
+                Path::new(rel)
+                    .file_name()
+                    .is_some_and(|name| !names.contains(name))
+            });
+            attachments.remove_files(files);
+            Ok(())
+        });
+    }
+
+    /// 只读扫描，返回本运行时最近一次扫描的确认令牌。
+    pub fn scan_orphan_attachments(&self) -> Result<AttachmentScan, StoreError> {
+        self.with_attachment_references(AttachmentStore::scan)
+    }
+
+    /// 再次核对引用，只处理上次扫描且未发生变化的图片。
+    pub fn cleanup_orphan_attachments(&self, token: &str) -> Result<AttachmentCleanup, StoreError> {
+        self.with_attachment_references(|attachments, refs| attachments.cleanup(token, refs))
+    }
+
     /// 将提示词和运行状态一起提交，再放行后台 Runner。
     pub fn send_prompt(
         &self,
@@ -1026,11 +1124,14 @@ impl TetherRuntime {
         thinking_level: Option<String>,
         service_tier: Option<String>,
     ) -> Result<String, RuntimeError> {
-        match self.submit_prompt(
+        match self.submit_image_sources(
             session_id,
             sender.into(),
             prompt.into(),
-            images,
+            images
+                .into_iter()
+                .map(PromptImageSource::Borrowed)
+                .collect(),
             None,
             thinking_level,
             service_tier,
@@ -1063,11 +1164,14 @@ impl TetherRuntime {
         thinking_level: Option<String>,
         service_tier: Option<String>,
     ) -> Result<FollowUpOutcome, RuntimeError> {
-        self.submit_prompt(
+        self.submit_image_sources(
             session_id,
             sender.into(),
             prompt.into(),
-            images,
+            images
+                .into_iter()
+                .map(PromptImageSource::Borrowed)
+                .collect(),
             Some(mode),
             thinking_level,
             service_tier,
@@ -1075,19 +1179,39 @@ impl TetherRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn submit_prompt(
+    pub fn submit_image_sources(
         &self,
         session_id: &str,
         sender: String,
         text: String,
-        mut images: Vec<ImageAttachment>,
+        sources: Vec<PromptImageSource>,
         mode: Option<FollowUpMode>,
         thinking_level: Option<String>,
         service_tier: Option<String>,
     ) -> Result<FollowUpOutcome, RuntimeError> {
-        if text.trim().is_empty() && images.is_empty() {
+        if text.trim().is_empty() && sources.is_empty() {
             return Err(RuntimeError::EmptyPrompt);
         }
+        let _ingest = (!sources.is_empty()).then(|| self.inner.attachments.gate.read().unwrap());
+        let mut files = UnpublishedFiles::new(self.inner.attachments.clone());
+        if sources
+            .iter()
+            .any(|s| !matches!(s, PromptImageSource::Borrowed(_)))
+        {
+            let state = self.inner.state.lock().unwrap();
+            if mode.is_none() && state.active.contains_key(session_id) {
+                return Err(RuntimeError::SessionBusy(session_id.into()));
+            }
+            let session = state.session(session_id)?;
+            if !self.runner(&session.runner_id)?.supports_images() {
+                return Err(RuntimeError::ImagesNotSupported(session.runner_id));
+            }
+        }
+        let mut images = sources
+            .into_iter()
+            .map(|source| files.ingest(session_id, source))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::Io)?;
         let mut state = self.inner.state.lock().unwrap();
         if mode.is_none() && state.active.contains_key(session_id) {
             return Err(RuntimeError::SessionBusy(session_id.into()));
@@ -1108,11 +1232,13 @@ impl TetherRuntime {
             };
             let cancelled = active.control.cancellation().is_cancelled();
             if mode == FollowUpMode::Steer && active.supports_steer && !cancelled {
-                active.control.push_steer(RunnerSteer {
+                let steer = RunnerSteer {
                     sender,
                     prompt: text,
                     images,
-                });
+                };
+                active.steers.push_back((steer.clone(), files.publish()));
+                active.control.push_steer(steer);
                 return Ok(FollowUpOutcome::Steered {
                     request_id: active.request_id.clone(),
                 });
@@ -1135,7 +1261,7 @@ impl TetherRuntime {
                         .or_else(|| active.thinking_level.clone());
                     prompt.service_tier =
                         prompt.service_tier.or_else(|| active.service_tier.clone());
-                    queue.push_front(prompt);
+                    queue.push_front((prompt, files.publish()));
                     active.interrupt_for_steer = true;
                     active.control.cancellation().cancel();
                     FollowUpOutcome::Steered {
@@ -1143,7 +1269,7 @@ impl TetherRuntime {
                     }
                 }
                 FollowUpMode::Queue | FollowUpMode::Steer => {
-                    queue.push_back(prompt);
+                    queue.push_back((prompt, files.publish()));
                     FollowUpOutcome::Queued { queued_id }
                 }
             };
@@ -1159,7 +1285,9 @@ impl TetherRuntime {
             thinking_level,
             service_tier,
         };
-        let request_id = self.start_request(&mut state, session, runner, workspace, prompt)?;
+        let request_id =
+            self.start_request(&mut state, session, runner, workspace, prompt, &files.paths)?;
+        files.paths.clear();
         Ok(FollowUpOutcome::Started { request_id })
     }
 
@@ -1282,21 +1410,33 @@ impl TetherRuntime {
     }
 
     pub fn remove_queued_prompt(&self, session_id: &str, queued_id: &str) -> bool {
+        let Some(reclaim) = self.remove_queued_prompt_deferred(session_id, queued_id) else {
+            return false;
+        };
+        reclaim();
+        true
+    }
+
+    /// 同步撤队并发布新队列。桌面可将返回的附件回收任务移至后台。
+    pub fn remove_queued_prompt_deferred(
+        &self,
+        session_id: &str,
+        queued_id: &str,
+    ) -> Option<impl FnOnce() + Send + 'static> {
         let mut state = self.inner.state.lock().unwrap();
-        let Some(queue) = state.queues.get_mut(session_id) else {
-            return false;
-        };
-        let Some(index) = queue.iter().position(|prompt| prompt.id == queued_id) else {
-            return false;
-        };
-        queue.remove(index);
+        let queue = state.queues.get_mut(session_id)?;
+        let index = queue
+            .iter()
+            .position(|(prompt, _)| prompt.id == queued_id)?;
+        let (_, pending) = queue.remove(index).unwrap();
         if let Some(active) = state.active.get_mut(session_id) {
             if index < active.requeued_steers {
                 active.requeued_steers -= 1;
             }
         }
         self.publish_queue(&mut state, session_id);
-        true
+        let runtime = self.clone();
+        Some(move || runtime.reclaim_attachments(pending.paths))
     }
 
     /// 重新发送因停止或失败而保留的队首消息。
@@ -1339,18 +1479,16 @@ impl TetherRuntime {
         state: &mut RuntimeState,
         session_id: &str,
     ) -> Result<Option<String>, RuntimeError> {
-        let Some(mut prompt) = state
-            .queues
-            .get(session_id)
-            .and_then(VecDeque::front)
-            .cloned()
-        else {
+        let Some((prompt, files)) = state.queues.get(session_id).and_then(VecDeque::front) else {
             return Ok(None);
         };
+        files.check_queued_files(&self.inner.attachments)?;
+        let mut prompt = prompt.clone();
+        let paths = files.paths.clone();
         // 等待期间工作区或附件可能发生变化，启动时重新检查。
         let (session, runner, workspace) =
             self.prepare_prompt(state, session_id, &mut prompt.images)?;
-        let request_id = self.start_request(state, session, runner, workspace, prompt)?;
+        let request_id = self.start_request(state, session, runner, workspace, prompt, &paths)?;
         state.queues.get_mut(session_id).unwrap().pop_front();
         self.publish_queue(state, session_id);
         Ok(Some(request_id))
@@ -1363,6 +1501,7 @@ impl TetherRuntime {
         runner: Arc<dyn AgentRunner>,
         workspace: Workspace,
         prompt: QueuedPrompt,
+        paths: &[String],
     ) -> Result<String, RuntimeError> {
         let QueuedPrompt {
             id: request_id,
@@ -1397,6 +1536,12 @@ impl TetherRuntime {
         ));
         let worker_control = control.clone();
         let runtime = self.clone();
+        #[cfg(test)]
+        if state.fail_worker {
+            return Err(RuntimeError::Worker(std::io::Error::other(
+                "模拟线程创建失败",
+            )));
+        }
         let (start, ready) = mpsc::channel();
         thread::Builder::new()
             .name("tether-runner".into())
@@ -1442,6 +1587,7 @@ impl TetherRuntime {
             },
             Some((session, SessionStatus::Running)),
             None,
+            paths,
         )?;
         let baseline = control
             .previous_usage
@@ -1463,6 +1609,7 @@ impl TetherRuntime {
                 has_service_tier_override,
                 interrupt_for_steer: false,
                 requeued_steers: 0,
+                steers: VecDeque::new(),
                 usage_updated: false,
                 timing,
             },
@@ -1494,30 +1641,44 @@ impl TetherRuntime {
         &self,
         state: &mut RuntimeState,
         session_id: &str,
-        steers: impl IntoIterator<Item = RunnerSteer>,
-    ) {
-        let mut steers = steers.into_iter().peekable();
-        if steers.peek().is_none() {
-            return;
-        }
+        rejected: Option<RunnerSteer>,
+    ) -> Result<(), RuntimeError> {
         let active = state.active.get_mut(session_id).unwrap();
+        let steers = if let Some(rejected) = rejected {
+            let i = active
+                .steers
+                .iter()
+                .position(|(s, _)| s == &rejected)
+                .ok_or(RuntimeError::InvalidRunnerEvent)?;
+            VecDeque::from([active.steers.remove(i).unwrap()])
+        } else {
+            // 包含执行器已取走、结束前仍未确认的插话。
+            std::mem::take(&mut active.steers)
+        };
+        if steers.is_empty() {
+            return Ok(());
+        }
         let queue = state.queues.entry(session_id.into()).or_default();
-        for steer in steers {
+        for (steer, files) in steers {
             queue.insert(
                 active.requeued_steers,
-                QueuedPrompt {
-                    id: Uuid::new_v4().to_string(),
-                    session_id: session_id.into(),
-                    sender: steer.sender,
-                    text: steer.prompt,
-                    images: steer.images,
-                    thinking_level: None,
-                    service_tier: None,
-                },
+                (
+                    QueuedPrompt {
+                        id: Uuid::new_v4().to_string(),
+                        session_id: session_id.into(),
+                        sender: steer.sender,
+                        text: steer.prompt,
+                        images: steer.images,
+                        thinking_level: None,
+                        service_tier: None,
+                    },
+                    files,
+                ),
             );
             active.requeued_steers += 1;
         }
         self.publish_queue(state, session_id);
+        Ok(())
     }
 
     /// 返回是否找到了运行中请求。子进程清理后广播最终状态。
@@ -1596,7 +1757,8 @@ impl TetherRuntime {
         };
 
         let mut state = self.inner.state.lock().unwrap();
-        self.requeue_steers(&mut state, &session_id, control.drain_remaining_steers());
+        self.requeue_steers(&mut state, &session_id, None)
+            .expect("无条件归还未确认插话");
         let RuntimeState { active, usages, .. } = &mut *state;
         let active = active.get_mut(&session_id).unwrap();
         let ended_at_ms = active.elapsed_ms();
@@ -1645,6 +1807,7 @@ impl TetherRuntime {
                 kind,
                 Some((session, status)),
                 usage.as_ref(),
+                &[],
             )
         });
         let active = state.active.remove(&session_id).unwrap();
@@ -1745,7 +1908,7 @@ impl TetherRuntime {
                 return Ok(());
             }
             RunnerEvent::SteerRejected(steer) => {
-                self.requeue_steers(&mut state, session_id, [steer]);
+                self.requeue_steers(&mut state, session_id, Some(steer))?;
                 return Ok(());
             }
             RunnerEvent::QuestionRequested(request) => {
@@ -1817,6 +1980,7 @@ impl TetherRuntime {
                     kind,
                     None,
                     None,
+                    &[],
                 );
             }
             event => event,
@@ -1827,8 +1991,14 @@ impl TetherRuntime {
             RunnerEvent::SteerAccepted(steer) => {
                 let mark_bot = !session.has_bot_prompt && is_bot_prompt_sender(&steer.sender);
                 session.has_bot_prompt |= mark_bot;
-                return self.record_event(
-                    &mut state.store,
+                let RuntimeState { active, store, .. } = &mut *state;
+                let steers = &mut active.get_mut(session_id).unwrap().steers;
+                let i = steers
+                    .iter()
+                    .position(|(s, _)| s == &steer)
+                    .ok_or(RuntimeError::InvalidRunnerEvent)?;
+                self.record_event(
+                    store,
                     session_id,
                     request_id,
                     SessionEventKind::Prompt {
@@ -1838,7 +2008,10 @@ impl TetherRuntime {
                     },
                     mark_bot.then_some((session, SessionStatus::Running)),
                     None,
-                );
+                    &steers[i].1.paths,
+                )?;
+                steers.remove(i);
+                return Ok(());
             }
             RunnerEvent::ExternalSessionId(id) if !id.is_empty() => {
                 if session.external_session_id.as_deref() == Some(&id) {
@@ -1944,6 +2117,7 @@ impl TetherRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_event(
         &self,
         store: &mut SqliteStore,
@@ -1952,6 +2126,7 @@ impl TetherRuntime {
         kind: SessionEventKind,
         session_update: Option<(Session, SessionStatus)>,
         usage: Option<&SessionUsage>,
+        paths: &[String],
     ) -> Result<(), RuntimeError> {
         let timestamp_ms = now_ms();
         let event = SessionEvent {
@@ -1973,10 +2148,10 @@ impl TetherRuntime {
                     Some(store.next_attention_at_ms(&session.workspace_id, timestamp_ms)?);
             }
             session.status = status;
-            store.record_event(&session, &event, usage)?;
+            store.record_event(&session, &event, usage, paths)?;
             Some(session)
         } else {
-            store.append_event(&event)?;
+            store.append_with_attachments(&event, paths)?;
             None
         };
         self.inner
@@ -2183,7 +2358,7 @@ impl RuntimeState {
             .get(session_id)
             .into_iter()
             .flatten()
-            .cloned()
+            .map(|(prompt, _)| prompt.clone())
             .collect()
     }
 

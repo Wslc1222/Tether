@@ -8,7 +8,7 @@
     "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
     "name": {"type": "string", "pattern": "\\S"},
     "version": {"type": "string", "pattern": "\\S"},
-    "protocol_version": {"const": 3},
+    "protocol_version": {"const": 3, "description": "v3 内核 RPC 包含附件扫描与凭扫描令牌确认清理，无需声明附件目录。"},
     "remote_surface": {"type":"boolean","default":false},
     "entry": {"type": "string", "pattern": "\\S"},
     "webview": {
@@ -51,6 +51,7 @@
           "additionalProperties": false,
           "required": ["icon", "label", "target"]
         },
+        "session_notifications": {"type": "boolean", "default": false, "description": "允许 startup 子进程通过 ui.set_session_notifications 全量设置会话系统提醒点击路由。"},
         "session_tags": {"type": "boolean", "description": "声明插件通过 ui.set_session_tags 提供会话行图标或文字标签。"},
         "turn_annotations": {"type": "boolean"}
       },
@@ -116,6 +117,13 @@
   "additionalProperties": false,
   "required": ["id", "name", "version", "protocol_version"],
   "allOf": [
+    {
+      "if": {
+        "required": ["entries"],
+        "properties": {"entries": {"required": ["session_notifications"], "properties": {"session_notifications": {"const": true}}}}
+      },
+      "then": {"required": ["entry"], "properties": {"activation": {"const": "startup"}}}
+    },
     {
       "if": {"required": ["remote_surface"], "properties": {"remote_surface": {"const": true}}},
       "then": {"required": ["entry"]}

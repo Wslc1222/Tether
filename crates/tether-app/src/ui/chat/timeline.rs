@@ -1,6 +1,14 @@
 use std::{cell::RefCell, rc::Rc};
 
-use gpui_kit::{base::v_flex, prelude::FluentBuilder as _, *};
+use gpui_kit::{
+    base::v_flex,
+    component::{
+        scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode},
+        ActiveTheme,
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
 
 use super::super::{reading_position::ReadingAnchor, TetherWindow, READING_WIDTH};
 
@@ -36,11 +44,63 @@ struct ViewportLayout {
     intent: ScrollIntent,
     first_item: Option<usize>,
     browse_anchor: Option<(String, Pixels)>,
+    dragging: bool,
     follow: bool,
     active: Option<usize>,
     laid_out_offset: Option<Pixels>,
     tail_padding: Pixels,
     last_anchor: Option<ReadingAnchor>,
+}
+
+pub(super) const TRACK_INSET: Pixels = px(4.);
+pub(super) const TRACK_WIDTH: Pixels = Scrollbar::width();
+
+#[derive(Clone)]
+struct TimelineScrollbarHandle(ChatViewport);
+
+impl ScrollbarHandle for TimelineScrollbarHandle {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        let mut bounds = self.0.timeline_scroll.bounds();
+        bounds.size.width -= TRACK_INSET;
+        bounds
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        self.0.timeline_scroll.offset()
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        self.0.timeline_scroll.content_size()
+    }
+
+    fn set_offset(&self, mut next: Point<Pixels>) {
+        let scroll = &self.0.timeline_scroll;
+        let max = scroll.max_offset().y;
+        next.y = next.y.clamp(-max, px(0.));
+        let previous = scroll.offset().y;
+        if next.y == previous {
+            return;
+        }
+        let mut layout = self.0.layout.borrow_mut();
+        // 从补白向上拖时仍在浏览，只有向下抵达自然底部才恢复追底。
+        if layout.follow && next.y < previous && -next.y >= (max - layout.tail_padding).max(px(0.))
+        {
+            layout.intent = ScrollIntent::Latest;
+        } else {
+            layout.intent = ScrollIntent::Browse;
+        }
+        layout.browse_anchor = None;
+        layout.laid_out_offset = Some(next.y);
+        scroll.set_offset(next);
+    }
+
+    fn start_drag(&self) {
+        self.0.layout.borrow_mut().dragging = true;
+    }
+
+    fn end_drag(&self) {
+        self.0.layout.borrow_mut().dragging = false;
+    }
 }
 
 impl ChatViewport {
@@ -64,7 +124,6 @@ impl ChatViewport {
         let mut layout = self.layout.borrow_mut();
         layout.intent = ScrollIntent::Latest;
         layout.laid_out_offset = None;
-        layout.tail_padding = px(0.);
         layout.browse_anchor = None;
     }
 
@@ -90,6 +149,14 @@ impl ChatViewport {
 
     pub(in crate::ui) fn same_viewport(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.layout, &other.layout)
+    }
+
+    pub(super) fn dragging(&self) -> bool {
+        self.layout.borrow().dragging
+    }
+
+    pub(super) fn reset_drag(&self) {
+        self.layout.borrow_mut().dragging = false;
     }
 
     pub(in crate::ui) fn active_index(&self) -> Option<usize> {
@@ -173,8 +240,9 @@ impl ChatViewport {
             }
         }
         self.observe_scroll(&mut layout, None);
+        // 拖动时保留页面与补白，松手后的首帧再执行定位或追底，避免轨道中途塌缩。
         let target = match &layout.intent {
-            ScrollIntent::AlignItem(id) => {
+            ScrollIntent::AlignItem(id) if !layout.dragging => {
                 let target = keys.into_iter().position(|key| key == Some(id.as_str()));
                 if target.is_none() {
                     layout.intent = if follow {
@@ -188,7 +256,7 @@ impl ChatViewport {
             }
             _ => None,
         };
-        if matches!(layout.intent, ScrollIntent::Latest) {
+        if !layout.dragging && matches!(layout.intent, ScrollIntent::Latest) {
             // 本帧用重新计算的滚动范围追底，包括只由图片、WebKit 或窗口触发的重排。
             self.timeline_scroll.scroll_to_bottom();
             layout.tail_padding = px(0.);
@@ -229,6 +297,11 @@ impl ChatViewport {
                 })
                 .collect();
             let mut layout = viewport.layout.borrow_mut();
+            // 内容缩短或窗口变高时，GPUI 会跳过无溢出轴的 MouseUp 监听。
+            if layout.dragging && max <= px(0.) {
+                layout.dragging = false;
+                window.request_animation_frame();
+            }
             layout.first_item = offsets.first().map(|&(index, _)| index);
             layout.laid_out_offset = Some(offset);
             let latest = matches!(layout.intent, ScrollIntent::Latest);
@@ -257,7 +330,7 @@ impl ChatViewport {
                 } else {
                     top.clamp(px(0.), max)
                 };
-            } else {
+            } else if !layout.dragging {
                 if keep_position && matches!(layout.intent, ScrollIntent::Browse) {
                     if let Some((key, delta)) = &layout.browse_anchor {
                         if let Some(item) = items.iter().find(|item| &item.id == key) {
@@ -375,18 +448,40 @@ pub(in crate::ui) struct Timeline {
     pub id: SharedString,
     pub selector: &'static str,
     pub viewport: ChatViewport,
-    pub focus: Option<FocusHandle>,
+    pub focus: FocusHandle,
     pub content: Div,
-    pub rail: Option<Stateful<Div>>,
+    pub rail: Option<super::minimap::Minimap>,
     pub sync_embeds: bool,
 }
 
 impl Timeline {
     pub fn render(self, cx: &Context<TetherWindow>) -> Div {
+        let thumb = cx.theme().scrollbar_thumb;
+        let hover = cx.theme().scrollbar_thumb_hover;
+        let scrollbar = Scrollbar::vertical(&TimelineScrollbarHandle(self.viewport.clone()))
+            .id(SharedString::from(format!(
+                "timeline-scrollbar:{}",
+                self.id
+            )))
+            .mode(ScrollbarMode::Always)
+            .styles(|styles| {
+                styles
+                    .track(|s| {
+                        s.width(TRACK_WIDTH)
+                            .bg(transparent_black())
+                            .border_color(transparent_black())
+                    })
+                    .track_hover(|s| s.bg(transparent_black()).border_color(transparent_black()))
+                    .track_active(|s| s.bg(transparent_black()).border_color(transparent_black()))
+                    .thumb(|s| s.bg(thumb).radius(px(4.)))
+                    .thumb_hover(|s| s.bg(hover).radius(px(4.)))
+                    .thumb_active(|s| s.bg(hover).radius(px(4.)))
+            });
         let timeline = v_flex().relative().flex_1().min_w_0().min_h_0();
         #[cfg(target_os = "macos")]
         let timeline = timeline.when(self.sync_embeds, |timeline| {
             let view = cx.weak_entity();
+            let preview = self.rail.as_ref().and_then(|rail| rail.preview_bounds);
             let scroll = self.viewport.timeline_scroll.clone();
             timeline.child(
                 canvas(
@@ -396,7 +491,7 @@ impl Timeline {
                             view.read(cx)
                                 .embed_webviews
                                 .borrow_mut()
-                                .set_viewport(scroll.bounds());
+                                .set_timeline_viewport(scroll.bounds(), preview);
                         }
                     },
                 )
@@ -404,24 +499,70 @@ impl Timeline {
             )
         });
         #[cfg(not(target_os = "macos"))]
-        let _ = (cx, self.sync_embeds);
+        let _ = self.sync_embeds;
         timeline
             .child(
                 div()
                     .id(self.id)
-                    .when_some(self.focus, |timeline, focus| timeline.track_focus(&focus))
+                    .track_focus(&self.focus)
                     .debug_selector(move || self.selector.into())
                     .flex_1()
                     .min_h_0()
                     .px_6()
-                    .when(self.rail.is_some(), |timeline| timeline.pl(px(36.)))
+                    .when(self.rail.is_some(), |timeline| {
+                        timeline.pr(super::minimap::hot_width() + px(4.))
+                    })
                     .pt_5()
                     .overflow_y_scroll()
                     .track_scroll(&self.viewport.timeline_scroll)
                     .child(self.content),
             )
-            .children(self.rail)
+            .when_some(self.rail, |timeline, rail| {
+                timeline
+                    .child(rail.trigger.on_key_down(move |event, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            self.focus.focus(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .children(rail.preview)
+            })
+            .child(
+                div()
+                    .absolute()
+                    .right(TRACK_INSET)
+                    .top_0()
+                    .bottom_0()
+                    .w(TRACK_WIDTH)
+                    .debug_selector(|| "timeline-scrollbar".into())
+                    .child(scrollbar),
+            )
     }
+}
+
+#[cfg(test)]
+pub(in crate::ui) fn hover_minimap(visual: &mut VisualTestContext) {
+    let trigger = visual.debug_bounds("turn-minimap-trigger").unwrap();
+    visual.simulate_mouse_move(trigger.center(), None, Default::default());
+    for _ in 0..2 {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    assert!(visual.debug_bounds("turn-minimap").is_some());
+}
+
+#[cfg(test)]
+pub(in crate::ui) fn painted_thumb(visual: &mut VisualTestContext) -> Option<Bounds<Pixels>> {
+    let track = visual.debug_bounds("timeline-scrollbar").unwrap();
+    visual.update(|window, cx| {
+        let scale = window.scale_factor();
+        let track = track.scale(scale);
+        crate::test_support::painted_bounds(window.painted_quads().iter().filter(|quad| {
+            track.contains(&quad.bounds.center())
+                && (quad.background == cx.theme().scrollbar_thumb.into()
+                    || quad.background == cx.theme().scrollbar_thumb_hover.into())
+        }))
+        .map(|bounds| bounds.map(|v| px(v.0 / scale)))
+    })
 }
 
 #[cfg(test)]

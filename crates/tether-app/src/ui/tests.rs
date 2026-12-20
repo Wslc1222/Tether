@@ -1007,3 +1007,69 @@ fn command_shortcuts_preserve_the_draft_and_sidebar_preferences(cx: &mut TestApp
         .read_with(&visual, |v, _| assert!(v.session_list_visible()))
         .unwrap();
 }
+
+#[gpui_kit::test]
+fn settings_attachment_cleanup_waits_for_confirmation(cx: &mut TestAppContext) {
+    use tether_core::{SqliteStore, TetherRuntime};
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("5d1f0a75-e05a-4b41-8a3e-1c1ebf923817.png");
+    std::fs::write(&file, b"image").unwrap();
+    let runtime =
+        TetherRuntime::new(SqliteStore::open_in_memory_with_attachments(root.path()).unwrap())
+            .unwrap();
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(920.), px(1200.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Settings, false);
+        view.runtime = Some(std::sync::Arc::new(runtime));
+        view
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    assert!(visual.debug_bounds("cleanup-attachments").is_none());
+    for selector in ["scan-attachments", "cleanup-attachments"] {
+        assert!(file.exists());
+        let button = visual.debug_bounds(selector).unwrap();
+        visual.simulate_click(button.center(), Default::default());
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    assert!(!file.exists());
+    handle.read_with(&visual,|view,_|{
+        assert!(matches!(&view.attachment_status,super::settings::AttachmentStatus::Done(message) if message.contains("1 个文件") && message.contains("5 B")));
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn deletion_confirmation_blocks_reentry_and_releases_after_cancel_or_error(
+    cx: &mut TestAppContext,
+) {
+    use super::workspace::Removal;
+    use tether_core::{SqliteStore, TetherRuntime};
+    cx.update(gpui_kit::init);
+    let handle = cx.open_window(size(px(820.), px(600.)), |window, cx| {
+        let mut view = TetherWindow::loading(window, cx, View::Command, false);
+        view.runtime = Some(std::sync::Arc::new(
+            TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap(),
+        ));
+        view
+    });
+    for (target, button) in [
+        (Removal::Session("missing".into()), "删除"),
+        (Removal::Workspace("missing".into()), "移除"),
+    ] {
+        for answer in ["取消", button] {
+            handle
+                .update(cx, |view, window, cx| {
+                    view.confirm_removal(target.clone(), "确认？", window, cx);
+                    view.confirm_removal(target.clone(), "重复确认？", window, cx);
+                    assert!(view.pending_removals.contains(&target));
+                })
+                .unwrap();
+            cx.simulate_prompt_answer(answer);
+            cx.run_until_parked();
+            assert!(!cx.has_pending_prompt());
+            handle
+                .read_with(cx, |view, _| assert!(view.pending_removals.is_empty()))
+                .unwrap();
+        }
+    }
+}

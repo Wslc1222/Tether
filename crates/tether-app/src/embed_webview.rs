@@ -569,7 +569,7 @@ impl EmbedSlot {
                     return;
                 }
                 let mut host = host.borrow_mut();
-                if host.occluded {
+                if host.is_occluded(bounds) {
                     window.paint_quad(gpui_kit::fill(bounds, palette.inset_bg));
                     return;
                 }
@@ -599,6 +599,7 @@ impl EmbedSlot {
 
 pub(crate) struct EmbedWebViewHost {
     occluded: bool,
+    timeline_preview: Option<Bounds<Pixels>>,
     viewport: Option<Bounds<Pixels>>,
     clip: Option<(Retained<NSView>, Retained<EmbedClipContainer>)>,
     shown: Vec<Rc<EmbedWebView>>,
@@ -621,6 +622,7 @@ impl EmbedWebViewHost {
     fn with_cache_limit(max_cached_views: usize) -> Self {
         Self {
             occluded: false,
+            timeline_preview: None,
             viewport: None,
             clip: None,
             shown: Vec::new(),
@@ -673,14 +675,27 @@ impl EmbedWebViewHost {
 
     pub(crate) fn begin_frame(&mut self, occluded: bool) {
         self.occluded = occluded;
+        self.timeline_preview = None;
         self.viewport = None;
         for view in &self.shown {
             view.active.set(false);
         }
     }
 
-    pub(crate) fn set_viewport(&mut self, viewport: Bounds<Pixels>) {
+    pub(crate) fn set_timeline_viewport(
+        &mut self,
+        viewport: Bounds<Pixels>,
+        preview: Option<Bounds<Pixels>>,
+    ) {
+        self.timeline_preview = preview;
         self.viewport = Some(viewport);
+    }
+
+    fn is_occluded(&self, bounds: Bounds<Pixels>) -> bool {
+        self.occluded
+            || self
+                .timeline_preview
+                .is_some_and(|preview| preview.intersects(&bounds))
     }
 
     fn attach(&mut self, gpui_view: Retained<NSView>) {
@@ -1027,7 +1042,7 @@ pub(crate) mod tests {
         let viewport = Bounds::new(point(px(14.), px(30.)), size(px(290.), px(140.)));
         let widget = Bounds::new(point(px(32.), px(10.)), size(px(240.), px(120.)));
         host.begin_frame(false);
-        host.set_viewport(viewport);
+        host.set_timeline_viewport(viewport, None);
         host.show(&web, widget, viewport, light);
         host.finish_views(|| panic!("首帧不需要恢复焦点"));
         let clip = host.clip.as_ref().unwrap().1.clone();
@@ -1086,15 +1101,15 @@ pub(crate) mod tests {
         let native = Retained::as_ptr(&web.view);
         let viewport = Bounds::new(point(px(14.), px(30.)), size(px(290.), px(140.)));
         let bounds = Bounds::new(point(px(32.), px(40.)), size(px(240.), px(120.)));
-        let paint = |host: &mut EmbedWebViewHost, web: &Rc<EmbedWebView>, occluded| {
+        let paint = |host: &mut EmbedWebViewHost, web: &Rc<EmbedWebView>, occluded, preview| {
             host.begin_frame(occluded);
-            host.set_viewport(viewport);
-            if !occluded {
+            host.set_timeline_viewport(viewport, preview);
+            if !host.is_occluded(bounds) {
                 host.show(web, bounds, viewport, palette);
             }
             host.finish_views(|| assert!(window.makeFirstResponder(Some(&gpui))));
         };
-        paint(&mut host, &web, false);
+        paint(&mut host, &web, false, None);
         assert!(!clip.isHidden());
         let frame = web.view.frame();
         window.makeKeyAndOrderFront(None);
@@ -1102,7 +1117,8 @@ pub(crate) mod tests {
         web.view.addSubview(&editor);
         assert!(window.makeFirstResponder(Some(&editor)));
 
-        paint(&mut host, &web, true);
+        let preview = Bounds::new(point(px(220.), px(70.)), size(px(78.), px(32.)));
+        paint(&mut host, &web, false, Some(preview));
         drop(web);
         assert!(clip.isHidden());
         assert_eq!(window.firstResponder().as_deref(), Some(&**gpui));
@@ -1111,10 +1127,22 @@ pub(crate) mod tests {
         assert!(web.view.isDescendantOf(&clip));
         assert_eq!(Retained::as_ptr(&web.view), native);
 
-        paint(&mut host, &web, false);
+        paint(&mut host, &web, false, None);
         assert!(!web.view.isHiddenOrHasHiddenAncestor());
         assert!(web.view.isDescendantOf(&clip));
         assert_eq!(web.view.frame(), frame);
+        assert_eq!(Retained::as_ptr(&host.shown[0].view), native);
+        paint(&mut host, &web, true, None);
+        assert!(clip.isHidden());
+        paint(
+            &mut host,
+            &web,
+            false,
+            Some(Bounds::new(
+                point(px(275.), px(40.)),
+                size(px(20.), px(32.)),
+            )),
+        );
         assert_eq!(Retained::as_ptr(&host.shown[0].view), native);
         window.close();
     }
@@ -1132,7 +1160,7 @@ pub(crate) mod tests {
         let [first, second, third] = std::array::from_fn(|_| EmbedSlot::default());
         let paint = |host: &mut EmbedWebViewHost, slots: &[&EmbedSlot]| {
             host.begin_frame(false);
-            host.set_viewport(viewport);
+            host.set_timeline_viewport(viewport, None);
             for (index, slot) in slots.iter().enumerate() {
                 let bounds = Bounds::new(
                     point(px(0.), px(index as f32 * 150.)),
@@ -1203,7 +1231,7 @@ pub(crate) mod tests {
         let viewport = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(500.)));
         let paint = |host: &mut EmbedWebViewHost, occluded| {
             host.begin_frame(occluded);
-            host.set_viewport(viewport);
+            host.set_timeline_viewport(viewport, None);
             if !occluded {
                 let web = host
                     .card_view(&slot, html.clone(), palette, || None)

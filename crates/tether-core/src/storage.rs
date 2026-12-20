@@ -38,7 +38,9 @@ pub enum StoreError {
 
 /// 只存储通过 Tether 管理的工作区、会话和事件。
 pub struct SqliteStore {
-    db: Connection,
+    pub(crate) db: Connection,
+    pub(crate) attachment_id: uuid::Uuid,
+    pub(crate) attachment_root: Option<PathBuf>,
 }
 
 const SCHEMA: &str = "
@@ -85,6 +87,13 @@ CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at_ms DESC, id);
 CREATE INDEX IF NOT EXISTS sessions_workspace_updated
     ON sessions(workspace_id, updated_at_ms DESC, id);
 
+CREATE TABLE IF NOT EXISTS session_attachments (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (session_id, rel_path)
+);
+
 CREATE TABLE IF NOT EXISTS session_events (
     sequence INTEGER PRIMARY KEY,
     id TEXT NOT NULL UNIQUE,
@@ -129,7 +138,13 @@ impl SqliteStore {
             .filter(|path| path.is_absolute())
             .or_else(|| env::home_dir().map(|home| home.join(".local/share")))
             .ok_or(StoreError::NoDataDirectory)?;
-        Self::open(data_dir.join("tether/tether.db"))
+        let mut store = Self::open(data_dir.join("tether/tether.db"))?;
+        store.attachment_root = Some(
+            env::home_dir()
+                .ok_or(StoreError::NoDataDirectory)?
+                .join("Library/Application Support/Tether/attachments"),
+        );
+        Ok(store)
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -144,11 +159,19 @@ impl SqliteStore {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
-        Self::initialize(db)
+        let mut store = Self::initialize(db)?;
+        store.attachment_root = Some(std::path::absolute(path)?.with_file_name("attachments"));
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
         Self::initialize(Connection::open_in_memory()?)
+    }
+
+    pub fn open_in_memory_with_attachments(root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let mut store = Self::open_in_memory()?;
+        store.attachment_root = Some(std::path::absolute(root)?);
+        Ok(store)
     }
 
     fn initialize(db: Connection) -> Result<Self, StoreError> {
@@ -297,9 +320,23 @@ impl SqliteStore {
                 [seq],
             )?;
         }
+        transaction.execute(
+            "INSERT OR IGNORE INTO runtime_settings (key, value) VALUES ('attachment_store_id', ?1)",
+            [uuid::Uuid::new_v4().to_string()],
+        )?;
+        let id: String = transaction.query_row(
+            "SELECT value FROM runtime_settings WHERE key='attachment_store_id'",
+            [],
+            |r| r.get(0),
+        )?;
+        let attachment_id =
+            uuid::Uuid::parse_str(&id).map_err(|_| std::io::Error::other("附件库 ID 无效"))?;
         transaction.commit()?;
-
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            attachment_id,
+            attachment_root: None,
+        })
     }
 
     pub(crate) fn title_generation_config(&self) -> Result<TitleGenerationConfig, StoreError> {
@@ -821,9 +858,18 @@ impl SqliteStore {
     }
 
     pub fn append_event(&self, event: &SessionEvent) -> Result<(), StoreError> {
-        if is_bot_prompt(event) {
+        self.append_with_attachments(event, &[])
+    }
+
+    pub(crate) fn append_with_attachments(
+        &self,
+        event: &SessionEvent,
+        files: &[String],
+    ) -> Result<(), StoreError> {
+        if is_bot_prompt(event) || !files.is_empty() {
             let transaction = self.db.unchecked_transaction()?;
-            insert_event(&transaction, event, true)?;
+            insert_event(&transaction, event, is_bot_prompt(event))?;
+            register_attachments(&transaction, event, files)?;
             transaction.commit()?;
         } else {
             insert_event(&self.db, event, false)?;
@@ -1002,8 +1048,10 @@ impl SqliteStore {
         session: &Session,
         event: &SessionEvent,
         usage: Option<&SessionUsage>,
+        files: &[String],
     ) -> Result<(), StoreError> {
         let transaction = self.db.transaction()?;
+        register_attachments(&transaction, event, files)?;
         write_session_update(&transaction, session)?;
         insert_event(&transaction, event, is_bot_prompt(event))?;
         if let Some(usage) = usage {
@@ -1025,6 +1073,18 @@ impl SqliteStore {
         transaction.commit()?;
         Ok(())
     }
+}
+
+fn register_attachments(
+    db: &Connection,
+    event: &SessionEvent,
+    files: &[String],
+) -> Result<(), StoreError> {
+    for path in files {
+        db.execute("INSERT INTO session_attachments(session_id, rel_path, created_at_ms) VALUES (?1, ?2, ?3)",
+            params![event.session_id, path, event.timestamp_ms])?;
+    }
+    Ok(())
 }
 
 fn path_text(path: &Path) -> Result<&str, StoreError> {

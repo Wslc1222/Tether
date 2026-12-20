@@ -11,6 +11,7 @@ popover_size = "md"
 
 [entries]
 session_tags = true
+session_notifications = true
 
 [entries.rail]
 icon = "messages-square"

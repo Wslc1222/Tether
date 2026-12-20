@@ -33,8 +33,8 @@ pub use runner::{ControlResponse, PluginTurnEvent};
 pub use ui::{
     BadgeState, DialogSpec, DiffEditor, DiffEditorMode, DiffEditorSyncMode, KeyValueItem, ListItem,
     ModalSize, PluginSlot, RichBlockOutput, RightPanelMode, RightPanelRole, SelectOption,
-    SetCommandTabParams, SetModalParams, SetRightPanelParams, StatusItem, TabItem, TabStrip,
-    TabStripItem, UiNode,
+    SessionNotificationRoute, SetCommandTabParams, SetModalParams, SetRightPanelParams, StatusItem,
+    TabItem, TabStrip, TabStripItem, UiNode,
 };
 
 pub const PROTOCOL_VERSION: u32 = 3;

@@ -1836,3 +1836,29 @@ fn collaboration_manifest_and_frames_follow_v3_schema() {
         );
     }
 }
+
+#[test]
+fn notification_frames_validate_required_fields_and_route_shape() {
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/plugin-protocol-v3.schema.json"
+    ))
+    .unwrap();
+    let frames = jsonschema::draft202012::new(&schema).unwrap();
+    let route = json!({"session_id":"s","action_id":"open","payload":[1],"subtitle":"群"});
+    for (params, valid) in [
+        (json!({"items":[route]}), true),
+        (json!({"items":[]}), true),
+        (json!({"items":[],"extra":1}), false),
+        (json!({"items":[{"session_id":"s","action_id":" "}]}), false),
+    ] {
+        assert_eq!(
+            frames
+                .is_valid(&json!({"id":1,"method":"ui.set_session_notifications","params":params})),
+            valid
+        );
+    }
+    assert!(frames.is_valid(
+        &json!({"event":"app.notify","params":{"title":"更新","action_id":"open","payload":false}})
+    ));
+    assert!(!frames.is_valid(&json!({"id":1,"method":"app.notify","params":{}})));
+}

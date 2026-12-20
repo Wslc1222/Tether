@@ -5,6 +5,16 @@ use crate::manifest::SettingFieldSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionNotificationRoute {
+    pub session_id: String,
+    pub action_id: String,
+    pub payload: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub subtitle: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffCommand {

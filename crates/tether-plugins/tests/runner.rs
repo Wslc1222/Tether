@@ -26,7 +26,7 @@ for line in sys.stdin:
              detected_models=["dynamic"], default_model="dynamic", default_thinking_level="high",
              model_display_names={"dynamic":"动态模型"}, model_default_service_tiers={"dynamic":"default"},
              model_service_tiers={"dynamic":[dict(id="default",label="标准"),dict(id="priority",label="Fast")]},
-             model_thinking_levels={"dynamic":["low","high"]}, supports_steer=True,
+             model_thinking_levels={"dynamic":["low","high"]}, supports_steer=True, supports_images=True,
              commands=[dict(name="diagnose", description="诊断", source="探测")]))
     elif method == "runner.list_commands":
         assert p["runner_id"] == "provider.demo" and p["workspace_path"].startswith("/")
@@ -167,13 +167,25 @@ assert generated == dict(title="修复问题", applied=False, runner_id=rid, mod
 assert call("get_session", **sid)["title"] == session["title"]
 assert call("session_usage", **sid) is None and call("all_session_usages") == {}
 
-request = call("send_prompt", **sid, prompt="controls", thinking_level=" high ", service_tier=" priority ")["request_id"]
+shared = Path("shared.png").resolve()
+shared.write_bytes(b"borrowed")
+pictures = [dict(path=str(shared),mime_type="image/png"),dict(media_type="image/png",data_base64="aW5saW5l",path=str(shared))]
+request = call("send_prompt", **sid, prompt="controls",images=pictures, thinking_level=" high ", service_tier=" priority ")["request_id"]
 question = until(lambda: call("list_pending_questions").get(session["id"]))
 assert question["request_id"] == request
 active_session = call("get_session", **sid)
 assert active_session["thinking_level"] is None and active_session["service_tier"] is None
-assert call("submit_follow_up", **sid, prompt="change", mode="steer")["outcome"] == "steered"
+assert call("submit_follow_up", **sid, prompt="change", images=pictures, mode="steer")["outcome"] == "steered"
 until(lambda: any(e["kind"].get("text") == "change" for e in call("list_session_events", **sid)))
+owned = []
+for event in call("list_session_events", **sid):
+    if event["kind"].get("text") in ("controls","change"):
+        borrowed, inline = event["kind"]["images"]
+        assert borrowed["path"] == str(shared)
+        file = Path(inline["path"])
+        assert file.parent.name == sid["session_id"] and file.read_bytes() == b"inline"
+        owned.append(file)
+assert len(set(owned)) == 2
 assert call("answer_question", **sid, question_id="q", answers=[dict(id="name",custom_text="Tether")])["ok"]
 approval = until(lambda: call("list_pending_approvals").get(session["id"]))
 assert approval["request_id"] == request
@@ -219,7 +231,7 @@ async fn another_plugin_drives_local_sessions_through_the_full_core_and_runner_c
         (
             "provider",
             RUNNER,
-            "[[runners]]\nid='demo'\nsupports_account=true\nsupports_steer=true\nsupports_commands=true\ncommands=[{name='baseline',description='静态指令',source='清单'}]\nmodels=['fallback']\nmodel_display_names={fallback='清单模型'}\ndefault_service_tier='default'\nservice_tiers=[{id='default',label='标准'}]",
+            "[[runners]]\nid='demo'\nsupports_account=true\nsupports_steer=true\nsupports_images=true\nsupports_commands=true\ncommands=[{name='baseline',description='静态指令',source='清单'}]\nmodels=['fallback']\nmodel_display_names={fallback='清单模型'}\ndefault_service_tier='default'\nservice_tiers=[{id='default',label='标准'}]",
         ),
         ("client", CLIENT, ""),
     ] {

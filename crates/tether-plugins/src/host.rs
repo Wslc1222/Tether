@@ -62,6 +62,7 @@ pub struct PluginSnapshot {
     pub views: BTreeMap<PluginSlot, UiNode>,
     pub status_items: Vec<StatusItem>,
     pub session_tags: BTreeMap<String, StatusItem>,
+    pub session_notifications: BTreeMap<String, crate::SessionNotificationRoute>,
     pub turn_annotations: BTreeMap<(String, String), Vec<StatusItem>>,
     pub rail_badge: Option<BadgeState>,
     pub header_badges: BTreeMap<String, BadgeState>,
@@ -92,6 +93,7 @@ pub enum PluginChange {
     ViewContext,
     StatusItems,
     SessionTags,
+    SessionNotifications,
     TurnAnnotations,
     Badge,
     Settings,
@@ -381,6 +383,7 @@ impl PluginHost {
             | "mcp.register_tools"
             | "mcp.register_resources"
             | "mcp.tool_progress"
+            | "ui.set_session_notifications"
             | "ui.render"
             | "webview.grant_file_url"
             | "webview.revoke_file_url"
@@ -1165,6 +1168,7 @@ impl Plugin {
                         views: BTreeMap::new(),
                         status_items: Vec::new(),
                         session_tags: BTreeMap::new(),
+                        session_notifications: BTreeMap::new(),
                         turn_annotations: BTreeMap::new(),
                         rail_badge: None,
                         header_badges: BTreeMap::new(),
@@ -1277,6 +1281,7 @@ impl Plugin {
         data.snapshot.views.clear();
         data.snapshot.status_items.clear();
         data.snapshot.session_tags.clear();
+        data.snapshot.session_notifications.clear();
         data.snapshot.turn_annotations.clear();
         data.snapshot.rail_badge = None;
         data.snapshot.header_badges.clear();
@@ -1507,6 +1512,7 @@ impl PluginView {
             data.snapshot.views.clear();
             data.snapshot.status_items.clear();
             data.snapshot.session_tags.clear();
+            data.snapshot.session_notifications.clear();
             data.snapshot.turn_annotations.clear();
             data.snapshot.rail_badge = None;
             data.snapshot.header_badges.clear();

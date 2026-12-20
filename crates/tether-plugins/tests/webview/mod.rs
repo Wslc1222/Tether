@@ -386,6 +386,7 @@ async fn frontend_init_rpc_and_live_events_use_the_shared_protocol() {
         "mcp.register_resources",
         "mcp.tool_progress",
         "ui.render",
+        "ui.set_session_notifications",
         "ui.render_patch",
     ] {
         assert_eq!(

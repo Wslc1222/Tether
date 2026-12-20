@@ -249,7 +249,7 @@ pub struct RunnerRequest {
     pub env: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerSteer {
     pub sender: String,
     pub prompt: String,

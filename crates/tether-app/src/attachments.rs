@@ -3,14 +3,14 @@ use gpui_kit::{
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    env, fs,
-    io::{self, Read, Write},
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
-use tether_core::ImageAttachment;
-use uuid::Uuid;
+use tether_core::{ManagedDraftFile, TetherRuntime};
+pub(crate) type DraftImage = Arc<ManagedDraftFile>;
 
 pub(crate) const MAX_IMAGES: usize = 6;
 const MAX_BYTES: usize = 20 * 1024 * 1024;
@@ -32,21 +32,18 @@ pub(crate) fn picker_options() -> PathPromptOptions {
 }
 
 pub(crate) fn save_images(
+    runtime: &TetherRuntime,
     sources: Vec<AttachmentSource>,
     remaining: usize,
-) -> (Vec<ImageAttachment>, Option<String>) {
+) -> (Vec<DraftImage>, Option<String>) {
     let mut images = Vec::new();
     let mut warning = None;
-    let directory = match directory() {
-        Ok(directory) => directory,
-        Err(error) => return (images, Some(error.to_string())),
-    };
     for source in sources {
         if images.len() == remaining {
             warning.get_or_insert("每条消息最多添加 6 张图片".into());
             break;
         }
-        match source.save(&directory) {
+        match source.save(runtime) {
             Ok(image) => images.push(image),
             Err(error) => {
                 warning.get_or_insert(error.to_string());
@@ -54,18 +51,6 @@ pub(crate) fn save_images(
         }
     }
     (images, warning)
-}
-
-pub(crate) fn directory() -> io::Result<PathBuf> {
-    if let Some(database) = env::var_os("TETHER_DB_PATH").filter(|path| !path.is_empty()) {
-        let database = std::path::absolute(database)?;
-        if let Some(parent) = database.parent() {
-            return Ok(parent.join("attachments"));
-        }
-    }
-    env::home_dir()
-        .map(|home| home.join("Library/Application Support/Tether/attachments"))
-        .ok_or_else(|| io::Error::other("无法确定 Tether 附件目录"))
 }
 
 fn format(bytes: &[u8], extension: Option<&str>) -> Option<(&'static str, &'static str)> {
@@ -85,7 +70,7 @@ fn format(bytes: &[u8], extension: Option<&str>) -> Option<(&'static str, &'stat
 }
 
 impl AttachmentSource {
-    pub(crate) fn save(self, directory: &Path) -> io::Result<ImageAttachment> {
+    pub(crate) fn save(self, runtime: &TetherRuntime) -> io::Result<DraftImage> {
         let (bytes, name) = match self {
             Self::File(path) => {
                 let metadata = path.metadata()?;
@@ -133,24 +118,9 @@ impl AttachmentSource {
         let extension = name
             .as_deref()
             .and_then(|name| Path::new(name).extension()?.to_str());
-        let (extension, mime_type) = format(&bytes, extension)
+        let (_, mime_type) = format(&bytes, extension)
             .ok_or_else(|| io::Error::other("请选择有效的 PNG、JPEG、WebP 或 GIF 图片"))?;
-        fs::create_dir_all(directory)?;
-        let path = directory.join(format!("{}.{extension}", Uuid::new_v4()));
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        if let Err(error) = output.write_all(&bytes) {
-            drop(output);
-            let _ = fs::remove_file(&path);
-            return Err(error);
-        }
-        Ok(ImageAttachment {
-            path,
-            mime_type: mime_type.into(),
-            name,
-        })
+        runtime.stage_draft_image(&bytes, mime_type, name)
     }
 }
 
