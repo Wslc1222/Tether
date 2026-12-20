@@ -22,11 +22,21 @@ class PluginRegressionTest {
     }
 
     @Test fun tabStripFadesOnlyWhileMoreTopicsRemainToTheRight() {
-        assertEquals(18.dp, tabStripFadeWidth(isStrip = true, count = 3, canScrollForward = true))
+        assertEquals(30.dp, tabStripFadeWidth(isStrip = true, count = 3, canScrollForward = true))
+        assertEquals(30.dp, tabStripFadeWidth(isStrip = true, count = 2, canScrollForward = true))
         assertEquals(0.dp, tabStripFadeWidth(isStrip = true, count = 3, canScrollForward = false))
         // 从多话题切回单话题时，即使滚动状态尚未刷新，也不能遮住弹性标题。
         assertEquals(0.dp, tabStripFadeWidth(isStrip = true, count = 1, canScrollForward = true))
         assertEquals(0.dp, tabStripFadeWidth(isStrip = false, count = 3, canScrollForward = true))
+    }
+
+    @Test fun topicCloseIconStaysClearOfFadeAndNextGlyphStartsInOpaqueTail() {
+        val viewport = 215.dp
+        val fade = tabStripFadeWidth(true, 2, true)
+        val firstTab = tabStripItemMaxWidth(viewport, closable = true)
+        assertTrue(firstTab - 8.dp <= viewport - fade)
+        assertTrue(firstTab + 10.dp + 6.dp >= viewport - fade * 0.2f)
+        assertEquals(0.dp, tabStripItemMaxWidth(12.dp, closable = true))
     }
 
     @Test fun nestedPluginScrollsAlwaysUseBoundedViewports() {

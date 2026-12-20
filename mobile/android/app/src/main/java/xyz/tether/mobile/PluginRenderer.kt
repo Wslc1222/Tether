@@ -505,8 +505,14 @@ private fun PluginUi.Container(n: JsonObject, children: List<JsonObject>, card: 
     }
 }
 
+private val tabFade = 30.dp
+
 internal fun tabStripFadeWidth(isStrip: Boolean, count: Int, canScrollForward: Boolean): Dp =
-    if (isStrip && count > 1 && canScrollForward) 18.dp else 0.dp
+    if (isStrip && count > 1 && canScrollForward) tabFade else 0.dp
+
+// 32dp 关闭按钮的 16dp 图标两侧各有 8dp 空白，尾部空白可以与遮罩重叠。
+internal fun tabStripItemMaxWidth(viewport: Dp, closable: Boolean): Dp =
+    (viewport - tabFade + if (closable) 8.dp else 6.dp).coerceAtLeast(0.dp)
 
 @Composable
 private fun PluginUi.Tabs(n: JsonObject) {
@@ -521,32 +527,22 @@ private fun PluginUi.Tabs(n: JsonObject) {
             BoxWithConstraints(Modifier.weight(1f)) {
                 val viewport = maxWidth
                 val scroll = rememberScrollState()
-                // 在滚动视口上绘制，渐隐不随内容移动，也不覆盖右侧的新建按钮。
-                val strip = if (single) Modifier.fillMaxWidth() else Modifier.drawWithContent {
-                    drawContent()
-                    val fade = tabStripFadeWidth(!local, tabs.size, scroll.canScrollForward).toPx()
-                    if (fade > 0f && size.width > 0f) {
-                        drawRect(Brush.horizontalGradient(
-                            colors = listOf(Color.Transparent, palette.surfaceBg),
-                            startX = (size.width - fade).coerceAtLeast(0f),
-                            endX = size.width,
-                        ))
-                    }
-                }.pluginHorizontalScroll(scroll)
-                Row(strip, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    tabs.forEach { t ->
+                val strip = if (single) Modifier.fillMaxWidth() else Modifier.pluginHorizontalScroll(scroll)
+                Row(strip, horizontalArrangement = Arrangement.spacedBy(if (local) 4.dp else 10.dp)) {
+                    tabs.forEachIndexed { index, t ->
                         val id = t.str("id")
                         val active = if (local) id == selected else n.activeTab(t)
                         val payload = t.tabPayload()
                         val tint = if (active) palette.accent else palette.textSecondary
                         val closable = t.flag("closable") && n.containsKey("close_action_id")
-                        val reserved = 20.dp + (if (closable) 36.dp else 0.dp) +
-                            (if (t.containsKey("dot_tone")) 12.dp else 0.dp) +
-                            (if (t.str("icon").isNotBlank()) 19.dp else 0.dp) +
-                            (if (t.str("badge").isNotBlank()) 26.dp else 0.dp)
-                        val titleWidth = minOf(n.num("tab_max_width",200).dp, (viewport - reserved).coerceAtLeast(48.dp))
+                        // 按整枚标签限宽，由 Row 实测状态点、角标和关闭按钮后再分配标题宽度。
+                        val bounds = when {
+                            single -> Modifier.weight(1f)
+                            !local && index < tabs.lastIndex -> Modifier.widthIn(max = tabStripItemMaxWidth(viewport, closable))
+                            else -> Modifier.widthIn(max = viewport)
+                        }
                         Row(
-                            (if (single) Modifier.weight(1f) else Modifier).combinedClickable(role = Role.Tab, onClick = {
+                            bounds.combinedClickable(role = Role.Tab, onClick = {
                                 if (local) selected = id else if (!active) send(n.str("select_action_id"), payload)
                             }, onDoubleClick = {
                                 send(n.str(if (active) "rename_action_id" else "select_action_id"), payload)
@@ -560,7 +556,8 @@ private fun PluginUi.Tabs(n: JsonObject) {
                                 put("kind","dot"); put("tone",t.str("dot_tone")); put("pulse",t.flag("dot_pulse"))
                             })
                             if (t.str("icon").isNotBlank()) PluginIcon(t.str("icon"), tint, Modifier.size(15.dp))
-                            Text(t.str("label"), if (single) Modifier.weight(1f) else Modifier.widthIn(max = titleWidth),
+                            Text(t.str("label"), if (single) Modifier.weight(1f)
+                                else Modifier.weight(1f, fill = false).widthIn(max = n.num("tab_max_width",200).dp),
                                 color = tint, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (t.str("badge").isNotBlank()) Text(t.str("badge"), color = tone(t.str("badge_tone","danger")),
                                 style = MaterialTheme.typography.labelSmall)
@@ -568,6 +565,18 @@ private fun PluginUi.Tabs(n: JsonObject) {
                                 PluginIcon(t.str("close_icon","close"), tint, Modifier.size(16.dp), t.str("close_tooltip","关闭标签"))
                             }
                         }
+                    }
+                }
+                // 独立绘制在滚动内容上层，不参与测量或点击命中；新建按钮在视口外。
+                val fade = tabStripFadeWidth(!local && !single, tabs.size, scroll.canScrollForward)
+                if (fade > 0.dp) {
+                    Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterEnd) {
+                        Box(Modifier.width(fade).fillMaxHeight().background(Brush.horizontalGradient(
+                            0f to Color.Transparent,
+                            0.50f to palette.surfaceBg.copy(alpha = 0.88f),
+                            0.80f to palette.surfaceBg,
+                            1f to palette.surfaceBg,
+                        )))
                     }
                 }
             }
