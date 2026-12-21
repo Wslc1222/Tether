@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import io
 import json
+import sqlite3
 import unittest
 from contextlib import redirect_stdout
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 spec = spec_from_file_location("usage_panel", Path(__file__).resolve().parents[1] / "main.py")
@@ -28,6 +30,7 @@ def session(sid, runner, used):
 class UsagePanelTests(unittest.TestCase):
     def setUp(self):
         self.panel = usage.UsagePanel()
+        self.addCleanup(lambda: self.panel.ledger.db.close())
         self.output = io.StringIO()
         redirect = redirect_stdout(self.output)
         redirect.__enter__()
@@ -172,3 +175,417 @@ class UsagePanelTests(unittest.TestCase):
         self.assertTrue(all(bar["variant"] == "bar" and "color" not in bar for bar in bars))
         self.assertNotEqual(bars[0]["label"], bars[1]["label"])
         self.assertEqual([bar["tone"] for bar in bars], ["warning", "danger", "info", "danger"])
+
+    def tab(self):
+        frames = [f for f in self.frames() if f["params"].get("slot") == "command_tab"]
+        root = frames[-1]["params"]["root"]
+        nodes = [root]
+        for node in nodes:
+            nodes.extend(node.get("children", []))
+            if node["kind"] == "progress":
+                self.assertTrue(0 <= node["value"] <= 1)
+        return nodes
+
+    def test_initial_history_hidden_tab_and_deletion(self):
+        self.panel.ledger.db.close()
+        self.panel.handle("host.init", {
+            "protocol_version": 3, "app": {}, "settings": {"default_analysis_days": "3"},
+            "snapshot": {"sessions": [{"id": "old", "title": "旧标题", "workspace_id": "w",
+                                       "usage": {"session_total": {"total_tokens": 50}}}],
+                         "workspaces": [{"id": "w", "name": "项目甲"}]},
+        })
+        self.assertEqual(len(self.frames()), 2)
+        visible = {"slot": "command_tab", "visible": True}
+        self.panel.handle("ui.slot_state", visible)
+        nodes = self.tab()
+        self.assertTrue(any(n["kind"] == "empty_state" for n in nodes))
+        self.assertTrue(any(n.get("selected") == "3" for n in nodes))
+        self.panel.handle("ui.action", next(n for n in nodes if n.get("label") == "查看存量历史累计"))
+        nodes = self.tab()
+        self.assertTrue(any(n.get("value") == "50" for n in nodes))
+        self.assertTrue(any(n.get("label") == "项目甲" for n in nodes))
+        self.panel.handle("ui.slot_state", dict(visible, visible=False))
+        self.panel.handle("core.usage_updated", {"session_id": "old", "usage": {"session_total": {"total_tokens": 72}}})
+        self.assertEqual(self.frames(), [])
+        self.panel.handle("ui.slot_state", visible)
+        nodes = self.tab()
+        self.assertTrue(any(n.get("value") == "72" for n in nodes))
+        link = next(n for n in nodes if n.get("action_id") == "analysis_session")
+        self.panel.handle("core.session_deleted", {"session_id": "old"})
+        nodes = self.tab()
+        self.assertNotIn("旧标题", str(nodes))
+        self.assertIn("已删除会话", str(nodes))
+        self.assertNotIn("analysis_session", str(nodes))
+        self.panel.handle("ui.action", link)
+        self.assertEqual(self.frames(), [])
+        self.assertIsNone(self.panel.ledger.db.execute("SELECT title FROM session_watermarks").fetchone()[0])
+
+    def test_inline_filter_pages_and_repaint(self):
+        self.panel.ledger.workspaces = {str(i): f"项目 {i}" for i in range(8)}
+        visible = {"slot": "command_tab", "visible": True}
+        self.panel.handle("ui.slot_state", visible)
+        trigger = next(n for n in self.tab() if n.get("label") == "全部工作区")
+        self.panel.handle("ui.action", trigger)
+        nodes = self.tab()
+        self.assertEqual(sum(n.get("action_id") == "analysis_workspace" for n in nodes), 6)
+        self.panel.handle("ui.action", next(n for n in nodes if n.get("label") == "下一页"))
+        self.tab()
+        self.panel.handle("ui.slot_state", visible)
+        self.panel.handle("ui.action", next(n for n in self.tab() if n.get("label") == "项目 7"))
+        nodes = self.tab()
+        self.assertEqual(next(n["label"] for n in nodes if n.get("key") == "analysis_workspace"), "项目 7")
+        self.assertFalse(any(n.get("action_id") == "analysis_workspace" for n in nodes))
+        self.panel.handle("ui.action", trigger)
+        self.panel.handle("ui.action", next(n for n in self.tab() if n.get("label") == "全部工作区"))
+        self.assertEqual(self.panel.analysis.workspace, "*")
+
+    def test_dialog_and_failed_refresh(self):
+        self.panel.handle("ui.slot_state", {"slot": "command_tab", "visible": True})
+        self.tab()
+        for days in (5, None, 0, 366, 1.5, True, "error"):
+            self.panel.handle("ui.action", {"action_id": "analysis_custom"})
+            dialog, = self.frames()
+            self.assertEqual(dialog["method"], "ui.show_dialog")
+            self.panel.handle_reply({"id": dialog["id"], "ok": days != "error",
+                                     "result": {"submitted": days is not None, "values": {"days": days}}})
+            if days == 5:
+                self.assertIn("自定义 · 5天", str(self.tab()))
+            elif days is None:
+                self.assertEqual(self.frames(), [])
+            else:
+                self.assertEqual(self.frames()[0]["event"], "app.toast")
+            self.assertEqual(self.panel.analysis.days, 5)
+        self.panel.handle("ui.action", {"action_id": "refresh_accounts"})
+        requests = [f for f in self.frames() if f.get("method") == "core.refresh_account"]
+        for req in requests:
+            self.panel.handle_reply({"id": req["id"], "ok": False})
+        self.assertFalse(self.panel.refresh_requests)
+        frames = self.frames()
+        self.assertTrue(any(f.get("event") == "app.toast" for f in frames))
+        buttons = frames[-1]["params"]["root"]["children"][0]["children"]
+        self.assertFalse(next(n for n in buttons if n.get("action_id") == "refresh_accounts")["disabled"])
+
+    def test_double_delivery_metrics_replay_and_paging(self):
+        now = int(usage.time.time() * 1000)
+        for i in range(21):
+            item = {"id": str(i), "runner_id": "alpha", "model": "fallback", "title": f"对话{i}"}
+            self.panel.handle("core.session_updated", {"session": item.copy()})
+            data = {"updated_at_ms": now - i * DAY, "session_total": {"total_tokens": 100 + i}}
+            self.panel.handle("core.usage_updated", {"session_id": str(i), "usage": data})
+            self.panel.handle("core.session_updated", {"session": dict(item, usage=data, status="running")})
+            self.panel.handle("core.session_updated", {"session": dict(item, usage=dict(data, last_turn_metrics={"ttft_ms": 10}))})
+        self.assertEqual(self.panel.ledger.analyze(0, now)["samples"], 21)
+        self.panel.handle("ui.slot_state", {"slot": "command_tab", "visible": True})
+        self.tab()
+        self.panel.handle("ui.action", {"action_id": "analysis_days", "payload": {"value": "0"}})
+        nodes = self.tab()
+        self.assertEqual(sum(n.get("action_id") == "analysis_session" for n in nodes), 20)
+        self.assertEqual(sum(n["kind"] == "progress" and n.get("label", "").count("-") == 2 for n in nodes), 14)
+        for section in ("ranking", "daily"):
+            self.panel.handle("ui.action", next(n for n in nodes if n.get("label") == "下一页"
+                                                and n["payload"]["section"] == section))
+            nodes = self.tab()
+        self.assertEqual(sum(n.get("action_id") == "analysis_session" for n in nodes), 1)
+        self.assertEqual(sum(n["kind"] == "progress" and n.get("label", "").count("-") == 2 for n in nodes), 7)
+
+
+DAY = 86_400_000
+
+
+class LedgerTests(unittest.TestCase):
+    def setUp(self):
+        self.now = int(usage.time.time() * 1000)
+        self.item = {"id": "old", "runner_id": "alpha", "model": "fallback", "workspace_id": "w",
+                     "title": "旧标题", "has_bot_prompt": True, "origin": {"type": "local"}}
+
+    def ledger(self, directory=None, sessions=None):
+        book = usage.Ledger(directory, sessions or {}, {}, {"w": "项目"})
+        self.addCleanup(lambda: book.db.close())
+        return book
+
+    def test_baseline_restart_and_crossing_catchup(self):
+        with TemporaryDirectory() as directory:
+            def restart(stamp, total):
+                data = dict(updated_at_ms=stamp, session_total={"total_tokens": total})
+                return self.ledger(directory, {"old": dict(self.item, usage=data)})
+
+            book = restart(self.now - 30*DAY, 1_000_000)
+            self.assertEqual(book.db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            start = book.tracking_started_at_ms
+            self.assertEqual(book.analyze(1, self.now)["samples"], 0)
+            book.record_session_usage(self.item, {"updated_at_ms": self.now-100, "session_total": {"total_tokens": 1_000_010}})
+            self.assertEqual(book.analyze(1, self.now)["total_tokens"], 10)
+            book.db.close()
+            book = restart(self.now-50, 900_000)
+            self.assertEqual(book.tracking_started_at_ms, start)
+            book.db.close()
+            book = restart(self.now, 1_000_015)
+            self.assertEqual(book.analyze(1, self.now)["total_tokens"], 15)
+            self.assertEqual(book.analyze(0, self.now, cumulative=True)["total_tokens"], 1_000_015)
+            book.db.close()
+            book = restart(self.now+2*DAY, 1_000_035)
+            report = book.analyze(1, self.now+2*DAY)
+            self.assertTrue(report["has_cross_window_catchup"])
+            self.assertEqual(report["catchup_tokens"], 20)
+            self.assertEqual(report["days"], [])
+            self.assertEqual(book.analyze(0, self.now)["total_tokens"], 15)
+            book.db.close()
+            book = self.ledger(directory)
+            item = book.analyze(0, self.now)["sessions"][0]
+            self.assertTrue(item["deleted"])
+            self.assertIsNone(item["title"])
+
+    def test_sparse_fields_regression_same_timestamp_and_filters(self):
+        book = self.ledger()
+        def update(offset, **total):
+            book.record_session_usage(self.item, dict(session_total=total, updated_at_ms=self.now+offset, model="actual"))
+
+        book.record_session_usage(self.item, {"last_turn": {"total_tokens": 100}, "context": {"used_tokens": 20}})
+        self.assertEqual(book.analyze(0, self.now)["samples"], 0)
+        update(-10, input_tokens=100, cached_input_tokens=40, cache_write_tokens=8,
+               total_tokens=120, output_tokens=20, reasoning_tokens=15)
+        update(-11, total_tokens=999)
+        update(-10, input_tokens=110, total_tokens=130, cached_input_tokens=None)
+        update(-5, input_tokens=80, total_tokens=200)
+        update(0, input_tokens=130, total_tokens=150, cached_input_tokens=50)
+        report = book.analyze(1, self.now, workspace="w", runner="alpha", source="participated")
+        self.assertEqual(report["samples"], 3)
+        self.assertEqual(report["total_tokens"], 150)
+        self.assertEqual(report["uncached"], 60)
+        self.assertAlmostEqual(report["hit_rate"], 40.0)
+        self.assertEqual((report["cache_write_tokens"], report["output_tokens"], report["reasoning_tokens"]), (8, 20, 15))
+        self.assertEqual(report["groups"][0]["name"], "actual")
+        self.assertEqual(book.analyze(1, self.now, source="bot")["samples"], 0)
+
+    def test_unknown_zero_and_window_boundary(self):
+        book = self.ledger()
+        book.record_session_usage(self.item, dict(updated_at_ms=self.now-DAY,
+                                  session_total=dict(input_tokens=0, cached_input_tokens=0, total_tokens=1)))
+        report = book.analyze(1, self.now)
+        self.assertIsNone(report["hit_rate"])
+        self.assertEqual(report["uncached"], 0)
+        self.assertIsNone(report["output_tokens"])
+        self.assertEqual(book.analyze(1, self.now+1)["samples"], 0)
+
+    def test_storage_errors_recover_in_memory(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "usage_ledger.sqlite3"
+            path.write_bytes(b"not a sqlite database")
+            for location in (directory, path, None):
+                book = self.ledger(location)
+                self.assertTrue(book.degraded_reason)
+                self.assertEqual(book.db.execute("PRAGMA database_list").fetchone()[2], "")
+            path.unlink()
+            book = self.ledger(directory)
+            book.db.execute("PRAGMA query_only=ON")
+            book.record_session_usage(self.item, dict(session_total=dict(total_tokens=2), updated_at_ms=self.now))
+            self.assertTrue(book.degraded_reason)
+            self.assertEqual(book.analyze(1, self.now)["total_tokens"], 2)
+
+    def test_quota_windows_throttling_reset_and_plan_changes(self):
+        book = self.ledger()
+        def snapshot(minutes, left, reset=100, plan="pro", state="ok"):
+            book.record_account(dict(runner_id="alpha", plan={"id": plan}, state=state,
+                updated_at_ms=self.now-(60-minutes)*60000, limits=[
+                    dict(id="shared", window_minutes=window, used_percent=100-left,
+                         resets_at_ms=reset if window == 300 else 100) for window in (300, 10080)]))
+
+        snapshot(0, 88)
+        snapshot(14, 88)
+        snapshot(15, 88)
+        snapshot(20, 64, 400000)
+        weekly = ("alpha", "shared", 10080)
+        short = ("alpha", "shared", 300)
+        report = book.analyze_account_deltas(100, self.now)
+        self.assertEqual(book.db.execute("SELECT COUNT(*) FROM account_snapshots").fetchone()[0], 6)
+        self.assertEqual(report[weekly]["delta"], -24)
+        self.assertTrue(report[weekly]["exceeds_retention"])
+        self.assertEqual(report[weekly]["sample_start_ms"], self.now-3600000)
+        self.assertEqual(report[weekly]["sample_end_ms"], self.now-2400000)
+        self.assertEqual(report[short]["label"], "已重置周期")
+        snapshot(30, 85)
+        snapshot(35, 50)
+        self.assertEqual(book.analyze_account_deltas(1, self.now)[weekly]["label"], "已重置周期")
+        snapshot(40, 50, plan="new")
+        self.assertEqual(book.analyze_account_deltas(1, self.now)[weekly]["label"], "套餐变更")
+        book.record_account(dict(runner_id="alpha", state="error", updated_at_ms=self.now, limits=[]))
+        self.assertIsNone(book.analyze_account_deltas(1, self.now)[weekly]["delta"])
+
+    def test_cache_missing_recovery_and_resync(self):
+        book = self.ledger()
+
+        def update(stamp, **total):
+            book.record_session_usage(self.item, dict(session_total=total, updated_at_ms=stamp))
+
+        update(self.now - 2 * DAY, input_tokens=100, cached_input_tokens=10, total_tokens=100)
+        update(self.now - DAY - 1000, input_tokens=200, cached_input_tokens=None, total_tokens=200)
+        update(self.now, input_tokens=210, cached_input_tokens=100, total_tokens=210)
+        recent = book.analyze(1, self.now)
+        self.assertIsNone(recent["hit_rate"])
+        self.assertIsNone(recent["uncached"])
+        self.assertEqual(recent["total_tokens"], 10)
+
+        update(self.now + 1000, input_tokens=310, cached_input_tokens=180, total_tokens=310)
+        recovered = book.analyze(1, self.now + 1000)
+        self.assertEqual(recovered["uncached"], 20)
+        self.assertAlmostEqual(recovered["hit_rate"], 80.0)
+        self.assertEqual(recovered["total_tokens"], 110)
+
+        # 首帧即一侧缺失时，下一完整帧仅恢复同步，第三帧开始计入命中率。
+        other = dict(self.item, id="first-partial")
+        book.record_session_usage(other, dict(updated_at_ms=self.now + 2000,
+                                              session_total=dict(input_tokens=100, cached_input_tokens=None)))
+        book.record_session_usage(other, dict(updated_at_ms=self.now + 3000,
+                                              session_total=dict(input_tokens=200, cached_input_tokens=50)))
+        only_partial = book.analyze(1, self.now + 3000)
+        self.assertEqual(only_partial["uncached"], 20)
+        self.assertAlmostEqual(only_partial["hit_rate"], 80.0)
+        book.record_session_usage(other, dict(updated_at_ms=self.now + 4000,
+                                              session_total=dict(input_tokens=300, cached_input_tokens=130)))
+        resumed = book.analyze(1, self.now + 4000)
+        self.assertEqual(resumed["uncached"], 40)
+        self.assertAlmostEqual(resumed["hit_rate"], 80.0)
+
+    def legacy_db(self, directory):
+        db_path = Path(directory) / "usage_ledger.sqlite3"
+        conn = sqlite3.connect(db_path)
+        conn.executescript("""
+            CREATE TABLE ledger_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO ledger_meta VALUES('tracking_started_at_ms', '1');
+            CREATE TABLE session_watermarks(
+                session_id TEXT PRIMARY KEY, title TEXT, workspace_name TEXT,
+                workspace_id TEXT, runner_id TEXT, model TEXT, origin_type TEXT, bot_id TEXT,
+                has_bot_prompt INTEGER NOT NULL DEFAULT 0,
+                last_input INTEGER, last_cached_input INTEGER, last_cache_write INTEGER,
+                last_output INTEGER, last_reasoning INTEGER, last_total INTEGER,
+                last_usage_updated_at_ms INTEGER, last_seen_at_ms INTEGER, deleted INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE usage_deltas(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_ms INTEGER NOT NULL, day_key TEXT NOT NULL,
+                entry_kind TEXT NOT NULL, span_start_ms INTEGER, session_id TEXT NOT NULL,
+                workspace_id TEXT, runner_id TEXT, model TEXT, origin_type TEXT, bot_id TEXT,
+                has_bot_prompt INTEGER NOT NULL DEFAULT 0,
+                input_tokens INTEGER, cached_input_tokens INTEGER, cache_write_tokens INTEGER,
+                output_tokens INTEGER, reasoning_tokens INTEGER, total_tokens INTEGER
+            );
+        """)
+        return conn
+
+    def test_legacy_cache_alignment_replay(self):
+        for already_recovered in (True, False):
+            with self.subTest(already_recovered=already_recovered), TemporaryDirectory() as directory:
+                conn = self.legacy_db(directory)
+                # 旧水位会保留缺失前的缓存值，单看水位无法判断两个字段是否同步。
+                rows = [(self.now - 2 * DAY, 100, 10), (self.now - DAY, 100, None)]
+                if already_recovered:
+                    rows.append((self.now, 10, 90))
+                conn.executemany("""INSERT INTO usage_deltas(
+                    timestamp_ms, day_key, entry_kind, session_id, input_tokens, cached_input_tokens)
+                    VALUES(?, '2026-12-21', 'realtime', 'old', ?, ?)""", rows)
+                conn.execute("""INSERT INTO session_watermarks(
+                    session_id, last_input, last_cached_input, last_usage_updated_at_ms)
+                    VALUES('old', ?, ?, ?)""", (210, 100, self.now) if already_recovered
+                             else (200, 10, self.now - DAY))
+                conn.commit()
+                conn.close()
+
+                book = self.ledger(directory, {"old": self.item})
+                self.assertIsNone(book.degraded_reason)
+                if not already_recovered:
+                    book.record_session_usage(self.item, dict(updated_at_ms=self.now,
+                        session_total=dict(input_tokens=220, cached_input_tokens=20)))
+                report = book.analyze(1, self.now)
+                self.assertIsNone(report["hit_rate"])
+                self.assertIsNone(report["uncached"])
+                self.assertAlmostEqual(book.analyze(0, self.now)["hit_rate"], 10.0)
+                if not already_recovered:
+                    book.record_session_usage(self.item, dict(updated_at_ms=self.now + 1,
+                        session_total=dict(input_tokens=260, cached_input_tokens=30)))
+                    self.assertAlmostEqual(book.analyze(1, self.now + 1)["hit_rate"], 25.0)
+
+    def test_legacy_db_schema_migration(self):
+        with TemporaryDirectory() as directory:
+            conn = self.legacy_db(directory)
+            conn.execute("""INSERT INTO session_watermarks(
+                session_id, title, runner_id, last_input, last_cached_input, last_total, last_usage_updated_at_ms)
+                VALUES('old', '旧会话', 'alpha', 100, 40, 100, ?)""", (self.now - 1000,))
+            conn.execute("""INSERT INTO usage_deltas(
+                timestamp_ms, day_key, entry_kind, session_id, runner_id,
+                input_tokens, cached_input_tokens, total_tokens)
+                VALUES(?, '2026-12-21', 'realtime', 'old', 'alpha', 100, 40, 100)""", (self.now - 1000,))
+            conn.commit()
+            conn.close()
+
+            book = self.ledger(directory, {"old": dict(self.item, usage={})})
+            watermark_cols = {r[1] for r in book.db.execute("PRAGMA table_info(session_watermarks)")}
+            delta_cols = {r[1] for r in book.db.execute("PRAGMA table_info(usage_deltas)")}
+            self.assertIn("cached_synced", watermark_cols)
+            self.assertIn("cache_rate_valid", delta_cols)
+            self.assertEqual(book.db.execute("SELECT cached_synced FROM session_watermarks WHERE session_id='old'").fetchone()[0], 1)
+            self.assertEqual(book.db.execute("SELECT cache_rate_valid FROM usage_deltas").fetchone()[0], 1)
+            report = book.analyze(1, self.now)
+            self.assertAlmostEqual(report["hit_rate"], 40.0)
+            book.record_session_usage(self.item, dict(updated_at_ms=self.now,
+                                                      session_total=dict(input_tokens=200, cached_input_tokens=120, total_tokens=200)))
+            self.assertAlmostEqual(book.analyze(1, self.now)["hit_rate"], 60.0)
+
+    def test_unknown_account_state_ignored_and_real_faults_interrupt(self):
+        book = self.ledger()
+        key = ("alpha", "quota", 10080)
+
+        def push(offset_ms, state, left=None, limits=None):
+            if limits is None:
+                limits = [] if left is None else [dict(id="quota", window_minutes=10080, used_percent=100 - left, resets_at_ms=self.now + DAY)]
+            book.record_account(dict(runner_id="alpha", plan={"id": "pro"}, state=state,
+                                     updated_at_ms=self.now + offset_ms, limits=limits))
+
+        # 正常重启：ok -> unknown -> ok 不落盘 unknown，仍正常计算变化
+        push(-3600_000, "ok", 80)
+        push(-1800_000, "unknown")
+        push(0, "ok", 65)
+        self.assertEqual(book.db.execute("SELECT COUNT(*) FROM account_snapshots WHERE state='unknown'").fetchone()[0], 0)
+        report = book.analyze_account_deltas(1, self.now)
+        self.assertEqual(report[key]["delta"], -15)
+
+        # 兼容历史库已存在的 unknown 行，也不触发采样中断
+        book.db.execute("""INSERT INTO account_snapshots(
+            timestamp_ms, runner_id, limit_id, window_minutes, state, plan_id, remaining_percent, resets_at_ms, reached)
+            VALUES(?, 'alpha', 'quota', 10080, 'unknown', 'pro', NULL, NULL, 0)""", (self.now - 900_000,))
+        self.assertEqual(book.analyze_account_deltas(1, self.now)[key]["delta"], -15)
+
+        # 真实异常状态 signed_out 与 error 仍触发采样中断
+        for runner, fault in (("beta", "signed_out"), ("gamma", "error")):
+            book.record_account(dict(runner_id=runner, plan={"id": "pro"}, state="ok",
+                                     updated_at_ms=self.now - 3600_000,
+                                     limits=[dict(id="quota", window_minutes=10080, used_percent=20, resets_at_ms=self.now + DAY)]))
+            book.record_account(dict(runner_id=runner, plan={"id": "pro"}, state=fault,
+                                     updated_at_ms=self.now - 1800_000, limits=[]))
+            book.record_account(dict(runner_id=runner, plan={"id": "pro"}, state="ok",
+                                     updated_at_ms=self.now,
+                                     limits=[dict(id="quota", window_minutes=10080, used_percent=35, resets_at_ms=self.now + DAY)]))
+            fault_report = book.analyze_account_deltas(1, self.now)[(runner, "quota", 10080)]
+            self.assertIsNone(fault_report["delta"])
+            self.assertEqual(fault_report["label"], "采样中断")
+
+    def test_missing_resets_at_exceeding_window_is_incomparable(self):
+        book = self.ledger()
+        long_key = ("alpha", "short", 300)
+        book.record_account(dict(runner_id="alpha", plan={"id": "pro"}, state="ok",
+                                 updated_at_ms=self.now - DAY,
+                                 limits=[dict(id="short", window_minutes=300, used_percent=20)]))
+        book.record_account(dict(runner_id="alpha", plan={"id": "pro"}, state="ok",
+                                 updated_at_ms=self.now,
+                                 limits=[dict(id="short", window_minutes=300, used_percent=50)]))
+        far = book.analyze_account_deltas(3, self.now)[long_key]
+        self.assertIsNone(far["delta"])
+        self.assertEqual(far["label"], "周期不可比")
+
+        short_key = ("beta", "short", 300)
+        book.record_account(dict(runner_id="beta", plan={"id": "pro"}, state="ok",
+                                 updated_at_ms=self.now - 2 * 3600_000,
+                                 limits=[dict(id="short", window_minutes=300, used_percent=20)]))
+        book.record_account(dict(runner_id="beta", plan={"id": "pro"}, state="ok",
+                                 updated_at_ms=self.now,
+                                 limits=[dict(id="short", window_minutes=300, used_percent=50)]))
+        near = book.analyze_account_deltas(1, self.now)[short_key]
+        self.assertEqual(near["delta"], -30)

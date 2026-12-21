@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 import sys
 import time
+from pathlib import Path
+
+plugin_dir = str(Path(__file__).resolve().parent)
+if plugin_dir not in sys.path:
+    sys.path.insert(0, plugin_dir)
+
+from ledger import Ledger, normalized_input_tokens, remaining_percent
+from analytics_ui import (Analysis, MISSING, compact, duration, limit_label, percent_label,
+                          quota_tone, reset_caption, text)
 
 
-MISSING = "—"
 ICONS = {"context": "layers", "cache": "archive", "perf": "clock", "quota": "gauge"}
 FOCUS_REQUEST = "initial-focus"
 SUMMARY = "usage_summary"
 REFRESH = "refresh_accounts"
-GENERIC_LIMIT_LABELS = {"主要额度", "次要额度", "额度窗口"}
 PANELS = {"context": "上下文", "cache": "缓存", "perf": "性能", "quota": "额度"}
 
 
@@ -24,37 +30,6 @@ def notify(event, **params):
 
 def request(request_id, method, **params):
     print(json.dumps({"id": request_id, "method": method, "params": params}, ensure_ascii=False), flush=True)
-
-
-def compact(tokens):
-    if tokens is None:
-        return MISSING
-    for divisor, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "k")):
-        if tokens >= divisor:
-            return f"{tokens / divisor:.1f}".rstrip("0").rstrip(".") + suffix
-    return str(tokens)
-
-
-def normalized_input_tokens(breakdown):
-    input_tokens = breakdown.get("input_tokens")
-    if input_tokens is None:
-        return None
-    cached = breakdown.get("cached_input_tokens")
-    if cached is None or cached <= 0:
-        return input_tokens
-    cache_write = breakdown.get("cache_write_tokens") or 0
-    if cached > input_tokens:
-        return input_tokens + cached + cache_write
-    output = breakdown.get("output_tokens")
-    total = breakdown.get("total_tokens")
-    if (
-        output is not None
-        and total is not None
-        and input_tokens + output != total
-        and input_tokens + cached + cache_write + output == total
-    ):
-        return input_tokens + cached + cache_write
-    return input_tokens
 
 
 def cache_percent(turn):
@@ -73,19 +48,11 @@ def risk(percent, warn=80, danger=95):
     return "warning" if percent > warn else "info"
 
 
-def text(value, style="body", tone=None):
-    return {"kind": "text", "value": value, "style": style, "tone": tone, "max_lines": 1}
-
-
 def key_value(*items):
     return {
         "kind": "key_value",
         "items": [{"key": label, "value": value} for label, value in items],
     }
-
-
-def percent_label(percent):
-    return f"{percent:.0f}%" if percent is not None else MISSING
 
 
 def latency(ms):
@@ -116,28 +83,6 @@ def context_values(usage):
     return used, window, percent
 
 
-def duration(minutes):
-    days, remainder = divmod(minutes, 24 * 60)
-    hours, minutes = divmod(remainder, 60)
-    return " ".join(
-        f"{value} {unit}"
-        for value, unit in ((days, "天"), (hours, "小时"), (minutes, "分"))
-        if value
-    ) or "0 分"
-
-
-def limit_label(limit):
-    minutes = limit.get("window_minutes")
-    label = (limit.get("label") or "").strip()
-    group, _, suffix = label.rpartition(" · ")
-    if minutes and (not suffix or suffix in GENERIC_LIMIT_LABELS or suffix == duration(minutes)):
-        window = "每周" if minutes == 10080 else duration(minutes)
-        return f"{group} · {window}" if group else window
-    if minutes and " · " not in label:
-        return f"{label} · {duration(minutes)}"
-    return label or "额度窗口"
-
-
 def label_tokens(text):
     return {token for token in re.split(r"[^a-z0-9]+", (text or "").lower()) if len(token) >= 3}
 
@@ -156,15 +101,6 @@ def pick_footer_limit(limits, model):
         if model_tokens & label_tokens(group):
             return limit
     return limits[0]
-
-
-def remaining_percent(limit):
-    if limit.get("reached"):
-        return 0.0
-    used = limit.get("used_percent")
-    if used is None and limit.get("used") is not None and (limit.get("limit") or 0) > 0:
-        used = limit["used"] * 100 / limit["limit"]
-    return max(0.0, min(100.0, 100.0 - used)) if used is not None else None
 
 
 def limit_summary(limit):
@@ -259,27 +195,6 @@ def performance_panel(usage):
     ]
 
 
-def quota_tone(remaining):
-    if remaining is None:
-        return "muted"
-    if remaining <= 5:
-        return "danger"
-    return "warning" if remaining <= 20 else "info"
-
-
-def reset_caption(limit):
-    resets = limit.get("resets_at_ms")
-    if resets is None:
-        return "未计时" if remaining_percent(limit) == 100 else "重置时间未知"
-    minutes = math.ceil((resets - time.time() * 1000) / 60_000)
-    if minutes <= 0:
-        return "已到重置时间"
-    hours, minutes = divmod(minutes, 60)
-    days, hours = divmod(hours, 24)
-    parts = [(days, "d"), (hours, "h"), (minutes if not days else 0, "m")]
-    return "".join(f"{v}{unit}" for v, unit in parts if v) + " 后重置"
-
-
 def quota_panel(name, account):
     heading = [text(name, "label")]
     plan = (account.get("plan") or {}).get("label")
@@ -357,6 +272,9 @@ class UsagePanel:
         self.no_session_page = "quota"
         self.refresh_requests = {}
         self.refresh_sequence = 0
+        self.tab_visible = False
+        self.dialog_id = None
+        self.dialog_sequence = 0
 
     @property
     def current_page(self):
@@ -369,7 +287,24 @@ class UsagePanel:
             if self.focus is None:
                 self.handle("app.focus_changed", frame.get("result") or {})
         elif self.refresh_requests.pop(request_id, None) is not None:
+            if not frame["ok"]:
+                notify("app.toast", message="刷新额度失败，请稍后重试", tone="warning")
             self.render_popover()
+            self.render_analysis()
+        elif self.dialog_id is not None and request_id == self.dialog_id:
+            self.dialog_id = None
+            if not frame["ok"]:
+                notify("app.toast", message="无法打开自定义天数对话框", tone="warning")
+                return
+            result = frame.get("result") or {}
+            if not result.get("submitted"):
+                return
+            days = (result.get("values") or {}).get("days")
+            if type(days) not in (float, int) or not 1 <= days <= 365 or int(days) != days:
+                notify("app.toast", message="请输入 1 至 365 的整数", tone="warning")
+                return
+            self.analysis.change("custom_days", {"value": int(days)})
+            self.render_analysis()
 
     def handle(self, event, params):
         if event == "host.init":
@@ -383,6 +318,9 @@ class UsagePanel:
             self.settings = params["settings"]
             request(FOCUS_REQUEST, "app.get_focus_context")
             self.render_footer()
+            workspaces = {w["id"]: w["name"] for w in snapshot.get("workspaces", [])}
+            self.ledger = Ledger(params.get("data_dir"), self.sessions, self.accounts, workspaces)
+            self.analysis = Analysis(int(self.settings.get("default_analysis_days", "7")))
             return
         elif event == "app.focus_changed":
             if self.focus != params:
@@ -412,6 +350,10 @@ class UsagePanel:
                 else:
                     session = self.sessions.setdefault(session_id, {"id": session_id})
                     session["usage"] = params["usage"]
+            if event == "core.session_deleted":
+                self.ledger.delete_session(session_id)
+            else:
+                self.ledger.record_session_usage(session, session.get("usage") or {})
             focused = self.focus and session_id == self.focus.get("session_id")
             if focused and event == "core.session_deleted":
                 self.focus = {**self.focus, "session_id": None}
@@ -419,16 +361,28 @@ class UsagePanel:
                 self.render_footer()
             if focused:
                 self.render_popover()
+            self.render_analysis()
+            return
+        elif event == "core.workspace_changed":
+            self.ledger.workspaces = {w["id"]: w["name"] for w in params["workspaces"]}
+            self.render_analysis()
             return
         elif event == "core.runners_updated":
             self.runners = {item["id"]: item for item in params["runners"]}
         elif event == "core.account_updated":
             account = params["account"]
             self.accounts[account["runner_id"]] = account
+            self.ledger.record_account(account)
         elif event == "settings.updated":
+            days = params["settings"].get("default_analysis_days", "7")
+            if self.settings.get("default_analysis_days", "7") != days:
+                self.analysis.change("analysis_days", {"value": days})
             self.settings = params["settings"]
         elif event == "ui.slot_state":
-            if params["slot"] == "popover" and params["visible"] != self.popover_visible:
+            if params["slot"] == "command_tab":
+                self.tab_visible = params["visible"]
+                self.render_analysis()
+            elif params["slot"] == "popover" and params["visible"] != self.popover_visible:
                 self.popover_visible = params["visible"]
                 if self.focus is not None:
                     self.render_footer()
@@ -436,11 +390,32 @@ class UsagePanel:
             return
         elif event == "ui.action":
             action = params["action_id"]
+            payload = params.get("payload") or {}
+            if action == "open_analytics":
+                notify("ui.set_popover", open=False)
+                notify("ui.set_command_tab", open=True, title="用量分析", icon="gauge", focus=True)
+                self.render_analysis(opening=True)
+                return
+            if action == "analysis_session":
+                sid = payload.get("session_id")
+                if sid in self.sessions:
+                    notify("app.navigate", view="command", session_id=sid)
+                return
+            if action == "analysis_custom":
+                self.dialog_sequence += 1
+                self.dialog_id = f"days-{self.dialog_sequence}"
+                request(self.dialog_id, "ui.show_dialog", title="自定义天数", submit_label="应用",
+                        fields=[dict(key="days", kind="number", label="天数", required=True,
+                                     min=1, max=365, step=1, default=self.analysis.days or 7)])
+                return
+            if action.startswith("analysis_"):
+                if self.analysis.change(action, payload):
+                    self.render_analysis()
+                return
             if action == "close_panel":
                 notify("ui.set_popover", open=False)
                 return
             if action in ("open_panel", "set_page"):
-                payload = params.get("payload") or {}
                 panel = payload.get("panel" if action == "open_panel" else "value")
                 if panel not in PANELS:
                     return
@@ -473,6 +448,7 @@ class UsagePanel:
                     request(request_id, "core.refresh_account", runner_id=runner_id)
                 notify("app.toast", message="已请求刷新额度", tone="info")
                 self.render_popover()
+                self.render_analysis()
                 return
             else:
                 return
@@ -480,6 +456,11 @@ class UsagePanel:
             return
         self.render_footer()
         self.render_popover()
+        self.render_analysis()
+
+    def render_analysis(self, opening=False):
+        if opening or self.tab_visible:
+            notify("ui.render", slot="command_tab", root=self.analysis.render(self))
 
     def render_footer(self):
         session = self.sessions.get(self.active_session_id) or {}
@@ -549,6 +530,9 @@ class UsagePanel:
                  "icon": "refresh-cw", "icon_only": True, "tone": "ghost", "size": "xs",
                  "tooltip": "正在刷新额度…" if self.refresh_requests else "刷新额度",
                  "disabled": bool(self.refresh_requests)},
+                {"kind": "button", "label": "用量分析", "action_id": "open_analytics",
+                 "icon": "maximize-2", "icon_only": True, "tone": "ghost", "size": "xs",
+                 "tooltip": "在新标签页打开会话用量分析"},
                 {"kind": "button", "label": "关闭", "action_id": "close_panel",
                  "icon": "close", "icon_only": True, "tone": "ghost", "size": "xs"},
             ],
@@ -588,6 +572,9 @@ class UsagePanel:
         else:
             content = performance_panel(usage)
 
+        if page == "quota" or not session_id:
+            content.append({"kind": "button", "label": "打开会话用量分析", "action_id": "open_analytics",
+                            "icon": "maximize-2", "full_width": True})
         root = {
             "kind": "box", "min_height": 168, "gap": "sm", "children": [header, tabs, *content],
         }

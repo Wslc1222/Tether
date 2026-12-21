@@ -5,8 +5,8 @@ protocol_version = 3
 entry = "python3 main.py"
 description = "显示当前会话的上下文占用、缓存命中率、轮次性能及当前视图相关的执行器套餐额度。"
 icon = "gauge"
-subscribe = ["sessions", "usage", "runners", "accounts", "focus"]
-slots = ["popover"]
+subscribe = ["sessions", "usage", "runners", "accounts", "workspaces", "focus"]
+slots = ["popover", "command_tab"]
 popover_size = "md"
 popover_header = false
 
@@ -40,3 +40,16 @@ key = "show_perf_capsule"
 kind = "boolean"
 label = "在底栏显示性能胶囊"
 default = true
+
+[[settings]]
+key = "default_analysis_days"
+kind = "select"
+label = "用量分析默认时间范围"
+default = "7"
+options = [
+  { value = "1", label = "近 24 小时" },
+  { value = "3", label = "近 3 天" },
+  { value = "7", label = "近 7 天" },
+  { value = "14", label = "近 14 天" },
+  { value = "30", label = "近 30 天" },
+]

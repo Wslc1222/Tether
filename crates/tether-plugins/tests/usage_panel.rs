@@ -117,10 +117,11 @@ impl Panel {
         assert_eq!(header["direction"], "row");
         assert_eq!(header["children"][0]["value"], "用量面板");
         let buttons = nodes(header, "button");
-        assert_eq!(buttons.len(), 2);
+        assert_eq!(buttons.len(), 3);
         for (button, action, icon) in [
             (buttons[0], "refresh_accounts", "refresh-cw"),
-            (buttons[1], "close_panel", "close"),
+            (buttons[1], "open_analytics", "maximize-2"),
+            (buttons[2], "close_panel", "close"),
         ] {
             assert_eq!(button["action_id"], action);
             assert_eq!(button["icon"], icon);
@@ -214,7 +215,10 @@ fn row<'a>(root: &'a Value, label: &str) -> &'a Value {
 async fn capsules_open_switch_and_close_segmented_popover() {
     let manifest: PluginManifest =
         toml::from_str(include_str!("../../../plugins/usage-panel/plugin.toml")).unwrap();
-    assert_eq!(manifest.slots, [PluginSlot::Popover]);
+    assert_eq!(
+        manifest.slots,
+        [PluginSlot::Popover, PluginSlot::CommandTab]
+    );
     assert_eq!(manifest.popover_size, PopoverSize::Md);
     assert!(!manifest.popover_header);
     assert_eq!(manifest.entries.header_actions.len(), 1);
@@ -735,5 +739,98 @@ async fn group_focus_and_explicit_member_focus_keep_the_command_footer_independe
     );
     panel.action("set_page", Some("context")).await;
     assert_eq!(row(&panel.view("context").await.1, "剩余空间"), "28");
+    panel.finish().await;
+}
+
+#[tokio::test]
+async fn analytics_tab_opens_requeries_filters_and_navigates() {
+    let mut panel = Panel::start(
+        json!([{"id":"session","title":"示例","runner_id":"alpha","workspace_id":"project","usage":{"session_total":{"total_tokens":12}}}]),
+        json!([{"id":"alpha"},{"id":"beta"}]),
+        json!([{"runner_id":"alpha","state":"ok","limits":[{"id":"week","used_percent":30}]}]),
+    ).await;
+    panel.visibility(true).await;
+    panel.view("context").await;
+    panel.action("open_analytics", None).await;
+    assert_eq!(panel.receive("ui.set_popover").await, json!({"open":false}));
+    assert_eq!(
+        panel.receive("ui.set_command_tab").await,
+        json!({"open":true,"focus":true,"title":"用量分析","icon":"gauge"})
+    );
+    let tab = |params: Value| {
+        assert_eq!(params["slot"], "command_tab");
+        let root = params["root"].clone();
+        serde_json::from_value::<UiNode>(root.clone()).unwrap();
+        assert_eq!(root["grow"], true);
+        assert_eq!(nodes(&root, "scroll").len(), 1);
+        root
+    };
+    let first = tab(panel.receive("ui.render").await);
+    assert_eq!(nodes(&first, "empty_state").len(), 1);
+    panel.visibility(false).await;
+    panel
+        .send(
+            "core.usage_updated",
+            json!({"session_id":"session","usage":{"session_total":{"total_tokens":19}}}),
+        )
+        .await;
+    panel.items().await;
+    panel
+        .send(
+            "ui.slot_state",
+            json!({"slot":"command_tab","visible":true}),
+        )
+        .await;
+    let latest = tab(panel.receive("ui.render").await);
+    assert_eq!(nodes(&latest, "stat")[0]["value"], "7");
+    panel.send("ui.action", json!({
+        "slot":"command_tab","source":"slot","action_id":"analysis_days","payload":{"value":"1"}
+    })).await;
+    let mut root = tab(panel.receive("ui.render").await);
+    assert!(nodes(&root, "segmented")
+        .iter()
+        .any(|node| node["action_id"] == "analysis_days" && node["selected"] == "1"));
+    for (action, value, count) in [
+        ("analysis_workspace", "project", 1),
+        ("analysis_source", "bot", 0),
+        ("analysis_source", "local", 1),
+        ("analysis_runner", "beta", 0),
+        ("analysis_runner", "alpha", 1),
+    ] {
+        let trigger = nodes(&root, "button")
+            .into_iter()
+            .find(|n| n["action_id"] == "analysis_filter" && n["payload"]["value"] == action)
+            .unwrap();
+        panel.send("ui.action", json!({
+            "slot":"command_tab","source":"slot","action_id":trigger["action_id"],"payload":trigger["payload"]
+        })).await;
+        let expanded = tab(panel.receive("ui.render").await);
+        let option = nodes(&expanded, "button")
+            .into_iter()
+            .find(|n| n["action_id"] == action && n["payload"]["value"] == value)
+            .unwrap();
+        panel.send("ui.action", json!({
+            "slot":"command_tab","source":"slot","action_id":option["action_id"],"payload":option["payload"]
+        })).await;
+        root = tab(panel.receive("ui.render").await);
+        assert!(nodes(&root, "button")
+            .iter()
+            .any(|n| n["key"] == action && n["label"] == option["label"]));
+        assert!(!nodes(&root, "button")
+            .iter()
+            .any(|n| n["action_id"] == action));
+        let rows: Vec<_> = nodes(&root, "box")
+            .into_iter()
+            .filter(|n| n["action_id"] == "analysis_session")
+            .collect();
+        assert_eq!(rows.len(), count);
+        if value == "alpha" {
+            panel.send("ui.action",json!({"slot":"command_tab","action_id":"analysis_session","payload":rows[0]["payload"]})).await;
+            assert_eq!(
+                panel.receive("app.navigate").await,
+                json!({"view":"command","session_id":"session"})
+            );
+        }
+    }
     panel.finish().await;
 }
