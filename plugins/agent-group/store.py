@@ -19,6 +19,7 @@ EMPTY_TOPIC_PREDICATE = """
     NOT EXISTS (SELECT 1 FROM group_messages WHERE topic_id = t.id)
     AND NOT EXISTS (SELECT 1 FROM relay_runs WHERE topic_id = t.id)
     AND NOT EXISTS (SELECT 1 FROM topic_member_sessions WHERE topic_id = t.id AND session_id IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM group_decisions WHERE topic_id = t.id)
 """
 JSON_COLUMNS = {
     "mentions": "mentions_json",
@@ -26,6 +27,8 @@ JSON_COLUMNS = {
     "pending_queue": "pending_queue_json",
     "lead_delivered": "lead_delivered_json",
     "return_results": "return_results_json",
+    "options": "options_json",
+    "resolution": "resolution_json",
 }
 IMAGE_EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -186,6 +189,25 @@ CREATE TABLE IF NOT EXISTS topic_member_sessions (
     UNIQUE(topic_id, member_id, slot_index)
 );
 CREATE INDEX IF NOT EXISTS topic_session_member ON topic_member_sessions(member_id);
+CREATE TABLE IF NOT EXISTS group_decisions (
+    decision_id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES groups(id),
+    topic_id TEXT NOT NULL REFERENCES group_topics(id),
+    idempotency_key TEXT NOT NULL,
+    requester_id TEXT,
+    requester_name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    options_json TEXT NOT NULL,
+    allow_freeform INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'resolved', 'cancelled')),
+    resolution_json TEXT,
+    resolved_by TEXT,
+    created_at_ms INTEGER NOT NULL,
+    resolved_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS group_decisions_idempotency ON group_decisions(group_id, topic_id, idempotency_key);
+CREATE INDEX IF NOT EXISTS group_decisions_scope_status ON group_decisions(group_id, topic_id, status);
 
 """
 
@@ -229,7 +251,10 @@ def _record(row: sqlite3.Row) -> dict[str, Any]:
     }
     for name, column in JSON_COLUMNS.items():
         if column in record:
-            record[name] = json.loads(record.pop(column))
+            raw = record.pop(column)
+            record[name] = json.loads(raw) if raw is not None else None
+    if "allow_freeform" in record:
+        record["allow_freeform"] = bool(record["allow_freeform"])
     return record
 
 
@@ -493,6 +518,8 @@ class Store:
                 self._set_lead(group_id, lead)
                 self._invalidate_roster(group_id)
             self._update("groups", group_id, changes, GROUP_FIELDS)
+            if changes.get("archived") and not group["archived"]:
+                self._cancel_pending_decisions_locked(group_id)
             if any(field in changes and changes[field] != group[field] for field in ("name", "description")):
                 self._invalidate_roster(group_id)
         return self.get_group(group_id)
@@ -704,7 +731,138 @@ class Store:
                 self.connection.execute("DELETE FROM group_topics WHERE id = ?", (topic_id,))
                 return {**topic, "status": "deleted"}
             self._update("group_topics", topic_id, {"status": "archived"}, {"status"})
+            self._cancel_pending_decisions_locked(group_id, topic_id)
         return self.get_topic(topic_id)
+
+    def _cancel_pending_decisions_locked(self, group_id: str, topic_id: str | None = None) -> int:
+        ts = now_ms()
+        if topic_id is None:
+            cursor = self.connection.execute(
+                """UPDATE group_decisions SET status = 'cancelled', resolved_at_ms = ?
+                   WHERE group_id = ? AND status = 'pending'""",
+                (ts, group_id),
+            )
+        else:
+            cursor = self.connection.execute(
+                """UPDATE group_decisions SET status = 'cancelled', resolved_at_ms = ?
+                   WHERE group_id = ? AND topic_id = ? AND status = 'pending'""",
+                (ts, group_id, topic_id),
+            )
+        return cursor.rowcount
+
+    def cancel_pending_decisions(self, group_id: str, topic_id: str | None = None) -> int:
+        with self.connection:
+            return self._cancel_pending_decisions_locked(group_id, topic_id)
+
+    def get_decision(self, decision_id: str) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM group_decisions WHERE decision_id = ?", (decision_id,))
+
+    def find_decision_by_key(
+        self, group_id: str, topic_id: str, idempotency_key: str, *, include_cancelled: bool = False,
+    ) -> dict[str, Any] | None:
+        if include_cancelled:
+            return self._one(
+                """SELECT * FROM group_decisions
+                   WHERE group_id = ? AND topic_id = ? AND idempotency_key = ?
+                   ORDER BY created_at_ms DESC, rowid DESC LIMIT 1""",
+                (group_id, topic_id, idempotency_key),
+            )
+        return self._one(
+            """SELECT * FROM group_decisions
+               WHERE group_id = ? AND topic_id = ? AND idempotency_key = ?
+                 AND status IN ('pending', 'resolved')
+               ORDER BY created_at_ms DESC, rowid DESC LIMIT 1""",
+            (group_id, topic_id, idempotency_key),
+        )
+
+    def count_pending_decisions(self, group_id: str, topic_id: str | None = None) -> int:
+        if topic_id is None:
+            row = self.connection.execute(
+                "SELECT count(*) FROM group_decisions WHERE group_id = ? AND status = 'pending'",
+                (group_id,),
+            ).fetchone()
+        else:
+            row = self.connection.execute(
+                "SELECT count(*) FROM group_decisions WHERE group_id = ? AND topic_id = ? AND status = 'pending'",
+                (group_id, topic_id),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def create_decision(
+        self,
+        group_id: str,
+        topic_id: str,
+        idempotency_key: str,
+        requester_id: str | None,
+        requester_name: str,
+        title: str,
+        summary: str,
+        options: list[dict[str, Any]],
+        allow_freeform: bool = True,
+        *,
+        decision_id: str | None = None,
+    ) -> dict[str, Any]:
+        decision_id = decision_id or f"dec_{uuid.uuid4().hex[:16]}"
+        created = now_ms()
+        with self.connection:
+            self.connection.execute(
+                """INSERT INTO group_decisions
+                   (decision_id, group_id, topic_id, idempotency_key, requester_id, requester_name,
+                    title, summary, options_json, allow_freeform, status, created_at_ms)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+                (
+                    decision_id, group_id, topic_id, idempotency_key, requester_id, requester_name,
+                    title, summary, json.dumps(options, ensure_ascii=False), 1 if allow_freeform else 0,
+                    created,
+                ),
+            )
+        return self.get_decision(decision_id)
+
+    def resolve_decision(
+        self, group_id: str, decision_id: str, resolution: dict[str, Any], resolved_by: str,
+    ) -> tuple[dict[str, Any], bool]:
+        with self.connection:
+            cursor = self.connection.execute(
+                """UPDATE group_decisions
+                   SET status = 'resolved', resolution_json = ?, resolved_by = ?, resolved_at_ms = ?
+                   WHERE decision_id = ? AND group_id = ? AND status = 'pending'""",
+                (json.dumps(resolution, ensure_ascii=False), resolved_by, now_ms(), decision_id, group_id),
+            )
+            if cursor.rowcount == 1:
+                return self.get_decision(decision_id), True
+            existing = self._one(
+                "SELECT * FROM group_decisions WHERE decision_id = ? AND group_id = ?",
+                (decision_id, group_id),
+            )
+        if existing is None:
+            raise KeyError("在群聊中未找到该决策")
+        if existing["status"] == "cancelled":
+            raise ValueError("该决策已取消")
+        return existing, False
+
+    def list_pending_decisions(
+        self, group_id: str | None = None, topic_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["d.status = 'pending'"]
+        params: list[Any] = []
+        if group_id is not None:
+            clauses.append("d.group_id = ?")
+            params.append(group_id)
+        else:
+            clauses.append("g.archived = 0")
+        if topic_id is not None:
+            clauses.append("d.topic_id = ?")
+            params.append(topic_id)
+        where = " AND ".join(clauses)
+        return self._many(
+            f"""SELECT d.*, g.name AS group_name, t.title AS topic_title
+                FROM group_decisions d
+                JOIN groups g ON g.id = d.group_id
+                JOIN group_topics t ON t.id = d.topic_id
+                WHERE {where}
+                ORDER BY d.created_at_ms ASC, d.rowid ASC""",
+            tuple(params),
+        )
 
     def reopen_topic(self, group_id: str, topic_id: str, *, select=True) -> dict[str, Any]:
         group = self.get_group(group_id, topic_id)

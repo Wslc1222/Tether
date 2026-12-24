@@ -72,6 +72,13 @@ Gemini 的反代需要将 `/mcp`、`/.well-known/*` 和 `/oauth/*` 转发至同�
 
 内置 MCP 工具通过注解区分六项只读查询与三项写操作。MCP 工具提供工作区、执行器和会话列表，以及新建、续聊、查询结果与历史、取消请求。`start_session` 和 `send_message` 接单后立即返回 `session_id`、`request_id` 和 `status: "running"`。内核事件驱动本地界面实时刷新，远端可通过 `get_request_result` 轮询。相关请求终态也可通过 MCP `notifications/message` 日志通知交付给已初始化且允许 Info 级日志的客户端。
 
+**MCP Events**。面向绑定了可信 `SubscriptionPrincipal` 的 Bot MCP 端点开放（一期不持久化事件队列或提供重放）：
+
+- **能力发现与方法**。在 `initialize` 与 `server/discover` 两代发现响应中注入 `capabilities.events = {}`，通过自定义请求提供 `events/list`、`events/subscribe` 与 `events/unsubscribe`。
+- **隔离与托管存储**。订阅按 `(bot_id, principal_id)` 隔离；所有适配器共享 `SubscriptionStore`，非敏感元数据以 `0600` 权限原子写入本地 JSON，回调 URL 与 `whsec_` 签名密钥（含轮换宽限期旧密钥）由 `SecretStore` 托管并支持写失败回滚与启动对账。授权失效、Bot 解绑或 `410` 响应时自动清理对应订阅。
+- **出站安全与代理策略**。回调地址限定为公网 HTTPS URL（解析后校验 IP，禁止内网/回环/保留段），禁用重定向，沿用隧道系统代理环境（跨协议显式代理优先并尊重 `NO_PROXY`），按 Standard Webhooks 签名投递且限制单条消息不超过 256 KiB。
+- **脱敏审计**。订阅、验证、投递、丢弃与清理统一写入 `BotAuditEvent` 并经 `mcp_audit` 广播，仅记录结果、状态码与原因码，不落盘或广播回调 URL、密钥和载荷明文。
+
 ### 2.3 本地执行器层（`tether-core::runner`）
 
 `AgentRunner` 统一提供探测、品牌、图片能力、命令发现、流式执行、额度探测与终端接管命令。桌面输入框在空白字符后的 `/` 提示当前执行器和工作区所支持的命令，由 Runner 解析和路由，工作区路径和句首的 `/` 按普通文本发送。内核默认注册 `agy` 和 `codex`。全局默认权限支持跟随 CLI 原生、只读、自动执行，随新轮次请求传入，运行中可随时取消。桌面偏好存入 macOS `NSUserDefaults`，SQLite 的工作区权限字段保留兼容读写。未来可通过实现并注册 `AgentRunner` 接入 `pi` 等执行器。
@@ -86,7 +93,7 @@ Gemini 的反代需要将 `/mcp`、`/.well-known/*` 和 `/oauth/*` 转发至同�
 - **生命周期**。启动期加载已启用的 `startup` 插件并注册 Bot 描述符。`on_demand` 插件在动作或富内容请求时按需启动。ZIP 导入完成后默认为停用。桌面串行执行管理操作，启停即时生效，只有静态 `[[bots]]` 描述符变更需要重启。插件生命周期锁串行化启动、停止与卸载，按需启动在锁内复核偏好。工具和资源发布与实例失效共用插件状态锁，按实例序号清理。宿主按实际端点绑定 `caller_target`（`bots` 或 `runners`）。
 - **卸载边界**。启停和卸载会改变本机进程和文件，属于宿主专属权限，不向插件开放 RPC。发现根与删除授权分离，默认仅允许可信用户安装目录下的直接子目录，卸载前复核原始目录项、规范化父目录和清单 ID。卸载清除注册、设置与安装文件，保留独立数据，向远程及 WebView 发送 `plugins.changed` 的 `removed` 事件。
 - **数据与控制**。子进程以当前用户身份运行，stdin/stdout 交换 v3 Request、Response、Event 三种 NDJSON 帧。初始化快照包含工作区、工作区分组、会话、执行器和账号。`RuntimeEvent` 按主题推送，流式事件需订阅 `session_events` 或 `*`。
-- **扩展边界**。插件执行器映射到 `AgentRunner` 的动态探测、命令发现、轮次、插话、取消、问答、审批、额度及终端接管。MCP 工具和资源可面向 Bot 与执行器注册。`HostBridge` 接收清单中的 Bot 描述符，转发 Bot 调用和桌面操作。
+- **扩展边界**。插件执行器映射到 `AgentRunner` 的动态探测、命令发现、轮次、插话、取消、问答、审批、额度及终端接管。MCP 工具、资源与事件（`mcp.register_events` / `mcp.emit_event`）可面向 Bot 与执行器注册，事件按实例生命周期绑定、经 `payload_schema` 校验后发布到内核事件总线。`HostBridge` 接收清单中的 Bot 描述符，转发 Bot 调用和桌面操作。
 - **设置与呈现**。托管表单由清单描述，普通值写入配置文件，密钥交给密钥存储。8 个槽位复用 45 个 GPUI 原语，支持整树渲染和按 key 更新。插件还可提供会话标签、轮次注释、角标与富内容节点。
 - **多槽位 WebView 扩展**。默认使用路线 1 的声明式 UI。插件以 `[webview]` 声明本地 HTML 入口后，WebView 独占 `webview.slots` 指定的主视图、指挥台标签页或右侧面板，省略时为主视图。纯前端插件仅可使用主视图。WebView 和子进程复用 v3 初始化载荷及公共 RPC，各自维护主题订阅，混合插件可用 `webview.post_message` 双向通信。
 

@@ -406,6 +406,8 @@ impl PluginHost {
         match method {
             "runner.turn_event"
             | "mcp.register_tools"
+            | "mcp.register_events"
+            | "mcp.emit_event"
             | "mcp.register_resources"
             | "mcp.tool_progress"
             | "ui.set_session_notifications"
@@ -1680,6 +1682,24 @@ slots=[]
         let old = registrar();
         old.replace_tools(tools()).unwrap();
         old.replace_resources(resources()).unwrap();
+        let events = || {
+            serde_json::from_value(json!([{"name":"done","description":"完成","input_schema":{"type":"object"},"payload_schema":{"type":"object","required":["tag"]}}])).unwrap()
+        };
+        let mut rx = runtime.bot_tools.subscribe_events();
+        old.replace_events(events()).unwrap();
+        let payload = || serde_json::from_value(json!({"tag":"ok"})).unwrap();
+        assert!(old
+            .emit_event("done", None, None, Default::default())
+            .is_err());
+        assert!(old
+            .emit_event("done", Some("bad\nid".into()), None, payload())
+            .is_err());
+        let id = old.emit_event("done", None, Some(42), payload()).unwrap();
+        assert!(id.starts_with("evt_"));
+        let sent = rx.try_recv().unwrap();
+        assert_eq!(sent.name, "probe.done");
+        assert_eq!(sent.event_id, id);
+        assert_eq!(sent.timestamp_ms, 42);
         let cached = runtime.bot_tools.get("probe.echo").unwrap();
         host.set_plugin_enabled("probe", false).unwrap();
         assert!(host.ensure_started("probe").await.is_err());
@@ -1692,6 +1712,9 @@ slots=[]
         let current = registrar();
         current.replace_tools(tools()).unwrap();
         current.replace_resources(resources()).unwrap();
+        current.replace_events(events()).unwrap();
+        assert!(old.emit_event("done", None, None, payload()).is_err());
+        assert!(old.replace_events(vec![]).is_err());
         assert!(old.replace_tools(vec![]).is_err());
         drop(old);
         assert!(runtime.bot_tools.get("probe.echo").is_some());

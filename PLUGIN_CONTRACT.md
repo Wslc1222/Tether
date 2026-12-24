@@ -66,7 +66,7 @@ entry = "dist/index.html"
 - 可选 `webview.slots` 取顶层 `slots` 中的 `main_view`、`command_tab`、`right_panel`，不得重复，省略或空数组等同于 `["main_view"]`。仅网页包含 `main_view` 时需要 `target = "main_view"` 的 `entries.rail`。`webview.entry` 是以 `/` 分隔的插件目录相对路径，禁止绝对路径、`..` 段和 NUL。扩展名为 `.html` 或 `.htm`，忽略大小写。宿主校验真实路径严格位于插件目录内并指向常规文件。ZIP 可携带前端文件，继续沿用越界路径和符号链接拒绝规则。
 - 纯前端插件只声明 `main_view`，侧栏可用 `sessions` 或 `none`，支持 `subscribe`、`settings` 和非托管 `bots`。声明执行器、MCP、文件处理器、富内容、托管 Bot、会话或消息菜单、顶栏动作、输入区状态、会话标签或轮次注释时，必须同时提供顶层 `entry`。混合插件可声明其他 GPUI 槽位。其子进程对 WebView 独占的任一槽位调用 `ui.render` 或 `ui.render_patch` 返回 `invalid_params`。
 - 桌面对接复用单一原生 `WKWebView`，通过 `tether-plugin://<插件 ID>/<路径>` 加载同一插件目录内的资源，使用严格的本地 CSP。同页在槽位间移动保留页面状态，选中同插件的网页标签或主视图时收起共享网页的右栏，打开右栏时共享网页的标签退到后台。离开可见槽位后停止 WebView 事件投递并在闲置时回收实例。WebContent 终止时仅重建插件 WebView。
-- `PluginHost::webview_init_payload` 创建插件数据和缓存目录，返回 `host.init` 的 `params`，含该插件的有效设置。`PluginHost::call_webview_rpc` 复用 `core.*`、`bots.*`、`app.*` 与通用 `ui.*` 处理。`runner.turn_event`、`mcp.register_tools`、`mcp.register_resources`、`mcp.tool_progress`、`ui.render`、`ui.render_patch` 在 WebView 中返回 `forbidden`。
+- `PluginHost::webview_init_payload` 创建插件数据和缓存目录，返回 `host.init` 的 `params`，含该插件的有效设置。`PluginHost::call_webview_rpc` 复用 `core.*`、`bots.*`、`app.*` 与通用 `ui.*` 处理。`runner.turn_event`、`mcp.register_tools`、`mcp.register_events`、`mcp.emit_event`、`mcp.register_resources`、`mcp.tool_progress`、`ui.set_session_notifications`、`ui.render`、`webview.grant_file_url`、`webview.revoke_file_url`、`ui.render_patch` 在 WebView 中返回 `forbidden`。
 - `PluginHost::set_active_webview(Some(id))` 激活已启用且声明 `[webview]` 的插件，并从清单 `subscribe` 初始化订阅。传 `None` 清空活跃状态。活跃 WebView 的 `events.subscribe` 仅替换自身订阅，子进程订阅独立维护。`PluginHost::subscribe_webview_events` 提供带 `plugin_id` 的事件。`app.changed`、本插件的 `settings.updated` 和 `ui.slot_state` 始终发送给相应的活跃 WebView，其余主题事件按订阅匹配。
 
 | 方向 | 请求及结果 |
@@ -281,9 +281,9 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 - `app.get_focus_context({})` 返回完整快照。指挥台使用活动会话与其所属工作区，无会话时使用草稿工作区。两种情况下 runner_ids 均列出当前所有可用执行器的 ID。插件主视图的 `view` 为 `plugin:<id>`，只使用自身上报值。未上报、设置、插件管理、Bot 网页均不借用指挥台业务字段。
 - 子进程及活跃 WebView 显式订阅 `focus` 后，仅当有效快照改变时收到 `app.focus_changed`，其 `params` 直接为完整快照。初始值使用查询获取。远端仍遵循 V1 的共享应用上下文约定。
 
-## MCP 工具与资源
+## MCP 工具、资源与事件
 
-`mcp.register_tools({tools})` 和 `mcp.register_resources({resources})` 分别替换本插件的工具和资源目录。每项可指定 `targets`，缺省继承清单 `[mcp].targets`，默认同时面向 `bots` 和 `runners`。进程退出或停用时宿主撤销注册并通知客户端刷新工具与资源列表。`mcp.call_tool` 和 `mcp.read_resource` 的 `caller_target` 由宿主按实际 MCP 端点绑定，值为 `bots` 或 `runners`，不能从 `caller` 名称或工具参数推断。
+`mcp.register_tools({tools})`、`mcp.register_resources({resources})` 和 `mcp.register_events({events})` 分别替换本插件的工具、资源和事件目录。每项可指定 `targets`，缺省或空数组继承清单 `[mcp].targets`，默认同时面向 `bots` 和 `runners`。进程退出或停用时宿主撤销注册并通知客户端刷新工具与资源列表；每次启动分配递增的 `instance_id`，宿主拒绝过期实例的注册与发射，旧进程退出不会清除新实例的目录。`mcp.call_tool` 和 `mcp.read_resource` 的 `caller_target` 由宿主按实际 MCP 端点绑定，值为 `bots` 或 `runners`，不能从 `caller` 名称或工具参数推断。
 
 `mcp.register_tools` 中的每项工具声明（`ToolSpec`）包含 `name`、`description`、对象类型的 `input_schema`，可选 `targets`、`timeout_ms`（1000 至 600000，默认 30000）和行为提示对象 `annotations`。外部名称为 `<插件 ID>.<name>`。
 
@@ -299,6 +299,38 @@ V1 共用一个插件进程、视图树和应用上下文。各端的选择、�
 宿主校验参数后发送 `mcp.call_tool`，携带 `call_id`、`caller`、`caller_target`、局部 `tool_name`、`arguments`。插件返回 `content` 和可选 `structured_content`。调用被放弃时宿主通过 `mcp.cancel_tool({call_id})` 通知插件，可用 `mcp.tool_progress` 回报进度。
 
 资源按 URI 定位，声明包含 `uri`、`name` 和可选的说明、MIME 类型、目标。宿主请求 `mcp.read_resource({caller,caller_target,uri})`，响应包含 `contents` 数组，内容项提供 `uri` 及可选 `mime_type`、`text` 或 `blob`。资源读取超时为 15 秒。
+
+### 插件事件注册与发射
+
+`mcp.register_events({events})` 和 `mcp.emit_event` 的参数均拒绝未声明字段（`deny_unknown_fields`）。
+
+- `mcp.register_events({events})` 全量替换当前实例的事件目录，成功返回 `{count}`。每项事件声明（`EventSpec`）拒绝未声明字段，包含：
+  - `name`：必填，长度 1 至 64 字节，仅允许 ASCII 字母、数字、`_` 和 `-`，同一批次内不得重复；对外暴露名称为 `<plugin_id>.<name>`。
+  - `description`：必填，去除首尾空白后非空，最多 2048 个字符。
+  - `input_schema`：必填，顶层 `type` 须为 `"object"` 的 Draft 2020-12 对象 Schema，用于校验订阅端 `events/subscribe` 传入的 `arguments`。
+  - `payload_schema`：必填，顶层 `type` 须为 `"object"` 的 Draft 2020-12 对象 Schema，用于校验 `mcp.emit_event` 传入的 `data`。
+  - `targets`：可选数组（元素为 `"bots"` 或 `"runners"`）或 `null`；省略、为 `null` 或为空数组时继承清单 `[mcp].targets`（默认 `["bots", "runners"]`）。
+- `mcp.emit_event({name, event_id?, timestamp_ms?, data})` 向内核事件总线发布已注册事件，成功返回 `{event_id}`：
+  - `name`：必填，须为当前实例已注册的局部事件名。
+  - `event_id`：可选字符串或 `null`；长度 1 至 128 字节，仅允许 ASCII 字母、数字和 `.`、`_`、`:`、`-`；省略时宿主自动生成 `evt_<UUID>`。
+  - `timestamp_ms`：可选 `i64` 毫秒时间戳或 `null`；省略时取宿主当前 UTC 毫秒时间戳。
+  - `data`：必填 JSON 对象，须通过对应事件的 `payload_schema` 校验。
+- 停用、停止、崩溃或被新实例替换后，旧实例立即失去事件注册与发射权限，且已有事件目录会被清理；已投递中的任务在每次发送前复核事件是否仍处于注册态。
+
+### Bot MCP Events Webhook 线协议
+
+Bot 侧面向绑定了可信 `SubscriptionPrincipal` 且 `target == "bots"` 的 MCP 服务开放 MCP Events（一期不持久化事件队列或提供游标重放）：
+
+- **两代能力发现**：当请求主体通过鉴权且事件服务启用时，宿主在 `initialize`（兼容有限 SSE 响应并保留预热帧及分隔符）与 `server/discover` 的响应 `result.capabilities` 中注入 `events: {}`。
+- **三大方法**：
+  - `events/list`：接受可选 `cursor`（`null` 或字符串），返回 `{events}`，每项包含 `name`、`description`、`delivery: ["webhook"]`、`inputSchema`、`payloadSchema`。
+  - `events/subscribe`：接受 `name`、`delivery: {mode: "webhook", url, secret}`、可选 `arguments`（按已注册 `inputSchema` 校验）和可选 `ttlMs`（缺省 7 天，`null` 为 30 天，数值限幅 60 秒至 30 天）。`url` 须为公网 HTTPS 地址（拒绝内网/回环/保留段、用户信息、fragment、反斜杠及控制字符）；`secret` 须为 `whsec_` 前缀的标准 Base64 编码密钥（解码后 24 至 64 字节）；单主体活跃订阅上限为 64 条。首次验证（缓存 TTL 10 分钟）会向回调发送 `{type: "verification", challenge}` 并要求在 16 KiB 响应体内回显一致的 `challenge`。成功返回 `{id, refreshBefore, cursor: null, truncated: false}`（`refreshBefore` 为 RFC 3339 时间戳）。
+  - `events/unsubscribe`：接受 `name`、`delivery: {mode: "webhook", url}` 和可选 `arguments`，按调用方 `SubscriptionPrincipal` 与派生的订阅 ID 幂等移除，返回 `{}`。
+- **Webhook 投递契约**：
+  - 请求体 envelope 为 `{eventId, name, timestamp, data, cursor: null}`，其中 `timestamp` 为 RFC 3339 UTC 字符串；序列化后超过 **256 KiB（262144 字节）** 的事件会被丢弃并记录审计。
+  - 请求头包含 `content-type: application/json`、`X-MCP-Subscription-Id` 及 Standard Webhooks 头：`webhook-id`、`webhook-timestamp`（秒级 Unix 时间戳）、`webhook-signature`（`v1,<Base64(HMAC-SHA256(secret, "{id}.{timestamp}.{body}"))>`；密钥轮换后 5 分钟宽限期内以空格分隔同时附带新旧签名）。
+  - 出站请求禁用重定向与内置自动重试，单次超时 10 秒，并沿用系统代理策略（支持跨协议显式代理环境变量优先与 `NO_PROXY`）。投递失败按最多重试 4 次（总计 5 次）退避：`410` 立即按版本清理订阅，`429` 尊重 `Retry-After`（上限 60 秒），`5xx` / 网络错误 / 超时指数退避（1s、2s、4s、8s）。
+- **脱敏审计**：`events/subscribe`、`events/unsubscribe`、`events/verify`、`events/deliver`、`events/drop`、`events/cleanup` 会写入 `BotAuditEvent` 并经 `mcp_audit` 主题广播；摘要仅记录结果、HTTP 状态或原因码，严禁写入回调 URL、签名密钥或事件载荷原文。
 
 ## GPUI 视图与微型入口
 

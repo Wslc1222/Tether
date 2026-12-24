@@ -292,7 +292,44 @@ async fn discovery_public_pkce_rotation_restart_and_revocation() {
     }
     first.disconnect_all_for_shutdown().await;
     drop(first);
-    let reopened = manager(dir.path(), store.clone());
+    let runtime = crate::mcp::tests::events::runtime();
+    let adapter: Arc<dyn BotAdapter> =
+        Arc::new(GeminiBotAdapter::new(runtime.clone(), store.clone()));
+    let reopened =
+        BotManager::open(dir.path().join("bots.json"), store.clone(), [adapter]).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    reopened
+        .subscriptions
+        .test_receiver
+        .set(
+            format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+    let (tx, mut receipts) = tokio::sync::mpsc::channel(4);
+    let route = axum::Router::new().route(
+        "/",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let tx = tx.clone();
+                async move {
+                    if body["type"] != "verification" {
+                        tx.send(
+                            headers["x-mcp-subscription-id"]
+                                .to_str()
+                                .unwrap()
+                                .to_owned(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    axum::Json(json!({"challenge":body["challenge"]}))
+                }
+            },
+        ),
+    );
+    let receiver = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
     let browser = Browser::connect(&reopened).await;
     let mut status = reopened.subscribe_status("gemini").unwrap();
     assert_eq!(
@@ -372,6 +409,18 @@ async fn discovery_public_pkce_rotation_restart_and_revocation() {
         .unwrap();
     let independent_access = independent["access_token"].as_str().unwrap();
 
+    // 同一授权刷新后保持订阅归属，独立授权即使使用完全相同的参数也不共享订阅。
+    let mut ids = Vec::new();
+    for token in [access, new_access, independent_access] {
+        let mut client = TestClient::new(format!("{}/mcp", browser.base), Some(token));
+        client.initialize().await;
+        let result=client.rpc("events/subscribe",json!({
+            "name":"probe.done","delivery":{"mode":"webhook","url":"https://hooks.example.com/callback","secret":"whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+        })).await;
+        ids.push(result["id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(ids[0], ids[1]);
+    assert_ne!(ids[0], ids[2]);
     // 重放记录与撤销都要跨重启生效，其他客户端不能触发本客户端的撤销。
     reopened.disconnect("gemini").await.unwrap();
     let browser = Browser::connect(&reopened).await;
@@ -389,6 +438,16 @@ async fn discovery_public_pkce_rotation_restart_and_revocation() {
         replay.json::<Value>().await.unwrap()["error"],
         "invalid_grant"
     );
+    let path = dir.path().join("mcp-event-subscriptions.json");
+    let remaining: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(remaining.as_object().unwrap().len(), 1);
+    assert!(remaining.get(&ids[2]).is_some());
+    crate::mcp::tests::events::emit(&runtime, "after-revoke", "ok");
+    assert_eq!(
+        timeout(WAIT, receipts.recv()).await.unwrap().unwrap(),
+        ids[2]
+    );
+    receiver.abort();
     for token in [access, new_access] {
         assert_eq!(
             browser.mcp(Some(token)).send().await.unwrap().status(),
@@ -425,6 +484,13 @@ async fn discovery_public_pkce_rotation_restart_and_revocation() {
         .set_config_value("gemini", "auth_passcode", None)
         .unwrap();
     assert!(store.get(ACCOUNT).unwrap().is_none());
+    timeout(WAIT, async {
+        while fs::read_to_string(&path).unwrap() != "{}" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(status.borrow().state, BotConnectionState::Disconnected);
     configure(&reopened);
     let fresh = Browser::connect(&reopened).await;

@@ -495,6 +495,35 @@ async fn handle_method(
                 .map_err(RpcError::invalid_params)?;
             Ok(json!({ "count": count }))
         }
+        "mcp.register_events" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Params {
+                events: Vec<crate::mcp::EventSpec>,
+            }
+            let p: Params = parse(params)?;
+            let count = p.events.len();
+            ctx.mcp
+                .replace_events(p.events)
+                .map_err(RpcError::invalid_params)?;
+            Ok(json!({"count":count}))
+        }
+        "mcp.emit_event" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Params {
+                name: String,
+                event_id: Option<String>,
+                timestamp_ms: Option<i64>,
+                data: tether_core::bot_tools::Arguments,
+            }
+            let p: Params = parse(params)?;
+            let event_id = ctx
+                .mcp
+                .emit_event(&p.name, p.event_id, p.timestamp_ms, p.data)
+                .map_err(RpcError::invalid_params)?;
+            Ok(json!({"event_id":event_id}))
+        }
         "mcp.register_resources" => {
             #[derive(Deserialize)]
             struct Params {

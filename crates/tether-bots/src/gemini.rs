@@ -189,9 +189,14 @@ impl BotAdapter for GeminiBotAdapter {
                     config.port("local_port").unwrap_or(0),
                 );
                 oauth.mount(&mut options);
+                options.subscriptions = Some(config.subscriptions.clone());
                 Ok((options, Some(public)))
             })
             .await
+    }
+
+    fn binds_grants(&self, field: &str) -> bool {
+        matches!(field, "public_base_url" | "oauth_client_id")
     }
 
     fn invalidate_grants(&self) -> Result<(), BotError> {

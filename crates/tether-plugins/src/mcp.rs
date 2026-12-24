@@ -66,7 +66,23 @@ struct ResourceReadOutput {
     contents: Vec<ResourceContent>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventSpec {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Arguments,
+    pub payload_schema: Arguments,
+    pub targets: Option<Vec<ToolTarget>>,
+}
+struct EventRegistration {
+    payload: jsonschema::Validator,
+    targets: Vec<ToolTarget>,
+}
+
 pub(crate) struct RegisteredMcp {
+    // 每个子进程独占一个 RegisteredMcp，只在持有 view.data 时访问。
+    events: std::sync::Mutex<std::collections::BTreeMap<String, EventRegistration>>,
     instance_id: u64,
     view: Arc<crate::host::PluginView>,
     plugin_id: String,
@@ -85,6 +101,7 @@ impl RegisteredMcp {
         rpc: Arc<RpcClient>,
     ) -> Self {
         Self {
+            events: Default::default(),
             instance_id,
             view,
             plugin_id,
@@ -107,6 +124,100 @@ impl RegisteredMcp {
         Ok(())
     }
 
+    pub(crate) fn replace_events(&self, specs: Vec<EventSpec>) -> Result<(), String> {
+        let mut events = Vec::new();
+        let mut registrations = std::collections::BTreeMap::new();
+        for spec in specs {
+            if !(1..=64).contains(&spec.name.len())
+                || !spec
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                || registrations.contains_key(&spec.name)
+                || spec.description.trim().is_empty()
+                || spec.description.chars().count() > 2048
+            {
+                return Err("MCP 事件名称无效、重复或说明无效".into());
+            }
+            let compile = |schema: &Arguments| {
+                if schema.get("type").and_then(Value::as_str) != Some("object") {
+                    return Err("MCP 事件需要对象 Schema".to_owned());
+                }
+                jsonschema::draft202012::new(&Value::Object(schema.clone()))
+                    .map_err(|e| format!("事件 Schema 无效（{e}）"))
+            };
+            compile(&spec.input_schema)?;
+            let payload = compile(&spec.payload_schema)?;
+            let targets = spec
+                .targets
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| self.default_targets.clone());
+            registrations.insert(
+                spec.name.clone(),
+                EventRegistration {
+                    payload,
+                    targets: targets.clone(),
+                },
+            );
+            events.push(tether_core::bot_tools::BotEvent {
+                name: spec.name,
+                description: spec.description,
+                input_schema: Arc::new(spec.input_schema),
+                payload_schema: Arc::new(spec.payload_schema),
+                targets,
+            });
+        }
+        self.register(|| {
+            if !self.directory.replace_events_for_instance(
+                &self.plugin_id,
+                self.instance_id,
+                events,
+            ) {
+                return false;
+            }
+            *self.events.lock().unwrap() = registrations;
+            true
+        })
+    }
+    pub(crate) fn emit_event(
+        &self,
+        name: &str,
+        event_id: Option<String>,
+        timestamp_ms: Option<i64>,
+        data: Arguments,
+    ) -> Result<String, String> {
+        let event_id = event_id.unwrap_or_else(|| format!("evt_{}", uuid::Uuid::new_v4()));
+        if !(1..=128).contains(&event_id.len())
+            || !event_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        {
+            return Err("事件 ID 无效".into());
+        }
+        let state = self.view.data.lock().unwrap();
+        if !state.snapshot.enabled || state.active_instance != Some(self.instance_id) {
+            return Err("插件已停用或进程实例已失效".into());
+        }
+        let events = self.events.lock().unwrap();
+        let registration = events.get(name).ok_or("事件尚未注册")?;
+        if !registration.payload.is_valid(&Value::Object(data.clone())) {
+            return Err("事件数据不符合 payload_schema".into());
+        }
+        self.directory
+            .publish_event(tether_core::bot_tools::PublishedBotEvent {
+                event_id: event_id.clone(),
+                name: format!("{}.{name}", self.plugin_id),
+                timestamp_ms: timestamp_ms.unwrap_or_else(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as i64
+                }),
+                data,
+                targets: registration.targets.clone(),
+            });
+        Ok(event_id)
+    }
     pub(crate) fn replace_tools(&self, specs: Vec<ToolSpec>) -> Result<(), String> {
         let mut tools = Vec::with_capacity(specs.len());
         let mut names = BTreeSet::new();

@@ -859,7 +859,7 @@ impl TestClient {
         assert_eq!(response.status(), StatusCode::ACCEPTED);
     }
 
-    async fn rpc(&self, method: &str, params: Value) -> Value {
+    pub(crate) async fn rpc(&self, method: &str, params: Value) -> Value {
         let message = self.rpc_envelope(method, params).await;
         assert!(message.get("error").is_none(), "{message}");
         message["result"].clone()
@@ -2053,3 +2053,4 @@ async fn group_controls_reject_runner_calls_and_keep_secret_answers_out_of_mcp_a
     server.shutdown().await.unwrap();
     assert!(host.stop_all().await.is_empty());
 }
+pub(crate) mod events;

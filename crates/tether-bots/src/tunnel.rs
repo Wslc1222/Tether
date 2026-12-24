@@ -131,6 +131,9 @@ impl TunnelBridge {
         }
         let result: Result<BotConnection, BotError> = async {
             let (mut options, public) = prepare.await?;
+            if config.binding.is_cancelled() {
+                return Err(BotError::InvalidConfig("凭据已变更，请重新连接".into()));
+            }
             if let Some(url) = &public {
                 options.allowed_origins.push(url.origin().ascii_serialization());
             }

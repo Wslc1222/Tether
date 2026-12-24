@@ -84,7 +84,7 @@
     },
     "mcp": {
       "type": "object",
-      "description": "targets 限定注册目标。调用时宿主按实际端点设置 caller_target，实例停用或退出后注册立即失效。",
+      "description": "targets 限定工具、资源与事件的默认注册目标。调用时宿主按实际端点设置 caller_target，实例停用或退出后注册立即失效。",
       "properties": {
         "targets": {
           "type": "array",

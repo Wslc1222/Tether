@@ -1789,6 +1789,82 @@
     {
       "if": {
         "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "mcp.register_events"}}},
+          {"required": ["event"], "properties": {"event": {"const": "mcp.register_events"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "events": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+                    "description": {"type": "string", "pattern": "\\S", "maxLength": 2048},
+                    "input_schema": {
+                      "required": ["type"],
+                      "properties": {"type": {"const": "object"}},
+                      "type": "object"
+                    },
+                    "payload_schema": {
+                      "required": ["type"],
+                      "properties": {"type": {"const": "object"}},
+                      "type": "object"
+                    },
+                    "targets": {
+                      "anyOf": [
+                        {"type": "array", "items": {"enum": ["bots", "runners"]}},
+                        {"type": "null"}
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": ["name", "description", "input_schema", "payload_schema"]
+                }
+              }
+            },
+            "additionalProperties": false,
+            "required": ["events"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["method"], "properties": {"method": {"const": "mcp.emit_event"}}},
+          {"required": ["event"], "properties": {"event": {"const": "mcp.emit_event"}}}
+        ]
+      },
+      "then": {
+        "required": ["params"],
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "name": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+              "event_id": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9._:-]{1,128}$"},
+              "timestamp_ms": {
+                "type": ["integer", "null"],
+                "minimum": -9223372036854775808,
+                "maximum": 9223372036854775807
+              },
+              "data": {"type": "object"}
+            },
+            "additionalProperties": false,
+            "required": ["name", "data"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
           {"required": ["method"], "properties": {"method": {"const": "mcp.tool_progress"}}},
           {"required": ["event"], "properties": {"event": {"const": "mcp.tool_progress"}}}
         ]
@@ -3260,6 +3336,18 @@
       },
       "additionalProperties": false,
       "required": ["id", "label"]
+    },
+    "McpRegisterEventsResult": {
+      "type": "object",
+      "properties": {"count": {"type": "integer", "minimum": 0}},
+      "additionalProperties": false,
+      "required": ["count"]
+    },
+    "McpEmitEventResult": {
+      "type": "object",
+      "properties": {"event_id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$"}},
+      "additionalProperties": false,
+      "required": ["event_id"]
     },
     "WebViewMessage": {
       "type": "object",

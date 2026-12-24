@@ -168,6 +168,7 @@ class AgentGroupPlugin:
             if ok:
                 self.bots = {bot["id"]: bot["display_name"] for bot in result["bots"]}
             mcp.register_tools(self)
+            mcp.register_events(self)
 
         self.rpc("bots.list", {}, on_bots)
         mcp.register_resources(self)

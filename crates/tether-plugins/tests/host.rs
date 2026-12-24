@@ -37,7 +37,7 @@ with open("received.ndjson", "w", encoding="utf-8") as output:
         fs::write(&path, format!("{source}\nsubscribe = ['{topic}']\n")).unwrap();
     }
     let runtime = Arc::new(TetherRuntime::new(SqliteStore::open_in_memory().unwrap()).unwrap());
-    let host = PluginHost::discover_in(runtime, [root.path()]);
+    let host = discover(runtime, root.path(), [root.path()]);
     host.start_enabled_plugins().await;
     for id in ["wildcard", "motion-aware"] {
         assert_eq!(host.snapshot(id).unwrap().state, PluginState::Running);
@@ -1255,4 +1255,105 @@ async fn gemini_web_declarative_plugin_registers_without_process() {
     assert_eq!(notification.incoming_message_selectors.len(), 2);
     assert_eq!(notification.outgoing_message_selectors.len(), 3);
     assert_eq!(notification.message_container_selectors.len(), 5);
+}
+
+#[tokio::test]
+async fn plugin_host_registers_emits_validates_and_clears_mcp_events() {
+    use tether_core::bot_tools::ToolTarget;
+
+    let temp = tempfile::tempdir().unwrap();
+    write_plugin(
+        temp.path(),
+        "evt-demo",
+        r#"
+import json, sys
+def emit(**frame):
+    print(json.dumps(frame), flush=True)
+def log(text):
+    emit(event="app.log", params=dict(level="info", message=text))
+for line in sys.stdin:
+    f = json.loads(line)
+    if "ok" in f:
+        log(json.dumps({"id": f["id"], "ok": f["ok"], "result": f.get("result")}))
+        if f["id"] == "reg":
+            emit(id="bad_id", method="mcp.emit_event", params=dict(name="task_done", event_id="bad id", data={"tag": "ok"}))
+            emit(id="bad_data", method="mcp.emit_event", params=dict(name="task_done", data={}))
+            emit(id="good", method="mcp.emit_event", params=dict(name="task_done", event_id="evt_custom:1", timestamp_ms=1234, data={"tag": "ok"}))
+        continue
+    name = f.get("method") or f["event"]
+    if name == "host.shutdown":
+        break
+    if name == "host.init":
+        emit(id="reg", method="mcp.register_events", params=dict(events=[
+            dict(
+                name="task_done",
+                description="任务完成",
+                input_schema={"type": "object", "properties": {"group_id": {"type": "string"}}},
+                payload_schema={"type": "object", "required": ["tag"]},
+                targets=["bots"],
+            )
+        ]))
+"#,
+    );
+    let rt = runtime();
+    let mut events_rx = rt.bot_tools.subscribe_events();
+    let host = discover(rt.clone(), temp.path(), [temp.path()]);
+    let mut changes = host.subscribe();
+    host.start_plugin("evt-demo").await.unwrap();
+
+    async fn wait_reply(
+        host: &PluginHost,
+        changes: &mut broadcast::Receiver<PluginHostEvent>,
+        id: &str,
+    ) -> serde_json::Value {
+        timeout(WAIT, async {
+            loop {
+                if let Some(found) = host
+                    .snapshot("evt-demo")
+                    .unwrap()
+                    .logs
+                    .iter()
+                    .find_map(|log| {
+                        let value: serde_json::Value = serde_json::from_str(&log.message).ok()?;
+                        (value["id"] == id).then_some(value)
+                    })
+                {
+                    break found;
+                }
+                changes.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    let reg = wait_reply(&host, &mut changes, "reg").await;
+    assert_eq!(reg["ok"], json!(true));
+    assert_eq!(reg["result"], json!({"count": 1}));
+
+    let bad_id = wait_reply(&host, &mut changes, "bad_id").await;
+    assert_eq!(bad_id["ok"], json!(false));
+
+    let bad_data = wait_reply(&host, &mut changes, "bad_data").await;
+    assert_eq!(bad_data["ok"], json!(false));
+
+    let good = wait_reply(&host, &mut changes, "good").await;
+    assert_eq!(good["ok"], json!(true));
+    assert_eq!(good["result"], json!({"event_id": "evt_custom:1"}));
+
+    let published = timeout(WAIT, events_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(published.name, "evt-demo.task_done");
+    assert_eq!(published.event_id, "evt_custom:1");
+    assert_eq!(published.timestamp_ms, 1234);
+    assert_eq!(published.data["tag"], json!("ok"));
+    assert_eq!(published.targets, vec![ToolTarget::Bots]);
+
+    assert!(rt
+        .bot_tools
+        .get_event_for(ToolTarget::Bots, "evt-demo.task_done")
+        .is_some());
+    assert!(rt.bot_tools.list_events_for(ToolTarget::Runners).is_empty());
+
+    host.stop_plugin("evt-demo").await.unwrap();
+    assert!(rt.bot_tools.list_events_for(ToolTarget::Bots).is_empty());
 }

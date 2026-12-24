@@ -844,3 +844,129 @@ fn attachment_cleanup_frames_require_confirmation_token() {
         );
     }
 }
+
+#[test]
+fn mcp_events_contract_schema_and_webview_denylist_are_synced() {
+    use serde_json::{json, Value};
+    use tether_plugins::mcp::EventSpec;
+
+    for method in ["mcp.register_events", "mcp.emit_event"] {
+        assert!(
+            PLUGIN_PROCESS_SRC.contains(&format!("\"{method}\"")),
+            "{method} 缺少 host/process.rs 分发实现"
+        );
+        assert!(
+            PLUGIN_HOST_SRC.contains(&format!("\"{method}\"")),
+            "{method} 缺少 host.rs WebView 禁用声明"
+        );
+        assert!(
+            PLUGIN_CONTRACT_DOC.contains(&format!("`{method}`")),
+            "{method} 缺少 PLUGIN_CONTRACT.md 契约说明"
+        );
+        assert!(
+            PROTOCOL_SCHEMA_SRC.contains(&format!("\"const\": \"{method}\"")),
+            "{method} 缺少 plugin-protocol-v3.schema.json 定义"
+        );
+    }
+    let manifest_schema: Value = serde_json::from_str(MANIFEST_SCHEMA_SRC).unwrap();
+    let mcp_desc = manifest_schema["properties"]["mcp"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        mcp_desc.contains("事件"),
+        "plugin-manifest-v3.schema.json 中 [mcp] 描述应包含事件默认目标"
+    );
+    for keyword in [
+        "events/list",
+        "events/subscribe",
+        "events/unsubscribe",
+        "webhook-signature",
+        "262144",
+    ] {
+        assert!(
+            PLUGIN_CONTRACT_DOC.contains(keyword),
+            "PLUGIN_CONTRACT.md 缺少 MCP Events 契约关键词：{keyword}"
+        );
+    }
+
+    let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA_SRC).unwrap();
+    let wire = jsonschema::draft202012::new(&schema).unwrap();
+
+    // EventSpec 合法与非法帧及 serde deny_unknown_fields 校验。
+    let base_event = json!({
+        "name": "task_done",
+        "description": "任务完成通知",
+        "input_schema": {"type": "object", "properties": {"group_id": {"type": "string"}}},
+        "payload_schema": {"type": "object", "required": ["task_id"]},
+    });
+    for targets in [None, Some(json!(null)), Some(json!(["bots"]))] {
+        let mut event = base_event.clone();
+        if let Some(targets) = targets {
+            event["targets"] = targets;
+        }
+        let frame = json!({"id": 1, "method": "mcp.register_events", "params": {"events": [event]}});
+        wire.validate(&frame).unwrap();
+        let parsed: EventSpec = serde_json::from_value(event).unwrap();
+        assert_eq!(parsed.name, "task_done");
+    }
+    let mut bad_event_name = base_event.clone();
+    bad_event_name["name"] = json!("bad.name");
+    let mut bad_event_desc = base_event.clone();
+    bad_event_desc["description"] = json!("   ");
+    let mut bad_event_schema = base_event.clone();
+    bad_event_schema["payload_schema"] = json!({"type": "array"});
+    let mut bad_event_extra = base_event.clone();
+    bad_event_extra["extra"] = json!(true);
+    for invalid in [
+        json!({"id": 1, "method": "mcp.register_events", "params": {"events": [bad_event_name]}}),
+        json!({"id": 1, "method": "mcp.register_events", "params": {"events": [bad_event_desc]}}),
+        json!({"id": 1, "method": "mcp.register_events", "params": {"events": [bad_event_schema]}}),
+        json!({"id": 1, "method": "mcp.register_events", "params": {"events": [bad_event_extra]}}),
+        json!({"id": 1, "method": "mcp.register_events", "params": {"events": [], "extra": 1}}),
+    ] {
+        assert!(!wire.is_valid(&invalid), "{invalid}");
+    }
+    assert!(serde_json::from_value::<EventSpec>(bad_event_extra).is_err());
+
+    // mcp.emit_event 合法与非法帧校验。
+    for frame in [
+        json!({"id": 2, "method": "mcp.emit_event", "params": {"name": "task_done", "data": {"task_id": "1"}}}),
+        json!({"id": 2, "method": "mcp.emit_event", "params": {"name": "task_done", "event_id": "evt_a.b:1-2", "timestamp_ms": 1700000000000_i64, "data": {}}}),
+        json!({"id": 2, "method": "mcp.emit_event", "params": {"name": "task_done", "event_id": null, "timestamp_ms": null, "data": {}}}),
+    ] {
+        wire.validate(&frame).unwrap();
+    }
+    let long_id = "a".repeat(129);
+    for invalid in [
+        json!({"id": 2, "method": "mcp.emit_event", "params": {"name": "task_done"}}),
+        json!({"id": 2, "method": "mcp.emit_event", "params": {"name": "task_done", "data": []}}),
+        json!({"id": 2, "method": "mcp.emit_event", "params": {"name": "task_done", "event_id": "bad id", "data": {}}}),
+        json!({"id": 2, "method": "mcp.emit_event", "params": {"name": "task_done", "event_id": long_id, "data": {}}}),
+        json!({"id": 2, "method": "mcp.emit_event", "params": {"name": "task_done", "timestamp_ms": "now", "data": {}}}),
+        json!({"id": 2, "method": "mcp.emit_event", "params": {"name": "task_done", "timestamp_ms": 9223372036854775808_u64, "data": {}}}),
+        json!({"id": 2, "method": "mcp.emit_event", "params": {"name": "task_done", "data": {}, "extra": true}}),
+    ] {
+        assert!(!wire.is_valid(&invalid), "{invalid}");
+    }
+
+    // 响应结果 $defs 校验。
+    let register_result = jsonschema::draft202012::new(&json!({
+        "$defs": schema["$defs"],
+        "$ref": "#/$defs/McpRegisterEventsResult"
+    }))
+    .unwrap();
+    register_result.validate(&json!({"count": 1})).unwrap();
+    assert!(!register_result.is_valid(&json!({"count": -1})));
+    assert!(!register_result.is_valid(&json!({"count": 1, "extra": true})));
+
+    let emit_result = jsonschema::draft202012::new(&json!({
+        "$defs": schema["$defs"],
+        "$ref": "#/$defs/McpEmitEventResult"
+    }))
+    .unwrap();
+    emit_result
+        .validate(&json!({"event_id": "evt_123"}))
+        .unwrap();
+    assert!(!emit_result.is_valid(&json!({"event_id": "bad id"})));
+    assert!(!emit_result.is_valid(&json!({"event_id": "evt_123", "extra": true})));
+}

@@ -9,6 +9,7 @@ pub mod grok;
 pub mod keychain;
 pub mod manager;
 pub mod mcp;
+mod mcp_events;
 mod oauth;
 pub mod proxy;
 mod tunnel;
@@ -78,7 +79,12 @@ pub trait BotAdapter: Send + Sync {
     async fn connect(self: Arc<Self>, config: BotConfig) -> Result<(), BotError>;
     async fn disconnect(&self) -> Result<(), BotError>;
 
-    /// 密钥被替换或清除时，撤销适配器由旧凭据派生的授权。
+    /// 除密钥外，哪些公开配置字段参与授权绑定。
+    fn binds_grants(&self, _field: &str) -> bool {
+        false
+    }
+
+    /// 密钥或授权绑定被替换或清除时，撤销旧凭据派生的授权。
     fn invalidate_grants(&self) -> Result<(), BotError> {
         Ok(())
     }

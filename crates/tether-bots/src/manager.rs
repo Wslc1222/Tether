@@ -229,6 +229,8 @@ pub struct BotConfigSnapshot {
 
 /// 交给适配器的配置快照。凭据只能按字段读取。
 pub struct BotConfig {
+    pub(crate) subscriptions: Arc<crate::mcp_events::SubscriptionStore>,
+    pub(crate) binding: CancellationToken,
     values: ConfigValues,
     secrets: BTreeMap<String, String>,
 }
@@ -254,6 +256,7 @@ impl BotConfig {
 }
 
 pub struct BotManager {
+    pub(crate) subscriptions: Arc<crate::mcp_events::SubscriptionStore>,
     config_path: PathBuf,
     settings: Mutex<PersistedSettings>,
     secrets: Arc<dyn SecretStore>,
@@ -358,7 +361,13 @@ impl BotManager {
         }
         let (adapters_changed, _) = watch::channel(());
         let (status_tx, _) = broadcast::channel(STATUS_BROADCAST_CAPACITY);
+        let subscriptions = crate::mcp_events::SubscriptionStore::new(
+            config_path.with_file_name("mcp-event-subscriptions.json"),
+            secrets.clone(),
+        );
+        subscriptions.reconcile();
         Ok(Self {
+            subscriptions,
             config_path,
             settings: Mutex::new(settings),
             secrets,
@@ -605,6 +614,7 @@ impl BotManager {
                     field.label
                 ))),
             }?;
+            self.subscriptions.invalidate(id);
             return bot.adapter.invalidate_grants();
         }
         if value.as_ref().is_some_and(|value| !field.accepts(value)) {
@@ -615,7 +625,10 @@ impl BotManager {
             };
             return Err(BotError::InvalidConfig(message));
         }
+        let mut rebind = false;
         self.update_settings(|settings| {
+            rebind = bot.adapter.binds_grants(field_id)
+                && settings.get(id).and_then(|s| s.values.get(field_id)) != value.as_ref();
             if let Some(value) = value {
                 settings
                     .entry(id.into())
@@ -628,7 +641,12 @@ impl BotManager {
                     .get_mut(id)
                     .is_some_and(|settings| settings.values.remove(field_id).is_some())
             }
-        })
+        })?;
+        if rebind {
+            self.subscriptions.invalidate(id);
+            bot.adapter.invalidate_grants()?;
+        }
+        Ok(())
     }
 
     fn update_settings(
@@ -663,6 +681,8 @@ impl BotManager {
         let descriptor = adapter.descriptor().clone();
         let values = self.values(&descriptor);
         let store = self.secrets.clone();
+        let subscriptions = self.subscriptions.clone();
+        let binding = subscriptions.binding(id);
         let config = tokio::task::spawn_blocking(move || {
             let mut secrets = BTreeMap::new();
             for field in descriptor.fields.iter() {
@@ -680,7 +700,12 @@ impl BotManager {
                     return Err(BotError::InvalidConfig(format!("缺少{}", field.label)));
                 }
             }
-            Ok(BotConfig { values, secrets })
+            Ok(BotConfig {
+                values,
+                secrets,
+                subscriptions,
+                binding,
+            })
         })
         .await
         .map_err(|_| BotError::SecretStorage("凭据读取任务异常退出".into()))??;

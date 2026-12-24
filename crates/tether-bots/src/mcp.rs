@@ -1,3 +1,5 @@
+use crate::mcp_events::{Events, SubscriptionStore};
+pub use crate::mcp_events::{PrincipalValidator, SubscriptionPrincipal};
 use crate::BotError;
 use axum::{
     extract::{Request, State},
@@ -49,15 +51,19 @@ pub(crate) mod tests;
 const RECENT_REQUESTS: usize = 128;
 const RUNNER_CACHE_TTL: Duration = Duration::from_secs(15);
 type ToolResult = Result<CallToolResult, ErrorData>;
+type ValidateBearer = Arc<dyn Fn(&str) -> Option<SubscriptionPrincipal> + Send + Sync>;
 type EventCallback = Arc<dyn Fn(&SessionEvent) -> Result<(), BotError> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct BearerValidator {
-    pub validate: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    pub validate: ValidateBearer,
     pub challenge: HeaderValue,
 }
 
 pub struct McpServerOptions {
+    pub default_principal: Option<SubscriptionPrincipal>,
+    pub principal_validator: PrincipalValidator,
+    pub(crate) subscriptions: Option<Arc<SubscriptionStore>>,
     pub bot_id: String,
     pub port: u16,
     pub target: ToolTarget,
@@ -75,6 +81,16 @@ pub struct McpServerOptions {
 }
 
 impl McpServerOptions {
+    pub(crate) fn bind_events(&mut self, config: &crate::BotConfig, principal_id: String) {
+        let principal = SubscriptionPrincipal {
+            bot_id: self.bot_id.clone(),
+            principal_id,
+        };
+        self.default_principal = Some(principal.clone());
+        self.subscriptions = Some(config.subscriptions.clone());
+        let binding = config.binding.clone();
+        self.principal_validator = Arc::new(move |p| !binding.is_cancelled() && *p == principal);
+    }
     pub fn new(bot_id: impl Into<String>, port: u16) -> Self {
         Self::for_target(bot_id, port, ToolTarget::Bots)
     }
@@ -84,6 +100,9 @@ impl McpServerOptions {
             bot_id: bot_id.into(),
             port,
             target,
+            default_principal: None,
+            principal_validator: Arc::new(|_| false),
+            subscriptions: None,
             bearer_token: None,
             bearer_validator: None,
             allowed_origins: Vec::new(),
@@ -134,6 +153,7 @@ pub struct McpServer {
     stop: CancellationToken,
     http: JoinHandle<io::Result<()>>,
     events: JoinHandle<Result<(), JoinError>>,
+    deliveries: Option<JoinHandle<()>>,
 }
 
 impl McpServer {
@@ -141,31 +161,58 @@ impl McpServer {
         runtime: Arc<TetherRuntime>,
         options: McpServerOptions,
     ) -> Result<Self, BotError> {
-        let validator = match (options.bearer_token, options.bearer_validator) {
-            (Some(_), Some(_)) => {
-                return Err(BotError::InvalidConfig("只能指定一种 MCP 鉴权方式".into()))
-            }
-            (Some(token), None) => {
-                if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
-                    return Err(BotError::InvalidConfig(
-                        "MCP Bearer Token 格式不正确".into(),
-                    ));
+        let validator =
+            match (options.bearer_token, options.bearer_validator) {
+                (Some(_), Some(_)) => {
+                    return Err(BotError::InvalidConfig("只能指定一种 MCP 鉴权方式".into()))
                 }
-                Some(BearerValidator {
-                    validate: Arc::new(move |value| {
-                        value.as_bytes().ct_eq(token.as_bytes()).into()
-                    }),
-                    challenge: HeaderValue::from_static("Bearer"),
-                })
-            }
-            (None, validator) => validator,
-        };
+                (Some(token), None) => {
+                    if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+                        return Err(BotError::InvalidConfig(
+                            "MCP Bearer Token 格式不正确".into(),
+                        ));
+                    }
+                    let principal = options.default_principal.clone().unwrap_or_else(|| {
+                        SubscriptionPrincipal {
+                            bot_id: options.bot_id.clone(),
+                            principal_id: crate::mcp_events::hash(&token),
+                        }
+                    });
+                    Some(BearerValidator {
+                        validate: Arc::new(move |value| {
+                            bool::from(value.as_bytes().ct_eq(token.as_bytes()))
+                                .then(|| principal.clone())
+                        }),
+                        challenge: HeaderValue::from_static("Bearer"),
+                    })
+                }
+                (None, validator) => validator,
+            };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, options.port))
             .await
             .map_err(http_error)?;
         let address = listener.local_addr().map_err(http_error)?;
         let stop = CancellationToken::new();
+        let event_service = match options.subscriptions {
+            Some(store)
+                if options.target == ToolTarget::Bots
+                    && (validator.is_some() || options.default_principal.is_some()) =>
+            {
+                Some(
+                    Events::prepare(
+                        options.bot_id.clone(),
+                        runtime.bot_tools.clone(),
+                        store,
+                        options.principal_validator,
+                        stop.clone(),
+                    )
+                    .await?,
+                )
+            }
+            _ => None,
+        };
         let state = Arc::new(McpState {
+            event_service: event_service.clone(),
             runtime,
             bot_id: options.bot_id,
             target: options.target,
@@ -211,6 +258,8 @@ impl McpServer {
             middleware::from_fn_with_state(
                 RequestPolicy {
                     validator,
+                    default_principal: options.default_principal,
+                    event_service,
                     on_request: options.on_request,
                 },
                 authorize_and_observe,
@@ -221,6 +270,7 @@ impl McpServer {
             None => router,
         };
         let receiver = RuntimeEventRelay::subscribe(&state.runtime).map_err(http_error)?;
+        let deliveries = state.event_service.clone().map(Events::spawn);
         let events = tokio::spawn(state.forward_events(receiver, stop.clone(), options.on_event));
         let http_stop = stop.clone();
         let http = tokio::spawn(async move {
@@ -230,6 +280,7 @@ impl McpServer {
         });
         Ok(Self {
             address,
+            deliveries,
             stop,
             http,
             events,
@@ -246,6 +297,9 @@ impl McpServer {
 
     pub async fn shutdown(mut self) -> Result<(), BotError> {
         self.stop.cancel();
+        if let Some(worker) = self.deliveries.take() {
+            let _ = worker.await;
+        }
         let result = match tokio::time::timeout(Duration::from_secs(3), &mut self.http).await {
             Ok(Ok(result)) => result.map_err(http_error),
             Ok(Err(_)) => Err(BotError::ConnectionFailed("MCP 服务异常退出".into())),
@@ -270,6 +324,8 @@ impl Drop for McpServer {
 
 #[derive(Clone)]
 struct RequestPolicy {
+    default_principal: Option<SubscriptionPrincipal>,
+    event_service: Option<Arc<Events>>,
     validator: Option<BearerValidator>,
     on_request: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -280,24 +336,76 @@ async fn authorize_and_observe(
     next: Next,
 ) -> Response {
     let authorization = request.headers_mut().remove(header::AUTHORIZATION);
-    if let Some(validator) = policy.validator {
+    let principal = if let Some(validator) = policy.validator {
         let valid = authorization
             .as_ref()
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.split_once(' '))
-            .is_some_and(|(scheme, token)| {
-                scheme.eq_ignore_ascii_case("Bearer") && (validator.validate)(token)
-            });
-        if !valid {
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+            .and_then(|(_, token)| (validator.validate)(token));
+        if valid.is_none() {
             return (
                 StatusCode::UNAUTHORIZED,
                 [(header::WWW_AUTHENTICATE, validator.challenge)],
             )
                 .into_response();
         }
+        valid
+    } else {
+        policy.default_principal
+    };
+    let enabled = principal
+        .as_ref()
+        .is_some_and(|p| policy.event_service.as_ref().is_some_and(|e| e.allowed(p)));
+    if let Some(principal) = principal {
+        request.extensions_mut().insert(principal);
     }
+    let discover = if enabled && request.method() == Method::POST {
+        let Ok(bytes) =
+            axum::body::to_bytes(std::mem::take(request.body_mut()), 4 * 1024 * 1024).await
+        else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        #[derive(Deserialize)]
+        struct MethodName {
+            method: String,
+        }
+        let discover = serde_json::from_slice::<MethodName>(&bytes)
+            .is_ok_and(|v| matches!(v.method.as_str(), "initialize" | "server/discover"));
+        *request.body_mut() = bytes.into();
+        discover
+    } else {
+        false
+    };
     let observe = matches!(*request.method(), Method::GET | Method::POST);
-    let response = next.run(request).await;
+    let mut response = next.run(request).await;
+    if discover && response.status() == StatusCode::OK {
+        // rmcp 的旧版 initialize 使用有限的 SSE 响应，保留其预热帧及分隔符。
+        let Ok(bytes) =
+            axum::body::to_bytes(std::mem::take(response.body_mut()), 4 * 1024 * 1024).await
+        else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let inject = |data: &[u8]| -> Option<String> {
+            let mut value: Value = serde_json::from_slice(data).ok()?;
+            let caps = value.pointer_mut("/result/capabilities")?.as_object_mut()?;
+            caps.insert("events".into(), json!({}));
+            Some(value.to_string())
+        };
+        let updated = inject(&bytes).or_else(|| {
+            let body = std::str::from_utf8(&bytes).ok()?;
+            body.lines().find_map(|line| {
+                let updated = inject(line.strip_prefix("data:")?.as_bytes())?;
+                Some(body.replacen(line, &format!("data: {updated}"), 1))
+            })
+        });
+        if let Some(updated) = updated {
+            response.headers_mut().remove(header::CONTENT_LENGTH);
+            *response.body_mut() = updated.into();
+        } else {
+            *response.body_mut() = bytes.into();
+        }
+    }
     if observe && response.status().is_success() {
         if let Some(callback) = policy.on_request {
             callback();
@@ -433,6 +541,7 @@ impl RuntimeEventRelay {
 }
 
 struct McpState {
+    event_service: Option<Arc<Events>>,
     runtime: Arc<TetherRuntime>,
     bot_id: String,
     target: ToolTarget,
@@ -512,6 +621,7 @@ impl TetherMcp {
         target: ToolTarget,
     ) -> Self {
         Self::from_state(Arc::new(McpState {
+            event_service: None,
             runtime,
             bot_id: caller_id.into(),
             target,
@@ -1146,6 +1256,29 @@ impl TetherMcp {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for TetherMcp {
+    async fn on_custom_request(
+        &self,
+        request: rmcp::model::CustomRequest,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CustomResult, ErrorData> {
+        let unavailable =
+            || ErrorData::new(rmcp::model::ErrorCode::METHOD_NOT_FOUND, "未知方法", None);
+        let service = self.state.event_service.as_ref().ok_or_else(unavailable)?;
+        let principal = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<SubscriptionPrincipal>())
+            .cloned()
+            .ok_or_else(unavailable)?;
+        service
+            .request(
+                principal,
+                &request.method,
+                request.params.unwrap_or(Value::Null),
+            )
+            .await
+            .map(rmcp::model::CustomResult)
+    }
     fn accepted_subscription_filter(
         &self,
         _: &rmcp::model::SubscriptionFilter,

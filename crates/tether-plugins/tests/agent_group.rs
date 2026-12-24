@@ -3169,10 +3169,12 @@ async fn mcp_catalog_enforces_bot_only_targets_and_all_behavior_hints() {
     use ToolTarget::{Bots, Runners};
     let group = AgentGroup::start().await;
     let dir = &group.runtime.bot_tools;
-    let private = [
+    let bot_only = [
         "list_pending_controls",
+        "list_pending_decisions",
         "respond_approval",
         "answer_question",
+        "resolve_user_decision",
         "create_group",
         "update_group",
         "add_member",
@@ -3180,6 +3182,7 @@ async fn mcp_catalog_enforces_bot_only_targets_and_all_behavior_hints() {
         "rename_topic",
         "mark_topic_read",
     ];
+    let runner_only = ["request_user_decision"];
     let read_only = [
         "list_groups",
         "list_runners",
@@ -3188,6 +3191,7 @@ async fn mcp_catalog_enforces_bot_only_targets_and_all_behavior_hints() {
         "read_group_messages",
         "search_group_messages",
         "list_pending_controls",
+        "list_pending_decisions",
     ];
     let destructive = [
         "update_member",
@@ -3198,9 +3202,10 @@ async fn mcp_catalog_enforces_bot_only_targets_and_all_behavior_hints() {
         "stop_group_relay",
     ];
     let open_world = ["post_group_message", "respond_approval"];
+    let bot_tools = dir.list_for(Bots);
     let runner_tools = dir.list_for(Runners);
-    assert_eq!(dir.list_for(Bots).len(), 23);
-    assert_eq!(runner_tools.len(), 14);
+    assert_eq!(bot_tools.len(), 25);
+    assert_eq!(runner_tools.len(), 15);
     for name in read_only
         .into_iter()
         .chain(destructive)
@@ -3214,29 +3219,63 @@ async fn mcp_catalog_enforces_bot_only_targets_and_all_behavior_hints() {
             "add_member",
             "rename_topic",
             "mark_topic_read",
+            "request_user_decision",
+            "resolve_user_decision",
         ])
     {
         let key = format!("{PLUGIN}.{name}");
         for target in [Bots, Runners] {
             let tool = dir.get_for(target, &key);
-            if target == Runners && private.contains(&name) {
+            if target == Runners && bot_only.contains(&name) {
                 assert!(!runner_tools.iter().any(|item| item.name == key), "{key}");
                 assert!(tool.is_none(), "执行器不应取得 {key} 的调用句柄");
+                continue;
+            }
+            if target == Bots && runner_only.contains(&name) {
+                assert!(!bot_tools.iter().any(|item| item.name == key), "{key}");
+                assert!(tool.is_none(), "Bot 不应取得 {key} 的调用句柄");
                 continue;
             }
             let tool = tool.unwrap_or_else(|| panic!("{target:?} 缺少 {key}"));
             assert_eq!(
                 json!(tool.annotations),
                 json!({
-                    "read_only_hint":read_only.contains(&name),
-                    "destructive_hint":destructive.contains(&name)||open_world.contains(&name),
-                    "idempotent_hint":read_only.contains(&name)||name=="mark_topic_read",
-                    "open_world_hint":open_world.contains(&name),
+                    "read_only_hint": read_only.contains(&name),
+                    "destructive_hint": destructive.contains(&name) || open_world.contains(&name),
+                    "idempotent_hint": read_only.contains(&name)
+                        || matches!(
+                            name,
+                            "mark_topic_read" | "request_user_decision" | "resolve_user_decision"
+                        ),
+                    "open_world_hint": open_world.contains(&name),
                 }),
                 "{target:?} {key}"
             );
         }
     }
+    let bot_events = dir.list_events_for(Bots);
+    let mut bot_event_names: Vec<_> = bot_events.iter().map(|event| event.name.as_str()).collect();
+    bot_event_names.sort_unstable();
+    assert_eq!(
+        bot_event_names,
+        ["agent-group.control_required", "agent-group.decision_required"]
+    );
+    for event in bot_events {
+        assert_eq!(event.targets, vec![Bots], "{}", event.name);
+        assert_eq!(
+            event.input_schema.get("additionalProperties"),
+            Some(&json!(false)),
+            "{}",
+            event.name
+        );
+        assert_eq!(
+            event.payload_schema.get("additionalProperties"),
+            Some(&json!(false)),
+            "{}",
+            event.name
+        );
+    }
+    assert!(dir.list_events_for(Runners).is_empty());
     group.finish_with_dialogs(0).await;
 }
 

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 from uuid import uuid4
 
+import mcp
 from prompts import build_identity_prompt, build_prompt, build_summary_prompt
 from store import OPEN_RUNS, execution_key, execution_member, execution_name
 from ui import clamp_thinking_level, member_default_service_tier, member_max_thinking_level, member_thinking_levels
@@ -265,6 +266,7 @@ class Orchestrator:
         self.deferred_dispatches = {}
         self.approvals: dict[str, dict] = {}
         self.questions: dict[str, dict] = {}
+        self._emitted_controls: set[tuple[str, str, str]] = set()
         self.usages: dict[str, dict] = {}
         self._seen_ahead: dict[tuple[str, str], set[int]] = {}
         self._controls_since_init: dict[str, set[str]] = {}
@@ -301,7 +303,7 @@ class Orchestrator:
                 if ok:
                     for session_id, control in result.items():
                         if session_id not in changed:
-                            self._control_updated(kind, session_id, control)
+                            self._control_updated(kind, session_id, control, emit_event=False)
 
             self.app.rpc(f"core.list_pending_{key}s", {}, loaded)
 
@@ -446,10 +448,11 @@ class Orchestrator:
                 execution = self.store.get_execution(member_id, int(slot) if slot else None, topic_id=topic_id)
                 if not execution or not execution["session_id"]:
                     self._seen_ahead.pop(key)
-        for controls in (self.approvals, self.questions):
+        for kind, controls in (("approval", self.approvals), ("question", self.questions)):
             for session_id in list(controls):
                 if self.store.member_for_session(session_id) is None:
                     controls.pop(session_id)
+                    self._clear_emitted_controls(session_id, kind)
         for topic in self.store.list_topics(group_id, status="active"):
             self._pump(group_id, topic["id"])
 
@@ -2229,7 +2232,7 @@ class Orchestrator:
             self.pending_controls.discard(key)
             ok = ok and (result or {}).get("ok", True)
             if ok and controls.get(session_id) is control:
-                self._control_updated(kind, session_id, None)
+                self._control_updated(kind, session_id, None, emit_event=False)
             if done:
                 done(ok)
             elif not ok:
@@ -2238,7 +2241,72 @@ class Orchestrator:
         method = "core.respond_approval" if kind == "approval" else "core.answer_question"
         self.app.rpc(method, {"session_id": session_id, id_field: control_id, **data}, responded)
 
-    def _control_updated(self, kind: str, session_id: str, control: dict | None) -> None:
+    def _clear_emitted_controls(self, session_id: str, kind: str | None = None) -> None:
+        self._emitted_controls = {
+            item for item in self._emitted_controls
+            if item[0] != session_id or (kind is not None and item[1] != kind)
+        }
+
+    def _emit_control_required(self, kind: str, session_id: str, member: dict, control: dict) -> None:
+        group = self.store.get_group(member["group_id"], member["topic_id"])
+        topic = self.store.get_topic(member["topic_id"])
+        if not group or group["archived"] or not topic or topic["status"] != "active":
+            return
+
+        def truncate(value: Any, limit: int) -> str:
+            text = str(value or "").strip()
+            return text if len(text) <= limit else text[:max(0, limit - 1)].rstrip() + "…"
+
+        control_id = str(control[f"{kind}_id"])
+        if kind == "approval":
+            title = truncate(control.get("title") or control.get("message") or "待审批", 200)
+            summary = truncate(control.get("detail") or control.get("message") or "", 500)
+            options = [
+                {
+                    "id": str(opt.get("id") or ""),
+                    "label": truncate(opt.get("label") or opt.get("id") or "", 120),
+                }
+                for opt in (control.get("options") or ())[:20]
+                if opt.get("id") is not None
+            ]
+        else:
+            questions = control.get("questions") or ()
+            title = truncate(control.get("title") or ("待回答" if questions else "待处理提问"), 200)
+            summary_source = control.get("message") or (questions[0].get("prompt") if questions else "")
+            summary = truncate(summary_source, 500)
+            if len(questions) == 1:
+                options = [
+                    {
+                        "id": str(opt.get("value") if opt.get("value") is not None else (opt.get("id") or "")),
+                        "label": truncate(opt.get("label") or opt.get("value") or opt.get("id") or "", 120),
+                    }
+                    for opt in (questions[0].get("options") or ())[:20]
+                ]
+            else:
+                options = [
+                    truncate(question.get("prompt") or question.get("id") or "", 120)
+                    for question in questions[:20]
+                ]
+        payload = {
+            "group_id": group["id"],
+            "group_name": group["name"],
+            "topic_id": topic["id"],
+            "topic_title": topic["title"],
+            "control_type": kind,
+            "control_id": control_id,
+            "session_id": session_id,
+            "member_id": member["id"],
+            "member_name": execution_name(member, member.get("instance_slot")),
+            "title": title,
+            "summary": summary,
+            "options": options,
+        }
+        mcp.emit_event(
+            self.app, "control_required", payload,
+            event_id=f"control_required:{kind}:{session_id}:{control_id}",
+        )
+
+    def _control_updated(self, kind: str, session_id: str, control: dict | None, emit_event: bool = True) -> None:
         member = self.store.member_for_session(session_id)
         if member is None:
             return
@@ -2246,19 +2314,31 @@ class Orchestrator:
             self._controls_since_init[kind].add(session_id)
         had_control = self._has_control(session_id)
         controls = self.approvals if kind == "approval" else self.questions
+        id_field = f"{kind}_id"
         previous = controls.get(session_id)
+        previous_id = previous.get(id_field) if previous else None
+        new_id = control.get(id_field) if control else None
         if previous != control and (owner := self._group_requests.get(session_id)):
             group_id, request_id = owner
             handled = (
                 previous is not None and previous["request_id"] == request_id
-                and (control is None or previous[f"{kind}_id"] != control[f"{kind}_id"])
+                and (control is None or previous_id != new_id)
             )
             if handled or (control is not None and control["request_id"] == request_id):
                 self.app.track_session_unread(group_id, session_id, request_id, read_if_visible=handled)
+        if previous_id and previous_id != new_id:
+            self._emitted_controls.discard((session_id, kind, str(previous_id)))
         if control:
             controls[session_id] = control
+            if new_id is not None:
+                dedup_key = (session_id, kind, str(new_id))
+                is_new = dedup_key not in self._emitted_controls
+                self._emitted_controls.add(dedup_key)
+                if emit_event and is_new:
+                    self._emit_control_required(kind, session_id, member, control)
         else:
             controls.pop(session_id, None)
+            self._clear_emitted_controls(session_id, kind)
         has_control = self._has_control(session_id)
         turn = self.turns.get(execution_key(member["id"], member.get("instance_slot"), topic_id=member["topic_id"]))
         if turn and turn.started and had_control != has_control:
@@ -2311,7 +2391,7 @@ class Orchestrator:
             self._session_event(params["event"])
         elif event in ("core.approval_updated", "core.question_updated"):
             kind = "approval" if event == "core.approval_updated" else "question"
-            self._control_updated(kind, params["session_id"], params[kind])
+            self._control_updated(kind, params["session_id"], params[kind], emit_event=True)
         elif event == "core.usage_updated":
             session_id = params["session_id"]
             self.usages[session_id] = params["usage"]
@@ -2364,6 +2444,7 @@ class Orchestrator:
             self._session_status_since.pop(session_id, None)
             self.approvals.pop(session_id, None)
             self.questions.pop(session_id, None)
+            self._clear_emitted_controls(session_id)
             self._pending_option_sync.pop(session_id, None)
             self._idle_during_option_sync.discard(session_id)
             self._pending_queue_resumes.pop(session_id, None)

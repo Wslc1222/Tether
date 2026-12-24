@@ -98,6 +98,11 @@ def build_identity_prompt(
     ])
     if topic:
         rules.append("- 通过 MCP 调用群聊工具时请显式传入当前 `topic_id`（工具支持该参数时）。")
+    rules.append(
+        "- 遇到需要用户拍板的方案/权衡选择时，在群消息中说清背景与选项后，"
+        "调用 `request_user_decision`（传入稳定的 `idempotency_key`）提交结构化选项，"
+        "以便外部助手向用户弹出选择卡片；普通进度汇报和已拍板决策不要调用。"
+    )
     sections.append("#### 规则\n\n" + "\n".join(rules))
     return "\n\n".join(sections)
 

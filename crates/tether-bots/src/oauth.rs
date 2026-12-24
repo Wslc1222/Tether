@@ -100,7 +100,7 @@ struct Grant {
 
 enum Update {
     Reply(Value),
-    Revoked,
+    Revoked(String),
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -146,6 +146,8 @@ pub(crate) struct OAuth {
     passcode_hash: String,
     static_client: Option<(String, String)>,
     store: Arc<dyn SecretStore>,
+    subscriptions: Arc<crate::mcp_events::SubscriptionStore>,
+    binding: tokio_util::sync::CancellationToken,
     session: Mutex<Option<Session>>,
 }
 
@@ -201,6 +203,8 @@ impl OAuth {
             passcode_hash,
             static_client,
             store,
+            subscriptions: config.subscriptions.clone(),
+            binding: config.binding.clone(),
             session: Mutex::new(Some(Session {
                 saved,
                 ..Session::default()
@@ -213,7 +217,23 @@ impl OAuth {
     }
 
     pub(crate) fn mount(self: Arc<Self>, options: &mut McpServerOptions) {
+        let current = self.clone();
+        options.principal_validator = Arc::new(move |p| {
+            !current.binding.is_cancelled()
+                && current.session.lock().unwrap().as_ref().is_some_and(|s| {
+                    s.saved
+                        .refresh
+                        .values()
+                        .chain(s.saved.access.values())
+                        .any(|g| {
+                            g.expires > now()
+                                && !g.family.is_empty()
+                                && digest(&g.family) == p.principal_id
+                        })
+                })
+        });
         let oauth = self.clone();
+        let bot_id = options.bot_id.clone();
         options.bearer_validator = Some(BearerValidator {
             challenge: format!("Bearer resource_metadata=\"{}{METADATA}\"", self.issuer)
                 .parse()
@@ -225,7 +245,15 @@ impl OAuth {
                     .unwrap()
                     .as_ref()
                     .and_then(|s| s.saved.access.get(&digest(token)))
-                    .is_some_and(|grant| grant.expires > now())
+                    .filter(|grant| grant.expires > now() && !oauth.binding.is_cancelled())
+                    .map(|grant| crate::mcp_events::SubscriptionPrincipal {
+                        bot_id: bot_id.clone(),
+                        principal_id: if grant.family.is_empty() {
+                            String::new()
+                        } else {
+                            digest(&grant.family)
+                        },
+                    })
             }),
         });
         options.extra_routes = Some(
@@ -282,8 +310,8 @@ impl OAuth {
             + 'static,
     ) -> Result<Json<Value>, Error> {
         tokio::task::spawn_blocking(move || {
-            let mut session = self.session.lock().unwrap();
-            let session = session.as_mut().ok_or(DENIED)?;
+            let mut guard = self.session.lock().unwrap();
+            let session = guard.as_mut().ok_or(DENIED)?;
             let mut saved = session.saved.clone();
             let time = now();
             saved.access.retain(|_, grant| grant.expires > time);
@@ -298,7 +326,13 @@ impl OAuth {
             // 重放拒绝也必须提交撤销，避免重启后恢复已泄露的授权。
             match update {
                 Update::Reply(reply) => Ok(Json(reply)),
-                Update::Revoked => Err(INVALID_GRANT),
+                Update::Revoked(principal) => {
+                    drop(guard);
+                    self.subscriptions
+                        .revoke_principal("gemini", &principal)
+                        .map_err(|_| INTERNAL)?;
+                    Err(INVALID_GRANT)
+                }
             }
         })
         .await
@@ -693,7 +727,7 @@ async fn token(State(oauth): State<Arc<OAuth>>, request: Request) -> Result<Json
                         }
                         saved.access.retain(|_, g| &g.family != family);
                         saved.refresh.retain(|_, g| &g.family != family);
-                        return Ok(Update::Revoked);
+                        return Ok(Update::Revoked(digest(family)));
                     }
                     let grant = saved
                         .refresh

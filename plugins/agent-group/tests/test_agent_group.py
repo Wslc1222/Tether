@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -613,7 +614,10 @@ class PromptTests(unittest.TestCase):
             "- 省略档位时使用成员的最大思考程度，指定档位时不可超过该上限。\n"
             '- 忙碌成员的追问默认排队。需要插话时调用 `post_group_message` 并传 `delivery_mode="steer"`，'
             "停止单个成员或槽位用 `stop_member`。\n"
-            "- 查群历史用 `mcp-cli -c \"$TETHER_MCP_CONFIG\"`（`tether`）。",
+            "- 查群历史用 `mcp-cli -c \"$TETHER_MCP_CONFIG\"`（`tether`）。\n"
+            "- 遇到需要用户拍板的方案/权衡选择时，在群消息中说清背景与选项后，"
+            "调用 `request_user_decision`（传入稳定的 `idempotency_key`）提交结构化选项，"
+            "以便外部助手向用户弹出选择卡片；普通进度汇报和已拍板决策不要调用。",
         )
         incremental = f"[Bot] {messages[0]['content']}\n\n[你] 收到"
         self.assertEqual(build_prompt(messages, identity), f"{identity}\n\n---\n\n{incremental}")
@@ -2693,8 +2697,9 @@ class ProtocolTests(unittest.TestCase):
         self.initial_context, = [f["params"] for f in initialization if f.get("method") == "app.set_view_context"]
         self.reply(next(frame for frame in initialization if frame["method"] == "bots.list"),
                    {"bots": [{"id": "bot", "display_name": "Bot"}]})
+        startup_frames = self.frames()
         self.assertEqual(
-            [tool["name"] for tool in self.frames()[0]["params"]["tools"]],
+            [tool["name"] for tool in startup_frames[0]["params"]["tools"]],
             [
                 "list_groups", "list_runners", "update_member", "get_group",
                 "read_group_messages", "search_group_messages",
@@ -2702,7 +2707,12 @@ class ProtocolTests(unittest.TestCase):
                 "list_topics", "create_topic", "archive_topic", "reopen_topic",
                 "list_pending_controls", "respond_approval", "answer_question", "create_group", "update_group",
                 "add_member", "remove_member", "rename_topic", "mark_topic_read",
+                "request_user_decision", "resolve_user_decision", "list_pending_decisions",
             ],
+        )
+        self.assertEqual(
+            [event["name"] for event in startup_frames[1]["params"]["events"]],
+            ["control_required", "decision_required"],
         )
 
     def frames(self, *, include_title_config=False):
@@ -4917,23 +4927,35 @@ class ProtocolTests(unittest.TestCase):
         return self.frames()
 
     def test_mcp_targets_annotations_and_trusted_caller(self):
-        private = {"list_pending_controls", "respond_approval", "answer_question", "create_group", "update_group",
-                   "add_member", "remove_member", "rename_topic", "mark_topic_read"}
-        readonly = {"list_groups", "list_runners", "get_group", "list_topics", "read_group_messages",
-                    "search_group_messages", "list_pending_controls"}
+        private = {
+            "list_pending_controls", "list_pending_decisions", "respond_approval", "answer_question",
+            "resolve_user_decision", "create_group", "update_group",
+            "add_member", "remove_member", "rename_topic", "mark_topic_read",
+        }
+        runner_only = {"request_user_decision"}
+        readonly = {
+            "list_groups", "list_runners", "get_group", "list_topics", "read_group_messages",
+            "search_group_messages", "list_pending_controls", "list_pending_decisions",
+        }
+        idempotent = readonly | {"mark_topic_read", "request_user_decision", "resolve_user_decision"}
         external = {"post_group_message", "respond_approval"}
         destructive = external | {"update_member", "update_group", "remove_member", "archive_topic",
                                   "stop_member", "stop_group_relay"}
         for tool in mcp.TOOLS:
             name = tool["name"]
-            self.assertEqual(tool.get("targets"), ["bots"] if name in private else None)
+            expected_targets = ["bots"] if name in private else (["runners"] if name in runner_only else None)
+            self.assertEqual(tool.get("targets"), expected_targets)
             self.assertEqual(tool["annotations"], dict(
                 read_only_hint=name in readonly, destructive_hint=name in destructive,
-                open_world_hint=name in external, idempotent_hint=name in readonly | {"mark_topic_read"},
+                open_world_hint=name in external, idempotent_hint=name in idempotent,
             ))
             if name in private:
                 with self.assertRaisesRegex(ValueError, "Bot"):
                     mcp.call_tool(self.plugin, {"caller": "bot", "caller_target": "runners",
+                                                "tool_name": name, "arguments": {}})
+            if name in runner_only:
+                with self.assertRaisesRegex(ValueError, "执行器"):
+                    mcp.call_tool(self.plugin, {"caller": "bot", "caller_target": "bots",
                                                 "tool_name": name, "arguments": {}})
         group_id = self.plugin.store.create_group("权限", "ws")["id"]
         member = self.plugin.store.add_member(group_id, "成员", "runner")
@@ -7283,3 +7305,485 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(started.stderr, "")
         self.assertEqual({frame["params"]["slot"] for frame in frames if frame.get("method") == "ui.render"},
                          {"left_sidebar", "main_header", "main_view"})
+
+
+def _assert_matches_object_schema(testcase, data, schema):
+    testcase.assertEqual(schema["type"], "object")
+    testcase.assertIsInstance(data, dict)
+    required = set(schema.get("required", ()))
+    props = schema.get("properties", {})
+    testcase.assertTrue(required <= data.keys(), f"missing required keys: {required - data.keys()}")
+    if schema.get("additionalProperties") is False:
+        testcase.assertTrue(data.keys() <= props.keys(), f"unexpected keys: {data.keys() - props.keys()}")
+    for key, value in data.items():
+        field_schema = props[key]
+        if "enum" in field_schema:
+            testcase.assertIn(value, field_schema["enum"])
+        expected_type = field_schema.get("type")
+        if expected_type == "string":
+            testcase.assertIsInstance(value, str)
+            if "minLength" in field_schema:
+                testcase.assertGreaterEqual(len(value), field_schema["minLength"])
+            if "maxLength" in field_schema:
+                testcase.assertLessEqual(len(value), field_schema["maxLength"])
+        elif expected_type == "boolean":
+            testcase.assertIsInstance(value, bool)
+        elif expected_type == "array":
+            testcase.assertIsInstance(value, list)
+            if "minItems" in field_schema:
+                testcase.assertGreaterEqual(len(value), field_schema["minItems"])
+            if "maxItems" in field_schema:
+                testcase.assertLessEqual(len(value), field_schema["maxItems"])
+            item_schema = field_schema.get("items", {})
+            for item in value:
+                if "oneOf" in item_schema:
+                    matched = False
+                    for branch in item_schema["oneOf"]:
+                        if branch.get("type") == "string" and isinstance(item, str):
+                            matched = True
+                            break
+                        if branch.get("type") == "object" and isinstance(item, dict):
+                            _assert_matches_object_schema(testcase, item, branch)
+                            matched = True
+                            break
+                    testcase.assertTrue(matched, f"array item {item!r} did not match oneOf")
+                elif item_schema.get("type") == "object":
+                    _assert_matches_object_schema(testcase, item, item_schema)
+                elif item_schema.get("type") == "string":
+                    testcase.assertIsInstance(item, str)
+
+
+class DecisionAndEventTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.output = io.StringIO()
+        self.now = 100.0
+        self.plugin = AgentGroupPlugin(self.output, lambda: self.now)
+        self.plugin.handle_frame({
+            "event": "host.init",
+            "params": {
+                "protocol_version": 3,
+                "data_dir": self.directory.name,
+                "settings": {},
+                "app": {"active_view": "plugin:agent-group"},
+                "snapshot": {
+                    "sessions": [
+                        {"id": "lead-s", "title": "Lead", "status": "idle", "workspace_id": "ws"},
+                        {"id": "dev-s", "title": "Dev", "status": "idle", "workspace_id": "ws"},
+                    ],
+                    "workspaces": [{"id": "ws", "name": "工作区"}],
+                    "runners": [{"id": "runner", "display_name": "Runner", "available": True,
+                                 "detected_models": ["model-a"], "default_model": "model-a"}],
+                },
+            },
+        })
+        self.addCleanup(self.plugin.store.close)
+        init_frames = self.frames()
+        bots_req = next(f for f in init_frames if f["method"] == "bots.list")
+        self.pending_control_reqs = {
+            f["method"]: f for f in init_frames
+            if f["method"] in ("core.list_pending_approvals", "core.list_pending_questions")
+        }
+        self.plugin.handle_frame({"id": bots_req["id"], "ok": True,
+                                  "result": {"bots": [{"id": "dot", "display_name": "Dot"}]}})
+        self.startup_frames = self.frames()
+
+    def frames(self):
+        lines = self.output.getvalue().splitlines()
+        self.output.seek(0)
+        self.output.truncate()
+        return [json.loads(line) for line in lines]
+
+    def emitted_events(self, name=None):
+        events = [f["params"] for f in self.frames() if f.get("method") == "mcp.emit_event"]
+        if name is not None:
+            return [e for e in events if e["name"] == name]
+        return events
+
+    def call_tool(self, tool, *, caller="dev-s", caller_target="runners", async_reply=False, **arguments):
+        if async_reply:
+            self.plugin.handle_frame({
+                "id": f"call-{tool}",
+                "method": "mcp.call_tool",
+                "params": {
+                    "tool_name": tool, "arguments": arguments,
+                    "caller": caller, "caller_target": caller_target,
+                },
+            })
+            return self.frames()
+        return mcp.call_tool(self.plugin, {
+            "tool_name": tool, "arguments": arguments,
+            "caller": caller, "caller_target": caller_target,
+        })
+
+    def _setup_group(self, *, with_lead=True):
+        store = self.plugin.store
+        group = store.create_group("方案评审", "ws")
+        lead = store.add_member(group["id"], "规划者", "runner", is_lead=with_lead)
+        dev = store.add_member(group["id"], "执行者", "runner")
+        store.update_member(lead["id"], session_id="lead-s")
+        store.update_member(dev["id"], session_id="dev-s")
+        return group, lead, dev
+
+    def test_events_registered_and_schemas_strict(self):
+        tools_frame, events_frame = self.startup_frames[0], self.startup_frames[1]
+        self.assertEqual(tools_frame["method"], "mcp.register_tools")
+        self.assertEqual(events_frame["method"], "mcp.register_events")
+        events = {event["name"]: event for event in events_frame["params"]["events"]}
+        self.assertEqual(set(events), {"control_required", "decision_required"})
+        for event in events.values():
+            self.assertEqual(event["targets"], ["bots"])
+            self.assertEqual(event["input_schema"]["type"], "object")
+            self.assertIs(event["input_schema"]["additionalProperties"], False)
+            self.assertEqual(event["payload_schema"]["type"], "object")
+            self.assertIs(event["payload_schema"]["additionalProperties"], False)
+            self.assertTrue(event["description"].strip())
+        self.assertEqual(
+            set(events["control_required"]["payload_schema"]["properties"]),
+            {
+                "group_id", "group_name", "topic_id", "topic_title",
+                "control_type", "control_id", "session_id", "member_id",
+                "member_name", "title", "summary", "options",
+            },
+        )
+        self.assertEqual(
+            set(events["decision_required"]["payload_schema"]["properties"]),
+            {
+                "decision_id", "group_id", "group_name", "topic_id", "topic_title",
+                "requester_name", "title", "summary", "options", "allow_freeform",
+            },
+        )
+        long_bad = "bad id/with spaces!" + "x" * 150
+        sanitized = mcp.sanitize_event_id(long_bad)
+        self.assertRegex(sanitized, r"^[A-Za-z0-9._:-]{1,128}$")
+
+    def test_control_required_baseline_dedup_and_clear_reemit(self):
+        group, _, _ = self._setup_group()
+        events_schema = {e["name"]: e["payload_schema"] for e in mcp.EVENTS}
+        event_id_re = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+        # 1) 冷启动初始快照回放：只建立基线，不发射事件。
+        approval_1 = {
+            "approval_id": "apr-1", "session_id": "dev-s", "request_id": "req-1",
+            "title": "写文件审批" + "长" * 250, "detail": "详细路径" + "细" * 600,
+            "options": [{"id": "allow", "label": "允许", "allow": True},
+                        {"id": "deny", "label": "拒绝", "allow": False}],
+        }
+        question_1 = {
+            "question_id": "q-1", "session_id": "dev-s", "request_id": "req-1",
+            "message": "请选择目标环境",
+            "questions": [
+                {"id": "env", "prompt": "环境", "options": [{"value": "prod", "label": "生产"}]},
+                {"id": "mode", "prompt": "模式", "options": [{"value": "fast", "label": "快速"}]},
+            ],
+        }
+        self.plugin.handle_frame({
+            "id": self.pending_control_reqs["core.list_pending_approvals"]["id"],
+            "ok": True, "result": {"dev-s": approval_1},
+        })
+        self.plugin.handle_frame({
+            "id": self.pending_control_reqs["core.list_pending_questions"]["id"],
+            "ok": True, "result": {"dev-s": question_1},
+        })
+        self.assertEqual(self.emitted_events("control_required"), [])
+        self.assertIn("dev-s", self.plugin.orchestrator.approvals)
+        self.assertIn("dev-s", self.plugin.orchestrator.questions)
+
+        # 2) 实时收到同一 approval_id / question_id：去重不重发。
+        self.plugin.handle_frame({"event": "core.approval_updated",
+                                  "params": {"session_id": "dev-s", "approval": approval_1}})
+        self.plugin.handle_frame({"event": "core.question_updated",
+                                  "params": {"session_id": "dev-s", "question": question_1}})
+        self.assertEqual(self.emitted_events("control_required"), [])
+
+        # 3) 清除后新 ID 正常发射，且长文案被安全截断、字段严格符合 Schema。
+        self.plugin.handle_frame({"event": "core.approval_updated",
+                                  "params": {"session_id": "dev-s", "approval": None}})
+        approval_2 = {**approval_1, "approval_id": "apr-2"}
+        self.plugin.handle_frame({"event": "core.approval_updated",
+                                  "params": {"session_id": "dev-s", "approval": approval_2}})
+        emitted = self.emitted_events("control_required")
+        self.assertEqual(len(emitted), 1)
+        event = emitted[0]
+        self.assertRegex(event["event_id"], event_id_re)
+        _assert_matches_object_schema(self, event["data"], events_schema["control_required"])
+        self.assertEqual(event["data"]["group_id"], group["id"])
+        self.assertEqual(event["data"]["control_type"], "approval")
+        self.assertEqual(event["data"]["control_id"], "apr-2")
+        self.assertEqual(event["data"]["member_name"], "执行者")
+        self.assertLessEqual(len(event["data"]["title"]), 200)
+        self.assertLessEqual(len(event["data"]["summary"]), 500)
+        self.assertEqual(event["data"]["options"], [{"id": "allow", "label": "允许"},
+                                                    {"id": "deny", "label": "拒绝"}])
+
+        # 4) 直接更换 question_id 也正常发射（无需先发 None）。
+        question_2 = {
+            "question_id": "q-2", "session_id": "dev-s", "request_id": "req-2",
+            "questions": [{"id": "env", "prompt": "部署到哪里？",
+                           "options": [{"value": "staging", "label": "预发"}]}],
+        }
+        self.plugin.handle_frame({"event": "core.question_updated",
+                                  "params": {"session_id": "dev-s", "question": question_2}})
+        q_emitted = self.emitted_events("control_required")
+        self.assertEqual(len(q_emitted), 1)
+        _assert_matches_object_schema(self, q_emitted[0]["data"], events_schema["control_required"])
+        self.assertEqual(q_emitted[0]["data"]["control_type"], "question")
+        self.assertEqual(q_emitted[0]["data"]["control_id"], "q-2")
+        self.assertEqual(q_emitted[0]["data"]["options"], [{"id": "staging", "label": "预发"}])
+
+        # 5) 重复发送 q-2 仍去重。
+        self.plugin.handle_frame({"event": "core.question_updated",
+                                  "params": {"session_id": "dev-s", "question": question_2}})
+        self.assertEqual(self.emitted_events("control_required"), [])
+
+    def test_request_user_decision_idempotency_and_pending_limit(self):
+        group, _, _ = self._setup_group()
+        gid, tid = group["id"], group["topic_id"]
+        options = [
+            {"id": "a", "label": "方案 A", "description": "改动小", "recommended": True},
+            {"id": "b", "label": "方案 B"},
+        ]
+        # 首次创建并发射 decision_required，不产生群聊消息。
+        first = self.call_tool(
+            "request_user_decision",
+            group_id=gid, topic_id=tid, idempotency_key="arch-choice-1",
+            title="选择事件方案", summary="A 更轻，B 更通用", options=options,
+        )["structured_content"]
+        self.assertEqual(first["status"], "pending")
+        self.assertTrue(first["emitted"])
+        events = self.emitted_events("decision_required")
+        self.assertEqual(len(events), 1)
+        self.assertRegex(events[0]["event_id"], r"^[A-Za-z0-9._:-]{1,128}$")
+        schema = {e["name"]: e["payload_schema"] for e in mcp.EVENTS}["decision_required"]
+        _assert_matches_object_schema(self, events[0]["data"], schema)
+        self.assertEqual(events[0]["data"]["decision_id"], first["decision_id"])
+        self.assertEqual(events[0]["data"]["requester_name"], "执行者")
+        self.assertEqual(events[0]["data"]["options"][1],
+                         {"id": "b", "label": "方案 B", "description": "", "recommended": False})
+        self.assertTrue(events[0]["data"]["allow_freeform"])
+        self.assertEqual(self.plugin.store.list_messages(gid, topic_id=tid), [])
+
+        # 同 idempotency_key 幂等返回原决策，绝不重复发射。
+        dup = self.call_tool(
+            "request_user_decision",
+            group_id=gid, topic_id=tid, idempotency_key="arch-choice-1",
+            title="选择事件方案", summary="重复调用", options=options,
+        )["structured_content"]
+        self.assertEqual(dup["decision_id"], first["decision_id"])
+        self.assertEqual(dup["status"], "pending")
+        self.assertFalse(dup["emitted"])
+        self.assertEqual(self.emitted_events("decision_required"), [])
+
+        # 省略 idempotency_key 时基于 canonical (group_id, topic_id, title, options) 生成稳定哈希。
+        auto_1 = self.call_tool(
+            "request_user_decision",
+            group_id=gid, topic_id=tid,
+            title="存储方案", summary="选 SQLite 还是 JSON", options=[{"id": "sqlite", "label": "SQLite"}],
+        )["structured_content"]
+        auto_2 = self.call_tool(
+            "request_user_decision",
+            group_id=gid, topic_id=tid,
+            title="存储方案", summary="不同摘要不影响哈希", options=[{"id": "sqlite", "label": "SQLite"}],
+        )["structured_content"]
+        self.assertTrue(auto_1["emitted"])
+        self.assertFalse(auto_2["emitted"])
+        self.assertEqual(auto_1["decision_id"], auto_2["decision_id"])
+        self.assertEqual(len(self.emitted_events("decision_required")), 1)
+
+        # 第 3 条 pending 允许；第 4 条超过单话题上限被拒绝。
+        third = self.call_tool(
+            "request_user_decision",
+            group_id=gid, topic_id=tid, idempotency_key="third",
+            title="第三个选择", summary="最后一条额度", options=[{"id": "ok", "label": "确认"}],
+        )["structured_content"]
+        self.assertTrue(third["emitted"])
+        self.assertEqual(len(self.emitted_events("decision_required")), 1)
+        with self.assertRaisesRegex(ValueError, "上限"):
+            self.call_tool(
+                "request_user_decision",
+                group_id=gid, topic_id=tid, idempotency_key="fourth",
+                title="第四个选择", summary="应当失败", options=[{"id": "ok", "label": "确认"}],
+            )
+        self.assertEqual(self.emitted_events("decision_required"), [])
+
+        # 其他话题独立计数，不受影响。
+        second_topic = self.plugin.store.create_topic(gid, "并行话题")["id"]
+        other = self.call_tool(
+            "request_user_decision",
+            group_id=gid, topic_id=second_topic, idempotency_key="arch-choice-1",
+            title="另一话题选择", summary="独立额度", options=[{"id": "x", "label": "X"}],
+        )["structured_content"]
+        self.assertTrue(other["emitted"])
+        self.assertNotEqual(other["decision_id"], first["decision_id"])
+        self.assertEqual(len(self.emitted_events("decision_required")), 1)
+
+    def test_resolve_user_decision_idempotency_and_list_pending(self):
+        group, _, _ = self._setup_group(with_lead=True)
+        gid, tid = group["id"], group["topic_id"]
+        created = self.call_tool(
+            "request_user_decision",
+            group_id=gid, topic_id=tid, idempotency_key="k1",
+            title="发布策略", summary="选择灰度比例",
+            options=[{"id": "canary", "label": "灰度 10%"}, {"id": "full", "label": "全量"}],
+            allow_freeform=False,
+        )["structured_content"]
+        self.emitted_events("decision_required")
+
+        # list_pending_decisions 仅 Bot 可调用，并包含群名与话题名。
+        listed = self.call_tool(
+            "list_pending_decisions", caller="dot", caller_target="bots",
+        )["structured_content"]["decisions"]
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["decision_id"], created["decision_id"])
+        self.assertEqual(listed[0]["group_name"], "方案评审")
+        self.assertEqual(listed[0]["topic_title"], self.plugin.store.get_topic(tid)["title"])
+
+        # 校验：至少提供一个字段；选项必须有效；allow_freeform=False 时禁止 option+custom_text。
+        with self.assertRaisesRegex(ValueError, "至少提供"):
+            self.call_tool("resolve_user_decision", caller="dot", caller_target="bots",
+                           group_id=gid, decision_id=created["decision_id"])
+        with self.assertRaisesRegex(ValueError, "选项无效"):
+            self.call_tool("resolve_user_decision", caller="dot", caller_target="bots",
+                           group_id=gid, decision_id=created["decision_id"], selected_option_id="nope")
+        with self.assertRaisesRegex(ValueError, "自由文本"):
+            self.call_tool("resolve_user_decision", caller="dot", caller_target="bots",
+                           group_id=gid, decision_id=created["decision_id"],
+                           selected_option_id="canary", custom_text="加一句")
+
+        # 首次拍板：原子更新状态、发出指向 Lead 的群消息、触发派发。
+        resolved = self.call_tool(
+            "resolve_user_decision", caller="dot", caller_target="bots",
+            group_id=gid, decision_id=created["decision_id"], selected_option_id="canary",
+        )["structured_content"]
+        self.assertFalse(resolved["already_resolved"])
+        self.assertEqual(resolved["status"], "resolved")
+        self.assertEqual(resolved["resolution"], {
+            "selected_option_id": "canary",
+            "selected_option_label": "灰度 10%",
+            "custom_text": None,
+        })
+        messages = self.plugin.store.list_messages(gid, topic_id=tid, include_streaming=False)
+        self.assertEqual(len(messages), 1)
+        self.assertIn(f"@规划者 [决策已拍板 decision_id={created['decision_id']}] 发布策略", messages[0]["content"])
+        self.assertIn("灰度 10%（canary）", messages[0]["content"])
+        self.assertEqual(len(resolved["dispatches"]), 1)
+        self.assertEqual(resolved["dispatches"][0]["target"], "规划者")
+
+        # 重复调用 resolve_user_decision：幂等返回原结果，绝不再发群消息或触发接力。
+        second = self.call_tool(
+            "resolve_user_decision", caller="dot", caller_target="bots",
+            group_id=gid, decision_id=created["decision_id"], selected_option_id="full",
+        )["structured_content"]
+        self.assertTrue(second["already_resolved"])
+        self.assertEqual(second["resolution"]["selected_option_id"], "canary")
+        self.assertEqual(
+            len(self.plugin.store.list_messages(gid, topic_id=tid, include_streaming=False)), 1,
+        )
+
+        # resolved 后同幂等键再次 request_user_decision 也不重复发射。
+        retry_req = self.call_tool(
+            "request_user_decision",
+            group_id=gid, topic_id=tid, idempotency_key="k1",
+            title="发布策略", summary="再问一次",
+            options=[{"id": "canary", "label": "灰度 10%"}],
+        )["structured_content"]
+        self.assertEqual(retry_req["decision_id"], created["decision_id"])
+        self.assertEqual(retry_req["status"], "resolved")
+        self.assertFalse(retry_req["emitted"])
+        self.assertEqual(self.emitted_events("decision_required"), [])
+
+        # list_pending_decisions 已清空。
+        self.assertEqual(
+            self.call_tool("list_pending_decisions", caller="dot", caller_target="bots",
+                           group_id=gid, topic_id=tid)["structured_content"]["decisions"],
+            [],
+        )
+
+    def test_resolve_without_lead_targets_requester_and_archive_cancels_pending(self):
+        group, _, _ = self._setup_group(with_lead=False)
+        gid, tid = group["id"], group["topic_id"]
+        second_topic = self.plugin.store.create_topic(gid, "第二个话题")["id"]
+        d1 = self.call_tool(
+            "request_user_decision",
+            group_id=gid, topic_id=tid, idempotency_key="d1",
+            title="自由文本决策", summary="可自定义",
+            options=[{"id": "a", "label": "选项 A"}],
+            allow_freeform=True,
+        )["structured_content"]
+        d2 = self.call_tool(
+            "request_user_decision",
+            group_id=gid, topic_id=second_topic, idempotency_key="d2",
+            title="将被话题归档取消", summary="测试归档",
+            options=[{"id": "a", "label": "选项 A"}],
+        )["structured_content"]
+        d3 = self.call_tool(
+            "request_user_decision",
+            group_id=gid, topic_id=tid, idempotency_key="d3",
+            title="将被群归档取消", summary="测试群归档",
+            options=[{"id": "a", "label": "选项 A"}],
+        )["structured_content"]
+        self.emitted_events("decision_required")
+
+        # 无 Lead 群：@原请求者，支持 custom_text。
+        r1 = self.call_tool(
+            "resolve_user_decision", caller="dot", caller_target="bots",
+            group_id=gid, decision_id=d1["decision_id"], custom_text="先做最小闭环",
+        )["structured_content"]
+        self.assertFalse(r1["already_resolved"])
+        msg = self.plugin.store.list_messages(gid, topic_id=tid)[0]
+        self.assertIn("@执行者 [决策已拍板", msg["content"])
+        self.assertIn("补充说明：先做最小闭环", msg["content"])
+
+        # 归档 second_topic（无消息但有决策）：应正常归档且取消 d2，不影响 tid 上的 d3。
+        archived_topic = self.plugin.store.archive_topic(gid, second_topic)
+        self.assertEqual(archived_topic["status"], "archived")
+        self.assertEqual(self.plugin.store.get_decision(d2["decision_id"])["status"], "cancelled")
+        self.assertEqual(self.plugin.store.get_decision(d3["decision_id"])["status"], "pending")
+        self.assertEqual(self.plugin.store.get_decision(d1["decision_id"])["status"], "resolved")
+        with self.assertRaisesRegex(ValueError, "已取消"):
+            self.call_tool("resolve_user_decision", caller="dot", caller_target="bots",
+                           group_id=gid, decision_id=d2["decision_id"], selected_option_id="a")
+
+        # 归档整个群：自动取消剩余 pending 决策 d3，保留已 resolved 的 d1。
+        self.plugin.store.update_group(gid, archived=True)
+        self.assertEqual(self.plugin.store.get_decision(d3["decision_id"])["status"], "cancelled")
+        self.assertEqual(self.plugin.store.get_decision(d1["decision_id"])["status"], "resolved")
+        self.assertEqual(self.plugin.store.list_pending_decisions(gid), [])
+
+        # 恢复群后，此前已取消的 idempotency_key 可重新发起决策。
+        self.plugin.store.update_group(gid, archived=False)
+        recreated = self.call_tool(
+            "request_user_decision",
+            group_id=gid, topic_id=tid, idempotency_key="d3",
+            title="重新发起", summary="取消后可重建",
+            options=[{"id": "a", "label": "选项 A"}],
+        )["structured_content"]
+        self.assertTrue(recreated["emitted"])
+        self.assertNotEqual(recreated["decision_id"], d3["decision_id"])
+        self.assertEqual(len(self.emitted_events("decision_required")), 1)
+
+    def test_existing_database_auto_migrates_group_decisions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "groups.db"
+            # 创建一个不含 group_decisions 表的旧库。
+            legacy = Store(directory)
+            legacy.connection.execute("DROP TABLE group_decisions")
+            legacy.connection.commit()
+            legacy.close()
+
+            reopened = Store(directory)
+            self.addCleanup(reopened.close)
+            tables = {
+                row[0] for row in reopened.connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            self.assertIn("group_decisions", tables)
+            indexes = {
+                row[0] for row in reopened.connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='group_decisions'"
+                )
+            }
+            self.assertIn("group_decisions_idempotency", indexes)
+            self.assertTrue(db_path.exists())

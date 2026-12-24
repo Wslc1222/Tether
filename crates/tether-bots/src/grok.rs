@@ -119,6 +119,7 @@ impl BotAdapter for GrokBotAdapter {
                 let mut options =
                     McpServerOptions::new(GROK.id.as_ref(), config.port("local_port").unwrap_or(0));
                 options.bearer_token = Some(token.to_owned());
+                options.bind_events(&config, crate::mcp_events::hash(token));
                 Ok((options, public))
             })
             .await

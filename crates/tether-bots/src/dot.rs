@@ -214,6 +214,17 @@ impl BotAdapter for DotBotAdapter {
             let mut options =
                 McpServerOptions::new(DOT.id.as_ref(), config.port("local_port").unwrap_or(0));
             options.bearer_token = config.secret("bearer_token").map(str::to_owned);
+            options.bind_events(
+                &config,
+                crate::mcp_events::hash(
+                    [
+                        tunnel_id,
+                        runtime_key,
+                        options.bearer_token.as_deref().unwrap_or_default(),
+                    ]
+                    .join("\0"),
+                ),
+            );
             options.notifications = self.notifications.clone();
             options.on_event = Some(Arc::new(move |event| {
                 if let Some(adapter) = adapter.upgrade() {

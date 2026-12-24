@@ -1,6 +1,9 @@
 """群聊 MCP 目录与调用。"""
 
+import hashlib
 import json
+import re
+import uuid
 
 import ui
 from store import (
@@ -17,19 +20,27 @@ TOPIC_ID = {"type": "string", "minLength": 1, "description": "话题 ID"}
 TOPIC_TITLE = {"type": "string", "minLength": 1, "maxLength": 80, "description": "话题标题"}
 TOPIC_WRITES = {"post_group_message", "stop_member", "stop_group_relay", "mark_topic_read", "answer_question", "respond_approval"}
 HISTORY_TOOLS = {"read_group_messages", "search_group_messages"}
-TOPIC_TOOLS = TOPIC_WRITES | HISTORY_TOOLS | {"get_group"}
+TOPIC_TOOLS = TOPIC_WRITES | HISTORY_TOOLS | {"get_group", "request_user_decision"}
 ALL_TOPICS = {
     "type": "boolean", "default": False,
     "description": "读取全部话题，含已归档话题。与 topic_id 和 current_topic_only=true 互斥。",
 }
 STATUS_FIELDS = ("status", "status_hint", "running_seconds", "idle_seconds", "queued_count")
+MAX_PENDING_DECISIONS_PER_TOPIC = 3
+EVENT_ID_INVALID_CHARS = re.compile(r"[^A-Za-z0-9._:-]")
 
 
 BOT_ONLY = {
-    "list_pending_controls", "respond_approval", "answer_question", "create_group", "update_group",
+    "list_pending_controls", "list_pending_decisions", "respond_approval", "answer_question",
+    "resolve_user_decision", "create_group", "update_group",
     "add_member", "remove_member", "rename_topic", "mark_topic_read",
 }
-READ_ONLY = HISTORY_TOOLS | {"list_groups", "list_topics", "list_runners", "get_group", "list_pending_controls"}
+RUNNER_ONLY = {"request_user_decision"}
+READ_ONLY = HISTORY_TOOLS | {
+    "list_groups", "list_topics", "list_runners", "get_group",
+    "list_pending_controls", "list_pending_decisions",
+}
+IDEMPOTENT = READ_ONLY | {"mark_topic_read", "request_user_decision", "resolve_user_decision"}
 OPEN_WORLD = {"post_group_message", "respond_approval"}
 DESTRUCTIVE = OPEN_WORLD | {
     "update_member", "update_group", "remove_member", "archive_topic", "stop_member", "stop_group_relay",
@@ -47,16 +58,134 @@ MEMBER_FIELDS = {
     "max_concurrency": {"type": "integer", "minimum": 1, "maximum": 5},
 }
 CONTROL_TARGET = {"group_id": GROUP_ID, "topic_id": TOPIC_ID, "session_id": ID, "member_name": ID}
+REQUEST_DECISION_OPTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 64},
+        "label": {"type": "string", "minLength": 1, "maxLength": 120},
+        "description": {"type": "string", "maxLength": 500},
+        "recommended": {"type": "boolean"},
+    },
+    "required": ["id", "label"],
+    "additionalProperties": False,
+}
+DECISION_OPTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 64},
+        "label": {"type": "string", "minLength": 1, "maxLength": 120},
+        "description": {"type": "string", "maxLength": 500},
+        "recommended": {"type": "boolean"},
+    },
+    "required": ["id", "label", "description", "recommended"],
+    "additionalProperties": False,
+}
+EVENTS = [
+    {
+        "name": "control_required",
+        "description": "当群聊成员会话出现新的待审批或待回答控制卡时触发。",
+        "targets": ["bots"],
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "group_id": GROUP_ID,
+                "topic_id": TOPIC_ID,
+                "control_type": {"type": "string", "enum": ["approval", "question"]},
+            },
+            "additionalProperties": False,
+        },
+        "payload_schema": {
+            "type": "object",
+            "properties": {
+                "group_id": {"type": "string", "minLength": 1},
+                "group_name": {"type": "string"},
+                "topic_id": {"type": "string", "minLength": 1},
+                "topic_title": {"type": "string"},
+                "control_type": {"type": "string", "enum": ["approval", "question"]},
+                "control_id": {"type": "string", "minLength": 1},
+                "session_id": {"type": "string", "minLength": 1},
+                "member_id": {"type": "string", "minLength": 1},
+                "member_name": {"type": "string"},
+                "title": {"type": "string"},
+                "summary": {"type": "string"},
+                "options": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "label": {"type": "string"},
+                                },
+                                "required": ["id", "label"],
+                                "additionalProperties": False,
+                            },
+                        ],
+                    },
+                },
+            },
+            "required": [
+                "group_id", "group_name", "topic_id", "topic_title",
+                "control_type", "control_id", "session_id", "member_id",
+                "member_name", "title", "summary", "options",
+            ],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "decision_required",
+        "description": "当群聊成员遇到需要用户拍板的方案或权衡选择时触发。",
+        "targets": ["bots"],
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "group_id": GROUP_ID,
+                "topic_id": TOPIC_ID,
+            },
+            "additionalProperties": False,
+        },
+        "payload_schema": {
+            "type": "object",
+            "properties": {
+                "decision_id": {"type": "string", "minLength": 1},
+                "group_id": {"type": "string", "minLength": 1},
+                "group_name": {"type": "string"},
+                "topic_id": {"type": "string", "minLength": 1},
+                "topic_title": {"type": "string"},
+                "requester_name": {"type": "string"},
+                "title": {"type": "string", "minLength": 1},
+                "summary": {"type": "string"},
+                "options": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 6,
+                    "items": DECISION_OPTION_SCHEMA,
+                },
+                "allow_freeform": {"type": "boolean"},
+            },
+            "required": [
+                "decision_id", "group_id", "group_name", "topic_id", "topic_title",
+                "requester_name", "title", "summary", "options", "allow_freeform",
+            ],
+            "additionalProperties": False,
+        },
+    },
+]
+EVENT_NAMES = {event["name"] for event in EVENTS}
 
 
 def _tool(name, description, properties, required=()):
+    targets = ["bots"] if name in BOT_ONLY else (["runners"] if name in RUNNER_ONLY else None)
     return {
         "name": name,
-        **({"targets": ["bots"]} if name in BOT_ONLY else {}),
+        **({"targets": targets} if targets is not None else {}),
         "annotations": {
             "read_only_hint": name in READ_ONLY,
             "destructive_hint": name in DESTRUCTIVE,
-            "idempotent_hint": name in READ_ONLY or name == "mark_topic_read",
+            "idempotent_hint": name in IDEMPOTENT,
             "open_world_hint": name in OPEN_WORLD,
         },
         "description": description,
@@ -192,8 +321,102 @@ TOOLS = [
     _tool("mark_topic_read", "清零话题未读。多个并行话题时必须指定 topic_id。", {
         "group_id": GROUP_ID, "topic_id": TOPIC_ID,
     }, ("group_id",)),
+    _tool("request_user_decision", "向外部助手发起需要用户拍板的结构化决策卡片请求。"
+          "同 (group_id, topic_id, idempotency_key) 幂等不重发事件；单话题最多 3 条 pending 决策。", {
+        "group_id": GROUP_ID,
+        "topic_id": TOPIC_ID,
+        "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128,
+                            "description": "幂等键，省略时按标题和选项生成稳定哈希"},
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "summary": {"type": "string", "maxLength": 2000},
+        "options": {
+            "type": "array", "minItems": 1, "maxItems": 6,
+            "items": REQUEST_DECISION_OPTION_SCHEMA,
+        },
+        "allow_freeform": {"type": "boolean", "default": True},
+    }, ("group_id", "title", "summary", "options")),
+    _tool("resolve_user_decision", "提交用户拍板的决策结果。已解决决策幂等返回，不重复向群聊派发。", {
+        "group_id": GROUP_ID,
+        "decision_id": ID,
+        "selected_option_id": {"type": ["string", "null"]},
+        "custom_text": {"type": ["string", "null"]},
+    }, ("group_id", "decision_id")),
+    _tool("list_pending_decisions", "列出待用户拍板的决策请求，默认跨全部未归档群聊。", {
+        "group_id": GROUP_ID, "topic_id": TOPIC_ID,
+    }),
 ]
 TOOL_NAMES = {tool["name"] for tool in TOOLS}
+
+
+def sanitize_event_id(raw: str) -> str:
+    cleaned = EVENT_ID_INVALID_CHARS.sub("_", str(raw or ""))
+    if not cleaned:
+        return f"evt_{uuid.uuid4().hex}"
+    if len(cleaned) > 128:
+        digest = hashlib.sha256(str(raw).encode("utf-8")).hexdigest()[:16]
+        return f"{cleaned[:111]}_{digest}"
+    return cleaned
+
+
+def _decision_idempotency_key(group_id, topic_id, title, options):
+    canonical = json.dumps(
+        {"group_id": group_id, "topic_id": topic_id, "title": title, "options": options},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    return f"auto:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
+
+
+def _normalize_decision_options(raw_options):
+    if not isinstance(raw_options, list) or not 1 <= len(raw_options) <= 6:
+        raise ValueError("决策选项须为 1 到 6 项")
+    normalized = []
+    seen_ids = set()
+    for item in raw_options:
+        if not isinstance(item, dict):
+            raise ValueError("决策选项须为对象")
+        option_id = str(item.get("id") or "").strip()
+        label = str(item.get("label") or "").strip()
+        description = str(item.get("description") or "").strip()
+        if not option_id or len(option_id) > 64:
+            raise ValueError("选项 id 须为 1 到 64 个字符")
+        if option_id in seen_ids:
+            raise ValueError(f"选项 id 重复：{option_id}")
+        if not label or len(label) > 120:
+            raise ValueError("选项 label 须为 1 到 120 个字符")
+        if len(description) > 500:
+            raise ValueError("选项 description 不能超过 500 个字符")
+        seen_ids.add(option_id)
+        normalized.append({
+            "id": option_id,
+            "label": label,
+            "description": description,
+            "recommended": bool(item.get("recommended", False)),
+        })
+    return normalized
+
+
+def register_events(app):
+    def registered(ok, _result, error):
+        if not ok:
+            app.log("warning", (error or {}).get("message", "注册群聊 MCP 事件失败"))
+
+    app.rpc("mcp.register_events", {"events": EVENTS}, registered)
+
+
+def emit_event(app, name, data, *, event_id=None, timestamp_ms=None, callback=None):
+    params = {"name": name, "data": data}
+    if event_id is not None:
+        params["event_id"] = sanitize_event_id(event_id)
+    if timestamp_ms is not None:
+        params["timestamp_ms"] = timestamp_ms
+
+    def emitted(ok, result, error):
+        if not ok:
+            app.log("warning", (error or {}).get("message", f"发射群聊 MCP 事件 {name} 失败"))
+        if callback is not None:
+            callback(ok, result, error)
+
+    app.rpc("mcp.emit_event", params, emitted)
 
 
 def _public_message(message):
@@ -483,6 +706,8 @@ def call_tool(app, params, reply=None):
         is_bot = caller in app.bots and caller not in app.runners
     if not is_bot and (tool in BOT_ONLY or (tool == "update_member" and "permission_mode" in args)):
         raise ValueError("仅 Bot 可执行该操作或修改 permission_mode")
+    if is_bot and tool in RUNNER_ONLY:
+        raise ValueError("仅执行器可发起用户决策请求")
     if tool == "create_group":
         if args["workspace_id"] not in app.workspaces:
             raise ValueError("请选择可用的工作区")
@@ -493,6 +718,23 @@ def call_tool(app, params, reply=None):
         result = {"group": group, "members": store.list_members(group["id"]), "topic_id": group["topic_id"]}
     elif tool == "list_pending_controls":
         result = {"controls": _controls(app, args)}
+    elif tool == "list_pending_decisions":
+        group_id_arg = args.get("group_id")
+        topic_id_arg = args.get("topic_id")
+        if group_id_arg is not None and not store.get_group(group_id_arg):
+            raise KeyError("未找到群聊")
+        if topic_id_arg is not None:
+            topic = store.get_topic(topic_id_arg)
+            if not topic:
+                raise ValueError("未找到群聊话题")
+            if group_id_arg is not None:
+                if topic["group_id"] != group_id_arg:
+                    raise ValueError("未找到群聊话题")
+            else:
+                topic_group = store.get_group(topic["group_id"])
+                if not topic_group or topic_group["archived"]:
+                    raise ValueError("未找到群聊话题")
+        result = {"decisions": store.list_pending_decisions(group_id_arg, topic_id_arg)}
     elif tool == "list_runners":
         result = {"runners": [
             _runner_info(runner) for runner in app.runners.values()
@@ -706,6 +948,173 @@ def call_tool(app, params, reply=None):
             member, slot = targets[name]
             app.orchestrator.stop_member(group_id, member["id"], slot, topic_id=topic_id)
             result = {"stopped": True, "target": execution_name(member, slot)}
+        elif tool == "request_user_decision":
+            if group["archived"]:
+                raise ValueError("已归档群聊不能发起决策")
+            topic = store.get_topic(topic_id)
+            if topic is None or topic["status"] != "active":
+                raise ValueError("已归档话题不能发起决策")
+            title = str(args.get("title") or "").strip()
+            if not title or len(title) > 200:
+                raise ValueError("决策标题须为 1 到 200 个字符")
+            summary = str(args.get("summary") or "").strip()
+            if len(summary) > 2000:
+                raise ValueError("决策摘要不能超过 2000 个字符")
+            options = _normalize_decision_options(args.get("options"))
+            allow_freeform = bool(args.get("allow_freeform", True))
+            raw_key = args.get("idempotency_key")
+            if raw_key is not None:
+                idempotency_key = str(raw_key).strip()
+                if not idempotency_key or len(idempotency_key) > 128:
+                    raise ValueError("idempotency_key 须为 1 到 128 个字符")
+            else:
+                idempotency_key = _decision_idempotency_key(group_id, topic_id, title, options)
+            existing = store.find_decision_by_key(group_id, topic_id, idempotency_key)
+            if existing is not None:
+                result = {
+                    "decision_id": existing["decision_id"],
+                    "group_id": group_id,
+                    "topic_id": topic_id,
+                    "idempotency_key": idempotency_key,
+                    "status": existing["status"],
+                    "emitted": False,
+                }
+            else:
+                if store.count_pending_decisions(group_id, topic_id) >= MAX_PENDING_DECISIONS_PER_TOPIC:
+                    raise ValueError(
+                        f"当前话题待决决策已达上限（{MAX_PENDING_DECISIONS_PER_TOPIC} 条），请等待用户拍板后再发起"
+                    )
+                if caller_topic == topic_id and member is not None:
+                    requester_id = member["id"]
+                    requester_name = execution_name(member, member.get("instance_slot"))
+                else:
+                    requester_id = caller
+                    requester_name = f"执行器 · {caller}" if caller else "执行器"
+                decision = store.create_decision(
+                    group_id, topic_id, idempotency_key, requester_id, requester_name,
+                    title, summary, options, allow_freeform,
+                )
+                payload = {
+                    "decision_id": decision["decision_id"],
+                    "group_id": group_id,
+                    "group_name": group["name"],
+                    "topic_id": topic_id,
+                    "topic_title": topic["title"],
+                    "requester_name": requester_name,
+                    "title": title,
+                    "summary": summary,
+                    "options": options,
+                    "allow_freeform": allow_freeform,
+                }
+                emit_event(
+                    app, "decision_required", payload,
+                    event_id=f"decision_required:{decision['decision_id']}",
+                )
+                result = {
+                    "decision_id": decision["decision_id"],
+                    "group_id": group_id,
+                    "topic_id": topic_id,
+                    "idempotency_key": idempotency_key,
+                    "status": "pending",
+                    "emitted": True,
+                }
+        elif tool == "resolve_user_decision":
+            decision_id = args["decision_id"]
+            decision = store.get_decision(decision_id)
+            if decision is None or decision["group_id"] != group_id:
+                raise KeyError("在群聊中未找到该决策")
+            if decision["status"] == "cancelled":
+                raise ValueError("该决策已取消")
+            if decision["status"] == "resolved":
+                result = {
+                    "decision_id": decision["decision_id"],
+                    "group_id": group_id,
+                    "topic_id": decision["topic_id"],
+                    "status": "resolved",
+                    "already_resolved": True,
+                    "resolution": decision["resolution"],
+                    "resolved_by": decision["resolved_by"],
+                }
+            else:
+                selected_option_id = args.get("selected_option_id")
+                if selected_option_id is not None:
+                    selected_option_id = str(selected_option_id).strip()
+                    if not selected_option_id:
+                        raise ValueError("selected_option_id 不能为空字符串")
+                custom_text = args.get("custom_text")
+                if custom_text is not None:
+                    custom_text = str(custom_text).strip() or None
+                if selected_option_id is None and custom_text is None:
+                    raise ValueError("selected_option_id 与 custom_text 至少提供其一")
+                matched_option = None
+                if selected_option_id is not None:
+                    matched_option = next(
+                        (opt for opt in decision["options"] if opt["id"] == selected_option_id), None,
+                    )
+                    if matched_option is None:
+                        raise ValueError("所选决策选项无效")
+                if custom_text is not None and selected_option_id is not None and not decision["allow_freeform"]:
+                    raise ValueError("该决策不允许在选项外补充自由文本")
+                resolution = {
+                    "selected_option_id": selected_option_id,
+                    "selected_option_label": matched_option["label"] if matched_option else None,
+                    "custom_text": custom_text,
+                }
+                resolved_by = app.bots.get(caller, caller) if caller else "Bot"
+                updated, is_first = store.resolve_decision(group_id, decision_id, resolution, resolved_by)
+                if not is_first:
+                    result = {
+                        "decision_id": updated["decision_id"],
+                        "group_id": group_id,
+                        "topic_id": updated["topic_id"],
+                        "status": "resolved",
+                        "already_resolved": True,
+                        "resolution": updated["resolution"],
+                        "resolved_by": updated["resolved_by"],
+                    }
+                else:
+                    decision_topic_id = updated["topic_id"]
+                    members = store.list_members(group_id, topic_id=decision_topic_id)
+                    topic_group = store.get_group(group_id, decision_topic_id)
+                    target_name = None
+                    lead_id = topic_group.get("lead_member_id") if topic_group else None
+                    if lead_id:
+                        lead = next((m for m in members if m["id"] == lead_id), None)
+                        if lead:
+                            target_name = lead["display_name"]
+                    if not target_name and updated.get("requester_id"):
+                        requester = next((m for m in members if m["id"] == updated["requester_id"]), None)
+                        if requester:
+                            target_name = updated["requester_name"]
+                    mention = f"@{target_name} " if target_name else ""
+                    parts = [f"{mention}[决策已拍板 decision_id={updated['decision_id']}] {updated['title']}"]
+                    if matched_option:
+                        parts.append(f"选择：{matched_option['label']}（{matched_option['id']}）")
+                    if custom_text:
+                        parts.append(f"补充说明：{custom_text}")
+                    message_content = "\n".join(parts)
+                    sender_id = caller
+                    sender_name = resolved_by
+
+                    def make_resolved(posted):
+                        return _tool_result({
+                            "decision_id": updated["decision_id"],
+                            "group_id": group_id,
+                            "topic_id": decision_topic_id,
+                            "status": "resolved",
+                            "already_resolved": False,
+                            "resolution": updated["resolution"],
+                            "resolved_by": updated["resolved_by"],
+                            "message_id": posted["id"],
+                            "dispatches": posted["dispatches"],
+                        })
+
+                    posted = app.orchestrator.post_message(
+                        group_id, message_content, sender_type="bot", sender_id=sender_id,
+                        sender_name=sender_name, topic_id=decision_topic_id, delivery_mode="queue",
+                        on_dispatched=(lambda message: reply(make_resolved(message))) if reply is not None else None,
+                    )
+                    return None if reply is not None else make_resolved(posted)
         else:
             run_id = args.get("run_id")
             if run_id:

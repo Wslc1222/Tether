@@ -139,6 +139,22 @@ pub struct BotAuditEvent {
     pub timestamp_ms: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct BotEvent {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Arc<Arguments>,
+    pub payload_schema: Arc<Arguments>,
+    pub targets: Vec<ToolTarget>,
+}
+#[derive(Debug, Clone)]
+pub struct PublishedBotEvent {
+    pub event_id: String,
+    pub name: String,
+    pub timestamp_ms: i64,
+    pub data: Arguments,
+    pub targets: Vec<ToolTarget>,
+}
 type Caller = (ToolTarget, String);
 
 impl<C: 'static> BotTool<C> {
@@ -171,6 +187,7 @@ impl<C: 'static> BotResource<C> {
 
 #[derive(Default)]
 struct Directory {
+    events: BTreeMap<String, BotEvent>,
     instance_id: u64,
     retired: bool,
     tools: BTreeMap<String, BotTool<Caller>>,
@@ -178,6 +195,7 @@ struct Directory {
 }
 
 pub struct BotTools {
+    events_tx: broadcast::Sender<PublishedBotEvent>,
     plugins: Mutex<BTreeMap<String, Directory>>,
     changed: watch::Sender<()>,
     audit: broadcast::Sender<BotAuditEvent>,
@@ -189,6 +207,7 @@ impl Default for BotTools {
         let (audit, _) = broadcast::channel(128);
         Self {
             plugins: Mutex::default(),
+            events_tx: broadcast::channel(256).0,
             changed,
             audit,
         }
@@ -267,6 +286,52 @@ impl BotTools {
         })
     }
 
+    pub fn replace_events_for_instance(
+        &self,
+        plugin: &str,
+        instance_id: u64,
+        events: Vec<BotEvent>,
+    ) -> bool {
+        self.update(plugin, instance_id, |dir| {
+            dir.events = events
+                .into_iter()
+                .map(|mut event| {
+                    event.name = format!("{plugin}.{}", event.name);
+                    (event.name.clone(), event)
+                })
+                .collect();
+        })
+    }
+    pub fn list_events_for(&self, target: ToolTarget) -> Vec<BotEvent> {
+        let mut events: Vec<_> = self
+            .plugins
+            .lock()
+            .unwrap()
+            .values()
+            .flat_map(|dir| dir.events.values())
+            .filter(|e| e.targets.is_empty() || e.targets.contains(&target))
+            .cloned()
+            .collect();
+        events.sort_by(|a, b| a.name.cmp(&b.name));
+        events
+    }
+    pub fn get_event_for(&self, target: ToolTarget, name: &str) -> Option<BotEvent> {
+        let (plugin, _) = name.rsplit_once('.')?;
+        self.plugins
+            .lock()
+            .unwrap()
+            .get(plugin)?
+            .events
+            .get(name)
+            .filter(|e| e.targets.is_empty() || e.targets.contains(&target))
+            .cloned()
+    }
+    pub fn publish_event(&self, event: PublishedBotEvent) {
+        let _ = self.events_tx.send(event);
+    }
+    pub fn subscribe_events(&self) -> broadcast::Receiver<PublishedBotEvent> {
+        self.events_tx.subscribe()
+    }
     pub fn clear_for_instance(&self, plugin: &str, instance_id: u64) {
         self.clear(plugin, Some(instance_id));
     }
@@ -284,7 +349,8 @@ impl BotTools {
             return;
         }
         dir.retired = dir.instance_id != 0;
-        if !dir.tools.is_empty() || !dir.resources.is_empty() {
+        if !dir.events.is_empty() || !dir.tools.is_empty() || !dir.resources.is_empty() {
+            dir.events.clear();
             dir.tools.clear();
             dir.resources.clear();
             self.changed.send_replace(());
@@ -360,6 +426,29 @@ impl BotTools {
 mod tests {
     use super::*;
 
+    #[test]
+    fn events_follow_instance_and_target() {
+        let tools = BotTools::default();
+        let changed = tools.subscribe();
+        let event = BotEvent {
+            name: "done".into(),
+            description: "完成".into(),
+            input_schema: Arc::default(),
+            payload_schema: Arc::default(),
+            targets: vec![ToolTarget::Bots],
+        };
+        assert!(tools.replace_events_for_instance("a.b", 2, vec![event]));
+        tools.clear_for_instance("a.b", 1);
+        assert!(!tools.replace_events_for_instance("a.b", 1, vec![]));
+        assert!(tools.get_event_for(ToolTarget::Bots, "a.b.done").is_some());
+        assert!(tools.list_events_for(ToolTarget::Runners).is_empty());
+        let mut rx = changed.clone();
+        rx.borrow_and_update();
+        tools.clear_plugin("a.b");
+        assert!(rx.has_changed().unwrap());
+        assert!(tools.list_events_for(ToolTarget::Bots).is_empty());
+        assert!(!tools.replace_events_for_instance("a.b", 2, vec![]));
+    }
     #[test]
     fn a_new_instance_replaces_the_entire_directory_and_rejects_late_writes() {
         let directory = BotTools::default();
