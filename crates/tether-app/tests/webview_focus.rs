@@ -53,6 +53,22 @@ fn main() {
                 hiding_webview_restores_gpui_first_responder as fn(),
             ),
             (
+                "detached_webview_preserves_focus_and_dom",
+                webview::tests::detached_webview_preserves_focus_and_dom,
+            ),
+            (
+                "hidden_webview_click_recovers_first_responder",
+                webview::tests::hidden_webview_click_recovers_first_responder,
+            ),
+            (
+                "detached_webview_cancels_file_chooser",
+                webview::tests::detached_webview_cancels_file_chooser,
+            ),
+            (
+                "detached_webview_delivers_idle_notifications",
+                webview::tests::detached_webview_delivers_idle_notifications,
+            ),
+            (
                 "webview_focus_bypasses_gpui_key_equivalents",
                 webview_focus_bypasses_gpui_key_equivalents,
             ),

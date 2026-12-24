@@ -772,6 +772,7 @@ impl EmbedWebViewHost {
                 }
             }
             web.view.setHidden(true);
+            web.view.removeFromSuperview();
         }
         std::mem::swap(&mut self.shown, &mut self.painting);
         if let Some((_, clip)) = &self.clip {
@@ -1124,7 +1125,8 @@ pub(crate) mod tests {
         assert_eq!(window.firstResponder().as_deref(), Some(&**gpui));
         let web = view.upgrade().expect("遮挡时宿主应保留 WebView");
         assert!(web.view.isHiddenOrHasHiddenAncestor());
-        assert!(web.view.isDescendantOf(&clip));
+        assert!(web.view.window().is_none());
+        assert!(unsafe { web.view.superview() }.is_none());
         assert_eq!(Retained::as_ptr(&web.view), native);
 
         paint(&mut host, &web, false, None);
@@ -1254,15 +1256,18 @@ pub(crate) mod tests {
             )
         };
 
-        paint(&mut host, true);
-        assert!(slot.0.borrow().idle.is_some());
-        paint(&mut host, false);
-        assert!(slot.0.borrow().idle.is_none());
-        assert!(old.upgrade().is_some());
+        // 模拟 AppKit 每轮事件结束时释放卸树和导航期间的临时引用。
+        objc2::rc::autoreleasepool(|_| {
+            paint(&mut host, true);
+            assert!(slot.0.borrow().idle.is_some());
+            paint(&mut host, false);
+            assert!(slot.0.borrow().idle.is_none());
+            assert!(old.upgrade().is_some());
 
-        paint(&mut host, true);
-        wait_on_main_run_loop("遮挡的 WebView 闲置释放", || {
-            (old.upgrade().is_none()).then_some(())
+            paint(&mut host, true);
+            wait_on_main_run_loop("遮挡的 WebView 闲置释放", || {
+                (old.upgrade().is_none()).then_some(())
+            });
         });
         assert!(slot.0.borrow().html.is_none());
         assert!(unsafe { native.navigationDelegate() }.is_none());

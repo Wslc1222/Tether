@@ -25,10 +25,11 @@ use objc2_foundation::{
     NSString, NSTimer, NSURLRequest, NSURL,
 };
 use objc2_web_kit::{
-    WKContentWorld, WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationDelegate,
-    WKNavigationType, WKOpenPanelParameters, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate,
-    WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
-    WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
+    WKContentWorld, WKFrameInfo, WKInactiveSchedulingPolicy, WKNavigation, WKNavigationAction,
+    WKNavigationDelegate, WKNavigationType, WKOpenPanelParameters, WKScriptMessage,
+    WKScriptMessageHandler, WKUIDelegate, WKUserContentController, WKUserScript,
+    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+    WKWindowFeatures,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::Deserialize;
@@ -294,28 +295,14 @@ define_class!(
             _frame: &WKFrameInfo,
             completion_handler: &DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
         ) {
-            let panel = NSOpenPanel::openPanel(self.mtm());
             // SAFETY: WebKit 在主线程传入当前文件输入控件的参数。
             unsafe {
-                panel.setAllowsMultipleSelection(parameters.allowsMultipleSelection());
-                panel.setCanChooseDirectories(parameters.allowsDirectories());
-            }
-
-            // 面板结束时释放持有的面板和 WebKit 回调，并在调用前取走它们。
-            let pending = Cell::new(Some((panel.clone(), completion_handler.copy())));
-            let on_close = RcBlock::new(move |response| {
-                if let Some((panel, completion_handler)) = pending.take() {
-                    let urls = (response == NSModalResponseOK).then(|| panel.URLs());
-                    let urls_ptr = urls.as_ref().map_or(std::ptr::null_mut(), |urls| {
-                        Retained::as_ptr(urls).cast_mut()
-                    });
-                    completion_handler.call((urls_ptr,));
-                }
-            });
-            if let Some(window) = view.window() {
-                panel.beginSheetModalForWindow_completionHandler(&window, &on_close);
-            } else {
-                panel.beginWithCompletionHandler(&on_close);
+                present_open_panel(
+                    view,
+                    parameters.allowsMultipleSelection(),
+                    parameters.allowsDirectories(),
+                    completion_handler,
+                );
             }
         }
     }
@@ -405,6 +392,34 @@ define_class!(
         }
     }
 );
+
+fn present_open_panel(
+    view: &WKWebView,
+    multiple: bool,
+    directories: bool,
+    completion_handler: &DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
+) {
+    let Some(window) = view.window().filter(|_| !view.isHiddenOrHasHiddenAncestor()) else {
+        completion_handler.call((std::ptr::null_mut(),));
+        return;
+    };
+    let panel = NSOpenPanel::openPanel(view.mtm());
+    panel.setAllowsMultipleSelection(multiple);
+    panel.setCanChooseDirectories(directories);
+
+    // 面板结束时释放持有的面板和 WebKit 回调，并在调用前取走它们。
+    let pending = Cell::new(Some((panel.clone(), completion_handler.copy())));
+    let on_close = RcBlock::new(move |response| {
+        if let Some((panel, completion_handler)) = pending.take() {
+            let urls = (response == NSModalResponseOK).then(|| panel.URLs());
+            let urls_ptr = urls.as_ref().map_or(std::ptr::null_mut(), |urls| {
+                Retained::as_ptr(urls).cast_mut()
+            });
+            completion_handler.call((urls_ptr,));
+        }
+    });
+    panel.beginSheetModalForWindow_completionHandler(&window, &on_close);
+}
 
 impl TetherWebViewDelegate {
     fn notify_navigation(&self) {
@@ -571,13 +586,16 @@ impl WebView {
         on_navigation: Option<Sender<()>>,
         open_external: Option<ExternalOpener>,
     ) -> Option<Self> {
-        let content = gpui_view.window()?.contentView()?;
         install_webview_key_equivalent_guard(&gpui_view);
         let mtm = gpui_view.mtm();
 
         // SAFETY: 在主线程初始化 WebKit，配置和委托都是有效的 ObjC 对象。
         let (view, content_controller, delegate) = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
+            // Bot 离窗后仍需接收网页通知和 DOM 回复。插件和嵌入页沿用系统调度。
+            config
+                .preferences()
+                .setInactiveSchedulingPolicy(WKInactiveSchedulingPolicy::None);
             let content_controller = WKUserContentController::new(mtm);
             config.setUserContentController(&content_controller);
             config.setWebsiteDataStore(data_store);
@@ -644,8 +662,8 @@ impl WebView {
             (view, content_controller, delegate)
         };
 
+        // 已挂载的隐藏网页仍能通过 autofocus 抢占窗口的第一响应者。
         view.setHidden(true);
-        content.addSubview(&view);
         Some(Self {
             native: RefCell::new(Some(NativeWebView {
                 view,
@@ -661,9 +679,7 @@ impl WebView {
             return;
         };
         native.delegate.cancel_probe();
-        if !native.view.isHidden() {
-            native.hide();
-        }
+        native.hide_without_restoring_focus();
         // 安全性：视图和配置都在所属的主线程解除，控制器仅供该视图使用。
         unsafe {
             native.view.stopLoading();
@@ -673,30 +689,11 @@ impl WebView {
             // 同时移除网页内容世界和隔离内容世界的消息处理器。
             native.content_controller.removeAllScriptMessageHandlers();
         }
-        native.view.removeFromSuperview();
     }
 
     pub(crate) fn show(&self, bounds: Bounds<Pixels>) {
-        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
-            self.hide_without_restoring_focus();
-            return;
-        }
-        let native = self.native.borrow();
-        let Some(native) = native.as_ref() else {
-            return;
-        };
-        // 安全性：视图只在主线程挂载及布局。
-        if let Some(parent) = unsafe { native.view.superview() } {
-            let viewport = native
-                .gpui_view
-                .convertRect_toView(native.gpui_view.bounds(), Some(&parent));
-            let frame = appkit_frame(bounds, viewport, parent.isFlipped());
-            if native.view.frame() != frame {
-                native.view.setFrame(frame);
-            }
-            if native.view.isHidden() {
-                native.view.setHidden(false);
-            }
+        if let Some(native) = self.native.borrow().as_ref() {
+            layout_webview(&native.view, &native.gpui_view, bounds, true);
         }
     }
 
@@ -922,28 +919,14 @@ impl WebView {
 
 impl NativeWebView {
     fn hide(&self) {
-        let window = self.view.window();
-        if let Some(window) = &window {
-            // 隐藏网页时，AppKit 会立即清除网页子视图的 firstResponder。
-            if window.attachedSheet().is_none()
-                && window
-                    .firstResponder()
-                    .and_then(|responder| responder.downcast::<NSView>().ok())
-                    .is_some_and(|view| view.isDescendantOf(&self.view))
-            {
-                window.makeFirstResponder(Some(&self.gpui_view));
-            }
+        if let Some(window) = self.gpui_view.window() {
+            ensure_first_responder(&window, &self.gpui_view);
         }
         self.hide_without_restoring_focus();
-        if let Some(window) = &window {
-            ensure_first_responder(window, &self.gpui_view);
-        }
     }
 
     fn hide_without_restoring_focus(&self) {
-        if !self.view.isHidden() {
-            self.view.setHidden(true);
-        }
+        detach_webview(&self.view, &self.gpui_view);
     }
 
     fn navigate(
@@ -1079,6 +1062,60 @@ fn navigation_url(url: &str) -> Option<Retained<NSURL>> {
     .then_some(url)
 }
 
+pub(crate) fn detach_webview(view: &WKWebView, gpui: &NSView) {
+    // 隐藏会让 AppKit 自行选择下一个响应者。先归还本页持有的焦点，保留其他控件的焦点。
+    if let Some(window) = view.window() {
+        if window
+            .firstResponder()
+            .and_then(|responder| responder.downcast::<NSView>().ok())
+            .is_some_and(|responder| responder.isDescendantOf(view))
+        {
+            ensure_first_responder(&window, gpui);
+        }
+    }
+    if !view.isHidden() {
+        view.setHidden(true);
+    }
+    // SAFETY: 在主线程检查视图是否仍挂在宿主上。
+    if unsafe { view.superview() }.is_some() {
+        view.removeFromSuperview();
+    }
+}
+
+pub(crate) fn layout_webview(
+    view: &WKWebView,
+    gpui: &NSView,
+    bounds: Bounds<Pixels>,
+    visible: bool,
+) {
+    let Some(parent) = gpui
+        .window()
+        .and_then(|window| window.contentView())
+        .filter(|_| bounds.size.width > px(0.) && bounds.size.height > px(0.))
+    else {
+        detach_webview(view, gpui);
+        return;
+    };
+    if !visible {
+        detach_webview(view, gpui);
+    }
+    // 插件握手前也要按实际槽位布局，让首屏脚本读到正确尺寸。
+    let viewport = gpui.convertRect_toView(gpui.bounds(), Some(&parent));
+    let frame = appkit_frame(bounds, viewport, parent.isFlipped());
+    if view.frame() != frame {
+        view.setFrame(frame);
+    }
+    if visible {
+        // SAFETY: 仅在 AppKit 主线程挂载到 GPUI 所属窗口。
+        if unsafe { view.superview() }.is_none() {
+            parent.addSubview(view);
+        }
+        if view.isHidden() {
+            view.setHidden(false);
+        }
+    }
+}
+
 pub(crate) fn install_webview_key_equivalent_guard(gpui_view: &NSView) {
     static ORIGINAL_IMPS: LazyLock<Mutex<HashMap<usize, Imp>>> = LazyLock::new(Mutex::default);
 
@@ -1106,7 +1143,7 @@ pub(crate) fn install_webview_key_equivalent_guard(gpui_view: &NSView) {
     };
     // 每个类的 block 捕获自己的原始 IMP，转发 super 调用时也保留正确的实现。
     let guard = RcBlock::new(move |this: &NSView, event: &NSEvent| {
-        if focused_webview(this).is_some() {
+        if focused_visible_webview(this).is_some() {
             // GPUI 会把 Function 键提前送入 inputContext，干扰 WebKit 的原生编辑。
             return Bool::NO;
         }
@@ -1123,10 +1160,10 @@ pub(crate) fn install_webview_key_equivalent_guard(gpui_view: &NSView) {
     originals.insert(class_key, original);
 }
 
-fn focused_webview(gpui: &NSView) -> Option<Retained<NSView>> {
+fn focused_any_webview(gpui: &NSView) -> Option<Retained<NSView>> {
     let mut view = gpui.window()?.firstResponder()?.downcast::<NSView>().ok()?;
     while !std::ptr::eq(&*view, gpui) {
-        if view.isKindOfClass(WKWebView::class()) && !view.isHiddenOrHasHiddenAncestor() {
+        if view.isKindOfClass(WKWebView::class()) {
             return Some(view);
         }
         // SAFETY: 仅在 AppKit 主线程查询当前响应者的父视图。
@@ -1135,11 +1172,19 @@ fn focused_webview(gpui: &NSView) -> Option<Retained<NSView>> {
     None
 }
 
+fn focused_visible_webview(gpui: &NSView) -> Option<Retained<NSView>> {
+    focused_any_webview(gpui).filter(|web| !web.isHiddenOrHasHiddenAncestor())
+}
+
 pub(crate) fn capture_gpui_click(gpui: &NSView, position: gpui_kit::Point<Pixels>) {
-    let Some(web) = focused_webview(gpui) else {
+    let Some(web) = focused_any_webview(gpui) else {
         return;
     };
     let Some(window) = gpui.window() else { return };
+    if web.isHiddenOrHasHiddenAncestor() {
+        ensure_first_responder(&window, gpui);
+        return;
+    }
     let Some(content) = window.contentView() else {
         return;
     };
@@ -1220,6 +1265,14 @@ fn build_presentation_script(
         (canCollapse ? "[" + collapsed + "] { " + collapseVariable + ": 0px !important; }" : "");
 
     const markers = new Map();
+    const shell = [target, content, ...required];
+    if (flushOverlay) shell.push(flushOverlay);
+    const structural = [...shell, dialog].join(", ");
+    const attributes = new Set(["role", "aria-hidden", "class", "style", "id"]);
+    for (const match of structural.matchAll(/\[([\w-]+)/g)) attributes.add(match[1]);
+    // 伪类和兄弟选择器可能因目标子树以外的变更而改变匹配结果。
+    const localSelectors = !shell.some((selector) => /[:+~]/.test(selector));
+    let cache = null;
     function mark(attribute, element) {
         const previous = markers.get(attribute);
         if (previous !== element) previous?.removeAttribute(attribute);
@@ -1232,6 +1285,7 @@ fn build_presentation_script(
     }
 
     function restore() {
+        cache = null;
         for (const [attribute, element] of markers) element.removeAttribute(attribute);
         markers.clear();
     }
@@ -1253,7 +1307,8 @@ fn build_presentation_script(
         const styleParent = document.head || document.documentElement;
         const panel = unique(target);
         const main = unique(content);
-        if (!panel || !main || !required.every(unique) || panel.contains(main) ||
+        const necessary = required.map(unique);
+        if (!panel || !main || necessary.includes(null) || panel.contains(main) ||
             panel.closest(dialog) || panel.querySelector(dialog) || !styleParent) {
             restore();
             return;
@@ -1272,32 +1327,61 @@ fn build_presentation_script(
         mark(flushed, overlay);
         mark(collapsed, canCollapse ? parent : null);
         mark(hidden, panel);
+        cache = {panel, main, parent, overlay, necessary};
+    }
+
+    function onlyContentChanged(batch) {
+        if (!cache || !localSelectors || location.pathname !== lastRoute ||
+            location.origin !== expected.origin || !style.isConnected) return false;
+        const {panel, main, parent, overlay, necessary} = cache;
+        if (!panel.isConnected || !main.isConnected || panel.parentElement !== parent ||
+            !panel.hasAttribute(hidden) || panel.contains(main) || main.contains(panel) ||
+            (canCollapse && !parent?.hasAttribute(collapsed)) ||
+            (overlay && (overlay.parentElement !== parent || !overlay.hasAttribute(flushed) ||
+                overlay.getAttribute("aria-hidden") !== "true" || overlay.children.length)) ||
+            necessary.some((node, i) => !node.isConnected || !node.matches(required[i]))) return false;
+
+        // 外层变更始终重验。正文内只检查变化的子树是否引入重复壳层节点或对话框。
+        const affectsShell = (node) => node.nodeType === 1 &&
+            (node.matches(structural) || (node.childElementCount && node.querySelector(structural)));
+        return batch.every((record) => {
+            const node = record.target;
+            if (!main.contains(node) || node.closest(dialog)) return false;
+            if (record.type === "attributes") {
+                return node !== main && record.attributeName !== "role" && !affectsShell(node);
+            }
+            for (const child of record.addedNodes) if (affectsShell(child)) return false;
+            for (const child of record.removedNodes) if (affectsShell(child)) return false;
+            return true;
+        });
     }
 
     let timer = null;
+    let routeTimer = null;
     let syncPending = false;
     let lastRoute = location.pathname;
     function sync(force = false) {
-        if ((document.hidden && !force) || syncPending) return;
+        if (!enabled || (document.hidden && !force) || syncPending) return;
         if (timer !== null) clearTimeout(timer);
         timer = null;
         syncPending = true;
         queueMicrotask(() => {
             syncPending = false;
-            if (document.hidden && !force) return;
+            if (!enabled || (document.hidden && !force)) return;
             lastRoute = location.pathname;
             apply();
         });
     }
 
-    function schedule() {
-        if (document.hidden || syncPending || timer !== null) return;
+    function schedule(batch) {
+        if (!enabled || document.hidden || syncPending || timer !== null || onlyContentChanged(batch)) return;
         timer = setTimeout(() => {
             timer = null;
             sync();
         }, 80);
     }
 
+    const observer = new MutationObserver(schedule);
     window.__tetherPagePresentation = {"#;
     let diagnostic_property = if diagnostics {
         "\n        get enabled() { return enabled; },"
@@ -1307,26 +1391,33 @@ fn build_presentation_script(
     let finish = r#"
         setEnabled(v, entry = expectedUrl) {
             enabled = v === true && entry === expectedUrl;
+            if (!enabled) {
+                observer.disconnect();
+                if (timer !== null) clearTimeout(timer);
+                if (routeTimer !== null) window.clearInterval(routeTimer);
+                timer = routeTimer = null;
+                restore();
+                return;
+            }
+            if (routeTimer === null) {
+                observer.observe(document, {
+                    childList: true, subtree: true, attributes: true, attributeFilter: [...attributes]
+                });
+                // pushState 可能不伴随 DOM 变更或 popstate。
+                routeTimer = window.setInterval(() => {
+                    if (location.pathname !== lastRoute) sync();
+                }, 1000);
+            }
             sync(true);
         }
     };
-    new MutationObserver(schedule).observe(document, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ["role", "aria-hidden", "class", "style"]
-    });
     const onChange = () => sync();
     window.addEventListener("popstate", onChange);
     window.addEventListener("hashchange", onChange);
     window.addEventListener("resize", onChange);
     document.addEventListener("visibilitychange", onChange);
-    // pushState 可能不伴随 DOM 变更或 popstate，只在路由确实变化时扫描。
-    window.setInterval(() => {
-        if (location.pathname !== lastRoute) sync();
-    }, 1000);
     // 首次注入和显式切换允许预加载网页同步一次，后台 DOM 变更仍暂停扫描。
-    sync(true);
+    window.__tetherPagePresentation.setEnabled(enabled);
 })"#;
     format!("{setup}{diagnostic_property}{finish}({expected_url}, {rule}, {enabled});")
 }
@@ -1850,8 +1941,12 @@ pub(crate) mod tests {
             .unwrap();
         let native_state = web.native.borrow();
         let native = native_state.as_ref().unwrap();
-        native.view.setFrame(frame);
-        native.view.setHidden(false);
+        let bounds = Bounds::new(
+            gpui_kit::point(px(0.), px(0.)),
+            gpui_kit::size(px(320.), px(200.)),
+        );
+        web.show(bounds);
+        assert_eq!(native.view.frame(), frame);
         assert!(window.makeFirstResponder(Some(&native.view)));
         let responder = window
             .firstResponder()
@@ -1861,12 +1956,16 @@ pub(crate) mod tests {
         assert!(responder.isDescendantOf(&native.view));
         web.hide();
         assert!(native.view.isHidden());
+        assert!(native.view.window().is_none());
         assert_eq!(
             window.firstResponder().as_deref(),
             Some(&**native.gpui_view)
         );
 
         assert!(window.makeFirstResponder(Some(&window)));
+        web.show(bounds);
+        web.hide_without_restoring_focus();
+        assert_eq!(window.firstResponder().as_deref(), Some(window.as_super()));
         web.hide();
         assert_eq!(
             window.firstResponder().as_deref(),
@@ -1876,7 +1975,7 @@ pub(crate) mod tests {
         let view = native.view.clone();
         let gpui_view = native.gpui_view.clone();
         drop(native_state);
-        view.setHidden(false);
+        web.show(bounds);
         assert!(window.makeFirstResponder(Some(&view)));
         web.close();
         assert!(web.native.borrow().is_none());
@@ -1891,6 +1990,99 @@ pub(crate) mod tests {
             assert!(view.navigationDelegate().is_none());
             assert!(view.UIDelegate().is_none());
         }
+    }
+
+    #[allow(dead_code)] // 由 webview_focus 在主线程调用。
+    pub(crate) fn detached_webview_preserves_focus_and_dom() {
+        let (window, gpui, web) = mock_gpui_webview(None, false);
+        let view = web.native.borrow().as_ref().unwrap().view.clone();
+        let (url, server) = serve_webview_fixture(
+            "/focus",
+            r#"<!doctype html>
+            <input id="early" autofocus><input id="late">
+            <script>
+                setTimeout(() => {
+                    const before = document.activeElement.id;
+                    document.getElementById('late').focus();
+                    document.title = before + '-' + document.activeElement.id;
+                }, 500);
+            </script>"#,
+        );
+        assert!(web.navigate(&url, None, &url));
+        let responder: &objc2_app_kit::NSResponder = &gpui;
+        wait_on_main_run_loop("后台网页完成两次聚焦", || {
+            assert!(view.window().is_none());
+            assert_eq!(window.firstResponder().as_deref(), Some(responder));
+            unsafe { view.title() }
+                .is_some_and(|s| s.to_string() == "early-late")
+                .then_some(())
+        });
+        server.join().unwrap();
+
+        let bounds = Bounds::new(
+            gpui_kit::point(px(0.), px(0.)),
+            gpui_kit::size(px(320.), px(200.)),
+        );
+        web.show(bounds);
+        assert_eq!(view.window().as_deref(), Some(&*window));
+        assert_eq!(
+            evaluate_editor_script(&view, "document.getElementById('late').value = '草稿'"),
+            "草稿"
+        );
+        assert!(window.makeFirstResponder(Some(&view)));
+        web.hide_without_restoring_focus();
+        assert!(view.window().is_none());
+        assert_eq!(window.firstResponder().as_deref(), Some(responder));
+        web.show(bounds);
+        assert!(!view.isHiddenOrHasHiddenAncestor());
+        assert_eq!(view.window().as_deref(), Some(&*window));
+        assert_eq!(
+            evaluate_editor_script(&view, "document.getElementById('late').value"),
+            "草稿"
+        );
+        window.close();
+    }
+
+    #[allow(dead_code)] // 由 webview_focus 在主线程调用。
+    pub(crate) fn hidden_webview_click_recovers_first_responder() {
+        let (window, gpui, web) = mock_gpui_webview(None, true);
+        let view = web.native.borrow().as_ref().unwrap().view.clone();
+        let container = NSView::initWithFrame(NSView::alloc(gpui.mtm()), view.frame());
+        window.contentView().unwrap().addSubview(&container);
+        container.addSubview(&view);
+        for hidden_parent in [false, true] {
+            container.setHidden(hidden_parent);
+            view.setHidden(!hidden_parent);
+            assert!(window.makeFirstResponder(Some(&view)));
+            assert!(focused_any_webview(&gpui).is_some());
+            assert!(focused_visible_webview(&gpui).is_none());
+            capture_gpui_click(&gpui, gpui_kit::point(px(50.), px(50.)));
+            let responder: &objc2_app_kit::NSResponder = &gpui;
+            assert_eq!(window.firstResponder().as_deref(), Some(responder));
+        }
+        window.close();
+    }
+
+    #[allow(dead_code)] // 由 webview_focus 在主线程调用。
+    pub(crate) fn detached_webview_cancels_file_chooser() {
+        let (window, _, web) = mock_gpui_webview(None, false);
+        let native = web.native.borrow();
+        let native = native.as_ref().unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let count = calls.clone();
+        let complete = RcBlock::new(move |urls: *mut NSArray<NSURL>| {
+            assert!(urls.is_null());
+            count.set(count.get() + 1);
+        });
+        for expected in 1..=2 {
+            if expected == 2 {
+                window.contentView().unwrap().addSubview(&native.view);
+            }
+            present_open_panel(&native.view, false, false, &complete);
+            assert_eq!(calls.get(), expected);
+            assert!(window.attachedSheet().is_none());
+        }
+        window.close();
     }
 
     const RECOVERY_TEST_URL: &str = "data:text/html,%3Ctitle%3Eready%3C/title%3E";
@@ -2061,6 +2253,81 @@ pub(crate) mod tests {
             .unwrap();
         });
         (url, server)
+    }
+
+    #[allow(dead_code)] // 由 webview_focus 在主线程调用。
+    pub(crate) fn detached_webview_delivers_idle_notifications() {
+        use gpui_kit::base::async_util::unbounded;
+
+        // 分开页面以避开同 URL 跨通道去重。加载后仅运行 AppKit 事件循环，不向网页发送 JS。
+        const PAGE: &str = r#"<!doctype html><title>loaded</title>
+            <main style="width:280px"><article data-role="assistant">历史</article></main>
+            <script>
+                addEventListener('load', () => setTimeout(() => {
+                    if (location.pathname === '/notification') {
+                        new Notification('后台通知', {body: '原生桥'});
+                    } else {
+                        const reply = document.createElement('article');
+                        reply.dataset.role = 'assistant';
+                        reply.textContent = '后台回复';
+                        document.querySelector('main').append(reply);
+                    }
+                }, 12000));
+            </script>"#;
+        let mut cases = Vec::new();
+        for visible in [false, true] {
+            for (path, body) in [("/notification", "原生桥"), ("/dom", "后台回复")] {
+                let (url, server) = serve_webview_fixture(path, PAGE);
+                let (send, receive) = unbounded();
+                let (window, _, web) = mock_gpui_webview(
+                    Some(WebNotifications {
+                        bot_id: "idle".into(),
+                        rule: None,
+                        send,
+                        page: RefCell::new(None),
+                    }),
+                    visible,
+                );
+                assert!(web.navigate(&url, None, &url));
+                let view = web.native.borrow().as_ref().unwrap().view.clone();
+                assert_eq!(view.window().is_some(), visible);
+                wait_for_webview_title(&view, "loaded");
+                server.join().unwrap();
+                if visible {
+                    web.hide();
+                }
+                assert!(view.window().is_none());
+                assert_eq!(
+                    unsafe {
+                        view.configuration()
+                            .preferences()
+                            .inactiveSchedulingPolicy()
+                    },
+                    WKInactiveSchedulingPolicy::None
+                );
+                cases.push((window, web, receive, visible, body));
+            }
+        }
+        let idle = Instant::now() + Duration::from_secs(7);
+        wait_on_main_run_loop("离窗网页空闲", || {
+            (Instant::now() >= idle).then_some(())
+        });
+        for (window, web, receive, visible, body) in cases {
+            let event = wait_on_main_run_loop(
+                &format!("离窗通知 {body}，曾显示={visible}"),
+                || receive.try_recv().ok(),
+            );
+            assert_eq!(event.body.as_deref(), Some(body));
+            assert!(web
+                .native
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .view
+                .window()
+                .is_none());
+            window.close();
+        }
     }
 
     #[allow(dead_code)] // 由在 macOS 主线程运行的 webview_focus 测试入口调用。
@@ -2710,11 +2977,22 @@ pub(crate) mod tests {
         );
     }
 
+    const DOM_COUNTERS: &str = r#"
+        let counts;
+        function takeCounts() {
+            const previous = counts;
+            counts = {document: 0, subtree: 0, visited: 0, rects: 0, styles: 0, bounds: 0};
+            return previous;
+        }
+        takeCounts();
+    "#;
+
     #[test]
     fn webkit_anchor_fix_marks_only_empty_noninteractive_zero_height_anchors() {
         let source = NSString::from_str(&format!(
             r#"
             function run(protocol) {{
+                {DOM_COUNTERS}
                 const location = {{protocol}};
                 const globalThis = {{}};
                 const CSS = {{supports: () => true}};
@@ -2724,7 +3002,7 @@ pub(crate) mod tests {
                 function setTimeout(callback, delay) {{ tasks.push({{callback, delay}}); return tasks.at(-1); }}
                 function clearTimeout(task) {{ tasks.splice(tasks.indexOf(task), 1); }}
                 function queueMicrotask(callback) {{ setTimeout(callback, 0); }}
-                let mutate, observers = 0, sheets = 0;
+                let mutate, observers = 0, sheets = 0, wrote = false;
                 class MutationObserver {{
                     constructor(callback) {{ mutate = callback; }}
                     observe() {{ observers++; }}
@@ -2735,9 +3013,17 @@ pub(crate) mod tests {
                         display: 'block', visibility: 'visible', children: [], textContent: ' ',
                         width: 100, height: 0, marked: false,
                         hasAttribute() {{ return this.marked; }},
-                        setAttribute() {{ this.marked = true; }},
-                        removeAttribute() {{ this.marked = false; }},
-                        getBoundingClientRect() {{ return {{width: this.width, height: this.marked ? 1 : this.height}}; }},
+                        isConnected: true,
+                        matches() {{ return true; }},
+                        querySelectorAll() {{ counts.subtree++; counts.visited += this.children.length; return []; }},
+                        setAttribute() {{ wrote = true; this.marked = true; }},
+                        removeAttribute() {{ wrote = true; this.marked = false; }},
+                        getClientRects() {{ counts.rects++; return []; }},
+                        getBoundingClientRect() {{
+                            if (wrote) throw new Error("写入后又读取锚点尺寸");
+                            counts.bounds++;
+                            return {{width: this.width, height: this.marked ? 1 : this.height}};
+                        }},
                     }}, overrides);
                 }}
                 const target = anchor();
@@ -2747,13 +3033,18 @@ pub(crate) mod tests {
                     anchor({{position: 'relative'}}), anchor({{visibility: 'hidden'}}),
                     anchor({{display: 'none'}}), anchor({{anchorName: 'none'}})];
                 const document = {{
-                    head: {{append(style) {{ style.isConnected = true; sheets++; }}}},
+                    head: {{append(style) {{ wrote = true; style.isConnected = true; sheets++; }}}},
                     createElement() {{ return {{}}; }},
-                    querySelectorAll() {{ return elements; }},
+                    querySelectorAll() {{ counts.document++; counts.visited += elements.length; return elements; }},
                     addEventListener: window.addEventListener,
                 }};
-                const getComputedStyle = element => element;
+                const getComputedStyle = element => {{
+                    if (!element.isConnected || wrote) throw new Error("读取断连锚点或写入后读取样式");
+                    counts.styles++;
+                    return element;
+                }};
                 function flush() {{
+                    wrote = false;
                     if (tasks.length !== 1) throw new Error('预期合并为一次扫描');
                     while (tasks.length) tasks.shift().callback();
                     return elements.filter(element => element.marked).length;
@@ -2762,10 +3053,23 @@ pub(crate) mod tests {
                 {WEBKIT_ANCHOR_FIX}
                 if (protocol === 'data:') return {{observers, sheets, tasks: tasks.length}};
                 const initial = flush();
-                mutate();
-                mutate();
+                takeCounts();
+                const unrelated = anchor({{matches: () => false}});
+                for (let i = 0; i < 100; i++) mutate([{{type: "attributes", target: unrelated}}]);
                 const stable = flush();
+                const local = takeCounts();
                 resized.width = 100;
+                resized.parentElement = unrelated;
+                mutate([{{type: "attributes", target: unrelated}}]);
+                const revealed = flush();
+                target.isConnected = false;
+                mutate([{{type: "childList", target: unrelated, addedNodes: []}}]);
+                flush();
+                target.isConnected = true;
+                takeCounts();
+                mutate([]);
+                flush();
+                const retained = takeCounts().styles;
                 events.resize();
                 const afterResize = flush();
                 target.anchorName = 'none';
@@ -2777,7 +3081,7 @@ pub(crate) mod tests {
                 document.hidden = false;
                 events.visibilitychange();
                 const cleaned = flush();
-                return {{initial, stable, afterResize, cleaned, observers, sheets}};
+                return {{initial, stable, local, revealed, retained, afterResize, cleaned, observers, sheets}};
             }}
             JSON.stringify([run('https:'), run('data:')]);
             "#
@@ -2785,7 +3089,9 @@ pub(crate) mod tests {
         assert_eq!(
             evaluate_test_script(&source),
             serde_json::json!([
-                {"initial": 1, "stable": 1, "afterResize": 2, "cleaned": 0, "observers": 1, "sheets": 1},
+                {"initial": 1, "stable": 1, "revealed": 2, "retained": 1, "afterResize": 2,
+                 "cleaned": 0, "observers": 1, "sheets": 1,
+                 "local": {"document": 0, "subtree": 0, "visited": 0, "rects": 0, "styles": 1, "bounds": 0}},
                 {"observers": 0, "sheets": 0, "tasks": 0},
             ])
         );
@@ -2811,6 +3117,7 @@ pub(crate) mod tests {
         let disable = build_presentation_script(url, &rule, false, false);
         let source = NSString::from_str(&format!(
             r#"
+            {DOM_COUNTERS}
             const origin = "https://example.com";
             class URL {{
                 constructor(url) {{
@@ -2821,20 +3128,29 @@ pub(crate) mod tests {
             const events = {{}};
             let pollRoute;
             const window = {{addEventListener(name, callback) {{ events[name] = callback; }},
-                setInterval(callback) {{ pollRoute = callback; }}}};
+                setInterval(callback) {{ pollRoute = callback; return 1; }},
+                clearInterval() {{ pollRoute = null; }}}};
             const microtasks = [];
             function setTimeout(callback, delay) {{ microtasks.push({{callback, delay}}); return microtasks.at(-1); }}
             function clearTimeout(task) {{ microtasks.splice(microtasks.indexOf(task), 1); }}
             function queueMicrotask(callback) {{ setTimeout(callback, 0); }}
-            let mutate, options;
+            let mutate, options, observing = false;
             class MutationObserver {{
                 constructor(callback) {{ mutate = callback; }}
-                observe(node, settings) {{ options = settings; }}
+                observe(node, settings) {{ options = settings; observing = true; }}
+                disconnect() {{ observing = false; }}
             }}
-            function element() {{
+            function element(tag = "div") {{
                 return {{
+                    nodeType: 1, isConnected: true, childElementCount: 0,
                     markers: new Set(),
-                    contains() {{ return false; }},
+                    contains(node) {{ return node === this || node.parentElement === this; }},
+                    matches(selector) {{ return selector.split(", ").includes(tag); }},
+                    closest() {{ return null; }},
+                    querySelector() {{ counts.subtree++; counts.visited += this.childElementCount; return null; }},
+                    getClientRects() {{ counts.rects++; return []; }},
+                    getBoundingClientRect() {{ counts.bounds++; return {{}}; }},
+                    hasAttribute(name) {{ return this.markers.has(name); }},
                     toggleAttribute(name, enabled) {{
                         if (enabled) this.markers.add(name);
                         else this.markers.delete(name);
@@ -2846,23 +3162,36 @@ pub(crate) mod tests {
             const panel = Object.assign(element(), {{
                 parentElement: parent,
                 closest: (selector) => dialog === selector && dialogLocation === "ancestor" ? {{}} : null,
-                querySelector: (selector) => dialog === selector && dialogLocation === "child" ? {{}} : null
+                querySelector(selector) {{
+                    counts.subtree++;
+                    counts.visited++;
+                    return dialog === selector && dialogLocation === "child" ? {{}} : null;
+                }}
             }});
             const overlay = Object.assign(element(), {{
                 parentElement: parent, children: [], getAttribute: () => "true"
             }});
-            const matches = new Map([["aside", [panel]], ["main", [element()]],
-                ["nav", [element()]], [".overlay", [overlay]]]);
+            const main = element("main");
+            const matches = new Map([["aside", [panel]], ["main", [main]],
+                ["nav", [element("nav")]], [".overlay", [overlay]]]);
             let dialog = null, dialogLocation, stylesheet, scans = 0;
             const document = {{
                 head: null,
                 documentElement: {{append(style) {{ style.isConnected = true; stylesheet = style; }}}},
                 createElement() {{ return {{isConnected: false}}; }},
-                querySelectorAll(selector) {{ scans++; return matches.get(selector) ?? []; }},
+                querySelectorAll(selector) {{
+                    scans++; counts.document++;
+                    const nodes = matches.get(selector) ?? [];
+                    counts.visited += nodes.length;
+                    return nodes;
+                }},
                 querySelector(selector) {{ return dialog === selector ? {{}} : null; }},
                 addEventListener: window.addEventListener
             }};
-            function getComputedStyle() {{ return {{position: "absolute", pointerEvents: "none"}}; }}
+            function getComputedStyle() {{
+                counts.styles++;
+                return {{position: "absolute", pointerEvents: "none"}};
+            }}
             function flush() {{
                 if (microtasks.length !== 1) throw new Error("页面变更应合并为一次微任务");
                 while (microtasks.length) microtasks.shift().callback();
@@ -2870,8 +3199,8 @@ pub(crate) mod tests {
             }}
             function update(pathname, currentOrigin = origin) {{
                 Object.assign(location, {{pathname, origin: currentOrigin}});
-                mutate();
-                mutate();
+                mutate([{{type: "attributes", target: parent}}]);
+                mutate([{{type: "attributes", target: parent}}]);
                 return flush();
             }}
 
@@ -2881,6 +3210,30 @@ pub(crate) mod tests {
                 parent.markers.has("data-tether-page-collapsed"),
                 overlay.markers.has("data-tether-page-flushed")
             ];
+            const stream = Object.assign(element(), {{parentElement: main}});
+            const append = (target, node) => mutate([{{
+                type: "childList", target, addedNodes: [node], removedNodes: []
+            }}]);
+            takeCounts();
+            for (let i = 0; i < 100; i++) {{
+                append(stream, {{nodeType: 3}});
+                append(main, stream);
+                mutate([{{type: "attributes", target: stream, attributeName: "class"}}]);
+            }}
+            if (microtasks.length) throw new Error("正文流式更新不应触发侧栏扫描");
+            const streaming = takeCounts();
+            const extra = element("nav");
+            matches.get("nav").push(extra);
+            append(main, extra);
+            const duplicateInMain = flush();
+            matches.get("nav").pop();
+            update("/dots/home");
+            overlay.children.push(element());
+            append(overlay, overlay.children[0]);
+            flush();
+            const invalidOverlay = overlay.markers.size;
+            overlay.children.pop();
+            update("/dots/home");
             const routes = ["/dots/home/", "/dots/chat/123", "/login",
                 "/dots/settings/profile", "/dots-other/home"].map((path) => update(path));
             const crossOrigin = update("/dots/home", "https://other.example.com");
@@ -2893,7 +3246,8 @@ pub(crate) mod tests {
             dialogLocation = "ancestor";
             const ancestorDialog = update("/dots/home");
             dialogLocation = "child";
-            const childDialog = update("/dots/home");
+            append(panel, element('[role="alertdialog"]'));
+            const childDialog = flush();
             dialog = null;
             const recovered = update("/dots/home");
             const beforeIdle = scans;
@@ -2911,12 +3265,23 @@ pub(crate) mod tests {
             location.pathname = "/dots/home";
             pollRoute();
             const routeWithoutMutation = flush();
+            append(parent, element());
             {disable}
-            const disabled = flush();
+            const disabled = panel.markers.has("data-tether-page-hidden");
+            const restored = parent.markers.size === 0 && overlay.markers.size === 0;
+            if (observing || pollRoute || microtasks.length) throw new Error("关闭精简后仍有观察器或定时器");
+            takeCounts();
+            append(parent, element());
+            events.resize();
+            events.visibilitychange();
+            if (microtasks.length) throw new Error("关闭精简后不应触发扫描");
+            const off = takeCounts();
+            {start}
+            const reenabled = observing && !!pollRoute && flush();
             JSON.stringify({{initial, routes, crossOrigin, duplicate, portal, ancestorDialog,
                 childDialog, recovered, disabled, afterVisibility, routeWithoutMutation,
                 attributes: options.attributeFilter, css: stylesheet.textContent,
-                restored: parent.markers.size === 0 && overlay.markers.size === 0}});
+                streaming, duplicateInMain, invalidOverlay, restored, off, reenabled}});
             "#
         ));
 
@@ -2929,6 +3294,7 @@ pub(crate) mod tests {
         for check in [
             "crossOrigin",
             "duplicate",
+            "duplicateInMain",
             "ancestorDialog",
             "childDialog",
             "disabled",
@@ -2940,9 +3306,19 @@ pub(crate) mod tests {
         assert_eq!(json["recovered"], true);
         assert_eq!(json["routeWithoutMutation"], true);
         assert_eq!(json["restored"], true);
+        assert_eq!(json["reenabled"], true);
+        assert_eq!(json["invalidOverlay"], 0);
+        for phase in ["streaming", "off"] {
+            assert_eq!(
+                json[phase],
+                serde_json::json!({"document": 0, "subtree": 0, "visited": 0,
+                    "rects": 0, "styles": 0, "bounds": 0}),
+                "{phase}"
+            );
+        }
         assert_eq!(
             json["attributes"],
-            serde_json::json!(["role", "aria-hidden", "class", "style"])
+            serde_json::json!(["role", "aria-hidden", "class", "style", "id"])
         );
         let css = json["css"].as_str().unwrap();
         assert!(css.contains("--app-shell-navigation-rail-width: 0px !important;"));
@@ -3325,7 +3701,10 @@ pub(crate) mod tests {
             const window = {webkit: {messageHandlers: {tetherNotify}}};
             let time = 0, generating = false, timer, mutations;
             const performance = {now: () => time};
-            const getComputedStyle = (element) => ({visibility: "visible", opacity: "1", ...element.style});
+            const getComputedStyle = (element) => {
+                counts.styles++;
+                return {visibility: "visible", opacity: "1", ...element.style};
+            };
             const setTimeout = (callback, delay) => {
                 if (timer) throw new Error("观察器应共用单个定时器");
                 delays.push(delay);
@@ -3352,14 +3731,15 @@ pub(crate) mod tests {
                     if (text !== null) this.childNodes.push({nodeType: 3, nodeValue: text, parentElement: this});
                 }
                 get children() { return this.childNodes.filter((node) => node.nodeType === 1); }
+                get isConnected() { return root.contains(this); }
                 add(element, before = false) {
                     element.parentElement = this;
                     if (before) this.childNodes.unshift(element);
                     else this.childNodes.push(element);
                     return element;
                 }
-                getClientRects() { return [this.rect]; }
-                getBoundingClientRect() { return this.rect; }
+                getClientRects() { counts.rects++; return this.hidden ? [] : [this.rect]; }
+                getBoundingClientRect() { counts.bounds++; return this.rect; }
                 matches(selector) {
                     return selector.split(",").some((part) => this.selectors.includes(part.trim().replace(/'/g, '"')));
                 }
@@ -3370,9 +3750,14 @@ pub(crate) mod tests {
                     return this === other || (other.parentElement ? this.contains(other.parentElement) : false);
                 }
                 querySelectorAll(selector) {
+                    counts.subtree++;
+                    return this.descendants(selector);
+                }
+                descendants(selector) {
+                    counts.visited += this.children.length;
                     return this.children.flatMap((child) => [
                         ...(selector === "*" || child.matches(selector) ? [child] : []),
-                        ...child.querySelectorAll(selector),
+                        ...child.descendants(selector),
                     ]);
                 }
                 querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
@@ -3380,7 +3765,7 @@ pub(crate) mod tests {
                     if (this === other) return 0;
                     if (this.contains(other)) return 4 | 16;
                     if (other.contains(this)) return 2 | 8;
-                    const order = root.querySelectorAll("*");
+                    const order = root.descendants("*");
                     if (!order.includes(this) || !order.includes(other)) return 1;
                     return order.indexOf(this) < order.indexOf(other) ? 4 : 2;
                 }
@@ -3392,7 +3777,8 @@ pub(crate) mod tests {
                 documentElement: root,
                 hidden: true,
                 querySelectorAll: (selector) => {
-                    if (!selector.includes(".generating")) return root.querySelectorAll(selector);
+                    counts.document++;
+                    if (!selector.includes(".generating")) return root.descendants(selector);
                     scanTimes.push(time);
                     return generating ? [stop] : [];
                 },
@@ -3446,8 +3832,145 @@ pub(crate) mod tests {
             }),
         );
         evaluate_test_script(&NSString::from_str(&format!(
-            "{fixture}\n{script}\n{scenario}"
+            "{DOM_COUNTERS}\n{fixture}\n{script}\n{scenario}"
         )))
+    }
+
+    #[test]
+    fn observer_limits_scans_during_input_and_unrelated_mutations() {
+        let result = run_im_observer_test(
+            r#"
+            root.childNodes = [];
+            main.parentElement = null;
+            const other = root.add(new Element("section"));
+            function storm(at) {
+                takeCounts();
+                for (let i = 0; i < 100; i++) {
+                    tick(at + i);
+                    mutations([{type: "attributes", attributeName: "class", target: other}]);
+                }
+                tick(at + 160);
+                return takeCounts();
+            }
+            const warm = storm(100);
+            tick(2500);
+            const missing = storm(2600);
+            for (let i = 0; i < 250; i++) main.add(assistant("历史"));
+            const editor = main.add(new Element("textarea"));
+            mount(3000, main, root);
+            takeCounts();
+            for (let i = 0; i < 100; i++) {
+                listeners.get("keydown")({type: "keydown", key: "a", target: editor});
+                listeners.get("keydown")({type: "keydown", key: "Enter", isComposing: true, target: editor});
+                listeners.get("click")({type: "click", target: other});
+            }
+            const input = takeCounts();
+            const history = storm(3200);
+            JSON.stringify({warm, missing, input, history});
+            "#,
+        );
+        let zero = serde_json::json!({"document": 0, "subtree": 0, "visited": 0,
+            "rects": 0, "styles": 0, "bounds": 0});
+        assert_eq!(result["warm"], zero);
+        assert_eq!(result["input"], zero);
+        // .generating 查询由夹具直接返回，visited 只统计实际遍历的 DOM 节点。
+        assert_eq!(
+            result["missing"],
+            serde_json::json!({"document": 4, "subtree": 0, "visited": 3,
+                "rects": 0, "styles": 0, "bounds": 0})
+        );
+        assert_eq!(
+            result["history"],
+            serde_json::json!({"document": 1, "subtree": 0, "visited": 0,
+                "rects": 1, "styles": 1, "bounds": 0})
+        );
+    }
+
+    #[test]
+    fn observer_separates_wrapped_messages_and_tracks_incomplete_bubbles() {
+        for messages in [
+            r#"
+            wrapper.add(assistant("第一条"));
+            wrapper.add(new Element("div", "自己", 0, 250, [".outgoing"]));
+            wrapper.add(assistant("第二条"));
+            "#,
+            r#"
+            wrapper.add(bubble("第一条"));
+            wrapper.add(bubble("自己", 750));
+            wrapper.add(bubble("第二条"));
+            "#,
+        ] {
+            let result = run_im_observer_test(&format!(
+                r#"
+                main.add(bubble("历史"));
+                tick(2500);
+                const wrapper = new Element("div");
+                {messages}
+                mount(2600, wrapper);
+                tick(4500);
+                JSON.stringify(posts.map(post => post.body));
+                "#
+            ));
+            assert_eq!(result, serde_json::json!(["第一条", "第二条"]));
+        }
+        let result = run_im_observer_test(
+            r#"
+            main.add(assistant("历史"));
+            tick(2500);
+            const incomplete = mount(2600, new Element("div", "稍后标记身份"));
+            tick(3000);
+            incomplete.selectors.push('[data-role="assistant"]');
+            mutations([{type: "attributes", attributeName: "data-role", target: incomplete}]);
+            const empty = mount(3400, assistant(""));
+            edit(3800, empty, "稍后填入正文");
+            tick(5500);
+            JSON.stringify(posts.map(post => post.body));
+            "#,
+        );
+        assert_eq!(result, serde_json::json!(["稍后标记身份", "稍后填入正文"]));
+    }
+
+    #[test]
+    fn observer_rebaselines_rebuilt_and_higher_priority_containers() {
+        for replace in [true, false] {
+            let result = run_im_observer_test(&format!(
+                r#"
+                if (!{replace}) main.selectors = ["main"];
+                main.add(assistant("原容器历史"));
+                tick(2500);
+                if ({replace}) {{
+                    root.childNodes = [];
+                    main.parentElement = null;
+                }}
+                const next = new Element("main", null, 0, 1000, [".thread"]);
+                next.add(assistant("新容器历史"));
+                mount(3000, next, root);
+                mount(3050, assistant("新回复"), next);
+                tick(5000);
+                JSON.stringify(posts.map(post => post.body));
+                "#
+            ));
+            assert_eq!(result, serde_json::json!(["新回复"]), "replace={replace}");
+        }
+    }
+
+    #[test]
+    fn observer_revealed_container_keeps_the_first_reply() {
+        for attribute in ["class", "style", "hidden", "aria-hidden"] {
+            let result = run_im_observer_test(&format!(
+                r#"
+                main.hidden = true;
+                main.add(assistant("隐藏的历史"));
+                tick(3000);
+                main.hidden = false;
+                mutations([{{type: "attributes", attributeName: "{attribute}", target: main}}]);
+                mount(3050, assistant("显露后的新回复"));
+                tick(5000);
+                JSON.stringify(posts.map(post => post.body));
+                "#
+            ));
+            assert_eq!(result, serde_json::json!(["显露后的新回复"]), "{attribute}");
+        }
     }
 
     #[test]

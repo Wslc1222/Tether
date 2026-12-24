@@ -505,7 +505,15 @@ impl TetherWindow {
             if self.view == View::Command {
                 self.open_unread_session(cx);
             }
-            self.draft(&id, window, cx);
+            if self.conversation_visible()
+                && !self.open_overlays.contains("plugin-modal")
+                && !self.open_overlays.contains("plugin-dialog")
+                && self.plugins.dialog.is_none()
+            {
+                self.focus_composer(window, cx);
+            } else {
+                self.draft(&id, window, cx);
+            }
         } else if self.view == View::Command {
             self.begin_session(window, cx);
         }

@@ -4,47 +4,113 @@
     globalThis.__tetherWebKitAnchorFix = true;
 
     const marker = "data-tether-webkit-anchor-fix";
+    const selector = `[style*='anchor-name'], [${marker}]`;
     const style = document.createElement("style");
     // 部分 WebKit 版本能定位覆盖层，却会跳过零高度锚点所关联覆盖层的绘制。
     style.textContent = `[${marker}] { min-height: 1px !important; }`;
 
-    function apply() {
-        for (const element of document.querySelectorAll(`[style*='anchor-name'], [${marker}]`)) {
+    const marked = new Set();
+    const unmarked = new Set();
+    const subtrees = new Set();
+    const changed = new Set();
+    function apply(full) {
+        for (const element of marked) {
+            if (element.isConnected === false) marked.delete(element);
+        }
+        const candidates = new Set(marked);
+        // 祖先切换样式时，只复查其下已知的锚点，避免从 body 重新扫描页面。
+        if (full) unmarked.clear();
+        for (const element of unmarked) {
+            if (element.isConnected === false) unmarked.delete(element);
+            else if (changed.size) {
+                for (let node = element; node; node = node.parentElement) {
+                    if (changed.has(node)) {
+                        candidates.add(element);
+                        break;
+                    }
+                }
+            }
+        }
+        for (const root of full ? [document] : subtrees) {
+            if (root.isConnected === false) continue;
+            if (root.matches?.(selector)) candidates.add(root);
+            for (const element of root.querySelectorAll(selector)) candidates.add(element);
+        }
+        subtrees.clear();
+        for (const element of changed) {
+            if (element.isConnected !== false && element.matches(selector)) candidates.add(element);
+        }
+        changed.clear();
+
+        const add = [], remove = [];
+        for (const element of candidates) {
+            unmarked.delete(element);
             const {anchorName, pointerEvents, position, display, visibility} = getComputedStyle(element);
             const eligible = anchorName && anchorName !== "none" &&
                 !element.children.length && !(element.textContent || "").trim() &&
                 pointerEvents === "none" && (position === "absolute" || position === "fixed") &&
                 display !== "none" && visibility !== "hidden";
-            if (!eligible) {
-                element.removeAttribute(marker);
-            } else if (!element.hasAttribute(marker)) {
+            if (element.hasAttribute(marker)) {
+                if (eligible) marked.add(element);
+                else {
+                    remove.push(element);
+                    if (element.matches?.("[style*='anchor-name']")) unmarked.add(element);
+                }
+            } else {
+                marked.delete(element);
+                if (element.matches && !element.matches(selector)) continue;
+                unmarked.add(element);
+                if (!eligible) continue;
                 const {width, height} = element.getBoundingClientRect();
-                if (width > 0 && height === 0) element.setAttribute(marker, "");
+                if (width > 0 && height === 0) add.push(element);
             }
-            if (element.hasAttribute(marker) && !style.isConnected) {
-                (document.head || document.documentElement).append(style);
-            }
+        }
+        // 所有样式和尺寸读取完成后，再一起提交 DOM 变更。
+        for (const element of remove) {
+            element.removeAttribute(marker);
+            marked.delete(element);
+        }
+        for (const element of add) {
+            element.setAttribute(marker, "");
+            unmarked.delete(element);
+            marked.add(element);
+        }
+        if (marked.size && !style.isConnected) {
+            (document.head || document.documentElement).append(style);
         }
     }
 
     let timer = null;
     let syncPending = false;
-    function sync(force = false) {
+    function sync(force = false, full = true) {
         if ((document.hidden && !force) || syncPending) return;
         if (timer !== null) clearTimeout(timer);
         timer = null;
         syncPending = true;
         queueMicrotask(() => {
             syncPending = false;
-            if (!document.hidden || force) apply();
+            if (!document.hidden || force) apply(full);
         });
     }
 
-    function schedule() {
-        if (document.hidden || syncPending || timer !== null) return;
+    function schedule(batch = []) {
+        if (document.hidden || syncPending) return;
+        for (const record of batch) {
+            if (record.type === "attributes") {
+                changed.add(record.target);
+            } else if (record.type === "childList") {
+                if (record.target.nodeType === 1) changed.add(record.target);
+                for (const node of record.addedNodes) {
+                    if (node.nodeType === 1) subtrees.add(node);
+                }
+            } else if (record.target.parentElement) {
+                changed.add(record.target.parentElement);
+            }
+        }
+        if (timer !== null) return;
         timer = setTimeout(() => {
             timer = null;
-            sync();
+            sync(false, false);
         }, 80);
     }
 

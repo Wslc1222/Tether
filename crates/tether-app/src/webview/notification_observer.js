@@ -4,7 +4,17 @@
     if (!handler || !document.documentElement) return;
     globalThis.__tetherNotificationObserver = true;
 
-    const busySelector = [
+    // 保留描述符的优先级，兼容属性值使用不同引号的等价选择器。
+    const unique = (selectors) => {
+        const keys = new Set();
+        return selectors.filter((selector) => {
+            const key = selector.replace(/='([\w-]+)'/g, '="$1"');
+            if (keys.has(key)) return false;
+            keys.add(key);
+            return true;
+        });
+    };
+    const busySelector = unique([
         'button[data-testid*="stop" i]',
         'button[aria-label*="Stop" i]',
         'button[aria-label*="停止"]',
@@ -12,23 +22,23 @@
         '[data-streaming="true"]',
         '[data-is-streaming="true"]',
         ...(rule?.busySelectors ?? []),
-    ].join(", ");
-    const replySelectors = [
+    ]).join(", ");
+    const replySelectors = unique([
         ...(rule?.latestMessageSelectors ?? []),
         '[data-message-author-role="assistant"]',
         '[data-role="assistant"]',
         'main article',
         'main [role="log"]',
-    ];
+    ]);
     const authorSelector = (role) => [
         `[data-message-author-role="${role}"]`,
         `[data-role="${role}"]`,
         `[data-author-role="${role}"]`,
         `[data-sender="${role}"]`,
-    ].join(", ");
-    const incomingSelector = [...(rule?.incomingMessageSelectors ?? []), authorSelector("assistant")].join(", ");
-    const outgoingSelector = [...(rule?.outgoingMessageSelectors ?? []), authorSelector("user")].join(", ");
-    const containerSelectors = [...(rule?.messageContainerSelectors ?? []), 'main [role="log"]', "main"];
+    ];
+    const incomingSelector = unique([...(rule?.incomingMessageSelectors ?? []), ...authorSelector("assistant")]).join(", ");
+    const outgoingSelector = unique([...(rule?.outgoingMessageSelectors ?? []), ...authorSelector("user")]).join(", ");
+    const containerSelectors = unique([...(rule?.messageContainerSelectors ?? []), 'main [role="log"]', "main"]);
     const editorSelector = '[contenteditable="true"], textarea';
     const excludedSelector = [
         "aside", "nav", "header", "footer", "form",
@@ -42,6 +52,8 @@
         'button[data-testid*="send" i]', 'button[aria-label*="send" i]', 'button[aria-label*="发送"]',
     ].join(", ");
     const rowSelector = 'article, [role="listitem"], [data-message-id], .bubble, .message-bubble';
+    const semantic = incomingSelector + ", " + outgoingSelector;
+    const messageSelector = semantic + ", " + rowSelector;
     const blockSelector = "article, blockquote, br, div, h1, h2, h3, h4, h5, h6, li, p, pre, section, tr";
     const onlyTimestamp = /^(?:(?:上午|下午|凌晨|中午|晚上)\s*)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]m)?$|^(?:刚刚|昨天|[.…\s]+)$/i;
     const normalize = (text) => text.replace(/\s+/g, " ").trim();
@@ -53,14 +65,24 @@
         return style?.display !== "none" && style?.visibility !== "hidden" &&
             style?.visibility !== "collapse" && style?.opacity !== "0";
     };
-    const messageContainer = () => {
+    let container = null;
+    const allContainers = containerSelectors.join(", ");
+    let preferred = allContainers;
+    let activeSelector = null;
+    const hiddenContainers = new Set();
+    const usable = (element) => element.isConnected !== false &&
+        !element.closest?.(excludedSelector) && visible(element);
+    function messageContainer(refresh = false) {
+        if (!refresh && container && container.matches(activeSelector) && usable(container)) return container;
+        hiddenContainers.clear();
         for (const selector of containerSelectors) {
-            const container = Array.from(document.querySelectorAll(selector))
-                .find((element) => visible(element) && !element.closest?.(excludedSelector));
-            if (container) return container;
+            for (const element of document.querySelectorAll(selector)) {
+                if (usable(element)) return element;
+                hiddenContainers.add(element);
+            }
         }
         return null;
-    };
+    }
     function messageText(element, textNodes) {
         if (!element.childNodes) return normalize(element.innerText ?? "");
         const parts = [];
@@ -159,10 +181,11 @@
     let idleSince = null;
     let armed = false;
 
-    let initialized = false;
+    let latestIncoming = null;
+    const added = new Set();
+    const changed = new Set();
     let seen = new WeakSet();
     let lastSeenElement = null;
-    let lastNotifiedText = null;
     let lastSubmitted = null;
     const pendingIncoming = new Map();
 
@@ -172,26 +195,29 @@
     const isEcho = (text, now) =>
         lastSubmitted?.text === text && now - lastSubmitted.at < 10000;
     const notify = (text) => {
-        lastNotifiedText = text;
         handler.postMessage(JSON.stringify({
             kind: "turn_completed",
             title: null,
-            body: snippet(lastNotifiedText),
+            body: snippet(text),
         }));
     };
 
     function rememberSubmission(event) {
         if (route !== location.href) return;
-        const container = messageContainer();
-        const main = container?.closest?.("main") ?? container;
-        if (!main) return;
-        let editor;
+        let editor, button;
         if (event.type === "keydown") {
             if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
             editor = event.target?.closest?.(editorSelector);
+            if (!editor) return;
         } else {
-            const button = event.target?.closest?.(submitSelector);
-            if (!button || !main.contains?.(button)) return;
+            button = event.target?.closest?.(submitSelector);
+            if (!button) return;
+        }
+        const current = messageContainer();
+        const main = current?.closest?.("main") ?? current;
+        if (!main) return;
+        if (button) {
+            if (!main.contains?.(button)) return;
             const scope = button.closest?.("form") ?? main;
             editor = Array.from(scope.querySelectorAll?.(editorSelector) ?? []).find(visible);
         }
@@ -202,7 +228,7 @@
     document.addEventListener?.("keydown", rememberSubmission, {capture: true, passive: true});
     document.addEventListener?.("click", rememberSubmission, {capture: true, passive: true});
 
-    function sample(records) {
+    function sample(refresh) {
         const now = performance.now();
         if (route !== location.href) {
             route = location.href;
@@ -210,10 +236,12 @@
             busySince = null;
             idleSince = null;
             armed = false;
-            initialized = false;
+            container = null;
+            preferred = allContainers;
+            hiddenContainers.clear();
+            latestIncoming = null;
             seen = new WeakSet();
             lastSeenElement = null;
-            lastNotifiedText = null;
             lastSubmitted = null;
             pendingIncoming.clear();
         }
@@ -221,62 +249,74 @@
         if (lastSubmitted && now - lastSubmitted.at >= 10000) lastSubmitted = null;
 
         const busy = Array.from(document.querySelectorAll(busySelector)).some(visible);
-        const container = messageContainer();
-        let latestIncoming = null;
-        if (container) {
-            const semantic = (selector) => Array.from(container.querySelectorAll?.(selector) ?? [])
-                .filter((element) => isBubble(element, container) && !element.parentElement?.closest?.(selector));
-            const incoming = semantic(incomingSelector).filter((element) => !element.closest?.(outgoingSelector));
-            const outgoing = semantic(outgoingSelector);
-            const bounds = container.getBoundingClientRect?.();
-            latestIncoming = incoming.at(-1) ?? null;
-
-            if (!initialized) {
-                const lastBaselineElement = incoming.length
-                    ? [...incoming, ...outgoing].reduce((last, element) => isAfter(last, element) ? element : last, null)
-                    : lastBubble(container);
-                lastSeenElement = lastBaselineElement;
-                lastNotifiedText = lastBaselineElement ? messageText(lastBaselineElement) : latestReply();
-                seen = new WeakSet(container.querySelectorAll?.("*") ?? []);
-                initialized = true;
-            } else {
-                const candidates = new Set([...incoming, ...outgoing]);
-                if (!incoming.length) {
-                    for (const record of records) {
-                        for (const node of record.addedNodes ?? []) {
-                            if (node.nodeType === 1) candidates.add(node);
-                        }
-                        // 兼顾气泡先挂载空壳、稍后才填入正文的情况。
-                        if (record.type === "childList") candidates.add(record.target);
-                        if (record.type === "characterData") candidates.add(record.target.parentElement);
-                    }
+        const current = messageContainer(refresh);
+        if (current && (refresh || current !== container)) {
+            const priority = containerSelectors.findIndex((selector) => current.matches(selector));
+            activeSelector = containerSelectors[priority];
+            preferred = containerSelectors.slice(0, priority).join(", ");
+        }
+        if (current !== container || (lastSeenElement && !current?.contains(lastSeenElement))) {
+            // 同一路由也可能重建消息区。断连的顺序锚点不能再用于比较新旧消息。
+            container = current;
+            if (!container) preferred = allContainers;
+            latestIncoming = lastSeenElement = null;
+            pendingIncoming.clear();
+            if (container) {
+                for (const element of container.querySelectorAll(semantic)) {
+                    if (!isBubble(element, container)) continue;
+                    if (element.matches(incomingSelector) && !element.closest(outgoingSelector) &&
+                        !element.parentElement?.closest(incomingSelector)) latestIncoming = element;
+                    if (isAfter(lastSeenElement, element)) lastSeenElement = element;
                 }
-                const ordered = [...candidates].filter((element) =>
-                    element?.nodeType === 1 && !seen.has(element) && isBubble(element, container) &&
-                    isAfter(lastSeenElement, element)).sort((a, b) =>
-                    (a.compareDocumentPosition?.(b) & following) !== 0 ? -1 : 1);
-                for (const element of ordered) {
-                    if (!isAfter(lastSeenElement, element) ||
-                        [...pendingIncoming.keys()].some((pending) => pending.contains?.(element) || element.contains?.(pending))) {
-                        continue;
-                    }
-                    const textNodes = [];
-                    const text = messageText(element, textNodes);
-                    if (!text || onlyTimestamp.test(text)) continue;
-                    seen.add(element);
-                    if (element.closest?.(outgoingSelector) || isEcho(text, now) ||
-                        (!incoming.length && rightAligned(element, container, bounds, textNodes))) {
-                        advance(element);
-                        continue;
-                    }
-                    pendingIncoming.set(element, {element, text, lastChangedAt: now});
+                if (!latestIncoming) lastSeenElement = lastBubble(container);
+                seen = new WeakSet(container.querySelectorAll("*"));
+            }
+        } else if (container && (added.size || changed.size)) {
+            const candidates = new Set();
+            if (latestIncoming && !container.contains(latestIncoming)) latestIncoming = null;
+            // 只展开新增的子树。文本补全时向上找消息，避免重扫承载历史的父节点。
+            for (const root of added) {
+                if (!container.contains(root)) continue;
+                for (const element of root.querySelectorAll(messageSelector)) candidates.add(element);
+                changed.add(root);
+            }
+            for (const element of changed) {
+                if (element === container || !container.contains(element)) continue;
+                const message = element.closest(semantic) ?? element.closest(rowSelector) ?? element;
+                if (message !== container && container.contains(message)) candidates.add(message);
+            }
+            const ordered = [...candidates].filter((element) =>
+                !seen.has(element) && isAfter(lastSeenElement, element) && isBubble(element, container))
+                .sort((a, b) => (a.compareDocumentPosition(b) & following) !== 0 ? -1 : 1);
+            for (const element of ordered) {
+                if (element.matches(incomingSelector) && !element.closest(outgoingSelector) &&
+                    !element.parentElement?.closest(incomingSelector)) latestIncoming = element;
+            }
+            let bounds;
+            for (const element of ordered) {
+                if (!isAfter(lastSeenElement, element) ||
+                    [...pendingIncoming.keys()].some((pending) => pending.contains(element) || element.contains(pending))) {
+                    continue;
                 }
+                const outgoing = element.closest(outgoingSelector);
+                if (latestIncoming && !outgoing && !element.matches(incomingSelector)) continue;
+                if (!latestIncoming && element.querySelector(messageSelector)) continue;
+                const textNodes = [];
+                const text = messageText(element, textNodes);
+                if (!text || onlyTimestamp.test(text)) continue;
+                seen.add(element);
+                if (outgoing || isEcho(text, now) ||
+                    (!latestIncoming && rightAligned(element, container, bounds ??= container.getBoundingClientRect(), textNodes))) {
+                    advance(element);
+                    continue;
+                }
+                pendingIncoming.set(element, {element, text, lastChangedAt: now});
             }
         }
 
         for (const pending of pendingIncoming.values()) {
             const {element} = pending;
-            if (!container || !isBubble(element, container)) {
+            if (!container || !isBubble(element, container) || element.closest(outgoingSelector)) {
                 pendingIncoming.delete(element);
                 continue;
             }
@@ -326,16 +366,15 @@
         return busy;
     }
 
-    // 共用一个定时器，DOM 变更可以提前唤醒空闲轮询，并保留几何兜底需要的原始记录。
+    // 共用一个定时器，预热期间只等待基线时间，不采集历史变更。
     let timer = null;
     let scheduledAt = Infinity;
-    let records = [];
-    function runSample() {
-        const batch = records;
-        records = [];
-        const busy = sample(batch);
-        const now = performance.now();
-        schedule(busy || armed || pendingIncoming.size > 0 || now < readyAt ? 250 : 1500);
+    function runSample(refresh = false) {
+        const busy = sample(refresh);
+        added.clear();
+        changed.clear();
+        const remaining = readyAt - performance.now();
+        schedule(remaining > 0 ? remaining : busy || armed || pendingIncoming.size > 0 ? 250 : 1500);
     }
 
     function schedule(delay) {
@@ -346,20 +385,53 @@
         timer = setTimeout(() => {
             timer = null;
             scheduledAt = Infinity;
-            runSample();
+            const remaining = readyAt - performance.now();
+            if (remaining > 0 && route === location.href) schedule(remaining);
+            else runSample();
         }, delay);
     }
 
+    // 兼顾描述符声明的角色、容器及生成状态属性。
+    const attributes = new Set(["class", "style", "id", "hidden", "aria-hidden", "open", "data-tether-page-hidden"]);
+    for (const selector of [allContainers, messageSelector, busySelector]) {
+        for (const match of selector.matchAll(/\[([\w-]+)/g)) attributes.add(match[1]);
+    }
     new MutationObserver((batch) => {
-        for (const record of batch) records.push(record);
-        // 容器刚挂载时立即区分首屏历史与下一次变更送来的新消息。
-        if (!initialized || route !== location.href) runSample();
+        if (route !== location.href) return runSample();
+        if (performance.now() < readyAt) return;
+        const detached = container && (container.isConnected === false ||
+            (lastSeenElement && !container.contains(lastSeenElement)));
+        const selector = detached ? allContainers : preferred;
+        let refresh = detached;
+        for (const record of batch) {
+            const target = record.target;
+            if (record.type === "childList") {
+                for (const node of record.addedNodes) {
+                    if (node.nodeType !== 1) continue;
+                    if (selector && (node.matches(selector) || node.querySelector(selector))) refresh = true;
+                    if (container?.contains(node)) added.add(node);
+                }
+                if (container?.contains(target) && record.addedNodes.length) changed.add(target);
+            } else if (record.type === "characterData") {
+                if (container?.contains(target.parentElement)) changed.add(target.parentElement);
+            } else if (attributes.has(record.attributeName)) {
+                if (selector && target.matches(selector) && !hiddenContainers.has(target) && usable(target)) refresh = true;
+                for (const hidden of hiddenContainers) {
+                    if (hidden.isConnected === false) hiddenContainers.delete(hidden);
+                    else if (target.contains(hidden) && usable(hidden)) refresh = true;
+                }
+                if (container?.contains(target) && target.matches(messageSelector)) changed.add(target);
+            }
+        }
+        // 挂载、显露或升级为更优先的容器时，必须在下一批新回复前建立历史基线。
+        if (refresh) runSample(true);
         else schedule(150);
     }).observe(document.documentElement, {
         subtree: true,
         childList: true,
         characterData: true,
         attributes: true,
+        attributeFilter: [...attributes],
     });
     const wake = () => schedule(0);
     window.addEventListener?.("popstate", wake);

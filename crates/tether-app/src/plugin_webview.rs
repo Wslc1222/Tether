@@ -14,7 +14,7 @@ use std::{
 };
 
 use block2::{DynBlock, RcBlock};
-use gpui_kit::{px, Bounds, Pixels};
+use gpui_kit::{Bounds, Pixels};
 use objc2::{
     define_class, msg_send, rc::Retained, runtime::ProtocolObject, sel, AnyThread, DefinedClass,
     MainThreadOnly,
@@ -40,7 +40,7 @@ use tether_plugins::{PluginWebViewEvent, RpcError};
 use crate::webview::WebView;
 use crate::{
     ui::palette::{Palette, CRISP_WEB_CSS},
-    webview::{appkit_frame, install_webview_key_equivalent_guard},
+    webview::{detach_webview, install_webview_key_equivalent_guard, layout_webview},
 };
 
 #[path = "plugin_webview/files.rs"]
@@ -138,6 +138,7 @@ pub(crate) struct PluginWebViewHost {
     idle_timeout: Duration,
     reloads: u8,
     failed: bool,
+    bounds: Bounds<Pixels>,
     occluded: bool,
     dispatch: Option<Dispatch>,
     redraw: Option<Rc<dyn Fn()>>,
@@ -167,6 +168,7 @@ impl PluginWebViewHost {
             idle_timeout,
             reloads: 0,
             failed: false,
+            bounds: Bounds::default(),
             occluded: false,
             dispatch: None,
             redraw: None,
@@ -255,7 +257,8 @@ impl PluginWebViewHost {
         }
         state.dispatch = Some(dispatch);
         state.redraw = Some(redraw);
-        state.occluded = occluded || bounds.size.width <= px(0.) || bounds.size.height <= px(0.);
+        state.bounds = bounds;
+        state.occluded = occluded;
         if state.native.is_none() {
             let mtm = gpui.mtm();
             let store = state.store.get_or_insert_with(|| {
@@ -275,22 +278,12 @@ impl PluginWebViewHost {
         let Some(native) = state.native.as_ref() else {
             return;
         };
-        // SAFETY: 视图和布局都属于同一 AppKit 主线程窗口。
-        if let Some(parent) = unsafe { native.view.superview() } {
-            let viewport = native
-                .gpui
-                .convertRect_toView(native.gpui.bounds(), Some(&parent));
-            let frame = appkit_frame(bounds, viewport, parent.isFlipped());
-            if native.view.frame() != frame {
-                native.view.setFrame(frame);
-            }
-        }
-        let hidden = state.occluded || state.document.is_none();
-        if hidden {
-            native.hide();
-        } else if native.view.isHidden() {
-            native.view.setHidden(false);
-        }
+        layout_webview(
+            &native.view,
+            &native.gpui,
+            bounds,
+            !occluded && state.document.is_some(),
+        );
         if native.generation.get() != Some(generation) {
             let Some(url) = state.page.as_ref().and_then(PluginPage::url) else {
                 state.failed = true;
@@ -379,7 +372,6 @@ impl Native {
         store: &WKWebsiteDataStore,
         host: Weak<RefCell<PluginWebViewHost>>,
     ) -> Option<Self> {
-        let parent = gpui.window()?.contentView()?;
         let mtm = gpui.mtm();
         install_webview_key_equivalent_guard(&gpui);
         // SAFETY: 配置、消息处理器和原生视图均在其 AppKit 窗口主线程创建。
@@ -435,7 +427,6 @@ impl Native {
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             view.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             view.setHidden(true);
-            parent.addSubview(&view);
             Some(Self {
                 view,
                 gpui,
@@ -487,19 +478,7 @@ impl Native {
     }
 
     fn hide(&self) {
-        if !self.view.isHidden() {
-            if let Some(window) = self.view.window() {
-                if window.attachedSheet().is_none()
-                    && window
-                        .firstResponder()
-                        .and_then(|responder| responder.downcast::<NSView>().ok())
-                        .is_some_and(|responder| responder.isDescendantOf(&self.view))
-                {
-                    window.makeFirstResponder(Some(&self.gpui));
-                }
-            }
-            self.view.setHidden(true);
-        }
+        detach_webview(&self.view, &self.gpui);
     }
 }
 
@@ -513,7 +492,7 @@ impl Drop for Native {
             self.controller.removeAllUserScripts();
             self.view.stopLoading();
         }
-        self.view.removeFromSuperview();
+        self.hide();
     }
 }
 
@@ -881,7 +860,7 @@ define_class!(
             }
             let (id, request) = match message.request {
                 MessageKind::Hello => {
-                    native.view.setHidden(state.occluded);
+                    layout_webview(&native.view, &native.gpui, state.bounds, !state.occluded);
                     native.appearance.set(None);
                     state.document = Some(message.page);
                     state.flush_loading_events();
@@ -1090,7 +1069,7 @@ pub(crate) mod tests {
     use crate::webview::tests::{
         evaluate_editor_script, native_test_window, wait_on_main_run_loop,
     };
-    use gpui_kit::{point, size};
+    use gpui_kit::{point, px, size};
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSTextView, NSWindow};
     use std::sync::Arc;
@@ -2076,7 +2055,7 @@ window.addEventListener("themechange", ({detail}) => window.themeChanges.push(de
         let page = fixture(
             root.path(),
             "focus",
-            "<title>焦点</title><input id='editor'>",
+            "<title>焦点</title><input id='editor' autofocus>",
         );
         let right_after = fixture(root.path(), "quick-return", "<title>重新打开</title>");
         let host = Rc::new(RefCell::new(PluginWebViewHost::with_idle_timeout(
@@ -2084,8 +2063,18 @@ window.addEventListener("themechange", ({detail}) => window.themeChanges.push(de
         )));
         let dispatch: Dispatch = Rc::new(|_, _, _, _| panic!("焦点测试无需调用 RPC"));
         PluginWebViewHost::activate(&host, Some(page)).unwrap();
-        let view = paint(&host, &gpui, false, false, &dispatch);
+        assert!(window.makeFirstResponder(Some(&gpui)));
+        let view = paint(&host, &gpui, false, true, &dispatch);
+        assert!(view.window().is_none());
         wait_title(&view, "焦点");
+        wait_on_main_run_loop("遮挡期间插件握手", || {
+            host.borrow().document.is_some().then_some(())
+        });
+        assert!(view.window().is_none());
+        assert_eq!(window.firstResponder().as_deref(), Some(&**gpui));
+        assert_eq!(paint(&host, &gpui, false, false, &dispatch), view);
+        assert_eq!(view.window().as_deref(), Some(&*window));
+        assert_eq!(view.frame().size, objc2_foundation::NSSize::new(400., 280.));
         assert!(!view.isHidden());
         assert_eq!(
             evaluate_editor_script(&view, "document.querySelector('input').value = '保留'"),
@@ -2096,9 +2085,11 @@ window.addEventListener("themechange", ({detail}) => window.themeChanges.push(de
         assert!(window.makeFirstResponder(Some(&editor)));
         paint(&host, &gpui, false, true, &dispatch);
         assert!(view.isHidden());
+        assert!(view.window().is_none());
         assert_eq!(window.firstResponder().as_deref(), Some(&**gpui));
         paint(&host, &gpui, false, false, &dispatch);
         assert!(!view.isHidden());
+        assert_eq!(view.window().as_deref(), Some(&*window));
         assert_eq!(
             evaluate_editor_script(&view, "document.querySelector('input').value"),
             "保留"

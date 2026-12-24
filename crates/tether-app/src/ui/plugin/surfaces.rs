@@ -1436,6 +1436,11 @@ impl TetherWindow {
             .when(fixed, |el| el.overflow_hidden())
             .when(!fixed, |el| el.overflow_y_scroll())
             .children(content);
+        // Textarea/Input 可能消费按下事件，在捕获阶段归还原生焦点，网页槽位保留 WebKit 编辑。
+        #[cfg(target_os = "macos")]
+        let content = content.when(!webview, |el| {
+            el.capture_any_mouse_down(|_, window, _| ensure_gpui_first_responder(window))
+        });
         v_flex()
             .debug_selector(move || {
                 if sidebar {

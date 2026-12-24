@@ -822,6 +822,8 @@ impl TetherWindow {
 
 pub(super) fn restore_focus(focus: Option<FocusHandle>, window: &mut Window, cx: &mut App) {
     if let Some(focus) = focus {
+        #[cfg(target_os = "macos")]
+        crate::webview::ensure_gpui_first_responder(window);
         focus.focus(window, cx);
     } else {
         window.blur(cx);

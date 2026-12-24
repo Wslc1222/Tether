@@ -270,6 +270,8 @@ impl TetherWindow {
             let _ = view.update_in(cx, |view, window, cx| match result {
                 Ok(Some(paths)) => {
                     if let Some(field) = target.field(view) {
+                        #[cfg(target_os = "macos")]
+                        crate::webview::ensure_gpui_first_responder(window);
                         field.state.update(cx, |state, cx| state.focus(window, cx));
                     }
                     view.import_plugin_images(
